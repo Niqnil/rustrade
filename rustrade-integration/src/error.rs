@@ -75,6 +75,14 @@ pub enum SocketError {
     #[error("WebSocket connection not established within {timeout:?}")]
     ConnectTimeout { timeout: Duration },
 
+    /// The venue refused the connection because the credentials, account or address already hold
+    /// as many connections as it allows.
+    ///
+    /// `message` is the venue's own words, with what usually causes it added. A retry succeeds
+    /// only once the other connection closes, so this is not a transient failure.
+    #[error("connection limit reached: {0}")]
+    ConnectionLimit(String),
+
     #[error("HTTP error: {0}")]
     Http(reqwest::Error),
 

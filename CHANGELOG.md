@@ -41,6 +41,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and the actual, previous, consensus and forecast figures as the provider's text, with a
     non-scaling `LseReleaseValue::parse` into a number and its unit).
 
+- **London Strategic Edge: UK, European and Canadian equities stream live, each connector on its
+  market's socket** (`rustrade-data`, `rustrade-instrument`, `lse`; part of #914). **The retrieved
+  data is not redistributable**, and use by or for an organisation needs the provider's licence:
+  <https://londonstrategicedge.com/licence>, <https://londonstrategicedge.com/terms>.
+  - New connectors `LseUkEquities` (`VOD.L`, priced in pence), `LseEuEquities` (`ASML.EU`, trades
+    only: its bid and ask are the provider's model, stamped `spread_basis: "modeled"`, and it
+    publishes no size, so each trade's `amount` is `0`) and `LseCaEquities` (`RY.TO`), with the
+    `ExchangeId`s `LseUkEquities`, `LseEuEquities` and `LseCaEquities` (appended, so no index
+    moves), in the support matrix and `DynamicStreams`.
+  - The provider serves its markets over four sockets, now `WEBSOCKET_URL_DATA`,
+    `WEBSOCKET_URL_CHICAGO`, `WEBSOCKET_URL_LONDON` and `WEBSOCKET_URL_TSX`, and each connector
+    names its own. `LseSubscriber::with_endpoint(exchange, url)` streams a connector over another
+    socket, such as futures or the major forex pairs over the Chicago one.
+  - Each connection sends the provider's `{"action":"ping"}` every `connection::KEEPALIVE` (60 s),
+    and a connection that delivers nothing between two pings is treated as lost.
+
+- **A refused connection over the venue's connection limit is typed** (`rustrade-integration`,
+  `rustrade-data`). `SocketError::ConnectionLimit(message)` and
+  `DataError::ConnectionLimitReached { message }` report it for London Strategic Edge
+  (`TOO_MANY_CONNECTIONS`, one connection per key per socket) and Alpaca (`connection limit
+  exceeded`, one per feed), so a caller can tell it from refused credentials without matching
+  text. A retry succeeds only once the other connection closes.
+
 - **Market stream initialisation is bounded** (`rustrade-data`, `rustrade-integration`). An attempt
   to initialise a market stream (connect, subscribe, wait for acknowledgements, fetch any initial
   snapshots) that stalled left the stream waiting with nothing yielded and nothing retried, and a
@@ -954,6 +977,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `QuotaExceeded`, `ExportFailed`, `ExportTimeout`, `ExportJobMismatch`, `SymbolMismatch` and the
     bond-yield and calendar variants are removed, as is `LseErrorKind::Timeout`.
     `TimestampNotRepresentable` reports the value and its unit.
+- **Breaking: the London Strategic Edge websocket moves to LSE Data 3.0's four sockets**
+  (`rustrade-data`, `lse`; part of #914). The data is not redistributable and an organisation needs
+  the provider's licence (<https://londonstrategicedge.com/licence>).
+  - `WEBSOCKET_URL` is replaced by one constant per socket (see Added). `LseCrypto` streams on
+    the London socket; `LseEquities` is US stocks and ETFs only, with UK, European and Canadian
+    listings on their own connectors.
+  - A subscriber holds one connection per socket, not one in all, so the subscription cap (16 per
+    connection on a free key) is per socket.
+  - A subscription whose listing its connector's socket does not stream is refused before
+    connecting: `.L`, `.EU`, `.TO` and `.F` belong to the UK, European, Canadian and futures
+    connectors, FX, crypto and CFDs take `BASE/QUOTE` pairs, and US equities refuse those
+    suffixes and the Asian ones no socket streams (`.HK`, `.KS`, `.T`, `.NS`, `.AX`, `.TW`). The
+    provider confirms such a symbol and then sends nothing for it.
+  - Replay is removed, as the provider removed it: `LseSubscriber::with_resume`, the `resume`
+    module (`LseResumeState`), `transformer::LseResume`, `LseTick::replay` and
+    `LseMessage::ReplayStarted`. A reconnect resumes live, and missed ticks are not recovered.
+  - `LseTick::time_exchange` keeps the nanoseconds the major forex pairs and European equities
+    send (was rounded to microseconds), and a numeric `ts` is refused.
+  - `LseTick::volume` is an `Option<Decimal>`: `None` where the provider sends `null`, as on every
+    European equity tick. A trade decoded from such a tick has `amount` `0`.
+  - `market::LseDataset`, `LseSlug`, `slug` and the errors `LseError::UnknownDataset` and
+    `AmbiguousSlug` are removed; the websocket category check is declared per connector.
+  - `market::quote_asset` and `market::underlying` return a `Result`: `.TO` is CAD (was USD), and
+    a `.EU` listing is refused with the new `LseError::UnknownQuoteAsset`, since the provider
+    publishes no currency for listings from several European venues. `instrument_index_for` and
+    `LseCandleSource::resolve` return that error for a `.EU` symbol.
+- **Breaking: the shared-connection stream no longer hands its transformer anything on
+  attaching** (`rustrade-data`). `SharedTransport::Attached`, `SharedTransport::take_attached` and
+  `AttachedTransformer` are removed; only London Strategic Edge replay used them.
+- **Breaking: Alpaca's refused connection is `ConnectionLimit`** (`rustrade-data`, `alpaca`). A
+  connection refused because another holds the feed returns `SocketError::ConnectionLimit`
+  (`DataError::ConnectionLimitReached` from a stream) instead of `SocketError::Subscribe`.
 - **Breaking: `SocketError` is `#[non_exhaustive]`** (`rustrade-integration`). It gains
   `ConnectTimeout { timeout }`, and future failure kinds are added the same way, so a `match` on it
   needs a wildcard arm.
@@ -1622,6 +1677,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **London Strategic Edge candles, option prints, exports, bond yields and economic releases work
   again** (`rustrade-data`, `lse`; part of #914). The provider retired the hosts they were read
   from; `LseClient` reads LSE Data 3.0 instead (see Added and Changed).
+- **London Strategic Edge live ticks flow again** (`rustrade-data`, `lse`; part of #914). The
+  provider moved crypto to its London socket, refused any subscribe carrying a replay window with
+  `REPLAY_REMOVED`, and closes a London connection after ten minutes without a client message;
+  each connector now streams on its market's socket, subscribes without a window and pings the
+  provider (see Changed). A close by the provider is reported with its code and reason.
 - **The Alpaca clients no longer follow HTTP redirects** (`rustrade-execution`, `alpaca`;
   `rustrade-data`). `AlpacaClient` and `AlpacaRestClient` send the API key and secret as custom
   headers, which reqwest's default policy carries across a redirect to another host, and a 301 or

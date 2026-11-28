@@ -142,26 +142,23 @@ impl DynamicSubscribers {
         self
     }
 
-    /// Serve every London Strategic Edge subscription — any dataset, either kind — from clones of
+    /// Serve every London Strategic Edge subscription — any market, either kind — from clones of
     /// `subscriber`.
     ///
-    /// Clones share the subscriber's one connection, which is the only way several streams can
-    /// coexist on this provider: it allows a key a single WebSocket and refuses a second with
-    /// `TOO_MANY_CONNECTIONS`. So every `Lse*` group of every batch attaches to the same socket,
-    /// and so should any other stream the caller opens for the same key — pass it a clone of this
-    /// subscriber rather than building another.
+    /// Clones share the subscriber's connections, one per socket, which is the only way several
+    /// streams on one socket can coexist on this provider: it allows a key one connection per
+    /// socket and refuses a second with `TOO_MANY_CONNECTIONS`. So every `Lse*` group of every
+    /// batch attaches to its socket's one connection, and so should any other stream the caller
+    /// opens for the same key — pass it a clone of this subscriber rather than building another.
     ///
-    /// # Resumption
-    /// Configure it with [`LseSubscriber::with_resume`] *before* passing it here to resume every
-    /// London Strategic Edge stream this call opens; the one state then serves them all. Streams
-    /// are keyed by dataset, symbol and kind, and [`DynamicStreams::init_with`] removes duplicates
-    /// only within a batch — so repeating one subscription across two batches opens two streams
-    /// sharing one watermark, which [`LseSubscriber::with_resume`] warns against.
+    /// Configure any socket replaced with
+    /// [`LseSubscriber::with_endpoint`] *before* passing the subscriber here.
     ///
     /// # ⚠️ The data is not redistributable
-    /// London Strategic Edge permits use for your own research, trading and model training, but
-    /// prohibits redistributing the data it serves. See
-    /// [`exchange::lse`](crate::exchange::lse) and <https://londonstrategicedge.com/terms>.
+    /// London Strategic Edge's licence allows an account's data for its holder's own personal use;
+    /// supplying it to anyone else, or use by or for an organisation, needs the provider's licence.
+    /// See [`exchange::lse`](crate::exchange::lse), <https://londonstrategicedge.com/licence> and
+    /// <https://londonstrategicedge.com/terms>.
     #[cfg(feature = "lse")]
     #[must_use]
     pub fn with_lse(mut self, subscriber: LseSubscriber) -> Self {
@@ -352,8 +349,8 @@ impl<InstrumentKey> DynamicStreams<InstrumentKey> {
     /// its share, and the connection does so asynchronously, closing the socket once no stream
     /// remains. A retry through the same subscriber, or a clone of it, reuses that connection
     /// whatever state it is in. A retry through a subscriber built separately for the same account
-    /// may still be refused — `TOO_MANY_CONNECTIONS` on London Strategic Edge, `connection limit
-    /// exceeded` on Alpaca — until the socket has closed. Massive refuses nothing: it closes the
+    /// may still be refused — [`DataError::ConnectionLimitReached`] on London Strategic Edge and
+    /// Alpaca — until the socket has closed. Massive refuses nothing: it closes the
     /// older socket instead, ending every stream still on it.
     ///
     /// Every connection uses [`MarketStreamOptions::default`]; use
@@ -1005,6 +1002,9 @@ mod tests {
             ThetaDataStocks,
             ThetaDataOptions,
             ThetaDataIndices,
+            LseUkEquities,
+            LseEuEquities,
+            LseCaEquities,
         ];
 
         // Exhaustive, so a new variant fails to compile here. The compiler cannot see the list
@@ -1079,7 +1079,10 @@ mod tests {
                 | MassiveOptions
                 | ThetaDataStocks
                 | ThetaDataOptions
-                | ThetaDataIndices => {}
+                | ThetaDataIndices
+                | LseUkEquities
+                | LseEuEquities
+                | LseCaEquities => {}
             }
         }
 

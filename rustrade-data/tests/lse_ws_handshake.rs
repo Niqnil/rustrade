@@ -55,16 +55,11 @@ use rustrade_data::{
     MarketStream, NoInitialSnapshots,
     error::DataError,
     event::MarketEvent,
-    exchange::{
-        ExchangeServer,
-        lse::{
-            Lse,
-            live::{LseCredentials, LseSubscriber},
-            mapper::LseSubMapper,
-            market::{LseQuoteServer, LseServer, LseSymbolShape},
-            resume::LseResumeState,
-            stream::LseStream,
-        },
+    exchange::lse::{
+        LseCrypto, LseFx, LseOptions, LseUkEquities,
+        live::{LseCredentials, LseSubscriber},
+        mapper::LseSubMapper,
+        stream::LseStream,
     },
     subscriber::{Subscriber, mapper::SubscriptionMapper},
     subscription::{Subscription, SubscriptionMeta, book::OrderBooksL1, trade::PublicTrades},
@@ -81,7 +76,6 @@ use rustrade_instrument::{
 };
 use rustrade_integration::subscription::SubscriptionId;
 use serde_json::{Value, json};
-use serial_test::serial;
 use std::{
     sync::{
         Arc, Mutex,
@@ -94,67 +88,7 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_tungstenite::tungstenite::Message;
-
-/// The endpoint the connector under test resolves to, set by whichever harness is running.
-///
-/// [`ExchangeServer::websocket_url`] answers with a `&'static str` and takes no arguments, so the
-/// port a freshly-bound listener was assigned has nowhere else to live. Every test therefore holds
-/// this for its duration and runs `#[serial]` — which is also what lets one connector type serve
-/// every scenario, so the tests exercise the real `Connector` implementation with nothing swapped
-/// out but the endpoint.
-static HARNESS_URL: Mutex<Option<&'static str>> = Mutex::new(None);
-
-/// A connector identical to the shipped ones except for where it points.
-///
-/// Declaring a server rather than a whole connector is deliberate: `Lse<Server>` carries the real
-/// [`Connector`](rustrade_data::exchange::Connector) implementation, the real `Identifier` impls
-/// and the real symbol spelling, so what these tests drive is production code. A bespoke connector
-/// would only be a look-alike, and could drift from the thing it stands in for.
-#[derive(Copy, Clone, Debug, Default)]
-struct HarnessServer;
-
-impl ExchangeServer for HarnessServer {
-    // Crypto because its symbols are pair-shaped and its published category is a single known
-    // value, so the category cross-check has something definite to agree with.
-    const ID: ExchangeId = ExchangeId::LseCrypto;
-
-    fn websocket_url() -> &'static str {
-        HARNESS_URL
-            .lock()
-            .unwrap()
-            .expect("a harness must be started before the connector resolves its endpoint")
-    }
-}
-
-impl LseServer for HarnessServer {
-    const SYMBOL_SHAPE: LseSymbolShape = LseSymbolShape::Pair;
-}
-
-impl LseQuoteServer for HarnessServer {}
-
-type HarnessLse = Lse<HarnessServer>;
-
-/// The options dataset, pointed at the harness.
-///
-/// Declared as the shipped options server is — the options identifier and the OSI spelling — so the
-/// per-underlying subscribe, the per-underlying confirmation count and the unregistered-contract
-/// count all run exactly as they do against the provider.
-#[derive(Copy, Clone, Debug, Default)]
-struct OptionsHarnessServer;
-
-impl ExchangeServer for OptionsHarnessServer {
-    const ID: ExchangeId = ExchangeId::LseOptions;
-
-    fn websocket_url() -> &'static str {
-        HarnessServer::websocket_url()
-    }
-}
-
-impl LseServer for OptionsHarnessServer {
-    const SYMBOL_SHAPE: LseSymbolShape = LseSymbolShape::OptionContract;
-}
-
-type OptionsHarnessLse = Lse<OptionsHarnessServer>;
+use url::Url;
 
 /// How the synthetic server answers.
 struct Script {
@@ -165,8 +99,8 @@ struct Script {
     /// Frames to send ahead of each subscription confirmation.
     ///
     /// These are what the subscription validator cannot read as a response and hands back as
-    /// buffered events — the path a replayed tick takes when it arrives while other symbols are
-    /// still being confirmed.
+    /// buffered events — the path a tick takes when it arrives while other symbols are still being
+    /// confirmed.
     frames_before_confirmation: Vec<Value>,
 
     /// Frames to send after each subscription confirmation.
@@ -214,21 +148,17 @@ fn authenticated(symbols: &[(&str, Option<&str>)], max_subscriptions: u32) -> Va
 
 /// A running synthetic server, and the subscribe payloads it has been sent.
 struct Harness {
+    /// Where the harness listens, which the subscriber is pointed at.
+    url: Url,
     subscribes: Arc<Mutex<Vec<Value>>>,
     served: tokio::task::JoinHandle<()>,
 }
 
 impl Harness {
-    /// Bind an ephemeral port, publish it to the connector, and serve one connection.
+    /// Bind an ephemeral port and serve one connection on it.
     async fn start(script: Script) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        // Leaked so the endpoint can satisfy `websocket_url`'s `&'static str`. One short string per
-        // test, in a test binary that exits immediately afterwards, is a bounded cost; the
-        // alternative is threading a lifetime through a public trait to serve a test.
-        let url: &'static str = Box::leak(format!("ws://{address}").into_boxed_str());
-        *HARNESS_URL.lock().unwrap() = Some(url);
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
 
         let subscribes = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&subscribes);
@@ -240,7 +170,11 @@ impl Harness {
             serve(stream, script, recorded).await;
         });
 
-        Self { subscribes, served }
+        Self {
+            url,
+            subscribes,
+            served,
+        }
     }
 
     /// A sample of the subscribe payloads recorded so far, in the order they arrived.
@@ -273,7 +207,9 @@ impl Harness {
     ///
     /// [`Subscribed`]: rustrade_data::subscriber::Subscribed
     async fn drained(self) -> Vec<Value> {
-        let Self { subscribes, served } = self;
+        let Self {
+            subscribes, served, ..
+        } = self;
 
         tokio::time::timeout(std::time::Duration::from_secs(5), served)
             .await
@@ -396,9 +332,9 @@ async fn serve(stream: TcpStream, script: Script, subscribes: Arc<Mutex<Vec<Valu
     }
 }
 
-fn subscription(base: &str) -> Subscription<HarnessLse, MarketDataInstrument, PublicTrades> {
+fn subscription(base: &str) -> Subscription<LseCrypto, MarketDataInstrument, PublicTrades> {
     Subscription::from((
-        HarnessLse::default(),
+        LseCrypto::default(),
         base,
         "usd",
         MarketDataInstrumentKind::Spot,
@@ -406,17 +342,29 @@ fn subscription(base: &str) -> Subscription<HarnessLse, MarketDataInstrument, Pu
     ))
 }
 
-/// The identifier a subscription's watermark is filed under.
+/// The identifier a subscription's instrument is mapped under.
 ///
-/// Derived the way the connector derives it, rather than spelled out, so this pins the resume
-/// behaviour and not the identifier's format.
+/// Derived the way the connector derives it, rather than spelled out, so this pins the mapping and
+/// not the identifier's format.
 fn subscription_id(base: &str) -> SubscriptionId {
     let SubscriptionMeta { instrument_map, .. } = LseSubMapper::map(&[subscription(base)]);
     instrument_map.0.into_keys().next().unwrap()
 }
 
-fn subscriber() -> LseSubscriber {
-    LseSubscriber::new(LseCredentials::new("harness-key"))
+/// A subscriber whose crypto, FX and options connectors all stream over `url`, so the tests drive
+/// the shipped connectors with nothing swapped out but the socket.
+fn subscriber(url: &Url) -> LseSubscriber {
+    [
+        ExchangeId::LseCrypto,
+        ExchangeId::LseFx,
+        ExchangeId::LseOptions,
+    ]
+    .into_iter()
+    .try_fold(
+        LseSubscriber::new(LseCredentials::new("harness-key")),
+        |subscriber, exchange| subscriber.with_endpoint(exchange, url.clone()),
+    )
+    .unwrap()
 }
 
 /// The symbols named by the subscribe payloads that reached the socket.
@@ -428,7 +376,6 @@ fn symbols(subscribes: &[Value]) -> Vec<&str> {
 }
 
 #[tokio::test]
-#[serial]
 async fn a_full_handshake_subscribes_each_distinct_symbol_exactly_once() {
     let harness = Harness::start(Script::default()).await;
 
@@ -440,7 +387,10 @@ async fn a_full_handshake_subscribes_each_distinct_symbol_exactly_once() {
         subscription("eth"),
         subscription("btc"),
     ];
-    let subscribed = subscriber().subscribe(&subscriptions).await.unwrap();
+    let subscribed = subscriber(&harness.url)
+        .subscribe(&subscriptions)
+        .await
+        .unwrap();
 
     // Read the client's side before releasing the connection: dropping `Subscribed` takes the
     // buffered events with it.
@@ -461,20 +411,17 @@ async fn a_full_handshake_subscribes_each_distinct_symbol_exactly_once() {
     assert_eq!(buffered, 0);
 }
 
-/// A live subscribe carries the symbol and nothing else — no replay window is opened for a
-/// subscriber that was never asked to resume.
+/// A subscribe carries the symbol and nothing else.
 #[tokio::test]
-#[serial]
-async fn a_subscriber_without_resume_opens_no_replay_window_on_the_wire() {
+async fn a_subscribe_carries_the_symbol_and_nothing_else() {
     let harness = Harness::start(Script::default()).await;
 
-    let subscribed = subscriber()
+    let subscribed = subscriber(&harness.url)
         .subscribe(&[subscription("btc")])
         .await
         .unwrap();
 
-    // The claim is that *no* payload carried a window, which is a statement about every payload
-    // sent and so needs the drained view rather than a sample of it.
+    // The claim is about every payload sent, so it needs the drained view rather than a sample.
     drop(subscribed);
     let sent = harness.drained().await;
 
@@ -482,7 +429,7 @@ async fn a_subscriber_without_resume_opens_no_replay_window_on_the_wire() {
     assert_eq!(
         sent[0],
         json!({"action": "subscribe", "symbol": "BTC/USD"}),
-        "a subscriber with no resume state must send the plain payload",
+        "a subscribe must carry nothing but the action and the symbol",
     );
 }
 
@@ -490,13 +437,12 @@ async fn a_subscriber_without_resume_opens_no_replay_window_on_the_wire() {
 /// ticks it, and holds the slot until the connection is torn down — so rejecting after sending
 /// would cost exactly what rejecting is meant to save.
 #[tokio::test]
-#[serial]
 async fn a_symbol_the_provider_does_not_offer_costs_no_subscription_slot() {
     let harness = Harness::start(Script::default()).await;
 
     // BTC/USD is offered; the batch is rejected for the company it keeps, and neither is sent.
     let subscriptions = [subscription("btc"), subscription("nope")];
-    let error = subscriber()
+    let error = subscriber(&harness.url)
         .subscribe(&subscriptions)
         .await
         .unwrap_err()
@@ -515,7 +461,6 @@ async fn a_symbol_the_provider_does_not_offer_costs_no_subscription_slot() {
 /// it refused — so there is no partial subscription to recover. Failing before sending is the only
 /// outcome that leaves the caller with a connection in a state they can reason about.
 #[tokio::test]
-#[serial]
 async fn an_over_cap_batch_costs_no_subscription_slot() {
     let script = Script {
         auth_reply: authenticated(&[("BTC/USD", Some("Crypto")), ("ETH/USD", None)], 1),
@@ -524,7 +469,7 @@ async fn an_over_cap_batch_costs_no_subscription_slot() {
     let harness = Harness::start(script).await;
 
     let subscriptions = [subscription("btc"), subscription("eth")];
-    let error = subscriber()
+    let error = subscriber(&harness.url)
         .subscribe(&subscriptions)
         .await
         .unwrap_err()
@@ -544,7 +489,6 @@ async fn an_over_cap_batch_costs_no_subscription_slot() {
 /// rejected key — so the rejection here arrives *after* a welcome, and the client must still report
 /// it rather than proceed.
 #[tokio::test]
-#[serial]
 async fn a_rejected_key_is_reported_rather_than_read_past() {
     let script = Script {
         auth_reply: json!({
@@ -554,7 +498,7 @@ async fn a_rejected_key_is_reported_rather_than_read_past() {
     };
     let harness = Harness::start(script).await;
 
-    let error = subscriber()
+    let error = subscriber(&harness.url)
         .subscribe(&[subscription("btc")])
         .await
         .unwrap_err()
@@ -572,7 +516,6 @@ async fn a_rejected_key_is_reported_rather_than_read_past() {
 /// A connection dropped mid-handshake must be reported, not waited out: the client is otherwise
 /// blocked until its authentication timeout for a connection it already knows is gone.
 #[tokio::test]
-#[serial]
 async fn a_connection_closed_during_authentication_is_reported() {
     let script = Script {
         close_without_answering: true,
@@ -580,7 +523,7 @@ async fn a_connection_closed_during_authentication_is_reported() {
     };
     let harness = Harness::start(script).await;
 
-    let error = subscriber()
+    let error = subscriber(&harness.url)
         .subscribe(&[subscription("btc")])
         .await
         .unwrap_err()
@@ -594,25 +537,18 @@ async fn a_connection_closed_during_authentication_is_reported() {
 }
 
 /// Ticks arrive while *other* symbols in the batch are still being confirmed, and must reach the
-/// stream: a frame dropped here is market data lost before the stream ever starts. A replay's
-/// boundary frame arriving alongside must not, when nothing asked this stream for a replay — it
-/// belongs to whichever stream on the connection did.
+/// stream: a frame dropped here is market data lost before the stream ever starts.
 #[tokio::test]
-#[serial]
 async fn frames_arriving_during_the_handshake_reach_the_stream_rather_than_being_dropped() {
     let script = Script {
-        frames_before_confirmation: vec![
-            json!({"type": "replay_started", "symbol": "BTC/USD",
-                   "from": "2026-08-14T10:16:55.161234+00:00"}),
-            json!({"type": "tick", "symbol": "BTC/USD",
+        frames_before_confirmation: vec![json!({"type": "tick", "symbol": "BTC/USD",
                    "ts": "2026-08-14T10:16:55.161234+00:00",
-                   "price": 42000.5, "bid": 42000.5, "ask": 42001.0, "volume": 0.00155}),
-        ],
+                   "price": 42000.5, "bid": 42000.5, "ask": 42001.0, "volume": 0.00155})],
         ..Script::default()
     };
     let harness = Harness::start(script).await;
 
-    let mut subscribed = subscriber()
+    let mut subscribed = subscriber(&harness.url)
         .subscribe(&[subscription("btc")])
         .await
         .unwrap();
@@ -641,17 +577,16 @@ async fn frames_arriving_during_the_handshake_reach_the_stream_rather_than_being
 
 /// The live half of the same path: a tick sent before the confirmation reaches the stream.
 #[tokio::test]
-#[serial]
 async fn a_live_tick_sent_before_the_confirmation_reaches_the_stream() {
     const INSTANT: &str = "2026-08-14T10:16:55.161234+00:00";
 
     let harness = Harness::start(Script {
-        frames_before_confirmation: vec![tick_frame("BTC/USD", INSTANT, 42000.5, false)],
+        frames_before_confirmation: vec![tick_frame("BTC/USD", INSTANT, 42000.5)],
         ..Script::default()
     })
     .await;
 
-    let mut opened = stream(&subscriber(), &[subscription("btc")]).await;
+    let mut opened = stream(&subscriber(&harness.url), &[subscription("btc")]).await;
     assert_eq!(
         next_event(&mut opened).await.time_exchange,
         INSTANT.parse::<DateTime<Utc>>().unwrap(),
@@ -661,27 +596,20 @@ async fn a_live_tick_sent_before_the_confirmation_reaches_the_stream() {
     drop(harness.drained().await);
 }
 
-/// A tick frame as the provider spells it, live or replayed.
-fn tick_frame(symbol: &str, ts: &str, price: f64, replay: bool) -> Value {
-    let mut frame = json!({
+/// A tick frame as the provider spells it.
+fn tick_frame(symbol: &str, ts: &str, price: f64) -> Value {
+    json!({
         "type": "tick", "symbol": symbol, "ts": ts,
         "price": price, "bid": price, "ask": price + 0.5, "volume": 0.00155,
-    });
-
-    // Live ticks carry no `replay` key at all; only replayed ones are stamped.
-    if replay {
-        frame["replay"] = json!(true);
-    }
-
-    frame
+    })
 }
 
-/// Assemble the market stream the connector actually serves, resume state and all.
+/// Assemble the market stream the connector actually serves.
 async fn stream(
     subscriber: &LseSubscriber,
-    subscriptions: &[Subscription<HarnessLse, MarketDataInstrument, PublicTrades>],
-) -> LseStream<HarnessLse, MarketDataInstrument, PublicTrades> {
-    <LseStream<_, _, _> as MarketStream<HarnessLse, MarketDataInstrument, PublicTrades>>::init::<
+    subscriptions: &[Subscription<LseCrypto, MarketDataInstrument, PublicTrades>],
+) -> LseStream<LseCrypto, MarketDataInstrument, PublicTrades> {
+    <LseStream<_, _, _> as MarketStream<LseCrypto, MarketDataInstrument, PublicTrades>>::init::<
         NoInitialSnapshots,
     >(subscriber, subscriptions)
     .await
@@ -701,70 +629,6 @@ where
         .expect("the stream yielded an error instead of an event")
 }
 
-/// The resume ordering [`LseStream`] guarantees, end to end.
-///
-/// A replayed tick can already be waiting for the stream when its attach returns. The resume state
-/// must therefore reach the transformer **before** any frame is processed.
-///
-/// The pieces are covered in isolation elsewhere — the transformer's skip logic in its own unit
-/// tests, the hand-over in the connection's. This is what joins them: hand the resume state to the
-/// transformer after the first frame in `SharedStream::init` and every other test in this
-/// repository still passes, while every reconnect of a resumed subscription starts delivering
-/// duplicates.
-#[tokio::test]
-#[serial]
-async fn a_replayed_tick_buffered_during_validation_is_skipped_on_a_resumed_reconnect() {
-    const INSTANT: &str = "2026-08-14T10:16:55.161234+00:00";
-    const LATER: &str = "2026-08-14T10:16:55.161235+00:00";
-
-    let state = Arc::new(LseResumeState::new());
-    let subscriber = subscriber().with_resume(Arc::clone(&state));
-    let subscriptions = [subscription("btc")];
-
-    // The first connection delivers one tick, which becomes the watermark.
-    let first = Harness::start(Script {
-        frames_after_confirmation: vec![tick_frame("BTC/USD", INSTANT, 42000.5, false)],
-        ..Script::default()
-    })
-    .await;
-
-    let mut opened = stream(&subscriber, &subscriptions).await;
-    assert_eq!(
-        next_event(&mut opened).await.time_exchange,
-        INSTANT.parse::<DateTime<Utc>>().unwrap(),
-    );
-    assert_eq!(
-        first.subscribes()[0].get("start"),
-        None,
-        "the first subscribe has nothing to resume from and must open no window",
-    );
-    drop(opened);
-
-    // The reconnect: the provider replays that same tick, and it arrives *before* the confirmation
-    // -- so the stream meets it in the buffered events, not on the socket.
-    let second = Harness::start(Script {
-        frames_before_confirmation: vec![tick_frame("BTC/USD", INSTANT, 42000.5, true)],
-        frames_after_confirmation: vec![tick_frame("BTC/USD", LATER, 42001.0, false)],
-        ..Script::default()
-    })
-    .await;
-
-    let mut resumed = stream(&subscriber, &subscriptions).await;
-
-    assert!(
-        second.subscribes()[0]["start"].is_number(),
-        "the reconnect must carry the resume window: {:?}",
-        second.subscribes()[0],
-    );
-
-    assert_eq!(
-        next_event(&mut resumed).await.time_exchange,
-        LATER.parse::<DateTime<Utc>>().unwrap(),
-        "the first event out of a resumed stream was the replayed duplicate, so the resume state \
-         did not reach the transformer before the buffered events were processed",
-    );
-}
-
 // ---------------------------------------------------------------------------------------------
 // Option contracts: subscribed per underlying, confirmed per underlying, delivered per contract.
 // ---------------------------------------------------------------------------------------------
@@ -774,9 +638,9 @@ fn contract(
     root: &str,
     kind: OptionKind,
     strike: Decimal,
-) -> Subscription<OptionsHarnessLse, MarketDataInstrument, PublicTrades> {
+) -> Subscription<LseOptions, MarketDataInstrument, PublicTrades> {
     Subscription::from((
-        OptionsHarnessLse::default(),
+        LseOptions::default(),
         root,
         "usd",
         MarketDataInstrumentKind::Option(MarketDataOptionContract {
@@ -799,10 +663,9 @@ fn option_tick_frame(symbol: &str) -> Value {
 }
 
 /// Three contracts over two underlyings are two subscribes and two confirmations. The validator
-/// finishing at all is the proof it expected two: expecting three — one per contract — it would wait
-/// out its timeout for a confirmation the provider never sends, and fail.
+/// finishing at all is the proof it expected two: expecting three — one per contract — it would
+/// wait out its timeout for a confirmation the provider never sends, and fail.
 #[tokio::test]
-#[serial]
 async fn an_options_batch_subscribes_and_is_confirmed_once_per_underlying() {
     let harness = Harness::start(Script::default()).await;
 
@@ -811,7 +674,10 @@ async fn an_options_batch_subscribes_and_is_confirmed_once_per_underlying() {
         contract("qqq", OptionKind::Put, dec!(500)),
         contract("spy", OptionKind::Put, dec!(650)),
     ];
-    let subscribed = subscriber().subscribe(&subscriptions).await.unwrap();
+    let subscribed = subscriber(&harness.url)
+        .subscribe(&subscriptions)
+        .await
+        .unwrap();
     let instruments = subscribed.map.0.len();
 
     drop(subscribed);
@@ -827,55 +693,19 @@ async fn an_options_batch_subscribes_and_is_confirmed_once_per_underlying() {
     assert_eq!(instruments, 3, "every contract is its own instrument");
 }
 
-/// Options do not resume, so a subscriber configured to must still subscribe the options channel
-/// plainly and deliver from it — the resume state is withheld from the options stream rather than
-/// failing it, and no replay window reaches the wire.
-#[tokio::test]
-#[serial]
-async fn a_resuming_subscriber_streams_options_without_a_replay_window() {
-    let registered = contract("spy", OptionKind::Call, dec!(700));
-    let script = Script {
-        frames_after_confirmation: vec![option_tick_frame("SPY260930C00700000")],
-        ..Script::default()
-    };
-    let harness = Harness::start(script).await;
-
-    let subscriber = subscriber().with_resume(Arc::new(LseResumeState::new()));
-    let mut stream =
-        <LseStream<_, _, _> as MarketStream<
-            OptionsHarnessLse,
-            MarketDataInstrument,
-            PublicTrades,
-        >>::init::<NoInitialSnapshots>(&subscriber, std::slice::from_ref(&registered))
-        .await
-        .unwrap();
-
-    assert_eq!(
-        next_event(&mut stream).await.instrument,
-        registered.instrument
-    );
-
-    drop(stream);
-    assert_eq!(
-        harness.drained().await,
-        [json!({"action": "subscribe_options", "underlying": "SPY"})]
-    );
-}
-
 /// An instrument with no OSI spelling is refused before a connection is even opened.
 #[tokio::test]
-#[serial]
 async fn a_contract_with_no_osi_symbol_is_refused_before_connecting() {
     let harness = Harness::start(Script::default()).await;
 
     let not_an_option = Subscription::from((
-        OptionsHarnessLse::default(),
+        LseOptions::default(),
         "spy",
         "usd",
         MarketDataInstrumentKind::Spot,
         PublicTrades,
     ));
-    let error = subscriber()
+    let error = subscriber(&harness.url)
         .subscribe(&[contract("spy", OptionKind::Call, dec!(700)), not_an_option])
         .await
         .unwrap_err()
@@ -883,8 +713,8 @@ async fn a_contract_with_no_osi_symbol_is_refused_before_connecting() {
 
     assert!(error.contains("no OSI symbol"), "{error}");
 
-    // No connection was ever opened, so the server is still waiting to accept one and nothing can be
-    // in flight: the sample is complete, and the task is stopped rather than awaited.
+    // No connection was ever opened, so the server is still waiting to accept one and nothing can
+    // be in flight: the sample is complete, and the task is stopped rather than awaited.
     assert!(harness.subscribes().is_empty());
     harness.served.abort();
 }
@@ -892,7 +722,6 @@ async fn a_contract_with_no_osi_symbol_is_refused_before_connecting() {
 /// Unlike an unknown symbol, which the provider confirms, an underlying with no options is rejected
 /// by name — so the provider's own rejection is the guard, and it must fail the batch.
 #[tokio::test]
-#[serial]
 async fn an_underlying_with_no_options_fails_the_batch_naming_it() {
     let script = Script {
         underlyings_without_options: vec!["NOPE"],
@@ -900,7 +729,7 @@ async fn an_underlying_with_no_options_fails_the_batch_naming_it() {
     };
     let harness = Harness::start(script).await;
 
-    let error = subscriber()
+    let error = subscriber(&harness.url)
         .subscribe(&[
             contract("spy", OptionKind::Call, dec!(700)),
             contract("nope", OptionKind::Call, dec!(10)),
@@ -918,7 +747,6 @@ async fn an_underlying_with_no_options_fails_the_batch_naming_it() {
 /// unregistered print ahead of it must be dropped as counted rather than surface as an error —
 /// `next_event` fails on an error, so the first event being the registered print proves both.
 #[tokio::test]
-#[serial]
 async fn only_registered_contracts_reach_the_options_stream() {
     let registered = contract("spy", OptionKind::Call, dec!(700));
     let script = Script {
@@ -928,16 +756,17 @@ async fn only_registered_contracts_reach_the_options_stream() {
         ],
         ..Script::default()
     };
-    let _harness = Harness::start(script).await;
+    let harness = Harness::start(script).await;
 
-    let mut stream =
-        <LseStream<_, _, _> as MarketStream<
-            OptionsHarnessLse,
-            MarketDataInstrument,
-            PublicTrades,
-        >>::init::<NoInitialSnapshots>(&subscriber(), std::slice::from_ref(&registered))
-        .await
-        .unwrap();
+    let mut stream = <LseStream<_, _, _> as MarketStream<
+        LseOptions,
+        MarketDataInstrument,
+        PublicTrades,
+    >>::init::<NoInitialSnapshots>(
+        &subscriber(&harness.url), std::slice::from_ref(&registered)
+    )
+    .await
+    .unwrap();
 
     let event = next_event(&mut stream).await;
 
@@ -951,7 +780,6 @@ async fn only_registered_contracts_reach_the_options_stream() {
 /// the same identifier the instrument map files the contract under. The unregistered print on the
 /// same root ahead of it must still be dropped, and the registered one must still resolve.
 #[tokio::test]
-#[serial]
 async fn a_contract_on_a_long_root_reaches_the_options_stream() {
     let registered = contract("googl", OptionKind::Call, dec!(700));
     let script = Script {
@@ -961,16 +789,17 @@ async fn a_contract_on_a_long_root_reaches_the_options_stream() {
         ],
         ..Script::default()
     };
-    let _harness = Harness::start(script).await;
+    let harness = Harness::start(script).await;
 
-    let mut stream =
-        <LseStream<_, _, _> as MarketStream<
-            OptionsHarnessLse,
-            MarketDataInstrument,
-            PublicTrades,
-        >>::init::<NoInitialSnapshots>(&subscriber(), std::slice::from_ref(&registered))
-        .await
-        .unwrap();
+    let mut stream = <LseStream<_, _, _> as MarketStream<
+        LseOptions,
+        MarketDataInstrument,
+        PublicTrades,
+    >>::init::<NoInitialSnapshots>(
+        &subscriber(&harness.url), std::slice::from_ref(&registered)
+    )
+    .await
+    .unwrap();
 
     let event = next_event(&mut stream).await;
 
@@ -980,7 +809,7 @@ async fn a_contract_on_a_long_root_reaches_the_options_stream() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// One connection per key: every stream a subscriber and its clones open shares one socket.
+// One connection per socket: every stream a subscriber and its clones open on it shares one.
 // ---------------------------------------------------------------------------------------------
 
 /// What a test tells the connection it is serving.
@@ -998,6 +827,8 @@ enum Control {
 /// opens, logs every payload but `auth` against the connection it arrived on, and sends frames when
 /// the test says to.
 struct Provider {
+    /// Where the provider listens, which the subscriber is pointed at.
+    url: Url,
     log: Arc<Mutex<Vec<(usize, Value)>>>,
     connections: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
@@ -1011,9 +842,7 @@ impl Provider {
         underlyings_without_options: &'static [&'static str],
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url: &'static str =
-            Box::leak(format!("ws://{}", listener.local_addr().unwrap()).into_boxed_str());
-        *HARNESS_URL.lock().unwrap() = Some(url);
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
 
         let log = Arc::<Mutex<Vec<(usize, Value)>>>::default();
         let connections = Arc::<AtomicUsize>::default();
@@ -1047,6 +876,7 @@ impl Provider {
         });
 
         Self {
+            url,
             log,
             connections,
             closed,
@@ -1204,9 +1034,9 @@ fn offering(symbols: &[&str], max_subscriptions: u32) -> Value {
     authenticated(&symbols, max_subscriptions)
 }
 
-fn books(base: &str) -> Subscription<HarnessLse, MarketDataInstrument, OrderBooksL1> {
+fn books(base: &str) -> Subscription<LseCrypto, MarketDataInstrument, OrderBooksL1> {
     Subscription::from((
-        HarnessLse::default(),
+        LseCrypto::default(),
         base,
         "usd",
         MarketDataInstrumentKind::Spot,
@@ -1216,9 +1046,9 @@ fn books(base: &str) -> Subscription<HarnessLse, MarketDataInstrument, OrderBook
 
 async fn books_stream(
     subscriber: &LseSubscriber,
-    subscriptions: &[Subscription<HarnessLse, MarketDataInstrument, OrderBooksL1>],
-) -> LseStream<HarnessLse, MarketDataInstrument, OrderBooksL1> {
-    <LseStream<_, _, _> as MarketStream<HarnessLse, MarketDataInstrument, OrderBooksL1>>::init::<
+    subscriptions: &[Subscription<LseCrypto, MarketDataInstrument, OrderBooksL1>],
+) -> LseStream<LseCrypto, MarketDataInstrument, OrderBooksL1> {
+    <LseStream<_, _, _> as MarketStream<LseCrypto, MarketDataInstrument, OrderBooksL1>>::init::<
         NoInitialSnapshots,
     >(subscriber, subscriptions)
     .await
@@ -1242,24 +1072,13 @@ fn at(spelling: &str) -> DateTime<Utc> {
     spelling.parse::<DateTime<Utc>>().unwrap()
 }
 
-/// The instant a subscribe's `start` names, to the microsecond it is sent at.
-fn start_of(payload: &Value) -> Option<DateTime<Utc>> {
-    let seconds = payload.get("start")?.as_f64()?;
-    // The payload carries microseconds, and a float of present-day epoch seconds holds them.
-    #[allow(clippy::cast_possible_truncation)]
-    let micros = (seconds * 1_000_000.0).round() as i64;
-
-    DateTime::from_timestamp_micros(micros)
-}
-
-/// The failure the whole connection design exists for: the provider allows a key one socket, so two
-/// streams on one key must share one — authenticated once, and each symbol subscribed once however
-/// many streams hold it.
+/// The failure the whole connection design exists for: the provider allows a key one connection per
+/// socket, so two streams on one socket must share one — authenticated once, and each symbol
+/// subscribed once however many streams hold it.
 #[tokio::test]
-#[serial]
 async fn clones_share_one_connection_and_one_subscription_per_symbol() {
     let provider = Provider::start(offering(&["BTC/USD", "ETH/USD"], 16), &[]).await;
-    let subscriber = subscriber();
+    let subscriber = subscriber(&provider.url);
 
     let mut bitcoin = stream(&subscriber.clone(), &[subscription("btc")]).await;
     let mut both = stream(&subscriber, &[subscription("btc"), subscription("eth")]).await;
@@ -1271,13 +1090,8 @@ async fn clones_share_one_connection_and_one_subscription_per_symbol() {
         "a symbol already on the connection must not be subscribed again",
     );
 
-    provider.push(tick_frame("ETH/USD", "2026-08-14T10:00:00Z", 3000.0, false));
-    provider.push(tick_frame(
-        "BTC/USD",
-        "2026-08-14T10:00:01Z",
-        60000.0,
-        false,
-    ));
+    provider.push(tick_frame("ETH/USD", "2026-08-14T10:00:00Z", 3000.0));
+    provider.push(tick_frame("BTC/USD", "2026-08-14T10:00:01Z", 60000.0));
 
     let first = next_event(&mut bitcoin).await;
     assert_eq!(first.instrument, subscription("btc").instrument);
@@ -1295,10 +1109,9 @@ async fn clones_share_one_connection_and_one_subscription_per_symbol() {
 /// Every stream on the connection draws on one cap. A batch that would fit on a connection of its
 /// own is refused when others already hold the slots — before anything is sent, and saying why.
 #[tokio::test]
-#[serial]
 async fn the_cap_counts_what_other_streams_on_the_connection_hold() {
     let provider = Provider::start(offering(&["BTC/USD", "ETH/USD", "SOL/USD"], 2), &[]).await;
-    let subscriber = subscriber();
+    let subscriber = subscriber(&provider.url);
 
     let held = stream(&subscriber, &[subscription("btc"), subscription("eth")]).await;
 
@@ -1320,10 +1133,9 @@ async fn the_cap_counts_what_other_streams_on_the_connection_hold() {
 /// Detaching frees exactly what no other stream holds, and the last one out closes the socket —
 /// the connection's lifetime is its streams', so a key is never left holding a socket idle.
 #[tokio::test]
-#[serial]
 async fn a_detach_releases_only_what_no_other_stream_holds_and_the_last_closes_the_socket() {
     let provider = Provider::start(offering(&["BTC/USD", "ETH/USD"], 16), &[]).await;
-    let subscriber = subscriber();
+    let subscriber = subscriber(&provider.url);
 
     let bitcoin = stream(&subscriber, &[subscription("btc")]).await;
     let both = stream(&subscriber, &[subscription("btc"), subscription("eth")]).await;
@@ -1352,183 +1164,13 @@ async fn a_detach_releases_only_what_no_other_stream_holds_and_the_last_closes_t
     );
 }
 
-/// The reconnect, end to end, over a symbol two streams hold at different watermarks.
-///
-/// The provider replays nothing for a repeated subscribe, so the symbol gets one window, opened at
-/// the earlier watermark. The stream that had delivered further must drop what it already
-/// delivered, silently and exactly; the one behind must receive what it missed. Both streams end
-/// with the socket, and one reconnect serves them both — the second to re-attach receives the frames
-/// held for it in the meantime.
-#[tokio::test]
-#[serial]
-async fn one_reconnect_resumes_every_stream_from_its_own_watermark() {
-    const T1: &str = "2026-08-14T10:16:55.161234+00:00";
-    const T2: &str = "2026-08-14T10:16:55.161235+00:00";
-    const T3: &str = "2026-08-14T10:16:55.161236+00:00";
-
-    let provider = Provider::start(offering(&["BTC/USD"], 16), &[]).await;
-    let subscriber = subscriber().with_resume(Arc::new(LseResumeState::new()));
-
-    // Both kinds deliver T1. Then the books stream leaves, the trades stream delivers T2 alone,
-    // and the books stream comes back: its watermark is T1, the trades stream's is T2.
-    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
-    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
-
-    provider.push(tick_frame("BTC/USD", T1, 1.0, false));
-    assert_eq!(next_event(&mut trades).await.time_exchange, at(T1));
-    assert_eq!(next_event(&mut quotes).await.time_exchange, at(T1));
-
-    drop(quotes);
-    provider.push(tick_frame("BTC/USD", T2, 2.0, false));
-    assert_eq!(next_event(&mut trades).await.time_exchange, at(T2));
-
-    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
-
-    // The socket fails under both.
-    provider.drop_connection();
-    ended(&mut trades).await;
-    ended(&mut quotes).await;
-    drop((trades, quotes));
-
-    // The trades stream re-attaches first and reconnects for both.
-    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
-    assert_eq!(provider.connections(), 2);
-
-    let resubscribed = provider.sent_on(2);
-    assert_eq!(symbols(&resubscribed), ["BTC/USD"], "{resubscribed:?}");
-    assert_eq!(
-        start_of(&resubscribed[0]),
-        Some(at(T1)),
-        "the window must open at the earliest watermark any stream holding the symbol needs",
-    );
-
-    // The replay, then the first live tick -- before the books stream has re-attached.
-    provider.push(tick_frame("BTC/USD", T1, 1.0, true));
-    provider.push(tick_frame("BTC/USD", T2, 2.0, true));
-    provider.push(tick_frame("BTC/USD", T3, 3.0, false));
-
-    assert_eq!(
-        next_event(&mut trades).await.time_exchange,
-        at(T3),
-        "the trades stream delivered T1 and T2 already, and must drop both",
-    );
-
-    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
-    assert_eq!(provider.connections(), 2, "a re-attach must not reconnect");
-    assert_eq!(
-        next_event(&mut quotes).await.time_exchange,
-        at(T2),
-        "the books stream delivered T1 only; T2 is its gap and must be replayed to it",
-    );
-    assert_eq!(next_event(&mut quotes).await.time_exchange, at(T3));
-}
-
-/// The socket is lost again while the frames held for a stream that has not re-attached are still
-/// waiting. Those frames are discarded, but the stream's registration is not: the next reconnect
-/// re-subscribes it, and because it never delivered what was held, its watermark still asks for it
-/// and the replay recovers it. The stream that did receive those frames drops their replay.
-#[tokio::test]
-#[serial]
-async fn a_second_loss_before_a_stream_re_attaches_is_recovered_by_the_next_reconnect() {
-    const T1: &str = "2026-08-14T10:16:55.161234+00:00";
-    const T2: &str = "2026-08-14T10:16:55.161235+00:00";
-    const T3: &str = "2026-08-14T10:16:55.161236+00:00";
-
-    let provider = Provider::start(offering(&["BTC/USD"], 16), &[]).await;
-    let subscriber = subscriber().with_resume(Arc::new(LseResumeState::new()));
-
-    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
-    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
-
-    provider.push(tick_frame("BTC/USD", T1, 1.0, false));
-    assert_eq!(next_event(&mut trades).await.time_exchange, at(T1));
-    assert_eq!(next_event(&mut quotes).await.time_exchange, at(T1));
-
-    provider.drop_connection();
-    ended(&mut trades).await;
-    ended(&mut quotes).await;
-    drop((trades, quotes));
-
-    // Only the trades stream re-attaches, so T2 is held for the books stream -- routing hands a
-    // frame to every holder at once, so it is held by the time the trades stream has it.
-    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
-    provider.push(tick_frame("BTC/USD", T2, 2.0, false));
-    assert_eq!(next_event(&mut trades).await.time_exchange, at(T2));
-
-    provider.drop_connection();
-    ended(&mut trades).await;
-    drop(trades);
-
-    // This time the books stream reconnects for both, from the earlier of the two watermarks.
-    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
-    assert_eq!(provider.connections(), 3);
-    assert_eq!(start_of(&provider.sent_on(3)[0]), Some(at(T1)));
-
-    provider.push(tick_frame("BTC/USD", T2, 2.0, true));
-    provider.push(tick_frame("BTC/USD", T3, 3.0, false));
-
-    assert_eq!(
-        next_event(&mut quotes).await.time_exchange,
-        at(T2),
-        "the frame discarded with the lost reconnect must be recovered by the replay",
-    );
-    assert_eq!(next_event(&mut quotes).await.time_exchange, at(T3));
-
-    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
-    assert_eq!(provider.connections(), 3, "a re-attach must not reconnect");
-    assert_eq!(
-        next_event(&mut trades).await.time_exchange,
-        at(T3),
-        "the trades stream delivered T2 already, and must drop its replay",
-    );
-}
-
-/// A stream holding a resumed symbol without resuming it itself must get the live frames and none
-/// of the replay — the replay is another stream's gap, and to this one it is a burst of duplicates.
-#[tokio::test]
-#[serial]
-async fn a_replay_reaches_only_the_streams_that_asked_for_one() {
-    const T1: &str = "2026-08-14T10:16:55.161234+00:00";
-    const T2: &str = "2026-08-14T10:16:55.161235+00:00";
-
-    let provider = Provider::start(offering(&["BTC/USD", "ETH/USD"], 16), &[]).await;
-    let plain = subscriber();
-    let resumed = plain.clone().with_resume(Arc::new(LseResumeState::new()));
-
-    let mut resuming = stream(&resumed, &[subscription("btc")]).await;
-    let mut live = stream(&plain, &[subscription("btc"), subscription("eth")]).await;
-
-    provider.push(tick_frame("BTC/USD", T1, 1.0, false));
-    assert_eq!(next_event(&mut resuming).await.time_exchange, at(T1));
-    assert_eq!(next_event(&mut live).await.time_exchange, at(T1));
-
-    provider.drop_connection();
-    ended(&mut resuming).await;
-    ended(&mut live).await;
-    drop((resuming, live));
-
-    let mut resuming = stream(&resumed, &[subscription("btc")]).await;
-    provider.push(tick_frame("BTC/USD", T1, 1.0, true));
-    provider.push(tick_frame("BTC/USD", T2, 2.0, false));
-
-    let mut live = stream(&plain, &[subscription("btc"), subscription("eth")]).await;
-
-    assert_eq!(next_event(&mut resuming).await.time_exchange, at(T2));
-    assert_eq!(
-        next_event(&mut live).await.time_exchange,
-        at(T2),
-        "the replayed T1 reached a stream that asked for no replay",
-    );
-}
-
 /// A rejection names no symbol, but attaches are serialised, so it belongs to the attach in flight:
 /// that attach fails, what it sent is released so a failed batch holds no slot, and every other
 /// stream on the connection carries on.
 #[tokio::test]
-#[serial]
 async fn a_rejected_attach_releases_what_it_sent_and_leaves_the_connection_up() {
     let provider = Provider::start(offering(&["BTC/USD"], 16), &["NOPE"]).await;
-    let subscriber = subscriber();
+    let subscriber = subscriber(&provider.url);
 
     let mut bitcoin = stream(&subscriber, &[subscription("btc")]).await;
 
@@ -1552,7 +1194,7 @@ async fn a_rejected_attach_releases_what_it_sent_and_leaves_the_connection_up() 
         })
         .await;
 
-    provider.push(tick_frame("BTC/USD", "2026-08-14T10:00:00Z", 1.0, false));
+    provider.push(tick_frame("BTC/USD", "2026-08-14T10:00:00Z", 1.0));
     assert_eq!(
         next_event(&mut bitcoin).await.instrument,
         subscription("btc").instrument
@@ -1560,29 +1202,30 @@ async fn a_rejected_attach_releases_what_it_sent_and_leaves_the_connection_up() 
     assert_eq!(provider.connections(), 1);
 }
 
-/// Option chains and plain symbols share the socket and its cap, and each frame reaches the stream
-/// that registered it: a contract by its underlying, a symbol by its spelling.
+/// Connectors streaming over one socket share its connection and its cap — option chains beside
+/// plain symbols, as on the data socket — and each frame reaches the stream that registered it: a
+/// contract by its underlying, a symbol by its spelling.
 #[tokio::test]
-#[serial]
 async fn option_and_plain_streams_share_one_connection() {
     let provider = Provider::start(offering(&["BTC/USD"], 16), &[]).await;
-    let subscriber = subscriber();
+    let subscriber = subscriber(&provider.url);
     let registered = contract("spy", OptionKind::Call, dec!(700));
 
     let mut bitcoin = stream(&subscriber, &[subscription("btc")]).await;
-    let mut options =
-        <LseStream<_, _, _> as MarketStream<
-            OptionsHarnessLse,
-            MarketDataInstrument,
-            PublicTrades,
-        >>::init::<NoInitialSnapshots>(&subscriber, std::slice::from_ref(&registered))
-        .await
-        .unwrap();
+    let mut options = <LseStream<_, _, _> as MarketStream<
+        LseOptions,
+        MarketDataInstrument,
+        PublicTrades,
+    >>::init::<NoInitialSnapshots>(
+        &subscriber, std::slice::from_ref(&registered)
+    )
+    .await
+    .unwrap();
 
     assert_eq!(provider.connections(), 1);
 
     provider.push(option_tick_frame("SPY260930C00700000"));
-    provider.push(tick_frame("BTC/USD", "2026-08-14T10:00:00Z", 1.0, false));
+    provider.push(tick_frame("BTC/USD", "2026-08-14T10:00:00Z", 1.0));
 
     assert_eq!(
         next_event(&mut options).await.instrument,
@@ -1592,4 +1235,149 @@ async fn option_and_plain_streams_share_one_connection() {
         next_event(&mut bitcoin).await.instrument,
         subscription("btc").instrument
     );
+}
+
+/// The socket is lost under two streams on one symbol. Both end, the first to re-attach reconnects
+/// and re-subscribes for both, the second re-attaches to that reconnect without opening another,
+/// and each resumes from the next live tick: the provider replays nothing.
+#[tokio::test]
+async fn one_reconnect_serves_every_stream_and_resumes_live() {
+    const T1: &str = "2026-08-14T10:16:55.161234+00:00";
+    const T2: &str = "2026-08-14T10:16:56.161234+00:00";
+
+    let provider = Provider::start(offering(&["BTC/USD"], 16), &[]).await;
+    let subscriber = subscriber(&provider.url);
+
+    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
+    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
+
+    provider.push(tick_frame("BTC/USD", T1, 1.0));
+    assert_eq!(next_event(&mut trades).await.time_exchange, at(T1));
+    assert_eq!(next_event(&mut quotes).await.time_exchange, at(T1));
+
+    provider.drop_connection();
+    ended(&mut trades).await;
+    ended(&mut quotes).await;
+    drop((trades, quotes));
+
+    let mut trades = stream(&subscriber, &[subscription("btc")]).await;
+    assert_eq!(provider.connections(), 2);
+    assert_eq!(
+        provider.sent_on(2),
+        [json!({"action": "subscribe", "symbol": "BTC/USD"})],
+        "the reconnect subscribes the symbol once, with nothing but the symbol",
+    );
+
+    provider.push(tick_frame("BTC/USD", T2, 2.0));
+    assert_eq!(next_event(&mut trades).await.time_exchange, at(T2));
+
+    let mut quotes = books_stream(&subscriber, &[books("btc")]).await;
+    assert_eq!(provider.connections(), 2, "a re-attach must not reconnect");
+    assert_eq!(next_event(&mut quotes).await.time_exchange, at(T2));
+}
+
+/// Each socket streams its own markets and allows a key one connection, so streams on two sockets
+/// hold one connection each, and neither socket sees the other's symbols.
+#[tokio::test]
+async fn streams_on_two_sockets_hold_one_connection_each() {
+    let london = Provider::start(offering(&["BTC/USD"], 16), &[]).await;
+    let data = Provider::start(offering(&["EUR/USD"], 16), &[]).await;
+    let subscriber = LseSubscriber::new(LseCredentials::new("harness-key"))
+        .with_endpoint(ExchangeId::LseCrypto, london.url.clone())
+        .unwrap()
+        .with_endpoint(ExchangeId::LseFx, data.url.clone())
+        .unwrap();
+
+    let euro = Subscription::<LseFx, MarketDataInstrument, PublicTrades>::from((
+        LseFx::default(),
+        "eur",
+        "usd",
+        MarketDataInstrumentKind::Spot,
+        PublicTrades,
+    ));
+
+    let mut bitcoin = stream(&subscriber, &[subscription("btc")]).await;
+    let mut fx =
+        <LseStream<_, _, _> as MarketStream<LseFx, MarketDataInstrument, PublicTrades>>::init::<
+            NoInitialSnapshots,
+        >(&subscriber, std::slice::from_ref(&euro))
+        .await
+        .unwrap();
+
+    assert_eq!((london.connections(), data.connections()), (1, 1));
+    assert_eq!(symbols(&london.sent_on(1)), ["BTC/USD"]);
+    assert_eq!(symbols(&data.sent_on(1)), ["EUR/USD"]);
+
+    london.push(tick_frame("BTC/USD", "2026-08-14T10:00:00Z", 1.0));
+    data.push(tick_frame("EUR/USD", "2026-08-14T10:00:01Z", 1.1));
+
+    assert_eq!(
+        next_event(&mut bitcoin).await.instrument,
+        subscription("btc").instrument
+    );
+    let event = next_event(&mut fx).await;
+    assert_eq!(event.instrument, euro.instrument);
+    assert_eq!(event.exchange, ExchangeId::LseFx);
+}
+
+/// A key holds one connection per socket, and the provider refuses a second with an `error` frame
+/// before closing it. The refusal reaches the stream typed, so a caller can tell it from a rejected
+/// key without reading the message.
+#[tokio::test]
+async fn a_connection_over_the_keys_limit_fails_the_stream_as_a_connection_limit() {
+    let harness = Harness::start(Script {
+        auth_reply: json!({
+            "type": "error", "code": "TOO_MANY_CONNECTIONS",
+            "message": "Max 1 concurrent websocket connection(s) for this API key",
+            "max_connections": 1, "open_connections": 1,
+        }),
+        ..Script::default()
+    })
+    .await;
+
+    let refused = <LseStream<_, _, _> as MarketStream<
+        LseCrypto,
+        MarketDataInstrument,
+        PublicTrades,
+    >>::init::<NoInitialSnapshots>(
+        &subscriber(&harness.url), &[subscription("btc")]
+    )
+    .await
+    .unwrap_err();
+
+    let DataError::ConnectionLimitReached { message } = refused else {
+        panic!("expected a typed connection limit, got {refused:?}");
+    };
+    assert!(message.contains("TOO_MANY_CONNECTIONS"), "{message}");
+    assert!(harness.drained().await.is_empty());
+}
+
+/// A symbol sent to a socket that does not stream it is confirmed, holds a slot and never ticks, so
+/// a listing that belongs to another connector is refused before a connection is even opened.
+#[tokio::test]
+async fn a_misrouted_listing_is_refused_before_connecting() {
+    let harness = Harness::start(Script::default()).await;
+    let subscriber = LseSubscriber::new(LseCredentials::new("harness-key"))
+        .with_endpoint(ExchangeId::LseUkEquities, harness.url.clone())
+        .unwrap();
+
+    let us_listing = Subscription::<LseUkEquities, MarketDataInstrument, PublicTrades>::from((
+        LseUkEquities::default(),
+        "aapl",
+        "usd",
+        MarketDataInstrumentKind::Spot,
+        PublicTrades,
+    ));
+    let error = subscriber
+        .subscribe(&[us_listing])
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("AAPL does not end in .L"), "{error}");
+
+    // No connection was ever opened, so nothing can be in flight: the sample is complete, and the
+    // task is stopped rather than awaited.
+    assert!(harness.subscribes().is_empty());
+    harness.served.abort();
 }

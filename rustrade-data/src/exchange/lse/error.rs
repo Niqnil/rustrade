@@ -13,25 +13,6 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LseError {
-    /// More than one distinct dataset series resolves to the requested slug, so no single dataset
-    /// can be identified.
-    ///
-    /// Returned rather than picking one, because the provider's `/dataset/info` endpoint answers
-    /// `200` for an ambiguous slug — silently serving whichever series it prefers. Two measured
-    /// families produce this: eleven Eurex futures that publish both a bare and a `.F` series
-    /// containing *different* data (the bare series is frequently the far larger one and has no
-    /// slug of its own), and futures whose stripped symbol collides with an unrelated equity
-    /// ticker.
-    #[error(
-        "ambiguous dataset slug {slug:?} for symbol {symbol:?}: more than one series resolves to \
-         it, so it cannot identify a dataset - query the catalog and select explicitly"
-    )]
-    AmbiguousSlug { symbol: String, slug: String },
-
-    /// The provided string does not name a known London Strategic Edge price dataset.
-    #[error("unknown dataset {0:?}")]
-    UnknownDataset(String),
-
     /// A market folder name this integration does not know, such as one the provider added since.
     #[error("unknown LSE market {0:?}")]
     UnknownMarket(String),
@@ -402,7 +383,8 @@ pub enum LseError {
     ///
     /// # `expected` is derived, not published
     /// It comes from [`quote_asset`](super::market::quote_asset), which maps a venue suffix to an
-    /// asset and **defaults to USD** for any suffix outside its table. So a correctly-registered
+    /// asset and **defaults to USD** for any suffix outside its table (`.EU` aside, which it
+    /// refuses). So a correctly-registered
     /// listing on a venue that table does not cover is rejected here, with an `expected` the
     /// provider never stated. The message says "this integration derives" rather than "the provider
     /// quotes" for that reason. A caller in that position wants
@@ -420,6 +402,18 @@ pub enum LseError {
         expected: String,
         registered: String,
     },
+
+    /// The quote asset of `symbol` is not known, so a price for it carries no unit this integration
+    /// can name.
+    ///
+    /// Returned for a European listing (`ASML.EU`): the provider streams listings from several
+    /// European venues under the one `.EU` suffix and publishes no currency for them, and guessing
+    /// the euro would misprice a listing quoted in another currency without a word.
+    #[error(
+        "the quote asset of {symbol:?} is not known: the provider publishes no currency for \
+         it, and guessing one would misprice every notional, fee and balance"
+    )]
+    UnknownQuoteAsset { symbol: String },
 
     /// The Parquet artifact could not be read.
     #[cfg(feature = "lse-parquet")]
@@ -510,9 +504,8 @@ impl LseError {
             // The caller's request or registry, not the provider's answer.
             Self::InvalidInput { .. }
             | Self::UnsupportedInterval { .. }
-            | Self::UnknownDataset(_)
             | Self::UnknownMarket(_)
-            | Self::AmbiguousSlug { .. }
+            | Self::UnknownQuoteAsset { .. }
             | Self::UnknownInstrument { .. }
             | Self::AmbiguousInstrument { .. }
             | Self::QuoteAssetMismatch { .. }
@@ -836,7 +829,9 @@ mod tests {
         // These are all detected before or independently of the request, so reporting them as the
         // provider's fault would send the caller looking in the wrong place.
         let caller_variants = [
-            LseError::UnknownDataset("nope".to_owned()),
+            LseError::UnknownQuoteAsset {
+                symbol: "ASML.EU".to_owned(),
+            },
             LseError::DestinationExists {
                 path: std::path::PathBuf::from("/tmp/export.parquet"),
             },

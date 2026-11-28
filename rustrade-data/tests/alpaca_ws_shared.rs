@@ -751,7 +751,9 @@ async fn a_refused_connection_says_the_feed_allows_one_and_how_to_share_it() {
     let refused = trade_stream(&subscriber(), &[trades("aapl")])
         .await
         .unwrap_err();
-    let message = refused.to_string();
+    let DataError::ConnectionLimitReached { message } = refused else {
+        panic!("expected a typed connection limit, got {refused:?}");
+    };
 
     assert!(message.contains("connection limit exceeded"), "{message}");
     assert!(message.contains("clones of one subscriber"), "{message}");

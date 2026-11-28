@@ -422,14 +422,7 @@ impl Stream for MassiveAttachment {
 
 impl sealed::Sealed for MassiveAttachment {}
 
-/// Massive hands a stream nothing on attaching.
-impl SharedTransport for MassiveAttachment {
-    type Attached = ();
-
-    fn take_attached(&mut self) {
-        self.0.take_attached()
-    }
-}
+impl SharedTransport for MassiveAttachment {}
 
 /// The part of a message the connection reads.
 ///

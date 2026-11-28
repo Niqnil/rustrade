@@ -1,7 +1,7 @@
 //! The task that owns a shared socket.
 
 use super::{
-    AttachId, AttachRequest, Attachment, Batch, Command, Detach, Frame, Handshake, Protocol,
+    AttachId, AttachRequest, Attachment, Command, Detach, Frame, Handshake, Protocol,
     RELEASE_TIMEOUT,
     registry::{Discarded, Registry},
 };
@@ -486,7 +486,7 @@ impl<P: Protocol> Actor<P> {
         keepalive.next = Instant::now() + keepalive.interval;
 
         // A failed send loses the socket, which is all there is to do about it.
-        let _ = self.send(WsMessage::Ping(Default::default())).await;
+        let _ = self.send(P::ping()).await;
     }
 
     /// Classify one read, routing whatever it carries for the streams.
@@ -576,11 +576,6 @@ impl<P: Protocol> Actor<P> {
     ) -> Attachment<P> {
         Attachment {
             frames,
-            attached: self
-                .registry
-                .get(id)
-                .map(|registration| registration.batch.attached())
-                .unwrap_or_default(),
             _detach: Detach {
                 id,
                 commands: self.detach.upgrade(),

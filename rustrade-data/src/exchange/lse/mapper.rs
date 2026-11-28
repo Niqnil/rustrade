@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 
 /// The [`SubscriptionId`] the provider's ticks for `symbol` arrive under: the symbol itself.
 ///
-/// The only place an LSE identifier is spelled. The instrument map, the tick decoder, the resume
-/// bookkeeping and the shared connection all build it here, so none of them can disagree about
-/// which subscription a tick belongs to.
+/// The only place an LSE identifier is spelled. The instrument map, the tick decoder and the shared
+/// connection all build it here, so none of them can disagree about which subscription a tick
+/// belongs to.
 ///
 /// # Why there is no channel prefix
 /// The standard identifier is `channel|market`. This provider has one channel
@@ -27,8 +27,7 @@ use serde::{Deserialize, Serialize};
 /// with `tick|`. Bare, every symbol this feed publishes fits inline.
 ///
 /// Dropping the channel does not merge the two subscription kinds: each stream carries its own
-/// instrument map for one kind, and a watermark is filed under the kind as well — see
-/// [`LseResumeKey`](super::resume::LseResumeKey).
+/// instrument map for one kind.
 pub(super) fn subscription_id(symbol: &str) -> SubscriptionId {
     SubscriptionId::from(symbol)
 }

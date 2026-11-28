@@ -127,7 +127,7 @@ pub enum ExchangeId {
     LseFx,
     /// London Strategic Edge crypto (aggregated spot tape; no venue, funding or liquidations)
     LseCrypto,
-    /// London Strategic Edge equities & ETFs
+    /// London Strategic Edge US equities & ETFs
     LseEquities,
     /// London Strategic Edge futures (continuous front-month proxies; no contract chain or roll)
     LseFutures,
@@ -152,6 +152,12 @@ pub enum ExchangeId {
     /// ThetaData US indices, through a Theta Terminal
     #[serde(rename = "thetadata_indices")]
     ThetaDataIndices,
+    /// London Strategic Edge UK equities (`VOD.L`, priced in pence)
+    LseUkEquities,
+    /// London Strategic Edge European equities (`ASML.EU`; bid and ask are modelled)
+    LseEuEquities,
+    /// London Strategic Edge Canadian equities (`RY.TO`)
+    LseCaEquities,
     // ---------------------------------------------------------------------------------------
     // NOTE: append new variants HERE, at the end. See `# Index stability` on this enum.
     // ---------------------------------------------------------------------------------------
@@ -230,6 +236,9 @@ impl ExchangeId {
             ExchangeId::ThetaDataStocks => "thetadata_stocks",
             ExchangeId::ThetaDataOptions => "thetadata_options",
             ExchangeId::ThetaDataIndices => "thetadata_indices",
+            ExchangeId::LseUkEquities => "lse_uk_equities",
+            ExchangeId::LseEuEquities => "lse_eu_equities",
+            ExchangeId::LseCaEquities => "lse_ca_equities",
         }
     }
 }
@@ -263,6 +272,9 @@ mod tests {
             (ExchangeId::LseFutures, "lse_futures"),
             (ExchangeId::LseCfd, "lse_cfd"),
             (ExchangeId::LseOptions, "lse_options"),
+            (ExchangeId::LseUkEquities, "lse_uk_equities"),
+            (ExchangeId::LseEuEquities, "lse_eu_equities"),
+            (ExchangeId::LseCaEquities, "lse_ca_equities"),
         ] {
             assert_eq!(exchange.as_str(), expected);
             assert_eq!(
@@ -343,6 +355,9 @@ mod tests {
             ExchangeId::ThetaDataStocks,
             ExchangeId::ThetaDataOptions,
             ExchangeId::ThetaDataIndices,
+            ExchangeId::LseUkEquities,
+            ExchangeId::LseEuEquities,
+            ExchangeId::LseCaEquities,
         ];
 
         for pair in tail.windows(2) {

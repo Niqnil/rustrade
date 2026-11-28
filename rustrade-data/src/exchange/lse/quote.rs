@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn a_control_frame_yields_no_books() {
-        let events = decode(r#"{"type":"replay_complete","symbol":"BTC/USD","rows":41}"#);
+        let events = decode(r#"{"type":"pong","ts":1795869350}"#);
         assert!(events.is_empty());
     }
 }
