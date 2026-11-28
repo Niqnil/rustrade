@@ -26,7 +26,7 @@ use rustrade_instrument::exchange::ExchangeId;
 /// available quantity.
 ///
 /// The tick's `volume` is deliberately **not** used for either level: it is a traded size, not
-/// resting bid or ask liquidity, and on two of the five venues it is a fabricated constant. See
+/// resting bid or ask liquidity, and on several markets it is not a traded size at all. See
 /// [`trade`](super::trade) for that warning in full.
 ///
 /// # ⚠️ A zero PRICE is absent, and it is not the same case as a zero size

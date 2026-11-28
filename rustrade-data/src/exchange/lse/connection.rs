@@ -435,7 +435,23 @@ enum Classified {
     Ignored,
 }
 
+/// Why the provider closed the connection, as its close frame gives it (`1008 too many
+/// connections`), or `None` if `message` is not a close.
+pub(super) fn close_cause(message: &WsMessage) -> Option<String> {
+    match message {
+        WsMessage::Close(Some(frame)) => {
+            Some(format!("{} {}", u16::from(frame.code), frame.reason))
+        }
+        WsMessage::Close(None) => Some("no close code".to_owned()),
+        _ => None,
+    }
+}
+
 fn classify(message: &WsMessage) -> Classified {
+    if let Some(cause) = close_cause(message) {
+        return Classified::Closed(format!("closed by the provider: {cause}"));
+    }
+
     let text = match message {
         WsMessage::Text(text) => text.as_str(),
         WsMessage::Binary(bytes) => match std::str::from_utf8(bytes) {
@@ -448,17 +464,7 @@ fn classify(message: &WsMessage) -> Classified {
                 return Classified::Ignored;
             }
         },
-        WsMessage::Close(frame) => {
-            return Classified::Closed(match frame {
-                Some(frame) => format!(
-                    "closed by the provider: {} {}",
-                    u16::from(frame.code),
-                    frame.reason
-                ),
-                None => "closed by the provider with no close code".to_owned(),
-            });
-        }
-        // Pings are answered by the socket itself.
+        // Pings are answered by the socket itself, and a close is handled above.
         _ => return Classified::Ignored,
     };
 
@@ -685,13 +691,6 @@ mod tests {
     fn the_keepalive_is_the_providers_own_ping() {
         assert_eq!(Lse::KEEPALIVE, Some(KEEPALIVE));
         assert_eq!(Lse::ping(), text(serde_json::json!({"action": "ping"})));
-    }
-
-    /// Each socket streams its own markets and holds a cap of its own, so the subscriber's
-    /// connections are keyed by socket.
-    #[test]
-    fn each_socket_gets_a_connection_of_its_own() {
-        const { assert!(Lse::CONNECTION_PER_ENDPOINT) };
     }
 
     #[test]

@@ -87,14 +87,18 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::{CloseFrame, frame::coding::CloseCode},
+};
 use url::Url;
 
 /// How the synthetic server answers.
 struct Script {
     /// The frame sent in reply to `auth`.
     auth_reply: Value,
-    /// Close the connection instead of ever answering `auth`.
+    /// Close the connection instead of ever answering `auth`, with the provider's
+    /// `1008 too many connections` close frame.
     close_without_answering: bool,
     /// Frames to send ahead of each subscription confirmation.
     ///
@@ -274,7 +278,12 @@ async fn serve(stream: TcpStream, script: Script, subscribes: Arc<Mutex<Vec<Valu
         match payload["action"].as_str() {
             Some("auth") => {
                 if script.close_without_answering {
-                    let _ = websocket.close(None).await;
+                    let _ = websocket
+                        .close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: "too many connections".into(),
+                        }))
+                        .await;
                     return;
                 }
                 if websocket
@@ -530,8 +539,10 @@ async fn a_connection_closed_during_authentication_is_reported() {
         .to_string();
 
     assert!(
-        error.contains("closed"),
-        "a closed connection should say so: {error}",
+        error.contains(
+            "closed during London Strategic Edge authentication: 1008 too many connections"
+        ),
+        "a closed connection should say so, with the close code and reason: {error}",
     );
     assert!(harness.drained().await.is_empty());
 }

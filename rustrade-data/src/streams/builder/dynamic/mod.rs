@@ -93,7 +93,7 @@ pub struct DynamicStreams<InstrumentKey> {
 ///
 /// let subscribers = DynamicSubscribers::default().with_lse(LseSubscriber::from_env()?);
 ///
-/// // Two datasets and both kinds: four streams, one connection.
+/// // Two connectors and both kinds: four streams, one connection to each one's socket.
 /// let streams = DynamicStreams::init_with(&subscribers, [[
 ///     (ExchangeId::LseCrypto, "btc", "usd", MarketDataInstrumentKind::Spot, SubKind::PublicTrades),
 ///     (ExchangeId::LseCrypto, "btc", "usd", MarketDataInstrumentKind::Spot, SubKind::OrderBooksL1),

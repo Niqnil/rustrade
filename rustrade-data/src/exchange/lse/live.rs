@@ -1,7 +1,7 @@
 //! Live WebSocket subscription: authentication, the pre-subscribe guards, and the subscribe flow.
 
 use super::{
-    connection::{AttachRequest, LseAttachment, LseConnection},
+    connection::{AttachRequest, LseAttachment, LseConnection, close_cause},
     mapper::LseSubMapper,
     market::{self, Listing},
 };
@@ -144,6 +144,13 @@ impl LseSubscriber {
     /// streaming over the same `url`, and none with its default socket.
     ///
     /// A clone made *before* this call keeps the connector's own socket.
+    ///
+    /// # Caller obligations
+    /// - `url` receives the API key in the `auth` message, so use `wss` unless it is a loopback
+    ///   test server: over `ws` the key crosses the network in clear text.
+    /// - The guards that refuse a misrouted listing check it against the *connector*, not against
+    ///   `url`. Pointing a connector at a socket that does not stream its market passes them, and
+    ///   the provider then confirms each subscription and sends nothing for it.
     ///
     /// # Errors
     /// Returns [`SocketError::Subscribe`] if `exchange` is not a London Strategic Edge connector,
@@ -590,12 +597,13 @@ pub(super) async fn authenticate(
                         return result;
                     }
                 }
-                Some(Ok(WsMessage::Close(frame))) => {
-                    return Err(SocketError::Subscribe(format!(
-                        "WebSocket closed during London Strategic Edge authentication: {frame:?}"
-                    )));
+                Some(Ok(message)) => {
+                    if let Some(cause) = close_cause(&message) {
+                        return Err(SocketError::Subscribe(format!(
+                            "WebSocket closed during London Strategic Edge authentication: {cause}"
+                        )));
+                    }
                 }
-                Some(Ok(_)) => {}
                 Some(Err(error)) => return Err(SocketError::WebSocket(Box::new(error))),
                 None => {
                     return Err(SocketError::Subscribe(

@@ -115,7 +115,7 @@ pub mod mapper;
 
 pub mod options;
 
-/// London Strategic Edge symbology: datasets, underlying assets, quote currencies and slugs.
+/// London Strategic Edge symbology: listings, underlying assets and quote currencies.
 pub mod market;
 
 #[cfg(feature = "lse-parquet")]
@@ -334,6 +334,16 @@ macro_rules! impl_lse_server {
         impl LseServer for $server {
             const SYMBOL_SHAPE: LseSymbolShape = $shape;
         }
+
+        // The guards before a subscribe read the connector's listing rule and categories from
+        // `market::dataset`, and pass whatever has no entry there.
+        const _: () = assert!(
+            market::dataset($id).is_some(),
+            concat!(
+                stringify!($server),
+                "'s connector has no entry in `market::dataset`"
+            ),
+        );
     };
 }
 
@@ -625,9 +635,9 @@ mod tests {
         assert_eq!(LseServerOptions::ID, ExchangeId::LseOptions);
     }
 
-    /// Every dataset connector is a distinct type over one endpoint, so deserialising a config that
-    /// names a *different* dataset must fail rather than silently produce this one and subscribe
-    /// the wrong venue's symbology.
+    /// Every connector is a distinct type, so deserialising a config that names a *different*
+    /// connector must fail rather than silently produce this one and subscribe the wrong venue's
+    /// symbology.
     #[test]
     fn a_connector_rejects_another_datasets_identifier() {
         let error = serde_json::from_str::<LseCrypto>(r#""lse_fx""#).unwrap_err();

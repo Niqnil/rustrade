@@ -674,9 +674,15 @@ mod tests {
         }
     }
 
-    /// A pinged provider whose subscribes need no answer.
+    /// A pinged provider whose subscribes need no answer. With `TEXT` it pings with its own text
+    /// message, [`TEXT_PING`], rather than a WebSocket ping frame.
     #[derive(Debug)]
-    struct Pinged;
+    struct Pinged<const TEXT: bool = false>;
+
+    /// A provider that counts only its own messages as a client being alive.
+    type TextPinged = Pinged<true>;
+
+    const TEXT_PING: &str = "ping";
 
     struct Settled;
 
@@ -692,7 +698,7 @@ mod tests {
         }
     }
 
-    impl Protocol for Pinged {
+    impl<const TEXT: bool> Protocol for Pinged<TEXT> {
         const NAME: &'static str = "Pinged";
         const CONNECTION_PER_ENDPOINT: bool = false;
         const REFUSAL_IS_ATOMIC: bool = false;
@@ -730,6 +736,14 @@ mod tests {
 
         fn read(_: &mut Registry<Self>, _: &WsMessage) -> Frame<()> {
             Frame::Answers(Vec::new())
+        }
+
+        fn ping() -> WsMessage {
+            if TEXT {
+                WsMessage::text(TEXT_PING)
+            } else {
+                WsMessage::Ping(Default::default())
+            }
         }
     }
 
@@ -798,6 +812,34 @@ mod tests {
         let connections = Connections::<Pinged>::new(());
         let mut attachment = connections.attach(request(url)).await.unwrap();
 
+        let ended = tokio::time::timeout(KEEPALIVE * 6, attachment.next()).await;
+        assert!(ended.is_err(), "the attachment ended: {ended:?}");
+    }
+
+    #[tokio::test]
+    async fn the_keepalive_sends_the_protocols_own_ping() {
+        let (seen, ping_seen) = tokio::sync::oneshot::channel();
+        let url = server(|mut websocket| async move {
+            let mut seen = Some(seen);
+            while let Some(Ok(message)) = websocket.next().await {
+                if message == WsMessage::text(TEXT_PING) {
+                    if let Some(seen) = seen.take() {
+                        let _ = seen.send(());
+                    }
+                    // Answered as such a provider answers it: with a message of its own.
+                    let _ = websocket.send(WsMessage::text("pong")).await;
+                }
+            }
+        })
+        .await;
+
+        let connections = Connections::<TextPinged>::new(());
+        let mut attachment = connections.attach(request(url)).await.unwrap();
+
+        tokio::time::timeout(KEEPALIVE * 4, ping_seen)
+            .await
+            .expect("the provider's own ping was not sent within the keepalive")
+            .unwrap();
         let ended = tokio::time::timeout(KEEPALIVE * 6, attachment.next()).await;
         assert!(ended.is_err(), "the attachment ended: {ended:?}");
     }

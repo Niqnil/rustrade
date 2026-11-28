@@ -541,7 +541,10 @@ pub(crate) const CATEGORIES: [&str; 6] = [
 
 /// What the connector stamped `exchange` streams, or `None` if `exchange` is not a London
 /// Strategic Edge connector.
-pub(crate) fn dataset(exchange: ExchangeId) -> Option<Dataset> {
+///
+/// Every connector's server asserts at compile time that it has an entry here (see
+/// `impl_lse_server!`), so a connector cannot be added without its guards.
+pub(crate) const fn dataset(exchange: ExchangeId) -> Option<Dataset> {
     let (listing, categories): (Listing, &'static [&'static str]) = match exchange {
         ExchangeId::LseFx => (Listing::Pair, &["Forex"]),
         ExchangeId::LseCrypto => (Listing::Pair, &["Crypto"]),
