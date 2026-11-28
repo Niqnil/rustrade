@@ -47,9 +47,10 @@ impl SimulatedVenue {
     ///
     /// A [`Lapse`](ExerciseInstruction::Lapse) for the whole position marks it to lapse at expiry,
     /// in the money or not: it settles at zero, as [`LongOptionExpiry::Lapse`] settles a long,
-    /// needing no price for the underlying. Unlike that venue-wide policy, which governs only what
-    /// reaches expiry, the instruction also spares the long from an [`expiry_sell_out`], since
-    /// lapsing it needs no money. Nothing is reported when the instruction is taken; the
+    /// needing no price for the underlying. Like that venue-wide policy, it governs only what
+    /// reaches expiry: it does not spare the long from an [`expiry_sell_out`], which sells an
+    /// unaffordable long in the money as if it would be exercised, as brokers do whatever the
+    /// holder instructed. Nothing is reported when the instruction is taken; the
     /// position's settlement is, at expiry, as a [`TradeOrigin::Expiry`] trade at zero. Taking the
     /// same instruction again changes nothing and is accepted again.
     ///

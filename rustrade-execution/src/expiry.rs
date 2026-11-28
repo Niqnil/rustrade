@@ -54,9 +54,9 @@ pub enum LongOptionExpiry {
 ///
 /// # What the venue does
 /// At the instant the [`anchor`](Self::anchor) places for each physically settled option, the
-/// venue looks at every long it holds in that option, except one instructed to lapse (see
-/// [`SimulatedVenue::instruct_exercise`](crate::exchange::mock::SimulatedVenue::instruct_exercise)),
-/// which needs no money:
+/// venue looks at every long it holds in that option, one instructed to lapse (see
+/// [`SimulatedVenue::instruct_exercise`](crate::exchange::mock::SimulatedVenue::instruct_exercise))
+/// included:
 /// - **In the money?** Against the underlying's price as expiry settlement takes it, the mid of
 ///   its spot market, else its last price. Only an option in the money, by any amount, is sold.
 ///   Without a price for the underlying the venue cannot tell, warns, and sells nothing.
@@ -82,10 +82,14 @@ pub enum LongOptionExpiry {
 /// Whatever is not sold, because it was affordable or out of the money, or because the option or
 /// its underlying had no price, the depth ran out or the account could not pay the fee, goes on to
 /// expiry and settles under [`MockExecutionConfig::long_option_expiry`]. A cash-settled option is
-/// never sold: exercising it needs no money. Nor is a long instructed to lapse through
-/// [`SimulatedVenue::instruct_exercise`](crate::exchange::mock::SimulatedVenue::instruct_exercise),
-/// since lapsing needs no money. Under [`LongOptionExpiry::Lapse`] the check still sells, as
-/// that policy governs only what reaches expiry.
+/// never sold: exercising it needs no money.
+///
+/// An instruction not to exercise does not spare a long from the check: brokers sell an
+/// unaffordable long in the money whatever the holder instructed, so the venue judges it as if it
+/// would be exercised. A long instructed to lapse that is kept, being affordable, spends what the
+/// account has like any other kept long, and what its sale leaves unsold stays instructed. Under
+/// [`LongOptionExpiry::Lapse`] the check still sells too, as that policy governs only what reaches
+/// expiry.
 ///
 /// # Known limitations
 /// - **One anchor for every option.** A venue whose classes of option are sold out at different

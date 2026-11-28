@@ -13,7 +13,7 @@ use crate::{
     error::ExerciseRefusal,
     exchange::mock::venue::VenueRestoreError,
     exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity},
-    expiry::{ExpiryAnchor, ExpirySellOut, LapseDeadline},
+    expiry::{ExpiryAnchor, ExpirySellOut, LapseDeadline, SellOutAffordability},
 };
 use chrono::TimeZone as _;
 use rustrade_instrument::{
@@ -609,10 +609,11 @@ fn a_calendar_given_later_dates_the_window() {
     );
 }
 
-/// An instructed long the account cannot afford to exercise is not sold at the sell-out check,
-/// since a lapse needs no money: it lapses at expiry instead.
+/// An instruction not to exercise does not spare a long from the sell-out: an instructed long in
+/// the money that the account cannot afford to exercise is sold at the check, as brokers sell it
+/// whatever the holder instructed, and nothing is left to lapse.
 #[test]
-fn an_instructed_long_is_not_sold_out() {
+fn an_instructed_long_the_account_cannot_exercise_is_sold_out() {
     let mut venue = holding_calls("1", |config| {
         funds("10000", "0")(config);
         config.expiry_sell_out = Some(ExpirySellOut::new(ExpiryAnchor::BeforeExpiry(
@@ -622,28 +623,39 @@ fn an_instructed_long_is_not_sold_out() {
     instruct_lapse(&mut venue);
 
     let checked = venue.advance_time(time(90));
-    assert!(trades(&checked).is_empty(), "nothing sold: {checked:?}");
-    assert_lapsed(&venue.advance_time(expiry()), "1");
+    assert_eq!(
+        trades(&checked)
+            .iter()
+            .map(|trade| (trade.origin, trade.quantity))
+            .collect::<Vec<_>>(),
+        [(TradeOrigin::Liquidation, d("1"))]
+    );
+    assert_eq!(option_position(&venue), None);
+    assert!(trades(&venue.advance_time(expiry())).is_empty());
 }
 
-/// The same long uninstructed is sold at the check, so the instruction is what spares it.
+/// What a sale of an instructed long leaves unsold stays instructed, so it lapses at expiry.
 #[test]
-fn an_uninstructed_long_the_account_cannot_exercise_is_sold_out() {
-    let mut venue = holding_calls("1", |config| {
-        funds("10000", "0")(config);
-        config.expiry_sell_out = Some(ExpirySellOut::new(ExpiryAnchor::BeforeExpiry(
-            Duration::from_secs(10),
-        )));
+fn what_a_sell_out_leaves_of_an_instructed_long_lapses() {
+    // 15,000 less 300 of premium pays for one of the two exercises.
+    let mut venue = holding_calls("2", |config| {
+        funds("15000", "0")(config);
+        config.expiry_sell_out = Some(
+            ExpirySellOut::new(ExpiryAnchor::BeforeExpiry(Duration::from_secs(10)))
+                .with_affordability(SellOutAffordability::PerContract),
+        );
     });
+    instruct_lapse(&mut venue);
 
     let checked = venue.advance_time(time(90));
     assert_eq!(
         trades(&checked)
             .iter()
-            .map(|trade| trade.origin)
+            .map(|trade| (trade.origin, trade.quantity))
             .collect::<Vec<_>>(),
-        [TradeOrigin::Liquidation]
+        [(TradeOrigin::Liquidation, d("1"))]
     );
+    assert_lapsed(&venue.advance_time(expiry()), "1");
 }
 
 /// `venue`'s snapshot as JSON.

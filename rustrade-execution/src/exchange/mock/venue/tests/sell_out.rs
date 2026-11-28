@@ -16,6 +16,7 @@ use super::{
 use crate::{
     client::mock::{SessionCalendarConfig, SessionCloseOverrides},
     exchange::mock::venue::{ExpiryRule, ExpiryRuleUnplaceable, VenueRestoreError},
+    exercise::{ExerciseInstruction, ExerciseQuantity},
     expiry::{
         ExpiryAnchor, ExpiryAnchorError, ExpirySellOut, LongOptionExpiry, SellOutAffordability,
     },
@@ -685,6 +686,25 @@ fn a_long_sold_in_full_leaves_what_the_longs_share_to_the_next() {
             .get(&second)
             .is_some_and(NetPosition::is_long)
     );
+}
+
+/// A long instructed to lapse is judged as if it would be exercised, so one the free cash pays for
+/// is kept and spends what the longs share, and a later long left short is sold.
+#[test]
+fn a_kept_instructed_long_spends_what_the_longs_share() {
+    let (mut venue, second) = holding_two_calls("15000");
+    let lapse = ExerciseInstruction::Lapse {
+        contracts: ExerciseQuantity::WholePosition,
+    };
+    assert!(venue.instruct_exercise(&option_name(), lapse).is_ok());
+
+    // 15,000 less 300 of premium pays for the instructed long's exercise, not the second's too.
+    let events = venue.advance_time(check());
+
+    let sales = liquidations(&events);
+    assert_eq!(sales.len(), 1, "{events:?}");
+    assert_eq!(sales[0].instrument, second);
+    assert_eq!(option_position(&venue), Some(d("1")));
 }
 
 /// A budget spends its free balance first, and only a call draws on what would be lent.
