@@ -631,6 +631,8 @@ fn an_instructed_long_the_account_cannot_exercise_is_sold_out() {
         [(TradeOrigin::Liquidation, d("1"))]
     );
     assert_eq!(option_position(&venue), None);
+    // The flat position loses the instruction, so a long opened later is not instructed.
+    assert!(snapshot_json(&venue).get("lapse_instructed").is_none());
     assert!(trades(&venue.advance_time(expiry())).is_empty());
 }
 

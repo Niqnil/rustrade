@@ -88,8 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the underlying, and is still sold by an `ExpirySellOut` when it is in the money and the
   account cannot afford to exercise it, as brokers sell such a long whatever the holder
   instructed (judged as if exercised, so a kept instructed long spends the account's money like
-  any other). It takes whole positions only, holds
-  for whatever long the position is at expiry, is dropped when the position goes flat or short,
+  any other). It takes whole positions only, holds for whatever long the position is at expiry,
+  is dropped when the position goes flat or short (a sell-out of the whole position included),
   and is kept in the venue's snapshot (an additive field; format version unchanged). The new
   `MockExecutionConfig::lapse_deadline` (`LapseDeadline`, anchored as the other expiry-day rules
   are) refuses instructions from a set time before each option's close or expiry; by default
