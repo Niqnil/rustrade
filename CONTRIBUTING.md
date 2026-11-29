@@ -192,16 +192,21 @@ is a *missed* mutant: behaviour that no test pins.
 Only the mutated crate's own tests run against each mutant. A mutant in `rustrade-execution`
 that only a test in `rustrade` would catch is therefore reported as missed.
 
-CI's `cargo mutants` job runs it on the lines each PR changes. The job is informational, so
-it stays green when a mutant is missed. It is split into shards that each test a share of the
-mutants. Each shard's job summary lists the mutants it missed, and the first few are also
-annotated on their lines in the PR's diff (GitHub caps how many annotations a job shows). For
-each one, either:
+CI's `cargo mutants` job runs it on the lines each PR into `develop` changes. The job is
+informational, so it stays green when a mutant is missed. It is split into shards that each test a
+share of the mutants. Each shard's job summary lists the mutants it missed, and the first few are
+also annotated on their lines in the PR's diff (GitHub caps how many annotations a job shows). Its
+log ends with the same counts, also for a shard stopped before it tested all its mutants. For each
+missed mutant, either:
 
 - **add a test that fails on the mutant**, or
 - **explain in the PR why it is equivalent**: the change cannot alter anything observable, for
   example `<` against `<=` where the two operands can never be equal, or
 - **name the test in another crate that catches it**.
+
+The job does not run on the release PR (`develop` into `main`). Its diff is the whole release
+cycle, thousands of mutants, more than the shards can test in their time, and each of them was
+already tested on the PR into `develop` that brought it in.
 
 To run the same check locally, on your committed changes:
 
