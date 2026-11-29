@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`databento` 0.64.0 → 0.65.0** (`rustrade-data`, `databento` feature, #1102). It moves to DBN
+  0.74.0, which fixes reading a record shorter than its type requires: the decoder returns an
+  error where it could read past the record's end or panic. No change to this crate's API.
+
 ## [0.23.0] - 2026-11-29
 
 ### Added
