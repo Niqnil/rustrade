@@ -13318,6 +13318,14 @@ mod tests {
                 .collect()
         }
 
+        /// [`request_paths`], sorted. A read's listing lookups run concurrently, so the server
+        /// receives them in no set order: compare which were made, not when.
+        async fn sorted_request_paths(server: &MockServer) -> Vec<String> {
+            let mut paths = request_paths(server).await;
+            paths.sort_unstable();
+            paths
+        }
+
         /// The instrument and reason of an [`ApiError::InstrumentInvalid`], or what came instead.
         fn refused<T: std::fmt::Debug>(
             result: Result<T, UnindexedClientError>,
@@ -13366,13 +13374,13 @@ mod tests {
                 assert!(reason.contains("lists no asset"), "{reason}");
             }
             assert_eq!(
-                request_paths(&server).await,
+                sorted_request_paths(&server).await,
                 [
+                    "/v2/assets/NOPE",
+                    "/v2/assets/NOPE",
+                    "/v2/assets/NOPE",
+                    "/v2/assets/NOPE",
                     "/v2/assets/SPY",
-                    "/v2/assets/NOPE",
-                    "/v2/assets/NOPE",
-                    "/v2/assets/NOPE",
-                    "/v2/assets/NOPE"
                 ],
                 "SPY is looked up once; NOPE, upper-cased, on every read; nothing else is read"
             );
@@ -13581,7 +13589,7 @@ mod tests {
             assert!(client.fetch_open_orders(&requested).await.is_ok());
             assert!(clone.fetch_open_orders(&requested).await.is_ok());
 
-            let lookups: Vec<_> = request_paths(&server)
+            let lookups: Vec<_> = sorted_request_paths(&server)
                 .await
                 .into_iter()
                 .filter(|path| path != "/v2/orders")
@@ -13590,8 +13598,8 @@ mod tests {
                 lookups,
                 [
                     "/v2/assets/AAPL",
-                    "/v2/options/contracts/AAPL250620C00100000",
                     "/v2/assets/BTC%2FUSD",
+                    "/v2/options/contracts/AAPL250620C00100000",
                 ]
             );
         }
