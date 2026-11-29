@@ -26,7 +26,7 @@ use ibapi::{
     subscriptions::SubscriptionItem,
 };
 use rust_decimal::Decimal;
-use rustrade_instrument::instrument::name::InstrumentNameExchange;
+use rustrade_instrument::{ibkr::codes, instrument::name::InstrumentNameExchange};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -46,18 +46,6 @@ pub const DEFAULT_SHORTABILITY_TIMEOUT: Duration = Duration::from_secs(10);
 /// scale from, the grace is a small margin for a tick 89 that trails tick 46 rather than a
 /// measured bound.
 const SHORTABLE_SHARES_GRACE: Duration = Duration::from_secs(2);
-
-/// IB's error code for a request that would exceed the account's market data lines ("Max number
-/// of tickers has been reached"). The lines are a cap on concurrent subscriptions, shared by every
-/// TWS session and API client on the account, and one frees only when a subscription is
-/// cancelled: this is not IB's rate limit, which is code 100.
-const MAX_TICKERS_CODE: i32 = 101;
-
-/// IB's notices that the account may not have the stock's market data, after which no tick comes:
-/// 354 (not subscribed), 10089 (the subscription does not extend to the API) and 10168 (not
-/// subscribed, and delayed data is not enabled). They end the read at once rather than waiting
-/// out the timeout. 10167, delayed data shown in place of live, is not one: the ticks follow it.
-const NO_MARKET_DATA_CODES: [i32; 3] = [354, 10089, 10168];
 
 impl ShortabilityClient for IbkrClient {
     /// Reads IB's shortability ticks with a streaming market data request for generic tick 236,
@@ -83,8 +71,9 @@ impl ShortabilityClient for IbkrClient {
     /// can send no tick 89 at all for one it has few or none of, which then comes back with
     /// `available` unknown. While it runs it holds one of the account's market data lines, and it
     /// is cancelled when the read ends. Calls made at once each hold their own line, so checking
-    /// many stocks together can fill the account's lines. The read runs on a blocking thread, so dropping the
-    /// returned future does not end it early: it runs to its end, holding the line until then.
+    /// many stocks together can fill the account's lines. The read runs on a blocking thread, so
+    /// dropping the returned future does not end it early: it runs to its end, holding the line
+    /// until then.
     ///
     /// The request asks for IB's delayed market data, which IB serves only where the account has
     /// no live subscription for the stock, so an account without one still gets the ticks. IB
@@ -96,8 +85,9 @@ impl ShortabilityClient for IbkrClient {
     ///   for one that is not a stock, as only a stock is sold short by borrowing it.
     /// - [`ConnectivityError::Timeout`] if neither tick arrives in time, or
     ///   [`ApiError::RequestRejected`] when IB sent notices instead. The message carries IB's
-    ///   notices. A notice that the account may not have the stock's market data, live or
-    ///   delayed, ends the read at once.
+    ///   notices. A notice that IB will send the account no market data for the stock, live or
+    ///   delayed, ends the read at once: it is not subscribed, or, on a paper account, the same
+    ///   user's live session elsewhere has precedence.
     /// - [`ApiError::CapacityExceeded`] if every one of the account's market data lines is in use,
     ///   by this client, another API client or TWS. Waiting does not free one; cancelling a
     ///   subscription does.
@@ -158,7 +148,7 @@ fn instrument_invalid(instrument: &InstrumentNameExchange, reason: &str) -> Unin
 /// What an `ibapi` error answering the shortability request means for the caller.
 fn request_error(instrument: &InstrumentNameExchange, e: ibapi::Error) -> UnindexedClientError {
     match e {
-        ibapi::Error::Notice(notice) if notice.code == MAX_TICKERS_CODE => {
+        ibapi::Error::Notice(notice) if notice.code == codes::MAX_TICKERS => {
             UnindexedClientError::Api(ApiError::CapacityExceeded(format!(
                 "{instrument}: {} {}",
                 notice.code, notice.message
@@ -251,8 +241,8 @@ impl ShortabilityTicks {
 /// when the request ends. A streaming request ends only on an error, which comes first, or on the
 /// connection dropping, which the caller checks.
 ///
-/// A notice that the account may not have the stock's market data ends the read with the notices
-/// gathered so far.
+/// A notice that IB will send the account no market data for the stock (it is not subscribed,
+/// or a competing live session has precedence) ends the read with the notices gathered so far.
 ///
 /// # Errors
 /// The error IB or `ibapi` ended the request with, or IB's notice that the account has no market
@@ -277,11 +267,11 @@ fn read_shortability_ticks(
                     deadline = deadline.min(Instant::now() + grace);
                 }
             }
-            Some(Ok(SubscriptionItem::Notice(notice))) if notice.code == MAX_TICKERS_CODE => {
+            Some(Ok(SubscriptionItem::Notice(notice))) if notice.code == codes::MAX_TICKERS => {
                 return Err(ibapi::Error::Notice(notice));
             }
             Some(Ok(SubscriptionItem::Notice(notice)))
-                if NO_MARKET_DATA_CODES.contains(&notice.code) =>
+                if codes::MARKET_DATA_NOT_AVAILABLE_CODES.contains(&notice.code) =>
             {
                 debug!(%notice, "IBKR shortability request has no market data");
                 ticks.notices.push(notice);
@@ -535,26 +525,38 @@ mod tests {
 
     #[test]
     fn nothing_but_notices_is_a_rejection_naming_them() {
-        let started = Instant::now();
-        let ticks = read_shortability_ticks(
-            Duration::from_secs(5),
-            SHORTABLE_SHARES_GRACE,
-            subscription(vec![Ok(SubscriptionItem::Notice(notice(
+        for (code, text) in [
+            (354, "Requested market data is not subscribed."),
+            (
                 10089,
                 "Requested market data requires additional subscription for API.",
-            )))]),
-        )
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "a no-data notice should end the read"
-        );
-        let error = ticks.into_shortability(&instrument(), true).unwrap_err();
-        let UnindexedClientError::Api(ApiError::RequestRejected(message)) = error else {
-            panic!("expected RequestRejected, got {error:?}");
-        };
-        assert!(message.starts_with("AAPL: "), "{message}");
-        assert!(message.contains("10089 Requested market data"), "{message}");
+            ),
+            (
+                10168,
+                "Requested market data is not subscribed. Delayed market data is not enabled.",
+            ),
+            (10197, "No market data during competing live session"),
+        ] {
+            let started = Instant::now();
+            let ticks = read_shortability_ticks(
+                Duration::from_secs(5),
+                SHORTABLE_SHARES_GRACE,
+                subscription(vec![Ok(SubscriptionItem::Notice(notice(code, text)))]),
+            )
+            .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "a no-data notice should end the read ({code})"
+            );
+            let error = ticks.into_shortability(&instrument(), true).unwrap_err();
+            let UnindexedClientError::Api(ApiError::RequestRejected(message)) = error else {
+                panic!("expected RequestRejected, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                format!("AAPL: IB sent no shortability, only: {code} {text}")
+            );
+        }
     }
 
     #[test]

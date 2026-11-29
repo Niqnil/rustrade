@@ -30,14 +30,29 @@
 // field declarations. Remove once rust-lang/rust-clippy#17525 is fixed in a stable release.
 #![allow(clippy::redundant_field_names)]
 
-//! # Barter-Data
-//! A high-performance WebSocket integration library for streaming public market data from leading cryptocurrency
-//! exchanges - batteries included. It is:
-//! * **Easy**: Barter-Data's simple [`StreamBuilder`](streams::builder::StreamBuilder) and [`DynamicStreams`](streams::builder::dynamic::DynamicStreams) interface allows for easy & quick setup (see example below and /examples!).
-//! * **Normalised**: Barter-Data's unified interface for consuming public WebSocket data means every Exchange returns a normalised data model.
-//! * **Real-Time**: Barter-Data utilises real-time WebSocket integrations enabling the consumption of normalised tick-by-tick data.
-
-//! * **Extensible**: Barter-Data is highly extensible, and therefore easy to contribute to with coding new integrations!
+//! # rustrade-data
+//! Market data from exchanges and data providers, normalised into one set of types.
+//!
+//! * **Normalised**: every exchange's messages become the same data models (public trades, quotes,
+//!   order books, candles, liquidations), each wrapped in a [`MarketEvent`].
+//! * **Live**: public WebSocket streams of tick-by-tick data, set up with
+//!   [`StreamBuilder`](streams::builder::StreamBuilder) or
+//!   [`DynamicStreams`](streams::builder::dynamic::DynamicStreams) (see the example below and
+//!   the crate's examples directory).
+//! * **Historical**: some data providers also serve history, for backtests.
+//! * **Extensible**: a new exchange implements [`Connector`] for the [`SubscriptionKind`]s it
+//!   supports.
+//!
+//! ## Exchanges and data providers
+//! Binance, Bitfinex, BitMEX, Bybit, Coinbase, Gate.io, Kraken and OKX are always available. The
+//! other exchanges and the data providers are each behind a Cargo feature, none enabled by
+//! default: `alpaca`, `alpha-vantage`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet`
+//! adds Parquet export decoding), `massive`, `sec-edgar` and `thetadata`.
+//!
+//! Some data providers' terms forbid redistributing the data they serve, whatever this crate's
+//! own licence says: Databento, London Strategic Edge, Massive and ThetaData among them, and Alpha
+//! Vantage's free terms are non-commercial. Their module docs give the terms; check any other
+//! provider's own terms before passing its data on.
 //!
 //! ## User API
 //! - [`StreamBuilder`](streams::builder::StreamBuilder) for initialising [`MarketStream`]s of specific data kinds.
@@ -49,7 +64,7 @@
 //!   subscriber shares one connection among its clones (see [`Subscriber::Transport`]).
 //!
 //! ## Examples
-//! For a comprehensive collection of examples, see the /examples directory.
+//! See the [examples](https://github.com/Niqnil/rustrade/tree/main/rustrade-data/examples).
 //!
 //! ### Multi Exchange Public Trades
 //! ```rust,no_run
@@ -154,6 +169,10 @@ use {hex as _, sha2 as _, tempfile as _};
 #[cfg(test)]
 use tokio_tungstenite as _;
 
+#[cfg(test)]
+#[allow(clippy::expect_used)] // Test-only helpers: a failed local setup should panic the test.
+pub(crate) mod test_support;
+
 use crate::{
     error::DataError,
     event::MarketEvent,
@@ -179,17 +198,24 @@ use std::{collections::VecDeque, future::Future};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
-/// All [`Error`](std::error::Error)s generated in Barter-Data.
+/// All [`Error`](std::error::Error)s this crate generates.
 pub mod error;
 
 /// Defines the generic [`MarketEvent<T>`](MarketEvent) used in every [`MarketStream`].
 pub mod event;
 
+// No `///` here: the file carries its own `//!` documentation, and supplying both makes rustdoc
+// resolve the file's inner links in this module's scope rather than the child's.
+pub mod earnings;
+
+// No `///` here, for the same reason as `earnings`.
+pub mod dividends;
+
 /// [`Connector`] implementations for each exchange.
 pub mod exchange;
 
 /// High-level API types used for building [`MarketStream`]s from collections
-/// of Barter [`Subscription`]s.
+/// of [`Subscription`]s.
 pub mod streams;
 
 /// [`Subscriber`], [`SubscriptionMapper`](subscriber::mapper::SubscriptionMapper) and
@@ -200,7 +226,7 @@ pub mod streams;
 pub mod subscriber;
 
 /// Types that communicate the type of each [`MarketStream`] to initialise, and what normalised
-/// Barter output type the exchange will be transformed into.
+/// output type the exchange will be transformed into.
 pub mod subscription;
 
 /// [`InstrumentData`] trait for instrument describing data.
@@ -211,7 +237,7 @@ pub mod instrument;
 pub mod books;
 
 /// Generic [`ExchangeTransformer`] implementations used by [`MarketStream`]s to translate exchange
-/// specific types to normalised Barter types.
+/// specific types to normalised types.
 ///
 /// A standard [`StatelessTransformer`](transformer::stateless::StatelessTransformer) implementation
 /// that works for most `Exchange`-`SubscriptionKind` combinations is included.
@@ -245,6 +271,14 @@ where
     Instrument: InstrumentData,
     Kind: SubscriptionKind,
 {
+    /// Connect, subscribe to `subscriptions` and fetch any initial snapshots, returning the stream.
+    ///
+    /// # Cancellation
+    /// [`init_market_stream`](streams::consumer::init_market_stream) drops the returned future
+    /// where it waits once the stream's
+    /// [`init_timeout`](streams::consumer::MarketStreamOptions::init_timeout) passes. An
+    /// implementation must allow that at any `.await`: hold what it opens in the future itself, so
+    /// that dropping it closes the connection, and spawn no task until nothing after it can fail.
     fn init<SnapFetcher>(
         subscriber: &Exchange::Subscriber,
         subscriptions: &[Subscription<Exchange, Instrument, Kind>],
@@ -262,6 +296,13 @@ where
 /// See examples such as Binance OrderBooksL2: <br>
 /// - [`BinanceSpotOrderBooksL2SnapshotFetcher`](exchange::binance::spot::l2::BinanceSpotOrderBooksL2SnapshotFetcher)
 /// - [`BinanceFuturesUsdOrderBooksL2SnapshotFetcher`](exchange::binance::futures::l2::BinanceFuturesUsdOrderBooksL2SnapshotFetcher)
+///
+/// # Bounds and cancellation
+/// Fetching runs inside a stream initialisation attempt, so a fetch that never completes stalls the
+/// attempt until the stream's
+/// [`init_timeout`](streams::consumer::MarketStreamOptions::init_timeout) abandons it. Bound each
+/// request (as the Binance fetchers do) so that a slow venue reports its own error first. The
+/// returned future may be dropped at any `.await`.
 pub trait SnapshotFetcher<Exchange, Kind> {
     fn fetch_snapshots<Instrument>(
         subscriptions: &[Subscription<Exchange, Instrument, Kind>],
@@ -306,11 +347,20 @@ where
         // Fetch any required initial MarketEvent snapshots
         let initial_snapshots = SnapFetcher::fetch_snapshots(subscriptions).await?;
 
+        // Messages the Transformer sends to the exchange (eg/ custom pongs). Queued until the task
+        // distributing them is spawned below.
+        let (ws_sink_tx, ws_sink_rx) = mpsc::unbounded_channel();
+
+        // Initialise Transformer associated with this Exchange and SubscriptionKind. Before any task
+        // is spawned, so an initialisation that fails or is abandoned leaves none running: the
+        // ping task would otherwise keep the channel, and with it the distributing task, alive.
+        let mut transformer =
+            Transformer::init(instrument_map, &initial_snapshots, ws_sink_tx.clone()).await?;
+
         // Split WebSocket into WsStream & WsSink components
         let (ws_sink, ws_stream) = websocket.split();
 
-        // Spawn task to distribute Transformer messages (eg/ custom pongs) to the exchange
-        let (ws_sink_tx, ws_sink_rx) = mpsc::unbounded_channel();
+        // Spawn task to distribute Transformer messages to the exchange
         tokio::spawn(distribute_messages_to_exchange(
             Exchange::ID,
             ws_sink,
@@ -321,14 +371,10 @@ where
         if let Some(ping_interval) = Exchange::ping_interval() {
             tokio::spawn(schedule_pings_to_exchange(
                 Exchange::ID,
-                ws_sink_tx.clone(),
+                ws_sink_tx,
                 ping_interval,
             ));
         }
-
-        // Initialise Transformer associated with this Exchange and SubscriptionKind
-        let mut transformer =
-            Transformer::init(instrument_map, &initial_snapshots, ws_sink_tx).await?;
 
         // Process any buffered active subscription events received during Subscription validation
         let mut processed = process_buffered_events::<Parser, Transformer>(

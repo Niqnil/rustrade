@@ -8,7 +8,7 @@ use rustrade_execution::{
 };
 use rustrade_instrument::{
     Side,
-    asset::{AssetIndex, name::AssetNameInternal},
+    asset::{AssetIndex, SameAsset, name::AssetNameInternal},
     corporate_action::SplitRatio,
     instrument::{InstrumentIndex, name::InstrumentNameInternal},
 };
@@ -42,25 +42,12 @@ pub enum OmsMode {
     Hedging,
 }
 
-/// Rounding policy applied to a [`Position`]'s share quantity when a stock split or reverse
-/// split produces a fractional resulting share count.
-///
-/// This is **broker policy, not arithmetic** — different brokers round differently — so there
-/// is intentionally **no `Default`**. The caller must choose explicitly.
-///
-/// `#[non_exhaustive]`: a future broker rounding mode (e.g. net-then-round across lots) can be
-/// added without breaking downstream exhaustive matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[non_exhaustive]
-pub enum SplitRoundingPolicy {
-    /// Whole-share brokers: floor `quantity_abs` to an integer share count. The disposed
-    /// fraction becomes cash-in-lieu, reported via [`SplitResult::remainder`] for the caller
-    /// to reconcile against the broker's CIL payment.
-    Floor,
-    /// Fractional-share brokers (e.g. Alpaca): keep the exact fractional share count. No
-    /// cash-in-lieu — [`SplitResult::remainder`] is always `0`.
-    Fractional,
-}
+/// How a broker rounds a share count a split leaves fractional. Defined in
+/// [`rustrade_instrument::corporate_action`] so a simulated venue applies the same policy as the
+/// engine; re-exported here, where the engine applies it. Under
+/// [`Floor`](SplitRoundingPolicy::Floor), the disposed fraction of a [`Position`] is reported via
+/// [`SplitResult::remainder`] for the caller to reconcile against the broker's cash in lieu.
+pub use rustrade_instrument::corporate_action::SplitRoundingPolicy;
 
 /// Outcome of [`Position::apply_split`].
 ///
@@ -1320,7 +1307,7 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
         time_exchange: DateTime<Utc>,
     ) -> CarryUpdate
     where
-        AssetKey: PartialEq + Debug,
+        AssetKey: SameAsset + Debug,
     {
         let held = match &slot {
             CarrySlot::Quote => self.carry,
@@ -1329,7 +1316,7 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
                 .carry_assets
                 .other
                 .iter()
-                .find_map(|(held_asset, held)| (held_asset == asset).then_some(*held))
+                .find_map(|(held_asset, held)| held_asset.is_same_asset(asset).then_some(*held))
                 .unwrap_or(Decimal::ZERO),
         };
         let Some(sum) = held.checked_add(amount) else {
@@ -1349,7 +1336,7 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
                     .carry_assets
                     .other
                     .iter_mut()
-                    .find(|(held_asset, _)| *held_asset == asset)
+                    .find(|(held_asset, _)| held_asset.is_same_asset(&asset))
                 {
                     Some((_, held)) => *held = sum,
                     None => self.carry_assets.other.push((asset, sum)),
@@ -1697,19 +1684,16 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
         // `ratio` is a `SplitRatio` (`> 0` by construction), so no runtime sign check is needed.
         let ratio = ratio.get();
 
-        // Scaled (unfloored) quantity on the new share scale.
+        // Scaled (unrounded) quantity on the new share scale.
         let scaled_quantity = self
             .quantity_abs
             .checked_mul(ratio)
             .ok_or(SplitError::Overflow)?;
-        let quantity_abs = match policy {
-            SplitRoundingPolicy::Floor => scaled_quantity.floor(),
-            SplitRoundingPolicy::Fractional => scaled_quantity,
-        };
+        let quantity_abs = policy.round_shares(scaled_quantity);
 
-        // Post-split fractional shares disposed, in POST-split units (scaled minus floored).
-        // `scaled_quantity >= quantity_abs` (floor never increases it; equal under `Fractional`),
-        // so this subtraction is a value in `[0, 1)` and cannot overflow.
+        // Post-split fractional shares disposed, in POST-split units (scaled minus rounded).
+        // `round_shares` rounds toward zero, so `scaled_quantity >= quantity_abs` (equal under
+        // `Fractional`), and this subtraction is a value in `[0, 1)` and cannot overflow.
         let remainder = scaled_quantity - quantity_abs;
 
         // Notional-preserving per-share basis: old_avg / ratio, independent of rounding.
@@ -3350,6 +3334,45 @@ mod tests {
             serde_json::from_value(value).unwrap();
         assert!(loaded.carry_assets.is_empty());
         assert_eq!(loaded.price_exit, None);
+    }
+
+    /// On unindexed keys a third asset spelled in another ASCII case (`BNB` and `bnb`) is one
+    /// asset, so its flows add up in one slot.
+    #[test]
+    fn test_apply_carry_adds_a_third_asset_in_any_ascii_case_to_one_slot() {
+        use rustrade_instrument::asset::name::AssetNameExchange;
+
+        let base_time = DateTime::<Utc>::MIN_UTC;
+        let opening = trade(base_time, Side::Buy, 100.0, 2.0, 0.0);
+        let opening = Trade::new(
+            opening.id,
+            opening.order_id,
+            opening.instrument,
+            opening.strategy,
+            opening.time_exchange,
+            opening.side,
+            opening.price,
+            opening.quantity,
+            None,
+            AssetFees::new(AssetNameExchange::new("usdt"), Decimal::ZERO, None),
+        );
+        let mut position = Position::from(&opening);
+
+        for (asset, amount, day) in [("BNB", dec!(-1), 1), ("bnb", dec!(-2), 2)] {
+            assert_eq!(
+                position.apply_carry(
+                    CarrySlot::Other(AssetNameExchange::new(asset)),
+                    amount,
+                    time_plus_days(base_time, day)
+                ),
+                CarryUpdate::Applied,
+                "{asset}"
+            );
+        }
+        assert_eq!(
+            position.carry_assets.other,
+            vec![(AssetNameExchange::new("BNB"), dec!(-3))]
+        );
     }
 
     #[test]

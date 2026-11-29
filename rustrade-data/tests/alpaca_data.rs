@@ -4,7 +4,7 @@
 //!
 //! # Status
 //!
-//! **Tested locally, CI planned (paper trading allowed by Alpaca):**
+//! **Run on CI with paper keys, by the Alpaca workflows:**
 //! - Crypto streaming: trades and quotes (24/7, free)
 //! - IEX equity streaming: trades and quotes (market hours, free)
 //!
@@ -19,6 +19,8 @@
 //! 2. Environment variables set (see .env.template):
 //!    - ALPACA_API_KEY: API key
 //!    - ALPACA_SECRET_KEY: Secret key
+//!    - ALPACA_PAPER: `true` for paper keys. Absent means live, as in `AlpacaRestClient::from_env`,
+//!      so the option tests and the market-hours clock check refuse paper keys without it.
 //!
 //! # Running
 //!
@@ -35,10 +37,11 @@
 //!
 //! # Market Hours Note
 //!
-//! US equity market hours are 9:30 AM - 4:00 PM ET (9:30 PM - 4:00 AM SGT next day).
-//! The IEX feed only provides trade data during market hours. Tests that wait for
-//! trade events (`test_iex_*_receives_data`) may timeout outside market hours.
-//! Connection and subscription tests work anytime.
+//! US equity market hours are 9:30 AM - 4:00 PM ET. The IEX and SIP feeds carry trades and
+//! quotes only while the market trades, so the tests that wait for them
+//! (`test_iex_*_receives_data`, `test_sip_*_receives_data`) read Alpaca's clock first and fail at
+//! once, with the clock in the message, when the US regular session is closed. Connection and
+//! subscription tests work anytime.
 //!
 //! Crypto streams (BTC/USD, etc.) are available 24/7 and are the primary validation.
 //!
@@ -47,6 +50,15 @@
 //!   exceeded". Clones of one `AlpacaSubscriber` share that connection, but each test builds its
 //!   own subscriber, so running them in parallel fails every connection but the one that wins the
 //!   race.
+//!
+//! # Logs carry no market data
+//!
+//! CI runs these tests and its logs are public, and Alpaca's market data is not ours to publish.
+//! The tests never log the values of what they receive (prices, sizes, Greeks), in a log line or a
+//! failure message: a received event is logged as what it is (`log_received`: exchange, instrument
+//! and exchange time), and snapshots only by their counts. One exception is the library's own: a
+//! frame it cannot read is reported with the frame, as an excerpt in its warning or in full in the
+//! stream error these tests log, so that the failure is observable.
 
 #![cfg(feature = "alpaca")]
 // Test code: unwrap/expect panics are the correct failure mode for test assertions
@@ -55,14 +67,19 @@
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
 use rustrade_data::{
+    event::MarketEvent,
     exchange::alpaca::{AlpacaCrypto, AlpacaIex, AlpacaSip, AlpacaSubscriber},
     streams::{
         Streams,
         reconnect::{Event, stream::ReconnectingStream},
     },
-    subscription::{quote::Quotes, trade::PublicTrades},
+    subscription::{
+        price_band::PriceBands, quote::Quotes, trade::PublicTrades, trading_status::TradingStatuses,
+    },
 };
-use rustrade_instrument::instrument::market_data::kind::MarketDataInstrumentKind;
+use rustrade_instrument::instrument::market_data::{
+    MarketDataInstrument, kind::MarketDataInstrumentKind,
+};
 use serial_test::serial;
 use std::{collections::BTreeSet, time::Duration};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -75,6 +92,52 @@ fn init_logging() {
                 .from_env_lossy(),
         )
         .try_init();
+}
+
+/// Log that `event` arrived: its exchange, instrument and exchange time, never its values.
+///
+/// See the module documentation, "Logs carry no market data".
+fn log_received<T>(what: &str, event: &MarketEvent<MarketDataInstrument, T>) {
+    tracing::info!(
+        exchange = %event.exchange,
+        instrument = %event.instrument,
+        time_exchange = %event.time_exchange,
+        "Received {what}"
+    );
+}
+
+/// Panic unless Alpaca's clock says the US regular session is open.
+///
+/// Called before a test opens an equity feed, so a run outside the session fails at once instead
+/// of waiting out its timeout while it holds the feed's one connection. Reads the paper host when
+/// `ALPACA_PAPER` is `true` and the live host otherwise, as `AlpacaRestClient::from_env` does.
+async fn require_regular_session() {
+    let api_key = std::env::var("ALPACA_API_KEY").expect("ALPACA_API_KEY env var required");
+    let secret_key =
+        std::env::var("ALPACA_SECRET_KEY").expect("ALPACA_SECRET_KEY env var required");
+    let paper = std::env::var("ALPACA_PAPER").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+    let host = if paper {
+        "https://paper-api.alpaca.markets"
+    } else {
+        "https://api.alpaca.markets"
+    };
+    let clock: serde_json::Value = reqwest::Client::new()
+        .get(format!("{host}/v2/clock"))
+        .header("APCA-API-KEY-ID", api_key)
+        .header("APCA-API-SECRET-KEY", secret_key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .expect("Alpaca's clock is readable")
+        .json()
+        .await
+        .expect("Alpaca's clock is JSON");
+    assert_eq!(
+        clock["is_open"],
+        serde_json::Value::Bool(true),
+        "this test needs the US regular session open; Alpaca's clock: {clock}"
+    );
 }
 
 // ============================================================================
@@ -167,7 +230,7 @@ async fn test_crypto_trade_stream_validates_delivered_trades() {
             ),
             Ok(Some(Event::Item(trade))) => {
                 trades += 1;
-                tracing::info!(?trade, "Received crypto trade");
+                log_received("crypto trade", &trade);
                 assert_eq!(
                     trade.instrument.base.as_ref(),
                     "btc",
@@ -254,7 +317,7 @@ async fn test_crypto_quote_stream_receives_data() {
             Err(_) => continue,
             Ok(None) => panic!("Stream ended without data (non-quote events={non_quote_events})"),
             Ok(Some(Event::Item(quote))) => {
-                tracing::info!(?quote, "Received crypto quote");
+                log_received("crypto quote", &quote);
                 assert!(quote.kind.bid_price > Decimal::ZERO, "Invalid bid price");
                 assert!(quote.kind.ask_price > Decimal::ZERO, "Invalid ask price");
                 assert!(
@@ -455,6 +518,7 @@ async fn test_crypto_trades_and_quotes_share_one_connection() {
 
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_iex_trade_stream_connection() {
     init_logging();
 
@@ -482,6 +546,7 @@ async fn test_iex_trade_stream_connection() {
 
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_iex_quote_stream_connection() {
     init_logging();
 
@@ -509,6 +574,7 @@ async fn test_iex_quote_stream_connection() {
 
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_iex_multiple_symbols_subscription() {
     init_logging();
 
@@ -545,12 +611,14 @@ async fn test_iex_multiple_symbols_subscription() {
 
 /// Test receiving trade data from IEX.
 ///
-/// NOTE: This test may timeout outside US market hours (9:30 AM - 4:00 PM ET).
-/// The IEX feed only provides trade data during market hours.
+/// Needs the US regular session open, and fails at once when it is closed: the IEX feed carries
+/// trades only while the market trades.
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_iex_trade_stream_receives_data() {
     init_logging();
+    require_regular_session().await;
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
@@ -571,7 +639,7 @@ async fn test_iex_trade_stream_receives_data() {
         .select_all()
         .with_error_handler(|e| tracing::warn!(?e, "Stream error"));
 
-    tracing::info!("Waiting for IEX trade data (may timeout outside market hours)...");
+    tracing::info!("Waiting for IEX trade data...");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 
@@ -580,7 +648,7 @@ async fn test_iex_trade_stream_receives_data() {
 
         match timeout {
             Ok(Some(Event::Item(trade))) => {
-                tracing::info!(?trade, "Received IEX trade");
+                log_received("IEX trade", &trade);
                 assert!(trade.kind.price > Decimal::ZERO, "Invalid trade price");
                 assert!(trade.kind.amount > Decimal::ZERO, "Invalid trade amount");
                 return;
@@ -588,25 +656,24 @@ async fn test_iex_trade_stream_receives_data() {
             Ok(Some(_)) => continue,
             Ok(None) => panic!("Stream ended unexpectedly"),
             Err(_) => {
-                tracing::warn!("Timeout waiting for IEX data - may be outside market hours");
+                tracing::warn!("No IEX trade within 30 s; waiting on");
                 continue;
             }
         }
     }
 
-    panic!(
-        "No IEX trade events received within timeout. \
-         If outside US market hours (9:30 AM - 4:00 PM ET), this is expected."
-    );
+    panic!("No IEX trade events received within 60 s, with the US regular session open");
 }
 
 /// Test receiving quote data from IEX.
 ///
-/// NOTE: This test may timeout outside US market hours.
+/// Needs the US regular session open, and fails at once when it is closed.
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_iex_quote_stream_receives_data() {
     init_logging();
+    require_regular_session().await;
 
     let streams = Streams::<Quotes>::builder()
         .subscribe(
@@ -627,7 +694,7 @@ async fn test_iex_quote_stream_receives_data() {
         .select_all()
         .with_error_handler(|e| tracing::warn!(?e, "Stream error"));
 
-    tracing::info!("Waiting for IEX quote data (may timeout outside market hours)...");
+    tracing::info!("Waiting for IEX quote data...");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 
@@ -636,7 +703,7 @@ async fn test_iex_quote_stream_receives_data() {
 
         match timeout {
             Ok(Some(Event::Item(quote))) => {
-                tracing::info!(?quote, "Received IEX quote");
+                log_received("IEX quote", &quote);
                 assert!(quote.kind.bid_price > Decimal::ZERO, "Invalid bid price");
                 assert!(quote.kind.ask_price > Decimal::ZERO, "Invalid ask price");
                 return;
@@ -644,15 +711,148 @@ async fn test_iex_quote_stream_receives_data() {
             Ok(Some(_)) => continue,
             Ok(None) => panic!("Stream ended unexpectedly"),
             Err(_) => {
-                tracing::warn!("Timeout waiting for IEX quote - may be outside market hours");
+                tracing::warn!("No IEX quote within 30 s; waiting on");
                 continue;
             }
         }
     }
 
-    panic!(
-        "No IEX quote events received within timeout. \
-         If outside US market hours (9:30 AM - 4:00 PM ET), this is expected."
+    panic!("No IEX quote events received within 60 s, with the US regular session open");
+}
+
+/// The IEX feed confirms a subscription to trading status and price bands, on one connection.
+///
+/// Works at any time: Alpaca confirms the subscription whether or not anything is published.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_iex_trading_status_and_price_band_subscription() {
+    init_logging();
+    let subscriber = AlpacaSubscriber::from_env().unwrap();
+
+    let statuses = Streams::<TradingStatuses>::builder()
+        .subscribe(
+            subscriber.clone(),
+            [
+                (
+                    AlpacaIex::default(),
+                    "spy",
+                    "usd",
+                    MarketDataInstrumentKind::Spot,
+                    TradingStatuses,
+                ),
+                (
+                    AlpacaIex::default(),
+                    "aapl",
+                    "usd",
+                    MarketDataInstrumentKind::Spot,
+                    TradingStatuses,
+                ),
+            ],
+        )
+        .init()
+        .await;
+    let bands = Streams::<PriceBands>::builder()
+        .subscribe(
+            subscriber,
+            [
+                (
+                    AlpacaIex::default(),
+                    "spy",
+                    "usd",
+                    MarketDataInstrumentKind::Spot,
+                    PriceBands,
+                ),
+                (
+                    AlpacaIex::default(),
+                    "aapl",
+                    "usd",
+                    MarketDataInstrumentKind::Spot,
+                    PriceBands,
+                ),
+            ],
+        )
+        .init()
+        .await;
+
+    assert!(
+        statuses.is_ok(),
+        "IEX trading status subscribe failed: {:?}",
+        statuses.err()
+    );
+    assert!(
+        bands.is_ok(),
+        "IEX price band subscribe failed: {:?}",
+        bands.err()
+    );
+}
+
+/// The IEX feed delivers Limit Up-Limit Down bands, and each decodes to a band with a limit.
+///
+/// Needs the US regular session, and is best started at the open, when the venue publishes every
+/// symbol's opening band. Later in the day a band is published only when the reference price
+/// moves enough, so a quiet symbol can stay silent for the whole wait: a failure then means no
+/// band arrived, not that the feed carries none.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_iex_price_bands_receive_data() {
+    init_logging();
+    require_regular_session().await;
+
+    let symbols = ["spy", "qqq", "aapl", "tsla", "nvda", "amd", "amzn", "meta"];
+    let streams = Streams::<PriceBands>::builder()
+        .subscribe(
+            AlpacaSubscriber::from_env().unwrap(),
+            symbols.map(|symbol| {
+                (
+                    AlpacaIex::default(),
+                    symbol,
+                    "usd",
+                    MarketDataInstrumentKind::Spot,
+                    PriceBands,
+                )
+            }),
+        )
+        .init()
+        .await
+        .expect("Failed to init IEX price band stream");
+
+    let mut stream = streams
+        .select_all()
+        .with_error_handler(|e| tracing::warn!(?e, "Stream error"));
+
+    // A band with neither limit is valid (no band in effect, such as while bands are suspended),
+    // so one is logged and the wait goes on for one with a limit.
+    let wait = Duration::from_secs(600);
+    let band = tokio::time::timeout(wait, async {
+        loop {
+            match stream.next().await {
+                Some(Event::Item(band))
+                    if band.kind.upper.is_some() || band.kind.lower.is_some() =>
+                {
+                    return band;
+                }
+                Some(Event::Item(band)) => log_received("IEX price band with no limit", &band),
+                Some(Event::Reconnecting(_)) => continue,
+                None => panic!("Stream ended unexpectedly"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "No IEX price band with a limit for {symbols:?} within {wait:?}, with the US regular \
+             session open"
+        )
+    });
+
+    log_received("IEX price band", &band);
+    assert!(
+        band.kind.venue_code.is_some(),
+        "a band without its venue code: {} at {}",
+        band.instrument,
+        band.time_exchange
     );
 }
 
@@ -665,6 +865,7 @@ async fn test_iex_quote_stream_receives_data() {
 /// NOTE: Requires SIP subscription. Will fail with auth error without subscription.
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_sip_trade_stream_connection() {
     init_logging();
 
@@ -695,6 +896,7 @@ async fn test_sip_trade_stream_connection() {
 /// NOTE: Requires SIP subscription.
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_sip_quote_stream_connection() {
     init_logging();
 
@@ -722,11 +924,14 @@ async fn test_sip_quote_stream_connection() {
 
 /// Test receiving trade data from SIP (consolidated tape).
 ///
-/// NOTE: Requires SIP subscription. May timeout outside US market hours.
+/// NOTE: Requires SIP subscription. Needs the US regular session open, and fails at once when it
+/// is closed.
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_sip_trade_stream_receives_data() {
     init_logging();
+    require_regular_session().await;
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
@@ -756,7 +961,7 @@ async fn test_sip_trade_stream_receives_data() {
 
         match timeout {
             Ok(Some(Event::Item(trade))) => {
-                tracing::info!(?trade, "Received SIP trade");
+                log_received("SIP trade", &trade);
                 assert!(trade.kind.price > Decimal::ZERO, "Invalid trade price");
                 assert!(trade.kind.amount > Decimal::ZERO, "Invalid trade amount");
                 return;
@@ -764,25 +969,25 @@ async fn test_sip_trade_stream_receives_data() {
             Ok(Some(_)) => continue,
             Ok(None) => panic!("Stream ended unexpectedly"),
             Err(_) => {
-                tracing::warn!("Timeout waiting for SIP data - may be outside market hours");
+                tracing::warn!("No SIP trade within 30 s; waiting on");
                 continue;
             }
         }
     }
 
-    panic!(
-        "No SIP trade events received within timeout. \
-         If outside US market hours (9:30 AM - 4:00 PM ET), this is expected."
-    );
+    panic!("No SIP trade events received within 60 s, with the US regular session open");
 }
 
 /// Test receiving quote data from SIP (consolidated NBBO).
 ///
-/// NOTE: Requires SIP subscription. May timeout outside US market hours.
+/// NOTE: Requires SIP subscription. Needs the US regular session open, and fails at once when it
+/// is closed.
 #[tokio::test]
 #[ignore]
+#[serial]
 async fn test_sip_quote_stream_receives_data() {
     init_logging();
+    require_regular_session().await;
 
     let streams = Streams::<Quotes>::builder()
         .subscribe(
@@ -812,7 +1017,7 @@ async fn test_sip_quote_stream_receives_data() {
 
         match timeout {
             Ok(Some(Event::Item(quote))) => {
-                tracing::info!(?quote, "Received SIP quote (NBBO)");
+                log_received("SIP quote (NBBO)", &quote);
                 assert!(quote.kind.bid_price > Decimal::ZERO, "Invalid bid price");
                 assert!(quote.kind.ask_price > Decimal::ZERO, "Invalid ask price");
                 return;
@@ -820,16 +1025,13 @@ async fn test_sip_quote_stream_receives_data() {
             Ok(Some(_)) => continue,
             Ok(None) => panic!("Stream ended unexpectedly"),
             Err(_) => {
-                tracing::warn!("Timeout waiting for SIP quote - may be outside market hours");
+                tracing::warn!("No SIP quote within 30 s; waiting on");
                 continue;
             }
         }
     }
 
-    panic!(
-        "No SIP quote events received within timeout. \
-         If outside US market hours (9:30 AM - 4:00 PM ET), this is expected."
-    );
+    panic!("No SIP quote events received within 60 s, with the US regular session open");
 }
 
 // ============================================================================
@@ -998,30 +1200,14 @@ async fn test_fetch_aapl_chain_snapshot_with_greeks() {
     // but we should get at least some
     assert!(!snapshots.is_empty(), "No snapshots received");
 
-    // Log snapshot details
+    // Count snapshots with Greeks; their values stay out of the log (see the module docs).
     let mut greeks_count = 0;
     for snapshot in &snapshots {
         if snapshot.has_greeks() {
             greeks_count += 1;
-            let greeks = snapshot.greeks();
-            tracing::info!(
-                symbol = %snapshot.symbol,
-                delta = ?greeks.delta,
-                gamma = ?greeks.gamma,
-                theta = ?greeks.theta,
-                vega = ?greeks.vega,
-                iv = ?greeks.implied_volatility,
-                "Snapshot with Greeks"
-            );
         }
 
         if let Some(ref quote) = snapshot.latest_quote {
-            tracing::info!(
-                symbol = %snapshot.symbol,
-                bid = %quote.bid_price,
-                ask = %quote.ask_price,
-                "Snapshot quote"
-            );
             assert!(
                 quote.bid_price >= Decimal::ZERO,
                 "Bid should be non-negative"
@@ -1112,16 +1298,6 @@ async fn test_fetch_opra_snapshots() {
     for snapshot in &snapshots {
         if snapshot.has_greeks() {
             greeks_count += 1;
-            let greeks = snapshot.greeks();
-            tracing::info!(
-                symbol = %snapshot.symbol,
-                delta = ?greeks.delta,
-                gamma = ?greeks.gamma,
-                theta = ?greeks.theta,
-                vega = ?greeks.vega,
-                iv = ?greeks.implied_volatility,
-                "OPRA snapshot with Greeks"
-            );
         }
     }
 

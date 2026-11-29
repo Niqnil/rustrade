@@ -1,6 +1,6 @@
-use crate::exchange::lse::quota::QuotaStatus;
 use crate::subscription::candle::CandleInterval;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
+use smol_str::SmolStr;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -13,32 +13,17 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LseError {
-    /// More than one distinct dataset series resolves to the requested slug, so no single dataset
-    /// can be identified.
-    ///
-    /// Returned rather than picking one, because the provider's `/dataset/info` endpoint answers
-    /// `200` for an ambiguous slug — silently serving whichever series it prefers. Two measured
-    /// families produce this: eleven Eurex futures that publish both a bare and a `.F` series
-    /// containing *different* data (the bare series is frequently the far larger one and has no
-    /// slug of its own), and futures whose stripped symbol collides with an unrelated equity
-    /// ticker.
-    #[error(
-        "ambiguous dataset slug {slug:?} for symbol {symbol:?}: more than one series resolves to \
-         it, so it cannot identify a dataset - query the catalog and select explicitly"
-    )]
-    AmbiguousSlug { symbol: String, slug: String },
-
-    /// The provided string does not name a known London Strategic Edge price dataset.
-    #[error("unknown dataset {0:?}")]
-    UnknownDataset(String),
+    /// A market folder name this integration does not know, such as one the provider added since.
+    #[error("unknown LSE market {0:?}")]
+    UnknownMarket(String),
 
     /// A required environment variable is not set, or does not hold valid UTF-8 (see
-    /// [`LseVaultClient::from_env`]).
+    /// [`LseClient::from_env`]).
     ///
     /// The message names the variable and never its value, so a mis-encoded key cannot reach a log
     /// line through this error.
     ///
-    /// [`LseVaultClient::from_env`]: super::vault::LseVaultClient::from_env
+    /// [`LseClient::from_env`]: super::client::LseClient::from_env
     #[error("environment variable error: {0}")]
     EnvVar(String),
 
@@ -52,33 +37,41 @@ pub enum LseError {
 
     /// The API returned a non-success status, or a success response this integration cannot use.
     ///
-    /// `message` is the provider's own diagnostic, unwrapped from its response envelope and
-    /// truncated to a bounded length — or, where `status` is a success code, this integration's own
-    /// diagnostic for a response that violated the contract that status implies. A `206` whose
-    /// `Content-Range` is missing, unparseable, or does not resume where the `Range` asked, and a
-    /// `200` page that repeats the cursor it was given, all arrive here: the status is the one the
-    /// provider sent, so it stays reportable, but the fault is one only the client can see.
-    #[error("API error ({status}): {message}")]
-    Api { status: u16, message: String },
+    /// `code` is the provider's machine-readable refusal code where it sent one (`symbol-unknown`,
+    /// `plan-required`, `history-limit`, `rows-exhausted`, `export-too-wide`, `date-missing`, ...):
+    /// match on it rather than on `message`, whose wording the provider changes. `message` is the
+    /// provider's own sentence, truncated to a bounded length.
+    #[error("API error ({status}{}): {message}", match .code {
+        Some(code) => format!(" {code}"),
+        None => String::new(),
+    })]
+    Api {
+        status: u16,
+        code: Option<SmolStr>,
+        message: String,
+    },
 
-    /// The request rate was exceeded.
+    /// The provider answered `429`: a limit of the key's plan is reached.
     ///
-    /// Terminal — this integration never sleeps and retries on the caller's behalf. A paged fetch
-    /// yields this and **ends**; resume by re-requesting from the last `close_time` received.
+    /// Terminal — this integration never sleeps and retries on the caller's behalf. A chunked
+    /// fetch yields this and **ends**; resume by re-requesting from the last `close_time` received.
     ///
-    /// The provider permits [`calls_per_minute`](QuotaStatus::calls_per_minute) requests per
-    /// minute, reported by [`usage`](super::vault::LseVaultClient::usage).
-    ///
-    /// # Caveat
-    /// On the *export* endpoints an exhausted allowance is distinguished and reported as
-    /// [`QuotaExceeded`](Self::QuotaExceeded). On the candle path the provider offers no way to
-    /// tell a per-minute rate limit from an exhausted byte allowance, so both arrive here. Either
-    /// way it is observable and terminal, and never silently retried.
-    #[error("rate limited{}", match .retry_after {
+    /// `code` says which limit, where the provider named it: `calls-exhausted` (calls per minute),
+    /// `connections-exhausted` or `exports-busy` (one download at a time per key), `rows-exhausted`
+    /// (the plan's rows per day) or `allowance-exhausted` (bytes per week). `retry_after` is the
+    /// provider's `Retry-After`, where it sent one in seconds. The figures are in
+    /// [`usage`](super::client::LseClient::usage).
+    #[error("rate limited{}{}", match .code {
+        Some(code) => format!(" ({code})"),
+        None => String::new(),
+    }, match .retry_after {
         Some(delay) => format!("; retry after {}s", delay.as_secs()),
         None => String::new(),
     })]
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited {
+        retry_after: Option<Duration>,
+        code: Option<SmolStr>,
+    },
 
     /// A response body could not be decoded into the expected shape.
     #[error("invalid response: {message}")]
@@ -87,129 +80,6 @@ pub enum LseError {
     /// The request is malformed in a way the caller must fix, detected before it is sent.
     #[error("invalid input: {message}")]
     InvalidInput { message: String },
-
-    /// The requested country is not one the provider publishes bond yields for.
-    ///
-    /// Raised before the request is sent, because `/bond-yields` performs **no validation of its
-    /// own**: a country it does not know answers `200` with `count: 0`, which is byte-for-byte
-    /// indistinguishable from an unknown maturity and from a range that is simply empty. Measured:
-    /// `country=ZZ` and `country=GB` both return `200 count=0`, against `country=UK` returning rows.
-    ///
-    /// `normalised` is what `requested` became before the lookup — the provider keys the United
-    /// Kingdom `UK`, **not** the ISO-3166 `GB` its own `country_iso2` column name implies, and that
-    /// is the only divergence among its 34 codes. Both forms are reported so a caller can see which
-    /// one was actually looked up.
-    #[error(
-        "unknown bond-yield country {requested:?} (looked up as {normalised:?}): the provider does          not publish it - consult the stats handle for the countries it does"
-    )]
-    UnknownBondYieldCountry {
-        requested: String,
-        normalised: String,
-    },
-
-    /// The requested maturity is not one the provider publishes for that country.
-    ///
-    /// Raised before the request is sent, for the same reason as
-    /// [`UnknownBondYieldCountry`](Self::UnknownBondYieldCountry): measured, `maturity=99Y` answers
-    /// `200` with `count: 0` rather than an error.
-    ///
-    /// `available` is the country's published tenor list, carried in full because it is short
-    /// (fifteen at the widest measured) and because a tenor is a **provider label**, not a
-    /// duration — `5Y` and `5Y TIPS` are distinct series that report the same `maturity_days`, so
-    /// there is nothing a caller can compute the right spelling from.
-    #[error(
-        "unknown bond-yield maturity {requested:?} for country {country}: the provider publishes          {available:?}"
-    )]
-    UnknownBondYieldMaturity {
-        country: String,
-        requested: String,
-        available: Vec<String>,
-    },
-
-    /// The requested range lies entirely outside the published coverage of that series.
-    ///
-    /// The third cause of a `200 count=0`, and the one that membership alone cannot catch: a
-    /// `(country, maturity)` pair can exist and still hold nothing in the window asked for.
-    /// Measured on `US 10Y TIPS` and `TR 2Y`, both of which return zero rows for 2023-2024 and both
-    /// of which report a `first_date` of 2025-07-07 — correct behaviour from the provider, and
-    /// silent.
-    ///
-    /// Raised only when the requested range and the published one are **disjoint**. A partial
-    /// overlap is not an error: it returns the rows that exist, which is what was asked for.
-    #[error(
-        "bond-yield range {start}..={end} lies outside the published coverage of {country}{} \
-         ({first_date}..={last_date})",
-        match .maturity {
-            Some(maturity) => format!(" {maturity}"),
-            None => String::new(),
-        }
-    )]
-    BondYieldRangeOutsideCoverage {
-        country: String,
-        /// `None` when the query named no maturity, so the bound is the country's own coverage.
-        maturity: Option<String>,
-        start: NaiveDate,
-        end: NaiveDate,
-        first_date: NaiveDate,
-        last_date: NaiveDate,
-    },
-
-    /// The requested country is not one the economic calendar publishes.
-    ///
-    /// Raised before the request is sent, for the same reason as
-    /// [`UnknownBondYieldCountry`](Self::UnknownBondYieldCountry): the endpoint answers an unknown
-    /// country with `200` and `count: 0`, indistinguishable from a quiet window.
-    ///
-    /// `normalised` is what `requested` became before the lookup. The calendar keys the United
-    /// Kingdom `UK` rather than `GB`, exactly as `/bond-yields` does — but the two vocabularies are
-    /// **not** the same set: the calendar's 108 codes also include `EA` and `EU`, which are not
-    /// countries. Both forms are reported so a caller can see which one was actually looked up.
-    #[error(
-        "unknown economic-calendar country {requested:?} (looked up as {normalised:?}): the          provider does not publish it - consult the stats handle for the countries it does"
-    )]
-    UnknownCalendarCountry {
-        requested: String,
-        normalised: String,
-    },
-
-    /// The requested impact rating is not one the economic calendar publishes.
-    ///
-    /// Measured: `impact=Critical` answers `200` with `count: 0` rather than an error, so this is
-    /// raised before the request is sent.
-    ///
-    /// `available` is carried in full because the vocabulary is closed and short — exactly
-    /// `["High", "Low", "Medium", "None"]`. ⚠️ `"None"` in that list is a literal rating, not an
-    /// absent value.
-    #[error("unknown economic-calendar impact {requested:?}: the provider publishes {available:?}")]
-    UnknownCalendarImpact {
-        requested: String,
-        available: Vec<String>,
-    },
-
-    /// The requested range lies entirely outside the calendar's published coverage.
-    ///
-    /// ⚠️ **A global bound, not a per-country one**, which makes this weaker than
-    /// [`BondYieldRangeOutsideCoverage`](Self::BondYieldRangeOutsideCoverage).
-    /// `/economic-calendar/stats` publishes no per-country coverage at all, so a window *inside*
-    /// this range may still legitimately return nothing — 88 of the 108 countries hold fewer than
-    /// 100 events. That case is deliberately **not** an error: the library has no way to
-    /// distinguish it from a quiet period, and inventing an error for it would mean inventing
-    /// knowledge the provider does not publish.
-    ///
-    /// 🔴 `latest` has been 2026-03-24 across measurements two months apart — the feed is frozen,
-    /// so **every** forward-looking window lands here.
-    ///
-    /// Raised only when the requested range and the published one are **disjoint**. A partial
-    /// overlap is not an error: it returns the events that exist, which is what was asked for.
-    #[error(
-        "economic-calendar range {start}..={end} lies outside the published coverage          ({earliest}..={latest})"
-    )]
-    CalendarRangeOutsideCoverage {
-        start: NaiveDate,
-        end: NaiveDate,
-        earliest: NaiveDate,
-        latest: NaiveDate,
-    },
 
     /// The requested resolution is not one the provider serves.
     ///
@@ -230,63 +100,35 @@ pub enum LseError {
         interval: CandleInterval,
     },
 
-    /// The pagination cursor could not be advanced past the last bar received.
+    /// The provider served a candle opening outside the window this integration asked it for.
     ///
-    /// The cursor steps one second past the newest open time on a page, which is not representable
-    /// within a second of [`DateTime::MAX_UTC`]. Distinct from
-    /// [`TimestampOverflow`](Self::TimestampOverflow), which is a *candle's* period end: the addend
-    /// here is the cursor step, not the interval, and naming the interval would send a reader
-    /// looking at arithmetic the code never performed.
-    #[error("pagination cursor overflow: open time {last_open} + 1s is not representable")]
-    CursorOverflow { last_open: DateTime<Utc> },
-
-    /// The vault served a candle closing past the requested `end`.
-    ///
-    /// The upper bound sent to the vault is exact by construction: it is `end - interval + 1s`
-    /// against a parameter that is *exclusive* on open time, so the newest bar a compliant page can
-    /// carry is the one whose close falls exactly on `end`. A later one means the range parameters
-    /// were not honoured — the same silently-ignored-parameter failure as a page that repeats the
-    /// cursor it was given, which is why both are terminal rather than quietly repaired.
-    ///
-    /// # Not symmetric with the lower bound, deliberately
-    /// The lower bound is widened by one interval *on purpose*, to readmit the bar whose close
-    /// equals `start`, so a page legitimately carries bars closing before `start` and those are
-    /// trimmed without comment. Nothing widens the upper bound, so there is no benign reading of a
-    /// bar past it.
-    ///
-    /// Every in-range bar on the offending page is yielded **before** this arrives: the page is
-    /// scanned to the end first, so failing here costs none of the data the response did contain.
+    /// Each chunk of a candle fetch asks for a window whose bounds sit on the interval's grid, and
+    /// the provider aggregates exactly that window, so every bar it returns opens inside it. One
+    /// that does not means the window was not honoured, and the bar may be a fragment of a period
+    /// cut by the window's edge. Terminal rather than trimmed away.
     #[error(
-        "page {page} for {symbol:?} returned a candle closing after {end} (cursor {cursor}): the \
-         range parameters appear to have been ignored"
+        "a candle for {symbol:?} opens at {open}, outside the window [{window_start}, \
+         {window_end}) it was asked for: the range parameters appear to have been ignored"
     )]
     UnexpectedCandleRange {
         symbol: String,
-        cursor: DateTime<Utc>,
-        page: usize,
-        end: DateTime<Utc>,
+        open: DateTime<Utc>,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
     },
 
-    /// A candle page stepped **backwards** in open time.
+    /// Candles stepped **backwards**, or repeated a period, within a fetch.
     ///
-    /// Ascending order is how the vault answers today, not something it guarantees, and the
-    /// pagination cursor depends on it being at least non-descending *across* pages: the cursor
-    /// advances past the newest open a page carried, so a page served newest-first advances it to
-    /// the end of the range immediately. The next page is then empty, which is the documented
-    /// end-of-data signal, and `collect_candles` returns `Ok` with the last page of a multi-million
-    /// bar range and no indication that the rest was skipped.
-    ///
-    /// Terminal rather than repaired by sorting: a page arriving in an order the cursor arithmetic
-    /// was not built for means the vault changed behaviour, and every later assumption in this
-    /// module — the trim bounds, the cursor step, the end-of-data signal — was derived from the old
-    /// one. The same property is a typed rejection on the Parquet path
+    /// Compared on the bar's open for an intraday interval and on its session date for a daily,
+    /// weekly or monthly one, across the chunks of one fetch as well as within each. Terminal
+    /// rather than repaired by sorting: an order the chunking was not built for means the provider
+    /// changed behaviour. The same property is a typed rejection on the Parquet path
     /// ([`NonMonotonicTimestamps`](Self::NonMonotonicTimestamps)).
     #[error(
-        "page {page} for {symbol:?} stepped backwards in open time: {open} follows {previous_open}"
+        "candles for {symbol:?} are not ascending: a bar opening {open} follows one opening {previous_open}"
     )]
-    NonMonotonicCandlePage {
+    NonMonotonicCandles {
         symbol: String,
-        page: usize,
         previous_open: DateTime<Utc>,
         open: DateTime<Utc>,
     },
@@ -295,26 +137,27 @@ pub enum LseError {
     ///
     /// Impossible for a compliant fixed-interval series: consecutive bars are exactly one interval
     /// apart, and a gap (a weekend, a holiday, a quiet symbol) only ever makes the spacing *wider*.
-    /// Spacing narrower than the interval means the candles are at a **finer resolution than the one
-    /// requested**, so every `close_time` derived for them overlaps the bars that follow.
+    /// Spacing narrower than the interval means the candles are at a **finer resolution than the
+    /// one requested**, so every `close_time` derived for them overlaps the bars that follow.
     ///
-    /// # The failure this exists to catch, on the vault path
-    /// The vault answers `200` to a misspelled resolution parameter and silently defaults to
-    /// 1-minute bars, in a byte-identical response shape (see the `vault` module docs). A `Day1`
-    /// request would then receive 1,440 one-minute rows per day, each stamped with a `close_time` of
-    /// `open + 24h` by the `historical` module's boundary arithmetic — overlapping, wrong, and
-    /// invisible to every other check there, because the range bounds are still satisfied and the
-    /// series still ascends. Spacing is the one property that distinguishes it.
+    /// # The failure this exists to catch, on the REST path
+    /// A provider that answered a resolution it does not recognise with its default of 1-minute
+    /// bars, in the same response shape, would hand an `Hour1` request 60 rows an hour, each stamped
+    /// with a `close_time` of `open + 1h` by the boundary arithmetic: overlapping, wrong, and
+    /// invisible to every other check, because the bars ascend and fall inside the window. Spacing
+    /// is the one property that distinguishes it. Checked for intraday intervals only: a daily or
+    /// longer bar opens at its session's first trade, so the gap between two opens varies.
     ///
     /// # And on the export path
     /// `parquet::read_export` derives `close_time` from a **caller-supplied** interval, since
     /// nothing in a Parquet artifact records the resolution it was written at. The wrong resolution
     /// therefore reaches the same arithmetic from a different origin — the caller's declaration
     /// rather than the provider's answer — and produces the same overlapping bars, so the same
-    /// check guards it: a file of 1-minute bars decoded as `Day1` is rejected rather than yielding
-    /// 390 "daily" bars per trading day. Reported in terms of the artifact's `ts` column, which
-    /// carries the bar's open — the close is a value that decoder derived, and only the open is
-    /// something a caller can find in the file itself.
+    /// check guards it: a file of 1-minute bars decoded as `Hour1` is rejected rather than yielding
+    /// 60 overlapping "hourly" bars an hour. (Decoded as `Day1` it fails sooner: a daily file
+    /// carries a `date` column that an intraday one lacks.) Reported in terms of the file's `time`
+    /// column, which carries the bar's open — the close is a value the decoder derived, and only
+    /// the open is something a caller can find in the file itself.
     ///
     /// # Limits
     /// Only the **finer-than-asked-for** direction is detectable. Coarser is not: daily bars taken
@@ -338,118 +181,61 @@ pub enum LseError {
         actual: chrono::TimeDelta,
     },
 
-    /// A single second of the option print tape holds more prints than one page can carry.
-    ///
-    /// The flow endpoint truncates silently at its row cap and accepts only whole-second bounds, so
-    /// a one-second window that still comes back full cannot be narrowed further, and the prints
-    /// beyond the cap cannot be read at all. Terminal rather than returned short: the alternative is
-    /// a tape missing prints with nothing to say so.
-    #[error(
-        "the option print tape holds at least {rows} prints in the one second from {window_start}, \
-         more than one page can carry"
-    )]
-    OptionFlowWindowSaturated {
-        window_start: DateTime<Utc>,
-        rows: usize,
-    },
-
     /// An option print came back outside the window or underlying it was requested for.
     ///
-    /// Means the provider ignored a request parameter, which it is known to do silently — the flow
-    /// endpoint answers a `ticker` filter by returning every contract. Raised before any print of
-    /// the offending window is yielded.
-    #[error("option print {id} does not match its request: {message}")]
-    UnexpectedOptionFlowRow { id: u64, message: String },
+    /// Means the provider ignored a request parameter (the window, the underlying or the order),
+    /// or sent a whole page of prints at one instant, which paging by time cannot get past. Raised
+    /// before any print of the offending page is yielded.
+    #[error("option print of {ticker} does not match its request: {message}")]
+    UnexpectedOptionFlowRow { ticker: SmolStr, message: String },
 
-    /// The shared allowance is exhausted.
+    /// A downloaded file's body does not hash to the SHA-256 the provider declared for it.
     ///
-    /// Carries the allowance state at the point of rejection so the caller can decide how to pace.
-    /// Terminal — never retried internally.
-    ///
-    /// # Raised by the export path only
-    /// The bulk-export endpoints report allowance exhaustion as a `429` carrying no `Retry-After`
-    /// and no rate-limit headers, which this integration distinguishes from a per-minute rate
-    /// limit and reports here, populating the position from
-    /// [`usage`](super::vault::LseVaultClient::usage). A *candle* fetch that runs into a limit
-    /// still surfaces as [`RateLimited`](Self::RateLimited) — the provider gives no way to tell
-    /// the two apart on that path.
-    /// `status` is `None` when the follow-up [`usage`](super::vault::LseVaultClient::usage) call
-    /// itself failed. The allowance is still known to be exhausted — that is what the `429` said —
-    /// but this integration will not fabricate a [`QuotaStatus`] to fill the field. One variant
-    /// meaning "allowance gone, position unknown" is what lets a caller pace itself by matching a
-    /// single variant; reporting the second case as a generic
-    /// [`Api`](Self::Api)`{ status: 429 }` instead would make it silently miss half the cases.
-    #[error("quota exceeded{}", match .status {
-        Some(status) => format!(": {status:?}"),
-        None => " (allowance position could not be retrieved)".to_owned(),
-    })]
-    QuotaExceeded { status: Option<QuotaStatus> },
+    /// Nothing from it is returned or left on disk: a download's `.part` file is removed and the
+    /// destination is untouched. The provider ignores range requests, so calling again downloads
+    /// the whole file again.
+    #[error("downloaded file failed its checksum: declared SHA-256 {expected}, received {actual}")]
+    IntegrityMismatch { expected: String, actual: String },
 
-    /// An export job reached a terminal state without producing an artifact.
+    /// A file answer carries no usable SHA-256 header, so its body cannot be verified.
     ///
-    /// `expired` means the artifact was built and has since been reaped — roughly 48 hours after
-    /// it was created. Both are terminal; re-exporting costs another export.
-    #[error("export job {job_id} {status}{}", match .message.as_str() {
-        "" => String::new(),
-        message => format!(": {message}"),
-    })]
-    ExportFailed {
-        job_id: String,
-        status: String,
-        message: String,
-    },
-
-    /// An export job did not become ready within the caller's timeout.
-    ///
-    /// **The job is not cancelled and the identifier stays valid** — it keeps building, so polling
-    /// [`export_status`](super::vault::LseVaultClient::export_status) later picks it up without
-    /// spending another export. This is a timeout on waiting, not on the job.
+    /// Refused rather than accepted unverified: a cut or damaged transfer would otherwise become
+    /// data that looks whole.
     #[error(
-        "export job {job_id} still {status} when the caller's timeout elapsed; it keeps building, so poll it again rather than re-exporting"
+        "the provider's file answer carries no usable SHA-256 header, so it cannot be verified"
     )]
-    ExportTimeout { job_id: String, status: String },
+    MissingChecksum,
 
-    /// A downloaded artifact does not match the integrity metadata the job reported.
+    /// A download was asked not to replace a file, and one is already at its destination.
     ///
-    /// The destination is left untouched rather than holding a corrupt artifact.
-    ///
-    /// `discarded` reports what happened to the partial file at `path`:
-    /// - `false` — it is **retained**, because it is *incomplete* rather than wrong: shorter than the
-    ///   artifact, so the bytes are a real prefix the next call resumes from with a `Range` request.
-    ///   For a multi-gigabyte artifact that is the difference between finishing and starting over.
-    /// - `true` — it was **removed**, because it is *corrupt*: longer than the artifact, or the right
-    ///   length at the wrong digest with nothing left to fetch. Retaining it would fail identically
-    ///   forever, so a re-call restarts instead.
-    #[error("integrity check failed for {}: expected {expected}, got {actual} ({})", .path.display(), match .discarded {
-        true => "unusable partial file discarded; re-call to restart",
-        false => "partial file kept for resume",
-    })]
-    IntegrityMismatch {
-        path: std::path::PathBuf,
-        expected: String,
-        actual: String,
-        discarded: bool,
-    },
+    /// Checked before the request is sent, so it spends none of the plan's allowance. See
+    /// [`LseExistingFile`](super::export::LseExistingFile).
+    #[error("{} already exists and the download was asked not to replace it", .path.display())]
+    DestinationExists { path: std::path::PathBuf },
 
-    /// A `ready` export job does not describe the request it is being downloaded for.
+    /// A file answer describes something other than what was asked for.
     ///
-    /// The provider **silently substitutes defaults for parameters it does not recognise**, so a
-    /// request it partly ignored still yields a `ready` job — covering something other than what was
-    /// asked for. The job record echoes `dataset`, `symbol`, `timeframe`, `start` and `end`, and that
-    /// echo is the only client-side evidence of what the artifact actually contains. Downloading it
-    /// anyway would attribute one instrument's or one range's data to another, silently.
-    ///
-    /// Not recoverable by re-downloading: the artifact is what it is. The request has to be corrected
-    /// and re-exported, which costs one of the five hourly exports.
-    #[error(
-        "export job {job_id} does not describe this request: {field} is {reported:?}, requested {requested:?}"
-    )]
-    ExportJobMismatch {
-        job_id: String,
-        field: String,
+    /// The provider echoes some of the selection in its answer's headers (whether prices are
+    /// adjusted for splits, say); one that disagrees with the request means the file holds other
+    /// data than the caller thinks, so it is refused rather than returned.
+    #[error("the file answer reports {field} = {reported:?}, but {requested:?} was asked for")]
+    ExportMismatch {
+        field: &'static str,
         requested: String,
         reported: String,
     },
+
+    /// The Parquet decoder does not decode this kind of export into market events.
+    #[error("exports of {data} are not decoded into market events")]
+    UnsupportedExportData { data: String },
+
+    /// A trade-slice row carries a `kind` other than `trade`.
+    ///
+    /// Every row of every trade slice measured is a trade. Another kind (a quote, a correction)
+    /// would not be a [`PublicTrade`](crate::subscription::trade::PublicTrade), so it is refused
+    /// rather than decoded as one or skipped.
+    #[error("trade-slice row has kind {kind:?}, but only \"trade\" rows are decoded")]
+    UnexpectedTradeKind { kind: String },
 
     /// A filesystem operation failed.
     ///
@@ -463,36 +249,37 @@ pub enum LseError {
         source: std::io::Error,
     },
 
-    /// An export artifact's columns match none of the layouts this integration decodes.
+    /// A file lacks a column the kind of export it was decoded as must carry.
     ///
-    /// The provider's tick schema **varies by dataset** — `fx` publishes `bid`/`ask`, `stocks`
-    /// publishes `price`/`volume`, and the synthetic classes publish `price`/`volume`/`ask` — so
-    /// the layout is resolved from the columns present. Reported rather than guessed at: a wrong
-    /// column guess yields plausible numbers in the wrong field.
+    /// The decoder is told what a file holds (candles or a trade slice) and reads that kind's
+    /// columns by name. A missing one means the file is another kind, or the provider changed its
+    /// layout; reported rather than guessed at, since a wrong guess yields plausible numbers in the
+    /// wrong field.
     ///
     /// Also raised for a schema that is not **flat**. Columns are read by leaf index, which equals a
     /// top-level field's position only when every field is a primitive: one nested group contributes
     /// several leaves and shifts every index after it. Every measured artifact is flat, so rather
     /// than support a nesting the provider has never emitted, it is rejected — the alternative is a
-    /// decoder whose column mapping is silently wrong on a file it accepted, which for a `bid`/`ask`
-    /// pair means reading one as the other.
+    /// decoder whose column mapping is silently wrong on a file it accepted, which for `open` and
+    /// `close` means reading one as the other.
     #[error("unsupported export schema; columns were: {columns}")]
     UnsupportedSchema { columns: String },
 
     /// A recognised export column does not have the type this integration decodes it as.
     ///
     /// Distinct from [`UnsupportedSchema`](Self::UnsupportedSchema), which reports columns whose
-    /// *names* match no known layout. Here the layout is recognised and one of its columns is the
-    /// wrong type, so naming the column and both types is the whole diagnostic — reported up front
-    /// rather than as an opaque decode failure on the first row.
+    /// a file lacks. Here the column is present and has the wrong type, so naming the column and
+    /// both types is the whole diagnostic — reported up front rather than as an opaque decode
+    /// failure on the first row.
     ///
-    /// # Why a `ts` column that is not UTC-adjusted lands here
-    /// `Timestamp { unit: MICROS, is_adjusted_to_utc: false }` is *physically identical* to the
-    /// UTC-adjusted form — same `INT64`, same legacy `TIMESTAMP_MICROS` converted type — and differs
-    /// only in the origin its values are measured against. Read as epoch microseconds, a local-time
-    /// column shifts every event by the venue's UTC offset with nothing downstream able to notice:
-    /// the timeline is still monotonic and the prices are still right, so a backtest simply trades
-    /// on data it could not have had. This check is the only place that difference is visible.
+    /// # Why a `time` column that is not UTC-adjusted lands here
+    /// `Timestamp { unit: MILLIS, is_adjusted_to_utc: false }` is *physically identical* to the
+    /// UTC-adjusted form — same `INT64`, same legacy `TIMESTAMP_MILLIS` converted type — and
+    /// differs only in the origin its values are measured against. Read as epoch milliseconds, a
+    /// local-time column shifts every event by the venue's UTC offset with nothing downstream able
+    /// to notice: the timeline is still monotonic and the prices are still right, so a backtest
+    /// simply trades on data it could not have had. This check is the only place that difference
+    /// is visible.
     #[error("export column {column:?} is {found}, but this integration requires {required}")]
     UnsupportedColumnType {
         column: String,
@@ -500,25 +287,16 @@ pub enum LseError {
         found: String,
     },
 
-    /// A column the resolved layout has no substitute for is null on some row.
+    /// A column that has no substitute is null on some row.
     ///
-    /// `ts`, `symbol` and the layout's price columns are `REQUIRED` on every measured artifact, but a
-    /// writer change would make them nullable without altering anything else the decoder keys on, so
-    /// the schema check accepts `OPTIONAL` and this reports a value that is actually missing. None of
-    /// them is substitutable: a null timestamp has no place on a timeline, a null symbol cannot be
-    /// checked against the descriptor — the check that catches a mis-described file — and a null
-    /// price would have to be invented.
+    /// A file's timestamp and price columns are `REQUIRED` in almost every measured file, but
+    /// option candles already declare their prices `OPTIONAL`, and a writer change could do the
+    /// same elsewhere without altering anything else the decoder keys on. The schema check
+    /// therefore accepts `OPTIONAL` and this reports a value that is actually missing. None of them
+    /// is substitutable: a null timestamp has no place on a timeline, and a null price would have
+    /// to be invented.
     #[error("export column {column:?} is null on a row that has no substitute for it")]
     NullValue { column: &'static str },
-
-    /// A row's `symbol` column does not match the symbol the export descriptor names.
-    ///
-    /// Every export is single-symbol, so this means the file and its descriptor disagree — the
-    /// artifact is not the one the caller thinks it is. Caught because attributing it to the
-    /// descriptor's instrument would be silent misattribution, and because `BP` and `BP.L` are
-    /// different instruments quoted in different currencies.
-    #[error("export symbol mismatch: descriptor says {expected:?} but a row carries {found:?}")]
-    SymbolMismatch { expected: String, found: String },
 
     /// An artifact's timestamps do not advance as its layout requires.
     ///
@@ -526,8 +304,8 @@ pub enum LseError {
     /// release, with no failure point, so this is rejected at decode.
     ///
     /// # What counts as a violation depends on the layout
-    /// - **Tick and quote** tapes are *non-decreasing*: several prints routinely share a
-    ///   microsecond, so ties are permitted and only a step backwards is rejected.
+    /// - **Trade slices** are *non-decreasing*: several prints routinely share a nanosecond, so
+    ///   ties are permitted and only a step backwards is rejected.
     /// - **Candle** artifacts at a fixed resolution are *strictly ascending*: two bars of one
     ///   series cannot share an open, so they cannot share the close derived from it. A tie there
     ///   means the file holds more than one series, or repeats a row. It does **not** mean the
@@ -544,8 +322,8 @@ pub enum LseError {
     },
 
     /// A row's timestamp is outside the representable [`DateTime<Utc>`] range.
-    #[error("export timestamp {micros}µs is not representable")]
-    TimestampNotRepresentable { micros: i64 },
+    #[error("export timestamp {value} ({unit} since the Unix epoch) is not representable")]
+    TimestampNotRepresentable { value: i64, unit: &'static str },
 
     /// A provider `f64` has no [`rust_decimal::Decimal`] representation.
     ///
@@ -605,7 +383,8 @@ pub enum LseError {
     ///
     /// # `expected` is derived, not published
     /// It comes from [`quote_asset`](super::market::quote_asset), which maps a venue suffix to an
-    /// asset and **defaults to USD** for any suffix outside its table. So a correctly-registered
+    /// asset and **defaults to USD** for any suffix outside its table (`.EU` aside, which it
+    /// refuses). So a correctly-registered
     /// listing on a venue that table does not cover is rejected here, with an `expected` the
     /// provider never stated. The message says "this integration derives" rather than "the provider
     /// quotes" for that reason. A caller in that position wants
@@ -623,6 +402,18 @@ pub enum LseError {
         expected: String,
         registered: String,
     },
+
+    /// The quote asset of `symbol` is not known, so a price for it carries no unit this integration
+    /// can name.
+    ///
+    /// Returned for a European listing (`ASML.EU`): the provider streams listings from several
+    /// European venues under the one `.EU` suffix and publishes no currency for them, and guessing
+    /// the euro would misprice a listing quoted in another currency without a word.
+    #[error(
+        "the quote asset of {symbol:?} is not known: the provider publishes no currency for \
+         it, and guessing one would misprice every notional, fee and balance"
+    )]
+    UnknownQuoteAsset { symbol: String },
 
     /// The Parquet artifact could not be read.
     #[cfg(feature = "lse-parquet")]
@@ -649,18 +440,16 @@ pub enum LseErrorKind {
     /// API key missing, malformed, or rejected. Retrying changes nothing until it is fixed.
     Authentication,
     /// Throttled, or a metered allowance is spent. Resumable once it replenishes — see
-    /// [`LseError::RateLimited`]'s `retry_after` and [`LseError::QuotaExceeded`]'s status.
+    /// [`LseError::RateLimited`]'s `retry_after`.
     RateLimit,
-    /// Transport-level failure. Resumable; a retry may well succeed.
+    /// Transport-level failure, including a downloaded file cut short or damaged in transit (it
+    /// fails its length or checksum check). Resumable; a retry may well succeed.
     Network,
-    /// An export job did not reach a terminal state within the caller's timeout. Resumable: the
-    /// job keeps building and its identifier stays valid, so polling again spends no allowance.
-    Timeout,
-    /// The provider rejected the request or the job failed. Not resumable by retrying alone.
+    /// The provider rejected the request. Not resumable by retrying alone.
     Api,
     /// The bytes could not be read as what they claim to be — a malformed body, an unsupported or
-    /// mistyped Parquet schema, a value with no representation, an ordering violation, an
-    /// integrity mismatch. Terminal: the data is what it is.
+    /// mistyped Parquet schema, a value with no representation, an ordering violation. Terminal:
+    /// the data is what it is.
     Decode,
     /// The caller's request or instrument registry is wrong. Terminal until the caller changes it.
     InvalidInput,
@@ -671,11 +460,11 @@ pub enum LseErrorKind {
 impl LseErrorKind {
     /// Whether retrying the same operation could succeed without the caller changing anything.
     ///
-    /// [`RateLimit`](Self::RateLimit) and [`Timeout`](Self::Timeout) require *waiting* first; this
-    /// says the attempt is worth making again, not that it is worth making immediately.
+    /// [`RateLimit`](Self::RateLimit) requires *waiting* first; this says the attempt is worth
+    /// making again, not that it is worth making immediately.
     #[must_use]
     pub fn is_resumable(&self) -> bool {
-        matches!(self, Self::RateLimit | Self::Network | Self::Timeout)
+        matches!(self, Self::RateLimit | Self::Network)
     }
 }
 
@@ -685,7 +474,6 @@ impl std::fmt::Display for LseErrorKind {
             Self::Authentication => "authentication",
             Self::RateLimit => "rate limit",
             Self::Network => "network",
-            Self::Timeout => "timeout",
             Self::Api => "API",
             Self::Decode => "decode",
             Self::InvalidInput => "invalid input",
@@ -705,46 +493,40 @@ impl LseError {
     pub fn kind(&self) -> LseErrorKind {
         match self {
             Self::EnvVar(_) | Self::InvalidCredential(_) => LseErrorKind::Authentication,
-            Self::RateLimited { .. } | Self::QuotaExceeded { .. } => LseErrorKind::RateLimit,
-            Self::Http(_) => LseErrorKind::Network,
-            Self::ExportTimeout { .. } => LseErrorKind::Timeout,
+            Self::RateLimited { .. } => LseErrorKind::RateLimit,
+            // A file cut short or damaged in transit: nothing from it was kept, and calling again
+            // downloads it afresh.
+            Self::Http(_) | Self::IntegrityMismatch { .. } => LseErrorKind::Network,
             // The request was valid and the provider cannot serve it whole; retrying changes nothing.
-            Self::Api { .. }
-            | Self::ExportFailed { .. }
-            | Self::OptionFlowWindowSaturated { .. } => LseErrorKind::Api,
+            Self::Api { .. } => LseErrorKind::Api,
             Self::Io { .. } => LseErrorKind::Io,
 
             // The caller's request or registry, not the provider's answer.
             Self::InvalidInput { .. }
             | Self::UnsupportedInterval { .. }
-            | Self::UnknownDataset(_)
-            | Self::AmbiguousSlug { .. }
+            | Self::UnknownMarket(_)
+            | Self::UnknownQuoteAsset { .. }
             | Self::UnknownInstrument { .. }
             | Self::AmbiguousInstrument { .. }
             | Self::QuoteAssetMismatch { .. }
-            | Self::UnknownBondYieldCountry { .. }
-            | Self::UnknownBondYieldMaturity { .. }
-            | Self::BondYieldRangeOutsideCoverage { .. }
-            | Self::UnknownCalendarCountry { .. }
-            | Self::UnknownCalendarImpact { .. }
-            | Self::CalendarRangeOutsideCoverage { .. } => LseErrorKind::InvalidInput,
+            | Self::DestinationExists { .. }
+            | Self::UnsupportedExportData { .. } => LseErrorKind::InvalidInput,
 
-            // Everything the provider sent that could not be read as what it claims to be. An
-            // integrity or job mismatch belongs here rather than under `Api`: the request was
+            // Everything the provider sent that could not be read as what it claims to be. A file
+            // describing another selection belongs here rather than under `Api`: the request was
             // accepted and answered, and it is the payload that does not hold up.
             Self::Deserialize { .. }
             | Self::TimestampOverflow { .. }
-            | Self::CursorOverflow { .. }
             | Self::UnexpectedCandleRange { .. }
-            | Self::NonMonotonicCandlePage { .. }
+            | Self::NonMonotonicCandles { .. }
             | Self::UnexpectedCandleResolution { .. }
             | Self::UnexpectedOptionFlowRow { .. }
-            | Self::IntegrityMismatch { .. }
-            | Self::ExportJobMismatch { .. }
+            | Self::MissingChecksum
+            | Self::ExportMismatch { .. }
+            | Self::UnexpectedTradeKind { .. }
             | Self::UnsupportedSchema { .. }
             | Self::UnsupportedColumnType { .. }
             | Self::NullValue { .. }
-            | Self::SymbolMismatch { .. }
             | Self::NonMonotonicTimestamps { .. }
             | Self::TimestampNotRepresentable { .. }
             | Self::PriceNotRepresentable { .. } => LseErrorKind::Decode,
@@ -760,23 +542,31 @@ impl LseError {
 /// Well above any real message, and far below a pathological proxy error page.
 const MAX_DETAIL_BYTES: usize = 2 * 1024;
 
-/// Extract the provider's human-readable diagnostic from an error response body.
+/// Extract the provider's refusal code and sentence from an error response body.
 ///
-/// # Why this is not `body["detail"].as_str()`
+/// # Shapes read
 ///
-/// The provider encodes errors inconsistently, and both forms are measured:
+/// LSE Data 3.0 answers every refusal as one JSON object, measured on `/v3`:
 ///
 /// ```text
-/// 400/404: {"detail":"{\"detail\":\"invalid timeframe '7q'; valid: 1s, 5s, ...\"}"}
-/// 401:     {"detail":"invalid api key"}
+/// 404: {"code": "symbol-unknown", "message": "symbol is not available"}
 /// ```
 ///
-/// On `400`/`404` the value of `detail` is *itself* a JSON document encoded as a string, so
-/// reading one level surfaces raw JSON in a user-facing error message. This unwraps repeatedly
-/// until `detail` stops being re-encoded, and falls back to the whole body when the response is
-/// not in either shape (a proxy or CDN page, say). The result is always truncated.
-pub(crate) fn extract_detail(body: &str) -> String {
+/// Some refusals add figures (`required_plan`, `retry_after`, `earliest`, ...); those are left out
+/// here, and the sentence names what matters. The pre-3.0 hosts answer with a `detail` that may be
+/// a JSON document encoded as a string, one level inside another:
+///
+/// ```text
+/// 410:     {"detail": "Look at the new documentation: ...", "status": 410}
+/// 400/404: {"detail":"{\"detail\":\"invalid timeframe '7q'; valid: 1s, 5s, ...\"}"}
+/// ```
+///
+/// so `detail` is unwrapped repeatedly until it stops being re-encoded. A body in neither shape (a
+/// proxy or CDN page, say) is returned whole as the sentence, with no code. The sentence is always
+/// truncated.
+pub(crate) fn extract_refusal(body: &str) -> (Option<SmolStr>, String) {
     let mut current = body.trim().to_owned();
+    let mut code = None;
 
     // Bounded rather than `loop`: two levels are measured, and a handful of iterations is ample for
     // any further nesting the provider might add without risking a pathological input spinning here.
@@ -786,13 +576,21 @@ pub(crate) fn extract_detail(body: &str) -> String {
         else {
             break;
         };
-        let Some(serde_json::Value::String(detail)) = object.get("detail") else {
-            break;
+        if let Some(serde_json::Value::String(found)) = object.get("code") {
+            code = Some(SmolStr::new(found.trim()));
+        }
+        let sentence = match (object.get("message"), object.get("detail")) {
+            (Some(serde_json::Value::String(message)), _) => message,
+            (_, Some(serde_json::Value::String(detail))) => detail,
+            _ => break,
         };
-        current = detail.trim().to_owned();
+        current = sentence.trim().to_owned();
     }
 
-    crate::exchange::http::truncate_str(&current, MAX_DETAIL_BYTES)
+    (
+        code.filter(|code| !code.is_empty()),
+        crate::exchange::http::truncate_str(&current, MAX_DETAIL_BYTES),
+    )
 }
 
 #[cfg(test)]
@@ -801,12 +599,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_error_kind_displays_as_its_name() {
+        assert_eq!(LseErrorKind::Network.to_string(), "network");
+        assert_eq!(LseErrorKind::InvalidInput.to_string(), "invalid input");
+    }
+
+    /// The sentence alone, for the shapes that carry no code.
+    fn detail(body: &str) -> String {
+        extract_refusal(body).1
+    }
+
+    #[test]
+    fn a_v3_refusal_yields_its_code_and_sentence() {
+        // The measured `/v3` shape.
+        assert_eq!(
+            extract_refusal(r#"{"code": "symbol-unknown", "message": "symbol is not available"}"#),
+            (
+                Some(SmolStr::new("symbol-unknown")),
+                "symbol is not available".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_v3_refusal_with_figures_keeps_its_code_and_sentence() {
+        let body = r#"{"code": "plan-required", "message": "This market needs a plan.",
+            "required_plan": {"name": "Nasdaq Lite"}}"#;
+
+        assert_eq!(
+            extract_refusal(body),
+            (
+                Some(SmolStr::new("plan-required")),
+                "This market needs a plan.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_retired_host_answer_carries_no_code() {
+        // The measured 410 from the pre-3.0 data host: `status` is a number, not a code.
+        assert_eq!(
+            extract_refusal(r#"{"detail": "Look at the new documentation", "status": 410}"#),
+            (None, "Look at the new documentation".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_empty_or_non_string_code_is_no_code() {
+        assert_eq!(extract_refusal(r#"{"code": "", "message": "m"}"#).0, None);
+        assert_eq!(extract_refusal(r#"{"code": 7, "message": "m"}"#).0, None);
+    }
+
+    #[test]
     fn single_encoded_detail_is_read_directly() {
         // The measured 401 shape.
-        assert_eq!(
-            extract_detail(r#"{"detail":"invalid api key"}"#),
-            "invalid api key"
-        );
+        assert_eq!(detail(r#"{"detail":"invalid api key"}"#), "invalid api key");
     }
 
     #[test]
@@ -815,10 +662,7 @@ mod tests {
         // level would put raw JSON in front of the user.
         let body = r#"{"detail":"{\"detail\":\"invalid timeframe '7q'; valid: 1s, 5s, 15s\"}"}"#;
 
-        assert_eq!(
-            extract_detail(body),
-            "invalid timeframe '7q'; valid: 1s, 5s, 15s"
-        );
+        assert_eq!(detail(body), "invalid timeframe '7q'; valid: 1s, 5s, 15s");
     }
 
     #[test]
@@ -828,7 +672,7 @@ mod tests {
             r#"{"detail":"{\"detail\":\"'NOPE_XYZ' has no candle data; browse /catalog\"}"}"#;
 
         assert_eq!(
-            extract_detail(body),
+            detail(body),
             "'NOPE_XYZ' has no candle data; browse /catalog"
         );
     }
@@ -837,21 +681,21 @@ mod tests {
     fn a_non_json_body_is_returned_as_is() {
         // A proxy or CDN error page is not in either shape, and is still the best diagnostic there is.
         assert_eq!(
-            extract_detail("<html>502 Bad Gateway</html>"),
+            detail("<html>502 Bad Gateway</html>"),
             "<html>502 Bad Gateway</html>"
         );
     }
 
     #[test]
     fn json_without_a_detail_field_is_returned_whole() {
-        assert_eq!(extract_detail(r#"{"error":"nope"}"#), r#"{"error":"nope"}"#);
+        assert_eq!(detail(r#"{"error":"nope"}"#), r#"{"error":"nope"}"#);
     }
 
     #[test]
     fn a_non_string_detail_is_not_unwrapped() {
         // Only a re-encoded *string* is a nesting level; an object is already the message.
         assert_eq!(
-            extract_detail(r#"{"detail":{"code":7}}"#),
+            detail(r#"{"detail":{"code":7}}"#),
             r#"{"detail":{"code":7}}"#
         );
     }
@@ -860,7 +704,7 @@ mod tests {
     fn an_oversized_diagnostic_is_truncated() {
         let body = format!(r#"{{"detail":"{}"}}"#, "a".repeat(MAX_DETAIL_BYTES * 3));
 
-        assert_eq!(extract_detail(&body).len(), MAX_DETAIL_BYTES);
+        assert_eq!(detail(&body).len(), MAX_DETAIL_BYTES);
     }
 
     #[test]
@@ -883,12 +727,12 @@ mod tests {
             expected = wrap(&expected);
         }
 
-        assert_eq!(extract_detail(&body), expected);
+        assert_eq!(detail(&body), expected);
     }
 
     #[test]
     fn an_empty_body_yields_an_empty_diagnostic() {
-        assert_eq!(extract_detail(""), "");
+        assert_eq!(detail(""), "");
     }
 
     /// The classification a consumer actually branches on.
@@ -903,7 +747,6 @@ mod tests {
         // tell "wait and try again" from "stop" without substring-matching a `Display`.
         assert!(LseErrorKind::RateLimit.is_resumable());
         assert!(LseErrorKind::Network.is_resumable());
-        assert!(LseErrorKind::Timeout.is_resumable());
 
         assert!(!LseErrorKind::Authentication.is_resumable());
         assert!(!LseErrorKind::Api.is_resumable());
@@ -920,6 +763,7 @@ mod tests {
         // abandon a fetch that a 60-second wait would have completed.
         let rate_limited = LseError::RateLimited {
             retry_after: Some(Duration::from_secs(60)),
+            code: None,
         };
         assert_eq!(rate_limited.kind(), LseErrorKind::RateLimit);
         assert!(rate_limited.kind().is_resumable());
@@ -932,22 +776,15 @@ mod tests {
     }
 
     #[test]
-    fn an_exhausted_allowance_is_a_rate_limit_and_an_export_timeout_is_a_timeout() {
-        // Both are export-path variants that a naive reading would file under `Api` -- they arrive
-        // as a 429 and as a job that never finished. Classifying either as terminal would stop a
-        // consumer that only had to wait.
-        assert_eq!(
-            LseError::QuotaExceeded { status: None }.kind(),
-            LseErrorKind::RateLimit
-        );
-        assert_eq!(
-            LseError::ExportTimeout {
-                job_id: "job-1".to_owned(),
-                status: "running".to_owned(),
-            }
-            .kind(),
-            LseErrorKind::Timeout
-        );
+    fn a_file_damaged_in_transit_is_resumable() {
+        // Nothing from such a file was kept, and the provider builds it afresh on the next call,
+        // so filing these under `Decode` would stop a consumer that only had to call again.
+        let error = LseError::IntegrityMismatch {
+            expected: "abc".to_owned(),
+            actual: "def".to_owned(),
+        };
+        assert_eq!(error.kind(), LseErrorKind::Network, "{error}");
+        assert!(error.kind().is_resumable());
     }
 
     #[test]
@@ -956,25 +793,18 @@ mod tests {
         // answered, so `status` is a success code -- but the bytes are not what they claim to be.
         // Filing these under `Api` would tell a consumer to fix its request, which cannot help.
         let decode_variants = [
-            LseError::IntegrityMismatch {
-                path: std::path::PathBuf::from("/tmp/export.parquet.part"),
-                expected: "abc".to_owned(),
-                actual: "def".to_owned(),
-                discarded: true,
+            LseError::MissingChecksum,
+            LseError::ExportMismatch {
+                field: "adjusted",
+                requested: "true".to_owned(),
+                reported: "false".to_owned(),
             },
-            LseError::ExportJobMismatch {
-                job_id: "job-1".to_owned(),
-                field: "symbol".to_owned(),
-                requested: "BP.L".to_owned(),
-                reported: "BP".to_owned(),
+            LseError::UnexpectedTradeKind {
+                kind: "quote".to_owned(),
             },
             LseError::NonMonotonicTimestamps {
                 previous: DateTime::UNIX_EPOCH,
                 found: DateTime::UNIX_EPOCH,
-            },
-            LseError::SymbolMismatch {
-                expected: "BP.L".to_owned(),
-                found: "BP".to_owned(),
             },
         ];
 
@@ -986,6 +816,7 @@ mod tests {
         assert_eq!(
             LseError::Api {
                 status: 404,
+                code: Some(SmolStr::new("symbol-unknown")),
                 message: "no candle data".to_owned(),
             }
             .kind(),
@@ -998,7 +829,15 @@ mod tests {
         // These are all detected before or independently of the request, so reporting them as the
         // provider's fault would send the caller looking in the wrong place.
         let caller_variants = [
-            LseError::UnknownDataset("nope".to_owned()),
+            LseError::UnknownQuoteAsset {
+                symbol: "ASML.EU".to_owned(),
+            },
+            LseError::DestinationExists {
+                path: std::path::PathBuf::from("/tmp/export.parquet"),
+            },
+            LseError::UnsupportedExportData {
+                data: "greeks".to_owned(),
+            },
             LseError::UnsupportedInterval {
                 interval: CandleInterval::Sec1,
             },
@@ -1027,7 +866,10 @@ mod tests {
         // The reason `DataError::Lse` is a struct variant at all. Once an LSE failure is flattened
         // for the generic stream helpers, `message` is a `String` and the classification would be
         // unrecoverable from it -- so `kind` has to be carried alongside, not derived later.
-        let error = crate::error::DataError::from(LseError::RateLimited { retry_after: None });
+        let error = crate::error::DataError::from(LseError::RateLimited {
+            retry_after: None,
+            code: None,
+        });
 
         let crate::error::DataError::Lse { kind, message } = &error else {
             panic!("unexpected error variant: {error:?}")

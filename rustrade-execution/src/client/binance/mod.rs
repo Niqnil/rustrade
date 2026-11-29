@@ -22,12 +22,27 @@
 //!   not a guarantee: the filters that need a reference price or account state stay the venue's.
 //! - **Loading.** Rules refresh hourly. A failed refresh keeps the old rules for up to 24 hours,
 //!   and a symbol with no rules is sent unchecked, with a warning. `load_rules` on each client
-//!   loads a set of symbols ahead of their first order.
+//!   loads a set of symbols ahead of their first order, and `load_specs` loads them the same way
+//!   and returns each as an `InstrumentSpec` for the symbol's
+//!   [`Instrument`](rustrade_instrument::instrument::Instrument), counted in
+//!   [`OrderQuantityUnits::Base`](rustrade_instrument::instrument::spec::OrderQuantityUnits::Base)
+//!   (see [`OrderRules::instrument_spec`](crate::rules::OrderRules::instrument_spec)).
 //! - **Margin** has no rules endpoint of its own, so [`BinanceMargin`] uses the pair's spot
 //!   rules, which a margin order obeys.
 //! - **Turning it off.** `pre_send_rules` on each config takes
 //!   [`PreSendRules::Off`](crate::rules::PreSendRules::Off) to send every order and leave the
 //!   rules to Binance, for when the loaded rules could be out of date.
+//!
+//! # Time in force
+//! [`BinanceSpot`] and [`BinanceMargin`] take `GoodUntilCancelled` and `ImmediateOrCancel` on
+//! every order kind, `post_only` on a limit order alone, which goes out as `LIMIT_MAKER`, and
+//! `FillOrKill` on a limit-priced order alone ([`BinanceSpot::TIME_IN_FORCE`]). They refuse any
+//! other unsent with
+//! [`OrderError::UnsupportedTimeInForce`](crate::error::OrderError::UnsupportedTimeInForce),
+//! rather than drop it: a market, stop, take-profit or trailing order carries no `timeInForce` to
+//! Binance and works as a market order, which fills what it can and expires the rest. So
+//! `GoodUntilEndOfDay`, `GoodTillDate`, `AtOpen` or `AtClose` would otherwise be lost, and
+//! `post_only` or `FillOrKill` broken.
 //!
 //! # Every fill on the account is delivered
 //!
@@ -111,6 +126,38 @@
 //! - **Cost.** One account read per reconnect: weight 20 on spot, 10 on cross margin, and 10 per
 //!   five isolated pairs.
 //!
+//! # Orders amended outside the client
+//!
+//! A spot keep-priority amend made outside this client, such as in Binance's interface or by
+//! another program, keeps the order's venue order id and lowers its quantity. [`BinanceSpot`]'s
+//! account stream reports it as the order's new state. Margin has no amend.
+//!
+//! - **A new client order id.** An amend that names a new client order id, or names none, so that
+//!   Binance gives the order a random one, renames the order. The stream reports it under the new
+//!   id, linked to the order it renames
+//!   ([`OrderReport::replaces`](crate::order::report::OrderReport::replaces): the same venue order
+//!   id and the old client order id), and a reader follows the order to its new id. Only the
+//!   amend's own report links the two ids, and Binance no longer finds the order by the old one.
+//! - **An amend down to the filled quantity or below** ends the order, in the amend's own report:
+//!   it is reported ended as [`Expired`](crate::order::state::Expired), with what filled.
+//! - **A rename made while the stream was disconnected** is followed by the reconnect's check of
+//!   the orders held as live, which reports the order under its new id, linked to the order held,
+//!   as the stream would have:
+//!   - **listed open** under a new client order id, with the venue order id held for the order:
+//!     from the open-order listing, with no further request;
+//!   - **not listed**, live or ended: Binance answers the client order id held with `-2013`, so the
+//!     order is looked up by the venue order id held (weight 4 more), and found there under its
+//!     new client order id.
+//!
+//!   An order held without its venue order id, as one whose placement the stream never confirmed,
+//!   cannot be found so, and is dropped as one Binance does not know, with a warning.
+//!   [`OrderStatusClient::fetch_ended_orders`](crate::client::OrderStatusClient::fetch_ended_orders)
+//!   leaves such a renamed order out (see [`BinanceSpot`]'s implementation).
+//! - **A client order id a rename left can be reused.** Binance accepts a new order under it,
+//!   even while the renamed order is open, and a lookup by it then finds the new order. So a
+//!   lookup by client order id that finds an order under another venue order id than the one held
+//!   is not taken for the order held, which is looked up by its venue order id instead.
+//!
 //! # Signed requests are stamped on Binance's clock
 //!
 //! Binance refuses a signed request stamped 1 s or more ahead of its clock, or more than
@@ -188,6 +235,9 @@ mod commission;
 mod margin;
 mod restatement;
 mod rules;
+#[cfg(test)]
+#[allow(clippy::expect_used)] // Test helpers: a failure to set up the canned answer should panic.
+mod sdk_errors;
 mod server_time;
 mod shared;
 mod spot;

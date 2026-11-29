@@ -39,7 +39,7 @@ use super::shared::{
 use crate::{
     error::{OrderError, UnindexedClientError},
     order::OrderKind,
-    rules::{OrderRules, PreSendRules, ValueRule},
+    rules::{InstrumentSpecError, OrderRules, PreSendRules, ValueRule},
 };
 use binance_sdk::spot::rest_api::{
     ExchangeInfoParams, ExchangeInfoResponseSymbolsInner, MyFiltersResponseSymbolFiltersInner,
@@ -47,8 +47,13 @@ use binance_sdk::spot::rest_api::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
-use rustrade_instrument::Side;
-use rustrade_instrument::instrument::name::InstrumentNameExchange;
+use rustrade_instrument::{
+    Side,
+    instrument::{
+        name::InstrumentNameExchange,
+        spec::{InstrumentSpec, OrderQuantityUnits},
+    },
+};
 use smol_str::SmolStr;
 use std::{collections::HashMap, future::Future, str::FromStr, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -135,11 +140,11 @@ impl RulesCache {
         }
     }
 
-    /// Hold `rules` as just loaded, for symbols loaded together.
-    pub(crate) fn store(&self, rules: &HashMap<SmolStr, OrderRules>) {
+    /// Hold the rules of `listed` as just loaded, for symbols loaded together.
+    pub(crate) fn store(&self, listed: &HashMap<SmolStr, OrderRules>) {
         let now = Instant::now();
         let mut entries = self.entries.lock();
-        for (symbol, rules) in rules {
+        for (symbol, rules) in listed {
             entries.insert(
                 symbol.clone(),
                 Loaded {
@@ -227,7 +232,7 @@ impl RulesLoader {
             .cache
             .rules(symbol, || async {
                 let wanted = [symbol.to_owned()];
-                let mut loaded = fetch_rules(&self.rest, &self.rate_limiter, &wanted)
+                let mut loaded = fetch_symbols(&self.rest, &self.rate_limiter, &wanted)
                     .await
                     .map_err(|error| error.to_string())?;
                 Ok(loaded.remove(symbol))
@@ -244,6 +249,39 @@ impl RulesLoader {
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<HashMap<InstrumentNameExchange, OrderRules>, UnindexedClientError> {
+        Ok(self
+            .load_listed(instruments)
+            .await?
+            .into_iter()
+            .map(|(symbol, rules)| (InstrumentNameExchange::new(symbol), rules))
+            .collect())
+    }
+
+    /// Load the rules of `instruments` now, hold them, and return each as an [`InstrumentSpec`]
+    /// counted in [`OrderQuantityUnits::Base`], as `load_specs` on the clients.
+    pub(crate) async fn load_specs<AssetKey>(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> LoadedSpecs<AssetKey> {
+        Ok(self
+            .load_listed(instruments)
+            .await?
+            .into_iter()
+            .map(|(symbol, rules)| {
+                (
+                    InstrumentNameExchange::new(symbol),
+                    rules.instrument_spec(OrderQuantityUnits::Base),
+                )
+            })
+            .collect())
+    }
+
+    /// Read `instruments` from `exchangeInfo` and hold their rules. Asks for nothing when
+    /// `instruments` is empty.
+    async fn load_listed(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> Result<HashMap<SmolStr, OrderRules>, UnindexedClientError> {
         if instruments.is_empty() {
             return Ok(HashMap::new());
         }
@@ -251,22 +289,25 @@ impl RulesLoader {
             .iter()
             .map(|instrument| instrument.name().to_string())
             .collect();
-        let loaded = fetch_rules(&self.rest, &self.rate_limiter, &symbols)
+        let loaded = fetch_symbols(&self.rest, &self.rate_limiter, &symbols)
             .await
             .map_err(|error| classify_rest_query_error(&error, None))?;
         self.cache.store(&loaded);
-        Ok(loaded
-            .into_iter()
-            .map(|(symbol, rules)| (InstrumentNameExchange::new(symbol), rules))
-            .collect())
+        Ok(loaded)
     }
 }
 
-/// Read the rules of `symbols` from the spot `exchangeInfo`, with the rate-limit retry the
+/// What `load_specs` on the clients returns: each instrument's spec, or why its rules make none.
+pub(crate) type LoadedSpecs<AssetKey> = Result<
+    HashMap<InstrumentNameExchange, Result<InstrumentSpec<AssetKey>, InstrumentSpecError>>,
+    UnindexedClientError,
+>;
+
+/// Read `symbols` from the spot `exchangeInfo`, with the rate-limit retry the
 /// clients' other requests have. A symbol Binance lists no rules for is absent from the result.
 ///
 /// Binance refuses the whole request when one symbol is not listed.
-pub(crate) async fn fetch_rules(
+pub(crate) async fn fetch_symbols(
     rest: &Arc<RestApi>,
     rate_limiter: &RateLimitTracker,
     symbols: &[String],

@@ -1,9 +1,4 @@
 //! What the provider answers a `subscribe` with.
-//!
-//! The replay window's own boundary frames are decoded on the stream instead, by
-//! [`LseMessage`](super::tick::LseMessage) — see
-//! [`ReplayStarted`](super::tick::LseMessage::ReplayStarted) for why the handshake is the wrong
-//! place to read them.
 
 use rustrade_integration::{Validator, error::SocketError};
 use serde::{Deserialize, Serialize};
@@ -24,16 +19,14 @@ use smol_str::SmolStr;
 /// supplies, *before* any subscribe is sent — which is also what keeps a bad batch from spending
 /// slots it can never get back.
 ///
-/// # Why replay frames are deliberately not modelled here
+/// # Why stream frames are deliberately not modelled here
 /// A validator counts every frame that deserialises into this type and validates `Ok` as one more
 /// subscription confirmed — the connector's declared
 /// [`SubValidator`](crate::exchange::Connector::SubValidator) does. The shared
 /// [`connection`](super::connection) decodes a frame as this type only when its `type` names an
-/// answer, but the type must stay safe for any validator to count. A `replay_started` frame
-/// modelled as a success would inflate that count and end validation before the last real
-/// confirmation arrived. It is decoded on the stream instead, and reaches the transformer as stream
-/// data — the same route ticks take. For the same reason this enum has no catch-all
-/// variant: one would swallow ticks into the success count.
+/// answer, but the type must stay safe for any validator to count. A tick or a `pong` modelled as
+/// a success would inflate that count and end validation before the last real confirmation
+/// arrived, so this enum has no catch-all variant.
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LseSubResponse {
@@ -196,15 +189,6 @@ mod tests {
         assert!(error.contains("NOPE"), "{error}");
     }
 
-    #[test]
-    fn a_rejected_replay_start_fails_validation() {
-        let input = r#"{"type":"error","code":"INVALID_START",
-            "message":"Invalid start: could not convert string to float"}"#;
-        let response: LseSubResponse = serde_json::from_str(input).unwrap();
-
-        assert!(response.validate().is_err());
-    }
-
     /// An error frame that fails to deserialise would be reclassified as stream data and silently
     /// dropped, turning a loud rejection into no signal at all.
     #[test]
@@ -214,15 +198,14 @@ mod tests {
     }
 
     /// The subscription validator counts everything that deserialises into [`LseSubResponse`] as a
-    /// confirmation. Ticks and replay frames must therefore NOT deserialise into it — they take
+    /// confirmation. Ticks and control frames must therefore NOT deserialise into it — they take
     /// the buffered-events path instead.
     #[test]
     fn stream_frames_do_not_deserialise_as_subscription_responses() {
         for input in [
             r#"{"type":"tick","symbol":"EUR/USD","ts":"2026-01-02T09:37:24.760146+00:00",
                 "price":1.1,"bid":1.1,"ask":1.1001,"volume":1.0}"#,
-            r#"{"type":"replay_started","symbol":"BTC/USD","from":"2026-01-02T09:39:31+00:00"}"#,
-            r#"{"type":"replay_complete","symbol":"BTC/USD","rows":41,"buffered_drained":9}"#,
+            r#"{"type":"pong","ts":1795869350}"#,
             r#"{"type":"tick","symbol":"TEST261231C00010500","ts":"2026-01-02T15:00:00+00:00",
                 "price":1.25,"bid":null,"ask":null,"volume":3,"name":"TEST $10.50 Call Dec 31"}"#,
         ] {

@@ -51,7 +51,7 @@ mod actor;
 pub(crate) mod elements;
 mod registry;
 
-pub(crate) use registry::{Registration, Registry};
+pub(crate) use registry::Registry;
 
 use self::actor::Actor;
 use fnv::FnvHashMap;
@@ -87,7 +87,9 @@ use url::Url;
 /// bounded by what the provider sends within the window.
 pub const REATTACH_GRACE: Duration = Duration::from_secs(30);
 
-/// How long a release waits for the provider to confirm an unsubscribe, where it confirms one.
+/// How long a release may take: writing its unsubscribe frames, and waiting for the provider to
+/// confirm them where it confirms an unsubscribe. Closing the socket gets a limit of the same
+/// length of its own.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Identifies one attach for the lifetime of the connection task. Never reused.
@@ -117,7 +119,10 @@ pub(crate) trait Protocol: Debug + Sized + Send + 'static {
     /// For a provider whose sockets can die without a close — a dropped route, a provider that
     /// stops answering — and whose streams can be quiet for longer than the consumer would wait to
     /// notice. A socket that delivers nothing, not even the pong, between one ping and the next is
-    /// lost, so a dead socket is noticed within twice the interval.
+    /// lost, and so is one whose ping cannot be written before the next is due, so a dead socket
+    /// is noticed within twice the interval.
+    ///
+    /// Each ping is [`ping`](Self::ping).
     const KEEPALIVE: Option<Duration> = None;
 
     /// Appended to the warning for frames discarded when a reconnect is lost before the stream
@@ -144,10 +149,12 @@ pub(crate) trait Protocol: Debug + Sized + Send + 'static {
     /// Waits for the answers to one request.
     type Handshake: Handshake<Self::Answer>;
 
-    /// Open and authenticate a socket to `url`.
+    /// Open and authenticate a socket to `url`, giving up on establishing the connection after
+    /// `connect_timeout` ([`SocketError::ConnectTimeout`]).
     fn connect(
         credentials: &Self::Credentials,
         url: &Url,
+        connect_timeout: Duration,
     ) -> impl Future<Output = Result<(WebSocket, Self::Session), SocketError>> + Send;
 
     /// Refuse `request` before anything is sent on its behalf, if it cannot succeed.
@@ -181,34 +188,25 @@ pub(crate) trait Protocol: Debug + Sized + Send + 'static {
     fn refused(error: SocketError) -> SocketError {
         error
     }
+
+    /// What the connection sends every [`KEEPALIVE`](Self::KEEPALIVE): a WebSocket ping frame,
+    /// unless the provider counts only its own messages as a client being alive.
+    fn ping() -> WsMessage {
+        WsMessage::Ping(Default::default())
+    }
 }
 
 /// A stream's batch, as a [`Protocol`] keeps it beyond its exchange, kind and slots.
 pub(crate) trait Batch: Debug + Send + 'static {
-    /// Handed to the stream with its attachment.
-    type Attached: Debug + Default + Send;
-
     /// Whether `other` is this batch's stream re-attaching, given an equal exchange, kind and
     /// slots.
     fn is_same_stream(&self, other: &Self) -> bool;
-
-    /// What the stream is handed with its attachment.
-    fn attached(&self) -> Self::Attached;
-
-    /// Forget whatever belonged to the socket that was lost: a reconnect starts afresh.
-    fn reset(&mut self);
 }
 
 impl Batch for () {
-    type Attached = ();
-
     fn is_same_stream(&self, _: &Self) -> bool {
         true
     }
-
-    fn attached(&self) {}
-
-    fn reset(&mut self) {}
 }
 
 /// Waits for the answers to one request.
@@ -256,7 +254,11 @@ pub(crate) struct AttachRequest<P: Protocol> {
     pub(crate) kind: &'static str,
     /// The distinct slots requested, in request order.
     pub(crate) slots: Vec<P::Slot>,
+    /// How long subscribing may take, from building the subscribe frames until the handshake
+    /// settles: writing the frames and waiting for the answer share it.
     pub(crate) timeout: Duration,
+    /// How long opening the socket may take, should this attach have to open it.
+    pub(crate) connect_timeout: Duration,
     pub(crate) batch: P::Batch,
 }
 
@@ -355,19 +357,11 @@ fn task_stopped<P: Protocol>() -> SocketError {
 #[derive(Debug)]
 pub(crate) struct Attachment<P: Protocol> {
     frames: mpsc::UnboundedReceiver<WsMessage>,
-    attached: <P::Batch as Batch>::Attached,
     _detach: Detach<P>,
 }
 
-impl<P: Protocol> Attachment<P> {
-    /// Take what the stream was handed with its attachment.
-    pub(crate) fn take_attached(&mut self) -> <P::Batch as Batch>::Attached {
-        std::mem::take(&mut self.attached)
-    }
-}
-
 // Nothing in an attachment is ever pinned: its stream is polled through the receiver alone. Stated
-// because an auto-derived `Unpin` would demand it of every provider's `Attached`.
+// because an auto-derived `Unpin` would demand it of every provider's `Protocol`.
 impl<P: Protocol> Unpin for Attachment<P> {}
 
 impl<P: Protocol> Stream for Attachment<P> {

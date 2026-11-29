@@ -69,6 +69,27 @@ pub mod lse;
 #[cfg(feature = "thetadata")]
 pub mod thetadata;
 
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "sec-edgar")]
+pub mod sec_edgar;
+
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "alpha-vantage")]
+pub mod alpha_vantage;
+
+/// New York wall-clock times, shared by the providers that report US market times without an
+/// offset.
+#[cfg(any(
+    feature = "thetadata",
+    feature = "sec-edgar",
+    feature = "alpha-vantage"
+))]
+pub(crate) mod new_york;
+
+/// Even request spacing, shared by the REST providers whose limits are a request rate.
+#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+pub(crate) mod pacer;
+
 /// OSI option contract symbols, shared by the providers that spell contracts that way.
 #[cfg(any(feature = "lse", feature = "massive"))]
 pub(crate) mod osi;
@@ -104,7 +125,7 @@ where
     type Stream: MarketStream<Self, Instrument, Kind>;
 }
 
-/// Primary exchange abstraction. Defines how to translate Barter types into exchange specific
+/// Primary exchange abstraction. Defines how to translate this crate's types into exchange specific
 /// types, as well as connecting, subscribing, and interacting with the exchange server.
 ///
 /// ### Notes
@@ -116,7 +137,7 @@ where
     /// Unique identifier for the exchange server being connected with.
     const ID: ExchangeId;
 
-    /// Type that defines how to translate a Barter `Subscription` into an exchange specific
+    /// Type that defines how to translate a `Subscription` into an exchange specific
     /// channel to be subscribed to.
     ///
     /// ### Examples
@@ -124,7 +145,7 @@ where
     /// - [`KrakenChannel("trade")`](kraken::channel::KrakenChannel)
     type Channel: AsRef<str>;
 
-    /// Type that defines how to translate a Barter
+    /// Type that defines how to translate a
     /// `Subscription` into an exchange specific market that
     /// can be subscribed to.
     ///
@@ -187,6 +208,16 @@ where
     /// responses to actioned `Subscription` requests.
     fn subscription_timeout() -> Duration {
         DEFAULT_SUBSCRIPTION_TIMEOUT
+    }
+
+    /// How long establishing a connection to the venue may take (the TCP connect, the TLS
+    /// handshake and the WebSocket upgrade together) before the attempt is abandoned with
+    /// [`DataError::ConnectTimeout`](crate::error::DataError::ConnectTimeout).
+    ///
+    /// Defaults to
+    /// [`DEFAULT_CONNECT_TIMEOUT`](rustrade_integration::protocol::websocket::DEFAULT_CONNECT_TIMEOUT).
+    fn connect_timeout() -> Duration {
+        rustrade_integration::protocol::websocket::DEFAULT_CONNECT_TIMEOUT
     }
 }
 

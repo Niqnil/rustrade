@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-execution"
-version = "0.22.0"
+version = "0.23.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -25,6 +25,9 @@ alpaca = [
     "dep:serde_json",
     "serde_json/raw_value", # RawValue borrow for zero-copy WS data field parsing
     "dep:indexmap",
+    # To place Alpaca's expiry-day deadline, which it states in New York time, as an instant. No
+    # new crate enters the graph: rustrade-instrument depends on chrono-tz already.
+    "dep:chrono-tz",
 ]
 binance = [
     "dep:binance-sdk",
@@ -32,11 +35,13 @@ binance = [
     "serde_json/raw_value", # RawValue borrow for zero-copy WS user-data frame parsing
     "dep:anyhow",
     # To name `reqwest::Method` for the margin new-order and cancel requests, which go through
-    # the SDK's `common::utils::send_request` (and its own reqwest client); and to send the spot
-    # cancel-replace, whose error answers the SDK cannot return whole, with our own client. No
-    # new crate enters the graph — reqwest is already a workspace dep and a binance-sdk
-    # transitive dep.
+    # the SDK's `common::utils::send_request` (and its own reqwest client). No new crate enters
+    # the graph — reqwest is already a workspace dep and a binance-sdk transitive dep.
     "dep:reqwest",
+    # To refuse redirects in binance-sdk's own HTTP client, through the `HttpAgent` its REST
+    # configuration takes, which hands over a reqwest 0.12 `ClientBuilder`. No new crate enters the
+    # graph: it is the SDK's own reqwest.
+    "dep:reqwest012",
 ]
 ibkr = [
     "dep:ibapi",
@@ -103,8 +108,11 @@ reqwest = { workspace = true, optional = true } # HTTP client for Alpaca REST AP
 # `margin_trading` is bundled with `spot` under the single `binance` feature (one feature per
 # exchange, matching alpaca/ibkr/hyperliquid). It ships ahead of the BinanceMargin client being
 # fully wired so spot + margin compile together; spot-only users pay the margin module's build cost.
-binance-sdk = { version = "=77.2.0", features = ["spot", "margin_trading"], optional = true }
+binance-sdk = { version = "=78.1.0", features = ["spot", "margin_trading"], optional = true }
 anyhow = { workspace = true, optional = true }                              # Required: binance-sdk's public API returns anyhow::Result
+# The reqwest major binance-sdk builds its client with, to name `redirect::Policy` for it. Keep it
+# on the SDK's major on each SDK bump: on a mismatch the `HttpAgent` closure no longer compiles.
+reqwest012 = { package = "reqwest", version = "0.12", default-features = false, optional = true }
 
 # Shared between "alpaca" and "binance" features
 serde_json = { workspace = true, optional = true }

@@ -37,8 +37,7 @@
 //   quantity is settled instead by the terminal report's own z, or by fetch_open_orders.
 
 use super::cancel_replace::{
-    CANCEL_REPLACE_PATH, CancelReplaceRequest, CancelTarget, SignedRest, cancel_replace_query,
-    open_refused_legs, read_legs, refused_legs,
+    CancelReplaceRequest, CancelTarget, LegsAnswer, open_refused_legs, read_legs, refused_legs,
 };
 use super::commission::{CommissionRates, fetch_commission_rates};
 use super::restatement::{
@@ -47,32 +46,35 @@ use super::restatement::{
 use super::rules::RulesLoader;
 use super::server_time::{ServerTime, SigningClock, default_server_time_sync, read_server_time};
 use super::shared::{
-    AbortOnDropStream, BINANCE_MAX_TRADES, BinanceOrderType, BinanceTimeInForce,
-    CONNECT_TIMEOUT_SECS, Disconnect, DisconnectOnDrop, ExecutionReport,
-    FILL_RECOVERY_TIMEOUT_SECS, HEARTBEAT_TIMEOUT_SECS, HandshakeRefusal, MyTradesFrom,
-    ORDER_EXECUTIONS_BUDGET, OpenOrderListing, PlacementResponse, RateLimitTracker, RequestKind,
-    SharedDedupCache, UnhandledEvents, UnrecoveredFills, UnsubscribeOnDrop, UserDataFrame,
-    WeightPool, account_position_time, answer_time, binance_filled_qty, classify_order_kind_tif,
-    classify_rest_order_error, classify_rest_query_error, classify_ws_order_error,
+    AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
+    BinanceTimeInForce, CONNECT_TIMEOUT_SECS, CallerText, Disconnect, DisconnectOnDrop,
+    ExecutionReport, FILL_RECOVERY_TIMEOUT_SECS, HEARTBEAT_TIMEOUT_SECS, HandshakeRefusal,
+    MyTradesFrom, ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS, OpenOrderListing,
+    PlacementResponse, RateLimitTracker, RequestKind, SharedDedupCache, UnhandledEvents,
+    UnrecoveredFills, UnsubscribeOnDrop, UserDataFrame, WeightPool, account_position_time,
+    answer_time, binance_filled_qty, classify_order_kind_tif, classify_rest_order_error,
+    classify_rest_query_error, classify_rest_symbol_query_error, classify_ws_order_error,
     convert_ended_order, convert_execution_report, convert_open_order_listing,
-    convert_open_order_owned_symbol, dedup_key_from_event, disconnect_error, disconnect_lookback,
-    drop_after, frame_excerpt, gap_failed, gap_time, is_duplicate, is_unknown_order,
+    convert_open_order_owned_symbol, convert_order_report, dedup_key_from_event, disconnect_error,
+    disconnect_lookback, drop_after, gap_failed, gap_time, is_duplicate, is_unknown_order,
     log_unhandled_event, log_unrecognised_frame, new_dedup_cache, parse_user_data_frame,
-    placed_order_state, recovered_order_cids, recovered_order_totals, response_decode_error,
-    rest_call_with_retry, rest_read_with_retry, retry_or_end, trailing_params, unix_ms,
-    unreadable_answer,
+    placed_order_state, recovered_order_cids, recovered_order_totals, refusing_redirects,
+    response_decode_error, rest_call_with_retry, rest_read_with_retry, retry_or_end,
+    trailing_params, unix_ms, unreadable_answer,
 };
+use crate::client::listed_order::ListedOrder;
+use crate::client::log_excerpt::frame_excerpt;
 use crate::client::venue_clock::HostMoment;
-use crate::rules::{OrderRules, PreSendRules};
+use crate::rules::{InstrumentSpecError, OrderRules, PreSendRules};
 use crate::{
     AccountEventKind, AccountSnapshot, FillRecoveryFailure, InstrumentAccountSnapshot,
     UnindexedAccountEvent, UnindexedAccountSnapshot,
-    balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate},
+    balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate, is_requested},
     client::{
         ExecutionClient, OrderStatusClient,
         order_recovery::{
-            KnownLiveOrders, OpenListing, OrderLookup, SharedKnownLiveOrders, UncheckedOrders,
-            fetch_ended_by_key, recover_ended_orders,
+            KnownLiveOrders, Listed, OpenListing, OrderLookup, SharedKnownLiveOrders,
+            UncheckedOrders, fetch_ended_by_key, recover_ended_orders,
         },
         reconnect_budget::{BackoffLimits, ReconnectBudget},
     },
@@ -83,8 +85,10 @@ use crate::{
     },
     margin::MarginEffect,
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind, UnindexedInactiveOrder,
+        UnindexedOrderKey,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
+        report::Replaces,
         request::{
             CancelReplaceAnswer, OnCancelFailure, OrderRequestCancel, OrderRequestOpen,
             UnindexedOrderResponseCancel,
@@ -97,14 +101,14 @@ use crate::{
 };
 use binance_sdk::{
     common::{
-        config::{ConfigurationRestApi, ConfigurationWebsocketApi},
-        constants::{SPOT_REST_API_PROD_URL, SPOT_REST_API_TESTNET_URL},
+        config::{ConfigurationRestApi, ConfigurationRestApiBuilder, ConfigurationWebsocketApi},
         models::WebsocketEvent,
     },
     spot::{
         SpotRestApi, SpotWsApi,
         rest_api::{
-            GetAccountParams, GetOpenOrdersParams, GetOrderParams, MyTradesParams, RestApi,
+            GetAccountParams, GetOpenOrdersParams, GetOrderParams, GetOrderResponse,
+            MyTradesParams, RestApi,
         },
         websocket_api::{
             OrderCancelParams, OrderPlaceParams, OrderPlaceSideEnum, OrderPlaceTimeInForceEnum,
@@ -114,14 +118,16 @@ use binance_sdk::{
     },
 };
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
-use fnv::FnvHashSet;
 use futures::stream::BoxStream;
+use itertools::Itertools as _;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     exchange::ExchangeId,
-    instrument::{kind::InstrumentKindDiscriminant, name::InstrumentNameExchange},
+    instrument::{
+        kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
+    },
 };
 use serde::Deserialize;
 use smol_str::format_smolstr;
@@ -428,8 +434,9 @@ pub struct BinanceSpot {
     // The symbols' tick, lot and notional rules, loaded on each symbol's first order. Shared by
     // every clone.
     rules: Arc<RulesLoader>,
-    // Signed REST requests sent past the SDK, for the cancel-replace answers it would cut short.
-    signed_rest: Arc<SignedRest>,
+    // The REST client for cancel-replace, an order request: bounded as the WS-API session bounds
+    // an order's answer, and never sent twice ([`BinanceSpot::build_order_rest`]).
+    order_rest: Arc<RestApi>,
 }
 
 impl std::fmt::Debug for BinanceSpot {
@@ -441,6 +448,23 @@ impl std::fmt::Debug for BinanceSpot {
 }
 
 impl BinanceSpot {
+    /// The time in force this client takes: `GoodUntilCancelled` and `ImmediateOrCancel` on every
+    /// order kind, `post_only` only on a limit order (sent as `LIMIT_MAKER`), and `FillOrKill`
+    /// only on a limit-priced order (limit, stop-limit, take-profit-limit or fixed-limit trailing
+    /// stop). It refuses any other with [`OrderError::UnsupportedTimeInForce`] before sending the
+    /// order.
+    ///
+    /// A market, stop, take-profit or trailing order goes out without a `timeInForce`, since
+    /// Binance takes none for them: it works on arrival, or rests until triggered and then works
+    /// as a market order, which fills what it can and expires the rest. So it could take
+    /// liquidity or fill in part, and is refused with `post_only` or `FillOrKill`.
+    ///
+    /// A simulated venue standing in for Binance Spot can take this set as its rule for `Spot`
+    /// instruments, through [`TimeInForceRules`](crate::client::mock::TimeInForceRules). That rule
+    /// is per instrument kind, so the simulated venue still takes `post_only` and `FillOrKill` on
+    /// the order kinds this client refuses them on.
+    pub const TIME_IN_FORCE: &'static [TimeInForceKind] = BINANCE_TIME_IN_FORCE;
+
     /// Load the order rules of `instruments` from Binance now, and hold them for
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
@@ -456,6 +480,35 @@ impl BinanceSpot {
         self.rules.load(instruments).await
     }
 
+    /// Load the order rules of `instruments` from Binance now, as
+    /// [`load_rules`](Self::load_rules) does, and return each instrument's as an
+    /// [`InstrumentSpec`] whose quantity is counted in
+    /// [`OrderQuantityUnits::Base`](rustrade_instrument::instrument::spec::OrderQuantityUnits::Base),
+    /// the instrument's own base asset.
+    ///
+    /// The spec's quantity step is the grid a market order's quantity sits on, which an order of
+    /// any kind can close: see [`OrderRules::instrument_spec`]. It is a copy of the rules as
+    /// loaded; the rules this client checks orders against are reloaded later, the spec is not.
+    ///
+    /// The spec names no asset, so it fits an instrument keyed by any `AssetKey`, indexed or not,
+    /// and [`Instrument::quantity_step`](rustrade_instrument::instrument::Instrument::quantity_step)
+    /// reads its step however the instrument spells its base. `AssetKey` is the asset key type of
+    /// the instruments the specs are for; name it (`load_specs::<AssetNameExchange>(..)`) where
+    /// it cannot be inferred.
+    ///
+    /// # Errors
+    /// As [`load_rules`](Self::load_rules). An instrument whose rules make no spec maps to its
+    /// [`InstrumentSpecError`].
+    pub async fn load_specs<AssetKey>(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> Result<
+        HashMap<InstrumentNameExchange, Result<InstrumentSpec<AssetKey>, InstrumentSpecError>>,
+        UnindexedClientError,
+    > {
+        self.rules.load_specs(instruments).await
+    }
+
     /// The account's commission rates on `instrument`: `GET /api/v3/account/commission`, at 20
     /// of Binance's per-IP request weight. [`CommissionRates`] says how Binance combines them.
     ///
@@ -464,7 +517,8 @@ impl BinanceSpot {
     ///
     /// # Errors
     ///
-    /// - [`ApiError::InstrumentInvalid`] for a symbol Binance does not list.
+    /// - [`ApiError::InstrumentInvalid`] for a symbol Binance does not list, or one it refuses
+    ///   as spelled: in lower case, or empty.
     /// - [`UnindexedClientError::Internal`] for an answer missing a rate, with a rate that does
     ///   not read as a decimal, or for another symbol.
     pub async fn fetch_commission_rates(
@@ -498,46 +552,66 @@ impl BinanceSpot {
 
     /// # Panics
     /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
-    #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
     fn build_rest(config: &BinanceSpotConfig, signing: Option<&SigningClock>) -> Arc<RestApi> {
-        let mut builder = ConfigurationRestApi::builder()
+        Self::rest_client(config, Self::rest_config_builder(config, signing))
+    }
+
+    /// The REST client for order requests sent over REST, a cancel-replace: to the same API as
+    /// [`build_rest`](Self::build_rest)'s and stamped on the same clock.
+    ///
+    /// Each request is bounded by [`ORDER_REST_TIMEOUT_MS`], the WS-API session's wait for an
+    /// order's answer, as a cancel-replace stands in for two such requests. And none is sent
+    /// again: the SDK re-sends a request whose answer it could not read, which for an order the
+    /// venue may have acted on.
+    ///
+    /// # Panics
+    /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
+    fn build_order_rest(
+        config: &BinanceSpotConfig,
+        signing: Option<&SigningClock>,
+    ) -> Arc<RestApi> {
+        Self::rest_client(config, Self::order_rest_config_builder(config, signing))
+    }
+
+    /// [`build_order_rest`](Self::build_order_rest)'s configuration.
+    fn order_rest_config_builder(
+        config: &BinanceSpotConfig,
+        signing: Option<&SigningClock>,
+    ) -> ConfigurationRestApiBuilder {
+        Self::rest_config_builder(config, signing)
+            .timeout(ORDER_REST_TIMEOUT_MS)
+            .retries(0)
+    }
+
+    /// A REST configuration signed with `config`'s credentials, on `signing`'s clock when set.
+    fn rest_config_builder(
+        config: &BinanceSpotConfig,
+        signing: Option<&SigningClock>,
+    ) -> ConfigurationRestApiBuilder {
+        let builder = ConfigurationRestApi::builder()
             .api_key(config.api_key.clone())
-            .api_secret(config.secret_key.clone());
-        if let Some(signing) = signing {
-            builder = builder.timestamp_provider(signing.provider());
+            .api_secret(config.secret_key.clone())
+            .agent(refusing_redirects());
+        match signing {
+            Some(signing) => builder.timestamp_provider(signing.provider()),
+            None => builder,
         }
+    }
+
+    /// The REST client `builder` configures, on `config`'s network.
+    #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
+    fn rest_client(
+        config: &BinanceSpotConfig,
+        builder: ConfigurationRestApiBuilder,
+    ) -> Arc<RestApi> {
         let rest_config = builder
             .build()
             .expect("failed to build Binance REST configuration");
-
         Arc::new(if config.testnet {
             SpotRestApi::testnet(rest_config)
         } else {
             SpotRestApi::production(rest_config)
         })
-    }
-
-    /// The signed REST requests the client sends past the SDK, to the same API as
-    /// [`build_rest`](Self::build_rest)'s and stamped on the same clock.
-    ///
-    /// Each is bounded by 5 s, the WS-API session's wait for an order's answer: a cancel-replace
-    /// stands in for two such requests.
-    fn build_signed_rest(
-        config: &BinanceSpotConfig,
-        signing: Option<&SigningClock>,
-    ) -> Arc<SignedRest> {
-        let base_url = if config.testnet {
-            SPOT_REST_API_TESTNET_URL
-        } else {
-            SPOT_REST_API_PROD_URL
-        };
-        Arc::new(SignedRest::new(
-            base_url.to_string(),
-            config.api_key.clone(),
-            config.secret_key.clone(),
-            signing.map(SigningClock::provider),
-            Duration::from_secs(5),
-        ))
     }
 
     /// Send `cancel` and `open` as one cancel-replace, which
@@ -591,8 +665,8 @@ impl BinanceSpot {
                 fields,
                 on_cancel_failure,
             };
-            let query = match request.params() {
-                Ok(params) => cancel_replace_query(params),
+            let params = match request.params() {
+                Ok(params) => params,
                 Err(e) => {
                     error!(%e, "BinanceSpot failed to build cancel-replace params");
                     let cancelled = self.cancel_order(cancel).await.state;
@@ -602,26 +676,19 @@ impl BinanceSpot {
             };
 
             let answer = rest_call_with_retry(
-                &self.signed_rest,
+                &self.order_rest,
                 &self.rate_limiter,
                 RequestKind::Order,
                 |rest| {
-                    let query = query.clone();
+                    let params = params.clone();
                     Box::pin(async move {
-                        let answer = rest
-                            .send(reqwest::Method::POST, CANCEL_REPLACE_PATH, query)
-                            .await?;
-                        if answer.reports_legs() {
-                            Ok(answer)
-                        } else {
-                            Err(answer.into_connector_error().into())
-                        }
+                        LegsAnswer::read(rest.order_cancel_replace(params).await).await
                     })
                 },
             )
             .await;
             match answer {
-                Ok(answer) => read_legs(&answer, &instrument, quantity),
+                Ok(answer) => read_legs(answer, &instrument, quantity),
                 Err(e) => refused_legs(
                     classify_rest_order_error(&e, &instrument),
                     on_cancel_failure,
@@ -846,44 +913,137 @@ async fn fetch_all_open_orders(
     Ok(orders)
 }
 
-/// Look the order under `key` up with `GET /api/v3/order` by its client order id (weight 4).
+/// Look the order under `key` up with `GET /api/v3/order` by its client order id (weight 4), and,
+/// where `held_id` is the venue order id the client holds for it, by that id when the client order
+/// id no longer finds it (weight 4 more).
+///
+/// The lookup by client order id comes first, as the key asked about. A keep-priority amend can
+/// give the order a new client order id under the same `orderId`, after which Binance does not
+/// know the old one (`-2013`), and may even accept a new order under it. So the lookup by
+/// `held_id` answers when the client order id finds no order, or finds one under another
+/// `orderId`: that is another order, placed under the client order id once the order held had
+/// left it, and the order held is answered by its own `orderId`. An order found there under
+/// another client order id is [`OrderLookup::Replaced`], linked to the order asked about.
 async fn fetch_order_lookup(
     rest: Arc<RestApi>,
     rate_limiter: Arc<RateLimitTracker>,
     key: UnindexedOrderKey,
+    held_id: Option<OrderId>,
     kind: RequestKind,
 ) -> Result<OrderLookup, UnindexedClientError> {
+    let held = held_id.as_ref().and_then(|id| match id.0.parse::<i64>() {
+        Ok(order_id) => Some(order_id),
+        Err(_) => {
+            warn!(instrument = %key.instrument, cid = %key.cid, order_id = %id, "BinanceSpot lookup: held orderId not numeric, looking up by client order id alone");
+            None
+        }
+    });
+    let by_cid = GetOrder::ClientOrderId(key.cid.0.to_string());
+    match fetch_order_row(&rest, &rate_limiter, &key.instrument, by_cid, kind).await? {
+        Some(row) if held.is_none_or(|held| row.order_id.is_none_or(|id| id == held)) => {
+            return Ok(lookup_from_row(&row, &key));
+        }
+        Some(row) => {
+            debug!(instrument = %key.instrument, cid = %key.cid, held_order_id = ?held, order_id = ?row.order_id, "BinanceSpot client order id now names another order; looking up the one held");
+        }
+        None => {}
+    }
+    let (Some(held), Some(held_id)) = (held, held_id) else {
+        debug!(instrument = %key.instrument, cid = %key.cid, "BinanceSpot does not know this order");
+        return Ok(OrderLookup::Unknown);
+    };
+    let Some(row) = fetch_order_row(
+        &rest,
+        &rate_limiter,
+        &key.instrument,
+        GetOrder::OrderId(held),
+        kind,
+    )
+    .await?
+    else {
+        debug!(instrument = %key.instrument, cid = %key.cid, order_id = held, "BinanceSpot does not know this order by its orderId either");
+        return Ok(OrderLookup::Unknown);
+    };
+    let renamed = row
+        .client_order_id
+        .as_deref()
+        .filter(|cid| !cid.is_empty() && *cid != key.cid.0.as_str())
+        .map(ClientOrderId::new);
+    let Some(renamed) = renamed else {
+        // Still under the client order id asked about.
+        return Ok(lookup_from_row(&row, &key));
+    };
+    let renamed_key = UnindexedOrderKey {
+        cid: renamed,
+        ..key.clone()
+    };
+    Ok(
+        match convert_order_report(&row, ExchangeId::BinanceSpot, &renamed_key) {
+            Some(report) => OrderLookup::Replaced(Box::new(
+                report.with_replaces(Replaces::new(held_id).with_cid(key.cid)),
+            )),
+            // Asked about again later, rather than dropped on a row this version cannot read.
+            None => OrderLookup::NotEnded,
+        },
+    )
+}
+
+/// How the order `row` describes ended, if it has, under `key`.
+fn lookup_from_row(row: &GetOrderResponse, key: &UnindexedOrderKey) -> OrderLookup {
+    // Spot rows report trailingDelta, so every kind decodes without the one the client holds.
+    convert_ended_order(row, ExchangeId::BinanceSpot, key, None)
+        .map_or(OrderLookup::NotEnded, |order| {
+            OrderLookup::Ended(Box::new(order))
+        })
+}
+
+/// How [`fetch_order_row`] names the order it reads.
+#[derive(Clone)]
+enum GetOrder {
+    ClientOrderId(String),
+    OrderId(i64),
+}
+
+/// The row `GET /api/v3/order` (weight 4) returns for the order `by` names on `instrument`, or
+/// `None` if Binance does not know it.
+async fn fetch_order_row(
+    rest: &Arc<RestApi>,
+    rate_limiter: &RateLimitTracker,
+    instrument: &InstrumentNameExchange,
+    by: GetOrder,
+    kind: RequestKind,
+) -> Result<Option<GetOrderResponse>, UnindexedClientError> {
+    let text = match by {
+        GetOrder::ClientOrderId(_) => CallerText::SymbolAndOther,
+        GetOrder::OrderId(_) => CallerText::SymbolOnly,
+    };
     // Convert once before the retry closure to avoid a String allocation on every retry.
-    let symbol = key.instrument.name().to_string();
-    let cid = key.cid.0.to_string();
-    let response = match rest_call_with_retry(&rest, &rate_limiter, kind, |rest| {
-        let (symbol, cid) = (symbol.clone(), cid.clone());
+    let symbol = instrument.name().to_string();
+    let response = match rest_call_with_retry(rest, rate_limiter, kind, |rest| {
+        let (symbol, by) = (symbol.clone(), by.clone());
         Box::pin(async move {
-            let params = GetOrderParams::builder(symbol)
-                .orig_client_order_id(cid)
-                .build()?;
+            let params = match by {
+                GetOrder::ClientOrderId(cid) => GetOrderParams::builder(symbol)
+                    .orig_client_order_id(cid)
+                    .build()?,
+                GetOrder::OrderId(order_id) => {
+                    GetOrderParams::builder(symbol).order_id(order_id).build()?
+                }
+            };
             rest.get_order(params).await
         })
     })
     .await
     {
         Ok(response) => response,
-        Err(e) if is_unknown_order(&e) => {
-            debug!(instrument = %key.instrument, cid = %key.cid, error = %e, "BinanceSpot does not know this order");
-            return Ok(OrderLookup::Unknown);
-        }
-        Err(e) => return Err(classify_rest_query_error(&e, Some(&key.instrument))),
+        Err(e) if is_unknown_order(&e, instrument, text) => return Ok(None),
+        Err(e) => return Err(classify_rest_symbol_query_error(&e, instrument, text)),
     };
-
-    let row = response.data().await.map_err(response_decode_error)?;
-
-    // Spot rows report trailingDelta, so every kind decodes without the one the client holds.
-    Ok(
-        convert_ended_order(&row, ExchangeId::BinanceSpot, &key, None)
-            .map_or(OrderLookup::NotEnded, |order| {
-                OrderLookup::Ended(Box::new(order))
-            }),
-    )
+    response
+        .data()
+        .await
+        .map(Some)
+        .map_err(response_decode_error)
 }
 
 /// The client order id of the order `order_id` on `instrument`, read with `GET /api/v3/order`
@@ -895,38 +1055,28 @@ async fn fetch_order_cid(
     instrument: &InstrumentNameExchange,
     order_id: i64,
 ) -> Result<Option<ClientOrderId>, UnindexedClientError> {
-    let symbol = instrument.name().to_string();
-    let response = match rest_call_with_retry(rest, rate_limiter, RequestKind::Essential, |rest| {
-        let symbol = symbol.clone();
-        Box::pin(async move {
-            let params = GetOrderParams::builder(symbol).order_id(order_id).build()?;
-            rest.get_order(params).await
-        })
-    })
-    .await
-    {
-        Ok(response) => response,
-        Err(e) if is_unknown_order(&e) => {
-            debug!(%instrument, order_id, error = %e, "BinanceSpot does not know this order");
-            return Ok(None);
-        }
-        Err(e) => return Err(classify_rest_query_error(&e, Some(instrument))),
+    let by = GetOrder::OrderId(order_id);
+    let Some(row) =
+        fetch_order_row(rest, rate_limiter, instrument, by, RequestKind::Essential).await?
+    else {
+        debug!(%instrument, order_id, "BinanceSpot does not know this order");
+        return Ok(None);
     };
-    let row = response.data().await.map_err(response_decode_error)?;
     Ok(row
         .client_order_id
         .filter(|cid| !cid.is_empty())
         .map(ClientOrderId::new))
 }
 
-/// The client order ids `GET /api/v3/openOrders` lists on `instruments` (weight 6 each, one at a
-/// time), for a reconnect's check of the orders held as live.
-async fn listed_open_cids(
+/// The open orders `GET /api/v3/openOrders` lists on `instruments` (weight 6 each, one at a time),
+/// as reports, for a reconnect's check of the orders held as live, which follows one listed under a
+/// new client order id.
+async fn listed_open_orders(
     rest: Arc<RestApi>,
     rate_limiter: Arc<RateLimitTracker>,
     instruments: Vec<InstrumentNameExchange>,
-) -> Result<FnvHashSet<ClientOrderId>, UnindexedClientError> {
-    let mut listed = FnvHashSet::default();
+) -> Result<Listed, UnindexedClientError> {
+    let mut listed = Listed::default();
     for instrument in instruments {
         let (_, listing) = fetch_open_orders_for_instrument(
             rest.clone(),
@@ -935,12 +1085,12 @@ async fn listed_open_cids(
             RequestKind::Essential,
         )
         .await?;
-        listed.extend(listing.orders.into_iter().map(|order| order.key.cid));
+        listed.extend(listing.orders.into_iter().map(ListedOrder::into_report));
     }
     Ok(listed)
 }
 
-/// [`recover_ended_orders`] on Binance Spot: listings by [`listed_open_cids`] and lookups by
+/// [`recover_ended_orders`] on Binance Spot: listings by [`listed_open_orders`] and lookups by
 /// [`fetch_order_lookup`], both [`RequestKind::Essential`], as fill recovery's reads are.
 async fn recover_spot_ended_orders(
     rest: &Arc<RestApi>,
@@ -957,12 +1107,13 @@ async fn recover_spot_ended_orders(
         unrecovered,
         tx,
         OpenListing::PerInstrument,
-        |instruments| listed_open_cids(rest.clone(), rate_limiter.clone(), instruments),
-        |key| {
+        |instruments| listed_open_orders(rest.clone(), rate_limiter.clone(), instruments),
+        |key, held_id| {
             fetch_order_lookup(
                 rest.clone(),
                 rate_limiter.clone(),
                 key,
+                held_id,
                 RequestKind::Essential,
             )
         },
@@ -1071,7 +1222,7 @@ impl ExecutionClient for BinanceSpot {
         let signing = config.server_time_sync.then(SigningClock::default);
         let rest = Self::build_rest(&config, signing.as_ref());
         let ws_handle = Self::build_ws_handle(&config, signing.as_ref());
-        let signed_rest = Self::build_signed_rest(&config, signing.as_ref());
+        let order_rest = Self::build_order_rest(&config, signing.as_ref());
         // `GET /api/v3/time` is unsigned, so the client that signs with the clock reads it.
         let server_time =
             signing.map(|signing| ServerTime::new(signing, read_server_time(Arc::clone(&rest))));
@@ -1090,7 +1241,7 @@ impl ExecutionClient for BinanceSpot {
             rate_limiter,
             known_live: KnownLiveOrders::shared(ExchangeId::BinanceSpot),
             rules,
-            signed_rest,
+            order_rest,
         }
     }
 
@@ -1126,7 +1277,7 @@ impl ExecutionClient for BinanceSpot {
         // returns them without the wrapper — both use fetch_open_orders_for_instrument.
         use futures::{StreamExt as _, TryStreamExt};
         let instrument_snapshots: Vec<_> =
-            futures::stream::iter(instruments.iter().cloned().map(|instrument| {
+            futures::stream::iter(instruments.iter().unique().cloned().map(|instrument| {
                 fetch_open_orders_for_instrument(
                     self.rest.clone(),
                     self.rate_limiter.clone(),
@@ -1137,19 +1288,11 @@ impl ExecutionClient for BinanceSpot {
             .buffer_unordered(8)
             .map(|result| {
                 let (inst, listing) = result?;
-                self.remember_live(&listing.orders);
+                self.remember_live(listing.orders.iter().map(|listed| &listed.order));
                 let wrapped = listing
                     .orders
                     .into_iter()
-                    .map(|o| Order {
-                        key: o.key,
-                        side: o.side,
-                        price: o.price,
-                        quantity: o.quantity,
-                        kind: o.kind,
-                        time_in_force: o.time_in_force,
-                        state: OrderState::active(o.state),
-                    })
+                    .map(ListedOrder::into_report)
                     .collect();
                 Ok::<_, UnindexedClientError>(InstrumentAccountSnapshot::new(
                     inst,
@@ -1540,6 +1683,22 @@ impl ExecutionClient for BinanceSpot {
             };
         }
 
+        // A kind or time in force Binance does not take is refused before any request.
+        let fields = match SpotOrderFields::new(kind, time_in_force, price) {
+            Ok(fields) => fields,
+            Err(refused) => {
+                return Order {
+                    key: order_key,
+                    side,
+                    price,
+                    quantity,
+                    kind,
+                    time_in_force,
+                    state: OrderState::inactive(refused),
+                };
+            }
+        };
+
         if let Err(refused) = self
             .rules
             .check(instrument.name(), side, kind, price, quantity)
@@ -1576,20 +1735,6 @@ impl ExecutionClient for BinanceSpot {
             Side::Sell => OrderPlaceSideEnum::Sell,
         };
 
-        let fields = match SpotOrderFields::new(kind, time_in_force, price) {
-            Ok(fields) => fields,
-            Err(refused) => {
-                return Order {
-                    key: order_key,
-                    side,
-                    price,
-                    quantity,
-                    kind,
-                    time_in_force,
-                    state: OrderState::inactive(refused),
-                };
-            }
-        };
         let (binance_type, binance_tif) = place_enums(fields.order_type, fields.time_in_force);
 
         // market BUY sends base quantity, not quoteOrderQty. Callers must
@@ -1845,7 +1990,7 @@ impl ExecutionClient for BinanceSpot {
         // try_fold into a flat Vec avoids the intermediate Vec<Vec<_>> that
         // try_collect().flatten() would allocate.
         use futures::{StreamExt as _, TryStreamExt as _};
-        futures::stream::iter(instruments.iter().cloned().map(|instrument| {
+        futures::stream::iter(instruments.iter().unique().cloned().map(|instrument| {
             fetch_open_orders_for_instrument(
                 self.rest.clone(),
                 self.rate_limiter.clone(),
@@ -1855,7 +2000,7 @@ impl ExecutionClient for BinanceSpot {
         }))
             .buffer_unordered(8)
             .try_fold(Vec::with_capacity(instruments.len()), |mut acc: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, (_, listing)| async move {
-                acc.extend(listing.orders);
+                acc.extend(listing.orders.into_iter().map(|listed| listed.order));
                 Ok(acc)
             })
             .await
@@ -1869,10 +2014,6 @@ impl ExecutionClient for BinanceSpot {
     ///
     /// Each instrument is paged by trade id to the span's end within the call, with no page cap,
     /// so the read is always complete (`resume: None`).
-    // `.iter().cloned()` is required: Rust async closures cannot satisfy the HRTB
-    // `for<'a> FnMut(&'a InstrumentNameExchange) -> impl Future + 'static` needed by
-    // the iterator machinery, even when the clone is moved inside the closure body.
-    #[allow(clippy::redundant_iter_cloned)]
     async fn fetch_trades(
         &self,
         start: DateTime<Utc>,
@@ -1902,7 +2043,7 @@ impl ExecutionClient for BinanceSpot {
         // Binance requires per-symbol queries for trade history.
         // Limit concurrency to avoid bursting Binance's request weight limits
         // (each GET /api/v3/myTrades costs 20 weight; 8 concurrent = 160 weight).
-        let mut stream = futures::stream::iter(instruments.iter().cloned().map(|inst| {
+        let mut stream = futures::stream::iter(instruments.iter().unique().cloned().map(|inst| {
             let rest = self.rest.clone();
             let rate_limiter = self.rate_limiter.clone();
             async move {
@@ -1936,9 +2077,19 @@ impl ExecutionClient for BinanceSpot {
 /// to eight at a time. Binance's `FILLED` is reported with its average price, `CANCELED` with
 /// what filled before it, `EXPIRED` and `EXPIRED_IN_MATCH` (self-trade prevention) as expired, and
 /// `REJECTED` as [`OpenFailed`](crate::order::state::InactiveOrderState::OpenFailed). An order
-/// Binance does not know under the key's symbol (`-2013`, or `-1121` for a symbol that does not
-/// exist) is omitted. A row whose status this version does not know is omitted too, with a
+/// Binance does not know under the key's symbol is omitted: `-2013`, or a symbol Binance does not
+/// list (`-1121`) or refuses as spelled (in lower case, or empty), under which no order can exist. A row whose status this version does not know is omitted too, with a
 /// warning, as is a `PENDING_CANCEL` one, which Binance does not use.
+///
+/// A keep-priority amend can give an order a new client order id while keeping its `orderId`.
+/// Binance then no longer knows the old client order id, and may accept a new order under it. So
+/// for an order this client holds as live, with its `orderId`, a key whose client order id finds
+/// no order, or finds one under another `orderId`, is looked up again by that `orderId` (weight 4
+/// more). An order found there under another client order id is omitted, ended or not: each order
+/// returned carries the key it was asked for, and the venue no longer knows the order by it. The
+/// account stream follows the rename, linking the order to its old client order id. An order this
+/// client does not hold, or holds without its `orderId`, is looked up by its client order id
+/// alone.
 ///
 /// The account stream runs the same lookup itself after a reconnect; see
 /// [`account_stream`](ExecutionClient::account_stream).
@@ -1948,10 +2099,12 @@ impl OrderStatusClient for BinanceSpot {
         orders: &[UnindexedOrderKey],
     ) -> Result<Vec<UnindexedInactiveOrder>, UnindexedClientError> {
         fetch_ended_by_key(orders, |key| {
+            let held_id = self.known_live.lock().order_id_of(&key.cid);
             fetch_order_lookup(
                 self.rest.clone(),
                 self.rate_limiter.clone(),
                 key,
+                held_id,
                 RequestKind::Query,
             )
         })
@@ -2099,7 +2252,7 @@ async fn connection_manager(
         // subscription; that task processes events sequentially from an internal channel,
         // so FnMut callbacks are never invoked concurrently per subscription. If the SDK
         // changes to concurrent callbacks, these `Option::take()` calls would need a Mutex.
-        // verified against binance-sdk =77.2.0. Re-verify on SDK upgrade.
+        // verified against binance-sdk =78.1.0. Re-verify on SDK upgrade.
         let subscription = ws.subscribe_on_ws_events(move |event| {
             let Some(ref sender) = event_tx else { return };
             match event {
@@ -2317,7 +2470,7 @@ async fn connection_manager(
         // must explicitly unsubscribe — Subscription::drop only detaches the
         // internal JoinHandle, it doesn't abort it.
         // unsubscribe() aborts the callback task without waiting for it (verified against
-        // binance-sdk =77.2.0): a callback already running finishes, and none starts once the
+        // binance-sdk =78.1.0): a callback already running finishes, and none starts once the
         // task sees the abort. That is benign: the callback holds its own clone of the
         // `heartbeat_flag` Arc, so dropping ours here is safe, and an event it still forwards
         // reaches the consumer through the dedup cache like any other from this connection.
@@ -2618,38 +2771,14 @@ fn filter_and_convert_balances(
     assets: &[AssetNameExchange],
     time: chrono::DateTime<Utc>,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
-    // Empty assets slice means "return all" — skip building the set entirely.
-    if assets.is_empty() {
-        return balances
-            .into_iter()
-            .filter_map(|b| convert_balance_entry(b, time))
-            .collect();
-    }
-    // For small slices (≤16 assets), linear scan avoids allocation and hashing overhead.
-    // For larger slices, HashSet O(1) lookup amortizes the construction cost.
-    if assets.len() <= 16 {
-        return balances
-            .into_iter()
-            .filter_map(|b| {
-                let asset_name_str = b.asset.as_deref()?;
-                if !assets.iter().any(|a| a.name().as_str() == asset_name_str) {
-                    return None;
-                }
-                convert_balance_entry(b, time)
-            })
-            .collect();
-    }
-    use std::collections::HashSet;
-    let asset_set: HashSet<&str> = assets.iter().map(|a| a.name().as_str()).collect();
     balances
         .into_iter()
-        .filter_map(|b| {
-            let asset_name_str = b.asset.as_deref()?;
-            if !asset_set.contains(asset_name_str) {
-                return None;
-            }
-            convert_balance_entry(b, time)
+        .filter(|b| {
+            b.asset
+                .as_deref()
+                .is_some_and(|name| is_requested(assets, &AssetNameExchange::new(name)))
         })
+        .filter_map(|b| convert_balance_entry(b, time))
         .collect()
 }
 
@@ -2921,8 +3050,9 @@ fn convert_account_position(
 
 /// Convert rustrade OrderKind + TimeInForce to Binance SDK order type and TIF.
 ///
-/// Returns `None` for unsupported combinations, which `open_order` converts to
-/// `UnsupportedOrderType` rejection.
+/// Returns `None` for what `SpotOrderFields::new` refuses. `open_order` refuses a time in force
+/// Binance does not take with `UnsupportedTimeInForce`, and an order kind with
+/// `UnsupportedOrderType`.
 ///
 /// # Conditional Orders
 ///
@@ -2942,9 +3072,9 @@ fn convert_account_position(
 /// - `Percentage`: converted to basis points (multiplied by 100)
 ///
 /// **Unsupported:**
-/// - `Absolute`: returns `None` → `UnsupportedOrderType`. The caller (`open_order`)
-///   must surface this so end users can convert absolute offsets to basis points
-///   themselves: `basis_points = (absolute / price) * 10000`
+/// - `Absolute`: returns `None`; `open_order` refuses it with `UnsupportedOrderType`, so end
+///   users can convert absolute offsets to basis points themselves:
+///   `basis_points = (absolute / price) * 10000`
 /// - `TrailingStopLimit`: Binance's trailing `STOP_LOSS_LIMIT` keeps its limit price fixed while
 ///   the stop trails, where `TrailingStopLimit`'s limit follows the stop. That order is
 ///   `TrailingStopFixedLimit`, which converts to `STOP_LOSS_LIMIT`.
@@ -2955,8 +3085,8 @@ fn convert_order_kind_tif(
     tif: TimeInForce,
 ) -> Option<(OrderPlaceTypeEnum, Option<OrderPlaceTimeInForceEnum>)> {
     // Through the same functions as `open_order`, so these tests read what it sends. The
-    // decision logic (which kind/TIF combinations Binance supports, GTD coercion,
-    // trailing-offset handling) lives in the shared classifier so spot and margin share it.
+    // decision logic (which kind/TIF combinations Binance supports, trailing-offset handling)
+    // lives in the shared classifier so spot and margin share it.
     let price = Some(Decimal::ONE);
     let fields = SpotOrderFields::new(kind, tif, price).ok()?;
     Some(place_enums(fields.order_type, fields.time_in_force))
@@ -2977,18 +3107,16 @@ impl SpotOrderFields {
     /// The fields of an order of `kind`, `time_in_force` and limit `price`.
     ///
     /// # Errors
-    /// [`OrderError::UnsupportedOrderType`] for a kind and time in force Binance Spot does not
-    /// take, and the error of a trailing order that cannot be sent as asked.
+    /// [`OrderError::UnsupportedTimeInForce`] for a time in force Binance Spot does not take for
+    /// `kind` (see [`BinanceSpot::TIME_IN_FORCE`]), [`OrderError::UnsupportedOrderType`] for a
+    /// kind it does not take, and the error of a trailing order that cannot be sent as asked.
     pub(super) fn new(
         kind: OrderKind,
         time_in_force: TimeInForce,
         price: Option<Decimal>,
     ) -> Result<Self, UnindexedOrderError> {
-        let Some((order_type, time_in_force)) = classify_order_kind_tif(kind, time_in_force) else {
-            return Err(OrderError::UnsupportedOrderType(format!(
-                "Binance Spot does not yet support OrderKind::{kind:?}"
-            )));
-        };
+        let (order_type, time_in_force) = classify_order_kind_tif(kind, time_in_force)
+            .map_err(|refused| refused.into_order_error("Binance Spot", kind, time_in_force))?;
         let mut fields = Self {
             order_type,
             time_in_force,
@@ -3057,12 +3185,42 @@ fn place_enums(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::client::binance::sdk_errors;
     use crate::client::binance::shared::*;
     use crate::client::dedup::{DedupEventKind, DedupKey};
     use crate::error::StreamTerminationReason;
+    use crate::order::report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport};
     use crate::order::{TrailingOffsetType, id::ClientOrderId};
-    use binance_sdk::common::errors::WebsocketError;
     use smol_str::SmolStr;
+
+    /// A balance read returns the assets asked for, in any spelling, under Binance's own.
+    #[test]
+    fn balances_are_filtered_by_asset_ignoring_case() {
+        let entry = |asset: &str| binance_sdk::spot::rest_api::GetAccountResponseBalancesInner {
+            asset: Some(asset.to_owned()),
+            free: Some("1".to_owned()),
+            locked: Some("0".to_owned()),
+        };
+        let names = |assets: &[AssetNameExchange]| {
+            filter_and_convert_balances(
+                vec![entry("BTC"), entry("USDT"), entry("ETH")],
+                assets,
+                Utc::now(),
+            )
+            .into_iter()
+            .map(|balance| balance.asset.name().to_string())
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            names(&[
+                AssetNameExchange::new("btc"),
+                AssetNameExchange::new("Usdt")
+            ]),
+            ["BTC", "USDT"]
+        );
+        assert_eq!(names(&[]), ["BTC", "USDT", "ETH"]);
+    }
 
     /// No WS-API session could be connected, so an open was never sent: the order was not
     /// placed. A cancel keeps the connectivity error, and a rate limit is a rejection for both.
@@ -3136,6 +3294,82 @@ mod tests {
         }
     }
 
+    /// A time in force Binance does not take for the order is refused with
+    /// `UnsupportedTimeInForce` before any request, rules load included, rather than dropped.
+    #[tokio::test]
+    async fn open_order_refuses_a_time_in_force_binance_does_not_take_unsent() {
+        use crate::{
+            client::ExecutionClient,
+            order::{request::RequestOpen, state::InactiveOrderState},
+        };
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut client = BinanceSpot::new(
+            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
+        );
+        client.rules = Arc::new(RulesLoader::new(
+            PreSendRules::Enforce,
+            Arc::new(SpotRestApi::from_config(
+                ConfigurationRestApi::builder()
+                    .api_key("key")
+                    .api_secret("secret")
+                    .base_path(server.uri())
+                    .build()
+                    .unwrap(),
+            )),
+            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
+        ));
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        for (kind, price, time_in_force) in [
+            (
+                OrderKind::Limit,
+                Some(Decimal::from(50_000)),
+                TimeInForce::GoodUntilEndOfDay,
+            ),
+            (
+                OrderKind::Market,
+                None,
+                TimeInForce::GoodUntilCancelled { post_only: true },
+            ),
+            (
+                OrderKind::Stop {
+                    trigger_price: Decimal::from(40_000),
+                },
+                None,
+                TimeInForce::AtClose,
+            ),
+            (OrderKind::Market, None, TimeInForce::FillOrKill),
+        ] {
+            let order = client
+                .open_order(OrderRequestOpen {
+                    key: OrderKey::new(
+                        ExchangeId::BinanceSpot,
+                        &instrument,
+                        StrategyId::new("strategy"),
+                        ClientOrderId::new("cid"),
+                    ),
+                    state: RequestOpen::new(Side::Buy, price, Decimal::ONE, kind, time_in_force),
+                })
+                .await;
+
+            assert!(
+                matches!(
+                    order.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(
+                        OrderError::UnsupportedTimeInForce { time_in_force: refused, .. }
+                    )) if refused == time_in_force
+                ),
+                "{order:?}"
+            );
+        }
+    }
+
     /// `load_rules` returns the rules it read.
     #[tokio::test]
     async fn load_rules_returns_the_rules_it_read() {
@@ -3174,6 +3408,87 @@ mod tests {
             rules.map(|rules| rules.quantity.step),
             Some(Some(Decimal::new(1, 3)))
         );
+    }
+
+    /// `load_specs` returns each symbol's rules as a spec counted in its base, with the quantity
+    /// step a market order sits on, whether or not the listing names the base asset; a symbol
+    /// whose rules make no spec maps to why.
+    #[tokio::test]
+    async fn load_specs_returns_a_spec_per_symbol_in_its_base() {
+        use rustrade_instrument::instrument::spec::OrderQuantityUnits;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"symbols": [
+                    {
+                        "symbol": "BTCUSDT", "status": "TRADING", "baseAsset": "BTC",
+                        "filters": [
+                            {"filterType": "LOT_SIZE", "minQty": "0.05", "maxQty": "100", "stepSize": "0.05"},
+                            {"filterType": "MARKET_LOT_SIZE", "minQty": "0", "maxQty": "10", "stepSize": "0.02"},
+                        ],
+                    },
+                    {
+                        "symbol": "ETHUSDT", "status": "TRADING",
+                        "filters": [
+                            {"filterType": "LOT_SIZE", "minQty": "0.01", "maxQty": "100", "stepSize": "0.01"},
+                        ],
+                    },
+                    {
+                        "symbol": "ODDUSDT", "status": "TRADING", "baseAsset": "ODD",
+                        "filters": [
+                            {"filterType": "LOT_SIZE", "minQty": "0", "maxQty": "0",
+                             "stepSize": "7.922816251426433759354395033"},
+                            {"filterType": "MARKET_LOT_SIZE", "minQty": "0", "maxQty": "0",
+                             "stepSize": "7.922816251426433759354395031"},
+                        ],
+                    },
+                ]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut client = BinanceSpot::new(
+            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
+        );
+        client.rules = Arc::new(RulesLoader::new(
+            PreSendRules::Enforce,
+            Arc::new(SpotRestApi::from_config(
+                ConfigurationRestApi::builder()
+                    .api_key("key")
+                    .api_secret("secret")
+                    .base_path(server.uri())
+                    .build()
+                    .unwrap(),
+            )),
+            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
+        ));
+        let [btcusdt, ethusdt, oddusdt] =
+            ["BTCUSDT", "ETHUSDT", "ODDUSDT"].map(InstrumentNameExchange::new);
+
+        let mut loaded = client
+            .load_specs::<AssetNameExchange>(&[btcusdt.clone(), ethusdt.clone(), oddusdt.clone()])
+            .await
+            .unwrap();
+
+        let btc = loaded.remove(&btcusdt).unwrap().unwrap();
+        assert_eq!(btc.quantity.unit, OrderQuantityUnits::Base);
+        assert_eq!(
+            (btc.quantity.min, btc.quantity.increment),
+            (Decimal::new(5, 2), Decimal::new(1, 1))
+        );
+        // Listed without `baseAsset`, which a spec in `Base` does not need.
+        let eth = loaded.remove(&ethusdt).unwrap().unwrap();
+        assert_eq!(eth.quantity.unit, OrderQuantityUnits::Base);
+        assert_eq!(
+            (eth.quantity.min, eth.quantity.increment),
+            (Decimal::new(1, 2), Decimal::new(1, 2))
+        );
+        assert!(matches!(
+            loaded.remove(&oddusdt),
+            Some(Err(InstrumentSpecError::QuantityGridOverflow { .. }))
+        ));
+        assert!(loaded.is_empty(), "{loaded:?}");
     }
 
     /// An order that breaks the symbol's rules is refused before a connection opens, with the
@@ -3490,22 +3805,28 @@ mod tests {
 
     #[test]
     fn test_parse_time_in_force() {
+        let limit = |tif| parse_time_in_force("LIMIT", tif);
         assert_eq!(
-            parse_time_in_force("GTC"),
+            limit(Some("GTC")),
             TimeInForce::GoodUntilCancelled { post_only: false }
         );
         assert_eq!(
-            parse_time_in_force("GTX"),
+            limit(Some("GTX")),
             TimeInForce::GoodUntilCancelled { post_only: true }
         );
-        assert_eq!(parse_time_in_force("IOC"), TimeInForce::ImmediateOrCancel);
-        assert_eq!(parse_time_in_force("FOK"), TimeInForce::FillOrKill);
-        assert_eq!(parse_time_in_force("GTD"), TimeInForce::GoodUntilEndOfDay);
-        // Unknown defaults to GTC
-        assert_eq!(
-            parse_time_in_force("UNKNOWN"),
-            TimeInForce::GoodUntilCancelled { post_only: false }
-        );
+        assert_eq!(limit(Some("IOC")), TimeInForce::ImmediateOrCancel);
+        assert_eq!(limit(Some("FOK")), TimeInForce::FillOrKill);
+        // No expiry to build a GoodTillDate from, so not a guess at one.
+        assert_eq!(limit(Some("GTD")), TimeInForce::Unreported);
+        assert_eq!(limit(Some("UNKNOWN")), TimeInForce::Unreported);
+        assert_eq!(limit(None), TimeInForce::Unreported);
+        // Post-only is the order type on Binance, whatever timeInForce says.
+        for tif in [Some("GTC"), None] {
+            assert_eq!(
+                parse_time_in_force("LIMIT_MAKER", tif),
+                TimeInForce::GoodUntilCancelled { post_only: true }
+            );
+        }
     }
 
     #[test]
@@ -3546,8 +3867,8 @@ mod tests {
                 Some(OrderPlaceTimeInForceEnum::Ioc)
             ))
         ));
-        // GoodUntilEndOfDay is unsupported on Binance (no native EOD order) — surfaced as
-        // unsupported rather than silently coerced to GTC, which would drop the EOD semantics.
+        // GoodUntilEndOfDay is not taken on Binance (no native EOD order): refused rather than
+        // coerced to GTC, which would drop the EOD semantics.
         assert!(convert_order_kind_tif(OrderKind::Limit, TimeInForce::GoodUntilEndOfDay).is_none());
     }
 
@@ -3835,6 +4156,7 @@ mod tests {
             id: SmolStr::from("12345"),
             kind: DedupEventKind::OrderState {
                 filled_quantity: Decimal::ZERO,
+                stated_terms: 0,
             },
         };
         assert!(!is_duplicate(&cache, key2));
@@ -3851,6 +4173,7 @@ mod tests {
             id: SmolStr::from("12345"),
             kind: DedupEventKind::OrderState {
                 filled_quantity: Decimal::from_str(filled).unwrap(),
+                stated_terms: 0,
             },
         };
 
@@ -3919,6 +4242,34 @@ mod tests {
         "o":"LIMIT","f":"GTC","q":"2","p":"100","z":"1","l":"1","L":"100","t":555,"n":"0.1",
         "N":"USDT","T":1700000001000}}"#;
 
+    /// A post-only order, sent as `LIMIT_MAKER`, reads back as post-only on the stream and in a
+    /// REST listing, though Binance reports its `timeInForce` as `GTC`.
+    #[test]
+    fn a_limit_maker_order_reads_back_as_post_only() {
+        let post_only = TimeInForce::GoodUntilCancelled { post_only: true };
+
+        let frame = WS_NEW.replace(r#""o":"LIMIT""#, r#""o":"LIMIT_MAKER""#);
+        let delivered = drive_ws_pipeline(&[frame.as_str()]);
+        let tifs: Vec<TimeInForce> = delivered
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                AccountEventKind::OrderSnapshot(snap) => Some(snap.0.order.time_in_force),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tifs, [post_only]);
+
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        let row = binance_sdk::spot::rest_api::GetOpenOrdersResponseInner {
+            r#type: Some("LIMIT_MAKER".to_string()),
+            ..make_base_open_order()
+        };
+        let order = convert_open_order(&row, ExchangeId::BinanceSpot, &instrument, &|_| None)
+            .expect("a live LIMIT_MAKER row converts");
+        assert_eq!(order.time_in_force, post_only);
+        assert_eq!(order.kind, OrderKind::Limit);
+    }
+
     /// A fill's order snapshot must survive the dedup gate that sits between the converter and the
     /// consumer.
     ///
@@ -3941,7 +4292,7 @@ mod tests {
         let snapshots: Vec<Decimal> = delivered
             .iter()
             .filter_map(|ev| match &ev.kind {
-                AccountEventKind::OrderSnapshot(snap) => match &snap.0.state {
+                AccountEventKind::OrderSnapshot(snap) => match &snap.0.order.state {
                     OrderState::Active(ActiveOrderState::Open(open)) => Some(open.filled_quantity),
                     _ => None,
                 },
@@ -4006,11 +4357,10 @@ mod tests {
         let instrument = InstrumentNameExchange::new("BTCUSDT");
 
         // A ResponseError from binance-sdk (the venue answered with status >= 400) is classified
-        let rejection = anyhow::anyhow!(WebsocketError::ResponseError {
-            code: -2010,
-            message: "Account has insufficient balance for requested action.".into(),
-            retry_after: None,
-        });
+        let rejection = anyhow::anyhow!(sdk_errors::ws_refusal(
+            -2010,
+            "Account has insufficient balance for requested action."
+        ));
         assert!(
             matches!(
                 classify_ws_order_error(&rejection, &instrument),
@@ -4313,12 +4663,15 @@ mod tests {
         match &event.kind {
             AccountEventKind::OrderSnapshot(snap) => {
                 let order = &snap.0;
-                assert_eq!(order.side, Side::Buy);
-                assert_eq!(order.kind, OrderKind::Limit);
-                assert_eq!(order.price, Some(Decimal::from_str("50000.00").unwrap()));
-                assert_eq!(order.quantity, Decimal::from_str("0.01").unwrap());
-                assert_eq!(order.key.cid.0.as_str(), "client-1");
-                assert_eq!(order.key.instrument.name().as_str(), "BTCUSDT");
+                assert_eq!(order.order.side, Side::Buy);
+                assert_eq!(order.order.kind, OrderKind::Limit);
+                assert_eq!(
+                    order.order.price,
+                    Some(Decimal::from_str("50000.00").unwrap())
+                );
+                assert_eq!(order.order.quantity, Decimal::from_str("0.01").unwrap());
+                assert_eq!(order.order.key.cid.0.as_str(), "client-1");
+                assert_eq!(order.order.key.instrument.name().as_str(), "BTCUSDT");
             }
             other => panic!("NEW should yield OrderSnapshot, got {other:?}"),
         }
@@ -4346,14 +4699,14 @@ mod tests {
             panic!("NEW should yield OrderSnapshot, got {:?}", event.kind);
         };
         assert_eq!(
-            snap.0.kind,
+            snap.0.order.kind,
             OrderKind::TrailingStopFixedLimit {
                 offset: Decimal::from(25),
                 offset_type: TrailingOffsetType::BasisPoints,
                 activation_price: Some(Decimal::from(50_000)),
             }
         );
-        assert_eq!(snap.0.price, Some(Decimal::from(49_000)));
+        assert_eq!(snap.0.order.price, Some(Decimal::from(49_000)));
     }
 
     /// A report without its order type (`o`) cannot say what kind the order is, so its snapshot
@@ -4495,7 +4848,7 @@ mod tests {
                 second.kind
             );
         };
-        (trade, snap.0)
+        (trade, snap.0.order)
     }
 
     /// A `PARTIALLY_FILLED` report carries the order's cumulative filled quantity in `z`. The
@@ -4868,18 +5221,280 @@ mod tests {
         );
     }
 
-    /// An amended order is still live, so an amend report must not retire it.
-    #[test]
-    fn an_amend_report_produces_nothing() {
-        for exec_type in ["REPLACED", "REPLACE"] {
-            let report = ExecutionReport {
-                execution_type: Some(exec_type.to_string()),
-                order_status: Some("NEW".to_string()),
-                orig_client_order_id: Some("client-0".to_string()),
-                ..make_base_report()
-            };
-            assert!(convert(report).is_empty(), "{exec_type}");
+    /// A resting limit order's report, as the stream sends it for `exec_type`.
+    fn resting_report(exec_type: &str, quantity: &str) -> ExecutionReport {
+        ExecutionReport {
+            execution_type: Some(exec_type.to_string()),
+            order_status: Some("NEW".to_string()),
+            side: Some("BUY".to_string()),
+            order_type: Some("LIMIT".to_string()),
+            price: Some("50000.00".to_string()),
+            order_quantity: Some(quantity.to_string()),
+            time_in_force: Some("GTC".to_string()),
+            cumulative_filled_quantity: Some("0".to_string()),
+            orig_client_order_id: Some(String::new()),
+            ..make_base_report()
         }
+    }
+
+    /// The order report a converted report produced, if it produced one.
+    fn order_report(events: Vec<UnindexedAccountEvent>) -> Option<UnindexedOrderReport> {
+        match sole_event(events)?.kind {
+            AccountEventKind::OrderSnapshot(snapshot) => Some(snapshot.0),
+            other => panic!("expected an order snapshot, got {other:?}"),
+        }
+    }
+
+    /// An amend that kept the client order id (`C` empty, or naming the same id) is the order's
+    /// new state: a live order on the venue's new quantity, every term stated. With nothing
+    /// filled in between, it is still not taken for a replay of the order's acknowledgement,
+    /// while a replay of the amend itself is.
+    #[test]
+    fn an_amend_that_keeps_the_client_order_id_reports_the_order_on_its_new_terms() {
+        use crate::client::dedup::{dedup_key_from_event, is_duplicate, new_dedup_cache};
+        for previous in [Some(""), Some("client-1"), None] {
+            let amend = ExecutionReport {
+                orig_client_order_id: previous.map(str::to_string),
+                transaction_time: Some(1_700_000_002_000),
+                ..resting_report("REPLACED", "0.002")
+            };
+            let report = order_report(convert(amend.clone())).expect("an amend report");
+            assert_eq!(report.order.key.cid, ClientOrderId::new("client-1"));
+            assert_eq!(report.order.quantity, Decimal::from_str("0.002").unwrap());
+            assert!(
+                matches!(
+                    report.order.state,
+                    OrderState::Active(crate::order::state::ActiveOrderState::Open(_))
+                ),
+                "{:?}",
+                report.order.state
+            );
+            assert_eq!(report.reported, ReportedTerms::ALL, "C = {previous:?}");
+
+            let cache = new_dedup_cache();
+            let key = |report: ExecutionReport| {
+                let events = convert(report);
+                dedup_key_from_event(&events[0]).expect("an order snapshot has a key")
+            };
+            assert!(!is_duplicate(&cache, key(resting_report("NEW", "0.003"))));
+            assert!(
+                !is_duplicate(&cache, key(amend.clone())),
+                "the amend is new"
+            );
+            assert!(is_duplicate(&cache, key(amend)), "its replay is not");
+        }
+    }
+
+    /// An amend under a new client order id names it in `c` and the old one in `C`: the order is
+    /// reported live on its new terms under the new id, linked to the order it renames by its
+    /// own venue order id and the old client order id. An unknown execution type reports nothing.
+    #[test]
+    fn an_amend_under_a_new_client_order_id_is_linked_to_the_order_it_renames() {
+        for status in ["NEW", "PARTIALLY_FILLED"] {
+            let renamed = ExecutionReport {
+                orig_client_order_id: Some("client-0".to_string()),
+                order_status: Some(status.to_string()),
+                cumulative_filled_quantity: Some("0.001".to_string()),
+                ..resting_report("REPLACED", "0.002")
+            };
+            let report = order_report(convert(renamed)).expect("an amend report");
+            assert_eq!(
+                report.order.key.cid,
+                ClientOrderId::new("client-1"),
+                "{status}"
+            );
+            assert_eq!(
+                report.replaces,
+                Some(Replaces::new(OrderId::new("12345")).with_cid(ClientOrderId::new("client-0"))),
+                "{status}"
+            );
+            assert_eq!(report.order.quantity, Decimal::new(2, 3), "{status}");
+            assert_eq!(report.reported, ReportedTerms::ALL, "{status}");
+            let OrderState::Active(crate::order::state::ActiveOrderState::Open(open)) =
+                report.order.state
+            else {
+                panic!("{status}: expected Open, got {:?}", report.order.state);
+            };
+            assert_eq!(open.id, VenueOrderId::Assigned(OrderId::new("12345")));
+            assert_eq!(open.filled_quantity, Decimal::new(1, 3), "{status}");
+        }
+        assert!(convert(resting_report("REPLACE", "0.002")).is_empty());
+    }
+
+    /// An amend that keeps the client order id links nothing, whether `C` is empty, missing or
+    /// names the same id.
+    #[test]
+    fn an_amend_that_keeps_the_client_order_id_links_nothing() {
+        for previous in [Some(""), Some("client-1"), None] {
+            let amend = ExecutionReport {
+                orig_client_order_id: previous.map(str::to_string),
+                ..resting_report("REPLACED", "0.002")
+            };
+            let report = order_report(convert(amend)).expect("an amend report");
+            assert_eq!(report.replaces, None, "C = {previous:?}");
+        }
+    }
+
+    /// How an order report ended, as expired, if it did.
+    fn expired(report: &UnindexedOrderReport) -> &crate::order::state::Expired {
+        match &report.order.state {
+            OrderState::Inactive(crate::order::state::InactiveOrderState::Expired(expired)) => {
+                expired
+            }
+            other => panic!("expected Expired, got {other:?}"),
+        }
+    }
+
+    /// An amend down to the filled quantity ends the order in that one report (`X = EXPIRED`,
+    /// expiry reason `EXHAUSTED`, `q == z`), with no `EXPIRED` report after it, so the report ends
+    /// the order as expired, with what filled, on its new terms. The frames are the shapes spot
+    /// testnet sent, keeping the client order id (`C` naming it) and taking a new one (`C` naming
+    /// the old), which links the order renamed.
+    #[test]
+    fn an_amend_down_to_the_filled_quantity_ends_the_order() {
+        for (previous, replaces) in [
+            ("client-1", None),
+            (
+                "client-0",
+                Some(Replaces::new(OrderId::new("12345")).with_cid(ClientOrderId::new("client-0"))),
+            ),
+        ] {
+            let frame = serde_json::json!({
+                "e": "executionReport", "E": 1_700_000_002_001_i64, "s": "BTCUSDT",
+                "c": "client-1", "S": "BUY", "o": "LIMIT", "f": "GTC", "q": "0.00150000",
+                "p": "50000.00", "x": "REPLACED", "X": "EXPIRED", "r": "NONE", "i": 12345_i64,
+                "l": "0.00000000", "z": "0.00150000", "T": 1_700_000_002_000_i64, "w": false,
+                "C": previous, "eR": "EXHAUSTED",
+            });
+            let report: ExecutionReport =
+                serde_json::from_value(frame).expect("the observed amend report decodes");
+            let report = order_report(convert(report)).expect("an amend that ends the order");
+            assert_eq!(report.order.key.cid, ClientOrderId::new("client-1"));
+            assert_eq!(report.replaces, replaces, "C = {previous}");
+            assert_eq!(report.order.quantity, Decimal::new(15, 4));
+            assert_eq!(report.reported, ReportedTerms::ALL);
+            let expired = expired(&report);
+            assert_eq!(expired.id, OrderId::new("12345"));
+            assert_eq!(expired.filled_quantity, Some(Decimal::new(15, 4)));
+            assert_eq!(
+                expired.time_exchange,
+                DateTime::<Utc>::from_timestamp_millis(1_700_000_002_000).unwrap()
+            );
+        }
+    }
+
+    /// An amend of a partly filled order to more than its fill leaves it live
+    /// (`X = PARTIALLY_FILLED`): the order on its new total, with its fill unchanged.
+    #[test]
+    fn an_amend_of_a_partly_filled_order_reports_it_live() {
+        let amend = ExecutionReport {
+            order_status: Some("PARTIALLY_FILLED".to_string()),
+            cumulative_filled_quantity: Some("0.0015".to_string()),
+            ..resting_report("REPLACED", "0.002")
+        };
+        let report = order_report(convert(amend)).expect("an amend report");
+        assert_eq!(report.order.quantity, Decimal::new(2, 3));
+        let OrderState::Active(crate::order::state::ActiveOrderState::Open(open)) =
+            report.order.state
+        else {
+            panic!("expected Open, got {:?}", report.order.state);
+        };
+        assert_eq!(open.filled_quantity, Decimal::new(15, 4));
+    }
+
+    /// Any order status that leaves the order nothing to fill ends it on an amend report, as
+    /// expired, as on a self-trade prevention one, with what filled.
+    #[test]
+    fn an_amend_with_any_status_that_leaves_nothing_to_fill_ends_the_order() {
+        for status in ["EXPIRED", "EXPIRED_IN_MATCH", "FILLED"] {
+            let amend = ExecutionReport {
+                order_status: Some(status.to_string()),
+                cumulative_filled_quantity: Some("0.002".to_string()),
+                ..resting_report("REPLACED", "0.002")
+            };
+            let report = order_report(convert(amend)).expect("an amend that ends the order");
+            assert_eq!(
+                expired(&report).filled_quantity,
+                Some(Decimal::new(2, 3)),
+                "X = {status}"
+            );
+        }
+    }
+
+    /// An amend whose order status (`X`) is neither live nor an end, or missing, could leave the
+    /// order live or end it, so it is reported as neither, under its own client order id or a new
+    /// one, and logged.
+    #[test]
+    fn an_amend_with_an_unknown_status_produces_nothing() {
+        let logged = |report: ExecutionReport| {
+            let (events, logs) = rustrade_instrument::test_utils::logs::capture(|| convert(report));
+            assert!(events.is_empty(), "{events:?}");
+            logs.iter()
+                .map(|event| event.message().to_string())
+                .collect::<Vec<_>>()
+        };
+        for previous in ["", "client-0"] {
+            for status in [Some("SOME_FUTURE_STATUS"), Some("PENDING_CANCEL"), None] {
+                let messages = logged(ExecutionReport {
+                    order_status: status.map(str::to_string),
+                    orig_client_order_id: Some(previous.to_string()),
+                    ..resting_report("REPLACED", "0.002")
+                });
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.contains("neither live nor an end")),
+                    "C = {previous:?}, X = {status:?}: {messages:?}"
+                );
+            }
+        }
+    }
+
+    /// A report states its terms only when its time is the venue's, an amend's included. A limit
+    /// price is stated only when the report carried one; a kind without a limit states that it
+    /// has none. A zero quantity is not stated.
+    #[test]
+    fn a_report_states_its_terms_only_on_the_venues_time() {
+        let stated = |report| order_report(convert(report)).expect("a report").reported;
+        assert_eq!(stated(resting_report("NEW", "0.003")), ReportedTerms::ALL);
+
+        let host_time = ExecutionReport {
+            transaction_time: None,
+            event_time: None,
+            ..resting_report("NEW", "0.003")
+        };
+        assert_eq!(stated(host_time), ReportedTerms::NONE);
+        let event_time = ExecutionReport {
+            transaction_time: None,
+            event_time: Some(1_700_000_000_000),
+            ..resting_report("NEW", "0.003")
+        };
+        assert_eq!(stated(event_time), ReportedTerms::ALL);
+        let amend_on_host_time = ExecutionReport {
+            transaction_time: None,
+            event_time: None,
+            ..resting_report("REPLACED", "0.002")
+        };
+        assert_eq!(stated(amend_on_host_time), ReportedTerms::NONE);
+        assert_eq!(
+            stated(resting_report("NEW", "0")),
+            ReportedTerms::ALL.with_quantity(false),
+            "an order sized in the quote asset"
+        );
+
+        let zero_price = ExecutionReport {
+            price: Some("0".to_string()),
+            ..resting_report("NEW", "0.003")
+        };
+        assert_eq!(stated(zero_price), ReportedTerms::ALL.with_price(false));
+        let market = ExecutionReport {
+            order_type: Some("MARKET".to_string()),
+            price: Some("0".to_string()),
+            ..resting_report("NEW", "0.003")
+        };
+        let report = order_report(convert(market)).expect("a report");
+        assert_eq!(report.order.price, None);
+        assert_eq!(report.reported, ReportedTerms::ALL);
     }
 
     // ---------------------------------------------------------------------------
@@ -5468,7 +6083,7 @@ mod tests {
         // OpenInFlight → None (order is not yet acknowledged by exchange)
         let event = UnindexedAccountEvent::new(
             ExchangeId::BinanceSpot,
-            AccountEventKind::OrderSnapshot(Snapshot(Order::new(
+            AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order::new(
                 key.clone(),
                 Side::Buy,
                 None, // Market orders have no limit price
@@ -5478,7 +6093,7 @@ mod tests {
                 OrderState::<AssetNameExchange, InstrumentNameExchange>::Active(
                     ActiveOrderState::OpenInFlight(OpenInFlight::new(Utc::now())),
                 ),
-            ))),
+            )))),
         );
         assert!(
             dedup_key_from_event(&event).is_none(),
@@ -5488,7 +6103,7 @@ mod tests {
         // CancelInFlight → None
         let event = UnindexedAccountEvent::new(
             ExchangeId::BinanceSpot,
-            AccountEventKind::OrderSnapshot(Snapshot(Order::new(
+            AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order::new(
                 key.clone(),
                 Side::Buy,
                 None, // Market orders have no limit price
@@ -5498,7 +6113,7 @@ mod tests {
                 OrderState::<AssetNameExchange, InstrumentNameExchange>::Active(
                     ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Utc::now())),
                 ),
-            ))),
+            )))),
         );
         assert!(
             dedup_key_from_event(&event).is_none(),
@@ -5508,7 +6123,7 @@ mod tests {
         // Inactive(FullyFilled) → None
         let event = UnindexedAccountEvent::new(
             ExchangeId::BinanceSpot,
-            AccountEventKind::OrderSnapshot(Snapshot(Order::new(
+            AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order::new(
                 key,
                 Side::Buy,
                 None, // Market orders have no limit price
@@ -5523,7 +6138,7 @@ mod tests {
                         None,
                     )),
                 ),
-            ))),
+            )))),
         );
         assert!(
             dedup_key_from_event(&event).is_none(),
@@ -5832,11 +6447,7 @@ mod tests {
         // ResponseError wrapped in anyhow context layers is still detected correctly,
         // so SDK-internal context wrapping does not break the rejection check.
         let instrument = InstrumentNameExchange::new("BTCUSDT");
-        let raw = anyhow::anyhow!(WebsocketError::ResponseError {
-            code: -2010,
-            message: "insufficient balance".into(),
-            retry_after: None,
-        });
+        let raw = anyhow::anyhow!(sdk_errors::ws_refusal(-2010, "insufficient balance"));
         // Unwrapped root: must be detected
         assert!(
             classify_ws_order_error(&raw, &instrument).is_some(),
@@ -7804,25 +8415,108 @@ mod tests {
         assert_eq!(ended_state(&key, no_side), None);
     }
 
+    /// Both REST clients sign with the config's credentials, on the signing clock when there is
+    /// one. The order client's requests are bounded by 5 s and never sent twice.
+    #[test]
+    fn the_rest_clients_sign_alike_and_the_order_client_sends_once() {
+        let config = BinanceSpotConfig::new("key".into(), "secret".into());
+        let signing = SigningClock::default();
+        for signing in [None, Some(&signing)] {
+            for (built, label) in [
+                (BinanceSpot::rest_config_builder(&config, signing), "rest"),
+                (
+                    BinanceSpot::order_rest_config_builder(&config, signing),
+                    "order",
+                ),
+            ] {
+                let built = built.build().unwrap();
+                assert_eq!(built.api_key.as_deref(), Some("key"), "{label}");
+                assert_eq!(built.api_secret.as_deref(), Some("secret"), "{label}");
+                assert_eq!(
+                    built.timestamp_provider.is_some(),
+                    signing.is_some(),
+                    "{label}"
+                );
+            }
+        }
+        let order = BinanceSpot::order_rest_config_builder(&config, None)
+            .build()
+            .unwrap();
+        assert_eq!(order.timeout, ORDER_REST_TIMEOUT_MS);
+        assert_eq!(order.retries, 0);
+    }
+
+    /// Neither REST client follows a redirect: the 3xx itself is the answer.
+    #[tokio::test]
+    async fn the_rest_clients_refuse_redirects() {
+        let config = BinanceSpotConfig::new("key".into(), "secret".into());
+        for (built, label) in [
+            (BinanceSpot::rest_config_builder(&config, None), "rest"),
+            (
+                BinanceSpot::order_rest_config_builder(&config, None),
+                "order",
+            ),
+        ] {
+            let (server, _elsewhere) = sdk_errors::redirecting().await;
+            let built = built.base_path(server.uri()).build().unwrap();
+            let answer = binance_sdk::common::utils::send_request::<serde_json::Value>(
+                &built,
+                "/api/v3/order",
+                reqwest::Method::POST,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer.status, 302, "{label}");
+        }
+    }
+
     #[test]
     fn an_unknown_order_or_symbol_is_recognised_by_its_code() {
-        use binance_sdk::common::errors::ConnectorError;
-        let bad = |code| {
-            anyhow::Error::new(ConnectorError::BadRequestError {
-                msg: "no".into(),
-                code: Some(code),
-            })
+        use CallerText::{SymbolAndOther, SymbolOnly};
+        let bad = |code, msg| anyhow::Error::new(sdk_errors::rest_refusal(400, Some(code), msg));
+        let unknown = |e: &anyhow::Error, name: &str, text| {
+            is_unknown_order(e, &InstrumentNameExchange::new(name), text)
         };
-        assert!(is_unknown_order(&bad(-2013)));
-        assert!(is_unknown_order(&bad(-1121)));
-        assert!(!is_unknown_order(&bad(-1100)));
-        assert!(is_unknown_order(&anyhow::Error::new(
-            ConnectorError::NotFoundError {
-                msg: "no".into(),
-                code: Some(-2013),
-            }
-        )));
-        assert!(!is_unknown_order(&anyhow::anyhow!("-2013 in text only")));
+        for text in [SymbolOnly, SymbolAndOther] {
+            assert!(unknown(&bad(-2013, "no"), "BTCUSDT", text), "{text:?}");
+            assert!(unknown(&bad(-1121, "no"), "NOPEUSDT", text), "{text:?}");
+            // A miscased or empty symbol, in spot's words, which name it.
+            let miscased = bad(-1100, "Illegal characters found in parameter 'symbol'.");
+            assert!(unknown(&miscased, "btcusdt", text), "{text:?}");
+            let empty = bad(-1105, "Parameter 'symbol' was empty.");
+            assert!(unknown(&empty, "", text), "{text:?}");
+            // Another parameter is not the symbol.
+            let cid = bad(
+                -1100,
+                "Illegal characters found in parameter 'origClientOrderId'.",
+            );
+            assert!(!unknown(&cid, "btcusdt", text), "{text:?}");
+        }
+        // Margin's words name no parameter: the symbol's when nothing else came from the caller,
+        // or when the symbol shows the fault.
+        let unnamed = bad(-1100, "Illegal characters found in a parameter.");
+        assert!(unknown(&unnamed, "BTC/USDT", SymbolOnly));
+        assert!(!unknown(&unnamed, "BTC/USDT", SymbolAndOther));
+        assert!(unknown(&unnamed, "btcusdt", SymbolAndOther));
+        for status in [404, 409, 422] {
+            let e = anyhow::Error::new(sdk_errors::rest_refusal(status, Some(-2013), "no"));
+            assert!(unknown(&e, "BTCUSDT", SymbolOnly), "{status}");
+        }
+        assert!(!unknown(
+            &anyhow::anyhow!("-2013 in text only"),
+            "BTCUSDT",
+            SymbolOnly
+        ));
+        let codeless = sdk_errors::rest_refusal(400, None, "-1121 Invalid symbol.");
+        assert!(!unknown(
+            &anyhow::Error::new(codeless),
+            "NOPEUSDT",
+            SymbolOnly
+        ));
     }
 
     /// `new` keeps the client's signing clock read from Binance's server time, unless
@@ -7911,6 +8605,123 @@ mod tests {
                     .map(|(_, value)| value.into_owned())
             })
             .collect()
+    }
+
+    /// `fetch_open_orders` returns the orders `GET /api/v3/openOrders` lists, on the terms each
+    /// row states, whether it asks for every symbol at once or for the instruments named, and
+    /// holds each as live.
+    #[tokio::test]
+    async fn fetch_open_orders_returns_the_listed_orders_and_holds_them_live() {
+        for instruments in [vec![], vec![InstrumentNameExchange::new("BTCUSDT")]] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/v3/openOrders"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([order_row("listed", "NEW")])),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut client = <BinanceSpot as ExecutionClient>::new(
+                BinanceSpotConfig::new("key".into(), "secret".into()).with_server_time_sync(false),
+            );
+            client.rest = rest_at(&server);
+
+            let orders = client.fetch_open_orders(&instruments).await.unwrap();
+
+            let listed: Vec<_> = orders
+                .iter()
+                .map(|order| {
+                    (
+                        order.key.cid.clone(),
+                        order.key.instrument.clone(),
+                        order.quantity,
+                        order.price,
+                        order.state.filled_quantity,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                listed,
+                vec![(
+                    ClientOrderId::new("listed"),
+                    InstrumentNameExchange::new("BTCUSDT"),
+                    Decimal::from(2),
+                    Some(Decimal::from(100)),
+                    Decimal::ONE,
+                )],
+                "{instruments:?}"
+            );
+            assert!(
+                client
+                    .known_live
+                    .lock()
+                    .contains(&ClientOrderId::new("listed")),
+                "{instruments:?}: held as live"
+            );
+        }
+    }
+
+    /// A name repeated in `instruments` is read once: each read sends what it sends for the name
+    /// named once and returns each order, trade and snapshot entry once.
+    #[tokio::test]
+    async fn a_repeated_instrument_name_is_read_once() {
+        async fn read(instruments: &[InstrumentNameExchange]) -> [usize; 4] {
+            let now = Utc::now();
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/v3/openOrders"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([order_row("listed", "NEW")])),
+                )
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/v3/myTrades"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!([{
+                        "symbol": "BTCUSDT", "id": 1, "orderId": 7, "price": "100", "qty": "1",
+                        "commission": "0", "commissionAsset": "USDT",
+                        "time": (now - chrono::Duration::minutes(5)).timestamp_millis(),
+                        "isBuyer": true, "isMaker": false, "isBestMatch": true,
+                    }]),
+                ))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/v3/account"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "balances": [] })),
+                )
+                .mount(&server)
+                .await;
+            let mut client = <BinanceSpot as ExecutionClient>::new(
+                BinanceSpotConfig::new("key".into(), "secret".into()).with_server_time_sync(false),
+            );
+            client.rest = rest_at(&server);
+
+            let orders = client.fetch_open_orders(instruments).await.unwrap();
+            let trades = client
+                .fetch_trades(now - chrono::Duration::minutes(10), now, instruments)
+                .await
+                .unwrap();
+            let snapshot = client.account_snapshot(&[], instruments).await.unwrap();
+            let sent = server.received_requests().await.unwrap().len();
+            [
+                orders.len(),
+                trades.trades.len(),
+                snapshot.instruments.len(),
+                sent,
+            ]
+        }
+
+        let btc = InstrumentNameExchange::new("BTCUSDT");
+        let once = read(std::slice::from_ref(&btc)).await;
+        assert_eq!(&once[..3], &[1, 1, 1], "{once:?}");
+        assert_eq!(read(&[btc.clone(), btc]).await, once);
     }
 
     /// A balance read is stamped [`REST_BALANCE_LAG`] before the request that read it was sent,
@@ -8091,6 +8902,23 @@ mod tests {
         mount_order(&server, "live", row_response("live", "PARTIALLY_FILLED")).await;
         mount_order(&server, "unknown", venue_error(-2013)).await;
         mount_order(&server, "no-symbol", venue_error(-1121)).await;
+        // A miscased or empty symbol, in Binance's words, under which no order can exist.
+        let refused = |code: i64, msg: &str| {
+            wiremock::ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"code": code, "msg": msg}))
+        };
+        mount_order(
+            &server,
+            "miscased",
+            refused(-1100, "Illegal characters found in parameter 'symbol'."),
+        )
+        .await;
+        mount_order(
+            &server,
+            "empty",
+            refused(-1105, "Parameter 'symbol' was empty."),
+        )
+        .await;
         let mut client = <BinanceSpot as ExecutionClient>::new(
             BinanceSpotConfig::new("key".into(), "secret".into()).with_server_time_sync(false),
         );
@@ -8098,7 +8926,17 @@ mod tests {
         let keys = ["filled", "cancelled", "live", "unknown"].map(|cid| spot_key("BTCUSDT", cid));
 
         let mut ended = client
-            .fetch_ended_orders(&[keys.to_vec(), vec![spot_key("NOSUCH", "no-symbol")]].concat())
+            .fetch_ended_orders(
+                &[
+                    keys.to_vec(),
+                    vec![
+                        spot_key("NOSUCH", "no-symbol"),
+                        spot_key("btcusdt", "miscased"),
+                        spot_key("", "empty"),
+                    ],
+                ]
+                .concat(),
+            )
             .await
             .unwrap();
 
@@ -8147,7 +8985,7 @@ mod tests {
     }
 
     /// A venue whose BTCUSDT listing shows only `live`, and whose order lookups answer `gone` as
-    /// cancelled after `delay` and `unknown` as unknown.
+    /// cancelled after `delay` and `unknown` as unknown, by client order id and by `orderId`.
     async fn venue_after_a_disconnect(delay: Duration) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -8155,24 +8993,48 @@ mod tests {
             .and(wiremock::matchers::query_param("symbol", "BTCUSDT"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!([order_row("live", "NEW")])),
+                    .set_body_json(serde_json::json!([held_row("live", "NEW")])),
             )
             .mount(&server)
             .await;
         mount_order(
             &server,
             "gone",
-            row_response("gone", "CANCELED").set_delay(delay),
+            held_row_response("gone", "CANCELED").set_delay(delay),
         )
         .await;
         mount_order(&server, "unknown", venue_error(-2013)).await;
+        // Nor does it know `unknown` by the `orderId` held for it.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v3/order"))
+            .and(wiremock::matchers::query_param("orderId", "2"))
+            .respond_with(venue_error(-2013))
+            .mount(&server)
+            .await;
         server
     }
 
-    /// `live`, `gone` and `unknown`, all held as live on BTCUSDT.
+    /// The client order ids [`held_orders`] holds, each under its index as its `orderId`.
+    const HELD: [&str; 3] = ["live", "gone", "unknown"];
+
+    /// The row of the order [`held_orders`] holds under `cid`, under the `orderId` it holds.
+    fn held_row(cid: &str, status: &str) -> serde_json::Value {
+        let mut row = order_row(cid, status);
+        let order_id = HELD.iter().position(|held| *held == cid).unwrap();
+        row["orderId"] = serde_json::json!(order_id);
+        row
+    }
+
+    /// `GET /api/v3/order`'s answer with [`held_row`].
+    fn held_row_response(cid: &str, status: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(held_row(cid, status))
+    }
+
+    /// `live`, `gone` and `unknown`, all held as live on BTCUSDT, each under its index in
+    /// [`HELD`] as its `orderId`.
     fn held_orders() -> SharedKnownLiveOrders {
         let known = KnownLiveOrders::shared(ExchangeId::BinanceSpot);
-        for (n, cid) in ["live", "gone", "unknown"].into_iter().enumerate() {
+        for (n, cid) in HELD.into_iter().enumerate() {
             known.lock().live(
                 &spot_key("BTCUSDT", cid),
                 Decimal::TWO,
@@ -8217,10 +9079,10 @@ mod tests {
         let AccountEventKind::OrderSnapshot(snapshot) = &event.kind else {
             panic!("an order snapshot: {event:?}");
         };
-        assert_eq!(snapshot.0.key.cid, ClientOrderId::new("gone"));
-        assert_eq!(snapshot.0.key.strategy, StrategyId::unknown());
+        assert_eq!(snapshot.0.order.key.cid, ClientOrderId::new("gone"));
+        assert_eq!(snapshot.0.order.key.strategy, StrategyId::unknown());
         assert!(matches!(
-            snapshot.0.state,
+            snapshot.0.order.state,
             OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(_))
         ));
         let mut asked = looked_up(&server).await;
@@ -8343,7 +9205,7 @@ mod tests {
             ("gone", "PENDING_CANCEL"),
             ("unknown", "WHAT"),
         ] {
-            mount_order(&server, cid, row_response(cid, status)).await;
+            mount_order(&server, cid, held_row_response(cid, status)).await;
         }
         let known = held_orders();
         let mut unchecked = btcusdt_unchecked();
@@ -8413,6 +9275,297 @@ mod tests {
             "ETHUSDT waits for its retry"
         );
         assert!(known.lock().contains(&eth.cid));
+    }
+
+    // ---- Renames missed while disconnected ------------------------------------------------
+
+    /// Answer `GET /api/v3/order` by `orderId` with `response`.
+    async fn mount_order_by_id(
+        server: &wiremock::MockServer,
+        order_id: i64,
+        response: wiremock::ResponseTemplate,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v3/order"))
+            .and(wiremock::matchers::query_param(
+                "orderId",
+                order_id.to_string(),
+            ))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// The `orderId`s asked about with `GET /api/v3/order`.
+    async fn looked_up_by_id(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/api/v3/order")
+            .filter_map(|request| {
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "orderId")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect()
+    }
+
+    /// A venue whose BTCUSDT listing shows `listed`.
+    async fn venue_listing(listed: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v3/openOrders"))
+            .and(wiremock::matchers::query_param("symbol", "BTCUSDT"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(listed))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `old` held as live on BTCUSDT under `orderId` 7, the id [`order_row`] gives every row.
+    fn held_old() -> SharedKnownLiveOrders {
+        let known = KnownLiveOrders::shared(ExchangeId::BinanceSpot);
+        known.lock().live(
+            &spot_key("BTCUSDT", "old"),
+            Decimal::TWO,
+            OrderKind::Limit,
+            &Open::new(
+                VenueOrderId::Assigned(OrderId::new("7")),
+                Utc::now(),
+                Decimal::ZERO,
+            ),
+        );
+        known
+    }
+
+    async fn check_spot(
+        server: &wiremock::MockServer,
+        known: &SharedKnownLiveOrders,
+    ) -> Vec<UnindexedAccountEvent> {
+        let mut unchecked = btcusdt_unchecked();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        recover_spot_ended_orders(
+            &rest_at(server),
+            &Arc::new(RateLimitTracker::new(WeightPool::Spot)),
+            known,
+            &mut unchecked,
+            &UnrecoveredFills::default(),
+            &tx,
+        )
+        .await;
+        assert!(unchecked.is_empty());
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// The one order report in `sent`.
+    fn only_report(sent: &[UnindexedAccountEvent]) -> &UnindexedOrderReport {
+        match sent {
+            [
+                UnindexedAccountEvent {
+                    kind:
+                        AccountEventKind::OrderSnapshot(
+                            rustrade_integration::collection::snapshot::Snapshot(report),
+                        ),
+                    ..
+                },
+            ] => report,
+            _ => panic!("one order snapshot: {sent:?}"),
+        }
+    }
+
+    fn link_to_old() -> Option<Replaces> {
+        Some(Replaces::new(OrderId::new("7")).with_cid(ClientOrderId::new("old")))
+    }
+
+    /// An order renamed while the stream was disconnected, which Binance no longer knows by the
+    /// client order id held (`-2013`), is found by the `orderId` held, and reported linked to the
+    /// order held, which the set then holds under its new id.
+    #[tokio::test]
+    async fn a_reconnect_follows_an_order_renamed_while_disconnected() {
+        let server = venue_listing(serde_json::json!([])).await;
+        mount_order(&server, "old", venue_error(-2013)).await;
+        mount_order_by_id(&server, 7, row_response("new", "PARTIALLY_FILLED")).await;
+        let known = held_old();
+
+        let sent = check_spot(&server, &known).await;
+
+        let report = only_report(&sent);
+        assert_eq!(report.order.key.cid, ClientOrderId::new("new"));
+        assert_eq!(report.replaces, link_to_old());
+        let OrderState::Active(crate::order::state::ActiveOrderState::Open(open)) =
+            &report.order.state
+        else {
+            panic!("live: {report:?}");
+        };
+        assert_eq!(open.filled_quantity, Decimal::ONE);
+        assert_eq!(
+            looked_up(&server).await,
+            ["old"],
+            "by client order id first"
+        );
+        assert_eq!(looked_up_by_id(&server).await, ["7"]);
+        let known = known.lock();
+        assert!(known.contains(&ClientOrderId::new("new")));
+        assert!(!known.contains(&ClientOrderId::new("old")));
+    }
+
+    /// An order renamed and listed under its new client order id is followed from the listing,
+    /// with no lookup.
+    #[tokio::test]
+    async fn a_reconnect_follows_an_order_listed_under_a_new_client_order_id() {
+        let server = venue_listing(serde_json::json!([order_row("new", "NEW")])).await;
+        let known = held_old();
+
+        let sent = check_spot(&server, &known).await;
+
+        let report = only_report(&sent);
+        assert_eq!(report.order.key.cid, ClientOrderId::new("new"));
+        assert_eq!(report.replaces, link_to_old());
+        assert!(looked_up(&server).await.is_empty());
+        assert!(looked_up_by_id(&server).await.is_empty());
+        assert!(known.lock().contains(&ClientOrderId::new("new")));
+    }
+
+    /// Binance accepts a new order under the client order id a rename left, so a lookup by it can
+    /// answer with another order. That answer is not taken for the order held: it is looked up by
+    /// the `orderId` held instead, and reported as found there, renamed or under the id asked.
+    #[tokio::test]
+    async fn a_reused_client_order_id_is_not_taken_for_the_order_held() {
+        for (cid_at_7, expected_cid) in [("new", "new"), ("old", "old")] {
+            let server = venue_listing(serde_json::json!([])).await;
+            let mut reuse = order_row("old", "NEW");
+            reuse["orderId"] = serde_json::json!(8);
+            mount_order(
+                &server,
+                "old",
+                wiremock::ResponseTemplate::new(200).set_body_json(reuse),
+            )
+            .await;
+            mount_order_by_id(&server, 7, row_response(cid_at_7, "CANCELED")).await;
+            let known = held_old();
+
+            let sent = check_spot(&server, &known).await;
+
+            let report = only_report(&sent);
+            assert_eq!(report.order.key.cid, ClientOrderId::new(expected_cid));
+            assert!(
+                matches!(report.order.state, OrderState::Inactive(_)),
+                "{report:?}"
+            );
+            let expected_link = if expected_cid == "new" {
+                link_to_old()
+            } else {
+                None
+            };
+            assert_eq!(report.replaces, expected_link, "at 7: {cid_at_7}");
+            assert_eq!(looked_up_by_id(&server).await, ["7"]);
+            let known = known.lock();
+            assert!(!known.contains(&ClientOrderId::new("old")));
+            assert!(!known.contains(&ClientOrderId::new("new")));
+        }
+    }
+
+    /// A listing showing a new order under the client order id a rename left is not taken for
+    /// the order held: that is looked up by its `orderId`, and reported as found there.
+    #[tokio::test]
+    async fn a_reused_client_order_id_in_the_listing_is_not_taken_for_the_order_held() {
+        let mut reuse = order_row("old", "NEW");
+        reuse["orderId"] = serde_json::json!(8);
+        let server = venue_listing(serde_json::json!([reuse.clone()])).await;
+        mount_order(
+            &server,
+            "old",
+            wiremock::ResponseTemplate::new(200).set_body_json(reuse),
+        )
+        .await;
+        mount_order_by_id(&server, 7, row_response("new", "CANCELED")).await;
+        let known = held_old();
+
+        let sent = check_spot(&server, &known).await;
+
+        let report = only_report(&sent);
+        assert_eq!(report.order.key.cid, ClientOrderId::new("new"));
+        assert!(
+            matches!(report.order.state, OrderState::Inactive(_)),
+            "{report:?}"
+        );
+        assert_eq!(report.replaces, link_to_old());
+        assert_eq!(looked_up_by_id(&server).await, ["7"]);
+        assert!(!known.lock().contains(&ClientOrderId::new("old")));
+    }
+
+    /// An order held without its venue order id, which Binance no longer knows by its client
+    /// order id, cannot be looked up by `orderId`: it is dropped as unknown.
+    #[tokio::test]
+    async fn an_order_held_without_its_order_id_is_looked_up_by_client_order_id_alone() {
+        let server = venue_listing(serde_json::json!([])).await;
+        mount_order(&server, "old", venue_error(-2013)).await;
+        let known = KnownLiveOrders::shared(ExchangeId::BinanceSpot);
+        known.lock().live(
+            &spot_key("BTCUSDT", "old"),
+            Decimal::TWO,
+            OrderKind::Limit,
+            &Open::new(VenueOrderId::ClientAssigned, Utc::now(), Decimal::ZERO),
+        );
+
+        let sent = check_spot(&server, &known).await;
+
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(looked_up(&server).await, ["old"]);
+        assert!(looked_up_by_id(&server).await.is_empty());
+        assert!(!known.lock().contains(&ClientOrderId::new("old")));
+    }
+
+    /// `fetch_ended_orders` looks an order this client holds up by its `orderId` too, and leaves
+    /// out one found renamed, ended or not, while reporting one found under the id asked, as
+    /// after a reused client order id.
+    #[tokio::test]
+    async fn fetch_ended_orders_omits_an_order_found_renamed() {
+        for (cid_at_7, reported) in [("new", false), ("old", true)] {
+            let server = wiremock::MockServer::start().await;
+            mount_order(&server, "old", venue_error(-2013)).await;
+            mount_order_by_id(&server, 7, row_response(cid_at_7, "CANCELED")).await;
+            let mut client = <BinanceSpot as ExecutionClient>::new(
+                BinanceSpotConfig::new("key".into(), "secret".into()).with_server_time_sync(false),
+            );
+            client.rest = rest_at(&server);
+            client.known_live = held_old();
+
+            let ended = client
+                .fetch_ended_orders(&[spot_key("BTCUSDT", "old")])
+                .await
+                .unwrap();
+
+            assert_eq!(
+                ended.len(),
+                usize::from(reported),
+                "at 7: {cid_at_7}: {ended:?}"
+            );
+            assert_eq!(looked_up_by_id(&server).await, ["7"]);
+        }
+    }
+
+    /// An order this client does not hold is looked up by its client order id alone.
+    #[tokio::test]
+    async fn fetch_ended_orders_looks_an_order_not_held_up_by_its_client_order_id_alone() {
+        let server = wiremock::MockServer::start().await;
+        mount_order(&server, "old", venue_error(-2013)).await;
+        let mut client = <BinanceSpot as ExecutionClient>::new(
+            BinanceSpotConfig::new("key".into(), "secret".into()).with_server_time_sync(false),
+        );
+        client.rest = rest_at(&server);
+
+        let ended = client
+            .fetch_ended_orders(&[spot_key("BTCUSDT", "old")])
+            .await
+            .unwrap();
+
+        assert!(ended.is_empty());
+        assert!(looked_up_by_id(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -8535,6 +9688,63 @@ mod tests {
         }
     }
 
+    /// A lookup by order id carries no text from the caller but the symbol, so a refusal of a
+    /// malformed parameter is the symbol's even when its text names none: no order exists.
+    #[tokio::test]
+    async fn an_order_id_lookup_reads_a_malformed_parameter_as_no_order() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/order"))
+            .and(wiremock::matchers::query_param("orderId", "7"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"code": -1100, "msg": "Illegal characters found in a parameter."}),
+            ))
+            .mount(&server)
+            .await;
+        let found = fetch_order_row(
+            &rest_at(&server),
+            &RateLimitTracker::new(WeightPool::Spot),
+            &InstrumentNameExchange::new("BTC/USDT"),
+            GetOrder::OrderId(7),
+            RequestKind::Query,
+        )
+        .await;
+        assert!(matches!(found, Ok(None)), "got {found:?}");
+    }
+
+    /// A filtered read naming a symbol Binance refuses as miscased or empty fails with
+    /// `InstrumentInvalid` naming it, as an unlisted one does.
+    #[tokio::test]
+    async fn spot_open_orders_of_a_miscased_or_empty_symbol_refuse_it() {
+        for (name, code, msg) in [
+            (
+                "btcusdt",
+                -1100,
+                "Illegal characters found in parameter 'symbol'.",
+            ),
+            ("", -1105, "Parameter 'symbol' was empty."),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/api/v3/openOrders"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({"code": code, "msg": msg})),
+                )
+                .mount(&server)
+                .await;
+            let mut client = <BinanceSpot as ExecutionClient>::new(
+                BinanceSpotConfig::new("key".into(), "secret".into()).with_server_time_sync(false),
+            );
+            client.rest = rest_at(&server);
+            let asked = InstrumentNameExchange::new(name);
+            match client.fetch_open_orders(std::slice::from_ref(&asked)).await {
+                Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(instrument, _))) => {
+                    assert_eq!(instrument, asked);
+                }
+                other => panic!("{name:?}: {other:?}"),
+            }
+        }
+    }
+
     /// `cancel_replace` end to end, against a REST mock.
     mod cancel_replace {
         use super::*;
@@ -8552,12 +9762,14 @@ mod tests {
         /// session goes nowhere, so a cancel sent alone fails at once.
         fn client(server: &wiremock::MockServer) -> BinanceSpot {
             let mut client = client_with_ws_api("ws://127.0.0.1:9".to_string());
-            client.signed_rest = Arc::new(SignedRest::new(
-                server.uri(),
-                "key".to_string(),
-                "secret".to_string(),
-                None,
-                Duration::from_secs(5),
+            client.order_rest = Arc::new(SpotRestApi::from_config(
+                ConfigurationRestApi::builder()
+                    .api_key("key")
+                    .api_secret("secret")
+                    .base_path(server.uri())
+                    .retries(0)
+                    .build()
+                    .unwrap(),
             ));
             client
         }
@@ -8672,6 +9884,60 @@ mod tests {
                 matches!(
                     opened.state,
                     OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(_)))
+                ),
+                "{:?}",
+                opened.state
+            );
+        }
+
+        /// A success, which the SDK decodes into its own model, answers each leg from it: the
+        /// cancel done with its fill, and the new order resting.
+        #[tokio::test]
+        async fn a_success_answers_both_legs_from_the_sdks_model() {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(method("POST"))
+                .and(path("/api/v3/order/cancelReplace"))
+                .and(query_param("newOrderRespType", "RESULT"))
+                .and(query_param("timeInForce", "GTC"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "cancelResult": "SUCCESS", "newOrderResult": "SUCCESS",
+                        "cancelResponse": {
+                            "symbol": "BTCUSDT", "orderId": 11, "status": "CANCELED",
+                            "transactTime": 1_700_000_000_000_i64, "executedQty": "0.1",
+                            "cummulativeQuoteQty": "10.15",
+                        },
+                        "newOrderResponse": {
+                            "symbol": "BTCUSDT", "orderId": 12, "status": "NEW",
+                            "transactTime": 1_700_000_000_001_i64, "executedQty": "0",
+                            "cummulativeQuoteQty": "0", "fills": [],
+                        },
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = client(&server);
+            let instrument = btcusdt();
+
+            let answer = client
+                .cancel_replace(
+                    cancel(&instrument, Some("11")),
+                    open(&instrument, limit()),
+                    OnCancelFailure::DropOpens,
+                )
+                .expect("a same-symbol limit order goes as one request")
+                .await;
+
+            let cancelled = answer.cancel.state.expect("the cancel succeeded");
+            assert_eq!(cancelled.id, OrderId::new("11"));
+            assert_eq!(cancelled.filled_quantity, Some(dec!(0.1)));
+            let opened = answer.open.expect("the new order was attempted");
+            assert!(
+                matches!(
+                    &opened.state,
+                    OrderState::Active(crate::order::state::ActiveOrderState::Open(open))
+                        if open.id == VenueOrderId::Assigned(OrderId::new("12"))
                 ),
                 "{:?}",
                 opened.state

@@ -71,25 +71,15 @@ fn at(secs: i64) -> DateTime<Utc> {
 }
 
 fn config(exchange: ExchangeId) -> MockExecutionConfig {
-    MockExecutionConfig {
-        mocked_exchange: exchange,
-        initial_state: AccountSnapshot {
+    MockExecutionConfig::new(
+        exchange,
+        AccountSnapshot {
             exchange,
             balances: vec![],
             instruments: vec![],
         },
-        latency_ms: 0,
-        fee_model: Default::default(),
-        fill_model: Default::default(),
-        spot_fee_asset: Default::default(),
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    }
+        0,
+    )
 }
 
 fn usdt() -> SimStart {

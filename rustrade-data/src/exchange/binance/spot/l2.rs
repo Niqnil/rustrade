@@ -7,7 +7,7 @@ use crate::{
     exchange::{
         Connector,
         binance::{
-            book::l2::{BinanceOrderBookL2Meta, BinanceOrderBookL2Snapshot},
+            book::l2::{BinanceOrderBookL2Meta, HTTP_BOOK_L2_SNAPSHOT_TIMEOUT, fetch_l2_snapshot},
             market::BinanceMarket,
             spot::BinanceSpot,
         },
@@ -46,7 +46,11 @@ impl SnapshotFetcher<BinanceSpot, OrderBooksL2> for BinanceSpotOrderBooksL2Snaps
         Instrument: InstrumentData,
         Subscription<BinanceSpot, Instrument, OrderBooksL2>: Identifier<BinanceMarket>,
     {
+        // One client for every snapshot of this initialisation, so they share its connection pool
+        // and TLS setup; each future holds a clone, which shares them too.
+        let client = reqwest::Client::new();
         let l2_snapshot_futures = subscriptions.iter().map(|subscription| {
+            let client = client.clone();
             // Construct initial OrderBook snapshot GET url
             let market = subscription.id();
             let snapshot_url = format!(
@@ -56,12 +60,9 @@ impl SnapshotFetcher<BinanceSpot, OrderBooksL2> for BinanceSpotOrderBooksL2Snaps
 
             async move {
                 // Fetch initial OrderBook snapshot via HTTP
-                let snapshot = reqwest::get(snapshot_url)
-                    .await
-                    .map_err(SocketError::Http)?
-                    .json::<BinanceOrderBookL2Snapshot>()
-                    .await
-                    .map_err(SocketError::Http)?;
+                let snapshot =
+                    fetch_l2_snapshot(&client, &snapshot_url, HTTP_BOOK_L2_SNAPSHOT_TIMEOUT)
+                        .await?;
 
                 Ok(MarketEvent::from((
                     ExchangeId::BinanceSpot,

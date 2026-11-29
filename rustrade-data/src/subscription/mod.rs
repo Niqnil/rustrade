@@ -16,23 +16,31 @@ use serde::{Deserialize, Serialize};
 use smol_str::{ToSmolStr, format_smolstr};
 use std::{borrow::Borrow, fmt::Debug, hash::Hash};
 
-/// OrderBook [`SubscriptionKind`]s and the associated Barter output data models.
+/// OrderBook [`SubscriptionKind`]s and the associated output data models.
 pub mod book;
 
-/// Candle [`SubscriptionKind`] and the associated Barter output data model.
+/// Candle [`SubscriptionKind`] and the associated output data model.
 pub mod candle;
 
 /// Option Greeks data model for options analytics.
 pub mod greeks;
 
-/// Liquidation [`SubscriptionKind`] and the associated Barter output data model.
+/// Liquidation [`SubscriptionKind`] and the associated output data model.
 pub mod liquidation;
 
-/// Quote [`SubscriptionKind`] and the associated Barter output data model.
+/// Quote [`SubscriptionKind`] and the associated output data model.
 pub mod quote;
 
-/// Public trade [`SubscriptionKind`] and the associated Barter output data model.
+/// Price band [`SubscriptionKind`] and the associated output data model: the prices a venue lets
+/// an instrument trade between.
+pub mod price_band;
+
+/// Public trade [`SubscriptionKind`] and the associated output data model.
 pub mod trade;
+
+/// Trading status [`SubscriptionKind`] and the associated output data model: halts, pauses and
+/// resumptions a venue reports.
+pub mod trading_status;
 
 /// Defines kind of a [`Subscription`], and the output [`Self::Event`] that it yields.
 pub trait SubscriptionKind
@@ -43,7 +51,7 @@ where
     fn as_str(&self) -> &'static str;
 }
 
-/// Barter [`Subscription`] used to subscribe to a [`SubscriptionKind`] for a particular exchange
+/// [`Subscription`] used to subscribe to a [`SubscriptionKind`] for a particular exchange
 /// [`MarketDataInstrument`].
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct Subscription<Exchange = ExchangeId, Inst = MarketDataInstrument, Kind = SubKind> {
@@ -85,6 +93,11 @@ where
     }
 }
 
+/// The kind of data a [`Subscription`] asks a venue for, chosen at runtime.
+///
+/// New kinds are added as venues publish them, so a `match` outside this crate needs a wildcard
+/// arm.
+#[non_exhaustive]
 #[derive(
     Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Display, Deserialize, Serialize,
 )]
@@ -108,6 +121,11 @@ pub enum SubKind {
     /// Real-time top-of-book quotes (best bid/ask). Generic subscription kind
     /// that may be supported by multiple exchanges providing quote data.
     Quotes,
+    /// Halts, pauses and resumptions, from a venue that publishes them on a channel of their own.
+    /// See [`TradingStatuses`](trading_status::TradingStatuses).
+    TradingStatuses,
+    /// The price bands a venue publishes. See [`PriceBands`](price_band::PriceBands).
+    PriceBands,
 }
 
 impl<Exchange, S, Kind> From<(Exchange, S, S, MarketDataInstrumentKind, Kind)>
@@ -224,7 +242,8 @@ pub fn exchange_supports_instrument_kind(
         (
             AlpacaCrypto | AlpacaIex | AlpacaSip | BinanceSpot | Bitfinex | BybitSpot | Coinbase
             | GateioSpot | HyperliquidSpot | Kraken | LseFx | LseCrypto | LseEquities
-            | MassiveStocks | MassiveCrypto | MassiveForex | Okx,
+            | LseUkEquities | LseEuEquities | LseCaEquities | MassiveStocks | MassiveCrypto
+            | MassiveForex | Okx,
             Spot,
         ) => true,
         (_, Spot) => false,
@@ -330,6 +349,9 @@ pub fn exchange_supports_instrument_kind_sub_kind(
         // has never been run against the real feed: it needs a paid subscription. See
         // `exchange::alpaca`.
         (AlpacaCrypto | AlpacaIex | AlpacaSip, Spot, PublicTrades | OrderBooksL1) => true,
+        // Trading status and Limit Up-Limit Down bands are US equity data: the stock feeds publish
+        // them, and the crypto feed does not.
+        (AlpacaIex | AlpacaSip, Spot, TradingStatuses | PriceBands) => true,
 
         // London Strategic Edge serves both kinds from ONE frame: its WebSocket publishes a single
         // tick carrying `price`, `bid`, `ask` and `volume` together, so a dataset that serves one
@@ -352,7 +374,14 @@ pub fn exchange_supports_instrument_kind_sub_kind(
         // Support is declared regardless, and uniformly: the frame is identical across datasets, so
         // withholding the kind would hide the feed rather than the hazard. Saying so is the useful
         // answer. The full reasoning lives on the trade decoder in the `lse` module.
-        (LseFx | LseCrypto | LseEquities, Spot, PublicTrades | OrderBooksL1) => true,
+        (
+            LseFx | LseCrypto | LseEquities | LseUkEquities | LseCaEquities,
+            Spot,
+            PublicTrades | OrderBooksL1,
+        ) => true,
+        // European equities publish a bid and an ask the provider MODELS rather than quotes (every
+        // tick is stamped `spread_basis: "modeled"`), so no top of book is served from them.
+        (LseEuEquities, Spot, PublicTrades) => true,
         (LseCfd | LseFutures, Cfd, PublicTrades | OrderBooksL1) => true,
         // Option contracts tick on the same frame, subscribed per underlying, but with `bid` and
         // `ask` null on every one -- there is no quote to serve, so `PublicTrades` is the only
@@ -394,12 +423,12 @@ pub fn exchange_supports_instrument_kind_sub_kind(
     }
 }
 
-/// Metadata generated from a collection of Barter [`Subscription`]s, including the exchange
+/// Metadata generated from a collection of [`Subscription`]s, including the exchange
 /// specific subscription payloads that are sent to the exchange.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct SubscriptionMeta<InstrumentKey> {
     /// `HashMap` containing the mapping between a [`SubscriptionId`] and
-    /// it's associated Barter [`MarketDataInstrument`].
+    /// its associated [`MarketDataInstrument`].
     pub instrument_map: Map<InstrumentKey>,
     /// Collection of [`WsMessage`]s containing exchange specific subscription payloads to be sent.
     pub ws_subscriptions: Vec<WsMessage>,
@@ -408,7 +437,7 @@ pub struct SubscriptionMeta<InstrumentKey> {
 /// New type`HashMap` that maps a [`SubscriptionId`] to some associated type `T`.
 ///
 /// Used by [`ExchangeTransformer`](crate::transformer::ExchangeTransformer)s to identify the
-/// Barter [`MarketDataInstrument`] associated with incoming exchange messages.
+/// [`MarketDataInstrument`] associated with incoming exchange messages.
 #[derive(Clone, Eq, PartialEq, Debug, Deserialize, Serialize)]
 pub struct Map<T>(pub FnvHashMap<SubscriptionId, T>);
 
@@ -481,6 +510,9 @@ mod tests {
                 LseFx,
                 LseCrypto,
                 LseEquities,
+                LseUkEquities,
+                LseEuEquities,
+                LseCaEquities,
                 MassiveStocks,
                 MassiveCrypto,
                 MassiveForex,
@@ -520,10 +552,13 @@ mod tests {
 
         /// The London Strategic Edge datasets, paired with the single
         /// [`MarketDataInstrumentKind`] each one serves.
-        const LSE: [(ExchangeId, MarketDataInstrumentKind); 5] = [
+        const LSE: [(ExchangeId, MarketDataInstrumentKind); 8] = [
             (ExchangeId::LseFx, MarketDataInstrumentKind::Spot),
             (ExchangeId::LseCrypto, MarketDataInstrumentKind::Spot),
             (ExchangeId::LseEquities, MarketDataInstrumentKind::Spot),
+            (ExchangeId::LseUkEquities, MarketDataInstrumentKind::Spot),
+            (ExchangeId::LseEuEquities, MarketDataInstrumentKind::Spot),
+            (ExchangeId::LseCaEquities, MarketDataInstrumentKind::Spot),
             (ExchangeId::LseFutures, MarketDataInstrumentKind::Cfd),
             (ExchangeId::LseCfd, MarketDataInstrumentKind::Cfd),
         ];
@@ -581,6 +616,34 @@ mod tests {
         }
 
         #[test]
+        fn only_the_alpaca_stock_feeds_serve_trading_statuses_and_price_bands() {
+            use ExchangeId::*;
+            for sub_kind in [SubKind::TradingStatuses, SubKind::PriceBands] {
+                for exchange in [AlpacaIex, AlpacaSip] {
+                    assert!(
+                        exchange_supports_instrument_kind_sub_kind(
+                            &exchange,
+                            &MarketDataInstrumentKind::Spot,
+                            sub_kind
+                        ),
+                        "{exchange:?} should serve {sub_kind}"
+                    );
+                }
+                // The crypto feed publishes neither, and no other venue declares them.
+                for exchange in [AlpacaCrypto, BinanceSpot, LseEquities, MassiveStocks, Ibkr] {
+                    assert!(
+                        !exchange_supports_instrument_kind_sub_kind(
+                            &exchange,
+                            &MarketDataInstrumentKind::Spot,
+                            sub_kind
+                        ),
+                        "{exchange:?} should not serve {sub_kind}"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn test_lse_options_serves_public_trades_only() {
             assert!(exchange_supports_instrument_kind_sub_kind(
                 &ExchangeId::LseOptions,
@@ -634,9 +697,18 @@ mod tests {
         fn test_lse_supports_both_tick_derived_sub_kinds_for_its_own_kind_only() {
             // One tick frame carries price, bid, ask and size together, so every dataset serves
             // both kinds decoded from it -- and serves neither under an instrument kind it does
-            // not model.
+            // not model. European equities are the exception: their bid and ask are modelled.
             for (exchange, supported) in LSE {
                 for sub_kind in [SubKind::PublicTrades, SubKind::OrderBooksL1] {
+                    if exchange == ExchangeId::LseEuEquities && sub_kind == SubKind::OrderBooksL1 {
+                        assert!(
+                            !exchange_supports_instrument_kind_sub_kind(
+                                &exchange, &supported, sub_kind
+                            ),
+                            "a modelled spread is not a top of book"
+                        );
+                        continue;
+                    }
                     assert!(
                         exchange_supports_instrument_kind_sub_kind(&exchange, &supported, sub_kind),
                         "{exchange:?} should support ({supported:?}, {sub_kind})"

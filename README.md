@@ -1,6 +1,6 @@
 # rustrade
 
-A Rust ecosystem for building high-performance algorithmic trading systems.
+A Rust ecosystem for building algorithmic trading systems.
 
 [![MIT licensed][mit-badge]][mit-url]
 [![Crates.io][crates-badge]][crates-url]
@@ -23,8 +23,8 @@ A Rust ecosystem for building high-performance algorithmic trading systems.
 
 rustrade is a collection of Rust libraries for live-trading, paper-trading, and backtesting. It provides:
 
-* **Fast**: Native Rust with minimal allocations. Data-oriented state management with O(1) lookups.
-* **Robust**: Strongly typed, thread-safe, with extensive test coverage.
+* **Indexed state**: Engine state kept in indexed collections, with constant-time lookups.
+* **Robust**: Strongly typed and thread-safe.
 * **Customisable**: Plug-and-play Strategy and RiskManager components.
 * **Scalable**: Multithreaded architecture leveraging Tokio for async I/O.
 
@@ -37,12 +37,14 @@ rustrade is a collection of Rust libraries for live-trading, paper-trading, and 
 | [`rustrade-execution`][rustrade-execution-crate] | Stream account data and execute orders |
 | [`rustrade-instrument`][rustrade-instrument-crate] | Exchange, instrument, and asset data structures |
 | [`rustrade-integration`][rustrade-integration-crate] | Low-level REST/WebSocket integration framework |
+| [`rustrade-pricing`][rustrade-pricing-crate] | Option pricing: American and European prices, implied volatility and Greeks |
 
 [rustrade-crate]: https://crates.io/crates/rustrade
 [rustrade-data-crate]: https://crates.io/crates/rustrade-data
 [rustrade-execution-crate]: https://crates.io/crates/rustrade-execution
 [rustrade-instrument-crate]: https://crates.io/crates/rustrade-instrument
 [rustrade-integration-crate]: https://crates.io/crates/rustrade-integration
+[rustrade-pricing-crate]: https://crates.io/crates/rustrade-pricing
 
 ### Supported Exchanges
 
@@ -71,15 +73,19 @@ types each execution client accepts.
 |----------|---------------|-------|
 | **Massive** | Stocks, Crypto, Forex, Options, Futures | Historical + live streaming (Futures historical only) |
 | **Databento** | Equities, Futures, Options | Nanosecond precision, DBN format |
-| **London Strategic Edge** | FX, Crypto, Equities/ETFs, Options, Futures proxies, CFDs | Live ticks, historical candles, bulk export. ⚠️ Data is **not redistributable** |
+| **London Strategic Edge** | FX, Crypto, Equities/ETFs (US, UK, Europe, Canada), Options, Futures proxies, CFDs, Macroeconomic series | Live ticks, historical candles, option prints and Greeks, verified exports. ⚠️ Data is **not redistributable**; organisations need a licence |
 | **ThetaData** | US Options, Stocks, Indices, Interest rates | Historical quotes, bars, open interest and snapshots, through the local Theta Terminal. ⚠️ Data is **not redistributable** |
+| **Alpha Vantage** | Stocks | Earnings releases (coming and past), cash dividends with declaration dates, stock splits. ⚠️ Personal, non-commercial use only |
+| **SEC EDGAR** | US Stocks | Past earnings releases from company filings |
 
-> **⚠️ London Strategic Edge data is NOT redistributable.** This integration's *code* is MIT
-> like the rest of the repository; the *data* it retrieves is not. LSE permits use for your own
-> research, trading and model training — including commercially — but prohibits redistributing,
-> reselling, or otherwise making the data available to third parties, in bulk or through any
-> competing feed, download service or interface. Do not commit retrieved data, publish it as
-> fixtures or example datasets, or re-serve it. Terms: <https://londonstrategicedge.com/terms>
+> **⚠️ London Strategic Edge data is NOT redistributable, and organisations need a licence.**
+> This integration's *code* is MIT like the rest of the repository; the *data* it retrieves is
+> not. The provider's licence allows an account's data for its holder's own personal use: their
+> own research, their own trading and training their own models. Supplying, showing or publishing
+> the data to anyone else, in any form, or running a product or service on it, needs the
+> provider's licence, as does use by or for a company, fund or other organisation. Do not commit
+> retrieved data, publish it as fixtures or example datasets, or re-serve it.
+> Licence: <https://londonstrategicedge.com/licence>. Terms: <https://londonstrategicedge.com/terms>
 
 > **⚠️ ThetaData data is NOT redistributable.** ThetaData's individual plans license the data for
 > personal, non-commercial use only, and its terms forbid reproducing, distributing or publishing
@@ -92,9 +98,9 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustrade = "0.22"
-rustrade-data = { version = "0.22", features = ["hyperliquid"] }
-rustrade-execution = { version = "0.22", features = ["binance"] }
+rustrade = "0.23"
+rustrade-data = { version = "0.23", features = ["hyperliquid"] }
+rustrade-execution = { version = "0.23", features = ["binance"] }
 ```
 
 See the [examples](https://github.com/Niqnil/rustrade/tree/main/rustrade/examples) for complete working code.
@@ -102,6 +108,23 @@ See the [examples](https://github.com/Niqnil/rustrade/tree/main/rustrade/example
 ## Minimum Supported Rust Version
 
 Rust 1.95 or later.
+
+## Dependency Security
+
+rustrade is a library, so your build resolves its dependencies itself: this repository's
+`Cargo.lock` and Cargo settings do not reach your project. This repository waits 7 days before it
+takes any new dependency release, because most malicious releases are found and yanked within
+hours. That protects only its own builds. For the same protection in yours, set a minimum release
+age in your Cargo config (Cargo 1.100 or later; older Cargo ignores the key):
+
+```toml
+# ~/.cargo/config.toml, or .cargo/config.toml in your project
+[registry]
+global-min-publish-age = "7 days"
+```
+
+If you build an application, commit its `Cargo.lock` as well, so a dependency changes only when
+you update it.
 
 ## Disclaimer
 

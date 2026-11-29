@@ -1,6 +1,6 @@
 use crate::{
     engine::{execution_tx::MultiExchangeTxMap, state::position::PositionSeed},
-    error::BarterError,
+    error::RustradeError,
     execution::{
         builder::{generate_mock_exchange_instruments, validate_supported_instrument_kinds},
         request::ExecutionRequest,
@@ -26,6 +26,7 @@ use rustrade_execution::{
     shortability::ShortabilityProvider,
 };
 use rustrade_instrument::{
+    calendar::SessionCalendar,
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
 };
@@ -64,6 +65,15 @@ pub struct SimVenueOptions {
     /// [`MockExecutionConfig::spot_margin`]: without it the venue takes no loans, and adding the
     /// venue is refused.
     pub margin_interest: Option<Arc<dyn MarginInterestModel>>,
+    /// When the venue's trading sessions close, in place of the configuration's
+    /// [`session_close`](MockExecutionConfig::session_close) — see
+    /// [`SimulatedVenue::with_session_calendar`]. It replaces the configured `session_close`
+    /// entirely: a day order seeded in the configuration or held in a restored snapshot is placed
+    /// by it, and the configured close is never asked. An instrument an entry of
+    /// [`session_close_overrides`](MockExecutionConfig::session_close_overrides) matches keeps
+    /// that entry's close. `None` uses the configured one, if any. With neither, the venue refuses
+    /// a day limit order on an instrument no override matches.
+    pub session_calendar: Option<Arc<dyn SessionCalendar>>,
 }
 
 impl SimVenueOptions {
@@ -96,6 +106,14 @@ impl SimVenueOptions {
         self.margin_interest = Some(model);
         self
     }
+
+    /// These options, closing the venue's trading sessions as `calendar` says, which is when a
+    /// day limit order expires — see [`SessionCalendar`].
+    #[must_use]
+    pub fn with_session_calendar(mut self, calendar: Arc<dyn SessionCalendar>) -> Self {
+        self.session_calendar = Some(calendar);
+        self
+    }
 }
 
 /// The market-driven [`SimulatedVenue`] `config` describes, modelling what `options` add to it,
@@ -105,11 +123,15 @@ impl SimVenueOptions {
 /// configuration and its options build the same venue on both.
 ///
 /// # Errors
-/// [`BarterError::ExecutionBuilder`] if:
+/// [`RustradeError::ExecutionBuilder`] if:
+/// - `config` is refused by [`SimulatedVenue::try_new_market_driven`], for example because it
+///   spells one asset two ways;
 /// - `options` carries a [`margin_interest`](SimVenueOptions::margin_interest) model while
 ///   `config` has no [`spot_margin`](MockExecutionConfig::spot_margin);
 /// - `restore` is refused by [`SimulatedVenue::from_snapshot`], or is of a venue that was not
-///   market-driven.
+///   market-driven;
+/// - `options` carries a [`session_calendar`](SimVenueOptions::session_calendar) that cannot
+///   place the close of a day order seeded in `config` or held in `restore`.
 ///
 /// # Panics
 /// If an instrument executed on the venue has a kind the venue cannot model: callers check
@@ -119,35 +141,55 @@ pub(crate) fn market_driven_venue(
     options: SimVenueOptions,
     instruments: &IndexedInstruments,
     restore: Option<SimulatedVenueSnapshot>,
-) -> Result<SimulatedVenue, BarterError> {
+) -> Result<SimulatedVenue, RustradeError> {
     let SimVenueOptions {
         holding_costs,
         shortability,
         fill_model,
         margin_interest,
+        session_calendar,
     } = options;
 
     let exchange = config.mocked_exchange;
 
     if margin_interest.is_some() && config.spot_margin.is_none() {
-        return Err(BarterError::ExecutionBuilder(format!(
+        return Err(RustradeError::ExecutionBuilder(format!(
             "simulated venue {exchange} has a margin interest model but no spot_margin: a cash \
              account takes no loans to charge"
         )));
     }
 
+    // A calendar in the options replaces the configured close, so the venue is built without the
+    // latter: otherwise it would already have placed the seeded day orders, which keep the
+    // deadline they are first given.
+    let without_close;
+    let config = if session_calendar.is_some() && config.session_close.is_some() {
+        let mut config = config.clone();
+        config.session_close = None;
+        without_close = config;
+        &without_close
+    } else {
+        config
+    };
+
     let venue_instruments = generate_mock_exchange_instruments(instruments, exchange);
     let venue = match restore {
-        None => SimulatedVenue::new_market_driven(config, venue_instruments),
+        None => {
+            SimulatedVenue::try_new_market_driven(config, venue_instruments).map_err(|error| {
+                RustradeError::ExecutionBuilder(format!(
+                    "simulated venue {exchange} cannot be built: {error}"
+                ))
+            })?
+        }
         Some(snapshot) => {
             if snapshot.regime() != VenueRegime::MarketDriven {
-                return Err(BarterError::ExecutionBuilder(format!(
+                return Err(RustradeError::ExecutionBuilder(format!(
                     "simulated venue {exchange} cannot be restored from a snapshot of a \
                      request-priced venue"
                 )));
             }
             SimulatedVenue::from_snapshot(config, venue_instruments, snapshot).map_err(|error| {
-                BarterError::ExecutionBuilder(format!(
+                RustradeError::ExecutionBuilder(format!(
                     "simulated venue {exchange} cannot be restored: {error}"
                 ))
             })?
@@ -162,6 +204,13 @@ pub(crate) fn market_driven_venue(
     }
     if let Some(model) = margin_interest {
         venue = venue.with_margin_interest(model);
+    }
+    if let Some(calendar) = session_calendar {
+        venue = venue.with_session_calendar(calendar).map_err(|error| {
+            RustradeError::ExecutionBuilder(format!(
+                "simulated venue {exchange} cannot apply its session calendar: {error}"
+            ))
+        })?;
     }
     Ok(venue)
 }
@@ -207,7 +256,7 @@ impl<'a> SimExecutionBuilder<'a> {
     /// modelled.
     ///
     /// # Errors
-    /// Returns [`BarterError::ExecutionBuilder`] if any indexed instrument executed on this
+    /// Returns [`RustradeError::ExecutionBuilder`] if any indexed instrument executed on this
     /// exchange has an [`InstrumentKind`] outside [`MockExecution::SUPPORTED_KINDS`], or if a
     /// configuration for this exchange has already been added. The kind check runs *before* the
     /// instrument projection below, which panics on a kind it cannot model — so an unbacktestable
@@ -220,7 +269,7 @@ impl<'a> SimExecutionBuilder<'a> {
     /// [`InstrumentKind`]: rustrade_instrument::instrument::kind::InstrumentKind
     /// [`MockExecution::SUPPORTED_KINDS`]: rustrade_execution::client::ExecutionClient::SUPPORTED_KINDS
     /// [`SimRunner`]: crate::execution::sim::SimRunner
-    pub fn add_venue(self, config: MockExecutionConfig) -> Result<Self, BarterError> {
+    pub fn add_venue(self, config: MockExecutionConfig) -> Result<Self, RustradeError> {
         self.add_venue_with_options(config, SimVenueOptions::default())
     }
 
@@ -230,14 +279,14 @@ impl<'a> SimExecutionBuilder<'a> {
     /// Otherwise exactly [`add_venue`](Self::add_venue), whose latency, errors and panics apply.
     ///
     /// # Errors
-    /// Also returns [`BarterError::ExecutionBuilder`] if `options` carries a
+    /// Also returns [`RustradeError::ExecutionBuilder`] if `options` carries a
     /// [`margin_interest`](SimVenueOptions::margin_interest) model while `config` has no
     /// [`spot_margin`](MockExecutionConfig::spot_margin).
     pub fn add_venue_with_options(
         self,
         config: MockExecutionConfig,
         options: SimVenueOptions,
-    ) -> Result<Self, BarterError> {
+    ) -> Result<Self, RustradeError> {
         self.insert_venue(config, options, None)
     }
 
@@ -247,7 +296,7 @@ impl<'a> SimExecutionBuilder<'a> {
         config: MockExecutionConfig,
         options: SimVenueOptions,
         position_seeds: Option<Vec<PositionSeed>>,
-    ) -> Result<Self, BarterError> {
+    ) -> Result<Self, RustradeError> {
         let exchange = config.mocked_exchange;
 
         validate_supported_instrument_kinds(
@@ -270,7 +319,7 @@ impl<'a> SimExecutionBuilder<'a> {
             .insert(exchange, (index, execution_tx))
             .is_some()
         {
-            return Err(BarterError::ExecutionBuilder(format!(
+            return Err(RustradeError::ExecutionBuilder(format!(
                 "SimExecutionBuilder does not support duplicate simulated venues: {exchange}"
             )));
         }
@@ -302,7 +351,7 @@ impl<'a> SimExecutionBuilder<'a> {
     /// Otherwise exactly [`add_venue_with_options`](Self::add_venue_with_options).
     ///
     /// # Errors
-    /// Those of [`add_venue`](Self::add_venue), and [`BarterError::SimStart`] if `start` cannot
+    /// Those of [`add_venue`](Self::add_venue), and [`RustradeError::SimStart`] if `start` cannot
     /// be held by this venue — see [`SimStartError`],
     /// including when `config.initial_state` is not empty, since there would then be two
     /// starting states.
@@ -313,7 +362,7 @@ impl<'a> SimExecutionBuilder<'a> {
         mut config: MockExecutionConfig,
         options: SimVenueOptions,
         start: SimStart,
-    ) -> Result<Self, BarterError> {
+    ) -> Result<Self, RustradeError> {
         let exchange = config.mocked_exchange;
 
         if !config.initial_state.balances.is_empty() || !config.initial_state.instruments.is_empty()

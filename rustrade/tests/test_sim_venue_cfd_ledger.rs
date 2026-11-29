@@ -40,7 +40,7 @@ use rustrade::{
             trading::TradingState,
         },
     },
-    error::BarterError,
+    error::RustradeError,
     execution::{request::ExecutionRequest, sim::SimVenueOptions},
     risk::DefaultRiskManager,
     statistic::time::Daily,
@@ -63,7 +63,7 @@ use rustrade_execution::{
     client::mock::MockExecutionConfig,
     exchange::mock::SimulatedVenue,
     fee::{FeeModelConfig, PercentageFeeModel},
-    fill::{FillContext, FillModel, SimFillConfig},
+    fill::{FillContext, FillModel},
     holding_cost::{FundingModel, RateSeries},
     market::MarketSnapshot,
     order::{
@@ -115,25 +115,16 @@ fn funded(amount: Decimal) -> AssetBalance<AssetNameExchange> {
 }
 
 fn mock_config(usd_balance: Decimal, fee_model: FeeModelConfig) -> MockExecutionConfig {
-    MockExecutionConfig {
-        mocked_exchange: EXCHANGE,
-        initial_state: AccountSnapshot {
+    MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![funded(usd_balance)],
             instruments: vec![],
         },
-        latency_ms: 0,
-        fee_model,
-        fill_model: SimFillConfig::default(),
-        spot_fee_asset: Default::default(),
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    }
+        0,
+    )
+    .with_fee_model(fee_model)
 }
 
 // --- The venue's ledger against the engine's position -------------------------------------------
@@ -206,7 +197,7 @@ fn fill(
 }
 
 fn venue_position(venue: &SimulatedVenue) -> Option<(Decimal, Decimal)> {
-    let snapshot = venue.account_snapshot();
+    let snapshot = venue.account_snapshot(&[], &[]).unwrap();
     let instrument = snapshot
         .instruments
         .iter()
@@ -457,7 +448,7 @@ async fn try_round_trip(
     opening: Side,
     margin: Decimal,
     venue_options: FnvHashMap<ExchangeId, SimVenueOptions>,
-) -> Result<BacktestResult<Daily, BacktestState>, BarterError> {
+) -> Result<BacktestResult<Daily, BacktestState>, RustradeError> {
     try_round_trip_slipped(opening, margin, venue_options, SlippageConfig::none()).await
 }
 
@@ -467,7 +458,7 @@ async fn try_round_trip_slipped(
     margin: Decimal,
     venue_options: FnvHashMap<ExchangeId, SimVenueOptions>,
     slippage: SlippageConfig,
-) -> Result<BacktestResult<Daily, BacktestState>, BarterError> {
+) -> Result<BacktestResult<Daily, BacktestState>, RustradeError> {
     let mut cfd = instrument(EXCHANGE, "spx500", "usd");
     cfd.kind = InstrumentKind::Cfd(CfdContract {
         contract_size: contract_size(),
@@ -509,10 +500,9 @@ async fn try_round_trip_slipped(
     let args_constant = Arc::new(BacktestArgsConstant {
         instruments,
         venue_options,
-        executions: vec![ExecutionConfig::Mock(MockExecutionConfig {
-            slippage,
-            ..mock_config(margin, FeeModelConfig::default())
-        })],
+        executions: vec![ExecutionConfig::Mock(
+            mock_config(margin, FeeModelConfig::default()).with_slippage(slippage),
+        )],
         market_data: MarketDataInMemory::new(Arc::new(market_events)),
         summary_interval: Daily,
         engine_state,
@@ -706,7 +696,7 @@ async fn a_backtest_short_the_venue_will_not_lend_is_refused() {
     )]);
 
     match try_round_trip(Side::Sell, margin, options).await {
-        Err(BarterError::BacktestAllOrdersRejected { rejected, reason }) => {
+        Err(RustradeError::BacktestAllOrdersRejected { rejected, reason }) => {
             assert_eq!(rejected, 1);
             assert!(
                 reason.contains("BorrowRejected") && reason.contains("NotShortable"),

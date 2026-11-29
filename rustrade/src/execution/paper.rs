@@ -15,16 +15,22 @@ use futures::Stream;
 use rustrade_data::streams::{consumer::MarketStreamEvent, reconnect};
 use rustrade_execution::{
     borrow_capacity::BorrowCapacity,
-    client::mock::{request_borrow_capacity, request_checkpoint},
+    client::mock::{
+        request_borrow_capacity, request_checkpoint, request_corporate_action,
+        request_exercise_instruction,
+    },
     error::{ConnectivityError, UnindexedClientError},
-    exchange::mock::{MockExchangeClock, request::MockExchangeRequest},
+    exchange::mock::{CorporateActionResponse, MockExchangeClock, request::MockExchangeRequest},
+    exercise::{ExerciseAck, ExerciseInstruction},
     market::MarketObservation,
 };
 use rustrade_instrument::{
     Side,
+    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     exchange::ExchangeId,
     instrument::{InstrumentIndex, name::InstrumentNameExchange},
 };
+use smol_str::SmolStr;
 use std::{
     pin::Pin,
     task::{Context, Poll, ready},
@@ -371,6 +377,38 @@ impl PaperVenue {
         };
         request_borrow_capacity(&request_tx, self.exchange, (self.clock)(), instrument, side).await
     }
+
+    /// Sends `instruction` for the long the paper account holds in the option `instrument`, as
+    /// [`OptionExerciseClient::instruct_exercise`](rustrade_execution::client::OptionExerciseClient::instruct_exercise)
+    /// sends it to a live venue.
+    ///
+    /// Taken and honoured at expiry by the simulated venue, as
+    /// [`SimulatedVenue::instruct_exercise`](rustrade_execution::exchange::mock::SimulatedVenue::instruct_exercise)
+    /// is in a backtest; see there for what it refuses and what a later trade does to an
+    /// instruction. The venue takes it when the request reaches it, ordered as a query is (see
+    /// `# Ordering` on this type), whether or not this call is still awaited.
+    ///
+    /// # Errors
+    /// As [`request_exercise_instruction`] says.
+    pub async fn instruct_exercise(
+        &self,
+        instrument: &InstrumentNameExchange,
+        instruction: ExerciseInstruction,
+    ) -> Result<ExerciseAck, UnindexedClientError> {
+        let Some(request_tx) = self.request_tx.upgrade() else {
+            return Err(UnindexedClientError::Connectivity(
+                ConnectivityError::ExchangeOffline(self.exchange),
+            ));
+        };
+        request_exercise_instruction(
+            &request_tx,
+            self.exchange,
+            (self.clock)(),
+            instrument,
+            instruction,
+        )
+        .await
+    }
 }
 
 impl PaperVenue {
@@ -407,6 +445,45 @@ impl PaperVenue {
             ));
         };
         request_checkpoint(&request_tx, self.exchange, (self.clock)()).await
+    }
+
+    /// Asks the venue to apply the corporate action `id` of `kind` to `instrument`, rounding a
+    /// share count it leaves fractional as `policy` says, as the venue that lists it would: see
+    /// [`SimulatedVenue::apply_corporate_action`](rustrade_execution::exchange::mock::SimulatedVenue::apply_corporate_action)
+    /// for what a stock split does to it, and what it does not do yet.
+    ///
+    /// The `Engine` does not pass a corporate action on to a paper venue: feed the same action to
+    /// both, this call when it takes effect and the
+    /// [`EngineEvent::CorporateAction`](crate::EngineEvent::CorporateAction) to the `Engine`. The
+    /// venue applies it when the request reaches it, ordered as a query is (see `# Ordering` on
+    /// this type), and stamps what it causes then. What it causes goes on its account stream
+    /// before this call answers with what it did.
+    ///
+    /// # Errors
+    /// [`ConnectivityError::ExchangeOffline`] once the venue has stopped, as for
+    /// [`fetch_borrow_capacity`](Self::fetch_borrow_capacity).
+    pub async fn apply_corporate_action(
+        &self,
+        id: SmolStr,
+        instrument: InstrumentNameExchange,
+        kind: CorporateActionKind,
+        policy: SplitRoundingPolicy,
+    ) -> Result<CorporateActionResponse, UnindexedClientError> {
+        let Some(request_tx) = self.request_tx.upgrade() else {
+            return Err(UnindexedClientError::Connectivity(
+                ConnectivityError::ExchangeOffline(self.exchange),
+            ));
+        };
+        request_corporate_action(
+            &request_tx,
+            self.exchange,
+            (self.clock)(),
+            id,
+            instrument,
+            kind,
+            policy,
+        )
+        .await
     }
 }
 

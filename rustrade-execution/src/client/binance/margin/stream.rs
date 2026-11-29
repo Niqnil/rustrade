@@ -7,8 +7,9 @@
 //! [`StreamAccount`]) and drops the rest at `debug`.
 //!
 //! Frames are bare events, `{ "e": <type>, "E": <time>, .. }`. Fills, orders and balances keep the
-//! payloads of the earlier margin streams. What the account owes arrives as `liabilityChange`, and
-//! its margin level as `marginLevelChange`.
+//! payloads of the earlier margin streams. What the cross account owes arrives as
+//! `liabilityChange`, and its margin level as `marginLevelChange`. Binance sends neither for an
+//! isolated pair: an isolated pair's debt and margin level come from the account snapshot.
 
 use super::{
     open_reconnect_recovery, read_margin_restatement, recover_margin_ended_orders,
@@ -21,10 +22,11 @@ use crate::client::binance::shared::{
     CONNECT_TIMEOUT_SECS, Disconnect, ExecutionReport, HEARTBEAT_TIMEOUT_SECS, RateLimitTracker,
     RequestKind, SharedDedupCache, UnhandledEvents, UnrecoveredFills, account_position_time,
     classify_rest_query_error, convert_execution_report, dedup_key_from_event, disconnect_error,
-    disconnect_lookback, event_time_from_ms, frame_excerpt, is_duplicate, lenient_millis,
-    log_unhandled_event, log_unrecognised_frame, resolve_snapshot_kind, response_decode_error,
-    rest_call_with_retry, retry_or_end,
+    disconnect_lookback, event_time_from_ms, is_duplicate, lenient_millis, log_unhandled_event,
+    log_unrecognised_frame, resolve_snapshot_kind, response_decode_error, rest_call_with_retry,
+    retry_or_end,
 };
+use crate::client::log_excerpt::frame_excerpt;
 use crate::client::venue_clock::HostMoment;
 use crate::{
     AccountEventKind, InstrumentBalanceUpdate, UnindexedAccountEvent,
@@ -50,7 +52,7 @@ use rustrade_instrument::{
 };
 use rustrade_integration::{
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage, connect},
+    protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
 };
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -236,7 +238,8 @@ struct FrameHeader<'a> {
     /// `true` for an isolated pair's frame, `false` for cross.
     #[serde(rename = "is", default)]
     is_isolated: Option<bool>,
-    /// The isolated pair, on every event type but `marginLevelChange`, where it is the status.
+    /// The isolated pair, on the event types that carry one. On `marginLevelChange` it is the
+    /// status, and `liabilityChange` has none.
     #[serde(borrow, default)]
     s: Option<Cow<'a, str>>,
     /// When Binance sent the event, in epoch milliseconds; `None` when it is not an integer.
@@ -254,12 +257,14 @@ struct FrameHeader<'a> {
 ///   `warn`, as a balance applied to the wrong account would be wrong until the next snapshot.
 /// - `balanceUpdate` (a transfer, deposit or withdrawal) is not forwarded: the next
 ///   `outboundAccountPosition` carries the balance it left.
-/// - `liabilityChange`: one [`MarginDebtUpdate`] per asset it lists, naming the pair on isolated.
-///   One that does not say whose it is is dropped with a `warn`, since without its pair it would
-///   read as the cross account's debt.
-/// - `marginLevelChange`: a [`AccountNotice`]. Its `s` is the status, so it never names a pair: an
-///   isolated one is delivered naming no instrument, with a `warn`, as is one with no `is`, since
-///   losing a margin call costs more than losing its attribution.
+/// - `liabilityChange`: one [`MarginDebtUpdate`] per asset it lists. Binance sends it for the
+///   cross account only. An isolated one, should Binance start sending them, is kept only if it
+///   names its pair. One that does not say whose it is is dropped with a `warn`, since without its
+///   pair it would read as the cross account's debt.
+/// - `marginLevelChange`: a [`AccountNotice`]. Binance sends it for the cross account only, and its
+///   `s` is the status, so it never names a pair: an isolated one, should Binance start sending
+///   them, is delivered naming no instrument, with a `warn`, as is one with no `is`, since losing a
+///   margin call costs more than losing its attribution.
 /// - `listenKeyExpired` ends the session, for a new key.
 ///
 /// Event types with no arm are logged by [`log_unhandled_event`], so a renamed event is seen.
@@ -814,16 +819,16 @@ async fn connect_and_subscribe(url: &str, listen_key: &str) -> anyhow::Result<Se
     let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
     let masked = |text: String| redact_listen_key(&text, listen_key).into_owned();
 
-    let mut ws = match tokio::time::timeout(timeout, connect(url)).await {
-        Err(_) => {
+    let mut ws = match connect_with_timeout(url, timeout).await {
+        Err(SocketError::ConnectTimeout { .. }) => {
             anyhow::bail!("BinanceMargin stream connect timed out after {CONNECT_TIMEOUT_SECS}s")
         }
-        Ok(Err(SocketError::WebSocket(e))) => {
+        Err(SocketError::WebSocket(e)) => {
             let message = format!("BinanceMargin stream connect failed: {e}");
             return Err(anyhow::Error::new(*e).context(message));
         }
-        Ok(Err(e)) => anyhow::bail!("BinanceMargin stream connect failed: {e}"),
-        Ok(Ok(ws)) => ws,
+        Err(e) => anyhow::bail!("BinanceMargin stream connect failed: {e}"),
+        Ok(ws) => ws,
     };
 
     let subscribe = serde_json::json!({
@@ -1620,14 +1625,14 @@ mod tests {
                 panic!("expected an order snapshot, got {event:?}");
             };
             assert_eq!(
-                snapshot.0.kind,
+                snapshot.0.order.kind,
                 OrderKind::TrailingStop {
                     offset: Decimal::from(25),
                     offset_type: TrailingOffsetType::BasisPoints,
                     activation_price: None,
                 }
             );
-            assert_eq!(snapshot.0.price, None);
+            assert_eq!(snapshot.0.order.price, None);
         }
     }
 
@@ -1671,11 +1676,11 @@ mod tests {
         match &buf[1].kind {
             AccountEventKind::OrderSnapshot(snap) => {
                 assert_eq!(
-                    snap.0.quantity,
+                    snap.0.order.quantity,
                     Decimal::from(2),
                     "the order's total quantity"
                 );
-                match &snap.0.state {
+                match &snap.0.order.state {
                     OrderState::Active(ActiveOrderState::Open(open)) => {
                         assert_eq!(open.id.assigned().map(|id| id.0.as_str()), Some("12345"));
                         assert_eq!(
@@ -1735,11 +1740,11 @@ mod tests {
         assert_eq!(buf.len(), 1);
         match &buf[0].kind {
             AccountEventKind::OrderSnapshot(snap) => {
-                assert_eq!(snap.0.side, Side::Sell);
-                assert_eq!(snap.0.price, Some(Decimal::from(48_000)));
-                assert_eq!(snap.0.quantity, Decimal::from(1));
+                assert_eq!(snap.0.order.side, Side::Sell);
+                assert_eq!(snap.0.order.price, Some(Decimal::from(48_000)));
+                assert_eq!(snap.0.order.quantity, Decimal::from(1));
                 assert!(
-                    matches!(snap.0.state, OrderState::Active(_)),
+                    matches!(snap.0.order.state, OrderState::Active(_)),
                     "NEW should be an active (resting) order"
                 );
             }
@@ -1765,7 +1770,7 @@ mod tests {
             panic!("expected OrderSnapshot, got {:?}", event.kind)
         };
         assert_eq!(
-            snap.0.kind,
+            snap.0.order.kind,
             OrderKind::StopLimit {
                 trigger_price: Decimal::from(48_000)
             }
@@ -1803,7 +1808,7 @@ mod tests {
             unreachable!("checked by snapshot_kind")
         };
         assert_eq!(
-            snap.0.price,
+            snap.0.order.price,
             Some(Decimal::from(47_000)),
             "a stop-limit keeps its limit"
         );
@@ -1826,7 +1831,7 @@ mod tests {
         let AccountEventKind::OrderSnapshot(snap) = &event.kind else {
             panic!("expected OrderSnapshot, got {:?}", event.kind)
         };
-        snap.0.kind
+        snap.0.order.kind
     }
 
     /// The unresolved kind of a `STOP_LOSS_LIMIT` triggered at 48000.
@@ -1957,24 +1962,60 @@ mod tests {
         }
     }
 
-    /// An amend leaves the order live, so its report emits no event, but it is reported loudly: the
-    /// engine still holds the order under its old id and quantity.
+    /// A margin report states its terms, and one that names the order under its own id is read
+    /// as the order's new state, as on spot: the report shape is the same.
     #[test]
-    fn margin_ws_amend_report_is_logged_without_an_event() {
+    fn margin_ws_report_states_its_terms_and_a_same_id_amend_is_the_new_state() {
+        for (exec_type, quantity) in [("NEW", "1"), ("REPLACED", "0.5")] {
+            let frame = push(serde_json::json!({
+                "e": "executionReport", "s": "BTCUSDT", "S": "BUY", "o": "LIMIT",
+                "x": exec_type, "X": "NEW", "i": 8_i64, "c": "cid-3", "C": "",
+                "p": "47000", "q": quantity, "f": "GTC", "z": "0",
+                "T": 1_700_000_000_000_i64,
+            }));
+            let buf = delivered(&frame, &StreamAccount::Cross);
+            let [event] = buf.as_slice() else {
+                panic!("{exec_type}: expected one event, got {buf:?}")
+            };
+            let AccountEventKind::OrderSnapshot(snap) = &event.kind else {
+                panic!("{exec_type}: expected OrderSnapshot, got {:?}", event.kind)
+            };
+            assert_eq!(
+                (snap.0.order.quantity, snap.0.reported),
+                (
+                    Decimal::from_str(quantity).unwrap(),
+                    crate::order::report::ReportedTerms::ALL
+                ),
+                "{exec_type}"
+            );
+        }
+    }
+
+    /// An amend under a new client order id is reported under the new id, linked to the order it
+    /// renames, as on spot: margin has no amend request, but its stream reads the report alike.
+    #[test]
+    fn margin_ws_amend_under_a_new_id_is_linked_to_the_order_it_renames() {
         let frame = push(serde_json::json!({
-            "e": "executionReport", "s": "BTCUSDT", "S": "BUY", "o": "LIMIT",
-            "x": "REPLACED", "X": "NEW", "i": 8_i64, "c": "amended", "C": "cid-3",
+            "e": "executionReport", "s": "BTCUSDT", "S": "BUY", "o": "LIMIT", "f": "GTC",
+            "p": "50000", "x": "REPLACED", "X": "NEW", "i": 8_i64, "c": "amended", "C": "cid-3",
             "q": "0.5", "z": "0", "T": 1_700_000_000_000_i64,
         }));
         let mut buf = Vec::new();
-        let (terminated, messages) = log_messages(|| cross_frame(&frame, &mut buf));
+        let terminated = cross_frame(&frame, &mut buf);
         assert!(!terminated);
-        assert!(buf.is_empty(), "{buf:?}");
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.contains("amended outside this client")),
-            "{messages:?}"
+        let [event] = buf.as_slice() else {
+            panic!("expected one event, got {buf:?}")
+        };
+        let AccountEventKind::OrderSnapshot(snap) = &event.kind else {
+            panic!("expected OrderSnapshot, got {:?}", event.kind)
+        };
+        assert_eq!(snap.0.order.key.cid, ClientOrderId::new("amended"));
+        assert_eq!(
+            snap.0.replaces,
+            Some(
+                crate::order::report::Replaces::new(crate::order::id::OrderId::new("8"))
+                    .with_cid(ClientOrderId::new("cid-3"))
+            )
         );
     }
 
@@ -2088,7 +2129,7 @@ mod tests {
         events
             .iter()
             .filter_map(|ev| match &ev.kind {
-                AccountEventKind::OrderSnapshot(snap) => match &snap.0.state {
+                AccountEventKind::OrderSnapshot(snap) => match &snap.0.order.state {
                     OrderState::Active(ActiveOrderState::Open(open)) => Some(open.filled_quantity),
                     _ => None,
                 },
@@ -2929,6 +2970,30 @@ mod tests {
         (listener, url)
     }
 
+    /// A peer that accepts the TCP connection and never answers the upgrade is given up on after
+    /// the stream's connect timeout, with an error saying so.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_that_never_completes_times_out_after_the_connect_timeout() {
+        let (listener, url) = listen().await;
+        let held = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _tcp = tcp;
+            std::future::pending::<()>().await;
+        });
+        let started = tokio::time::Instant::now();
+
+        let Err(error) = connect_and_subscribe(&url, "key-1").await else {
+            panic!("a connection that never completes was established")
+        };
+
+        assert_eq!(
+            error.to_string(),
+            format!("BinanceMargin stream connect timed out after {CONNECT_TIMEOUT_SECS}s")
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(CONNECT_TIMEOUT_SECS));
+        held.abort();
+    }
+
     /// How a stand-in connection behaves once it has sent its frames.
     #[derive(Clone, Copy)]
     enum After {
@@ -3513,7 +3578,10 @@ mod tests {
             while kinds.len() < 3 {
                 let event = rx.recv().await.unwrap();
                 if let AccountEventKind::OrderSnapshot(snapshot) = &event.kind {
-                    kinds.push((snapshot.0.key.cid.0.to_string(), snapshot.0.kind));
+                    kinds.push((
+                        snapshot.0.order.key.cid.0.to_string(),
+                        snapshot.0.order.kind,
+                    ));
                 }
             }
             kinds
@@ -3570,7 +3638,7 @@ mod tests {
             matches!(
                 &event.kind,
                 AccountEventKind::OrderSnapshot(snapshot)
-                    if snapshot.0.kind.is_conditional_unresolved()
+                    if snapshot.0.order.kind.is_conditional_unresolved()
             ),
             "{event:?}"
         );

@@ -64,7 +64,7 @@ use rustrade::{
             trading::TradingState,
         },
     },
-    error::BarterError,
+    error::RustradeError,
     execution::{request::ExecutionRequest, sim::DEFAULT_FEEDBACK_LIMIT},
     risk::DefaultRiskManager,
     statistic::time::Daily,
@@ -340,26 +340,16 @@ fn args_constant()
     Arc::new(BacktestArgsConstant {
         instruments,
         venue_options: Default::default(),
-        executions: vec![ExecutionConfig::Mock(MockExecutionConfig {
-            mocked_exchange: EXCHANGE,
-            initial_state: AccountSnapshot {
+        executions: vec![ExecutionConfig::Mock(MockExecutionConfig::new(
+            EXCHANGE,
+            AccountSnapshot {
                 exchange: EXCHANGE,
                 balances: vec![funded("btc", dec!(100)), funded("usdt", initial_usdt())],
                 instruments: vec![],
             },
             // Zero: nothing here depends on the mock exchange's wall-clock latency model.
-            latency_ms: 0,
-            fee_model: Default::default(),
-            fill_model: Default::default(),
-            spot_fee_asset: Default::default(),
-            slippage: Default::default(),
-            market_order_timing: Default::default(),
-            stale_market: Default::default(),
-            spot_margin: None,
-            fee_asset: None,
-            long_option_expiry: Default::default(),
-            short_put_collateral: Default::default(),
-        })],
+            0,
+        ))],
         market_data: MarketDataInMemory::new(Arc::new(market_events)),
         summary_interval: Daily,
         engine_state,
@@ -451,7 +441,7 @@ async fn a_rejected_open_reaches_the_engine_instead_of_being_discarded_at_shutdo
     .expect_err("every open was rejected, so the run must report that rather than a summary");
 
     match error {
-        BarterError::BacktestAllOrdersRejected { rejected, reason } => {
+        RustradeError::BacktestAllOrdersRejected { rejected, reason } => {
             assert_eq!(
                 rejected, 1,
                 "one open was sent, so one rejection is expected"
@@ -560,7 +550,7 @@ async fn a_strategy_trading_on_its_own_fills_is_reported_rather_than_hung() {
     .expect_err("a zero-delay feedback cycle is a failed configuration, not a run");
 
     match error {
-        BarterError::SimFeedbackLoop {
+        RustradeError::SimFeedbackLoop {
             exchange,
             time,
             limit,

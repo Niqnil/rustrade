@@ -44,8 +44,6 @@
 //! | `test_historical_connection` | Connect to IB for historical data |
 //! | `test_historical_from_shared_client` | Use shared ibapi client |
 //! | `test_market_stream_connection` | Initialize market stream |
-//! | `test_market_stream_disconnect_while_subscribing` | `disconnect` right after `init` ends the stream with no error |
-//! | `test_market_stream_disconnect_while_running` | `disconnect` of running subscriptions ends the stream with no error |
 //! | `test_market_stream_unregistered_contract` | Verify rejection for unknown contract |
 //! | `test_contract_resolution` | Resolve contract details |
 //!
@@ -64,6 +62,8 @@
 //! | `test_historical_ticks_with_time_range` | Fetch ticks with specific time range |
 //! | `test_market_stream_quotes` | Stream L1 quotes |
 //! | `test_market_stream_multiple_subscriptions` | Stream multiple symbols |
+//! | `test_market_stream_option_quotes_delayed` | Stream delayed L1 quotes for many options at once (no OPRA needed) |
+//! | `test_market_stream_reconnects_after_the_socket_is_cut` | Cut the socket through a local proxy: the stream reports the loss, reconnects and quotes again (delayed data) |
 //! | `test_calculate_theoretical_greeks` | Calculate option Greeks (calculator, no data) |
 //! | `test_calculate_implied_volatility` | Calculate IV (calculator, no data) |
 //! | `test_fetch_option_chain` | Fetch option chain structure |
@@ -92,17 +92,25 @@ use ibapi::{
     market_data::historical::{BarSize, WhatToShow},
 };
 use rustrade_data::{
-    event::DataKind,
+    error::DataError,
+    event::{DataKind, MarketEvent},
     exchange::ibkr::{
-        IbkrMarketStream, IbkrStreamConfig,
-        historical::{HistoricalRequest, HistoricalTickRequest, IbkrHistoricalData, ToDuration},
+        IbkrMarketDataType, IbkrMarketStream, IbkrStreamConfig,
+        historical::{
+            HistoricalRequest, HistoricalTickRequest, IbkrHistoricalData, IbkrHistoricalDataConfig,
+            ToDuration,
+        },
         subscription::{IbkrSubscription, IbkrSubscriptionKind},
     },
+    streams::{consumer::MarketStreamOptions, reconnect::Event},
 };
-use rustrade_instrument::ibkr::ContractRegistry;
+use rustrade_instrument::{
+    exchange::ExchangeId,
+    ibkr::{ContractRegistry, ContractsByName},
+};
 use serial_test::serial;
 use std::{sync::Arc, time::Duration};
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use tracing_subscriber::{EnvFilter, fmt};
 
 fn init_logging() {
@@ -113,6 +121,27 @@ fn init_logging() {
                 .from_env_lossy(),
         )
         .try_init();
+}
+
+/// A market stream with the default options, its items unwrapped from their reconnection events.
+/// A reconnect fails the test: none of the tests reading it cuts the connection.
+async fn init_stream(
+    config: IbkrStreamConfig,
+    contracts: ContractsByName,
+    subscriptions: Vec<IbkrSubscription<String>>,
+) -> Result<impl Stream<Item = Result<MarketEvent<String, DataKind>, DataError>> + Unpin, DataError>
+{
+    let stream = IbkrMarketStream::init(
+        config,
+        contracts,
+        subscriptions,
+        MarketStreamOptions::default(),
+    )
+    .await?;
+    Ok(stream.map(|event| match event {
+        Event::Item(item) => item,
+        Event::Reconnecting(exchange) => panic!("unexpected reconnect of {exchange}"),
+    }))
 }
 
 fn test_port() -> u16 {
@@ -127,6 +156,18 @@ fn test_client_id_base() -> i32 {
         .ok()
         .and_then(|id| id.parse().ok())
         .unwrap_or(300)
+}
+
+/// The market data type from `IBKR_MARKET_DATA_TYPE` (`live` or `delayed`), live when unset.
+///
+/// # Panics
+/// On any other value, so a typo cannot silently run the test on live data.
+fn test_market_data_type() -> IbkrMarketDataType {
+    match std::env::var("IBKR_MARKET_DATA_TYPE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("live") => IbkrMarketDataType::Live,
+        Ok("delayed") => IbkrMarketDataType::Delayed,
+        other => panic!("IBKR_MARKET_DATA_TYPE must be `live` or `delayed`, got {other:?}"),
+    }
 }
 
 fn aapl_contract() -> Contract {
@@ -421,6 +462,47 @@ async fn test_historical_from_shared_client() {
     println!("Received {} candles from shared client", candles.len());
 }
 
+/// A request IB cannot answer within the connection's request timeout fails with
+/// `RequestTimeout` naming it, instead of waiting: a candle request, bounded by `ibapi`, and a
+/// tick request, bounded by this library. A millisecond is too short for any answer.
+#[serial]
+#[tokio::test]
+#[ignore]
+async fn test_historical_request_timeout() {
+    init_logging();
+
+    let url = format!("127.0.0.1:{}", test_port());
+    let client_id = test_client_id_base() + 40;
+    let config =
+        IbkrHistoricalDataConfig::default().with_request_timeout(Some(Duration::from_millis(1)));
+
+    let client = tokio::task::spawn_blocking(move || {
+        IbkrHistoricalData::connect_with(&url, client_id, config)
+    })
+    .await
+    .expect("task join")
+    .expect("connection failed");
+
+    let request = HistoricalRequest::daily_trades(aapl_contract(), 365);
+    let result = client.fetch_candles(request).await;
+    assert_eq!(
+        result.unwrap_err(),
+        DataError::RequestTimeout {
+            operation: "fetch_candles".to_owned()
+        }
+    );
+
+    // A tick request is read from a subscription, which this library bounds itself.
+    let request = HistoricalTickRequest::recent(aapl_contract(), 1000);
+    let result = client.fetch_historical_ticks(request).await;
+    assert_eq!(
+        result.unwrap_err(),
+        DataError::RequestTimeout {
+            operation: "fetch_historical_ticks".to_owned()
+        }
+    );
+}
+
 // ============================================================================
 // Historical Tick Data Tests (Task 13.4) — Tier 1: US Real-Time (FREE)
 // ============================================================================
@@ -595,15 +677,10 @@ async fn test_historical_ticks_with_time_range() {
 async fn test_market_stream_connection() {
     init_logging();
 
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + 10,
-    };
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 10);
 
-    let registry = ContractRegistry::new();
-    registry.register_by_name_only("AAPL".into(), aapl_contract());
-    let registry = Arc::new(registry);
+    let registry = ContractsByName::new();
+    registry.insert("AAPL".into(), aapl_contract());
 
     let subscriptions = vec![IbkrSubscription {
         instrument: "AAPL".into(),
@@ -611,7 +688,7 @@ async fn test_market_stream_connection() {
         kind: IbkrSubscriptionKind::Quotes,
     }];
 
-    let result = IbkrMarketStream::init(config, registry, subscriptions);
+    let result = init_stream(config, registry, subscriptions).await;
 
     assert!(
         result.is_ok(),
@@ -622,103 +699,6 @@ async fn test_market_stream_connection() {
     println!("Market stream initialized successfully");
 }
 
-fn disconnect_test_stream(client_id_offset: i32) -> IbkrMarketStream<String> {
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + client_id_offset,
-    };
-
-    // IDEALPRO forex quotes, because a paper account has them: it may lack the stock market data
-    // permissions, and then IB ends a stock subscription before the disconnect is tested. Outside
-    // forex hours no quotes flow, but the subscription still stays open.
-    let pairs = [("EUR.USD", "EUR", "USD"), ("GBP.USD", "GBP", "USD")];
-    let registry = ContractRegistry::new();
-    for (name, base, quote) in pairs {
-        registry.register_by_name_only(name.into(), Contract::forex(base, quote).build());
-    }
-    let registry = Arc::new(registry);
-
-    // Two workers, so the stream ends only once both have exited.
-    let subscriptions = pairs
-        .into_iter()
-        .map(|(name, _, _)| IbkrSubscription {
-            instrument: name.into(),
-            key: name.to_string(),
-            kind: IbkrSubscriptionKind::Quotes,
-        })
-        .collect();
-
-    IbkrMarketStream::init(config, registry, subscriptions).expect("stream init failed")
-}
-
-/// Read the stream to its end after `disconnect`, failing on any error item or if it never ends.
-async fn assert_ends_cleanly(stream: &mut IbkrMarketStream<String>) {
-    let drained = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut events = 0;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(_) => events += 1,
-                Err(e) => panic!("error item after the caller's own disconnect: {e:?}"),
-            }
-        }
-        events
-    })
-    .await;
-    match drained {
-        Ok(events) => println!("Stream ended cleanly after disconnect ({events} events read)"),
-        Err(_) => panic!("stream did not end within 10s of disconnect"),
-    }
-}
-
-/// Tier 0: Connection Only (FREE)
-///
-/// `disconnect` right after `init`, while the workers may still be sending their subscriptions:
-/// `ibapi` refuses those with `ConnectionReset`, and the stream must still end with no error.
-#[serial]
-#[tokio::test]
-#[ignore]
-async fn test_market_stream_disconnect_while_subscribing() {
-    init_logging();
-
-    let mut stream = disconnect_test_stream(15);
-    stream.disconnect();
-    assert_ends_cleanly(&mut stream).await;
-}
-
-/// Tier 0: Connection Only (FREE)
-///
-/// `disconnect` once the subscriptions are running: `ibapi` ends them with `Shutdown`, and the
-/// stream must end with no error. Whatever arrives before the call, data or an error such as a
-/// missing market data permission, is read and set aside first.
-#[serial]
-#[tokio::test]
-#[ignore]
-async fn test_market_stream_disconnect_while_running() {
-    init_logging();
-
-    let mut stream = disconnect_test_stream(16);
-    let mut before = 0;
-    let ended_early = tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(item) = stream.next().await {
-            if let Err(e) = item {
-                println!("Before disconnect: {e:?}");
-            }
-            before += 1;
-        }
-    })
-    .await
-    .is_ok();
-    assert!(
-        !ended_early,
-        "every subscription ended before disconnect ({before} items), so nothing was left to test"
-    );
-    println!("{before} items before disconnect");
-
-    stream.disconnect();
-    assert_ends_cleanly(&mut stream).await;
-}
-
 /// Tier 1: US Real-Time Non-Consolidated (FREE with IBKR Pro)
 #[serial]
 #[tokio::test]
@@ -726,15 +706,10 @@ async fn test_market_stream_disconnect_while_running() {
 async fn test_market_stream_quotes() {
     init_logging();
 
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + 11,
-    };
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 11);
 
-    let registry = ContractRegistry::new();
-    registry.register_by_name_only("AAPL".into(), aapl_contract());
-    let registry = Arc::new(registry);
+    let registry = ContractsByName::new();
+    registry.insert("AAPL".into(), aapl_contract());
 
     let subscriptions = vec![IbkrSubscription {
         instrument: "AAPL".into(),
@@ -742,8 +717,9 @@ async fn test_market_stream_quotes() {
         kind: IbkrSubscriptionKind::Quotes,
     }];
 
-    let mut stream =
-        IbkrMarketStream::init(config, registry, subscriptions).expect("stream init failed");
+    let mut stream = init_stream(config, registry, subscriptions)
+        .await
+        .expect("stream init failed");
 
     println!("Waiting for quote events (10 second timeout)...");
     println!("Note: No quotes will arrive outside US market hours (9:30 AM - 4:00 PM ET)");
@@ -785,6 +761,234 @@ async fn test_market_stream_quotes() {
     }
 }
 
+/// Tier 1: delayed option L1 quotes on many lines at once (FREE: delayed data needs no OPRA
+/// subscription).
+///
+/// Streams `IBKR_OPTION_LINES` (default 40) AAPL calls around the money on one expiration with
+/// delayed-frozen data, so it runs outside US market hours too (the last delayed quotes from the
+/// close). Every line must stay unrefused (a paper account gets no market data while the same
+/// user is logged in to a live session elsewhere, which fails it as `MarketDataNotAvailable`
+/// 10197), most lines must quote, and no quoted price may be negative: IB's "no quote" price of
+/// -1 must withdraw the side instead.
+#[serial]
+#[tokio::test]
+#[ignore]
+async fn test_market_stream_option_quotes_delayed() {
+    use std::collections::HashMap;
+
+    init_logging();
+
+    let lines: usize = std::env::var("IBKR_OPTION_LINES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(40);
+
+    let url = format!("127.0.0.1:{}", test_port());
+    let resolver =
+        IbkrHistoricalData::connect(&url, test_client_id_base() + 34).expect("connection failed");
+    let calls = resolve_aapl_calls_near_the_money(&resolver, lines).await;
+    resolver.disconnect();
+
+    let registry = ContractsByName::new();
+    let subscriptions: Vec<_> = calls
+        .into_iter()
+        .map(|call| {
+            let name = format!(
+                "AAPL {} {}C",
+                call.last_trade_date_or_contract_month, call.strike
+            );
+            registry.insert(name.as_str().into(), call);
+            IbkrSubscription::quotes(name.clone(), name.as_str().into())
+        })
+        .collect();
+
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 35)
+        .with_market_data_type(IbkrMarketDataType::DelayedFrozen);
+    let mut stream = init_stream(config, registry, subscriptions)
+        .await
+        .expect("stream init failed");
+
+    let mut quotes: HashMap<String, usize> = HashMap::new();
+    let mut errors = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(event) => {
+                    let DataKind::OrderBookL1(l1) = &event.kind else {
+                        continue;
+                    };
+                    for level in l1.best_bid.iter().chain(l1.best_ask.iter()) {
+                        assert!(
+                            level.price >= rust_decimal::Decimal::ZERO,
+                            "{}: quoted at {}",
+                            event.instrument,
+                            level.price
+                        );
+                    }
+                    *quotes.entry(event.instrument).or_default() += 1;
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+    })
+    .await;
+    drop(stream);
+
+    println!(
+        "{} of {lines} lines quoted; errors: {errors:?}",
+        quotes.len()
+    );
+    let refusals: Vec<_> = errors
+        .iter()
+        .filter(|error| {
+            matches!(
+                error,
+                DataError::SubscriptionLimitReached { .. }
+                    | DataError::MarketDataNotAvailable { .. }
+            )
+        })
+        .collect();
+    assert!(refusals.is_empty(), "lines refused: {refusals:?}");
+    assert!(
+        quotes.len() * 2 >= lines,
+        "only {} of {lines} lines quoted within 30 s",
+        quotes.len()
+    );
+}
+
+/// A TCP proxy on a free local port that forwards every connection to TWS/Gateway on
+/// `gateway_port`, and can cut every connection open through it at once.
+struct CuttableProxy {
+    port: u16,
+    cut: tokio::sync::watch::Sender<u64>,
+}
+
+impl CuttableProxy {
+    async fn start(gateway_port: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy bind");
+        let port = listener.local_addr().expect("proxy address").port();
+        let (cut, _) = tokio::sync::watch::channel(0_u64);
+        let cuts = cut.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                // A receiver made now has seen every cut so far, so only a later one ends this.
+                let mut cut = cuts.subscribe();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", gateway_port)).await
+                    else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = cut.changed() => println!("proxy: connection cut"),
+                    }
+                });
+            }
+        });
+        Self { port, cut }
+    }
+
+    /// Close every connection open through the proxy. New ones are still accepted.
+    fn cut(&self) {
+        self.cut.send_modify(|cuts| *cuts += 1);
+    }
+}
+
+/// Tier 0 (FREE: delayed-frozen data needs no market data subscription)
+///
+/// Streams AAPL quotes through a local proxy, cuts the socket once a quote has arrived, and
+/// requires the stream to report [`DataError::ConnectionLost`], then `Reconnecting`, then quote
+/// again on its own: a quote after the reconnect proves the subscription was made anew. Failed
+/// attempts in between (such as IB still holding the client ID) are allowed.
+#[serial]
+#[tokio::test]
+#[ignore]
+async fn test_market_stream_reconnects_after_the_socket_is_cut() {
+    init_logging();
+
+    let proxy = CuttableProxy::start(test_port()).await;
+    let config = IbkrStreamConfig::new("127.0.0.1", proxy.port, test_client_id_base() + 36)
+        .with_market_data_type(IbkrMarketDataType::DelayedFrozen);
+    let registry = ContractsByName::new();
+    registry.insert("AAPL".into(), aapl_contract());
+    let subscriptions = vec![IbkrSubscription::quotes("AAPL".to_string(), "AAPL".into())];
+
+    let mut stream = IbkrMarketStream::init(
+        config,
+        registry,
+        subscriptions,
+        MarketStreamOptions::default(),
+    )
+    .await
+    .expect("stream init failed");
+    let is_quote = |event: &Event<ExchangeId, Result<MarketEvent<String, DataKind>, DataError>>| {
+        matches!(
+            event,
+            Event::Item(Ok(MarketEvent {
+                kind: DataKind::OrderBookL1(_),
+                ..
+            }))
+        )
+    };
+
+    let first = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = stream.next().await {
+            if is_quote(&event) {
+                return;
+            }
+            println!("before the cut: {event:?}");
+        }
+        panic!("the stream ended");
+    })
+    .await;
+    assert!(first.is_ok(), "no quote within 30 s before the cut");
+
+    proxy.cut();
+
+    let mut seen = Vec::new();
+    let after = tokio::time::timeout(Duration::from_secs(90), async {
+        while let Some(event) = stream.next().await {
+            let quote = is_quote(&event);
+            if !quote {
+                println!("after the cut: {event:?}");
+            }
+            let reconnected = seen
+                .iter()
+                .any(|seen| matches!(seen, Event::Reconnecting(ExchangeId::Ibkr)));
+            seen.push(event);
+            if quote && reconnected {
+                return;
+            }
+        }
+        panic!("the stream ended");
+    })
+    .await;
+    drop(stream);
+
+    let lost = seen
+        .iter()
+        .position(|event| matches!(event, Event::Item(Err(DataError::ConnectionLost { .. }))));
+    let reconnecting = seen
+        .iter()
+        .position(|event| matches!(event, Event::Reconnecting(ExchangeId::Ibkr)));
+    assert!(
+        after.is_ok(),
+        "no quote within 90 s after the cut: {seen:?}"
+    );
+    assert!(
+        matches!((lost, reconnecting), (Some(lost), Some(reconnecting)) if lost < reconnecting),
+        "expected ConnectionLost, then Reconnecting: {seen:?}"
+    );
+    let reconnects = seen
+        .iter()
+        .filter(|event| matches!(event, Event::Reconnecting(_)))
+        .count();
+    assert_eq!(reconnects, 1, "one reconnect per cut: {seen:?}");
+}
+
 /// Tier 2: L2 Market Depth (PAID — varies by exchange)
 #[serial]
 #[tokio::test]
@@ -792,15 +996,10 @@ async fn test_market_stream_quotes() {
 async fn test_market_stream_depth() {
     init_logging();
 
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + 12,
-    };
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 12);
 
-    let registry = ContractRegistry::new();
-    registry.register_by_name_only("AAPL".into(), aapl_contract());
-    let registry = Arc::new(registry);
+    let registry = ContractsByName::new();
+    registry.insert("AAPL".into(), aapl_contract());
 
     let subscriptions = vec![IbkrSubscription {
         instrument: "AAPL".into(),
@@ -808,8 +1007,9 @@ async fn test_market_stream_depth() {
         kind: IbkrSubscriptionKind::Depth { rows: 5 },
     }];
 
-    let mut stream =
-        IbkrMarketStream::init(config, registry, subscriptions).expect("stream init failed");
+    let mut stream = init_stream(config, registry, subscriptions)
+        .await
+        .expect("stream init failed");
 
     println!("Waiting for depth events (10 second timeout)...");
     println!("Note: Depth may not be available for all instruments or times");
@@ -851,13 +1051,9 @@ async fn test_market_stream_depth() {
 async fn test_market_stream_unregistered_contract() {
     init_logging();
 
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + 13,
-    };
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 13);
 
-    let registry = Arc::new(ContractRegistry::new());
+    let registry = ContractsByName::new();
 
     let subscriptions = vec![IbkrSubscription {
         instrument: "UNKNOWN_SYMBOL".into(),
@@ -865,7 +1061,7 @@ async fn test_market_stream_unregistered_contract() {
         kind: IbkrSubscriptionKind::Quotes,
     }];
 
-    let result = IbkrMarketStream::init(config, registry, subscriptions);
+    let result = init_stream(config, registry, subscriptions).await;
 
     // M-3: This test validates contract rejection, but connection errors also
     // cause is_err(). The test only confirms contract rejection when connected.
@@ -884,16 +1080,11 @@ async fn test_market_stream_unregistered_contract() {
 async fn test_market_stream_multiple_subscriptions() {
     init_logging();
 
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + 14,
-    };
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 14);
 
-    let registry = ContractRegistry::new();
-    registry.register_by_name_only("AAPL".into(), aapl_contract());
-    registry.register_by_name_only("MSFT".into(), Contract::stock("MSFT").build());
-    let registry = Arc::new(registry);
+    let registry = ContractsByName::new();
+    registry.insert("AAPL".into(), aapl_contract());
+    registry.insert("MSFT".into(), Contract::stock("MSFT").build());
 
     let subscriptions = vec![
         IbkrSubscription {
@@ -908,7 +1099,7 @@ async fn test_market_stream_multiple_subscriptions() {
         },
     ];
 
-    let result = IbkrMarketStream::init(config, registry, subscriptions);
+    let result = init_stream(config, registry, subscriptions).await;
 
     assert!(
         result.is_ok(),
@@ -1024,6 +1215,18 @@ const AAPL_UNDERLYING_CONID: i32 = 265598;
 /// strike from the live chain keeps the option-calculator tests valid over time
 /// with no manual upkeep, and only uses values IBKR itself reports as listed.
 async fn resolve_aapl_call_option(client: &IbkrHistoricalData) -> Contract {
+    resolve_aapl_calls_near_the_money(client, 1)
+        .await
+        .pop()
+        .expect("one AAPL call")
+}
+
+/// Resolve `count` listed AAPL calls on one expiration, at the strikes nearest the median strike
+/// (about at the money). See [`resolve_aapl_call_option`] for how the series is chosen.
+async fn resolve_aapl_calls_near_the_money(
+    client: &IbkrHistoricalData,
+    count: usize,
+) -> Vec<Contract> {
     use chrono::{Datelike, Duration as ChronoDuration, Utc};
     use rust_decimal::prelude::ToPrimitive;
 
@@ -1057,22 +1260,33 @@ async fn resolve_aapl_call_option(client: &IbkrHistoricalData) -> Contract {
         .copied()
         .expect("a future AAPL option expiration in the chain");
 
-    // Median strike ≈ at-the-money and is guaranteed to be a listed strike for
-    // this series, so the (expiration, strike) pair resolves to a real contract.
+    // The median strike ≈ at-the-money; take the `count` strikes around it. A strike listed in
+    // the chain's parameters may still be missing from this expiration, so a test using many
+    // tolerates a few that resolve to nothing.
     let mut strikes = chain.strikes.clone();
     strikes.sort();
-    let strike = strikes[strikes.len() / 2]
-        .to_f64()
-        .expect("strike Decimal converts to f64");
+    assert!(
+        count <= strikes.len(),
+        "{count} calls asked, {} strikes listed",
+        strikes.len()
+    );
+    let first = (strikes.len() / 2)
+        .saturating_sub(count / 2)
+        .min(strikes.len() - count);
 
-    Contract::call("AAPL")
-        .strike(strike)
-        .expires_on(
-            expiration.year() as u16,
-            expiration.month() as u8,
-            expiration.day() as u8,
-        )
-        .build()
+    strikes[first..first + count]
+        .iter()
+        .map(|strike| {
+            Contract::call("AAPL")
+                .strike(strike.to_f64().expect("strike Decimal converts to f64"))
+                .expires_on(
+                    expiration.year() as u16,
+                    expiration.month() as u8,
+                    expiration.day() as u8,
+                )
+                .build()
+        })
+        .collect()
 }
 
 /// Shared AAPL call option, resolved from the live chain exactly once per run.
@@ -1280,19 +1494,16 @@ async fn test_fetch_option_chain() {
 async fn test_option_greeks_stream() {
     init_logging();
 
-    let config = IbkrStreamConfig {
-        host: "127.0.0.1".to_string(),
-        port: test_port(),
-        client_id: test_client_id_base() + 33,
-    };
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 33);
 
     // Resolve a currently-listed option from the shared once-per-run cache
     // before opening the streaming connection.
     let option = aapl_call_option().await;
 
-    let registry = ContractRegistry::new();
-    registry.register("AAPL_CALL".into(), option).unwrap();
-    let registry = Arc::new(registry);
+    // The chain's contract carries no contract ID, so it goes in a `ContractsByName`, not a
+    // `ContractRegistry`.
+    let registry = ContractsByName::new();
+    registry.insert("AAPL_CALL".into(), option);
 
     let subscriptions = vec![IbkrSubscription {
         instrument: "AAPL_CALL".into(),
@@ -1300,7 +1511,7 @@ async fn test_option_greeks_stream() {
         kind: IbkrSubscriptionKind::OptionGreeks,
     }];
 
-    let result = IbkrMarketStream::init(config, registry, subscriptions);
+    let result = init_stream(config, registry, subscriptions).await;
 
     match result {
         Ok(mut stream) => {
@@ -1344,4 +1555,90 @@ async fn test_option_greeks_stream() {
         }
         Err(e) => panic!("Stream init failed: {e}"),
     }
+}
+
+/// Tier 1: a halted contract's quote subscription reports its trading status.
+///
+/// Needs `IBKR_HALTED_SYMBOL`, a US stock halted at the time of the run (a current halt list:
+/// Nasdaq Trader's trading halts page), and skips without it. Streams quotes for it and for AAPL,
+/// and tick-by-tick trades for it, for 30 seconds. The halted contract must report
+/// [`TradingState::Halted`] or [`TradingState::Paused`], and its trades must carry no zero-price
+/// halt marker. What AAPL reports is printed: IB documents a "not halted" value only for a contract
+/// in a TWS watchlist.
+///
+/// `IBKR_MARKET_DATA_TYPE=delayed` asks for delayed data, for an account without live US equity
+/// data (paper, by default). IB then sends the delayed Halted tick, but refuses tick-by-tick
+/// trades, so the halt marker goes unchecked; the test prints how many trades arrived.
+#[serial]
+#[tokio::test]
+#[ignore]
+async fn test_quotes_report_a_halted_contracts_trading_status() {
+    use rustrade_data::subscription::trading_status::TradingState;
+
+    init_logging();
+    let Ok(halted) = std::env::var("IBKR_HALTED_SYMBOL") else {
+        println!("IBKR_HALTED_SYMBOL is not set; skipping");
+        return;
+    };
+
+    let config = IbkrStreamConfig::new("127.0.0.1", test_port(), test_client_id_base() + 41)
+        .with_market_data_type(test_market_data_type());
+    let registry = ContractsByName::new();
+    registry.insert(halted.as_str().into(), Contract::stock(&halted).build());
+    registry.insert("AAPL".into(), aapl_contract());
+    let subscription = |name: &str, kind| IbkrSubscription {
+        instrument: name.into(),
+        key: name.to_string(),
+        kind,
+    };
+    let subscriptions = vec![
+        subscription(&halted, IbkrSubscriptionKind::Quotes),
+        subscription(&halted, IbkrSubscriptionKind::Trades),
+        subscription("AAPL", IbkrSubscriptionKind::Quotes),
+    ];
+
+    let mut stream = init_stream(config, registry, subscriptions)
+        .await
+        .expect("stream init failed");
+
+    let mut halted_states = Vec::new();
+    let mut trades = 0;
+    let mut zero_trades = 0;
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(result) = stream.next().await {
+            let event = match result {
+                Ok(event) => event,
+                Err(e) => {
+                    println!("Stream error: {e:?}");
+                    continue;
+                }
+            };
+            match &event.kind {
+                DataKind::TradingStatus(status) => {
+                    println!("{}: {status:?}", event.instrument);
+                    if event.instrument == halted {
+                        halted_states.push(status.state);
+                    }
+                }
+                DataKind::Trade(trade) if event.instrument == halted => {
+                    println!("{halted} trade: {} x {}", trade.price, trade.amount);
+                    trades += 1;
+                    if trade.price.is_zero() {
+                        zero_trades += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    println!("{halted} states: {halted_states:?}; {trades} trades");
+    assert!(
+        halted_states
+            .iter()
+            .any(|state| matches!(state, TradingState::Halted | TradingState::Paused)),
+        "{halted} reported no halt: {halted_states:?}"
+    );
+    assert_eq!(zero_trades, 0, "a zero-price trade passed as a trade");
 }

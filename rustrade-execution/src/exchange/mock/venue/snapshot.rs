@@ -1,7 +1,11 @@
 //! A [`SimulatedVenue`]'s state as plain data, and the venue it restores.
 
 use super::price_window::PriceWindow;
-use super::{NetPosition, SimulatedVenue, VenueRegime, liquidation::LiquidationState};
+use super::{
+    NetPosition, SimulatedVenue, VenueRegime,
+    config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules},
+    liquidation::LiquidationState,
+};
 use crate::{
     balance::MarginDetails,
     client::mock::MockExecutionConfig,
@@ -16,6 +20,7 @@ use itertools::Itertools;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange,
+    calendar::CalendarError,
     exchange::ExchangeId,
     instrument::{
         Instrument,
@@ -27,6 +32,7 @@ use rustrade_instrument::{
     },
 };
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 use std::{
     collections::{BTreeSet, HashSet},
     hash::Hash,
@@ -49,11 +55,16 @@ use thiserror::Error;
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
 ///   the prices over the borrow price window, and how far the slippage stream has drawn.
+/// - The id of every corporate action the venue applied, so a restored venue applies none of them
+///   again, and the strike each option a split restated took, which the restore gives the option
+///   in place of the strike it is constructed with.
 ///
 /// # What it does not hold
 /// - **The configuration**, and the models set by builder methods (holding costs, margin interest,
-///   a fill model, shortability): code, not data. Restore with the configuration and models the
-///   venue ran with. A changed fee model or interest model applies from the restore on.
+///   a fill model, shortability, a session calendar): code, not data. Restore with the
+///   configuration and models the venue ran with. A changed fee model or interest model applies
+///   from the restore on. A changed session calendar applies to day orders accepted after the
+///   restore: one the snapshot holds keeps the deadline it was given, which the snapshot records.
 /// - **The market**: what the venue last observed is stale by the time it is restored. A restored
 ///   venue holds no market until its driver feeds one, so it values and matches nothing before
 ///   then, as a fresh venue does not.
@@ -106,6 +117,19 @@ pub struct SimulatedVenueSnapshot {
     borrow_prices: Vec<(InstrumentNameExchange, PriceWindow)>,
     slippage_draws: u64,
     checkpoint_sequence: u64,
+    /// Sorted. Left out when empty, and read as empty when absent, so a snapshot of a venue that
+    /// applied none reads and writes as it did before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corporate_actions_applied: Vec<SmolStr>,
+    /// Sorted by instrument. Left out when empty, and read as empty when absent, as
+    /// `corporate_actions_applied` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restated_strikes: Vec<(InstrumentNameExchange, Decimal)>,
+    /// Sorted. The options whose long the holder instructed to lapse. Left out when empty, and
+    /// read as empty when absent, as `corporate_actions_applied` is. A release from before the
+    /// field ignores it, so it restores such a snapshot with every instruction dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lapse_instructed: Vec<InstrumentNameExchange>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -204,8 +228,8 @@ pub enum VenueRestoreError {
     #[error(transparent)]
     DuplicateOrder(#[from] DuplicateSeededOrder),
 
-    /// The snapshot lists one instrument twice among its positions, or among its borrow price
-    /// windows.
+    /// The snapshot lists one instrument twice among its positions, its borrow price windows, or
+    /// the strikes splits restated.
     #[error("venue snapshot lists {0} twice")]
     DuplicateInstrument(InstrumentNameExchange),
 
@@ -213,12 +237,24 @@ pub enum VenueRestoreError {
     #[error("venue snapshot lists {0} twice")]
     DuplicateAsset(AssetNameExchange),
 
+    /// The snapshot records a strike a split restated for an instrument that is not an option.
+    /// A snapshot the venue wrote never does.
+    #[error("venue snapshot records a restated strike for {0}, which is not an option")]
+    RestatedStrikeOfNonOption(InstrumentNameExchange),
+
     /// The snapshot holds a short position in a cash-settled call, which nothing in a cash account
     /// secures, so the venue never holds one.
     #[error(
         "venue snapshot holds the cash-settled call {0} short, which SimulatedVenue never holds"
     )]
     OptionShortUnsecurable(InstrumentNameExchange),
+
+    /// The snapshot records a lapse instruction for an instrument it holds no long option position
+    /// in. A snapshot the venue wrote never does: an instruction leaves a position that closes.
+    #[error(
+        "venue snapshot records a lapse instruction for {0}, which is not a long option position"
+    )]
+    LapseWithoutLong(InstrumentNameExchange),
 
     /// The snapshot's balances do not hold the collateral its short options secure: what an
     /// asset's balance holds, net of what its open orders reserve, is less than that collateral.
@@ -232,6 +268,31 @@ pub enum VenueRestoreError {
         required: Decimal,
         held: Decimal,
     },
+
+    /// The snapshot's balances, `instruments` and the configuration spell one asset two ways.
+    #[error(transparent)]
+    AssetSpelledTwice(#[from] AssetSpelledTwice),
+
+    /// The configuration's session close for a day limit order's instrument, its
+    /// [`session_close`](MockExecutionConfig::session_close) or an entry of its
+    /// [`session_close_overrides`](MockExecutionConfig::session_close_overrides), cannot place the
+    /// close of the order, which the snapshot holds with no deadline of its own: one seeded
+    /// through a configured `initial_state` rather than accepted by the venue.
+    #[error("venue snapshot holds a day order whose session close cannot be placed: {0}")]
+    SessionCalendar(#[source] CalendarError),
+
+    /// The anchor of one of the configuration's expiry-day rules, its
+    /// [`expiry_sell_out`](MockExecutionConfig::expiry_sell_out),
+    /// [`expiry_day_cutoff`](MockExecutionConfig::expiry_day_cutoff) or
+    /// [`lapse_deadline`](MockExecutionConfig::lapse_deadline), cannot place the rule for an
+    /// option the venue lists, as [`try_new`](SimulatedVenue::try_new) refuses.
+    #[error(transparent)]
+    ExpiryRule(#[from] ExpiryRuleUnplaceable),
+
+    /// An entry of the configuration's [`order_rules`](MockExecutionConfig::order_rules) cannot
+    /// be enforced as given, as [`try_new`](SimulatedVenue::try_new) refuses.
+    #[error(transparent)]
+    OrderRules(#[from] InvalidOrderRules),
 }
 
 impl FormatVersion for SimulatedVenueSnapshot {
@@ -305,6 +366,24 @@ impl SimulatedVenue {
                 .collect(),
             slippage_draws: self.slippage.draws(),
             checkpoint_sequence: self.checkpoint_sequence,
+            corporate_actions_applied: self
+                .corporate_actions_applied
+                .iter()
+                .cloned()
+                .sorted_unstable()
+                .collect(),
+            restated_strikes: self
+                .restated_strikes
+                .iter()
+                .map(|(option, strike)| (option.clone(), *strike))
+                .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
+                .collect(),
+            lapse_instructed: self
+                .lapse_instructed
+                .iter()
+                .cloned()
+                .sorted_unstable()
+                .collect(),
         }
     }
 
@@ -375,6 +454,10 @@ impl SimulatedVenue {
     /// [`with_margin_interest`](Self::with_margin_interest), which then charge from the recorded
     /// instant.
     ///
+    /// The snapshot holds no configuration, so the restored venue checks orders against
+    /// `config`'s [`order_rules`](MockExecutionConfig::order_rules), whatever the snapshot's venue
+    /// checked them against.
+    ///
     /// # Errors
     /// - [`VenueRestoreError::UnsupportedVersion`] for a snapshot in another format version.
     /// - [`VenueRestoreError::ExchangeMismatch`] if `config` simulates another exchange.
@@ -385,12 +468,23 @@ impl SimulatedVenue {
     /// - [`VenueRestoreError::MarginMismatch`] if the snapshot is of a margin account and `config`
     ///   sets no `spot_margin`, or the other way round.
     /// - [`VenueRestoreError::DuplicateOrder`] if the snapshot lists one order id twice among its
-    ///   open orders, or among its cancelled, filled or expired ones.
+    ///   open orders, or among its cancelled, filled, expired or refused ones.
     /// - [`VenueRestoreError::DuplicateInstrument`] or [`VenueRestoreError::DuplicateAsset`] if it
     ///   lists one instrument or asset twice in a list that holds each once.
+    /// - [`VenueRestoreError::RestatedStrikeOfNonOption`] if it records a restated strike for an
+    ///   instrument that is not an option.
     /// - [`VenueRestoreError::OptionShortUnsecurable`] if it holds a short cash-settled call.
     /// - [`VenueRestoreError::OptionCollateralNotHeld`] if its balances do not hold the collateral
     ///   its short options secure.
+    /// - [`VenueRestoreError::AssetSpelledTwice`] if its balances, `instruments` and `config`
+    ///   spell one asset two ways, as [`try_new`](Self::try_new) refuses.
+    /// - [`VenueRestoreError::SessionCalendar`] if `config`'s session close for its instrument
+    ///   cannot place the close of a day limit order the snapshot holds with no deadline of its
+    ///   own.
+    /// - [`VenueRestoreError::ExpiryRule`] if `config`'s expiry sell-out or expiry-day cutoff
+    ///   cannot be placed for an option, as [`try_new`](Self::try_new) refuses.
+    /// - [`VenueRestoreError::OrderRules`] if `config`'s order rules cannot be enforced, as
+    ///   [`try_new`](Self::try_new) refuses.
     ///
     /// # Cost
     /// The slippage stream is resumed by drawing again every value the snapshot's venue drew, one
@@ -398,7 +492,10 @@ impl SimulatedVenue {
     /// snapshot is trusted input: one edited to claim a vast number of draws restores as slowly.
     pub fn from_snapshot(
         config: &MockExecutionConfig,
-        instruments: FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
+        mut instruments: FnvHashMap<
+            InstrumentNameExchange,
+            Instrument<ExchangeId, AssetNameExchange>,
+        >,
         snapshot: SimulatedVenueSnapshot,
     ) -> Result<Self, VenueRestoreError> {
         if snapshot.version != SimulatedVenueSnapshot::VERSION {
@@ -438,6 +535,13 @@ impl SimulatedVenue {
                     .iter()
                     .map(|(instrument, _)| instrument),
             )
+            .chain(
+                snapshot
+                    .restated_strikes
+                    .iter()
+                    .map(|(instrument, _)| instrument),
+            )
+            .chain(&snapshot.lapse_instructed)
             .find(|instrument| !instruments.contains_key(*instrument))
         {
             return Err(VenueRestoreError::UnknownInstrument(unknown.clone()));
@@ -445,14 +549,38 @@ impl SimulatedVenue {
         // Each list below becomes a map, which would keep one of two entries and drop the other.
         if let Some(repeat) = first_repeat(snapshot.positions.iter().map(|(name, _)| name))
             .or_else(|| first_repeat(snapshot.borrow_prices.iter().map(|(name, _)| name)))
+            .or_else(|| first_repeat(snapshot.restated_strikes.iter().map(|(name, _)| name)))
+            .or_else(|| first_repeat(&snapshot.lapse_instructed))
         {
             return Err(VenueRestoreError::DuplicateInstrument(repeat.clone()));
+        }
+        // Before anything reads a strike: the collateral check below, and the venue's own
+        // valuation and settlement once it runs.
+        for (option, strike) in &snapshot.restated_strikes {
+            let Some(listed) = instruments.get_mut(option) else {
+                unreachable!(
+                    "checked above that the venue lists {option}, which the snapshot names"
+                );
+            };
+            let InstrumentKind::Option(contract) = &mut listed.kind else {
+                return Err(VenueRestoreError::RestatedStrikeOfNonOption(option.clone()));
+            };
+            contract.strike = *strike;
         }
         if let Some(repeat) = first_repeat(snapshot.account.balance_assets())
             .or_else(|| first_repeat(snapshot.reported_debt.iter().map(|(asset, _)| asset)))
         {
             return Err(VenueRestoreError::DuplicateAsset(repeat.clone()));
         }
+        config::check_spellings(config::configured_asset_names(
+            config,
+            &instruments,
+            snapshot
+                .account
+                .balance_assets()
+                .chain(snapshot.reported_debt.iter().map(|(asset, _)| asset)),
+        ))?;
+        config::check_order_rules(&config.order_rules, &instruments)?;
         if let Some((short, _)) = snapshot.positions.iter().find(|(name, position)| {
             matches!(
                 &instruments[name].kind,
@@ -462,6 +590,16 @@ impl SimulatedVenue {
             ) && position.quantity < Decimal::ZERO
         }) {
             return Err(VenueRestoreError::OptionShortUnsecurable(short.clone()));
+        }
+        // An instruction lives only on a long option position, and leaves it when it closes.
+        if let Some(stray) = snapshot.lapse_instructed.iter().find(|name| {
+            !matches!(instruments[*name].kind, InstrumentKind::Option(_))
+                || !snapshot
+                    .positions
+                    .iter()
+                    .any(|(held, position)| held == *name && position.is_long())
+        }) {
+            return Err(VenueRestoreError::LapseWithoutLong(stray.clone()));
         }
         if snapshot.account.margin() != config.spot_margin.is_some() {
             return Err(VenueRestoreError::MarginMismatch {
@@ -488,6 +626,9 @@ impl SimulatedVenue {
             borrow_prices,
             slippage_draws,
             checkpoint_sequence,
+            corporate_actions_applied,
+            restated_strikes,
+            lapse_instructed,
         } = snapshot;
 
         let mut venue = Self::assemble(
@@ -524,11 +665,19 @@ impl SimulatedVenue {
             );
         }
         venue.check_collateral_held()?;
+        venue
+            .resolve_seeded_deadlines()
+            .map_err(VenueRestoreError::SessionCalendar)?;
+        venue.resolve_expiry_rules()?;
         venue.slippage = Slippage::resumed(config.slippage, slippage_draws);
         venue.checkpoint_sequence = checkpoint_sequence;
+        venue.corporate_actions_applied = corporate_actions_applied.into_iter().collect();
+        venue.restated_strikes = restated_strikes.into_iter().collect();
+        venue.lapse_instructed = lapse_instructed.into_iter().collect();
         venue.refresh_next_charge();
         venue.refresh_next_interest();
         venue.refresh_next_option_expiry();
+        venue.refresh_next_sell_out();
         // An option the snapshot still holds past its expiry was waiting for a price to settle at,
         // so it waits again. Rebuilt rather than stored: it is exactly those positions.
         venue.expiry_pending = venue

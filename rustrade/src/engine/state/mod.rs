@@ -19,8 +19,14 @@ use rustrade_data::event::MarketEvent;
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, UnindexedAccountSnapshot,
     balance::AssetBalance,
+    error::AmendRefusal,
     market::MarketSnapshot,
-    order::{id::ClientOrderId, request::ReduceOnly},
+    order::{
+        amend::{AmendTarget, RequestAmend},
+        id::ClientOrderId,
+        request::{OrderAmend, ReduceOnly},
+        state::ActiveOrderState,
+    },
     trade::TradeId,
 };
 use rustrade_instrument::{
@@ -186,6 +192,61 @@ impl<GlobalData, InstrumentData> TracksOrder<InstrumentIndex>
         self.instruments
             .get_index(instrument)
             .is_some_and(|state| state.orders.0.contains_key(cid))
+    }
+}
+
+/// Builds the amend the `Engine` sends from the order a `State` tracks.
+///
+/// An amend names its order by key and says what to change ([`OrderAmend`]). The order it
+/// changes is the one the `Engine` tracks, so the `Engine` asks this for the
+/// [`RequestAmend`] to send: the venue's identifier for the order, the order as it stands, and the
+/// quantity filled.
+///
+/// # Implementing this
+/// Refuse, with an [`AmendRefusal`]:
+/// - [`Untracked`](AmendRefusal::Untracked) for an order this state does not track;
+/// - [`RequestInFlight`](AmendRefusal::RequestInFlight) for one not `Open`: its open, its cancel
+///   or another amend is in flight;
+/// - whatever [`AmendPatch::apply`](rustrade_execution::order::amend::AmendPatch::apply) refuses
+///   for the order as it stands.
+pub trait PreparesAmend<ExchangeKey = ExchangeIndex, InstrumentKey = InstrumentIndex> {
+    /// The amend to send for `amend`, or why there is none.
+    fn prepare_amend(
+        &self,
+        amend: &OrderAmend<ExchangeKey, InstrumentKey>,
+    ) -> Result<RequestAmend, AmendRefusal>;
+}
+
+impl<GlobalData, InstrumentData> PreparesAmend<ExchangeIndex, InstrumentIndex>
+    for EngineState<GlobalData, InstrumentData>
+{
+    fn prepare_amend(
+        &self,
+        amend: &OrderAmend<ExchangeIndex, InstrumentIndex>,
+    ) -> Result<RequestAmend, AmendRefusal> {
+        let instrument = self
+            .instruments
+            .get_index(&amend.key.instrument)
+            .ok_or(AmendRefusal::Untracked)?;
+        let order = instrument
+            .orders
+            .get(&amend.key.cid)
+            .ok_or(AmendRefusal::Untracked)?;
+        let ActiveOrderState::Open(open) = &order.state else {
+            return Err(AmendRefusal::RequestInFlight);
+        };
+        let current = AmendTarget {
+            side: order.side,
+            price: order.price,
+            quantity: order.quantity,
+            kind: order.kind,
+            time_in_force: order.time_in_force,
+            reduce_only: instrument.reduce_only.sent_as(&amend.key.cid),
+        };
+        let request =
+            RequestAmend::new(open.id.clone(), amend.state, current, open.filled_quantity);
+        request.amended()?;
+        Ok(request)
     }
 }
 
@@ -446,6 +507,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     ///   the fee is left out of PnL. The fill is applied all the same, and counted on the
     ///   instrument's
     ///   [`TearSheet::fills_fee_unconverted`](crate::statistic::summary::instrument::TearSheet::fills_fee_unconverted).
+    ///   The first such fill that count records logs a WARN; later ones log at DEBUG.
     ///
     /// Either way the returned [`FillsApplied::fee_conversion`] records it: the pricing instrument
     /// and the price, or why there was none. The `Engine` emits it as
@@ -513,10 +575,13 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
         InstrumentData: InstrumentDataState,
     {
         // Set exchange account connectivity to Healthy if it was Reconnecting. A failed re-init
-        // or an ended stream reports on the link without showing it is up, so neither counts.
+        // or an ended stream reports on the link without showing it is up, so neither counts, and
+        // an order deadline comes from the driver's own timer, not the venue.
         if !matches!(
             event.kind,
-            AccountEventKind::ReinitFailed(_) | AccountEventKind::StreamTerminated(_)
+            AccountEventKind::ReinitFailed(_)
+                | AccountEventKind::StreamTerminated(_)
+                | AccountEventKind::OrderDeadline(_)
         ) {
             self.connectivity.update_from_account_event(&event.exchange);
         }
@@ -528,15 +593,18 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         .asset_index_mut(&balance.asset)
                         .update_from_balance(Snapshot(balance))
                 }
+                let mut applied = FillsApplied::default();
                 for instrument in &snapshot.instruments {
                     let instrument_state = self
                         .instruments
                         .instrument_index_mut(&instrument.instrument);
 
-                    instrument_state.update_from_account_snapshot(instrument);
+                    applied
+                        .orders
+                        .extend(instrument_state.update_from_account_snapshot(instrument));
                     instrument_state.data.process(event);
                 }
-                FillsApplied::default()
+                applied
             }
             AccountEventKind::BalanceSnapshot(balance) => {
                 self.assets
@@ -553,7 +621,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
             AccountEventKind::OrderSnapshot(order) => {
                 let instrument_state = self
                     .instruments
-                    .instrument_index_mut(&order.value().key.instrument);
+                    .instrument_index_mut(&order.value().order.key.instrument);
 
                 // Propagate any PositionExited from deferred fill replay (fill-before-ack
                 // race in OmsMode::Hedging). update_from_trade side effects (tearsheet,
@@ -563,6 +631,15 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     instrument_state.replay_order_snapshot(order.as_ref(), reduce_only_fills);
                 instrument_state.data.process(event);
                 applied
+            }
+            AccountEventKind::OrderAmended(response) => {
+                let instrument_state = self
+                    .instruments
+                    .instrument_index_mut(&response.key.instrument);
+
+                instrument_state.update_from_amend_response(response);
+                instrument_state.data.process(event);
+                FillsApplied::default()
             }
             AccountEventKind::OrderCancelled(response) => {
                 let instrument_state = self
@@ -589,7 +666,8 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
                 let instrument_state = self.instruments.instrument_index_mut(&trade.instrument);
                 if let Some(conversion) = &conversion {
-                    conversion.log();
+                    // Before this fill is counted, so its fee takes the WARN if it is the first.
+                    conversion.log(instrument_state.tear_sheet.fills_fee_unconverted == 0);
                     if conversion.outcome.fees_quote().is_none() {
                         instrument_state.tear_sheet.record_fill_fee_unconverted();
                     }
@@ -720,6 +798,8 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                 }
                 FillsApplied::default()
             }
+            // Changes no state. That includes `OrderDeadline`: the engine acts on it after the
+            // update, in `Engine::process`, because only the engine sends the cancel.
             _ => FillsApplied::default(),
         };
 

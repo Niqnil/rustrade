@@ -5,21 +5,22 @@
 //! # ⚠️ Licensing — the data is NOT redistributable
 //!
 //! This example's **code** is MIT-licensed like the rest of this repository. **The data it
-//! retrieves is not.** London Strategic Edge permits use for your own research, trading and model
-//! training — including commercially — but **prohibits redistributing, reselling, or otherwise
-//! making the data available to third parties**, in bulk or through any competing feed, download
-//! service or interface. Terms: <https://londonstrategicedge.com/terms>
+//! retrieves is not.** London Strategic Edge's licence allows an account's data for its holder's
+//! own personal use: their own research, trading and model training, and sharing charts and
+//! results they produce. Supplying, showing, publishing or otherwise making the data available to
+//! anyone else, in any form, or running a product or service on it, needs the provider's licence,
+//! and so does use by or for an organisation.
+//!
+//! - Licence: <https://londonstrategicedge.com/licence>
+//! - Terms: <https://londonstrategicedge.com/terms>
 //!
 //! In practice: do not commit what this consumes to a public repository, do not publish it as
 //! fixtures or an example dataset, and do not re-serve it.
 //!
 //! # Running
 //!
-//! Requires a free API key (no account, no card) from <https://londonstrategicedge.com/data>, in
-//! `LSE_API_KEY`:
-//!
 //! ```bash
-//! export LSE_API_KEY=...
+//! export LSE_API_KEY=...   # a free key comes with a free account
 //! cargo run --example engine_sync_with_lse_market_data_and_mock_execution --features lse
 //! ```
 //!
@@ -67,18 +68,16 @@
 //!
 //! # ⚠️ The tick is a QUOTE, not a print
 //!
-//! The provider publishes one data frame, and its `price` equals its `bid` on every sample taken —
-//! 3,966 of 3,966 ticks across every dataset family. This example subscribes to **both** kinds the
+//! The provider publishes one data frame, and its `price` equals its `bid` on every sample taken.
+//! This example subscribes to **both** kinds the
 //! frame serves, so `DefaultInstrumentMarketData` prices from the top-of-book mid and also records
 //! a last-traded price; the trade-shaped events are bid-side quotes, not evidence that a
 //! transaction occurred. Both book levels carry a **zero size** — the feed publishes prices only —
 //! which prices correctly because the volume-weighted mid falls back to the plain mid, but must not
 //! be read as available quantity. See the `rustrade_data::exchange::lse` module documentation.
 //!
-//! Resumption across a reconnect is available and deliberately **not** enabled here: a resumed
-//! subscription is served its whole historical window before a single live tick, and one hour of a
-//! busy crypto symbol replays over a hundred thousand ticks. A live engine wants to be current, so
-//! it takes the gap. See `LseSubscriber::with_resume` for the other choice.
+//! A reconnect resumes live: the provider replays nothing, so ticks sent while disconnected are
+//! not recovered. A live engine marks to the next tick.
 
 use futures::Stream;
 use rust_decimal::Decimal;
@@ -205,7 +204,7 @@ async fn init_lse_market_stream(
 ) -> Result<impl Stream<Item = MarketStreamEvent<InstrumentIndex, DataKind>> + use<>, DataError> {
     // The subscriber holds the credential and performs the authenticating handshake. It is cloned
     // into each stream, and again into every reconnect attempt, and every clone shares its one
-    // connection -- the provider allows a key only one.
+    // connection to each socket -- the provider allows a key only one per socket.
     let subscriber = LseSubscriber::from_env()
         .expect("set LSE_API_KEY - get a free key at https://londonstrategicedge.com/data");
 
@@ -244,9 +243,9 @@ async fn init_lse_market_stream(
         })
         .collect::<Vec<_>>();
 
-    // Both kinds share the key's one connection and its subscription cap, and a symbol subscribed as
-    // both costs one slot. Both decode the same tick frame — the kind decides what it becomes, not
-    // what is asked for on the wire.
+    // Both kinds share the socket's one connection and its subscription cap, and a symbol
+    // subscribed as both costs one slot. Both decode the same tick frame — the kind decides what it
+    // becomes, not what is asked for on the wire.
     let streams: Streams<MarketStreamResult<InstrumentIndex, DataKind>> = Streams::builder_multi()
         .add(Streams::<PublicTrades>::builder().subscribe(subscriber.clone(), trades))
         .add(Streams::<OrderBooksL1>::builder().subscribe(subscriber, quotes))

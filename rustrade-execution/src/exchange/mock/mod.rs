@@ -30,7 +30,11 @@ pub mod orders;
 pub mod request;
 pub mod venue;
 
-pub use venue::{CancelOutcome, OpenOutcome, SimulatedVenue, VenueInstrumentMarket, VenueOutcome};
+pub use venue::{
+    AmendOutcome, CancelOutcome, CorporateActionOutcome, CorporateActionRefusal,
+    CorporateActionResponse, ExternalChange, OpenOutcome, SimulatedVenue, VenueInstrumentMarket,
+    VenueOutcome,
+};
 
 /// The clock a [`market-driven`](MockExchange::new_market_driven) [`MockExchange`] stamps
 /// everything with.
@@ -112,6 +116,9 @@ impl MockExchange {
     ///
     /// Each request is booked when it is received, at its own `time_request` plus half of
     /// `latency_ms`, and its output is emitted `latency_ms` of real time later.
+    ///
+    /// # Panics
+    /// If [`SimulatedVenue::try_new`] would refuse the configuration.
     pub fn new(
         config: MockExecutionConfig,
         request_rx: mpsc::UnboundedReceiver<MockExchangeRequest>,
@@ -378,8 +385,16 @@ impl MockExchange {
     /// already sees it.
     fn book(&mut self, kind: MockExchangeRequestKind, emit: &Emit) {
         match kind {
-            MockExchangeRequestKind::FetchAccountSnapshot { response_tx } => {
-                emit.respond(Vec::new(), response_tx, self.venue.account_snapshot());
+            MockExchangeRequestKind::FetchAccountSnapshot {
+                assets,
+                instruments,
+                response_tx,
+            } => {
+                emit.respond(
+                    Vec::new(),
+                    response_tx,
+                    self.venue.account_snapshot(&assets, &instruments),
+                );
             }
             MockExchangeRequestKind::FetchBalances {
                 response_tx,
@@ -414,14 +429,28 @@ impl MockExchange {
                     self.venue.borrow_capacity(&instrument, side),
                 );
             }
+            MockExchangeRequestKind::InstructExercise {
+                response_tx,
+                instrument,
+                instruction,
+            } => {
+                emit.respond(
+                    Vec::new(),
+                    response_tx,
+                    self.venue.instruct_exercise(&instrument, instruction),
+                );
+            }
             MockExchangeRequestKind::FetchTrades {
                 response_tx,
                 start,
                 end,
+                instruments,
             } => {
-                let mut trades = self.venue.trades(start);
-                trades.retain(|trade| trade.time_exchange <= end);
-                emit.respond(Vec::new(), response_tx, trades);
+                emit.respond(
+                    Vec::new(),
+                    response_tx,
+                    self.venue.trades_between(start, end, &instruments),
+                );
             }
             MockExchangeRequestKind::Checkpoint { response_tx } => {
                 let checkpoint = self.venue.checkpoint();
@@ -439,6 +468,37 @@ impl MockExchange {
                 // The venue releases what the cancelled order held before returning, so the
                 // restatement it owes precedes the response, exactly as an open's does.
                 let outcome = self.venue.cancel_order(request);
+                emit.respond(outcome.events, response_tx, outcome.response);
+            }
+            MockExchangeRequestKind::AmendOrder {
+                response_tx,
+                request,
+            } => {
+                // As a cancel's: what the amend moved is restated before its answer.
+                let outcome = self.venue.amend_order(request);
+                emit.respond(outcome.events, response_tx, outcome.response);
+            }
+            MockExchangeRequestKind::ModifyExternally {
+                response_tx,
+                cid,
+                change,
+            } => match self.venue.modify_externally(&cid, change) {
+                Ok(events) => emit.respond(events, response_tx, Ok(())),
+                Err(error) => emit.respond(Vec::new(), response_tx, Err(error)),
+            },
+            MockExchangeRequestKind::CorporateAction {
+                response_tx,
+                id,
+                instrument,
+                kind,
+                policy,
+            } => {
+                // At the instant the request is booked, which the caller times as the action's
+                // effective instant: a time of its own could move the venue's clock past it.
+                let now = self.venue.time_exchange();
+                let outcome =
+                    self.venue
+                        .apply_corporate_action(&id, &instrument, &kind, policy, now);
                 emit.respond(outcome.events, response_tx, outcome.response);
             }
             MockExchangeRequestKind::OpenOrder {
@@ -673,11 +733,12 @@ struct PendingEmission {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 pub(crate) mod fixtures {
+    use crate::order::report::OrderReport;
     use crate::{
         InstrumentAccountSnapshot, UnindexedAccountSnapshot,
         balance::{AssetBalance, Balance},
         client::mock::MockExecutionConfig,
-        fee::{FeeModelConfig, SpotFeeAsset},
+        fee::FeeModelConfig,
         fill::SimFillConfig,
         market::MarketSnapshot,
         order::{
@@ -753,18 +814,10 @@ pub(crate) mod fixtures {
                 balances,
                 instruments: vec![],
             },
-            0, // latency_ms
-            fee_model,
-            fill_model,
-            SpotFeeAsset::default(),
-            crate::slippage::SlippageConfig::default(),
-            crate::fill::MarketOrderTiming::default(),
-            crate::fill::StaleMarketPolicy::default(),
-            None,
-            None,
-            Default::default(),
-            Default::default(),
+            0,
         )
+        .with_fee_model(fee_model)
+        .with_fill_model(fill_model)
     }
 
     /// A spot config whose account already holds one open order, as `initial_state` seeds it.
@@ -785,23 +838,13 @@ pub(crate) mod fixtures {
                 balances: vec![funded(base(), d(btc)), funded(quote(), d(usdt))],
                 instruments: vec![InstrumentAccountSnapshot {
                     instrument: instrument_name(),
-                    orders: vec![order],
+                    orders: vec![OrderReport::state_only(order)],
                     orders_complete: true,
                     position: PositionReport::Unreported,
                     isolated: None,
                 }],
             },
-            0, // latency_ms
-            FeeModelConfig::default(),
-            SimFillConfig::default(),
-            SpotFeeAsset::default(),
-            crate::slippage::SlippageConfig::default(),
-            crate::fill::MarketOrderTiming::default(),
-            crate::fill::StaleMarketPolicy::default(),
-            None,
-            None,
-            Default::default(),
-            Default::default(),
+            0,
         )
     }
 
@@ -1003,6 +1046,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::{fixtures::*, *};
     use crate::market::MarketSnapshot;
+    use crate::order::amend::AmendSupport;
     use crate::{
         AccountEventKind,
         fee::FeeModelConfig,
@@ -1107,10 +1151,8 @@ mod tests {
     async fn the_driver_fills_at_the_configured_slippage() {
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (event_tx, mut events) = broadcast::channel(16);
-        let config = MockExecutionConfig {
-            slippage: crate::slippage::SlippageConfig::fixed(d("0.01")).unwrap(),
-            ..spot_config("100", "10000000", FeeModelConfig::default())
-        };
+        let config = spot_config("100", "10000000", FeeModelConfig::default())
+            .with_slippage(crate::slippage::SlippageConfig::fixed(d("0.01")).unwrap());
         let exchange = MockExchange::new(config, request_rx, event_tx, spot_instruments());
         let driver = tokio::spawn(exchange.run());
 
@@ -1181,6 +1223,8 @@ mod tests {
         request_tx
             .send(MockExchangeRequest::fetch_account_snapshot(
                 expiry + chrono::TimeDelta::seconds(1),
+                Vec::new(),
+                Vec::new(),
                 snapshot_tx,
             ))
             .unwrap();
@@ -1243,6 +1287,128 @@ mod tests {
         driver.await.unwrap();
     }
 
+    /// The assets and instruments a snapshot request names reach the venue, which reports only
+    /// their balances and entries: here the spot instrument, listed though it has no order.
+    #[tokio::test]
+    async fn a_snapshot_request_reports_only_the_assets_and_instruments_it_names() {
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let (event_tx, _events) = broadcast::channel(16);
+        let exchange = MockExchange::new(
+            spot_config("100", "10000", FeeModelConfig::default()),
+            request_rx,
+            event_tx,
+            spot_instruments(),
+        );
+        let driver = tokio::spawn(exchange.run());
+
+        let (response_tx, response_rx) = oneshot::channel();
+        request_tx
+            .send(MockExchangeRequest::fetch_account_snapshot(
+                Utc::now(),
+                vec![quote()],
+                vec![instrument_name()],
+                response_tx,
+            ))
+            .unwrap();
+        let snapshot = response_rx
+            .await
+            .expect("a snapshot must be answered")
+            .unwrap();
+
+        let assets = snapshot
+            .balances
+            .iter()
+            .map(|balance| balance.asset.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(assets, [quote()]);
+        let instruments = snapshot
+            .instruments
+            .iter()
+            .map(|entry| entry.instrument.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(instruments, [instrument_name()]);
+
+        drop(request_tx);
+        driver.await.unwrap();
+    }
+
+    /// The instruments an open-order or trade request names reach the venue, which refuses one
+    /// it does not trade and reads the others: here the spot instrument's one fill.
+    #[tokio::test]
+    async fn an_open_order_or_trade_request_passes_its_instruments_to_the_venue() {
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let (event_tx, _events) = broadcast::channel(16);
+        let exchange = MockExchange::new(
+            spot_config("100", "10000", FeeModelConfig::default()),
+            request_rx,
+            event_tx,
+            spot_instruments(),
+        );
+        let driver = tokio::spawn(exchange.run());
+
+        let (open_tx, open_rx) = oneshot::channel();
+        request_tx
+            .send(MockExchangeRequest::open_order(
+                Utc::now(),
+                open_tx,
+                buy_request("0.01", market_prices("50000")),
+            ))
+            .unwrap();
+        open_rx.await.unwrap();
+
+        let orders_open = |instruments: Vec<InstrumentNameExchange>| {
+            let (orders_tx, orders_rx) = oneshot::channel();
+            request_tx
+                .send(MockExchangeRequest::fetch_orders_open(
+                    Utc::now(),
+                    instruments,
+                    orders_tx,
+                ))
+                .unwrap();
+            orders_rx
+        };
+        let trades = |instruments: Vec<InstrumentNameExchange>| {
+            let (trades_tx, trades_rx) = oneshot::channel();
+            request_tx
+                .send(MockExchangeRequest::fetch_trades(
+                    Utc::now(),
+                    trades_tx,
+                    Utc::now() - TimeDelta::hours(1),
+                    Utc::now() + TimeDelta::hours(1),
+                    instruments,
+                ))
+                .unwrap();
+            trades_rx
+        };
+
+        let unknown = InstrumentNameExchange::new("ETHUSDT");
+        let refused = |read: Result<(), crate::error::UnindexedApiError>| matches!(read, Err(crate::error::ApiError::InstrumentInvalid(name, _)) if name == unknown);
+        let unknown_orders: Result<Vec<_>, _> = orders_open(vec![unknown.clone()]).await.unwrap();
+        assert!(refused(unknown_orders.map(drop)));
+        let unknown_trades: Result<Vec<_>, _> = trades(vec![unknown.clone()]).await.unwrap();
+        assert!(refused(unknown_trades.map(drop)));
+
+        assert!(
+            orders_open(vec![instrument_name()])
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty(),
+            "the market order filled whole"
+        );
+        let fills = trades(vec![instrument_name()]).await.unwrap().unwrap();
+        assert_eq!(
+            fills
+                .iter()
+                .map(|trade| trade.instrument.clone())
+                .collect::<Vec<_>>(),
+            [instrument_name()]
+        );
+
+        drop(request_tx);
+        driver.await.unwrap();
+    }
+
     /// The mock client's order-state lookup reaches the venue's ledger and back: an order that
     /// filled is reported, and one the venue never held is omitted.
     #[tokio::test]
@@ -1279,6 +1445,7 @@ mod tests {
             clock: Utc::now,
             request_tx: request_tx.clone(),
             event_rx,
+            amend_support: AmendSupport::NONE,
         };
         let unknown = OrderKey {
             cid: ClientOrderId::new("never-opened"),
@@ -1318,6 +1485,7 @@ mod tests {
             clock: Utc::now,
             request_tx,
             event_rx,
+            amend_support: AmendSupport::NONE,
         };
         let capacity = client.fetch_borrow_capacity(&instrument_name(), side).await;
 
@@ -1331,12 +1499,9 @@ mod tests {
     async fn a_borrow_capacity_query_is_answered_by_the_venue() {
         use crate::margin::{MarginEffect, SpotMarginConfig};
 
-        let config = crate::client::mock::MockExecutionConfig {
-            spot_margin: Some(
-                SpotMarginConfig::new(quote(), Decimal::from(3), MarginEffect::Borrow).unwrap(),
-            ),
-            ..spot_config("0", "10000", FeeModelConfig::default())
-        };
+        let config = spot_config("0", "10000", FeeModelConfig::default()).with_spot_margin(
+            SpotMarginConfig::new(quote(), Decimal::from(3), MarginEffect::Borrow).unwrap(),
+        );
 
         let capacity = borrow_capacity_from(config, Side::Buy)
             .await
@@ -1368,6 +1533,120 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// The mock client's exercise instruction reaches the venue and comes back with its answer:
+    /// the ack for a held long, an exercise refusal for an option held flat, and the refusal of an
+    /// instrument that is not an option, each as the venue gave it.
+    #[tokio::test]
+    async fn an_exercise_instruction_is_answered_by_the_venue() {
+        use crate::{
+            client::{OptionExerciseClient, mock::MockExecution},
+            error::{ApiError, ClientError, ExerciseRefusal},
+            exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity},
+            expiry::LongOptionExpiry,
+        };
+        use rustrade_instrument::{
+            Underlying,
+            instrument::{
+                kind::{
+                    InstrumentKind,
+                    option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+                },
+                name::InstrumentNameInternal,
+                quote::InstrumentQuoteAsset,
+            },
+        };
+
+        // A call on the base asset, listed beside the spot pair. The venue prices requests, so it
+        // lapses its longs: it could never price the underlying to exercise one.
+        let option = |name: &str| Instrument {
+            exchange: EXCHANGE,
+            name_internal: InstrumentNameInternal::new(name.to_lowercase()),
+            name_exchange: InstrumentNameExchange::new(name),
+            underlying: Underlying {
+                base: base(),
+                quote: quote(),
+            },
+            quote: InstrumentQuoteAsset::UnderlyingQuote,
+            kind: InstrumentKind::Option(OptionContract {
+                contract_size: d("1"),
+                settlement_asset: quote(),
+                kind: OptionKind::Call,
+                exercise: OptionExercise::American,
+                settlement: OptionSettlement::Physical,
+                expiry: DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap(),
+                strike: d("50000"),
+            }),
+            spec: None,
+            data_venue: None,
+        };
+        let (held, flat) = (
+            InstrumentNameExchange::new("BTC-C50000"),
+            InstrumentNameExchange::new("BTC-C60000"),
+        );
+        let mut instruments = spot_instruments();
+        for name in [&held, &flat] {
+            instruments.insert(name.clone(), option(name.name()));
+        }
+        let mut config = spot_config("0", "10000", FeeModelConfig::default());
+        config.long_option_expiry = LongOptionExpiry::Lapse;
+
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = broadcast::channel(16);
+        let exchange = MockExchange::new(config, request_rx, event_tx, instruments);
+        let driver = tokio::spawn(exchange.run());
+        let client = MockExecution {
+            mocked_exchange: EXCHANGE,
+            clock: Utc::now,
+            request_tx,
+            event_rx,
+            amend_support: AmendSupport::NONE,
+        };
+        let lapse = ExerciseInstruction::Lapse {
+            contracts: ExerciseQuantity::WholePosition,
+        };
+        let (response_tx, response_rx) = oneshot::channel();
+        client
+            .request_tx
+            .send(MockExchangeRequest::open_order(
+                Utc::now(),
+                response_tx,
+                request(held.clone(), Side::Buy, "1", market_prices("100")),
+            ))
+            .unwrap();
+        let _ = response_rx.await.expect("the buy is answered");
+
+        assert_eq!(
+            client.instruct_exercise(&held, lapse).await,
+            Ok(ExerciseAck::new(lapse))
+        );
+        assert!(
+            matches!(
+                client.instruct_exercise(&flat, lapse).await,
+                Err(ClientError::Api(ApiError::ExerciseRefused(
+                    ExerciseRefusal::NoPosition
+                )))
+            ),
+            "an option held flat is refused"
+        );
+        let error = client
+            .instruct_exercise(&instrument_name(), lapse)
+            .await
+            .expect_err("BTCUSDT is not an option");
+
+        assert!(
+            matches!(
+                &error,
+                crate::error::ClientError::Api(crate::error::ApiError::InstrumentInvalid(
+                    instrument,
+                    _,
+                )) if *instrument == instrument_name()
+            ),
+            "{error:?}"
+        );
+        drop(client);
+        driver.await.unwrap();
     }
 
     /// A request-priced driver answers a fetch after the output booked before it, so a balance
@@ -1695,14 +1974,14 @@ mod tests {
             let event = paper.next_event().await;
             if let AccountEventKind::OrderSnapshot(order) = event.kind
                 && matches!(
-                    order.0.state,
+                    order.0.order.state,
                     OrderState::Inactive(InactiveOrderState::Expired(_))
                 )
             {
                 break order.0;
             }
         };
-        let OrderState::Inactive(InactiveOrderState::Expired(expired)) = expired.state else {
+        let OrderState::Inactive(InactiveOrderState::Expired(expired)) = expired.order.state else {
             unreachable!("matched above")
         };
         assert_eq!(expired.time_exchange, expiry, "retired at its own deadline");
@@ -1809,10 +2088,14 @@ mod tests {
         let (trades_tx, trades_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::fetch_trades(
-                made, trades_tx, made, booked,
+                made,
+                trades_tx,
+                made,
+                booked,
+                Vec::new(),
             ))
             .unwrap();
-        let trades = trades_rx.await.expect("the fetch is answered");
+        let trades = trades_rx.await.expect("the fetch is answered").unwrap();
         assert_eq!(
             trades
                 .iter()
@@ -1896,6 +2179,243 @@ mod tests {
         paper.stop().await;
     }
 
+    /// A client of a market-driven driver declares the amends its venue's config allows, and an
+    /// amend it sends is booked a half latency later and answered a whole one later, after the
+    /// balance it restated.
+    #[tokio::test(start_paused = true)]
+    async fn a_paper_venue_amends_a_resting_order_its_client_sends() {
+        use crate::{
+            client::{ExecutionClient, mock::MockExecution},
+            order::{
+                OrderKey,
+                amend::{AmendPatch, AmendTarget, RequestAmend},
+                state::ActiveOrderState,
+            },
+        };
+
+        let mut config = spot_config("0", "100000", FeeModelConfig::default());
+        config.latency_ms = 100;
+        let support = config.amend.support();
+        let mut paper = Paper::start(config);
+        paper.observe(priced("50000"));
+        let rest = limit_request("rest", Side::Buy, "1", "49000", gtc());
+        let resting = paper.open(rest.clone()).await;
+        let OrderState::Active(ActiveOrderState::Open(open)) = resting.state else {
+            panic!("a limit below the market rests: {resting:?}");
+        };
+        let rested = paper.next_event().await;
+        assert!(matches!(rested.kind, AccountEventKind::BalanceSnapshot(_)));
+
+        let client = MockExecution {
+            mocked_exchange: EXCHANGE,
+            clock: Utc::now,
+            request_tx: paper.request_tx.clone(),
+            event_rx: paper.events.resubscribe(),
+            amend_support: support,
+        };
+        assert_eq!(client.amend_support(), support);
+        let instrument = instrument_name();
+        let request = OrderEvent {
+            key: OrderKey {
+                exchange: rest.key.exchange,
+                instrument: &instrument,
+                strategy: rest.key.strategy.clone(),
+                cid: rest.key.cid.clone(),
+            },
+            state: RequestAmend::new(
+                open.id.clone(),
+                AmendPatch::default().with_price(d("48000")),
+                AmendTarget {
+                    side: Side::Buy,
+                    price: Some(d("49000")),
+                    quantity: d("1"),
+                    kind: crate::order::OrderKind::Limit,
+                    time_in_force: gtc(),
+                    reduce_only: None,
+                },
+                Decimal::ZERO,
+            ),
+        };
+
+        let sent = tokio::time::Instant::now();
+        let answer = client.amend_order(request).await;
+
+        assert_eq!(sent.elapsed(), std::time::Duration::from_millis(100));
+        let amended = answer.state.expect("the amend is made");
+        assert_eq!(amended.price, Some(d("48000")));
+        assert_eq!(amended.open.id, open.id);
+        assert_eq!(answer.key, rest.key);
+        let AccountEventKind::BalanceSnapshot(restated) = paper.next_event().await.kind else {
+            panic!("the amend restates the hold it moved");
+        };
+        assert_eq!(restated.0.balance.free, d("52000"));
+
+        drop(client);
+        paper.stop().await;
+    }
+
+    /// A resting order changed from outside any client is reported only on the account stream:
+    /// the restated hold, then the order as it now rests, stating every term. The hook's own
+    /// answer comes after them.
+    #[tokio::test(start_paused = true)]
+    async fn a_paper_venue_reports_an_external_modification_on_its_stream() {
+        use crate::order::{amend::AmendPatch, report::ReportedTerms};
+
+        let mut paper = Paper::start(spot_config("0", "100000", FeeModelConfig::default()));
+        paper.observe(priced("50000"));
+        let rest = limit_request("rest", Side::Buy, "1", "49000", gtc());
+        let _ = paper.open(rest.clone()).await;
+        assert!(matches!(
+            paper.next_event().await.kind,
+            AccountEventKind::BalanceSnapshot(_)
+        ));
+
+        let (response_tx, response_rx) = oneshot::channel();
+        paper
+            .request_tx
+            .send(MockExchangeRequest::modify_externally(
+                Utc::now(),
+                response_tx,
+                rest.key.cid.clone(),
+                AmendPatch::default().with_price(d("48000")),
+            ))
+            .unwrap();
+
+        assert!(matches!(
+            paper.next_event().await.kind,
+            AccountEventKind::BalanceSnapshot(_)
+        ));
+        let AccountEventKind::OrderSnapshot(report) = paper.next_event().await.kind else {
+            panic!("the order is reported as it now rests");
+        };
+        assert_eq!(report.0.order.key, rest.key);
+        assert_eq!(report.0.order.price, Some(d("48000")));
+        assert_eq!(report.0.reported, ReportedTerms::ALL);
+        assert_eq!(response_rx.await.expect("the hook is answered"), Ok(()));
+        paper.stop().await;
+    }
+
+    /// A split sent to a paper venue cancels its resting order on the split instrument, reported
+    /// on the account stream ahead of the answer, and leaves a market order on it unpriced until
+    /// the instrument is observed again. A second send under the same id changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_paper_venue_applies_a_split_it_is_sent() {
+        use crate::{
+            client::mock::request_corporate_action,
+            order::state::{InactiveOrderState, OrderState},
+        };
+        use rustrade_instrument::corporate_action::{
+            CorporateActionKind, SplitRatio, SplitRoundingPolicy,
+        };
+
+        let mut paper = Paper::start(spot_config("0", "100000", FeeModelConfig::default()));
+        paper.observe(priced("50000"));
+        let rest = limit_request("rest", Side::Buy, "1", "49000", gtc());
+        let _ = paper.open(rest.clone()).await;
+        assert!(matches!(
+            paper.next_event().await.kind,
+            AccountEventKind::BalanceSnapshot(_)
+        ));
+        async fn send(
+            request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
+        ) -> Result<CorporateActionResponse, crate::error::UnindexedClientError> {
+            let split = CorporateActionKind::StockSplit {
+                ratio: SplitRatio::new(d("2")).unwrap(),
+            };
+            request_corporate_action(
+                request_tx,
+                EXCHANGE,
+                Utc::now(),
+                "split-1".into(),
+                instrument_name(),
+                split,
+                SplitRoundingPolicy::Fractional,
+            )
+            .await
+        }
+
+        let answer = send(&paper.request_tx).await;
+
+        let AccountEventKind::BalanceSnapshot(released) = paper.next_event().await.kind else {
+            panic!("the cancel releases the hold first");
+        };
+        assert_eq!(released.0.balance.free, d("100000"));
+        let AccountEventKind::OrderSnapshot(report) = paper.next_event().await.kind else {
+            panic!("the order is reported cancelled");
+        };
+        assert_eq!(report.0.order.key, rest.key);
+        assert!(matches!(
+            report.0.order.state,
+            OrderState::Inactive(InactiveOrderState::Cancelled(_))
+        ));
+        assert_eq!(answer.unwrap(), CorporateActionResponse::Applied);
+        assert_eq!(
+            send(&paper.request_tx).await.unwrap(),
+            CorporateActionResponse::AlreadyApplied
+        );
+        paper.stop().await;
+    }
+
+    /// A client whose venue has stopped answers an amend as a lost connection, which its manager
+    /// settles by looking the order up.
+    #[tokio::test]
+    async fn an_amend_to_a_stopped_venue_is_answered_as_offline() {
+        use crate::{
+            client::{ExecutionClient, mock::MockExecution},
+            error::ConnectivityError,
+            order::{
+                OrderKey, OrderKind,
+                amend::{AmendPatch, AmendTarget, RequestAmend},
+                id::{StrategyId, VenueOrderId},
+            },
+        };
+
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = broadcast::channel(1);
+        drop(request_rx);
+        let client = MockExecution {
+            mocked_exchange: EXCHANGE,
+            clock: Utc::now,
+            request_tx,
+            event_rx,
+            amend_support: crate::client::mock::AmendConfig::FULL.support(),
+        };
+        let instrument = instrument_name();
+        let key = OrderKey {
+            exchange: EXCHANGE,
+            instrument: &instrument,
+            strategy: StrategyId::new("test"),
+            cid: ClientOrderId::new("rest"),
+        };
+
+        let answer = client
+            .amend_order(OrderEvent {
+                key: key.clone(),
+                state: RequestAmend::new(
+                    VenueOrderId::ClientAssigned,
+                    AmendPatch::default().with_quantity(d("2")),
+                    AmendTarget {
+                        side: Side::Buy,
+                        price: Some(d("49000")),
+                        quantity: d("1"),
+                        kind: OrderKind::Limit,
+                        time_in_force: gtc(),
+                        reduce_only: None,
+                    },
+                    Decimal::ZERO,
+                ),
+            })
+            .await;
+
+        assert_eq!(answer.key, key.into_owned_instrument());
+        assert!(matches!(
+            answer.state,
+            Err(crate::error::OrderError::Connectivity(
+                ConnectivityError::ExchangeOffline(EXCHANGE)
+            ))
+        ));
+    }
+
     /// A deadline further out than a tokio timer can wait is retired at its own instant, not early.
     #[tokio::test(start_paused = true)]
     async fn a_paper_deadline_beyond_the_longest_sleep_is_retired_on_time() {
@@ -1922,7 +2442,8 @@ mod tests {
                 .await
                 .expect("the account channel is open");
             if let AccountEventKind::OrderSnapshot(order) = event.kind
-                && let OrderState::Inactive(InactiveOrderState::Expired(expired)) = order.0.state
+                && let OrderState::Inactive(InactiveOrderState::Expired(expired)) =
+                    order.0.order.state
             {
                 break expired;
             }

@@ -39,7 +39,8 @@
 //! named from the pair's tokens (`"@107"` is `HYPE-USDC-SPOT`, `"@207"` is `HYPE-USDT0-SPOT`).
 //!
 //! A spot coin missing from `spotMeta`, such as a pair listed after the client was created, makes
-//! it read `spotMeta` again, at most once every ten seconds, each read abandoned after five. A coin still missing after that is:
+//! it read `spotMeta` again, at most once every ten seconds, each read abandoned after five. A
+//! coin still missing after that is:
 //! - an error from [`ExecutionClient::account_snapshot`], [`ExecutionClient::fetch_open_orders`]
 //!   and [`ExecutionClient::fetch_trades`], whose lists would otherwise be short with nothing to
 //!   say so. This holds whichever instruments were asked for: the coin's instrument is unknown,
@@ -51,15 +52,18 @@
 //! Since every report names a pair from its tokens as Hyperliquid spells them, an order's
 //! instrument must spell them the same way: `kPEPE-USDC-SPOT`, not `KPEPE-USDC-SPOT`.
 //! [`ExecutionClient::open_order`] refuses an order under another spelling unsent, with
-//! [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) naming the one to
-//! use. An order is then reported under the name it was placed under, and the reads that take
-//! `instruments`, which match names exactly, find it. The perpetuals client matches names
-//! exactly too.
+//! [`ApiError::InstrumentInvalid`] naming the one to use. An order is then reported under the name
+//! it was placed under, and the reads that take `instruments`, which match names exactly, find it.
 //!
-//! Neither the reads nor `cancel_order` check the spelling. An `instruments` filter naming a pair
-//! in another spelling, or no listed pair, matches nothing, so the read returns nothing for it
-//! without an error. [`ExecutionClient::cancel_order`] sends the coin as the instrument spells it, so a
-//! cancel under another spelling fails in the SDK.
+//! Those reads, [`ExecutionClient::account_snapshot`], [`ExecutionClient::fetch_open_orders`] and
+//! [`ExecutionClient::fetch_trades`], refuse an instrument the same way before reading anything,
+//! as the perpetuals client does: under another spelling, or naming no listed pair, it would
+//! match nothing, and a snapshot would list it with no open orders, complete, without having
+//! looked. A pair the client holds no record of makes it read `spotMeta` again as above; when
+//! that read fails, the call fails with its error, since the pair may have been listed since.
+//!
+//! [`ExecutionClient::cancel_order`] does not check the spelling: it sends the coin as the
+//! instrument spells it, so a cancel under another spelling fails in the SDK.
 //!
 //! Orders are placed through the SDK's `ExchangeClient`, which reads `spotMeta` once, when it is
 //! created, and is never refreshed. So a pair listed after the client was created can be reported
@@ -70,7 +74,13 @@
 //! See [`super`] module documentation for conditional order support details.
 //! The same constraints apply to spot:
 //! - Supported: `Stop`, `StopLimit`, `TakeProfit`, `TakeProfitLimit`
-//! - Unsupported: `TrailingStop`, `TrailingStopLimit`, `Market`
+//! - Unsupported: `TrailingStop`, `TrailingStopLimit`, `TrailingStopFixedLimit`, `Market`
+//!
+//! # Time in force
+//!
+//! As for perpetuals ([`HyperliquidSpotClient::TIME_IN_FORCE`]): see the [`super`] module
+//! documentation's [Time in force](super#time-in-force) for what each order kind takes. Any other
+//! is refused unsent with [`OrderError::UnsupportedTimeInForce`].
 //!
 //! # Client order ids
 //!
@@ -78,14 +88,16 @@
 //! [`ClientOrderId::uuid()`](crate::order::id::ClientOrderId::uuid) form. See the
 //! [`super`] module documentation for why.
 
+use super::carried::{CarriedFills, carry_into_open};
 use super::common::{
-    CLOID_REQUIRED, CancelOnDropStream, InstrumentFilter, OpenOrder, OpenOrderListing, UserFill,
-    cancel_outcome, cid_to_cloid, cloid_to_cid, instrument_to_spot_coin, map_tif,
-    millis_to_datetime, open_order_to_order, open_orders, parse_decimal, parse_side, span_millis,
-    spot_balances, spot_base_quote, spot_pair_to_instrument, user_fills_by_time,
+    CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter, OpenOrder,
+    OpenOrderListing, UserFill, cancel_outcome, cid_to_cloid, classify_order, cloid_to_cid,
+    instrument_to_spot_coin, millis_to_datetime, open_order_to_order, open_orders, parse_decimal,
+    parse_side, placement_state, span_millis, spot_balances, spot_base_quote,
+    spot_pair_to_instrument, user_fills_by_time,
 };
 use super::config::HyperliquidConfig;
-use super::error::{map_order_error, map_sdk_error, order_outcome_unanswered, order_rejection};
+use super::error::{map_order_error, map_sdk_error};
 use super::order_recovery::{
     ReconnectWatch, fetch_order_record, listed_cids, lookup_of, remember_open, remember_snapshot,
     send_fills, send_observed, spawn_order_checks, status_from_record, unreadable_record,
@@ -99,18 +111,18 @@ use crate::client::order_recovery::{
 use crate::{
     AccountEvent, AccountEventKind, AccountSnapshot, UnindexedAccountEvent,
     UnindexedAccountSnapshot,
-    balance::AssetBalance,
+    balance::{AssetBalance, is_requested},
     client::{ExecutionClient, OrderStatusClient, VenueOrderStatus},
     emit_stream_terminated,
     error::{
-        ConnectivityError, OrderError, StreamTerminationReason, UnindexedClientError,
-        UnindexedOrderError,
+        ApiError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
+        UnindexedApiError, UnindexedClientError, UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderKey, OrderKind, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
-        state::{Filled, Open, OrderState, UnindexedOrderState},
+        state::{Open, OrderState, UnindexedOrderState},
     },
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
@@ -152,9 +164,25 @@ pub struct HyperliquidSpotClient {
     /// The orders seen live and not yet seen end, which a reconnect asks about. Shared by every
     /// clone and every account stream, since an order placed through one ends on any of them.
     known_live: SharedKnownLiveOrders,
+    /// What each order a modify replaced had filled, carried into the order replacing it. Shared
+    /// by every clone, every account stream, which learns it, and every lookup, which adds it.
+    carried: CarriedFills,
 }
 
 impl HyperliquidSpotClient {
+    /// The time in force this client takes: `GoodUntilCancelled` on every order kind it takes,
+    /// `post_only` only on a limit order (sent as `Alo`), and `ImmediateOrCancel` only on a limit,
+    /// stop or take-profit order. It refuses any other with
+    /// [`OrderError::UnsupportedTimeInForce`] before sending the order. See [Time in
+    /// force](crate::client::hyperliquid#time-in-force).
+    ///
+    /// A simulated venue standing in for Hyperliquid can take this set as its rule for `Spot`
+    /// instruments, through [`TimeInForceRules`](crate::client::mock::TimeInForceRules). That rule
+    /// is per instrument kind, so the simulated venue still takes `post_only` on a trigger order,
+    /// and `ImmediateOrCancel` on a stop-limit or take-profit-limit order, which this client
+    /// refuses.
+    pub const TIME_IN_FORCE: &'static [TimeInForceKind] = HYPERLIQUID_TIME_IN_FORCE;
+
     /// Create a new spot client asynchronously.
     ///
     /// Use this when calling from an async context (e.g., tokio tests).
@@ -193,6 +221,7 @@ impl HyperliquidSpotClient {
             exchange_client: Arc::new(exchange_client),
             spot_coins,
             known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
+            carried: CarriedFills::default(),
         })
     }
 
@@ -210,7 +239,8 @@ impl HyperliquidSpotClient {
     ///
     /// `None` when `instrument` is not of that form, or Hyperliquid lists no such pair. A pair
     /// missing from the pairs this client holds is looked for in `spotMeta` again first, at most
-    /// once every 10 seconds, so a pair listed since the client connected is found.
+    /// once every 10 seconds, so a pair listed since the client connected is found. `None` also
+    /// when that read fails, though the pair may be listed.
     ///
     /// `None` too when `instrument` spells the pair's tokens differently from Hyperliquid, even
     /// only in ASCII case (`KPEPE-USDC-SPOT` for `kPEPE/USDC`). Every order report names the
@@ -232,12 +262,41 @@ impl HyperliquidSpotClient {
             .spot_coins
             .find(base, quote)
             .await
+            .map_err(UntradedPair::Unchecked)?
             .ok_or(UntradedPair::Unlisted)?;
         if pair.base() == base && pair.quote() == quote {
             Ok(pair)
         } else {
             Err(UntradedPair::Misspelled(pair))
         }
+    }
+
+    /// Fail on the first of `instruments` that names no spot pair this client trades, spelled as
+    /// Hyperliquid spells it. A read filtered to it would otherwise report it empty without having
+    /// looked; under another spelling of a listed pair, it would miss the pair's orders, which are
+    /// reported under Hyperliquid's.
+    ///
+    /// Costs no request while the pairs held list every instrument; see
+    /// [`order_precision`](Self::order_precision) for when `spotMeta` is read again.
+    async fn check_instruments(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> Result<(), UnindexedClientError> {
+        for instrument in instruments {
+            let Some((base, quote)) = spot_base_quote(instrument) else {
+                return Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(
+                    instrument.clone(),
+                    format!(
+                        "{instrument} is not a Hyperliquid spot pair: expected BASE-QUOTE-SPOT, \
+                         such as HYPE-USDC-SPOT"
+                    ),
+                )));
+            };
+            if let Err(untraded) = self.traded_pair(base, quote).await {
+                return Err(untraded.into_client_error(instrument, base, quote));
+            }
+        }
+        Ok(())
     }
 
     /// Returns the wallet address as ethers H160.
@@ -255,6 +314,73 @@ enum UntradedPair {
     /// Every report names the pair as Hyperliquid spells it, so an order placed under this
     /// spelling would be reported under another name, and left out of reads filtered by this one.
     Misspelled(SpotPair),
+    /// The pairs held lack it, and `spotMeta` could not be read again to look for it: that
+    /// read's error. Whether Hyperliquid lists the pair is unknown.
+    Unchecked(UnindexedClientError),
+}
+
+impl UntradedPair {
+    /// The refusal of `instrument`, naming `base` quoted in `quote`, when its pair is unlisted or
+    /// misspelled; otherwise the error that left its listing unknown.
+    fn refusal(
+        self,
+        instrument: &InstrumentNameExchange,
+        base: &str,
+        quote: &str,
+    ) -> Result<UnindexedApiError, UnindexedClientError> {
+        let reason = match self {
+            Self::Unchecked(error) => return Err(error),
+            Self::Unlisted => format!("Hyperliquid's spotMeta lists no spot pair {base}/{quote}"),
+            Self::Misspelled(pair) => format!(
+                "Hyperliquid spells this spot pair {}/{}, and reports its orders under {}; name \
+                 the instrument that way",
+                pair.base(),
+                pair.quote(),
+                spot_pair_to_instrument(&pair)
+            ),
+        };
+        Ok(ApiError::InstrumentInvalid(instrument.clone(), reason))
+    }
+
+    /// The error for a read naming `instrument`: its [`refusal`](Self::refusal), or the error
+    /// that left its listing unknown.
+    fn into_client_error(
+        self,
+        instrument: &InstrumentNameExchange,
+        base: &str,
+        quote: &str,
+    ) -> UnindexedClientError {
+        self.refusal(instrument, base, quote)
+            .map_or_else(|error| error, UnindexedClientError::Api)
+    }
+
+    /// The error for an open request on `instrument`, which was not sent: its
+    /// [`refusal`](Self::refusal), or, when the pair's listing is unknown, an error from the
+    /// failed read of `spotMeta`. A connectivity failure leaves the request
+    /// [`NotPlacedReason::NotSent`]. An API error, such as a rate limit, rejects it with that
+    /// error, so a rate limit stays transient. Any other error, such as a `spotMeta` response
+    /// that does not parse, refuses the instrument, saying why.
+    fn into_order_error(
+        self,
+        instrument: &InstrumentNameExchange,
+        base: &str,
+        quote: &str,
+    ) -> UnindexedOrderError {
+        match self.refusal(instrument, base, quote) {
+            Ok(refusal) => OrderError::Rejected(refusal),
+            Err(UnindexedClientError::Connectivity(error)) => {
+                OrderError::NotPlaced(NotPlacedReason::NotSent(error))
+            }
+            Err(UnindexedClientError::Api(error)) => OrderError::Rejected(error),
+            Err(error) => OrderError::Rejected(ApiError::InstrumentInvalid(
+                instrument.clone(),
+                format!(
+                    "Hyperliquid's spotMeta could not be read again to look for the spot pair \
+                     {base}/{quote}: {error}"
+                ),
+            )),
+        }
+    }
 }
 
 impl ExecutionClient for HyperliquidSpotClient {
@@ -317,14 +443,25 @@ impl ExecutionClient for HyperliquidSpotClient {
             exchange_client: Arc::new(exchange_client),
             spot_coins,
             known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
+            carried: CarriedFills::default(),
         }
     }
 
+    /// Lists every requested instrument, with its open orders; spot has no positions.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::InstrumentInvalid`] for an instrument in `instruments` that names no spot pair
+    /// this client trades: not `BASE-QUOTE-SPOT`, not listed in `spotMeta`, or spelled otherwise
+    /// than Hyperliquid spells it (see [Spot coins](self#spot-coins)). When the pairs held lack
+    /// it and `spotMeta` cannot be read again, that read's error, such as
+    /// [`ConnectivityError::Timeout`]: whether the pair is listed is then unknown.
     async fn account_snapshot(
         &self,
-        _assets: &[AssetNameExchange],
+        assets: &[AssetNameExchange],
         instruments: &[InstrumentNameExchange],
     ) -> Result<UnindexedAccountSnapshot, UnindexedClientError> {
+        self.check_instruments(instruments).await?;
         let address = self.wallet_h160();
 
         // The balances' time: the read describes the account no earlier than this.
@@ -340,7 +477,10 @@ impl ExecutionClient for HyperliquidSpotClient {
             open_orders(&self.info_client, address)
         )?;
 
-        let balances = spot_balances(&token_balances.balances, sent).collect();
+        // Hyperliquid has no per-asset read, so the requested assets are kept here.
+        let balances = spot_balances(&token_balances.balances, sent)
+            .filter(|balance| is_requested(assets, &balance.asset))
+            .collect();
 
         let coins = open_orders.iter().map(|order| order.coin.as_str());
         let pairs = self.spot_coins.covering(coins.clone()).await;
@@ -353,6 +493,7 @@ impl ExecutionClient for HyperliquidSpotClient {
             &open_orders,
             ExchangeId::HyperliquidSpot,
             instruments,
+            &self.carried,
             |coin| pairs.get(coin).map(spot_pair_to_instrument),
         )
         .into_snapshots()
@@ -445,7 +586,18 @@ impl ExecutionClient for HyperliquidSpotClient {
             move |instruments| {
                 spot_listed_cids(list_client.clone(), list_coins.clone(), user, instruments)
             },
-            move |key| spot_order_lookup(lookup_client.clone(), lookup_coins.clone(), user, key),
+            {
+                let carried = self.carried.clone();
+                move |key| {
+                    spot_order_lookup(
+                        lookup_client.clone(),
+                        lookup_coins.clone(),
+                        carried.clone(),
+                        user,
+                        key,
+                    )
+                }
+            },
         );
 
         // Spawn task to process fills (filtered to spot only)
@@ -545,6 +697,7 @@ impl ExecutionClient for HyperliquidSpotClient {
         let orders_terminated = terminated;
         let orders_coins = self.spot_coins.clone();
         let orders_known = self.known_live.clone();
+        let orders_carried = self.carried.clone();
         tokio::spawn(async move {
             let _ws_client = ws_client;
             // Spot coins already logged as missing from spotMeta, so each is logged once.
@@ -582,29 +735,34 @@ impl ExecutionClient for HyperliquidSpotClient {
                                 let pairs = orders_coins
                                     .covering(updates.data.iter().map(|update| update.order.coin.as_str()))
                                     .await;
-                                for update in updates.data {
-                                    // Filter: only spot coins
-                                    let coin = update.order.coin.as_str();
-                                    if CoinKind::of(coin) != CoinKind::Spot {
-                                        continue;
-                                    }
-                                    let Some(pair) = pairs.get(coin) else {
-                                        if missing_coins.insert(coin.to_owned()) {
-                                            warn!(
-                                                %coin,
-                                                oid = update.order.oid,
-                                                "Hyperliquid spot order updates on a coin not in \
-                                                 spotMeta are left out; logged once per stream"
-                                            );
+                                let sent = super::common::order_updates_to_account_events(
+                                    &updates.data,
+                                    ExchangeId::HyperliquidSpot,
+                                    &orders_carried,
+                                    |update| {
+                                        // Filter: only spot coins
+                                        let coin = update.order.coin.as_str();
+                                        if CoinKind::of(coin) != CoinKind::Spot {
+                                            return None;
                                         }
-                                        continue;
-                                    };
-                                    if let Some(event) = order_update_to_account_event(&update, pair)
-                                        && !send_observed(&orders_known, &orders_event_tx, event)
-                                    {
-                                        debug!("Spot orders event channel closed");
-                                        return;
-                                    }
+                                        let Some(pair) = pairs.get(coin) else {
+                                            if missing_coins.insert(coin.to_owned()) {
+                                                warn!(
+                                                    %coin,
+                                                    oid = update.order.oid,
+                                                    "Hyperliquid spot order updates on a coin not in \
+                                                     spotMeta are left out; logged once per stream"
+                                                );
+                                            }
+                                            return None;
+                                        };
+                                        Some(spot_pair_to_instrument(pair))
+                                    },
+                                    |event| send_observed(&orders_known, &orders_event_tx, event),
+                                );
+                                if !sent {
+                                    debug!("Spot orders event channel closed");
+                                    return;
                                 }
                             }
                             Message::NoData => {
@@ -785,9 +943,7 @@ impl ExecutionClient for HyperliquidSpotClient {
         &self,
         request: OrderRequestOpen<ExchangeId, &InstrumentNameExchange>,
     ) -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
-        use hyperliquid_rust_sdk::{
-            ClientOrderRequest, ExchangeDataStatus, ExchangeResponseStatus,
-        };
+        use hyperliquid_rust_sdk::ClientOrderRequest;
 
         let make_inactive =
             |error: UnindexedOrderError| -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
@@ -811,7 +967,6 @@ impl ExecutionClient for HyperliquidSpotClient {
                 msg,
             )))
         };
-        let make_unsupported = |msg: String| make_inactive(OrderError::UnsupportedOrderType(msg));
 
         // Hyperliquid has no order flag for borrowing, and under portfolio margin an order borrows
         // implicitly when it falls short, so the client cannot promise either way: no effect,
@@ -832,32 +987,14 @@ impl ExecutionClient for HyperliquidSpotClient {
         };
         let is_buy = request.state.side == Side::Buy;
 
-        match request.state.kind {
-            OrderKind::Market => {
-                return make_unsupported(
-                    "Hyperliquid does not support market orders; use Limit with IOC time-in-force"
-                        .to_string(),
-                );
+        // What Hyperliquid takes, kind and time in force, is decided in one place for both
+        // clients; see the module docs.
+        let wire_kind = match classify_order(request.state.kind, request.state.time_in_force) {
+            Ok(wire_kind) => wire_kind,
+            Err(refused) => {
+                return make_inactive(refused.into_order_error(request.state.time_in_force));
             }
-            OrderKind::TrailingStop { .. }
-            | OrderKind::TrailingStopLimit { .. }
-            | OrderKind::TrailingStopFixedLimit { .. } => {
-                return make_unsupported(
-                    "Hyperliquid does not support trailing stop orders".to_string(),
-                );
-            }
-            OrderKind::ConditionalUnresolved { .. } => {
-                return make_unsupported(
-                    "an unresolved order kind is only read back from a venue, never placed"
-                        .to_string(),
-                );
-            }
-            OrderKind::Limit
-            | OrderKind::Stop { .. }
-            | OrderKind::StopLimit { .. }
-            | OrderKind::TakeProfit { .. }
-            | OrderKind::TakeProfitLimit { .. } => {}
-        }
+        };
 
         // The venue reports every order under its cloid, so an order placed without one could
         // not be matched to the id the caller tracks it by. See the module docs.
@@ -865,30 +1002,12 @@ impl ExecutionClient for HyperliquidSpotClient {
             return make_rejected(CLOID_REQUIRED.to_string());
         };
 
-        let tif = map_tif(&request.state.time_in_force).to_string();
-
         let pair = match self.traded_pair(base, quote).await {
             Ok(pair) => pair,
             Err(untraded) => {
-                let reason = match untraded {
-                    UntradedPair::Unlisted => {
-                        format!("Hyperliquid's spotMeta lists no spot pair {base}/{quote}")
-                    }
-                    UntradedPair::Misspelled(pair) => format!(
-                        "Hyperliquid spells this spot pair {}/{}, and reports its orders under \
-                         {}; name the instrument that way",
-                        pair.base(),
-                        pair.quote(),
-                        spot_pair_to_instrument(&pair)
-                    ),
-                };
-                warn!(instrument = %request.key.instrument, %reason, "Spot order refused unsent");
-                return make_inactive(OrderError::Rejected(
-                    crate::error::ApiError::InstrumentInvalid(
-                        request.key.instrument.clone(),
-                        reason,
-                    ),
-                ));
+                let error = untraded.into_order_error(request.key.instrument, base, quote);
+                warn!(instrument = %request.key.instrument, %error, "Spot order refused unsent");
+                return make_inactive(error);
             }
         };
         let precision = OrderPrecision::spot(pair.base_sz_decimals());
@@ -897,8 +1016,7 @@ impl ExecutionClient for HyperliquidSpotClient {
         let coin = format!("{}/{}", pair.base(), pair.quote());
         let wire = match wire_order(
             &precision,
-            request.state.kind,
-            tif,
+            wire_kind,
             request.state.price,
             request.state.quantity,
         ) {
@@ -911,12 +1029,6 @@ impl ExecutionClient for HyperliquidSpotClient {
                     "Hyperliquid requires limit price for Limit/StopLimit/TakeProfitLimit orders"
                         .to_string(),
                 );
-            }
-            Err(WireOrderError::UnsupportedKind) => {
-                return make_unsupported(format!(
-                    "Hyperliquid does not support {} orders",
-                    request.state.kind
-                ));
             }
         };
 
@@ -936,14 +1048,6 @@ impl ExecutionClient for HyperliquidSpotClient {
                 "Spot order below $10 minimum notional value"
             );
             return make_rejected(format!("Spot order notional ${notional} below $10 minimum"));
-        }
-
-        // Logged only for an order about to be sent.
-        if matches!(request.state.time_in_force, TimeInForce::FillOrKill) {
-            warn!(
-                instrument = %request.key.instrument,
-                "FillOrKill not supported by Hyperliquid, using ImmediateOrCancel (may result in partial fills)"
-            );
         }
 
         let order_request = ClientOrderRequest {
@@ -977,64 +1081,13 @@ impl ExecutionClient for HyperliquidSpotClient {
             }
         };
 
-        let state = match response {
-            ExchangeResponseStatus::Ok(exchange_resp) => {
-                let status = exchange_resp
-                    .data
-                    .and_then(|d| d.statuses.into_iter().next());
-
-                match status {
-                    Some(ExchangeDataStatus::Resting(resting)) => {
-                        debug!(oid = resting.oid, "Spot order resting");
-                        OrderState::active(Open {
-                            id: VenueOrderId::Assigned(OrderId(format_smolstr!("{}", resting.oid))),
-                            // SDK does not return exchange timestamp on order placement; use local clock.
-                            time_exchange: Utc::now(),
-                            filled_quantity: Decimal::ZERO,
-                        })
-                    }
-                    Some(ExchangeDataStatus::Filled(filled)) => {
-                        debug!(oid = filled.oid, avg_px = %filled.avg_px, "Spot order filled");
-                        let avg_price = parse_decimal(&filled.avg_px, "avg_px");
-                        OrderState::fully_filled(Filled::new(
-                            OrderId(format_smolstr!("{}", filled.oid)),
-                            // SDK does not return exchange timestamp on order placement; use local clock.
-                            Utc::now(),
-                            parse_decimal(&filled.total_sz, "total_sz")
-                                .unwrap_or(request.state.quantity),
-                            avg_price,
-                        ))
-                    }
-                    Some(ExchangeDataStatus::Error(msg)) => {
-                        warn!(%msg, "Spot order rejected by exchange");
-                        OrderState::inactive(OrderError::Rejected(order_rejection(msg)))
-                    }
-                    Some(
-                        ExchangeDataStatus::WaitingForFill | ExchangeDataStatus::WaitingForTrigger,
-                    ) => {
-                        // The venue answered without an oid, so the order's only handle is the
-                        // cloid it was placed with. A standalone trigger order is answered
-                        // `resting` with an oid; these statuses belong to grouped orders.
-                        debug!(cid = %request.key.cid, "Spot order waiting under its cloid");
-                        OrderState::active(Open {
-                            id: VenueOrderId::ClientAssigned,
-                            time_exchange: Utc::now(),
-                            filled_quantity: Decimal::ZERO,
-                        })
-                    }
-                    Some(ExchangeDataStatus::Success) | None => {
-                        // The venue took the request without saying what became of the order,
-                        // so it may be live: the outcome is unknown, not a refusal.
-                        warn!(cid = %request.key.cid, "Spot order answered without its status; outcome unknown");
-                        OrderState::inactive(order_outcome_unanswered())
-                    }
-                }
-            }
-            ExchangeResponseStatus::Err(msg) => {
-                warn!(%msg, "Spot order rejected");
-                OrderState::inactive(OrderError::Rejected(order_rejection(msg)))
-            }
-        };
+        let state = placement_state(
+            response,
+            wire_kind,
+            request.state.quantity,
+            &request.key.cid,
+            ExchangeId::HyperliquidSpot,
+        );
 
         let order = Order {
             key: OrderKey {
@@ -1058,7 +1111,7 @@ impl ExecutionClient for HyperliquidSpotClient {
 
     async fn fetch_balances(
         &self,
-        _assets: &[AssetNameExchange],
+        assets: &[AssetNameExchange],
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
         let address = self.wallet_h160();
 
@@ -1070,13 +1123,23 @@ impl ExecutionClient for HyperliquidSpotClient {
             .await
             .map_err(map_sdk_error)?;
 
-        Ok(spot_balances(&token_balances.balances, sent).collect())
+        Ok(spot_balances(&token_balances.balances, sent)
+            .filter(|balance| is_requested(assets, &balance.asset))
+            .collect())
     }
 
+    /// # Errors
+    ///
+    /// [`ApiError::InstrumentInvalid`] for an instrument in `instruments` that names no spot pair
+    /// this client trades: not `BASE-QUOTE-SPOT`, not listed in `spotMeta`, or spelled otherwise
+    /// than Hyperliquid spells it (see [Spot coins](self#spot-coins)). When the pairs held lack
+    /// it and `spotMeta` cannot be read again, that read's error, such as
+    /// [`ConnectivityError::Timeout`]: whether the pair is listed is then unknown.
     async fn fetch_open_orders(
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
+        self.check_instruments(instruments).await?;
         let address = self.wallet_h160();
 
         let open_orders = open_orders(&self.info_client, address).await?;
@@ -1085,7 +1148,7 @@ impl ExecutionClient for HyperliquidSpotClient {
             .covering(open_orders.iter().map(|order| order.coin.as_str()))
             .await;
 
-        let orders = spot_open_orders(&open_orders, &pairs, instruments)?;
+        let orders = spot_open_orders(&open_orders, &pairs, instruments, &self.carried)?;
         remember_open(&self.known_live, &orders);
         Ok(orders)
     }
@@ -1094,12 +1157,21 @@ impl ExecutionClient for HyperliquidSpotClient {
     /// complete (`resume: None`). Hyperliquid keeps only each wallet's 10,000 most recent fills,
     /// so a span reaching further back is read only as far as those go, and
     /// [`held_since`](TradesRead::held_since) says where that is.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::InstrumentInvalid`] for an instrument in `instruments` that names no spot pair
+    /// this client trades: not `BASE-QUOTE-SPOT`, not listed in `spotMeta`, or spelled otherwise
+    /// than Hyperliquid spells it (see [Spot coins](self#spot-coins)). When the pairs held lack
+    /// it and `spotMeta` cannot be read again, that read's error, such as
+    /// [`ConnectivityError::Timeout`]: whether the pair is listed is then unknown.
     async fn fetch_trades(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
+        self.check_instruments(instruments).await?;
         let Some((start_ms, end_ms)) = span_millis(start, end) else {
             return Ok(TradesRead::complete(Vec::new()));
         };
@@ -1135,6 +1207,7 @@ impl OrderStatusClient for HyperliquidSpotClient {
             spot_order_lookup(
                 self.info_client.clone(),
                 self.spot_coins.clone(),
+                self.carried.clone(),
                 address,
                 key,
             )
@@ -1156,6 +1229,7 @@ impl OrderStatusClient for HyperliquidSpotClient {
         spot_order_status(
             self.info_client.clone(),
             self.spot_coins.clone(),
+            self.carried.clone(),
             self.wallet_h160(),
             key.clone(),
         )
@@ -1172,11 +1246,12 @@ impl OrderStatusClient for HyperliquidSpotClient {
 async fn spot_order_lookup(
     info_client: Arc<InfoClient>,
     spot_coins: SpotCoins,
+    carried: CarriedFills,
     address: ethers::types::H160,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     Ok(lookup_of(
-        spot_order_status(info_client, spot_coins, address, key).await?,
+        spot_order_status(info_client, spot_coins, carried, address, key).await?,
     ))
 }
 
@@ -1189,19 +1264,20 @@ async fn spot_order_lookup(
 async fn spot_order_status(
     info_client: Arc<InfoClient>,
     spot_coins: SpotCoins,
+    carried: CarriedFills,
     address: ethers::types::H160,
     key: UnindexedOrderKey,
 ) -> Result<Option<VenueOrderStatus>, UnindexedClientError> {
     let Some(record) = fetch_order_record(&info_client, address, &key.cid).await? else {
         return Ok(Some(VenueOrderStatus::Unknown));
     };
-    let coin = record.order.coin.as_str();
+    let coin = record.update.order.coin.as_str();
     let pairs = spot_coins.covering([coin]).await;
     let instrument = spot_pair(&pairs, coin)?.map(spot_pair_to_instrument);
-    Ok(status_from_record(key, &record, instrument))
+    Ok(status_from_record(key, &record, instrument, &carried))
 }
 
-/// The client order ids `openOrders` (weight 20) lists on the spot `instruments`, for a
+/// The client order ids `frontendOpenOrders` (weight 20) lists on the spot `instruments`, for a
 /// reconnect's check of the orders held as live. An order on a spot coin missing from `spotMeta` is
 /// left out (see `listed_cids`).
 ///
@@ -1233,6 +1309,7 @@ fn spot_open_orders(
     rows: &[OpenOrder],
     pairs: &SpotPairs,
     instruments: &[InstrumentNameExchange],
+    carried: &CarriedFills,
 ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
     let instrument_filter = InstrumentFilter::new(instruments);
 
@@ -1245,11 +1322,12 @@ fn spot_open_orders(
         if !instrument_filter.matches(&instrument) {
             continue;
         }
-        orders.extend(open_order_to_order(
-            order,
-            ExchangeId::HyperliquidSpot,
-            instrument,
-        ));
+        orders.extend(
+            open_order_to_order(order, ExchangeId::HyperliquidSpot, instrument).map(|mut open| {
+                carry_into_open(&mut open, carried.get(order.oid));
+                open
+            }),
+        );
     }
     Ok(orders)
 }
@@ -1407,7 +1485,9 @@ fn fill_to_account_event(
     ))
 }
 
-/// Convert SDK OrderUpdate on `pair` to AccountEvent::OrderSnapshot for spot.
+/// Convert SDK OrderUpdate on `pair` to AccountEvent::OrderSnapshot for spot. For tests: the
+/// stream converts whole messages.
+#[cfg(test)]
 fn order_update_to_account_event(
     update: &hyperliquid_rust_sdk::OrderUpdate,
     pair: &SpotPair,
@@ -1479,9 +1559,15 @@ mod tests {
         async fn a_spot_lookup_names_the_pair_from_spot_meta() {
             let (_server, client, coins) = serve(order_status("@107")).await;
 
-            let lookup = spot_order_lookup(client, coins, ethers::types::H160::zero(), key())
-                .await
-                .unwrap();
+            let lookup = spot_order_lookup(
+                client,
+                coins,
+                CarriedFills::default(),
+                ethers::types::H160::zero(),
+                key(),
+            )
+            .await
+            .unwrap();
 
             let OrderLookup::Ended(order) = lookup else {
                 panic!("expected an ended order, got {lookup:?}");
@@ -1512,6 +1598,7 @@ mod tests {
                             .await,
                     ),
                     known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
+                    carried: CarriedFills::default(),
                 };
 
                 let found = client.fetch_order_status(&key()).await;
@@ -1538,13 +1625,105 @@ mod tests {
             }
         }
 
+        /// A spot client against `server`, whose records `carried` adds to.
+        async fn spot_client(
+            server: &MockServer,
+            info_client: Arc<InfoClient>,
+            spot_coins: SpotCoins,
+            carried: CarriedFills,
+        ) -> HyperliquidSpotClient {
+            use super::super::super::common::info_tests::{exchange_client_against, test_wallet};
+            use super::super::super::config::Network;
+            HyperliquidSpotClient {
+                config: HyperliquidConfig::new(test_wallet(), Network::Testnet),
+                spot_coins,
+                info_client,
+                exchange_client: Arc::new(
+                    exchange_client_against(server.uri(), std::collections::HashMap::new()).await,
+                ),
+                known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
+                carried,
+            }
+        }
+
+        /// A balance read returns only the tokens asked for, in any spelling, under
+        /// Hyperliquid's own.
+        #[tokio::test]
+        async fn spot_balances_are_filtered_by_asset_ignoring_case() {
+            let (server, info_client, spot_coins) = serve(serde_json::json!({"balances": [
+                {"coin": "USDC", "token": 0, "total": "10.0", "hold": "0.0", "entryNtl": "0.0"},
+                {"coin": "HYPE", "token": 150, "total": "2.0", "hold": "0.5", "entryNtl": "0.0"}
+            ]}))
+            .await;
+            let client =
+                spot_client(&server, info_client, spot_coins, CarriedFills::default()).await;
+
+            let balances = client
+                .fetch_balances(&[AssetNameExchange::new("hype")])
+                .await
+                .unwrap();
+            let [hype] = balances.as_slice() else {
+                panic!("expected one balance, got {balances:?}");
+            };
+            assert_eq!(hype.asset.name().as_str(), "HYPE");
+            assert_eq!(hype.balance.free, dec!(1.5));
+
+            assert_eq!(client.fetch_balances(&[]).await.unwrap().len(), 2);
+        }
+
+        /// Ended orders are read with `orderStatus`, with what a replacement carries added.
+        #[tokio::test]
+        async fn spot_ended_orders_are_looked_up_with_their_carried_fill() {
+            let (server, info_client, spot_coins) = serve(order_status("@107")).await;
+            let carried = CarriedFills::default();
+            carried.carry(42, dec!(0.5));
+            let client = spot_client(&server, info_client, spot_coins, carried).await;
+
+            let ended = client.fetch_ended_orders(&[key()]).await.unwrap();
+
+            let [order] = ended.as_slice() else {
+                panic!("expected one ended order, got {ended:?}");
+            };
+            assert_eq!(order.key, key());
+            assert_eq!(order.quantity, dec!(0.51));
+        }
+
+        /// Open orders are listed with `frontendOpenOrders`, with what a replacement carries
+        /// added.
+        #[tokio::test]
+        async fn spot_open_orders_are_listed_with_their_carried_fill() {
+            let (server, info_client, spot_coins) = serve(serde_json::json!([
+                {"coin": "@107", "side": "B", "limitPx": "25.5", "sz": "2", "oid": 2,
+                 "timestamp": 1714100000000u64}
+            ]))
+            .await;
+            let carried = CarriedFills::default();
+            carried.carry(2, dec!(0.5));
+            let client = spot_client(&server, info_client, spot_coins, carried).await;
+
+            let orders = client.fetch_open_orders(&[]).await.unwrap();
+
+            let [order] = orders.as_slice() else {
+                panic!("expected one open order, got {orders:?}");
+            };
+            assert_eq!(order.key.instrument.as_ref(), "HYPE-USDC-SPOT");
+            assert_eq!(order.quantity, dec!(2.5));
+            assert_eq!(order.state.filled_quantity, dec!(0.5));
+        }
+
         #[tokio::test]
         async fn a_spot_lookup_of_a_perp_order_is_unknown() {
             let (_server, client, coins) = serve(order_status("BTC")).await;
 
-            let lookup = spot_order_lookup(client, coins, ethers::types::H160::zero(), key())
-                .await
-                .unwrap();
+            let lookup = spot_order_lookup(
+                client,
+                coins,
+                CarriedFills::default(),
+                ethers::types::H160::zero(),
+                key(),
+            )
+            .await
+            .unwrap();
 
             assert!(matches!(lookup, OrderLookup::Unknown));
         }
@@ -1553,7 +1732,14 @@ mod tests {
         async fn a_spot_lookup_fails_on_a_coin_missing_from_spot_meta() {
             let (_server, client, coins) = serve(order_status("@999")).await;
 
-            let lookup = spot_order_lookup(client, coins, ethers::types::H160::zero(), key()).await;
+            let lookup = spot_order_lookup(
+                client,
+                coins,
+                CarriedFills::default(),
+                ethers::types::H160::zero(),
+                key(),
+            )
+            .await;
 
             assert!(lookup.is_err());
         }
@@ -1611,7 +1797,9 @@ mod tests {
         use super::super::super::spot_coins::TEST_SPOT_META;
         use super::*;
         use crate::error::{ApiError, OrderField, PrecisionLimit, PrecisionViolation};
-        use crate::order::{OrderEvent, request::RequestOpen, state::InactiveOrderState};
+        use crate::order::{
+            OrderEvent, TimeInForce, request::RequestOpen, state::InactiveOrderState,
+        };
         use std::collections::HashMap;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1659,6 +1847,7 @@ mod tests {
                     .await,
                 ),
                 known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
+                carried: CarriedFills::default(),
             };
             (server, client)
         }
@@ -1678,7 +1867,7 @@ mod tests {
                     ]}),
                 ),
                 (
-                    serde_json::json!({"type": "openOrders"}),
+                    serde_json::json!({"type": "frontendOpenOrders"}),
                     serde_json::json!([]),
                 ),
             ] {
@@ -1713,6 +1902,51 @@ mod tests {
                         "{balance:?} not within {from} ..= {to} - {ANSWER_DELAY:?}"
                     );
                 }
+            }
+        }
+
+        /// An account snapshot reports the balances of the assets asked for, matched ignoring
+        /// ASCII case, and every balance for an empty list, as `fetch_balances` does.
+        #[tokio::test]
+        async fn account_snapshot_balances_are_filtered_by_asset_ignoring_case() {
+            use wiremock::matchers::body_partial_json;
+            let (server, client) = resting_client().await;
+            for (request, answer) in [
+                (
+                    serde_json::json!({"type": "spotClearinghouseState"}),
+                    serde_json::json!({"balances": [
+                        {"coin": "USDC", "token": 0, "total": "10", "hold": "0", "entryNtl": "0"},
+                        {"coin": "HYPE", "token": 150, "total": "2", "hold": "0", "entryNtl": "0"}
+                    ]}),
+                ),
+                (
+                    serde_json::json!({"type": "frontendOpenOrders"}),
+                    serde_json::json!([]),
+                ),
+            ] {
+                Mock::given(method("POST"))
+                    .and(path("/info"))
+                    .and(body_partial_json(request))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+
+            for (requested, expected) in [
+                (vec!["usdc"], vec!["USDC"]),
+                (vec!["eth"], vec![]),
+                (vec![], vec!["USDC", "HYPE"]),
+            ] {
+                let requested: Vec<AssetNameExchange> =
+                    requested.into_iter().map(AssetNameExchange::new).collect();
+                let snapshot = client.account_snapshot(&requested, &[]).await.unwrap();
+                let names: Vec<&str> = snapshot
+                    .balances
+                    .iter()
+                    .map(|balance| balance.asset.name().as_str())
+                    .collect();
+                assert_eq!(names, expected, "{requested:?}");
             }
         }
 
@@ -1804,6 +2038,80 @@ mod tests {
             );
         }
 
+        /// Hyperliquid answers a placement that filled in part `filled`, with the part that
+        /// filled. A `Gtc` order rests the rest, so it is open with that part filled; an `Ioc`
+        /// order cancelled the rest. Only an order of the size that filled is fully filled.
+        #[tokio::test]
+        async fn a_spot_placement_filled_in_part_is_open_or_cancelled_by_its_time_in_force() {
+            let (_server, client) = client_responding(serde_json::json!({
+                "status": "ok",
+                "response": {"type": "order", "data": {"statuses": [
+                    {"filled": {"totalSz": "0.8", "avgPx": "10.0", "oid": 88}}
+                ]}},
+            }))
+            .await;
+            let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+            let place = |tif, quantity| {
+                place_with(
+                    &client,
+                    "HYPE-USDC-SPOT",
+                    OrderKind::Limit,
+                    tif,
+                    dec!(10),
+                    quantity,
+                )
+            };
+
+            let rested = place(gtc, dec!(2)).await;
+            assert!(
+                matches!(
+                    &rested.state,
+                    OrderState::Active(crate::order::state::ActiveOrderState::Open(open))
+                        if open.filled_quantity == dec!(0.8)
+                ),
+                "{:?}",
+                rested.state
+            );
+
+            let cancelled = place(TimeInForce::ImmediateOrCancel, dec!(2)).await;
+            assert!(
+                matches!(
+                    &cancelled.state,
+                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                        if cancelled.filled_quantity == Some(dec!(0.8))
+                ),
+                "{:?}",
+                cancelled.state
+            );
+
+            // An order of 0.8 at 10 is under the $10 minimum and refused unsent, so the whole
+            // fill is of an order of 1.
+            let (_server, client) = client_responding(serde_json::json!({
+                "status": "ok",
+                "response": {"type": "order", "data": {"statuses": [
+                    {"filled": {"totalSz": "1", "avgPx": "10.0", "oid": 88}}
+                ]}},
+            }))
+            .await;
+            let filled = place_with(
+                &client,
+                "HYPE-USDC-SPOT",
+                OrderKind::Limit,
+                gtc,
+                dec!(10),
+                dec!(1),
+            )
+            .await;
+            assert!(
+                matches!(
+                    filled.state,
+                    OrderState::Inactive(InactiveOrderState::FullyFilled(_))
+                ),
+                "{:?}",
+                filled.state
+            );
+        }
+
         async fn place_hype(
             client: &HyperliquidSpotClient,
             price: Decimal,
@@ -1818,6 +2126,18 @@ mod tests {
             price: Decimal,
             quantity: Decimal,
         ) -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
+            let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+            place_with(client, instrument, OrderKind::Limit, gtc, price, quantity).await
+        }
+
+        async fn place_with(
+            client: &HyperliquidSpotClient,
+            instrument: &str,
+            kind: OrderKind,
+            time_in_force: TimeInForce,
+            price: Decimal,
+            quantity: Decimal,
+        ) -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
             let instrument = InstrumentNameExchange::new(instrument);
             client
                 .open_order(OrderEvent {
@@ -1827,13 +2147,7 @@ mod tests {
                         strategy: StrategyId::new("strategy"),
                         cid: ClientOrderId::uuid(),
                     },
-                    state: RequestOpen::new(
-                        Side::Buy,
-                        Some(price),
-                        quantity,
-                        OrderKind::Limit,
-                        TimeInForce::GoodUntilCancelled { post_only: false },
-                    ),
+                    state: RequestOpen::new(Side::Buy, Some(price), quantity, kind, time_in_force),
                 })
                 .await
         }
@@ -1966,6 +2280,273 @@ mod tests {
             assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
         }
 
+        /// [`resting_client`], whose reads of `spotMeta` after the one at creation get `later`.
+        async fn client_reading_spot_meta_again(
+            later: ResponseTemplate,
+        ) -> (MockServer, HyperliquidSpotClient) {
+            use wiremock::matchers::body_string_contains;
+            let (server, client) = resting_client().await;
+            Mock::given(method("POST"))
+                .and(path("/info"))
+                .and(body_string_contains("spotMeta"))
+                .respond_with(later)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            (server, client)
+        }
+
+        /// Answer the account reads with an account holding nothing.
+        async fn serve_empty_account(server: &MockServer) {
+            use wiremock::matchers::body_partial_json;
+            for (kind, answer) in [
+                (
+                    "spotClearinghouseState",
+                    serde_json::json!({"balances": []}),
+                ),
+                ("frontendOpenOrders", serde_json::json!([])),
+                ("userFillsByTime", serde_json::json!([])),
+            ] {
+                Mock::given(method("POST"))
+                    .and(path("/info"))
+                    .and(body_partial_json(serde_json::json!({"type": kind})))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                    .with_priority(1)
+                    .mount(server)
+                    .await;
+            }
+        }
+
+        /// The requests that read the account, rather than `spotMeta`.
+        async fn account_reads(server: &MockServer) -> usize {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| {
+                    request.url.path() == "/info"
+                        && !String::from_utf8_lossy(&request.body).contains("spotMeta")
+                })
+                .count()
+        }
+
+        /// Each read that takes `instruments`, by name, with what it returned.
+        async fn each_read(
+            client: &HyperliquidSpotClient,
+            instruments: &[&str],
+        ) -> [(&'static str, Result<(), UnindexedClientError>); 3] {
+            let instruments: Vec<_> = instruments
+                .iter()
+                .map(|name| InstrumentNameExchange::new(*name))
+                .collect();
+            let end = Utc::now();
+            let start = end - chrono::TimeDelta::hours(1);
+            [
+                (
+                    "account_snapshot",
+                    client.account_snapshot(&[], &instruments).await.map(drop),
+                ),
+                (
+                    "fetch_open_orders",
+                    client.fetch_open_orders(&instruments).await.map(drop),
+                ),
+                (
+                    "fetch_trades",
+                    client
+                        .fetch_trades(start, end, &instruments)
+                        .await
+                        .map(drop),
+                ),
+            ]
+        }
+
+        /// A name that is not a spot pair's, names no listed pair, or spells a listed pair's
+        /// tokens otherwise than Hyperliquid fails each read before it reads the account, even
+        /// after a name that passes: a snapshot would otherwise list it with no open orders,
+        /// complete, without having looked.
+        #[tokio::test]
+        async fn reads_refuse_an_instrument_naming_no_spot_pair_before_reading() {
+            let (server, client) = resting_client().await;
+            serve_empty_account(&server).await;
+
+            for (instrument, reason) in [
+                (
+                    "HYPE-PURR-SPOT",
+                    "Hyperliquid's spotMeta lists no spot pair HYPE/PURR",
+                ),
+                (
+                    "hype-usdc-SPOT",
+                    "Hyperliquid spells this spot pair HYPE/USDC, and reports its orders under \
+                     HYPE-USDC-SPOT; name the instrument that way",
+                ),
+                (
+                    "HYPE-USDC",
+                    "HYPE-USDC is not a Hyperliquid spot pair: expected BASE-QUOTE-SPOT, such as \
+                     HYPE-USDC-SPOT",
+                ),
+            ] {
+                for (read, result) in each_read(&client, &["HYPE-USDC-SPOT", instrument]).await {
+                    assert_eq!(
+                        result,
+                        Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(
+                            InstrumentNameExchange::new(instrument),
+                            reason.to_owned(),
+                        ))),
+                        "{read} {instrument}"
+                    );
+                }
+            }
+            // Checked even over an empty span (ending before it starts), which reads nothing.
+            let start = Utc::now();
+            let end = start - chrono::TimeDelta::hours(1);
+            let instrument = InstrumentNameExchange::new("HYPE-PURR-SPOT");
+            assert!(
+                matches!(
+                    client.fetch_trades(start, end, std::slice::from_ref(&instrument)).await,
+                    Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(name, _)))
+                        if name == instrument
+                ),
+                "an empty span skipped the check"
+            );
+            assert_eq!(account_reads(&server).await, 0);
+        }
+
+        #[tokio::test]
+        async fn reads_take_listed_pairs_and_a_snapshot_lists_each_complete() {
+            let (server, client) = resting_client().await;
+            serve_empty_account(&server).await;
+            let instruments = ["HYPE-USDC-SPOT", "PURR-USDC-SPOT"];
+
+            for (read, result) in each_read(&client, &instruments).await {
+                assert_eq!(result, Ok(()), "{read}");
+            }
+            let requested = instruments.map(InstrumentNameExchange::new);
+            let snapshot = client.account_snapshot(&[], &requested).await.unwrap();
+            let mut listed: Vec<_> = snapshot
+                .instruments
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.instrument.as_ref(),
+                        entry.orders.len(),
+                        entry.orders_complete,
+                    )
+                })
+                .collect();
+            listed.sort();
+            assert_eq!(
+                listed,
+                [("HYPE-USDC-SPOT", 0, true), ("PURR-USDC-SPOT", 0, true)]
+            );
+        }
+
+        #[tokio::test]
+        async fn reads_take_a_pair_listed_since_the_client_was_created() {
+            let (server, client) =
+                client_reading_spot_meta_again(ResponseTemplate::new(200).set_body_raw(
+                    super::super::super::spot_coins::spot_meta_with_new_pair(),
+                    "application/json",
+                ))
+                .await;
+            serve_empty_account(&server).await;
+
+            for (read, result) in each_read(&client, &["HYPE-PURR-SPOT"]).await {
+                assert_eq!(result, Ok(()), "{read}");
+            }
+        }
+
+        /// A pair the client holds no record of may have been listed since it read `spotMeta`,
+        /// so when `spotMeta` cannot be read again, whether the pair is listed is unknown: each
+        /// read fails with the connectivity error, and an order is not sent, rather than either
+        /// refusing the name. A pair held still passes.
+        #[tokio::test]
+        async fn a_pair_unchecked_for_want_of_spot_meta_fails_with_the_reads_error() {
+            let (server, client) = client_reading_spot_meta_again(ResponseTemplate::new(503)).await;
+            serve_empty_account(&server).await;
+
+            for (read, result) in each_read(&client, &["HYPE-PURR-SPOT"]).await {
+                assert!(
+                    matches!(&result, Err(UnindexedClientError::Connectivity(_))),
+                    "{read}: {result:?}"
+                );
+            }
+            let order = place(&client, "HYPE-PURR-SPOT", dec!(25), dec!(1)).await;
+            assert!(
+                matches!(
+                    &order.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::NotPlaced(
+                        NotPlacedReason::NotSent(_)
+                    )))
+                ),
+                "{:?}",
+                order.state
+            );
+            for (read, result) in each_read(&client, &["HYPE-USDC-SPOT"]).await {
+                assert_eq!(result, Ok(()), "{read}");
+            }
+            assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
+        /// A `spotMeta` that no longer parses is no connectivity fault: the reads fail with it,
+        /// and an order on a pair it was needed for is refused, saying why.
+        #[tokio::test]
+        async fn a_pair_unchecked_for_a_spot_meta_that_does_not_parse_is_refused_with_it() {
+            let (server, client) = client_reading_spot_meta_again(
+                ResponseTemplate::new(200).set_body_raw("not json", "application/json"),
+            )
+            .await;
+            serve_empty_account(&server).await;
+
+            for (read, result) in each_read(&client, &["HYPE-PURR-SPOT"]).await {
+                assert!(
+                    matches!(&result, Err(UnindexedClientError::Internal(msg)) if msg.contains("spotMeta")),
+                    "{read}: {result:?}"
+                );
+            }
+            let order = place(&client, "HYPE-PURR-SPOT", dec!(25), dec!(1)).await;
+            assert!(
+                matches!(
+                    &order.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+                        ApiError::InstrumentInvalid(instrument, reason)
+                    ))) if instrument.as_ref() == "HYPE-PURR-SPOT" && reason.starts_with(
+                        "Hyperliquid's spotMeta could not be read again to look for the spot \
+                         pair HYPE/PURR: "
+                    )
+                ),
+                "{:?}",
+                order.state
+            );
+            assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
+        /// A rate limit on the read of `spotMeta` is that read's own error, and stays transient:
+        /// the reads fail with it, and an order on a pair it was needed for is rejected with it,
+        /// unsent, rather than the name refused.
+        #[tokio::test]
+        async fn a_pair_unchecked_for_a_rate_limited_spot_meta_fails_with_the_rate_limit() {
+            let (server, client) = client_reading_spot_meta_again(ResponseTemplate::new(429)).await;
+            serve_empty_account(&server).await;
+            let rate_limited = ApiError::rate_limited(None);
+
+            for (read, result) in each_read(&client, &["HYPE-PURR-SPOT"]).await {
+                assert_eq!(
+                    result,
+                    Err(UnindexedClientError::Api(rate_limited.clone())),
+                    "{read}"
+                );
+            }
+            let order = place(&client, "HYPE-PURR-SPOT", dec!(25), dec!(1)).await;
+            assert_eq!(
+                order.state,
+                OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+                    rate_limited
+                )))
+            );
+            assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
         #[tokio::test]
         async fn a_spot_order_breaking_the_precision_rules_is_refused_unsent() {
             let (server, client) = resting_client().await;
@@ -2000,6 +2581,73 @@ mod tests {
                 );
             }
             assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
+        /// A spot order whose time in force Hyperliquid cannot honour for its kind is refused
+        /// unsent; one it honours goes out in its spelling, or with none on a trigger order.
+        #[tokio::test]
+        async fn a_spot_order_goes_out_only_with_a_time_in_force_hyperliquid_honours() {
+            let (server, client) = resting_client().await;
+            let trigger_price = dec!(24);
+
+            for (kind, tif) in [
+                (OrderKind::Limit, TimeInForce::FillOrKill),
+                (
+                    OrderKind::Stop { trigger_price },
+                    TimeInForce::GoodUntilCancelled { post_only: true },
+                ),
+                (
+                    OrderKind::StopLimit { trigger_price },
+                    TimeInForce::ImmediateOrCancel,
+                ),
+            ] {
+                let order =
+                    place_with(&client, "HYPE-USDC-SPOT", kind, tif, dec!(25), dec!(1)).await;
+                assert!(
+                    matches!(
+                        order.state,
+                        OrderState::Inactive(InactiveOrderState::OpenFailed(
+                            OrderError::UnsupportedTimeInForce { time_in_force, .. }
+                        )) if time_in_force == tif
+                    ),
+                    "{kind} {tif:?}: {:?}",
+                    order.state
+                );
+            }
+            assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+
+            for (kind, tif) in [
+                (
+                    OrderKind::Limit,
+                    TimeInForce::GoodUntilCancelled { post_only: true },
+                ),
+                (
+                    OrderKind::Stop { trigger_price },
+                    TimeInForce::ImmediateOrCancel,
+                ),
+            ] {
+                let order =
+                    place_with(&client, "HYPE-USDC-SPOT", kind, tif, dec!(25), dec!(1)).await;
+                assert!(
+                    matches!(order.state, OrderState::Active(_)),
+                    "{kind} {tif:?}: {:?}",
+                    order.state
+                );
+            }
+            let sent: Vec<_> = sent_orders(&server)
+                .await
+                .into_iter()
+                .map(|order| order["t"].clone())
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    serde_json::json!({"limit": {"tif": "Alo"}}),
+                    serde_json::json!({
+                        "trigger": {"isMarket": true, "triggerPx": "24", "tpsl": "sl"}
+                    }),
+                ]
+            );
         }
 
         #[tokio::test]
@@ -2074,6 +2722,7 @@ mod tests {
                     .await,
                 ),
                 known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
+                carried: CarriedFills::default(),
             };
             let instrument = InstrumentNameExchange::new("HYPE-USDC-SPOT");
             let key = OrderKey {
@@ -2297,12 +2946,12 @@ mod tests {
         assert_eq!(event.exchange, ExchangeId::HyperliquidSpot);
         match event.kind {
             AccountEventKind::OrderSnapshot(Snapshot(order)) => {
-                assert_eq!(order.key.instrument.as_ref(), "HYPE-USDC-SPOT");
-                assert_eq!(order.side, Side::Sell);
-                assert_eq!(order.price, Some(dec!(25.5)));
-                assert_eq!(order.quantity, dec!(10));
+                assert_eq!(order.order.key.instrument.as_ref(), "HYPE-USDC-SPOT");
+                assert_eq!(order.order.side, Side::Sell);
+                assert_eq!(order.order.price, Some(dec!(25.5)));
+                assert_eq!(order.order.quantity, dec!(10));
                 assert!(matches!(
-                    order.state,
+                    order.order.state,
                     crate::order::state::OrderState::Active(_)
                 ));
             }
@@ -2351,7 +3000,7 @@ mod tests {
     }
 
     /// Open-order rows on a perpetual, an indexed spot coin, PURR/USDC and an outcome coin, in
-    /// the `openOrders` response's shape. Values are synthetic.
+    /// the open-order listing's shape. Values are synthetic.
     fn open_order_rows(spot_coin: &str) -> Vec<OpenOrder> {
         serde_json::from_value(serde_json::json!([
             {"coin": "BTC", "side": "B", "limitPx": "50000", "sz": "0.1", "oid": 1,
@@ -2368,20 +3017,56 @@ mod tests {
 
     #[test]
     fn open_orders_on_indexed_coins_are_listed_and_other_markets_left_out() {
-        let orders = spot_open_orders(&open_order_rows("@107"), &test_spot_pairs(), &[]).unwrap();
+        let orders = spot_open_orders(
+            &open_order_rows("@107"),
+            &test_spot_pairs(),
+            &[],
+            &CarriedFills::default(),
+        )
+        .unwrap();
 
         let instruments: Vec<_> = orders.iter().map(|o| o.key.instrument.as_ref()).collect();
         assert_eq!(instruments, ["HYPE-USDC-SPOT", "PURR-USDC-SPOT"]);
 
         let hype_only = [InstrumentNameExchange::from("HYPE-USDC-SPOT")];
-        let orders =
-            spot_open_orders(&open_order_rows("@107"), &test_spot_pairs(), &hype_only).unwrap();
+        let orders = spot_open_orders(
+            &open_order_rows("@107"),
+            &test_spot_pairs(),
+            &hype_only,
+            &CarriedFills::default(),
+        )
+        .unwrap();
         assert_eq!(orders.len(), 1);
     }
 
     #[test]
+    fn a_listed_order_that_replaced_another_carries_its_fill() {
+        let carried = CarriedFills::default();
+        carried.carry(2, dec!(0.5));
+        let orders =
+            spot_open_orders(&open_order_rows("@107"), &test_spot_pairs(), &[], &carried).unwrap();
+
+        let hype = orders
+            .iter()
+            .find(|o| o.key.instrument.as_ref() == "HYPE-USDC-SPOT")
+            .unwrap();
+        assert_eq!(hype.quantity, dec!(2.5));
+        assert_eq!(hype.state.filled_quantity, dec!(0.5));
+        let purr = orders
+            .iter()
+            .find(|o| o.key.instrument.as_ref() == "PURR-USDC-SPOT")
+            .unwrap();
+        assert_eq!(purr.quantity, dec!(100));
+    }
+
+    #[test]
     fn an_open_order_on_a_spot_coin_missing_from_spot_meta_fails_the_list() {
-        let result = spot_open_orders(&open_order_rows("@999"), &test_spot_pairs(), &[]);
+        let result = spot_open_orders(
+            &open_order_rows("@999"),
+            &test_spot_pairs(),
+            &[],
+            &CarriedFills::default(),
+        );
         assert!(
             matches!(&result, Err(UnindexedClientError::Internal(msg)) if msg.contains("@999")),
             "a list missing an order must not read as complete: {result:?}"

@@ -32,21 +32,13 @@ use std::{
 use tokio::sync::mpsc;
 
 /// One stream's view of a connection it shares with other streams: the raw frames carrying its own
-/// subscriptions, in the order the socket delivered them, and whatever the connection handed it on
-/// attaching.
+/// subscriptions, in the order the socket delivered them.
 ///
 /// Implemented by each sharing provider's attachment, such as `AlpacaAttachment`. Sealed: only
 /// this crate's providers share a connection.
 pub trait SharedTransport:
     Stream<Item = Result<WsMessage, WsError>> + Unpin + Send + sealed::Sealed
 {
-    /// What the connection hands a stream on attaching, for its transformer: `()` for a provider
-    /// with nothing to hand over.
-    type Attached: Send;
-
-    /// Take what the connection handed the stream on attaching. Called once, before any frame is
-    /// read.
-    fn take_attached(&mut self) -> Self::Attached;
 }
 
 pub(crate) mod sealed {
@@ -54,24 +46,10 @@ pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
-/// A transformer that takes what its stream's connection handed over on attaching.
-///
-/// Every transformer takes `()`, the nothing most providers hand over. A provider handing over
-/// more implements it for its own transformer, which receives it before any frame is processed.
-pub trait AttachedTransformer<Attached> {
-    /// Take what the connection handed the stream on attaching.
-    fn attached(&mut self, attached: Attached);
-}
-
-impl<T> AttachedTransformer<()> for T {
-    fn attached(&mut self, (): ()) {}
-}
-
 /// The market stream every provider sharing a connection among its streams is served over.
 ///
 /// Parses and transforms exactly as the standard WebSocket stream does. It differs in what it
-/// reads — its [`SharedTransport`] view of the subscriber's shared connection — and in handing the
-/// transformer what the connection handed the stream on attaching.
+/// reads: its [`SharedTransport`] view of the subscriber's shared connection.
 ///
 /// Nothing is sent on the stream's behalf: the connection alone writes to the shared socket, so
 /// the transformer is handed a sender nobody reads.
@@ -127,19 +105,12 @@ where
     Instrument: InstrumentData,
     Kind: SubscriptionKind + Send + Sync,
     Kind::Event: Send + Sync,
-    StreamTransformer: ExchangeTransformer<Exchange, Instrument::Key, Kind>
-        + AttachedTransformer<Transport::Attached>
-        + Send,
+    StreamTransformer: ExchangeTransformer<Exchange, Instrument::Key, Kind> + Send,
     WebSocketSerdeParser:
         StreamParser<StreamTransformer::Input, Message = WsMessage, Error = WsError>,
 {
     /// Attach to the subscriber's shared connection, and assemble the stream around the kind's
     /// transformer.
-    ///
-    /// What the connection handed the stream on attaching reaches the transformer **before** any
-    /// frame is processed. The connection routes a batch's frames into its attachment from the
-    /// moment the batch is registered, so frames can already be waiting there when the attach
-    /// returns; handing it over any later would let them past it.
     async fn init<SnapFetcher>(
         subscriber: &Exchange::Subscriber,
         subscriptions: &[Subscription<Exchange, Instrument, Kind>],
@@ -150,7 +121,7 @@ where
             Identifier<Exchange::Channel> + Identifier<Exchange::Market>,
     {
         let Subscribed {
-            transport: mut attachment,
+            transport: attachment,
             map: instrument_map,
             buffered_websocket_events,
         } = subscriber.subscribe(subscriptions).await?;
@@ -163,7 +134,6 @@ where
 
         let mut transformer =
             StreamTransformer::init(instrument_map, &initial_snapshots, ws_sink_tx).await?;
-        transformer.attached(attachment.take_attached());
 
         // Empty for a sharing provider, whose connection routes frames into the attachment rather
         // than reading ahead of it, but processed through the generic path so the `Subscribed`

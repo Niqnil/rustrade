@@ -7,7 +7,7 @@ use derive_more::{Constructor, From};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
-    asset::QuoteAsset,
+    asset::{QuoteAsset, SameAsset},
     instrument::{Instrument, kind::InstrumentKind, round_toward_zero_to_step},
 };
 use serde::{Deserialize, Serialize};
@@ -272,7 +272,9 @@ impl<AssetKey, InstrumentKey> Trade<AssetKey, InstrumentKey> {
     ///   spot instrument, spot margin included. A derivative's position is counted in contracts,
     ///   and an inverse contract pays its fees in the settlement coin, so a fee there never
     ///   changes the quantity. A fee in quote or a third asset, such as BNB, and a fee of zero
-    ///   are not netted.
+    ///   are not netted. The fee's asset is compared with the base by [`SameAsset`]: on unindexed
+    ///   keys, a fee reported as `BTC` against a base built as `btc` is in the base. On a pair whose
+    ///   base and quote are one asset, a fee in it is in the base and is netted.
     /// - **A reduce-only move never grows or flips the position.** When
     ///   [`ReduceOnly::is_reduce_only`], a netted
     ///   move larger than the opposite position `held` is cut to land it flat, and one that does
@@ -324,11 +326,11 @@ impl<AssetKey, InstrumentKey> Trade<AssetKey, InstrumentKey> {
         reduce_only: ReduceOnly,
     ) -> Option<HoldingMove>
     where
-        AssetKey: PartialEq,
+        AssetKey: SameAsset,
     {
         let base_fee = matches!(instrument.kind, InstrumentKind::Spot)
-            && self.fees.asset == instrument.underlying.base
-            && !self.fees.fees.is_zero();
+            && !self.fees.fees.is_zero()
+            && self.fees.asset.is_same_asset(&instrument.underlying.base);
         let netted = signed(self.side, self.quantity.abs())
             - if base_fee {
                 self.fees.fees
@@ -512,7 +514,7 @@ where
 /// | Binance Spot / Margin | `Order` only |
 /// | Hyperliquid | `Order` only |
 /// | Alpaca | `Order` on fills; [`Expiry`](Self::Expiry), [`Exercise`](Self::Exercise), [`Assignment`](Self::Assignment) and [`External`](Self::External) from `AlpacaClient::fetch_option_events` |
-/// | [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) | [`Liquidation`](Self::Liquidation) (opt-in), `Order` |
+/// | [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) | [`Liquidation`](Self::Liquidation) (opt-in), [`Expiry`](Self::Expiry), [`Exercise`](Self::Exercise), [`Assignment`](Self::Assignment), `Order` |
 /// | The `rustrade` engine's expiry settlement | [`Expiry`](Self::Expiry) |
 ///
 /// - **Interactive Brokers** flags a fill of an IB-initiated liquidation. Another API client's
@@ -525,8 +527,9 @@ where
 /// - **Alpaca** marks no liquidation. Option assignment, exercise and expiry are account
 ///   activities, which this crate does not read.
 /// - The **simulated venue** reports the forced trades of a spot margin liquidation, which
-///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) opts into, with no client
-///   order id.
+///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) opts into, and the sale of a
+///   long option the account cannot afford to exercise, which
+///   [`ExpirySellOut`](crate::expiry::ExpirySellOut) opts into, both with no client order id.
 ///
 /// A forced variant takes precedence over [`External`](Self::External): a liquidation is
 /// reported as a liquidation whoever placed the order it closed.
@@ -549,7 +552,8 @@ pub enum TradeOrigin {
     /// a guarantee that this client placed the order.
     #[default]
     Order,
-    /// The venue or broker closed the position because the account fell short of margin.
+    /// The venue or broker closed the position because the account fell short of margin, or, for
+    /// a long option before expiry, of the cash or shares its exercise needs.
     Liquidation,
     /// The venue reduced the position against a counterparty it was liquidating
     /// (auto-deleveraging).
@@ -779,7 +783,7 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use rustrade_instrument::{
-        asset::{Asset, name::AssetNameExchange},
+        asset::{Asset, AssetIndex, name::AssetNameExchange},
         exchange::ExchangeId,
         instrument::{
             kind::perpetual::PerpetualContract,
@@ -855,17 +859,13 @@ mod tests {
 
     // --- holding_move ------------------------------------------------------------------------
 
-    /// A spot BTC/USDT instrument, with a quantity step in BTC when `step` is given.
+    /// A spot BTC/USDT instrument, with a quantity step in its base when `step` is given.
     fn btc_usdt(step: Option<Decimal>) -> Instrument<ExchangeId, Asset> {
         let mut instrument = test_utils::instrument(ExchangeId::BinanceSpot, "btc", "usdt");
         instrument.spec = step.map(|step| {
             InstrumentSpec::new(
                 InstrumentSpecPrice::new(dec!(0.01), dec!(0.01)),
-                InstrumentSpecQuantity::new(
-                    OrderQuantityUnits::Asset(test_utils::asset("btc")),
-                    step,
-                    step,
-                ),
+                InstrumentSpecQuantity::new(OrderQuantityUnits::Base, step, step),
                 InstrumentSpecNotional::new(Decimal::ZERO),
             )
         });
@@ -874,6 +874,16 @@ mod tests {
 
     /// A fill of `quantity` on `side`, charged `fee` in `fee_asset`.
     fn fill(side: Side, quantity: Decimal, fee_asset: &str, fee: Decimal) -> Trade<Asset, ()> {
+        fill_in(side, quantity, test_utils::asset(fee_asset), fee)
+    }
+
+    /// [`fill`] with its fee asset keyed as `AssetKey`.
+    fn fill_in<AssetKey>(
+        side: Side,
+        quantity: Decimal,
+        fee_asset: AssetKey,
+        fee: Decimal,
+    ) -> Trade<AssetKey, ()> {
         Trade::new(
             TradeId::new("t-1"),
             OrderId::new("o-1"),
@@ -884,7 +894,7 @@ mod tests {
             dec!(100),
             quantity,
             None,
-            AssetFees::new(test_utils::asset(fee_asset), fee, None),
+            AssetFees::new(fee_asset, fee, None),
         )
     }
 
@@ -943,6 +953,78 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// On unindexed keys, a fee spelled unlike the base in ASCII case (`BTC` against `btc`) is
+    /// in the base: it is netted and the position rounded to the step, exactly as on the indices
+    /// an indexed client resolves both names to.
+    #[test]
+    fn holding_move_nets_a_base_fee_spelled_in_another_case_as_the_index_does() {
+        let spot = btc_usdt(Some(dec!(0.01)));
+        let held = dec!(2);
+        let expected = moved(Side::Buy, dec!(0.99), dec!(0.009));
+
+        let indexed = spot
+            .clone()
+            .map_asset_key_with_lookup(|asset| {
+                Ok::<_, ()>(AssetIndex(usize::from(asset.name_exchange.name() != "btc")))
+            })
+            .unwrap();
+        let by_index = fill_in(Side::Buy, dec!(1), AssetIndex(0), dec!(0.001));
+        assert_eq!(
+            by_index.holding_move(&indexed, held, ReduceOnly::No),
+            expected
+        );
+
+        let by_name = spot
+            .clone()
+            .map_asset_key_with_lookup(|asset| Ok::<_, ()>(asset.name_exchange.clone()))
+            .unwrap();
+        for fee_asset in ["btc", "BTC", "Btc"] {
+            let trade = fill_in(
+                Side::Buy,
+                dec!(1),
+                AssetNameExchange::new(fee_asset),
+                dec!(0.001),
+            );
+            assert_eq!(
+                trade.holding_move(&by_name, held, ReduceOnly::No),
+                expected,
+                "AssetNameExchange {fee_asset}"
+            );
+            assert_eq!(
+                fill(Side::Buy, dec!(1), fee_asset, dec!(0.001)).holding_move(
+                    &spot,
+                    held,
+                    ReduceOnly::No
+                ),
+                expected,
+                "Asset {fee_asset}"
+            );
+        }
+
+        let bnb = fill_in(
+            Side::Buy,
+            dec!(1),
+            AssetNameExchange::new("BNB"),
+            dec!(0.001),
+        );
+        assert_eq!(bnb.holding_move(&by_name, held, ReduceOnly::No), None);
+    }
+
+    /// A pair whose base and quote are one asset: a fee in it left the base, so it is netted.
+    #[test]
+    fn holding_move_nets_a_fee_on_a_pair_whose_base_is_its_quote() {
+        let mut spot = btc_usdt(None);
+        spot.underlying.quote = test_utils::asset("BTC");
+        assert_eq!(
+            fill(Side::Buy, dec!(1), "btc", dec!(0.001)).holding_move(
+                &spot,
+                Decimal::ZERO,
+                ReduceOnly::No
+            ),
+            moved(Side::Buy, dec!(0.999), Decimal::ZERO)
+        );
     }
 
     #[test]

@@ -3,41 +3,48 @@
 
 use super::*;
 use crate::{
+    client::mock::TimeInForceRules,
     expiry::LongOptionExpiry,
     fee::PerContractFeeModel,
-    order::request::{RequestCancel, RequestOpen},
+    order::{
+        TimeInForceKind,
+        request::{RequestCancel, RequestOpen},
+    },
     short_option::{Collateral, ShortPutCollateral},
 };
 use rustrade_instrument::instrument::{
-    kind::option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+    kind::{
+        InstrumentKindDiscriminant,
+        option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+    },
     name::InstrumentNameInternal,
     quote::InstrumentQuoteAsset,
 };
 
-const STRIKE: &str = "100";
+pub(super) const STRIKE: &str = "100";
 
-fn usd() -> AssetNameExchange {
+pub(super) fn usd() -> AssetNameExchange {
     AssetNameExchange::new("usd")
 }
 
-fn spy() -> AssetNameExchange {
+pub(super) fn spy() -> AssetNameExchange {
     AssetNameExchange::new("spy")
 }
 
-fn spy_name() -> InstrumentNameExchange {
+pub(super) fn spy_name() -> InstrumentNameExchange {
     InstrumentNameExchange::new("SPY")
 }
 
-fn option_name() -> InstrumentNameExchange {
+pub(super) fn option_name() -> InstrumentNameExchange {
     InstrumentNameExchange::new("SPY_C100")
 }
 
 /// The instant every option here expires.
-fn expiry() -> DateTime<Utc> {
+pub(super) fn expiry() -> DateTime<Utc> {
     time(100)
 }
 
-fn spy_instrument() -> Instrument<ExchangeId, AssetNameExchange> {
+pub(super) fn spy_instrument() -> Instrument<ExchangeId, AssetNameExchange> {
     Instrument {
         exchange: EXCHANGE,
         name_internal: InstrumentNameInternal::new("spy"),
@@ -54,7 +61,7 @@ fn spy_instrument() -> Instrument<ExchangeId, AssetNameExchange> {
 }
 
 /// A 100-share option on SPY struck at [`STRIKE`], expiring at [`expiry`].
-fn option_instrument(
+pub(super) fn option_instrument(
     kind: OptionKind,
     settlement: OptionSettlement,
 ) -> Instrument<ExchangeId, AssetNameExchange> {
@@ -81,7 +88,7 @@ fn option_instrument(
     }
 }
 
-fn config(usd_balance: &str, fee_model: FeeModelConfig) -> MockExecutionConfig {
+pub(super) fn config(usd_balance: &str, fee_model: FeeModelConfig) -> MockExecutionConfig {
     config_from_balances(
         vec![funded(usd(), d(usd_balance)), funded(spy(), Decimal::ZERO)],
         fee_model,
@@ -105,7 +112,7 @@ fn priced_venue(usd_balance: &str, fee_model: FeeModelConfig) -> SimulatedVenue 
 }
 
 /// A market-driven venue listing SPY and the option, with `configure` applied to its config.
-fn driven_venue(
+pub(super) fn driven_venue(
     kind: OptionKind,
     settlement: OptionSettlement,
     configure: impl FnOnce(&mut MockExecutionConfig),
@@ -119,7 +126,7 @@ fn driven_venue(
 }
 
 /// SPY and the option, as [`driven_venue`] lists them.
-fn driven_instruments(
+pub(super) fn driven_instruments(
     kind: OptionKind,
     settlement: OptionSettlement,
 ) -> FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>> {
@@ -146,7 +153,7 @@ fn restored(
     .expect("a venue's own snapshot restores")
 }
 
-fn option_request(
+pub(super) fn option_request(
     side: Side,
     quantity: &str,
     market: Option<MarketSnapshot>,
@@ -154,13 +161,13 @@ fn option_request(
     request(option_name(), side, quantity, market)
 }
 
-fn balance(venue: &SimulatedVenue, asset: AssetNameExchange) -> Balance {
+pub(super) fn balance(venue: &SimulatedVenue, asset: AssetNameExchange) -> Balance {
     venue.balances(&[asset]).remove(0).balance
 }
 
 /// The option position the venue reports, `None` while flat.
-fn option_position(venue: &SimulatedVenue) -> Option<Decimal> {
-    let snapshot = venue.account_snapshot();
+pub(super) fn option_position(venue: &SimulatedVenue) -> Option<Decimal> {
+    let snapshot = venue.account_snapshot(&[], &[]).unwrap();
     let instrument = snapshot
         .instruments
         .iter()
@@ -174,13 +181,13 @@ fn option_position(venue: &SimulatedVenue) -> Option<Decimal> {
 }
 
 /// Feeds SPY at `price` at `at`, and the option at `option` (for its fills).
-fn feed(venue: &mut SimulatedVenue, spy_price: &str, option: &str, at: DateTime<Utc>) {
+pub(super) fn feed(venue: &mut SimulatedVenue, spy_price: &str, option: &str, at: DateTime<Utc>) {
     let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded(spy_price)), at);
     let _ = venue.apply_market(&option_name(), MarketObservation::new(traded(option)), at);
 }
 
 /// Buys `quantity` of the option on a market-driven venue at `price`.
-fn buy(venue: &mut SimulatedVenue, quantity: &str) {
+pub(super) fn buy(venue: &mut SimulatedVenue, quantity: &str) {
     let outcome = venue.open_order(option_request(Side::Buy, quantity, None));
     assert!(
         outcome.response.state.is_accepted(),
@@ -189,7 +196,7 @@ fn buy(venue: &mut SimulatedVenue, quantity: &str) {
     );
 }
 
-fn trades(
+pub(super) fn trades(
     events: &[UnindexedAccountEvent],
 ) -> Vec<&Trade<AssetNameExchange, InstrumentNameExchange>> {
     events
@@ -222,6 +229,64 @@ fn a_buy_pays_the_premium_times_the_contract_size_and_a_per_contract_fee() {
     assert_eq!(paid.balance.free, paid.balance.total);
     assert_eq!(filled_trade(&outcome).fees.fees, d("1.30"));
     assert_eq!(option_position(&venue), Some(d("2")));
+}
+
+#[test]
+fn a_venue_ruled_to_take_only_day_and_gtc_options_refuses_an_option_ioc_and_takes_a_spot_one() {
+    let mut config = config("100000", FeeModelConfig::default());
+    config.long_option_expiry = LongOptionExpiry::Lapse;
+    config.time_in_force = TimeInForceRules::new().with_accepted(
+        InstrumentKindDiscriminant::Option,
+        &[
+            TimeInForceKind::GoodUntilEndOfDay,
+            TimeInForceKind::GoodUntilCancelled,
+        ],
+    );
+    let mut instruments = instruments_of(spy_instrument());
+    let option = option_instrument(OptionKind::Call, OptionSettlement::Physical);
+    instruments.insert(option.name_exchange.clone(), option);
+    let mut venue = SimulatedVenue::new(&config, instruments);
+    advance(&mut venue, time(1));
+    let with = |mut request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
+                time_in_force| {
+        request.state.time_in_force = time_in_force;
+        request
+    };
+
+    let refused = venue.open_order(with(
+        option_request(Side::Buy, "1", market_prices("1.5")),
+        TimeInForce::ImmediateOrCancel,
+    ));
+    assert!(refused.events.is_empty(), "{:?}", refused.events);
+    match &refused.response.state {
+        OrderState::Inactive(InactiveOrderState::OpenFailed(
+            OrderError::UnsupportedTimeInForce {
+                time_in_force: TimeInForce::ImmediateOrCancel,
+                reason,
+                ..
+            },
+        )) => assert!(
+            reason.contains("GoodUntilCancelled, GoodUntilEndOfDay for option orders"),
+            "{reason}"
+        ),
+        other => panic!("expected UnsupportedTimeInForce, got: {other:?}"),
+    }
+    assert_eq!(option_position(&venue), None);
+
+    let day = venue.open_order(with(
+        option_request(Side::Buy, "1", market_prices("1.5")),
+        TimeInForce::GoodUntilEndOfDay,
+    ));
+    assert!(day.response.state.is_accepted(), "{:?}", day.response.state);
+    let spot = venue.open_order(with(
+        request(spy_name(), Side::Buy, "1", market_prices("400")),
+        TimeInForce::ImmediateOrCancel,
+    ));
+    assert!(
+        spot.response.state.is_accepted(),
+        "{:?}",
+        spot.response.state
+    );
 }
 
 #[test]
@@ -594,11 +659,11 @@ fn expiry_retires_the_orders_still_working_on_the_option() {
         .expect("the resting order is retired");
     assert!(
         matches!(
-            retired.state,
+            retired.order.state,
             UnindexedOrderState::Inactive(InactiveOrderState::Expired(_))
         ),
         "{:?}",
-        retired.state
+        retired.order.state
     );
     assert_eq!(
         balance(&venue, usd()).free,
@@ -699,8 +764,8 @@ fn a_restored_venue_still_waits_to_settle_an_expiry_it_had_no_price_for() {
 }
 
 /// One option contract held long since `initial_state`, bought at 1.50.
-fn held_option() -> InstrumentAccountSnapshot<ExchangeId, AssetNameExchange, InstrumentNameExchange>
-{
+pub(super) fn held_option()
+-> InstrumentAccountSnapshot<ExchangeId, AssetNameExchange, InstrumentNameExchange> {
     InstrumentAccountSnapshot {
         instrument: option_name(),
         orders: Vec::new(),
@@ -720,7 +785,7 @@ fn held_option() -> InstrumentAccountSnapshot<ExchangeId, AssetNameExchange, Ins
 }
 
 /// A good-till-cancelled limit order on `instrument`, identified by `cid`.
-fn limit(
+pub(super) fn limit(
     instrument: InstrumentNameExchange,
     side: Side,
     price: &str,
@@ -1091,13 +1156,13 @@ fn a_lapsing_option_expired_before_the_clock_first_moves_lapses_without_a_price(
 // -------------------------------------------------------------------------------------------
 
 /// Sets the account's opening balances to `usd` and `spy`.
-fn funds(usd_balance: &str, spy_balance: &str) -> impl FnOnce(&mut MockExecutionConfig) {
+pub(super) fn funds(usd_balance: &str, spy_balance: &str) -> impl FnOnce(&mut MockExecutionConfig) {
     let balances = vec![funded(usd(), d(usd_balance)), funded(spy(), d(spy_balance))];
     move |config| config.initial_state.balances = balances
 }
 
 /// Sells `quantity` of the option on a market-driven venue, asserting it fills.
-fn sell(venue: &mut SimulatedVenue, quantity: &str) -> Vec<UnindexedAccountEvent> {
+pub(super) fn sell(venue: &mut SimulatedVenue, quantity: &str) -> Vec<UnindexedAccountEvent> {
     let outcome = venue.open_order(option_request(Side::Sell, quantity, None));
     assert!(
         outcome.response.state.is_accepted(),
@@ -1108,14 +1173,14 @@ fn sell(venue: &mut SimulatedVenue, quantity: &str) -> Vec<UnindexedAccountEvent
 }
 
 /// What [`SimulatedVenue::collateral_held`] reports for a short holding `amount` of `asset`.
-fn collateral(asset: AssetNameExchange, amount: &str) -> Option<Collateral> {
+pub(super) fn collateral(asset: AssetNameExchange, amount: &str) -> Option<Collateral> {
     Some(Collateral {
         asset,
         amount: d(amount),
     })
 }
 
-fn totals(venue: &SimulatedVenue, asset: AssetNameExchange) -> (Decimal, Decimal) {
+pub(super) fn totals(venue: &SimulatedVenue, asset: AssetNameExchange) -> (Decimal, Decimal) {
     let balance = balance(venue, asset);
     (balance.total, balance.free)
 }
@@ -1393,6 +1458,51 @@ fn a_buyback_the_account_cannot_pay_for_keeps_the_collateral_held() {
         "3100 to pay, 150 free"
     );
     assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+    assert_eq!(option_position(&venue), Some(d("-1")));
+}
+
+/// As above, but with `free` charged below zero while the short is open, as a holding cost the
+/// account cannot cover leaves it. Holding the collateral again after the refused buyback must not
+/// be refused for the shortfall: the buyback is refused and the collateral stays held.
+#[test]
+fn a_refused_buyback_with_free_below_zero_keeps_the_collateral_held() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |_| {});
+    feed(&mut venue, "100", "1.5", time(2));
+    sell(&mut venue, "1");
+    assert_eq!(totals(&venue, usd()), (d("10150"), d("150")));
+
+    let _ = venue
+        .account
+        .charge(&usd(), d("-10100"), DateTime::<Utc>::MIN_UTC);
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("50"), d("-9950")),
+        "the charge overdraws free"
+    );
+    feed(&mut venue, "100", "1", time(3));
+
+    let outcome = venue.open_order(option_request(Side::Buy, "1", None));
+
+    assert!(
+        matches!(
+            &outcome.response.state,
+            OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+                ApiError::BalanceInsufficient(Some(asset), _)
+            ))) if *asset == usd()
+        ),
+        "100 to pay, 50 in the account: {:?}",
+        outcome.response.state
+    );
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    assert_eq!(
+        totals(&venue, usd()),
+        (d("50"), d("-9950")),
+        "the collateral is held again on top of the overdrawn free"
+    );
+    assert_eq!(
+        venue.collateral_held(&option_name()),
+        collateral(usd(), "10000")
+    );
     assert_eq!(option_position(&venue), Some(d("-1")));
 }
 
@@ -1723,7 +1833,7 @@ fn a_resting_covered_call_whose_fee_exceeds_its_premium_is_cancelled_at_its_fill
         time(3),
     );
 
-    assert!(venue.orders_open(&[]).is_empty());
+    assert!(venue.orders_open(&[]).unwrap().is_empty());
     assert_eq!(option_position(&venue), None);
     assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
     assert_eq!(totals(&venue, usd()), (Decimal::ZERO, Decimal::ZERO));
@@ -1910,38 +2020,82 @@ fn a_seeded_short_holds_its_collateral_out_of_the_seeded_balance() {
 }
 
 #[test]
-#[should_panic(expected = "does not cover")]
-fn a_seeded_short_the_seeded_balance_does_not_cover_panics() {
+fn a_seeded_short_the_seeded_balance_does_not_cover_is_refused() {
     let mut config = config("9999", FeeModelConfig::default());
     config.initial_state.instruments.push(held_short());
 
-    let _ = SimulatedVenue::new_market_driven(
+    let refused = SimulatedVenue::try_new_market_driven(
         &config,
         driven_instruments(OptionKind::Put, OptionSettlement::Physical),
+    );
+
+    assert_eq!(
+        refused.err(),
+        Some(VenueConfigError::OptionCollateralNotCovered {
+            instrument: option_name(),
+            quantity: d("-1"),
+            asset: usd(),
+            amount: d("10000"),
+            free: d("9999"),
+        })
     );
 }
 
 #[test]
-#[should_panic(expected = "cash-settled call")]
-fn a_seeded_short_cash_settled_call_panics() {
+fn a_seeded_short_cash_settled_call_is_refused() {
     let mut config = config("1000000", FeeModelConfig::default());
     config.initial_state.instruments.push(held_short());
 
-    let _ = SimulatedVenue::new_market_driven(
+    let refused = SimulatedVenue::try_new_market_driven(
         &config,
         driven_instruments(OptionKind::Call, OptionSettlement::Cash),
     );
+
+    assert_eq!(
+        refused.err(),
+        Some(VenueConfigError::OptionShortUnsecurable(option_name()))
+    );
+}
+
+/// Only a cash-settled call is unsecurable: a physically settled call is secured by the
+/// underlying, and a cash-settled put by cash.
+#[test]
+fn a_seeded_short_call_or_cash_settled_put_is_secured() {
+    for (kind, settlement) in [
+        (OptionKind::Call, OptionSettlement::Physical),
+        (OptionKind::Put, OptionSettlement::Cash),
+    ] {
+        let mut config = config_from_balances(
+            vec![funded(usd(), d("1000000")), funded(spy(), d("100"))],
+            FeeModelConfig::default(),
+        );
+        config.initial_state.instruments.push(held_short());
+
+        let built =
+            SimulatedVenue::try_new_market_driven(&config, driven_instruments(kind, settlement));
+
+        assert!(built.is_ok(), "{kind:?} {settlement:?}: {:?}", built.err());
+    }
 }
 
 #[test]
-#[should_panic(expected = "holds no balance of")]
-fn a_seeded_short_without_a_balance_of_its_collateral_asset_panics() {
+fn a_seeded_short_without_a_balance_of_its_collateral_asset_is_refused() {
     let mut config = config_from_balances(vec![funded(spy(), d("100"))], FeeModelConfig::default());
     config.initial_state.instruments.push(held_short());
 
-    let _ = SimulatedVenue::new_market_driven(
+    let refused = SimulatedVenue::try_new_market_driven(
         &config,
         driven_instruments(OptionKind::Put, OptionSettlement::Physical),
+    );
+
+    assert_eq!(
+        refused.err(),
+        Some(VenueConfigError::OptionCollateralNotHeld {
+            instrument: option_name(),
+            quantity: d("-1"),
+            asset: usd(),
+            amount: d("10000"),
+        })
     );
 }
 
@@ -1968,7 +2122,7 @@ fn a_request_priced_venue_that_exercises_counts_resting_buys_against_the_short()
             .collect(),
         {
             let mut book = OpenOrders::default();
-            book.insert(
+            book.insert(RestingOrder::new(
                 Order {
                     key: OrderKey {
                         exchange: EXCHANGE,
@@ -1988,7 +2142,7 @@ fn a_request_priced_venue_that_exercises_counts_resting_buys_against_the_short()
                     },
                 },
                 None,
-            )
+            ))
             .unwrap();
             book
         },
@@ -2132,4 +2286,86 @@ fn an_exercised_call_without_the_cash_on_a_margin_venue_borrows_it_and_charges_i
         ),
         "the interest follows the delivery's trade: {events:?}"
     );
+}
+
+// -------------------------------------------------------------------------------------------
+// Amends: refused for an option order.
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn an_option_orders_amend_is_refused_and_changes_nothing() {
+    use crate::order::{
+        amend::{AmendPatch, AmendTarget, RequestAmend},
+        request::OrderRequestAmend,
+    };
+
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |_| {});
+    feed(&mut venue, "100", "1.5", time(2));
+    let rested = venue.open_order(limit(option_name(), Side::Buy, "1", "1", "bid"));
+    assert!(rested.response.state.is_accepted());
+    let usd_before = totals(&venue, usd());
+    let order = venue
+        .account
+        .orders()
+        .get(&ClientOrderId::new("bid"))
+        .cloned()
+        .unwrap();
+
+    let outcome = venue.amend_order(OrderRequestAmend {
+        key: order.key.clone(),
+        state: RequestAmend::new(
+            order.state.id.clone(),
+            AmendPatch::default().with_price(d("1.2")),
+            AmendTarget {
+                side: order.side,
+                price: order.price,
+                quantity: order.quantity,
+                kind: order.kind,
+                time_in_force: order.time_in_force,
+                reduce_only: None,
+            },
+            Decimal::ZERO,
+        ),
+    });
+
+    assert!(outcome.events.is_empty());
+    assert!(
+        matches!(
+            outcome.response.state,
+            Err(OrderError::AmendRefused(AmendRefusal::Venue(_)))
+        ),
+        "{:?}",
+        outcome.response.state
+    );
+    assert_eq!(totals(&venue, usd()), usd_before);
+    assert_eq!(
+        venue.account.orders().get(&ClientOrderId::new("bid")),
+        Some(&order)
+    );
+}
+
+/// What a resting sell closes is measured behind the other resting sells, leaving out the one
+/// named: an order costed while it is still on the book does not count against itself.
+#[test]
+fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |_| {});
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "2");
+    let rested = venue.open_order(limit(option_name(), Side::Sell, "5", "1", "ask"));
+    assert!(rested.response.state.is_accepted());
+    let terms = venue.instrument_terms(&option_name()).unwrap();
+    let position = venue.net_position(&terms, &option_name());
+    assert_eq!(position.quantity, d("2"));
+
+    let behind_all = venue.behind_resting(&terms, &option_name(), Side::Sell, position, None);
+    let behind_others = venue.behind_resting(
+        &terms,
+        &option_name(),
+        Side::Sell,
+        position,
+        Some(&ClientOrderId::new("ask")),
+    );
+
+    assert_eq!(behind_all.quantity, d("1"), "the resting sell of 1 counted");
+    assert_eq!(behind_others.quantity, d("2"), "and left out");
 }

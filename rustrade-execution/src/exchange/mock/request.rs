@@ -2,19 +2,29 @@ use crate::{
     UnindexedAccountSnapshot,
     balance::AssetBalance,
     borrow_capacity::BorrowCapacity,
-    error::UnindexedApiError,
+    error::{UnindexedApiError, UnindexedOrderError},
+    exchange::mock::{CorporateActionResponse, ExternalChange},
+    exercise::{ExerciseAck, ExerciseInstruction},
     order::{
         Order, UnindexedInactiveOrder, UnindexedOrderKey,
-        request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
+        id::ClientOrderId,
+        request::{
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseAmend,
+            UnindexedOrderResponseCancel,
+        },
         state::{Open, UnindexedOrderState},
     },
     trade::Trade,
 };
 use chrono::{DateTime, Utc};
 use rustrade_instrument::{
-    Side, asset::name::AssetNameExchange, exchange::ExchangeId,
+    Side,
+    asset::name::AssetNameExchange,
+    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
+    exchange::ExchangeId,
     instrument::name::InstrumentNameExchange,
 };
+use smol_str::SmolStr;
 use tokio::sync::oneshot;
 
 #[derive(Debug)]
@@ -30,11 +40,17 @@ impl MockExchangeRequest {
 
     pub fn fetch_account_snapshot(
         time_request: DateTime<Utc>,
-        response_tx: oneshot::Sender<UnindexedAccountSnapshot>,
+        assets: Vec<AssetNameExchange>,
+        instruments: Vec<InstrumentNameExchange>,
+        response_tx: oneshot::Sender<Result<UnindexedAccountSnapshot, UnindexedApiError>>,
     ) -> Self {
         Self::new(
             time_request,
-            MockExchangeRequestKind::FetchAccountSnapshot { response_tx },
+            MockExchangeRequestKind::FetchAccountSnapshot {
+                assets,
+                instruments,
+                response_tx,
+            },
         )
     }
 
@@ -55,7 +71,9 @@ impl MockExchangeRequest {
     pub fn fetch_orders_open(
         time_request: DateTime<Utc>,
         instruments: Vec<InstrumentNameExchange>,
-        response_tx: oneshot::Sender<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>>,
+        response_tx: oneshot::Sender<
+            Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedApiError>,
+        >,
     ) -> Self {
         Self::new(
             time_request,
@@ -82,6 +100,22 @@ impl MockExchangeRequest {
         )
     }
 
+    pub fn instruct_exercise(
+        time_request: DateTime<Utc>,
+        instrument: InstrumentNameExchange,
+        instruction: ExerciseInstruction,
+        response_tx: oneshot::Sender<Result<ExerciseAck, UnindexedApiError>>,
+    ) -> Self {
+        Self::new(
+            time_request,
+            MockExchangeRequestKind::InstructExercise {
+                response_tx,
+                instrument,
+                instruction,
+            },
+        )
+    }
+
     pub fn fetch_orders_ended(
         time_request: DateTime<Utc>,
         orders: Vec<UnindexedOrderKey>,
@@ -98,9 +132,12 @@ impl MockExchangeRequest {
 
     pub fn fetch_trades(
         time_request: DateTime<Utc>,
-        response_tx: oneshot::Sender<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>>,
+        response_tx: oneshot::Sender<
+            Result<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>, UnindexedApiError>,
+        >,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        instruments: Vec<InstrumentNameExchange>,
     ) -> Self {
         Self::new(
             time_request,
@@ -108,6 +145,7 @@ impl MockExchangeRequest {
                 response_tx,
                 start,
                 end,
+                instruments,
             },
         )
     }
@@ -129,6 +167,62 @@ impl MockExchangeRequest {
             MockExchangeRequestKind::CancelOrder {
                 response_tx,
                 request,
+            },
+        )
+    }
+
+    pub fn amend_order(
+        time_request: DateTime<Utc>,
+        response_tx: oneshot::Sender<UnindexedOrderResponseAmend>,
+        request: OrderRequestAmend<ExchangeId, InstrumentNameExchange>,
+    ) -> Self {
+        Self::new(
+            time_request,
+            MockExchangeRequestKind::AmendOrder {
+                response_tx,
+                request,
+            },
+        )
+    }
+
+    /// A request to change the order resting under `cid` as if from outside any client: see
+    /// [`MockExchangeRequestKind::ModifyExternally`]. What the change reports goes to the account
+    /// stream; `response_tx` hears only whether it was made.
+    pub fn modify_externally(
+        time_request: DateTime<Utc>,
+        response_tx: oneshot::Sender<Result<(), UnindexedOrderError>>,
+        cid: ClientOrderId,
+        change: impl Into<ExternalChange>,
+    ) -> Self {
+        Self::new(
+            time_request,
+            MockExchangeRequestKind::ModifyExternally {
+                response_tx,
+                cid,
+                change: change.into(),
+            },
+        )
+    }
+
+    /// A request to apply the corporate action `id` of `kind` to `instrument`, rounding as
+    /// `policy` says: see [`MockExchangeRequestKind::CorporateAction`]. What it causes goes to the
+    /// account stream; `response_tx` hears what the venue did with it.
+    pub fn corporate_action(
+        time_request: DateTime<Utc>,
+        response_tx: oneshot::Sender<CorporateActionResponse>,
+        id: SmolStr,
+        instrument: InstrumentNameExchange,
+        kind: CorporateActionKind,
+        policy: SplitRoundingPolicy,
+    ) -> Self {
+        Self::new(
+            time_request,
+            MockExchangeRequestKind::CorporateAction {
+                response_tx,
+                id,
+                instrument,
+                kind,
+                policy,
             },
         )
     }
@@ -158,15 +252,27 @@ impl MockExchangeRequest {
 #[non_exhaustive]
 pub enum MockExchangeRequestKind {
     FetchAccountSnapshot {
-        response_tx: oneshot::Sender<UnindexedAccountSnapshot>,
+        /// The assets whose balances to report; empty for every asset held.
+        assets: Vec<AssetNameExchange>,
+        /// The instruments whose orders and positions to report; empty for every instrument with
+        /// something to report. See [`SimulatedVenue::account_snapshot`], which also gives the
+        /// refusal the answer carries for an instrument the venue does not know.
+        ///
+        /// [`SimulatedVenue::account_snapshot`]: crate::exchange::mock::venue::SimulatedVenue::account_snapshot
+        instruments: Vec<InstrumentNameExchange>,
+        response_tx: oneshot::Sender<Result<UnindexedAccountSnapshot, UnindexedApiError>>,
     },
     FetchBalances {
         assets: Vec<AssetNameExchange>,
         response_tx: oneshot::Sender<Vec<AssetBalance<AssetNameExchange>>>,
     },
+    /// The open orders on `instruments`, empty for every instrument: see
+    /// [`SimulatedVenue::orders_open`](crate::exchange::mock::venue::SimulatedVenue::orders_open).
     FetchOrdersOpen {
         instruments: Vec<InstrumentNameExchange>,
-        response_tx: oneshot::Sender<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>>,
+        response_tx: oneshot::Sender<
+            Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedApiError>,
+        >,
     },
     FetchOrdersEnded {
         orders: Vec<UnindexedOrderKey>,
@@ -178,11 +284,23 @@ pub enum MockExchangeRequestKind {
         side: Side,
         response_tx: oneshot::Sender<Result<BorrowCapacity, UnindexedApiError>>,
     },
-    /// Every trade from `start` to `end`, both inclusive.
+    /// Send `instruction` for the long held in the option `instrument`: see
+    /// [`SimulatedVenue::instruct_exercise`](crate::exchange::mock::venue::SimulatedVenue::instruct_exercise).
+    InstructExercise {
+        instrument: InstrumentNameExchange,
+        instruction: ExerciseInstruction,
+        response_tx: oneshot::Sender<Result<ExerciseAck, UnindexedApiError>>,
+    },
+    /// Every trade from `start` to `end`, both inclusive, on `instruments`, empty for every
+    /// instrument: see
+    /// [`SimulatedVenue::trades_between`](crate::exchange::mock::venue::SimulatedVenue::trades_between).
     FetchTrades {
-        response_tx: oneshot::Sender<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>>,
+        response_tx: oneshot::Sender<
+            Result<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>, UnindexedApiError>,
+        >,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        instruments: Vec<InstrumentNameExchange>,
     },
     /// Send a [`VenueCheckpoint`](crate::exchange::mock::venue::VenueCheckpoint) on the account
     /// stream, after everything the venue produced before it, answering with its id once sent.
@@ -190,6 +308,33 @@ pub enum MockExchangeRequestKind {
     CancelOrder {
         response_tx: oneshot::Sender<UnindexedOrderResponseCancel>,
         request: OrderRequestCancel<ExchangeId, InstrumentNameExchange>,
+    },
+    /// Amend a resting order in place: see
+    /// [`SimulatedVenue::amend_order`](crate::exchange::mock::SimulatedVenue::amend_order).
+    AmendOrder {
+        response_tx: oneshot::Sender<UnindexedOrderResponseAmend>,
+        request: OrderRequestAmend<ExchangeId, InstrumentNameExchange>,
+    },
+    /// A test hook: change the order resting under `cid` as `change` says, as if from outside
+    /// any client, reporting only on the account stream, and answer whether it was made. See
+    /// [`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally).
+    ModifyExternally {
+        response_tx: oneshot::Sender<Result<(), UnindexedOrderError>>,
+        cid: ClientOrderId,
+        change: ExternalChange,
+    },
+    /// Apply the corporate action `id` of `kind` to `instrument`, as the venue that lists it would,
+    /// at the instant the driver books the request: see
+    /// [`SimulatedVenue::apply_corporate_action`](crate::exchange::mock::SimulatedVenue::apply_corporate_action).
+    /// So send it when the action takes effect. What it causes goes to the account stream, ahead
+    /// of the answer.
+    CorporateAction {
+        response_tx: oneshot::Sender<CorporateActionResponse>,
+        id: SmolStr,
+        instrument: InstrumentNameExchange,
+        kind: CorporateActionKind,
+        /// How the broker rounds a share count the action leaves fractional.
+        policy: SplitRoundingPolicy,
     },
     OpenOrder {
         response_tx:

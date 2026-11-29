@@ -25,16 +25,23 @@
 // field declarations. Remove once rust-lang/rust-clippy#17525 is fixed in a stable release.
 #![allow(clippy::redundant_field_names)]
 
-//! # Barter-Execution
-//! Stream private account data from financial venues, and execute (live or mock) orders. Also provides
-//! a feature rich MockExchange and MockExecutionClient to assist with backtesting and paper-trading.
+//! # rustrade-execution
+//! Stream private account data from trading venues and execute orders, live or simulated.
 //!
-//! **It is:**
-//! * **Easy**: ExecutionClient trait provides a unified and simple language for interacting with exchanges.
-//! * **Normalised**: Allow your strategy to communicate with every real or MockExchange using the same interface.
-//! * **Extensible**: Barter-Execution is highly extensible, making it easy to contribute by adding new exchange integrations!
+//! * **One interface**: the [`ExecutionClient`](client::ExecutionClient) trait covers orders,
+//!   balances, positions and the account stream on every venue, so a strategy talks to a live
+//!   venue and to the simulated one in the same way.
+//! * **Simulated venue**: [`MockExchange`](exchange::mock::MockExchange) and
+//!   [`MockExecution`](client::mock::MockExecution) stand in for a live venue in backtests and
+//!   paper trading.
+//! * **Extensible**: a new venue implements [`ExecutionClient`](client::ExecutionClient).
 //!
-//! See `README.md` for more information and examples.
+//! ## Venues
+//! Each live venue client is behind its own Cargo feature, none enabled by default: `alpaca`,
+//! `binance`, `hyperliquid` and `ibkr`.
+//!
+//! See the [README](https://github.com/Niqnil/rustrade/blob/main/rustrade-execution/README.md)
+//! for each venue's coverage.
 
 // Silence unused_crate_dependencies for dev-dependencies used only in tests
 #[cfg(test)]
@@ -51,13 +58,15 @@ use wiremock as _;
 use crate::{
     balance::{AssetBalance, AssetBalanceUpdate},
     error::StreamTerminationReason,
-    order::{Order, OrderSnapshot, request::OrderResponseCancel},
+    order::{
+        report::OrderReport,
+        request::{OrderResponseAmend, OrderResponseCancel},
+    },
     position::PositionReport,
     trade::Trade,
 };
 use chrono::{DateTime, Utc};
 use derive_more::{Constructor, From};
-use order::state::OrderState;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::{AssetIndex, name::AssetNameExchange},
@@ -86,12 +95,19 @@ pub use cash_flow::{
 pub mod client;
 pub mod error;
 pub mod exchange;
+pub mod exercise;
+pub use exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity};
 pub mod expiry;
-pub use expiry::LongOptionExpiry;
+pub use expiry::{
+    ExpiryAnchor, ExpiryDayCutoff, ExpirySellOut, ExpirySellOutError, LapseDeadline,
+    LongOptionExpiry, SellOutAffordability,
+};
 pub mod fee;
 pub use fee::{
-    FeeAssetConfig, FeeAssetConfigError, FeeModel, FeeModelConfig, Liquidity, PerContractFeeModel,
-    PercentageFeeModel, SpotFeeAsset, ZeroFeeModel,
+    CompositeFeeModel, DatedFeeModel, FeeAssetConfig, FeeAssetConfigError, FeeBasis, FeeChange,
+    FeeComponent, FeeInput, FeeModel, FeeModelConfig, FeeModelError, FeeModelOverrides,
+    FeeModelOverridesError, Liquidity, PerContractFeeModel, PercentageFeeModel, PriceBand,
+    PriceBands, PriceBandsError, SpotFeeAsset, ZeroFeeModel,
 };
 pub mod fill;
 pub use fill::{
@@ -123,7 +139,7 @@ pub mod order;
 pub mod position;
 pub mod reduce_only;
 pub mod rules;
-pub use rules::{OrderRules, PreSendRules, ValueRule};
+pub use rules::{InstrumentSpecError, OrderRules, OrderRulesField, PreSendRules, ValueRule};
 pub mod short_option;
 pub use short_option::{Collateral, ShortPutCollateral};
 pub mod shortability;
@@ -275,15 +291,25 @@ pub enum AccountEventKind<ExchangeKey, AssetKey, InstrumentKey> {
     /// [`InstrumentBalanceUpdate`](Self::InstrumentBalanceUpdate), the engine does not store it.
     InstrumentBalanceSnapshot(InstrumentBalanceSnapshot<AssetKey, InstrumentKey>),
 
-    /// Single [`Order`] snapshot - used to upsert existing order state if it's more recent.
+    /// Single [`Order`](order::Order) snapshot - used to upsert existing order state if it's more recent.
     ///
-    /// This variant covers general order updates, and open order responses.
-    OrderSnapshot(Snapshot<Order<ExchangeKey, InstrumentKey, OrderState<AssetKey, InstrumentKey>>>),
+    /// This variant covers general order updates, and open order responses. The
+    /// [`OrderReport`] says which of the order's terms are the venue's current values; the
+    /// others may echo the placement.
+    OrderSnapshot(Snapshot<OrderReport<ExchangeKey, AssetKey, InstrumentKey>>),
 
     /// Response to an [`OrderRequestCancel<ExchangeKey, InstrumentKey>`](order::request::OrderRequestOpen).
     OrderCancelled(OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>),
 
-    /// [`Order<ExchangeKey, InstrumentKey, Open>`] partial or full-fill.
+    /// Answer to an [`OrderRequestAmend`](order::request::OrderRequestAmend): the order as the
+    /// venue amended it, or why it was not amended.
+    ///
+    /// The engine's `ExecutionManager` emits it once per amend it sends. The account stream may
+    /// also report the amended order as an [`OrderSnapshot`](Self::OrderSnapshot); that does not
+    /// stand in for this answer.
+    OrderAmended(OrderResponseAmend<ExchangeKey, AssetKey, InstrumentKey>),
+
+    /// [`Order<ExchangeKey, InstrumentKey, Open>`](order::Order) partial or full-fill.
     ///
     /// The fee asset (`AssetKey`) may be the quote asset, base asset, or a third-party
     /// asset (e.g., BNB on Binance). Use `fees.fees_quote` for quote-equivalent value
@@ -369,6 +395,14 @@ pub enum AccountEventKind<ExchangeKey, AssetKey, InstrumentKey> {
     /// account event feed. See [`MarginDebtUpdate`] for which venues
     /// send it.
     MarginDebt(margin_debt::MarginDebtUpdate<AssetKey, InstrumentKey>),
+
+    /// The [`cancel_after`](order::request::RequestOpen::cancel_after) of an order ran out.
+    ///
+    /// Sent by the driver that sent the order, such as the `rustrade` crate's `ExecutionManager`
+    /// or its simulation runner, never by a venue, so it is not evidence the account link is up.
+    /// The engine cancels what is left of the order, and reports what it did; see
+    /// [`OrderDeadline`](order::deadline::OrderDeadline).
+    OrderDeadline(order::deadline::OrderDeadline<ExchangeKey, InstrumentKey>),
 }
 
 impl<ExchangeKey, AssetKey, InstrumentKey> AccountEvent<ExchangeKey, AssetKey, InstrumentKey>
@@ -418,9 +452,10 @@ pub struct InstrumentAccountSnapshot<
     /// placed with where the venue reports it.
     ///
     /// Whether this is **every** order open at the venue is stated by
-    /// [`orders_complete`](Self::orders_complete), not implied by the list.
+    /// [`orders_complete`](Self::orders_complete), not implied by the list. Each
+    /// [`OrderReport`] says which of its order's terms the venue stated.
     #[serde(default = "Vec::new")]
-    pub orders: Vec<OrderSnapshot<ExchangeKey, AssetKey, InstrumentKey>>,
+    pub orders: Vec<OrderReport<ExchangeKey, AssetKey, InstrumentKey>>,
     /// `true` only when [`orders`](Self::orders) lists every order open at the venue for this
     /// instrument when it was read, each under the `ClientOrderId` it was placed with.
     ///
@@ -496,9 +531,12 @@ pub struct IsolatedInstrumentState<AssetKey = AssetIndex> {
 /// # Freshness
 /// These are **snapshot-only**: authoritative as of the last `account_snapshot` and refreshed on
 /// snapshot. Unlike balances, there is **no live-stream twin** — the WS `outboundAccountPosition`
-/// frame carries no margin-level / liquidation data. The live signal for risk crossing a threshold
-/// is the venue's margin-level notice, such as Binance's `marginLevelChange` (surfaced as an
-/// [`AccountEventKind::Notice`], not accumulated here).
+/// frame carries no margin-level / liquidation data. Where a venue sends a margin-level notice for
+/// an isolated pair, that is the live signal for risk crossing a threshold (surfaced as an
+/// [`AccountEventKind::Notice`], not accumulated here). Binance does not: its `marginLevelChange`
+/// is for the cross account only, so an isolated pair's risk is known only as fresh as the last
+/// snapshot, which the caller reads again as often as it needs, for example after the pair's order
+/// and balance events.
 #[derive(
     Debug,
     Copy,
@@ -568,7 +606,7 @@ impl<ExchangeKey, AssetKey, InstrumentKey> AccountSnapshot<ExchangeKey, AssetKey
             instrument
                 .orders
                 .iter()
-                .filter_map(|order| order.state.time_exchange())
+                .filter_map(|report| report.order.state.time_exchange())
         });
         let balance_times = self.balances.iter().map(|balance| balance.time_exchange);
 
@@ -655,5 +693,80 @@ mod tests {
             ExchangeId::HyperliquidPerp,
             StreamTerminationReason::Error("stream closed".to_string()),
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod account_snapshot_tests {
+    use super::*;
+    use crate::{
+        balance::Balance,
+        order::{
+            Order, OrderKey, OrderKind, TimeInForce,
+            id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
+            state::{Open, OrderState},
+        },
+    };
+    use rust_decimal_macros::dec;
+    use rustrade_instrument::Side;
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(seconds, 0).unwrap()
+    }
+
+    fn snapshot(order_time: Option<i64>, balance_time: Option<i64>) -> AccountSnapshot {
+        let orders = order_time.map(|seconds| {
+            OrderReport::state_only(Order {
+                key: OrderKey::new(
+                    ExchangeIndex::new(0),
+                    InstrumentIndex::new(0),
+                    StrategyId::new("strategy"),
+                    ClientOrderId::new("cid"),
+                ),
+                side: Side::Buy,
+                price: Some(dec!(100)),
+                quantity: dec!(1),
+                kind: OrderKind::Limit,
+                time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                state: OrderState::active(Open::new(
+                    VenueOrderId::Assigned(OrderId::new("1")),
+                    at(seconds),
+                    dec!(0),
+                )),
+            })
+        });
+        let balances = balance_time.map(|seconds| {
+            AssetBalance::new(
+                AssetIndex::new(0),
+                Balance::new(dec!(1), dec!(1)),
+                at(seconds),
+            )
+        });
+        AccountSnapshot::new(
+            ExchangeIndex::new(0),
+            balances.into_iter().collect(),
+            vec![InstrumentAccountSnapshot::new(
+                InstrumentIndex::new(0),
+                orders.into_iter().collect(),
+                true,
+                PositionReport::Unreported,
+                None,
+            )],
+        )
+    }
+
+    /// The most recent time is the latest of every order's and every balance's.
+    #[test]
+    fn time_most_recent_is_the_latest_order_or_balance_time() {
+        assert_eq!(
+            snapshot(Some(20), Some(10)).time_most_recent(),
+            Some(at(20))
+        );
+        assert_eq!(
+            snapshot(Some(10), Some(20)).time_most_recent(),
+            Some(at(20))
+        );
+        assert_eq!(snapshot(None, None).time_most_recent(), None);
     }
 }

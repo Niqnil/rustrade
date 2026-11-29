@@ -34,6 +34,7 @@
 
 use super::{
     ListingLock,
+    clock::OrderClock,
     ended_orders::{EarlierCompletions, EndedOrderReader, release_ended},
     execution::{
         ExecutionBuffer, ExecutionRevision, ExecutionScope, executions_filter,
@@ -70,7 +71,12 @@ use ibapi::{
 use lru::LruCache;
 use parking_lot::Mutex;
 use rustrade_instrument::{
-    asset::name::AssetNameExchange, exchange::ExchangeId, ibkr::ContractRegistry,
+    asset::name::AssetNameExchange,
+    exchange::ExchangeId,
+    ibkr::{
+        ContractRegistry,
+        codes::{LINK_LOST, LINK_RESTORED_DATA_KEPT, LINK_RESTORED_DATA_LOST},
+    },
     instrument::name::InstrumentNameExchange,
 };
 use smol_str::SmolStr;
@@ -113,13 +119,6 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// the gap is given up and reported as [`AccountEventKind::FillRecoveryGaveUp`].
 const MAX_RECOVERY_FAILURES: u32 = 3;
 
-/// TWS has lost its connection to IB's servers. The API socket stays up.
-const CODE_LINK_LOST: i32 = 1100;
-/// TWS is reconnected to IB's servers; market data subscriptions were lost.
-const CODE_LINK_RESTORED_DATA_LOST: i32 = 1101;
-/// TWS is reconnected to IB's servers; market data subscriptions were kept.
-const CODE_LINK_RESTORED_DATA_KEPT: i32 = 1102;
-
 /// What a globally routed notice says about event delivery to this client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectivityNotice {
@@ -132,8 +131,8 @@ pub(super) enum ConnectivityNotice {
 /// Classify a notice code, or `None` for one that says nothing about event delivery.
 pub(super) fn classify_notice(code: i32) -> Option<ConnectivityNotice> {
     match code {
-        CODE_LINK_LOST => Some(ConnectivityNotice::Lost),
-        CODE_LINK_RESTORED_DATA_LOST | CODE_LINK_RESTORED_DATA_KEPT | TRANSPORT_RECONNECT_CODE => {
+        LINK_LOST => Some(ConnectivityNotice::Lost),
+        LINK_RESTORED_DATA_LOST | LINK_RESTORED_DATA_KEPT | TRANSPORT_RECONNECT_CODE => {
             Some(ConnectivityNotice::Restored)
         }
         _ => None,
@@ -272,8 +271,9 @@ pub(super) struct EventSink {
     /// The latest revision delivered of each execution, by [`ExecutionRevision::execution`].
     /// Bounded like the dedup cache, so it forgets the oldest execution rather than grow.
     ///
-    /// Lock order: `revisions`, then `known`, then `tx`; `dedup` and `venue` are each taken and
-    /// released on their own. Nothing takes `revisions` while holding another, nor `known` while holding `tx`.
+    /// Lock order: `revisions`, then `known`, then `tx`; `dedup`, `venue` and `clock` are each
+    /// taken and released on their own. Nothing takes `revisions` while holding another, nor
+    /// `known` while holding `tx`.
     revisions: Arc<Mutex<LruCache<SmolStr, DeliveredRevision>>>,
     /// The orders the client holds as live. Held across each send of an event it learns from,
     /// as the order check holds it across its own, so an order this stream reports ending and
@@ -283,6 +283,9 @@ pub(super) struct EventSink {
     /// IB's clock, from the times IB stamped on the executions the stream delivered. Taken and
     /// released on its own.
     venue: Arc<Mutex<VenueClock>>,
+    /// The client's order clock, which stamps a correction as it stamps the client's order
+    /// reports: IB gives a correction no time. Taken and released on its own.
+    clock: OrderClock,
 }
 
 /// The latest revision of an execution an [`EventSink`] delivered.
@@ -299,6 +302,7 @@ impl EventSink {
         tx: mpsc::UnboundedSender<UnindexedAccountEvent>,
         dedup: SharedDedupCache,
         known: SharedKnownLiveOrders,
+        clock: OrderClock,
     ) -> Self {
         Self {
             tx: Arc::new(Mutex::new(Some(tx))),
@@ -306,6 +310,7 @@ impl EventSink {
             revisions: Arc::new(Mutex::new(LruCache::new(REVISIONS_REMEMBERED))),
             known,
             venue: Arc::new(Mutex::new(VenueClock::new())),
+            clock,
         }
     }
 
@@ -339,7 +344,8 @@ impl EventSink {
     /// consumer has gone.
     ///
     /// A correction (see [`ExecutionRevision`]) is sent as [`AccountEventKind::TradeAmended`],
-    /// [`Corrected`](TradeAmendmentKind::Corrected) with `trade` as the replacement. It names as
+    /// [`Corrected`](TradeAmendmentKind::Corrected) with `trade` as the replacement, stamped by
+    /// the client's [`OrderClock`] since IB gives a correction no time. It names as
     /// the original the latest revision this stream delivered. When it delivered none, because
     /// the execution predates the stream or has dropped out of what this sink remembers, it names
     /// the revision the correction's id says it corrects. Recovery passes an execution ahead of
@@ -390,7 +396,7 @@ impl EventSink {
                         trade.instrument.clone(),
                         trade.order_id.clone(),
                         // IB does not say when it corrected the execution.
-                        Utc::now(),
+                        self.clock.now(),
                         Some(original),
                         TradeAmendmentKind::Corrected { replacement: trade },
                     )),
@@ -714,6 +720,9 @@ pub(super) struct RecoveryWatcher {
     pub(super) known: SharedKnownLiveOrders,
     pub(super) listings: ListingLock,
     pub(super) earlier_completions: EarlierCompletions,
+    /// Stamps an ended order IB lists without a completion time, as the client's other order
+    /// reports are stamped.
+    pub(super) clock: OrderClock,
     /// The gateway's zone, in which an order's time that names none is read.
     pub(super) session_zone: Option<chrono_tz::Tz>,
     pub(super) sink: EventSink,
@@ -864,10 +873,11 @@ impl RecoveryWatcher {
             &self.order_ids,
             &self.pending_cancels,
             &self.earlier_completions,
+            &self.clock,
             self.session_zone,
         );
         let list_open = |_instruments: Vec<_>| std::future::ready(self.listed_cids());
-        let lookup = |key| {
+        let lookup = |key, _| {
             let found = reader.lookup(&key);
             if let Ok(OrderLookup::Ended(order)) = &found {
                 release_ended(order, &self.order_ids, &self.pending_cancels);
@@ -917,6 +927,7 @@ mod tests {
     use super::*;
     use crate::client::dedup::new_dedup_cache;
     use crate::client::ibkr::execution::EXECUTIONS_COVER;
+    use crate::order::report::OrderReport;
     use ibapi::{
         contracts::Contract,
         orders::{CommissionReport, Execution},
@@ -1067,7 +1078,7 @@ mod tests {
         observe_notice(&mut tracker, &notice(2104));
         assert_eq!(tracker.recovery_floor(true, VenueClock::new), None);
 
-        observe_notice(&mut tracker, &notice(CODE_LINK_RESTORED_DATA_KEPT));
+        observe_notice(&mut tracker, &notice(LINK_RESTORED_DATA_KEPT));
         assert!(tracker.recovery_floor(true, VenueClock::new).is_some());
     }
 
@@ -1079,6 +1090,7 @@ mod tests {
             tx,
             crate::client::dedup::new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
         assert_eq!(sink.venue_clock(), VenueClock::new());
 
@@ -1284,6 +1296,7 @@ mod tests {
                 tx,
                 new_dedup_cache(),
                 KnownLiveOrders::shared(ExchangeId::Ibkr),
+                OrderClock::default(),
             ),
             rx,
         )
@@ -1303,24 +1316,26 @@ mod tests {
 
         let known = KnownLiveOrders::shared(ExchangeId::Ibkr);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let sink = EventSink::new(tx, new_dedup_cache(), known.clone());
+        let sink = EventSink::new(tx, new_dedup_cache(), known.clone(), OrderClock::default());
         let snapshot = |cid: &str, state| {
             UnindexedAccountEvent::new(
                 ExchangeId::Ibkr,
-                AccountEventKind::OrderSnapshot(crate::Snapshot::new(Order {
-                    key: OrderKey {
-                        exchange: ExchangeId::Ibkr,
-                        instrument: InstrumentNameExchange::new("AAPL"),
-                        strategy: StrategyId::unknown(),
-                        cid: ClientOrderId::new(cid),
+                AccountEventKind::OrderSnapshot(crate::Snapshot::new(OrderReport::state_only(
+                    Order {
+                        key: OrderKey {
+                            exchange: ExchangeId::Ibkr,
+                            instrument: InstrumentNameExchange::new("AAPL"),
+                            strategy: StrategyId::unknown(),
+                            cid: ClientOrderId::new(cid),
+                        },
+                        side: Side::Buy,
+                        price: Some(dec!(150)),
+                        quantity: dec!(10),
+                        kind: OrderKind::Limit,
+                        time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        state,
                     },
-                    side: Side::Buy,
-                    price: Some(dec!(150)),
-                    quantity: dec!(10),
-                    kind: OrderKind::Limit,
-                    time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
-                    state,
-                })),
+                ))),
             )
         };
         let open = || {
@@ -1408,6 +1423,28 @@ mod tests {
 
     fn delivered_all(rx: &mut mpsc::UnboundedReceiver<UnindexedAccountEvent>) -> Vec<String> {
         drain(rx).into_iter().map(delivered).collect()
+    }
+
+    /// A correction is stamped by the client's order clock, so it is never stamped earlier than a
+    /// report the client stamped before it, even with the wall clock stepped back.
+    #[test]
+    fn a_correction_is_stamped_by_the_order_clock() {
+        let later = Utc::now() + chrono::TimeDelta::hours(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = EventSink::new(
+            tx,
+            new_dedup_cache(),
+            KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::stamped_at(later),
+        );
+        assert!(sink.send_execution(trade("x.01.01")));
+        assert!(sink.send_execution(trade("x.01.02")));
+
+        let events = drain(&mut rx);
+        let AccountEventKind::TradeAmended(amendment) = &events[1].kind else {
+            panic!("expected an amendment, got {events:?}");
+        };
+        assert_eq!(amendment.time_exchange, later);
     }
 
     #[test]

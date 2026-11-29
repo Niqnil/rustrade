@@ -4,7 +4,37 @@ Thank you for your interest in contributing to rustrade!
 
 ## Prerequisites
 
-A stable Rust toolchain (pinned by `rust-toolchain.toml`; MSRV is `1.95`).
+Rust, installed with [rustup](https://rustup.rs). `rust-toolchain.toml` pins an exact stable release
+with clippy and rustfmt. rustup installs it on first use in the repository, or run `rustup toolchain
+install` there. You then build and lint with the same compiler as CI, so a new Rust release cannot
+fail CI with lints you never saw. Dependabot proposes each new release as a PR, which fixes any
+lints it adds. The MSRV, the oldest compiler users may build with, is `1.95` (`rust-version` in
+`Cargo.toml`). CI checks that the workspace still builds with it. A change that needs a newer
+compiler raises `rust-version` in the same PR, updates the version named here and in the README,
+and says so in the CHANGELOG.
+
+**New dependency releases wait a week.** `.cargo/config.toml` sets a 7-day minimum publish age,
+so with the pinned toolchain `cargo update` skips any crates.io release younger than that, and
+Dependabot holds back its version updates for as long. Most malicious releases are found and
+yanked within hours. Dependabot's cargo runs read that file too, so a crate's security update
+waits until the fix is 7 days old. GitHub still raises the alert at once. An exact (`=`)
+requirement on a release younger than 7 days makes `cargo update` fail with "is too new". The
+window protects this workspace only: the published crates are libraries, so a dependent resolves
+their dependencies itself, from our `Cargo.toml` requirements, ignoring our `Cargo.lock`. The
+README's "Dependency Security" section tells users how to set the window for themselves.
+
+To take a younger release on purpose, usually a security fix:
+
+1. Confirm the advisory is real (RustSec or the GitHub Advisory Database). A fake advisory is the
+   easiest way past the window.
+2. Pick the lowest version that fixes it, not the newest: a malicious release can follow a genuine
+   fix within hours. Review it.
+3. Run `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>`.
+4. Raise the requirement in `Cargo.toml` to that version. Otherwise the next bare `cargo update`
+   inside the 7 days quietly downgrades the crate again, printing only a "Downgrading" line. A
+   transitive crate has no requirement to raise, so until its release ages, update other crates
+   with `cargo update -p <crate>` rather than a bare `cargo update`, and check `Cargo.lock`'s diff
+   for downgrades. CI's `cargo audit` flags a downgrade back to a version with an advisory.
 
 **Linux contributors also need the [mold](https://github.com/rui314/mold) linker.**
 `.cargo/config.toml` sets `-fuse-ld=mold` unconditionally for
@@ -34,7 +64,7 @@ clears them with everything else.
 |--------|---------|
 | `main` | Stable release branch. |
 | `develop` | Integration and testing. All feature PRs target this branch. |
-| `feature/*` | Your feature branches. Branch off `develop`. |
+| `<type>/*` | Your branches, named by the kind of change: `feature/`, `fix/`, `docs/`, `chore/`, `refactor/`, `perf/` or `test/`. Branch off `develop`. |
 | `release/*` | Release-prep branches (version bump + changelog finalize). Branch off `develop`. |
 
 ### Workflow
@@ -46,7 +76,11 @@ clears them with everything else.
    git checkout -b feature/my-feature
    ```
 
-2. **Make your changes** and commit with clear messages.
+2. **Make your changes** and commit them. Messages follow [Conventional
+   Commits](https://www.conventionalcommits.org): `type(scope): Subject`, where the type is `feat`,
+   `fix`, `docs`, `chore`, `refactor`, `perf`, `test`, `style`, `build`, `ci` or `deps`, and the
+   scope is the crate or area, e.g. `fix(execution): Reject a zero-quantity order before sending
+   it`. A breaking change adds `!` after the scope and says what breaks in the body.
 
 3. **Open a PR to `develop`** (not `main`).
 
@@ -226,6 +260,7 @@ Before cutting a release, verify documentation is current:
   - `rustrade-execution/README.md`
   - `rustrade-instrument/README.md`
   - `rustrade-integration/README.md`
+  - `rustrade-pricing/README.md`
 - [ ] Version numbers are consistent across all `Cargo.toml` files
 
 **Release process (maintainers):**
@@ -323,6 +358,9 @@ user of the library would need it in the same form. If so, it belongs here.
   configurable rather than tuned to one consumer.
 - **Market data as the source sends it,** including option greeks that a venue or data provider
   computes.
+- **Option pricing models** (`rustrade-pricing`): an option's price, implied volatility and Greeks
+  from inputs the caller supplies, the same in simulation and live. A model is a mechanism; the
+  engine does not use it.
 
 **Downstream, in the consumer:**
 
@@ -333,7 +371,16 @@ user of the library would need it in the same form. If so, it belongs here.
 - What to do when a stream ends or a request fails: whether to resume, retry or halt. Each
   component documents its own reconnects and retries, and when, if ever, it gives up.
 - When to trade: gating orders by trading hours or a market calendar.
-- Computing greeks and other analytics from market data.
+- Choosing a model's inputs (rates, dividends, which quote to solve on), and analytics built on its
+  results, such as volatility surfaces and signals.
+
+**Instrument names.** The library never rewrites an instrument name, such as `BTCUSD` into
+`BTC/USD`. Each client matches a requested name by one rule, the venue's own spelling exactly or
+ignoring case, and documents that rule and the spelling it reports what it finds under (see the
+`ExecutionClient` docs). A requested instrument the client cannot match is refused with
+`ApiError::InstrumentInvalid`: it is never dropped from a read, nor reported flat or empty, since
+nothing was read about it. A simulated venue follows the same rule as the venue it stands in for.
+Mapping names between venues, or onto a consumer's own identifiers, is the consumer's.
 
 The library should make a policy possible without choosing it. It exposes what a consumer needs to
 decide, such as a `retry_after`, a stream's termination reason or a venue notice, and leaves the

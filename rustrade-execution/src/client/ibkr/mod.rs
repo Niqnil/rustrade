@@ -93,13 +93,18 @@
 //! # Limitations
 //!
 //! - **Order types**: Market, Limit, Stop, StopLimit, TrailingStop, TrailingStopLimit,
-//!   and Bracket (entry + take-profit + stop-loss) supported. No Algo orders.
-//! - **TimeInForce**: No `post_only` (IB has no maker-only orders)
+//!   and Bracket (entry + take-profit + stop-loss) supported. No Algo orders. The client
+//!   refuses any other kind, a trailing stop with an activation price, and a `BasisPoints`
+//!   trailing offset unsent with [`OrderError::UnsupportedOrderType`]
+//! - **TimeInForce**: No `post_only` (IB has no maker-only orders), and `AtClose` only on a
+//!   market or limit order (sent as market- or limit-on-close), never on a bracket. The client
+//!   refuses these unsent with [`OrderError::UnsupportedTimeInForce`]; IB decides the rest
 //! - **Client order ids** travel as each order's IB order reference, so they are at most 128
 //!   ASCII characters
 //! - **No order modification.** This client never modifies an open order, though IB allows it.
-//!   An order modified outside it, such as by hand in TWS, is still reported with the price,
-//!   quantity and time in force it was placed with (see [`OrderContext`]).
+//!   An order modified outside it, such as by hand in TWS, is reported with its new terms once
+//!   IB sends them on the account stream (see [Order terms](IbkrClient#order-terms) on
+//!   [`ExecutionClient::account_stream`], and [`OrderContext`]).
 //!
 //! # Reconnection & Recovery
 //!
@@ -149,6 +154,16 @@
 //!   given up reconnecting or one that has shut down. Retrying cannot help: replace the client
 //!   (see [Caller Responsibilities](#caller-responsibilities)). Each method names its other cases.
 //!
+//! `account_snapshot`, `fetch_open_orders` and `fetch_trades` also refuse, with
+//! [`ApiError::InstrumentInvalid`], the first of the requested `instruments` they cannot match to
+//! what IB reports: one not in the client's [`ContractRegistry`] under that exact name, case
+//! included. IB reports fills, orders and positions by contract ID, and the registry maps an ID
+//! back only to the name it was registered under, so such a read could find nothing about the
+//! instrument. The check comes first, so the refusal is returned even while the connection is
+//! down, and nothing is sent to IB. Retrying cannot help: register the contract with
+//! [`IbkrClient::register_contract`], or correct the name. A name registered again with another
+//! contract while the read runs can still miss what IB reports under its earlier contract ID.
+//!
 //! A read that fails returns nothing of what it read: part of a listing is not mistaken for all
 //! of it.
 //!
@@ -170,7 +185,8 @@
 //!    shut-down client fails, so replace the client, by reconnecting with
 //!    [`IbkrClient::connect_sync`] and choosing the client ID: the caller's decision. The old
 //!    client's connection is closed in each case, so TWS/Gateway frees its ID once it has
-//!    processed the close (see [`IbkrClient::disconnect`]). A new `IbkrClient` tracks the
+//!    processed the close (see [`IbkrClient::disconnect`]); until then a connect with the same
+//!    ID fails with [`IbkrConnectError::ClientIdInUse`]. A new `IbkrClient` tracks the
 //!    orders the old one placed once an account snapshot or `fetch_open_orders` lists them;
 //!    until then their events are dropped.
 //! 3. **Stale state cleanup**: Periodically call [`IbkrClient::clear_stale_executions`],
@@ -187,6 +203,7 @@
 //! - `rustrade_data::exchange::ibkr` for market data
 
 pub mod account;
+mod clock;
 mod connect;
 pub mod contract;
 mod ended_orders;
@@ -198,7 +215,7 @@ mod shortability;
 use crate::{
     AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot, Snapshot, UnindexedAccountEvent,
     UnindexedAccountSnapshot,
-    balance::AssetBalance,
+    balance::{AssetBalance, is_requested},
     client::{
         BracketOrderClient, ClientInstrument, ExecutionClient, OrderStatusClient,
         dedup::new_dedup_cache,
@@ -215,6 +232,7 @@ use crate::{
             BracketOrderResult as UnifiedBracketOrderResult,
         },
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
+        report::{OrderReport, ReportedTerms},
         request::{
             OrderRequestCancel, OrderRequestOpen, OrderResponseCancel, UnindexedOrderResponseCancel,
         },
@@ -225,6 +243,7 @@ use crate::{
 };
 use account::{BalanceAggregator, PositionAggregator};
 use chrono::{DateTime, Utc};
+use clock::OrderClock;
 pub use connect::{ConnectOutcome, ContractSkipReason, IbkrConnectError, SkippedContract};
 use contract::ResolveContractError;
 use execution::{
@@ -241,8 +260,8 @@ use ibapi::{
 };
 pub use order::{BracketOrderRequest, BracketOrderResult};
 use order::{
-    OrderContext, OrderIdMap, PendingCancels, build_ib_bracket_with_oca, build_ib_order,
-    side_to_action, time_in_force_to_ib,
+    OrderContext, OrderIdMap, OrderMappingError, PendingCancels, build_ib_bracket_with_oca,
+    build_ib_order, side_to_action, time_in_force_to_ib,
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -328,7 +347,7 @@ pub struct IbkrConfig {
     #[serde(
         rename = "shortability_timeout_ms",
         default = "default_shortability_timeout",
-        with = "duration_millis"
+        with = "crate::client::duration_millis"
     )]
     pub shortability_timeout: std::time::Duration,
 }
@@ -336,27 +355,6 @@ pub struct IbkrConfig {
 /// `#[serde(default = "…")]` takes a function, not a constant.
 fn default_shortability_timeout() -> std::time::Duration {
     DEFAULT_SHORTABILITY_TIMEOUT
-}
-
-/// A [`Duration`](std::time::Duration) as a whole number of milliseconds, so a config file
-/// writes `10000` rather than the `{ secs, nanos }` serde gives it by default.
-mod duration_millis {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::time::Duration;
-
-    pub(super) fn serialize<S: Serializer>(
-        duration: &Duration,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        // Saturates rather than fails: no timeout needs more than u64::MAX milliseconds.
-        serializer.serialize_u64(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
-        u64::deserialize(deserializer).map(Duration::from_millis)
-    }
 }
 
 impl IbkrConfig {
@@ -977,6 +975,28 @@ fn read_account_summary(
     Ok(aggregator)
 }
 
+/// Fail with [`ApiError::InstrumentInvalid`] on the first of `instruments` that IB's reports
+/// cannot be attributed to: one not registered under that exact name, case included. IB reports
+/// fills, order listings and positions by contract ID, and the registry maps an ID back only to
+/// the name it was registered under. A read filtered to such an instrument would otherwise report
+/// it empty, or leave it out, without having read anything about it.
+fn check_instruments(
+    contracts: &ContractRegistry,
+    instruments: &[InstrumentNameExchange],
+) -> Result<(), UnindexedClientError> {
+    match instruments
+        .iter()
+        .find(|instrument| !contracts.contains(instrument))
+    {
+        None => Ok(()),
+        Some(instrument) => Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(
+            instrument.clone(),
+            "not in this client's contract registry, which matches names exactly, case included"
+                .to_string(),
+        ))),
+    }
+}
+
 /// Read one account's positions into `positions`, returning whether IB marked the end of the
 /// listing before [`POSITION_STALL_TIMEOUT`] passed without a report.
 ///
@@ -1026,169 +1046,298 @@ fn read_account_positions(
     Ok(false)
 }
 
-/// Forward `updates`, from `ibapi`'s order-update subscription, to `sink` as account events,
-/// until the subscription ends or the account stream does.
-///
-/// A closed stream is noticed on the next update, whether or not that update would be
-/// forwarded, so the thread running this releases `ibapi`'s single order-update slot as soon as
-/// TWS sends anything.
-///
-/// `ibapi` ends the subscription with [`ibapi::Error::Shutdown`] when the client shuts down for
-/// good, and the stream is terminated with [`recovery::CLIENT_SHUT_DOWN`].
-fn forward_order_updates(
-    updates: impl IntoIterator<Item = Result<ibapi::orders::OrderUpdate, ibapi::Error>>,
-    sink: &recovery::EventSink,
+/// What the account stream's reader holds to turn IB's order updates into account events.
+struct OrderUpdateReader {
     scope: ExecutionScope,
-    contracts: &ContractRegistry,
+    contracts: ContractRegistry,
+    /// The gateway's time zone, for a good-till-date that names none.
     session_zone: Option<chrono_tz::Tz>,
-    order_ids: &OrderIdMap,
-    pending_cancels: &PendingCancels,
-    exec_buffer: &ExecutionBuffer,
-) {
-    use ibapi::orders::{OrderStatusKind, OrderUpdate};
+    order_ids: OrderIdMap,
+    pending_cancels: PendingCancels,
+    exec_buffer: ExecutionBuffer,
+    clock: OrderClock,
+    /// The IB orders whose terms an `OpenOrder` has just restated, until the `OrderStatus` IB
+    /// sends after it, which carries the fill, reports them. IB sends the two back to back; an
+    /// `OpenOrder` that no status follows leaves its id here until the id's next `OpenOrder` or
+    /// status, or the stream's end, so the set holds at most the ids this stream has seen.
+    restated: fnv::FnvHashSet<i32>,
+}
 
-    for update in updates {
-        // Recovery ended the stream, or the consumer dropped it. Stop on this update rather than
-        // the next one that would be forwarded, which may never come.
-        if !sink.is_open() {
-            return;
-        }
-        let update = match update {
-            Ok(u) => u,
-            Err(ibapi::Error::Shutdown) => {
-                warn!("IBKR client shut down; terminating the account stream");
-                sink.terminate(StreamTerminationReason::Error(
-                    recovery::CLIENT_SHUT_DOWN.to_string(),
-                ));
+impl OrderUpdateReader {
+    /// Forward `updates`, from `ibapi`'s order-update subscription, to `sink` as account events,
+    /// until the subscription ends or the account stream does.
+    ///
+    /// A closed stream is noticed on the next update, whether or not that update would be
+    /// forwarded, so the thread running this releases `ibapi`'s single order-update slot as soon as
+    /// TWS sends anything.
+    ///
+    /// `ibapi` ends the subscription with [`ibapi::Error::Shutdown`] when the client shuts down for
+    /// good, and the stream is terminated with [`recovery::CLIENT_SHUT_DOWN`].
+    ///
+    /// # Terms
+    ///
+    /// IB sends an order's terms in an `OpenOrder`, when the order is placed or modified and when the
+    /// open orders are listed, each followed by the order's `OrderStatus`. An `OpenOrder` of an order
+    /// this client tracks [restates](OrderIdMap::restate) its terms, and the report of the status
+    /// after it states them, with the fill the status carries. Every other status report states
+    /// none. IB gives neither frame a time, so the report is stamped by [`OrderClock`] as it is
+    /// made, in the order this one thread receives the frames, which is the order IB sent them.
+    fn forward(
+        &mut self,
+        updates: impl IntoIterator<Item = Result<ibapi::orders::OrderUpdate, ibapi::Error>>,
+        sink: &recovery::EventSink,
+    ) {
+        use ibapi::orders::{OrderStatusKind, OrderUpdate};
+
+        for update in updates {
+            // Recovery ended the stream, or the consumer dropped it. Stop on this update rather than
+            // the next one that would be forwarded, which may never come.
+            if !sink.is_open() {
                 return;
             }
-            Err(e) => {
-                // ibapi's own reconnect does not surface here (see the
-                // recovery module), so an error on the subscription is terminal.
-                // Surface it in-band as StreamTerminated(Error) so the caller
-                // gets a programmatic signal rather than inferring EOF.
-                // (best-effort — a no-op if the consumer already dropped rx.)
-                error!(error = %e, "Order stream subscription error");
-                sink.terminate(StreamTerminationReason::Error(e.to_string()));
-                return;
-            }
-        };
-        let event = match update {
-            // IB numbers orders per API client. `ibapi` keeps other clients' order statuses off
-            // this stream, but only by reading the client id from the frame, so this check stays.
-            OrderUpdate::OrderStatus(status) if status.client_id != scope.api_client_id => {
-                trace!(
-                    ib_order_id = status.order_id,
-                    api_client_id = status.client_id,
-                    "OrderStatus for another API client's order, dropping"
-                );
-                None
-            }
-            OrderUpdate::OrderStatus(status) => {
-                let ib_id = status.order_id;
-                // Single-lock methods for the terminal statuses, to avoid read+write. Each ends
-                // the order, freeing its client id. Only `Cancelled`/`Inactive` remove its entry:
-                // a `Filled` order's is retained so late-arriving ExecutionData/CommissionReport
-                // events still resolve it (reaped later by `OrderIdMap::clear_stale`).
-                let lookup_result = match status.status {
-                    OrderStatusKind::Cancelled | OrderStatusKind::Inactive => {
-                        order_ids.remove_and_get_context(ib_id)
-                    }
-                    OrderStatusKind::Filled => order_ids.release_client_id(ib_id),
-                    _ => order_ids.get_client_id_and_context(ib_id),
-                };
-
-                match lookup_result {
-                    // An order that already ended, whose id now names a later order: IB re-sent
-                    // a status for it. Forwarded under the id, it would be read as the later
-                    // order's, and a re-sent `Filled` would end that order.
-                    Some((client_id, _)) if order_ids.names_other_order(&client_id, ib_id) => {
-                        debug!(
-                            ib_order_id = ib_id,
-                            cid = %client_id,
-                            "OrderStatus for an ended order whose client order id names a later order, dropping"
-                        );
-                        None
-                    }
-                    Some((client_id, ctx)) => {
-                        let order =
-                            make_order_from_status(&status, client_id, &ctx, pending_cancels);
-                        Some(UnindexedAccountEvent {
-                            exchange: ExchangeId::Ibkr,
-                            kind: AccountEventKind::OrderSnapshot(Snapshot::new(order)),
-                        })
-                    }
-                    None => {
-                        debug!(ib_order_id = ib_id, "OrderStatus for unknown order ID");
-                        None
-                    }
-                }
-            }
-            OrderUpdate::ExecutionData(exec) => {
-                // ibapi copies an executions request's answers here too; they
-                // are not fills happening now, and recovery emits its own.
-                if recovery::is_replayed_execution(&exec) {
-                    trace!(
-                        exec_id = %exec.execution.execution_id,
-                        request_id = exec.request_id,
-                        "ExecutionData answering an executions request, skipping"
-                    );
-                    continue;
-                }
-                let time = execution::parse_ib_timestamp(&exec.execution.time, session_zone);
-                // IB stamped it, whoever the execution is for: it samples the stream's clock,
-                // which places fill recovery's span on IB's clock.
-                if let Some(time) = time {
-                    sink.observe_stamp(time);
-                }
-                let Some(resolved) = resolve_execution(&exec, scope, contracts, time) else {
-                    continue;
-                };
-                // Logged on arrival, so the correction is seen even if no commission report
-                // ever completes it.
-                if ExecutionRevision::parse(&exec.execution.execution_id)
-                    .is_some_and(|revision| revision.is_correction())
-                {
-                    warn!(
-                        exec_id = %exec.execution.execution_id,
-                        instrument = %resolved.instrument,
-                        price = exec.execution.price,
-                        shares = exec.execution.shares,
-                        "IBKR corrected an execution; it will be reported as TradeAmended if its \
-                         commission report arrives"
-                    );
-                }
-
-                exec_buffer.add_execution(exec, resolved);
-                None
-            }
-            OrderUpdate::CommissionReport(report) => {
-                if let Some(trade) = exec_buffer.complete_with_commission(&report)
-                    && !sink.send_execution(trade)
-                {
+            let update = match update {
+                Ok(u) => u,
+                Err(ibapi::Error::Shutdown) => {
+                    warn!("IBKR client shut down; terminating the account stream");
+                    sink.terminate(StreamTerminationReason::Error(
+                        recovery::CLIENT_SHUT_DOWN.to_string(),
+                    ));
                     return;
                 }
-                None
-            }
-            _ => None,
-        };
+                Err(e) => {
+                    // ibapi's own reconnect does not surface here (see the
+                    // recovery module), so an error on the subscription is terminal.
+                    // Surface it in-band as StreamTerminated(Error) so the caller
+                    // gets a programmatic signal rather than inferring EOF.
+                    // (best-effort — a no-op if the consumer already dropped rx.)
+                    error!(error = %e, "Order stream subscription error");
+                    sink.terminate(StreamTerminationReason::Error(e.to_string()));
+                    return;
+                }
+            };
+            let event = match update {
+                // IB numbers orders per API client. `ibapi` keeps other clients' order statuses off
+                // this stream, but only by reading the client id from the frame, so this check stays.
+                OrderUpdate::OrderStatus(status)
+                    if status.client_id != self.scope.api_client_id =>
+                {
+                    trace!(
+                        ib_order_id = status.order_id,
+                        api_client_id = status.client_id,
+                        "OrderStatus for another API client's order, dropping"
+                    );
+                    None
+                }
+                OrderUpdate::OrderStatus(status) => {
+                    let ib_id = status.order_id;
+                    let terms_restated = self.restated.remove(&ib_id);
+                    // Single-lock methods for the terminal statuses, to avoid read+write. Each ends
+                    // the order, freeing its client id. Only `Cancelled`/`Inactive` remove its entry:
+                    // a `Filled` order's is retained so late-arriving ExecutionData/CommissionReport
+                    // events still resolve it (reaped later by `OrderIdMap::clear_stale`).
+                    let lookup_result = match status.status {
+                        OrderStatusKind::Cancelled | OrderStatusKind::Inactive => {
+                            self.order_ids.remove_and_get_context(ib_id)
+                        }
+                        OrderStatusKind::Filled => self.order_ids.release_client_id(ib_id),
+                        _ => self.order_ids.get_client_id_and_context(ib_id),
+                    };
 
-        if let Some(e) = event
-            && !sink.send(e)
-        {
-            // The consumer dropped rx, or recovery ended the stream: either
-            // way nothing more may be sent.
-            return;
+                    match lookup_result {
+                        // An order that already ended, whose id now names a later order: IB re-sent
+                        // a status for it. Forwarded under the id, it would be read as the later
+                        // order's, and a re-sent `Filled` would end that order.
+                        Some((client_id, _))
+                            if self.order_ids.names_other_order(&client_id, ib_id) =>
+                        {
+                            debug!(
+                                ib_order_id = ib_id,
+                                cid = %client_id,
+                                "OrderStatus for an ended order whose client order id names a later order, dropping"
+                            );
+                            None
+                        }
+                        Some((client_id, ctx)) => {
+                            let order = make_order_from_status(
+                                &status,
+                                client_id,
+                                &ctx,
+                                &self.pending_cancels,
+                                self.clock.now(),
+                            );
+                            // `ctx` holds the terms the `OpenOrder` before this status restated.
+                            let report = if terms_restated {
+                                let reported = ReportedTerms::from_read(
+                                    &order.kind,
+                                    order.price,
+                                    order.quantity,
+                                );
+                                OrderReport::new(order, reported)
+                            } else {
+                                OrderReport::state_only(order)
+                            };
+                            Some(UnindexedAccountEvent {
+                                exchange: ExchangeId::Ibkr,
+                                kind: AccountEventKind::OrderSnapshot(Snapshot::new(report)),
+                            })
+                        }
+                        None => {
+                            debug!(ib_order_id = ib_id, "OrderStatus for unknown order ID");
+                            None
+                        }
+                    }
+                }
+                OrderUpdate::OpenOrder(data)
+                    if data.order.client_id != self.scope.api_client_id =>
+                {
+                    trace!(
+                        ib_order_id = data.order_id,
+                        api_client_id = data.order.client_id,
+                        "OpenOrder for another API client's order, dropping"
+                    );
+                    None
+                }
+                OrderUpdate::OpenOrder(data) => {
+                    self.restate(&data);
+                    None
+                }
+                OrderUpdate::ExecutionData(exec) => {
+                    // ibapi copies an executions request's answers here too; they
+                    // are not fills happening now, and recovery emits its own.
+                    if recovery::is_replayed_execution(&exec) {
+                        trace!(
+                            exec_id = %exec.execution.execution_id,
+                            request_id = exec.request_id,
+                            "ExecutionData answering an executions request, skipping"
+                        );
+                        continue;
+                    }
+                    let time =
+                        execution::parse_ib_timestamp(&exec.execution.time, self.session_zone);
+                    // IB stamped it, whoever the execution is for: it samples the stream's clock,
+                    // which places fill recovery's span on IB's clock.
+                    if let Some(time) = time {
+                        sink.observe_stamp(time);
+                    }
+                    let Some(resolved) =
+                        resolve_execution(&exec, self.scope, &self.contracts, time)
+                    else {
+                        continue;
+                    };
+                    // Logged on arrival, so the correction is seen even if no commission report
+                    // ever completes it.
+                    if ExecutionRevision::parse(&exec.execution.execution_id)
+                        .is_some_and(|revision| revision.is_correction())
+                    {
+                        warn!(
+                            exec_id = %exec.execution.execution_id,
+                            instrument = %resolved.instrument,
+                            price = exec.execution.price,
+                            shares = exec.execution.shares,
+                            "IBKR corrected an execution; it will be reported as TradeAmended if its \
+                             commission report arrives"
+                        );
+                    }
+
+                    self.exec_buffer.add_execution(exec, resolved);
+                    None
+                }
+                OrderUpdate::CommissionReport(report) => {
+                    if let Some(trade) = self.exec_buffer.complete_with_commission(&report)
+                        && !sink.send_execution(trade)
+                    {
+                        return;
+                    }
+                    None
+                }
+                _ => None,
+            };
+
+            if let Some(e) = event
+                && !sink.send(e)
+            {
+                // The consumer dropped rx, or recovery ended the stream: either
+                // way nothing more may be sent.
+                return;
+            }
         }
+
+        // The subscription iterator ended without an error (e.g. clean
+        // disconnect/unsubscribe, or ibapi giving up reconnecting). Still a
+        // terminal stream death — surface it in-band so the consumer doesn't have
+        // to infer it from channel EOF.
+        sink.terminate(StreamTerminationReason::Error(
+            "IBKR order-update stream ended".to_string(),
+        ));
     }
 
-    // The subscription iterator ended without an error (e.g. clean
-    // disconnect/unsubscribe, or ibapi giving up reconnecting). Still a
-    // terminal stream death — surface it in-band so the consumer doesn't have
-    // to infer it from channel EOF.
-    sink.terminate(StreamTerminationReason::Error(
-        "IBKR order-update stream ended".to_string(),
-    ));
+    /// Restate the terms of the order IB sends in `data`, an `OpenOrder` of this API client's, if this
+    /// client tracks it, and mark them for the report of the status that follows.
+    ///
+    /// The order is the one tracked under its IB order id only when it is in the same instrument and
+    /// its order reference, if any, names the same client order id, as for a listing (IB numbers
+    /// orders per API client and reuses the numbers across sessions). An order this client does not
+    /// track is left to the listings, which adopt it. Terms that do not read back are not restated,
+    /// and the status after them states none. A time in force this client does not map reads back
+    /// as `Unreported` and is restated so (see [`OrderContext::with_terms_of`]).
+    fn restate(&mut self, data: &ibapi::orders::OrderData) {
+        let ib_id = data.order_id;
+        // A status after an earlier `OpenOrder` of this order, if IB sent none, reports nothing it
+        // did not restate.
+        self.restated.remove(&ib_id);
+        let Some((cid, held)) = self.order_ids.get_client_id_and_context(ib_id) else {
+            trace!(
+                ib_order_id = ib_id,
+                "OpenOrder for an order this client does not track"
+            );
+            return;
+        };
+        let same_order = self
+            .contracts
+            .get_name_by_con_id(data.contract.contract_id)
+            .as_ref()
+            == Some(&held.instrument)
+            && (data.order.order_ref.is_empty() || data.order.order_ref == cid.0.as_str());
+        if !same_order {
+            debug!(
+                ib_order_id = ib_id,
+                %cid,
+                order_ref = %data.order.order_ref,
+                "OpenOrder whose IB order id names another order this client tracks, not restating it"
+            );
+            return;
+        }
+        let stated = match held.with_terms_of(&data.order, self.session_zone) {
+            Ok(stated) => stated,
+            Err(reason) => {
+                warn!(
+                    ib_order_id = ib_id,
+                    %cid,
+                    %reason,
+                    "IBKR order's terms cannot be read back; its reports keep the terms held"
+                );
+                return;
+            }
+        };
+        let Some(before) = self.order_ids.restate(ib_id, &cid, stated.clone()) else {
+            // Ended, and its entry reaped, since it was looked up.
+            return;
+        };
+        if before.price != stated.price
+            || before.quantity != stated.quantity
+            || before.kind != stated.kind
+            || before.time_in_force != stated.time_in_force
+        {
+            debug!(
+                ib_order_id = ib_id,
+                %cid,
+                from = ?(before.price, before.quantity, before.kind, before.time_in_force),
+                to = ?(stated.price, stated.quantity, stated.kind, stated.time_in_force),
+                "IBKR restated an order's terms"
+            );
+        }
+        self.restated.insert(ib_id);
+    }
 }
 
 /// The message a worker thread panicked with.
@@ -1412,6 +1561,10 @@ pub struct IbkrClient {
     /// The gateway's time zone from the connection handshake: see
     /// [`session_zone`](Self::session_zone).
     session_zone: Option<chrono_tz::Tz>,
+    /// Stamps the order reports this client times itself: statuses, placement and cancel answers,
+    /// and open-order listings (see [`OrderClock`]). An ended order is reported on the time IB
+    /// gives for its completion, when it gives one.
+    clock: OrderClock,
 }
 
 impl std::fmt::Debug for IbkrClient {
@@ -1443,8 +1596,10 @@ impl IbkrClient {
     ///
     /// # Errors
     ///
+    /// - [`IbkrConnectError::ClientIdInUse`] if TWS/Gateway refuses
+    ///   [`IbkrConfig::client_id`] because another connection holds it.
     /// - [`IbkrConnectError::Connect`] if TWS/Gateway cannot be reached or refuses the
-    ///   connection.
+    ///   connection for another reason.
     /// - [`IbkrConnectError::Contracts`] if any configured contract cannot be registered.
     pub fn connect_sync(config: IbkrConfig) -> Result<Self, IbkrConnectError> {
         let ConnectOutcome { client, skipped } = Self::connect_inner(config)?;
@@ -1461,8 +1616,8 @@ impl IbkrClient {
     /// configured contract that cannot be registered, returning those in
     /// [`ConnectOutcome::skipped`].
     ///
-    /// Orders for a skipped contract's instrument are refused as for any unregistered
-    /// instrument, so check `skipped`. To retry one, call
+    /// Orders for a skipped contract's instrument, and reads filtered to it, are refused as for
+    /// any unregistered instrument, so check `skipped`. To retry one, call
     /// [`resolve_contract`](Self::resolve_contract) and then
     /// [`register_contract`](Self::register_contract) on the connected client.
     ///
@@ -1473,21 +1628,23 @@ impl IbkrClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if TWS/Gateway cannot be reached or refuses the connection.
-    pub fn connect_sync_lenient(
-        config: IbkrConfig,
-    ) -> Result<ConnectOutcome, UnindexedClientError> {
+    /// - [`IbkrConnectError::ClientIdInUse`] if TWS/Gateway refuses
+    ///   [`IbkrConfig::client_id`] because another connection holds it.
+    /// - [`IbkrConnectError::Connect`] if TWS/Gateway cannot be reached or refuses the
+    ///   connection for another reason.
+    ///
+    /// Never [`IbkrConnectError::Contracts`]: a contract that cannot be registered is in
+    /// [`ConnectOutcome::skipped`] instead.
+    pub fn connect_sync_lenient(config: IbkrConfig) -> Result<ConnectOutcome, IbkrConnectError> {
         Self::connect_inner(config)
     }
 
     /// Connect, then register each configured contract, collecting the ones that fail.
-    fn connect_inner(config: IbkrConfig) -> Result<ConnectOutcome, UnindexedClientError> {
+    fn connect_inner(config: IbkrConfig) -> Result<ConnectOutcome, IbkrConnectError> {
         let url = format!("{}:{}", config.host, config.port);
         info!(url = %url, client_id = config.client_id, "Connecting to IB");
 
-        let client = Client::connect(&url, config.client_id).map_err(|e| {
-            UnindexedClientError::Connectivity(ConnectivityError::Socket(e.to_string()))
-        })?;
+        let client = Client::connect(&url, config.client_id).map_err(connect::connect_error)?;
 
         let next_id = client.next_order_id();
         let session_zone = execution::session_zone(&client);
@@ -1516,6 +1673,7 @@ impl IbkrClient {
             listings: ListingLock::default(),
             earlier_completions: ended_orders::EarlierCompletions::new(),
             session_zone,
+            clock: OrderClock::default(),
         };
         Ok(ConnectOutcome { client, skipped })
     }
@@ -1607,6 +1765,11 @@ impl IbkrClient {
     ///
     /// Resolve the contract first with [`resolve_contract`](Self::resolve_contract), or list it
     /// in [`IbkrConfig::contracts`] for [`connect_sync`](Self::connect_sync) to resolve.
+    ///
+    /// Registering a name again replaces its contract. If the new contract has another id, the
+    /// earlier id is freed: anything IB still reports under it, such as a late fill of an order
+    /// placed on the earlier contract, is no longer attributed to `name`, so let such orders end
+    /// before registering a name's new contract.
     ///
     /// # Errors
     ///
@@ -1703,8 +1866,8 @@ impl IbkrClient {
     /// This closes the TCP connection, even while other clones of this client ([`IbkrClient`]
     /// implements [`Clone`] and shares one connection) or their subscriptions are still alive.
     /// TWS/Gateway frees the API client ID once it has processed the close, which can take a
-    /// moment: [`connect_sync`](Self::connect_sync) under the same ID right after this call may be
-    /// refused with IB error 326 ("client id is already in use"), and succeeds on a retry. The
+    /// moment: [`connect_sync`](Self::connect_sync) under the same ID right after this call may
+    /// fail with [`IbkrConnectError::ClientIdInUse`] (IB error 326), and succeeds on a retry. The
     /// clones need not be dropped first. A clone that outlives the call is shut down, not
     /// reconnected.
     ///
@@ -1856,12 +2019,22 @@ impl IbkrClient {
         // Validate time_in_force and convert to IB wire format
         let ib_tif = match time_in_force_to_ib(&request.time_in_force) {
             Ok(tif) => tif,
+            // AtClose makes an IB order market- or limit-on-close, which a bracket's stop leg
+            // cannot be.
+            Err(OrderMappingError::AtCloseRequiresOrderTypeChange) => {
+                return make_all_inactive_bracket(
+                    &request,
+                    OrderError::unsupported_time_in_force(
+                        request.time_in_force,
+                        "this client sends no AtClose bracket: AtClose makes an IB order \
+                         market- or limit-on-close, which the stop-loss leg cannot be",
+                    ),
+                );
+            }
             Err(e) => {
                 return make_all_inactive_bracket(
                     &request,
-                    OrderError::Rejected(ApiError::OrderRejected(format!(
-                        "TIF not supported by IB: {e}"
-                    ))),
+                    e.into_order_error(request.time_in_force),
                 );
             }
         };
@@ -2095,7 +2268,7 @@ impl IbkrClient {
         // Recorded only once sent, as for a single order.
         let result = match result {
             Ok(Ok((parent_filled, tp_filled, sl_filled))) => {
-                let now = Utc::now();
+                let now = self.clock.now();
                 let parent_filled_dec = parse_decimal_or_warn(parent_filled, "parent.filled");
                 let tp_filled_dec = parse_decimal_or_warn(tp_filled, "tp.filled");
                 let sl_filled_dec = parse_decimal_or_warn(sl_filled, "sl.filled");
@@ -2167,6 +2340,7 @@ impl IbkrClient {
                 [parent_ib_id, tp_ib_id, sl_ib_id],
                 failure,
                 &self.order_ids,
+                self.clock.now(),
             ),
             Err(join_err) => {
                 // The placement task panicked, and which legs it sent was lost
@@ -2262,12 +2436,13 @@ fn leg_send_error(
 /// mapping, as single-order placement does for an unknown outcome, so the
 /// account stream can still resolve it. Every other leg was never sent, was
 /// rejected, or had its cancel sent: it comes back `Inactive` with
-/// `failure.error`, and its mapping is removed.
+/// `failure.error`, and its mapping is removed. An `Open` leg is stamped `now`.
 fn failed_bracket(
     request: &BracketOrderRequest,
     [parent_ib_id, tp_ib_id, sl_ib_id]: [i32; 3],
     failure: BracketFailure,
     order_ids: &OrderIdMap,
+    now: DateTime<Utc>,
 ) -> BracketOrderResult {
     let BracketFailure { error, unresolved } = failure;
     if !unresolved.is_empty() {
@@ -2279,7 +2454,6 @@ fn failed_bracket(
     }
 
     let mut result = make_all_inactive_bracket(request, error);
-    let now = Utc::now();
     for (leg, ib_id) in [
         (&mut result.parent, parent_ib_id),
         (&mut result.take_profit, tp_ib_id),
@@ -2483,8 +2657,6 @@ impl ExecutionClient for IbkrClient {
     /// `instruments` that is registered with its contract ID but that IB did not list, provided IB
     /// marked the end of its listing (`PositionEnd`) during the read. Without that marker such
     /// instruments are left out, with a warning, since the listing may be incomplete.
-    /// A requested instrument registered without a contract ID, or whose ID was registered again
-    /// under another name, cannot be matched to IB's reports and is left out too.
     ///
     /// **Several accounts.** This client reads the positions of every account the login manages,
     /// one account at a time. When more than one account holds the same instrument, the first account to report a
@@ -2518,7 +2690,8 @@ impl ExecutionClient for IbkrClient {
     ///
     /// # Errors
     ///
-    /// As each [account read](crate::client::ibkr#account-read-errors), and as
+    /// As each [account read](crate::client::ibkr#account-read-errors), including its
+    /// refusal of an instrument it cannot match, and as
     /// [`fetch_balances`](ExecutionClient::fetch_balances). Also
     /// [`UnindexedClientError::Internal`] if a position quantity does not convert to a `Decimal`,
     /// or if the request for the login's accounts yields none, as it does when the session ends
@@ -2552,14 +2725,11 @@ impl ExecutionClient for IbkrClient {
         assets: &[AssetNameExchange],
         instruments: &[InstrumentNameExchange],
     ) -> Result<UnindexedAccountSnapshot, UnindexedClientError> {
+        check_instruments(&self.contracts, instruments)?;
         // H-2 fix: Run balances and positions concurrently (independent IB requests)
         let client = self.client.clone();
         let contracts = self.contracts.clone();
-        let instruments_filter: Option<HashSet<_>> = if instruments.is_empty() {
-            None
-        } else {
-            Some(instruments.iter().cloned().collect())
-        };
+        let instruments_filter = instruments_filter(instruments);
 
         let balances_future = self.fetch_balances(assets);
         let positions_filter = instruments_filter.clone();
@@ -2602,21 +2772,10 @@ impl ExecutionClient for IbkrClient {
                 positions.listing_ended();
             }
 
-            // IB's reports are attributed by contract ID, so a requested instrument can be
-            // reported flat only if its ID is registered and resolves back to it: with no ID, or
-            // one another name took over, IB's position in it would be missed.
-            let requested: Vec<_> = instruments_filter
-                .iter()
-                .flatten()
-                .filter(|instrument| {
-                    contracts.get_contract(instrument).is_some_and(|contract| {
-                        contract.contract_id != 0
-                            && contracts.get_name_by_con_id(contract.contract_id).as_ref()
-                                == Some(*instrument)
-                    })
-                })
-                .cloned()
-                .collect();
+            // The check at the start refused any requested instrument whose contract ID does
+            // not resolve back to it, and a registered name stays registered, so each one IB
+            // listed no position for is flat.
+            let requested: Vec<_> = instruments_filter.iter().flatten().cloned().collect();
             Ok::<_, UnindexedClientError>((positions, requested))
         });
 
@@ -2624,6 +2783,7 @@ impl ExecutionClient for IbkrClient {
         let contracts = self.contracts.clone();
         let order_ids = self.order_ids.clone();
         let listings = self.listings.clone();
+        let clock = self.clock.clone();
         let session_zone = self.session_zone;
         let orders_future = tokio::task::spawn_blocking(move || {
             let listing = listings.open_orders(&client)?;
@@ -2633,6 +2793,7 @@ impl ExecutionClient for IbkrClient {
                 &contracts,
                 &order_ids,
                 session_zone,
+                clock.now(),
             ))
         });
 
@@ -2681,7 +2842,7 @@ impl ExecutionClient for IbkrClient {
             let (orders, orders_complete) = orders.take(&instrument);
             instrument_snapshots.push(InstrumentAccountSnapshot {
                 instrument,
-                orders,
+                orders: orders.into_iter().map(OrderReport::state_only).collect(),
                 orders_complete,
                 position,
                 isolated: None,
@@ -2691,7 +2852,7 @@ impl ExecutionClient for IbkrClient {
         instrument_snapshots.extend(orders.into_rest().map(|(instrument, (orders, complete))| {
             InstrumentAccountSnapshot {
                 instrument,
-                orders,
+                orders: orders.into_iter().map(OrderReport::state_only).collect(),
                 orders_complete: complete,
                 position: PositionReport::Unreported,
                 isolated: None,
@@ -2797,6 +2958,8 @@ impl ExecutionClient for IbkrClient {
     /// only in the digits after the final period (`….01.02` corrects `….01.01`).
     /// It is sent as `AccountEventKind::TradeAmended`, `Corrected`, with the
     /// correction as the replacement `Trade`, once its commission report arrives.
+    /// IB gives a correction no time, so its `time_exchange` is this host's, on
+    /// the clock the client stamps its order reports with, which never goes back.
     /// Its `original` is the revision this stream delivered before, or, for an
     /// execution from before the stream, the revision the correction's id says
     /// it corrects. A revision older than one already delivered is dropped.
@@ -2816,6 +2979,30 @@ impl ExecutionClient for IbkrClient {
     /// is sent naming the original, and recovery then drops the original as
     /// older than a revision already delivered, so the trade reaches the stream
     /// only as the amendment.
+    ///
+    /// # Order terms
+    ///
+    /// IB sends an order's terms (an `openOrder`) when the order is placed or modified in place,
+    /// and when the open orders are listed on this connection, such as by
+    /// [`ExecutionClient::fetch_open_orders`], [`ExecutionClient::account_snapshot`] or the gap
+    /// check above. Each is followed by the order's status. For an order this client tracks, the
+    /// `OrderSnapshot` of that status states the terms IB sent ([`OrderReport::reported`]), so a
+    /// change made outside this client, as by hand in TWS, reaches the engine. Every other
+    /// `OrderSnapshot` here states none. IB sends the pair more than once for one change, and
+    /// each states the same terms. IB also sends it each time a trailing stop-limit's stop trails;
+    /// the stop stated is the one held for the order: the one it was placed with, or for an order
+    /// adopted from a listing, the one listed then (see [`OrderKind::TrailingStopLimit`]'s
+    /// `stop_price`), so these state no change.
+    ///
+    /// IB gives an order's terms and status no time, so every order report built from them, here or
+    /// in a listing, is stamped with this host's time when it is made, held so that it never goes
+    /// back. The
+    /// reports stating terms all come from this stream, in the order IB sent them, so their
+    /// stamps order them. A change made while the gateway is logged out of IB, such as by hand in
+    /// another session that took over the login, is reported when IB next sends the order's
+    /// terms: IB sends them when the gateway logs back in, and the gap check lists the open
+    /// orders after that too. One made while no client is connected is reported once one
+    /// connects and lists the open orders.
     ///
     /// # Filter Parameters
     ///
@@ -2851,14 +3038,24 @@ impl ExecutionClient for IbkrClient {
         .map_err(|e| read_error("order updates", e))?;
 
         let scope = self.execution_scope();
-        let session_zone = self.session_zone;
-        let contracts_clone = self.contracts.clone();
-        let order_ids_clone = self.order_ids.clone();
-        let pending_cancels_clone = self.pending_cancels.clone();
-        let exec_buffer_clone = self.execution_buffer.clone();
+        let mut reader = OrderUpdateReader {
+            scope,
+            contracts: self.contracts.clone(),
+            session_zone: self.session_zone,
+            order_ids: self.order_ids.clone(),
+            pending_cancels: self.pending_cancels.clone(),
+            exec_buffer: self.execution_buffer.clone(),
+            clock: self.clock.clone(),
+            restated: fnv::FnvHashSet::default(),
+        };
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let sink = recovery::EventSink::new(tx, new_dedup_cache(), self.known_live.clone());
+        let sink = recovery::EventSink::new(
+            tx,
+            new_dedup_cache(),
+            self.known_live.clone(),
+            self.clock.clone(),
+        );
 
         // Spawned before the reader: if the reader fails to spawn, `rx` drops with the error and
         // the watcher sees its consumer gone.
@@ -2872,6 +3069,7 @@ impl ExecutionClient for IbkrClient {
             known: self.known_live.clone(),
             listings: self.listings.clone(),
             earlier_completions: self.earlier_completions.clone(),
+            clock: self.clock.clone(),
             session_zone: self.session_zone,
             sink: sink.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -2902,16 +3100,7 @@ impl ExecutionClient for IbkrClient {
                 // afterward, so the panic handler below emits a terminal StreamTerminated
                 // (a panic is a terminal stream death like any other).
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    forward_order_updates(
-                        order_sub.iter_data(),
-                        &sink,
-                        scope,
-                        &contracts_clone,
-                        session_zone,
-                        &order_ids_clone,
-                        &pending_cancels_clone,
-                        &exec_buffer_clone,
-                    );
+                    reader.forward(order_sub.iter_data(), &sink);
                 }));
 
                 if let Err(panic_info) = result {
@@ -2988,7 +3177,7 @@ impl ExecutionClient for IbkrClient {
                     key,
                     state: Ok(Cancelled::new(
                         OrderId::new(format_smolstr!("{}", ib_order_id)),
-                        Utc::now(),
+                        self.clock.now(),
                         None,
                     )),
                 }
@@ -3130,9 +3319,7 @@ impl ExecutionClient for IbkrClient {
                     quantity: request.state.quantity,
                     kind: request.state.kind,
                     time_in_force: request.state.time_in_force,
-                    state: OrderState::inactive(OrderError::Rejected(ApiError::OrderRejected(
-                        e.to_string(),
-                    ))),
+                    state: OrderState::inactive(e.into_order_error(request.state.time_in_force)),
                 };
             }
         };
@@ -3229,7 +3416,7 @@ impl ExecutionClient for IbkrClient {
                     time_in_force: tif,
                     state: OrderState::active(Open::new(
                         VenueOrderId::Assigned(OrderId::new(format_smolstr!("{}", order_id))),
-                        Utc::now(),
+                        self.clock.now(),
                         filled,
                     )),
                 }
@@ -3251,7 +3438,7 @@ impl ExecutionClient for IbkrClient {
                     time_in_force: tif,
                     state: OrderState::active(Open::new(
                         VenueOrderId::Assigned(OrderId::new(format_smolstr!("{}", ib_order_id))),
-                        Utc::now(),
+                        self.clock.now(),
                         Decimal::ZERO,
                     )),
                 }
@@ -3307,11 +3494,7 @@ impl ExecutionClient for IbkrClient {
         assets: &[AssetNameExchange],
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
         let client = self.client.clone();
-        let assets_filter: Option<HashSet<AssetNameExchange>> = if assets.is_empty() {
-            None
-        } else {
-            Some(assets.iter().cloned().collect())
-        };
+        let assets = assets.to_vec();
 
         tokio::task::spawn_blocking(move || {
             // The balances' time: the summary describes the account no earlier than this.
@@ -3329,9 +3512,7 @@ impl ExecutionClient for IbkrClient {
             )?
             .to_balances(sent);
 
-            if let Some(ref filter) = assets_filter {
-                balances.retain(|b| filter.contains(&b.asset));
-            }
+            balances.retain(|balance| is_requested(&assets, &balance.asset));
 
             Ok(balances)
         })
@@ -3346,8 +3527,13 @@ impl ExecutionClient for IbkrClient {
     /// entered in TWS under API client id 0, so a client connected as 0 keeps them.
     ///
     /// Each order is returned under the client order id it was placed with: the one this client
-    /// tracks it under, with the kind, price and time in force it was placed with, or else the
-    /// one its IB order reference carries, with those read back from IB's listing. An order
+    /// tracks it under, or else the one its IB order reference carries. Its kind, price, quantity
+    /// and time in force are read back from IB's listing; a tracked order whose listed terms do
+    /// not read back keeps the terms held for it, and a tracked trailing stop-limit keeps the stop
+    /// held for it: the one it was placed with, or for an order adopted from a listing, the one
+    /// listed then (see [`OrderKind::TrailingStopLimit`]'s `stop_price`). The orders state none of
+    /// their terms (see [Order terms](IbkrClient#order-terms)): with the account stream running, IB
+    /// copies the listing onto it, and the stream states them. An order
     /// this client does not track but placed under a client order id, such as one placed before
     /// a restart, is tracked from then on, so its fills and status reach the account stream and
     /// it can be cancelled. Every listed order of this client's is adopted so, whatever
@@ -3365,21 +3551,20 @@ impl ExecutionClient for IbkrClient {
     ///
     /// # Errors
     ///
-    /// As each [account read](crate::client::ibkr#account-read-errors).
+    /// As each [account read](crate::client::ibkr#account-read-errors), including its refusal
+    /// of an instrument it cannot match.
     async fn fetch_open_orders(
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
+        check_instruments(&self.contracts, instruments)?;
         let client = self.client.clone();
         let contracts = self.contracts.clone();
         let order_ids = self.order_ids.clone();
         let listings = self.listings.clone();
+        let clock = self.clock.clone();
         let session_zone = self.session_zone;
-        let instruments_filter: Option<HashSet<_>> = if instruments.is_empty() {
-            None
-        } else {
-            Some(instruments.iter().cloned().collect())
-        };
+        let instruments_filter = instruments_filter(instruments);
 
         let listed = tokio::task::spawn_blocking(move || {
             let listing = listings.open_orders(&client)?;
@@ -3389,6 +3574,7 @@ impl ExecutionClient for IbkrClient {
                 &contracts,
                 &order_ids,
                 session_zone,
+                clock.now(),
             );
             if let Some(filter) = &instruments_filter {
                 listed.retain(|listed| filter.contains(&listed.instrument));
@@ -3431,7 +3617,8 @@ impl ExecutionClient for IbkrClient {
     ///
     /// # Errors
     ///
-    /// As each [account read](crate::client::ibkr#account-read-errors).
+    /// As each [account read](crate::client::ibkr#account-read-errors), including its refusal
+    /// of an instrument it cannot match.
     ///
     /// # Corrections
     ///
@@ -3445,6 +3632,7 @@ impl ExecutionClient for IbkrClient {
         end: DateTime<Utc>,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
+        check_instruments(&self.contracts, instruments)?;
         if start > end {
             return Ok(TradesRead::complete(Vec::new()));
         }
@@ -3453,11 +3641,7 @@ impl ExecutionClient for IbkrClient {
         let contracts = self.contracts.clone();
         let scope = self.execution_scope();
         let session_zone = self.session_zone;
-        let instruments_filter: Option<HashSet<_>> = if instruments.is_empty() {
-            None
-        } else {
-            Some(instruments.iter().cloned().collect())
-        };
+        let instruments_filter = instruments_filter(instruments);
 
         tokio::task::spawn_blocking(move || {
             // Every client's executions: `scope` decides which are reported (see
@@ -3494,6 +3678,14 @@ impl ExecutionClient for IbkrClient {
         .await
         .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
     }
+}
+
+/// The instruments a filtered read keeps, each once however often it is named, or `None` for an
+/// empty `instruments`, the "return all" sentinel of the [`ExecutionClient`] reads.
+fn instruments_filter(
+    instruments: &[InstrumentNameExchange],
+) -> Option<HashSet<InstrumentNameExchange>> {
+    (!instruments.is_empty()).then(|| instruments.iter().cloned().collect())
 }
 
 /// The trades [`ExecutionClient::fetch_trades`] returns from what one executions request
@@ -3606,13 +3798,15 @@ impl ListedOpenOrder {
 
 /// This API client's open orders from what one open-orders request listed, by IB order id, each
 /// read back as [`open_order_from_listing`] does, with a good-till-date that names no zone read in
-/// `session_zone`. Orders in contracts not registered, and orders that have ended, are left out.
+/// `session_zone`, and stamped `now`. Orders in contracts not registered, and orders that have
+/// ended, are left out.
 fn open_orders_from_listing(
     listing: impl IntoIterator<Item = ibapi::orders::Orders>,
     api_client_id: i32,
     contracts: &ContractRegistry,
     order_ids: &OrderIdMap,
     session_zone: Option<chrono_tz::Tz>,
+    now: DateTime<Utc>,
 ) -> Vec<ListedOpenOrder> {
     use ibapi::orders::Orders;
 
@@ -3639,6 +3833,7 @@ fn open_orders_from_listing(
                 contracts,
                 order_ids,
                 session_zone,
+                now,
             )
         })
         .collect()
@@ -3648,9 +3843,14 @@ fn open_orders_from_listing(
 /// it is not in a registered contract or has ended.
 ///
 /// An order is named by the client order id it was placed with: the one this client tracks it
-/// under, or else its order reference, which carries the id ([`order::order_ref`]). Either way an
-/// order this client tracks keeps the shape it was placed with, and any other is read back by
-/// [`order::order_shape_from_ib`], with a good-till-date that names no zone read in `session_zone`.
+/// under, or else its order reference, which carries the id ([`order::order_ref`]). Its terms are
+/// read back by [`order::order_shape_from_ib`] as IB lists them, with a good-till-date that names
+/// no zone read in `session_zone`; an order this client tracks whose terms do not read back keeps
+/// the terms held for it. The order is stamped `now`.
+///
+/// The report states none of the terms (see [`OrderReport`]'s producer obligations): the listing
+/// is read on another thread than the account stream, so its stamp does not order it against the
+/// stream's reports. IB copies the listing onto the account stream, which states them.
 /// An order named by its reference that this client does not track,
 /// such as one placed before a restart, is adopted: tracked from then on under that id, so its
 /// fills and status reach the account stream and it can be cancelled.
@@ -3666,6 +3866,7 @@ fn open_order_from_listing(
     contracts: &ContractRegistry,
     order_ids: &OrderIdMap,
     session_zone: Option<chrono_tz::Tz>,
+    now: DateTime<Utc>,
 ) -> Option<ListedOpenOrder> {
     let ib_id = data.order_id;
     let instrument = contracts.get_name_by_con_id(data.contract.contract_id)?;
@@ -3695,7 +3896,20 @@ fn open_order_from_listing(
             ctx.instrument == instrument && order_ref.as_ref().is_none_or(|r| r == cid)
         });
     let (cid, ctx, named_as_placed) = match tracked {
-        Some((cid, ctx)) => (cid, ctx, true),
+        Some((cid, held)) => {
+            let ctx = held
+                .with_terms_of(&data.order, session_zone)
+                .unwrap_or_else(|reason| {
+                    debug!(
+                        ib_order_id = ib_id,
+                        %cid,
+                        %reason,
+                        "Listed IBKR order's terms cannot be read back, reporting the terms held"
+                    );
+                    held
+                });
+            (cid, ctx, true)
+        }
         None => {
             let shape = match order::order_shape_from_ib(&data.order, session_zone) {
                 Ok(shape) => shape,
@@ -3747,7 +3961,7 @@ fn open_order_from_listing(
             time_in_force: ctx.time_in_force,
             state: Open::new(
                 VenueOrderId::Assigned(execution::ib_order_id(ib_id)),
-                Utc::now(),
+                now,
                 filled,
             ),
         }),
@@ -3941,13 +4155,14 @@ fn cancelled_at_expiry(user_cancel: bool, time_in_force: &TimeInForce, at: DateT
 ///
 /// # Time
 ///
-/// The state is stamped with this host's time when the status is converted: IB's `OrderStatus`
-/// carries no time of its own.
+/// The state is stamped `now`, this host's time when the status is converted (see
+/// [`OrderClock`]): IB's `OrderStatus` carries no time of its own.
 fn make_order_from_status(
     status: &ibapi::orders::OrderStatus,
     client_id: ClientOrderId,
     ctx: &OrderContext,
     pending_cancels: &PendingCancels,
+    now: DateTime<Utc>,
 ) -> Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>
 {
     use ibapi::orders::OrderStatusKind;
@@ -3974,7 +4189,6 @@ fn make_order_from_status(
             )))
         }
         OrderStatusKind::Cancelled => {
-            let now = Utc::now();
             if cancelled_at_expiry(pending_cancels.remove(ib_id), &ctx.time_in_force, now) {
                 OrderState::inactive(Expired::new(order_id, now, reported_fill))
             } else {
@@ -3984,7 +4198,7 @@ fn make_order_from_status(
         OrderStatusKind::Filled => {
             // A filled order filled its whole quantity, whether or not IB's figure parsed.
             let filled_qty = reported_fill.unwrap_or(ctx.quantity);
-            OrderState::fully_filled(Filled::new(order_id, Utc::now(), filled_qty, None))
+            OrderState::fully_filled(Filled::new(order_id, now, filled_qty, None))
         }
         // Working states (Submitted/PreSubmitted/PendingSubmit) and the
         // transitional ones (ApiPending/PendingCancel/ApiCancelled) are reported
@@ -3999,11 +4213,9 @@ fn make_order_from_status(
         | OrderStatusKind::PendingSubmit
         | OrderStatusKind::ApiPending
         | OrderStatusKind::PendingCancel
-        | OrderStatusKind::ApiCancelled => OrderState::active(Open::new(
-            VenueOrderId::Assigned(order_id),
-            Utc::now(),
-            filled_qty,
-        )),
+        | OrderStatusKind::ApiCancelled => {
+            OrderState::active(Open::new(VenueOrderId::Assigned(order_id), now, filled_qty))
+        }
         // A status string ibapi does not model. Upstream declines to classify
         // it — `is_active()` and `is_terminal()` are both false — and so do we:
         // report it active/Open so the order-id mapping is retained and the
@@ -4019,11 +4231,7 @@ fn make_order_from_status(
                 "unmodelled IBKR order status; treating as live, account \
                  stream is authoritative"
             );
-            OrderState::active(Open::new(
-                VenueOrderId::Assigned(order_id),
-                Utc::now(),
-                filled_qty,
-            ))
+            OrderState::active(Open::new(VenueOrderId::Assigned(order_id), now, filled_qty))
         }
     };
 
@@ -4115,6 +4323,7 @@ impl OrderStatusClient for IbkrClient {
         let order_ids = self.order_ids.clone();
         let pending_cancels = self.pending_cancels.clone();
         let earlier_completions = self.earlier_completions.clone();
+        let clock = self.clock.clone();
         let session_zone = self.session_zone;
         tokio::task::spawn_blocking(move || {
             let reader = ended_orders::EndedOrderReader::new(
@@ -4124,6 +4333,7 @@ impl OrderStatusClient for IbkrClient {
                 &order_ids,
                 &pending_cancels,
                 &earlier_completions,
+                &clock,
                 session_zone,
             );
             // Each lookup is answered from listings read on this thread, so the futures are
@@ -4135,6 +4345,72 @@ impl OrderStatusClient for IbkrClient {
         })
         .await
         .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod instrument_check_tests {
+    use super::*;
+    use ibapi::contracts::Contract;
+
+    fn stock(symbol: &str, contract_id: i32) -> Contract {
+        let mut contract = Contract::stock(symbol).build();
+        contract.contract_id = contract_id;
+        contract
+    }
+
+    /// A registry with `AAPL` registered in both directions.
+    fn registry() -> ContractRegistry {
+        let contracts = ContractRegistry::new();
+        contracts
+            .register(InstrumentNameExchange::from("AAPL"), stock("AAPL", 265598))
+            .unwrap();
+        contracts
+    }
+
+    fn names(names: &[&str]) -> Vec<InstrumentNameExchange> {
+        names
+            .iter()
+            .copied()
+            .map(InstrumentNameExchange::from)
+            .collect()
+    }
+
+    /// The instrument and reason `check_instruments` refused with.
+    fn refused(contracts: &ContractRegistry, instruments: &[&str]) -> (String, String) {
+        match check_instruments(contracts, &names(instruments)) {
+            Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(instrument, reason))) => {
+                (instrument.to_string(), reason)
+            }
+            other => panic!("expected InstrumentInvalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_instrument_registered_in_both_directions_passes() {
+        let contracts = registry();
+        assert!(check_instruments(&contracts, &names(&["AAPL"])).is_ok());
+        assert!(check_instruments(&contracts, &[]).is_ok());
+    }
+
+    #[test]
+    fn an_unregistered_or_miscased_instrument_is_refused() {
+        let contracts = registry();
+        for name in ["MSFT", "aapl", ""] {
+            let (instrument, reason) = refused(&contracts, &[name]);
+            assert_eq!(instrument, name);
+            assert!(
+                reason.contains("not in this client's contract registry"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_instrument_that_cannot_be_matched_is_named() {
+        let contracts = registry();
+        assert_eq!(refused(&contracts, &["AAPL", "nope", "MSFT"]).0, "nope");
     }
 }
 
@@ -4677,6 +4953,7 @@ mod order_status_tests {
             ClientOrderId::new("cid-1"),
             &ctx(),
             &PendingCancels::new(),
+            Utc::now(),
         );
 
         assert!(
@@ -4702,6 +4979,7 @@ mod order_status_tests {
                 ClientOrderId::new("cid-1"),
                 &ctx(),
                 &PendingCancels::new(),
+                Utc::now(),
             )
             .state
         };
@@ -4746,6 +5024,7 @@ mod order_status_tests {
                 ClientOrderId::new("cid-1"),
                 &ctx,
                 &PendingCancels::new(),
+                Utc::now(),
             )
             .state
         };
@@ -4778,7 +5057,13 @@ mod order_status_tests {
             status: OrderStatusKind::Unknown("Reclassified".into()),
             ..OrderStatus::default()
         };
-        let _ = make_order_from_status(&raw, ClientOrderId::new("cid-1"), &ctx(), &pending);
+        let _ = make_order_from_status(
+            &raw,
+            ClientOrderId::new("cid-1"),
+            &ctx(),
+            &pending,
+            Utc::now(),
+        );
 
         assert!(
             pending.remove(42),
@@ -4880,6 +5165,7 @@ mod order_status_tests {
                 unresolved: vec![11],
             },
             &order_ids,
+            Utc::now(),
         );
 
         assert!(matches!(result.parent.state, OrderState::Inactive(_)));
@@ -4918,6 +5204,7 @@ mod order_status_tests {
                 unresolved: Vec::new(),
             },
             &order_ids,
+            Utc::now(),
         );
 
         for leg in [&result.parent, &result.take_profit, &result.stop_loss] {
@@ -4946,6 +5233,24 @@ mod order_reader_tests {
         }
     }
 
+    /// A reader for API client scope `scope`, over `contracts` and `order_ids`.
+    fn reader(
+        scope: ExecutionScope,
+        contracts: &ContractRegistry,
+        order_ids: &OrderIdMap,
+    ) -> OrderUpdateReader {
+        OrderUpdateReader {
+            scope,
+            contracts: contracts.clone(),
+            session_zone: None,
+            order_ids: order_ids.clone(),
+            pending_cancels: PendingCancels::new(),
+            exec_buffer: ExecutionBuffer::new(),
+            clock: OrderClock::default(),
+            restated: fnv::FnvHashSet::default(),
+        }
+    }
+
     /// Status updates for an order this client did not place, so none is forwarded.
     fn unforwarded(n: usize) -> Vec<Result<OrderUpdate, ibapi::Error>> {
         (0..n)
@@ -4961,17 +5266,11 @@ mod order_reader_tests {
     /// Run the reader over `updates` and return how many of them it pulled.
     fn run(sink: &recovery::EventSink, updates: Vec<Result<OrderUpdate, ibapi::Error>>) -> usize {
         let pulled = Cell::new(0);
-        forward_order_updates(
+        reader(scope(0), &ContractRegistry::new(), &OrderIdMap::new()).forward(
             updates
                 .into_iter()
                 .inspect(|_| pulled.set(pulled.get() + 1)),
             sink,
-            scope(0),
-            &ContractRegistry::new(),
-            None,
-            &OrderIdMap::new(),
-            &PendingCancels::new(),
-            &ExecutionBuffer::new(),
         );
         pulled.get()
     }
@@ -4983,6 +5282,7 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
         sink.terminate(StreamTerminationReason::Error("recovery failed".into()));
 
@@ -4996,6 +5296,7 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
         drop(rx);
 
@@ -5020,6 +5321,7 @@ mod order_reader_tests {
                 tx,
                 new_dedup_cache(),
                 KnownLiveOrders::shared(ExchangeId::Ibkr),
+                OrderClock::default(),
             );
             let order_ids = OrderIdMap::new();
             let cid = ClientOrderId::new("cid-7");
@@ -5038,19 +5340,13 @@ mod order_reader_tests {
                 )
                 .unwrap();
 
-            forward_order_updates(
+            reader(scope(0), &ContractRegistry::new(), &order_ids).forward(
                 [Ok(OrderUpdate::OrderStatus(OrderStatus {
                     order_id: 7,
                     status: kind.clone(),
                     ..OrderStatus::default()
                 }))],
                 &sink,
-                scope(0),
-                &ContractRegistry::new(),
-                None,
-                &order_ids,
-                &PendingCancels::new(),
-                &ExecutionBuffer::new(),
             );
 
             assert!(rx.try_recv().is_ok(), "{kind:?}: the status is forwarded");
@@ -5074,6 +5370,7 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
         let order_ids = OrderIdMap::new();
         let cid = ClientOrderId::new("cid-7");
@@ -5092,7 +5389,7 @@ mod order_reader_tests {
             )
             .unwrap();
 
-        forward_order_updates(
+        reader(scope(903), &ContractRegistry::new(), &order_ids).forward(
             [Ok(OrderUpdate::OrderStatus(OrderStatus {
                 order_id: 7,
                 client_id: 905,
@@ -5100,12 +5397,6 @@ mod order_reader_tests {
                 ..OrderStatus::default()
             }))],
             &sink,
-            scope(903),
-            &ContractRegistry::new(),
-            None,
-            &order_ids,
-            &PendingCancels::new(),
-            &ExecutionBuffer::new(),
         );
 
         assert!(
@@ -5131,6 +5422,7 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
         let order_ids = OrderIdMap::new();
         let cid = ClientOrderId::new("reused");
@@ -5159,22 +5451,13 @@ mod order_reader_tests {
                 status(1, OrderStatusKind::Filled)
             }))
             .chain([status(2, OrderStatusKind::Submitted)]);
-        forward_order_updates(
-            updates,
-            &sink,
-            scope(0),
-            &ContractRegistry::new(),
-            None,
-            &order_ids,
-            &PendingCancels::new(),
-            &ExecutionBuffer::new(),
-        );
+        reader(scope(0), &ContractRegistry::new(), &order_ids).forward(updates, &sink);
 
         let Ok(first) = rx.try_recv() else {
             panic!("the first order's fill is forwarded");
         };
         assert!(
-            matches!(first.kind, AccountEventKind::OrderSnapshot(Snapshot(ref order)) if !matches!(order.state, OrderState::Active(_))),
+            matches!(first.kind, AccountEventKind::OrderSnapshot(Snapshot(ref order)) if !matches!(order.order.state, OrderState::Active(_))),
             "{first:?}"
         );
         let Ok(event) = rx.try_recv() else {
@@ -5184,7 +5467,7 @@ mod order_reader_tests {
             panic!("an order snapshot, got {event:?}");
         };
         assert!(
-            matches!(order.state, OrderState::Active(_)),
+            matches!(order.order.state, OrderState::Active(_)),
             "it is the later, working order's: {order:?}"
         );
         assert!(
@@ -5265,8 +5548,9 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
-        forward_order_updates(
+        reader(scope(0), &contracts, &order_ids).forward(
             [
                 execution("0000e0d5.5f8b1c2a.01.01", 100.0),
                 commission("0000e0d5.5f8b1c2a.01.01"),
@@ -5274,12 +5558,6 @@ mod order_reader_tests {
                 commission("0000e0d5.5f8b1c2a.01.02"),
             ],
             &sink,
-            scope(0),
-            &contracts,
-            None,
-            &order_ids,
-            &PendingCancels::new(),
-            &ExecutionBuffer::new(),
         );
 
         let AccountEventKind::Trade(original) = rx.try_recv().unwrap().kind else {
@@ -5311,6 +5589,7 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
 
         let mut updates = unforwarded(1);
@@ -5336,6 +5615,7 @@ mod order_reader_tests {
             tx,
             new_dedup_cache(),
             KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
         );
 
         assert_eq!(run(&sink, unforwarded(3)), 3);
@@ -5345,6 +5625,19 @@ mod order_reader_tests {
             AccountEventKind::StreamTerminated(StreamTerminationReason::Error(ref reason))
                 if reason == "IBKR order-update stream ended"
         ));
+    }
+
+    /// A name repeated in a read's `instruments` is kept once, so the read covers it once; an
+    /// empty slice filters nothing.
+    #[test]
+    fn instruments_filter_keeps_a_repeated_name_once() {
+        let msft = InstrumentNameExchange::new("MSFT");
+        let aapl = InstrumentNameExchange::new("AAPL");
+        assert_eq!(
+            instruments_filter(&[msft.clone(), aapl.clone(), msft.clone()]),
+            Some(HashSet::from([msft, aapl]))
+        );
+        assert_eq!(instruments_filter(&[]), None);
     }
 
     mod listings {
@@ -5697,9 +5990,9 @@ mod order_reader_tests {
             }
         }
 
-        /// This client's open orders, by IB order id: a tracked one as it was placed, under its
-        /// client order id; another read back from IB's listing, under its IB order id. Each with
-        /// the fill its status reports.
+        /// This client's open orders, by IB order id: a tracked one under its client order id,
+        /// another under its IB order id, each with the terms IB lists and the fill its status
+        /// reports.
         #[test]
         fn open_orders_are_this_api_clients_with_their_fills() {
             let order_ids = OrderIdMap::new();
@@ -5722,9 +6015,19 @@ mod order_reader_tests {
                 [
                     listed(API_CLIENT, 5, stop_order()),
                     status(API_CLIENT, 5, OrderStatusKind::PreSubmitted, 0.0),
-                    // IB lists the tracked order with whatever it holds; what it was placed with
-                    // stands.
-                    listed(API_CLIENT, 2, ibapi::orders::Order::default()),
+                    // Modified since it was placed: a limit of 12 at 151.
+                    listed(
+                        API_CLIENT,
+                        2,
+                        ibapi::orders::Order {
+                            action: ibapi::orders::Action::Buy,
+                            order_type: "LMT".to_owned(),
+                            total_quantity: 12.0,
+                            limit_price: Some(151.0),
+                            tif: ibapi::orders::TimeInForce::GoodTillCanceled,
+                            ..ibapi::orders::Order::default()
+                        },
+                    ),
                     status(API_CLIENT, 2, OrderStatusKind::Submitted, 4.0),
                     // Another API client's order under the tracked order's id.
                     listed(904, 2, stop_order()),
@@ -5734,6 +6037,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
+                Utc::now(),
             );
 
             assert_eq!(listed_orders.len(), 2, "{listed_orders:?}");
@@ -5750,8 +6054,8 @@ mod order_reader_tests {
             let (tracked, untracked) = (&orders[0], &orders[1]);
             assert_eq!(tracked.key.cid, ClientOrderId::new("tracked"));
             assert_eq!(tracked.kind, OrderKind::Limit);
-            assert_eq!(tracked.price, Some(dec!(150)));
-            assert_eq!(tracked.quantity, dec!(10));
+            assert_eq!(tracked.price, Some(dec!(151)));
+            assert_eq!(tracked.quantity, dec!(12));
             assert_eq!(tracked.state.id, VenueOrderId::Assigned(OrderId::new("2")));
             assert_eq!(tracked.state.filled_quantity, dec!(4));
 
@@ -5774,6 +6078,44 @@ mod order_reader_tests {
                 VenueOrderId::Assigned(OrderId::new("5"))
             );
             assert_eq!(untracked.state.filled_quantity, Decimal::ZERO);
+        }
+
+        /// A tracked order whose listed terms do not read back is reported with the terms held,
+        /// and exactly: it is still named as placed.
+        #[test]
+        fn a_tracked_order_whose_listed_terms_do_not_read_back_keeps_those_held() {
+            let order_ids = OrderIdMap::new();
+            let held = OrderContext {
+                instrument: InstrumentNameExchange::new("AAPL"),
+                side: Side::Buy,
+                price: Some(dec!(150)),
+                quantity: dec!(10),
+                kind: OrderKind::Limit,
+                time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            };
+            order_ids
+                .register(ClientOrderId::new("tracked"), 2, held)
+                .unwrap();
+
+            let listed_orders = open_orders_from_listing(
+                [
+                    listed(API_CLIENT, 2, ibapi::orders::Order::default()),
+                    status(API_CLIENT, 2, OrderStatusKind::Submitted, 4.0),
+                ],
+                API_CLIENT,
+                &contracts(),
+                &order_ids,
+                None,
+                Utc::now(),
+            );
+
+            assert_eq!(listed_orders.len(), 1, "{listed_orders:?}");
+            assert!(listed_orders[0].is_exact());
+            let order = listed_orders[0].order.as_ref().unwrap();
+            assert_eq!(order.key.cid, ClientOrderId::new("tracked"));
+            assert_eq!(order.price, Some(dec!(150)));
+            assert_eq!(order.quantity, dec!(10));
+            assert_eq!(order.state.filled_quantity, dec!(4));
         }
 
         /// An order that has just ended, and one in a contract not registered, are not listed;
@@ -5808,6 +6150,7 @@ mod order_reader_tests {
                 &contracts(),
                 &OrderIdMap::new(),
                 None,
+                Utc::now(),
             );
             assert_eq!(orders.len(), 1, "{orders:?}");
             assert!(orders[0].order.is_none());
@@ -5841,6 +6184,7 @@ mod order_reader_tests {
                 &contracts(),
                 &OrderIdMap::new(),
                 Some(chrono_tz::Asia::Singapore),
+                Utc::now(),
             );
 
             let [listed] = orders.as_slice() else {
@@ -5868,6 +6212,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
+                Utc::now(),
             );
 
             assert_eq!(listed.len(), 1, "{listed:?}");
@@ -5914,6 +6259,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
+                Utc::now(),
             );
 
             let order = listed[0].order.as_ref().unwrap();
@@ -6007,6 +6353,7 @@ mod order_reader_tests {
                 &contracts,
                 &OrderIdMap::new(),
                 None,
+                Utc::now(),
             );
 
             let mut orders = SnapshotOrders::new(Some(listed_orders));
@@ -6165,6 +6512,291 @@ mod order_reader_tests {
                 untimed(Some(chrono_tz::Asia::Singapore)),
                 [("no-zone".to_string(), at("2026-10-07T10:00:00Z"))]
             );
+        }
+    }
+
+    /// Terms: an `OpenOrder` of an order this client tracks, and the status IB sends after it.
+    mod terms {
+        use super::*;
+        use crate::{order::report::ReportedTerms, order::state::ActiveOrderState};
+        use ibapi::{
+            contracts::Contract,
+            orders::{Order as IbOrder, OrderData, OrderStatusKind},
+        };
+        use rust_decimal_macros::dec;
+
+        const CLIENT: i32 = 903;
+        const CON_ID: i32 = 265598;
+        const IB_ID: i32 = 7;
+
+        fn contracts() -> ContractRegistry {
+            let contracts = ContractRegistry::new();
+            contracts
+                .register(
+                    InstrumentNameExchange::new("AAPL"),
+                    Contract {
+                        contract_id: CON_ID,
+                        ..Contract::default()
+                    },
+                )
+                .unwrap();
+            contracts
+        }
+
+        fn placed() -> OrderContext {
+            OrderContext {
+                instrument: InstrumentNameExchange::new("AAPL"),
+                side: Side::Buy,
+                price: Some(dec!(100)),
+                quantity: dec!(10),
+                kind: OrderKind::Limit,
+                time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            }
+        }
+
+        /// The order IB holds after a modify: a limit of `quantity` at `price`, good for the day.
+        fn modified(price: f64, quantity: f64) -> IbOrder {
+            IbOrder {
+                client_id: CLIENT,
+                order_id: IB_ID,
+                action: ibapi::orders::Action::Buy,
+                order_type: "LMT".to_owned(),
+                total_quantity: quantity,
+                limit_price: Some(price),
+                tif: ibapi::orders::TimeInForce::Day,
+                order_ref: "cid-7".to_owned(),
+                ..IbOrder::default()
+            }
+        }
+
+        fn open_order(order: IbOrder) -> Result<OrderUpdate, ibapi::Error> {
+            Ok(OrderUpdate::OpenOrder(OrderData {
+                order_id: order.order_id,
+                contract: Contract {
+                    contract_id: CON_ID,
+                    ..Contract::default()
+                },
+                order,
+                ..OrderData::default()
+            }))
+        }
+
+        fn status(filled: f64) -> Result<OrderUpdate, ibapi::Error> {
+            status_of(OrderStatusKind::Submitted, filled)
+        }
+
+        fn status_of(status: OrderStatusKind, filled: f64) -> Result<OrderUpdate, ibapi::Error> {
+            Ok(OrderUpdate::OrderStatus(OrderStatus {
+                order_id: IB_ID,
+                client_id: CLIENT,
+                status,
+                filled,
+                ..OrderStatus::default()
+            }))
+        }
+
+        /// Run a reader for API client `CLIENT`, tracking `cid-7` as placed under `IB_ID`, over
+        /// `updates`, and return the order reports it forwarded, and the context it then holds.
+        fn read(
+            updates: Vec<Result<OrderUpdate, ibapi::Error>>,
+        ) -> (
+            Vec<crate::order::report::UnindexedOrderReport>,
+            OrderContext,
+        ) {
+            let (reports, order_ids) = read_reports(updates);
+            let (_, held) = order_ids.get_client_id_and_context(IB_ID).unwrap();
+            (reports, held)
+        }
+
+        /// As [`read`], returning the id map, for updates that may end the order.
+        fn read_reports(
+            updates: Vec<Result<OrderUpdate, ibapi::Error>>,
+        ) -> (Vec<crate::order::report::UnindexedOrderReport>, OrderIdMap) {
+            let order_ids = OrderIdMap::new();
+            order_ids
+                .register(ClientOrderId::new("cid-7"), IB_ID, placed())
+                .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let sink = recovery::EventSink::new(
+                tx,
+                new_dedup_cache(),
+                KnownLiveOrders::shared(ExchangeId::Ibkr),
+                OrderClock::default(),
+            );
+            reader(scope(CLIENT), &contracts(), &order_ids).forward(updates, &sink);
+            let mut reports = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let AccountEventKind::OrderSnapshot(snapshot) = event.kind {
+                    reports.push(snapshot.0);
+                }
+            }
+            (reports, order_ids)
+        }
+
+        fn filled(report: &crate::order::report::UnindexedOrderReport) -> Decimal {
+            let OrderState::Active(ActiveOrderState::Open(open)) = &report.order.state else {
+                panic!("expected an open order, got {:?}", report.order.state);
+            };
+            open.filled_quantity
+        }
+
+        /// The status after an `OpenOrder` states the terms it restated, with the status's fill;
+        /// IB sends the pair twice, and each states them. A status after none states nothing.
+        #[test]
+        fn the_status_after_an_open_order_states_its_terms() {
+            let (reports, held) = read(vec![
+                status(0.0),
+                open_order(modified(101.5, 12.0)),
+                status(3.0),
+                open_order(modified(101.5, 12.0)),
+                status(3.0),
+                status(4.0),
+            ]);
+
+            assert_eq!(reports.len(), 4, "{reports:?}");
+            assert_eq!(reports[0].reported, ReportedTerms::NONE);
+            assert_eq!(reports[0].order.price, Some(dec!(100)), "as placed");
+            for report in &reports[1..3] {
+                assert_eq!(report.reported, ReportedTerms::ALL);
+                assert_eq!(report.order.price, Some(dec!(101.5)));
+                assert_eq!(report.order.quantity, dec!(12));
+                assert_eq!(report.order.time_in_force, TimeInForce::GoodUntilEndOfDay);
+                assert_eq!(report.order.side, Side::Buy);
+                assert_eq!(filled(report), dec!(3), "the status's fill");
+            }
+            assert_eq!(reports[3].reported, ReportedTerms::NONE);
+            assert_eq!(
+                reports[3].order.price,
+                Some(dec!(101.5)),
+                "the restated terms are held"
+            );
+            assert_eq!(held.quantity, dec!(12));
+            assert!(reports.windows(2).all(|pair| {
+                pair[0].order.state.time_exchange() <= pair[1].order.state.time_exchange()
+            }));
+        }
+
+        /// An `OpenOrder` restates nothing, and the status after it states nothing, when it is
+        /// another API client's, names another order by its reference, is in another contract,
+        /// is of an order this client does not track, or does not read back.
+        #[test]
+        fn an_open_order_that_is_not_the_tracked_orders_restates_nothing() {
+            let other_client = IbOrder {
+                client_id: 904,
+                ..modified(101.5, 12.0)
+            };
+            let other_ref = IbOrder {
+                order_ref: "cid-8".to_owned(),
+                ..modified(101.5, 12.0)
+            };
+            let other_contract = Ok(OrderUpdate::OpenOrder(OrderData {
+                order_id: IB_ID,
+                contract: Contract {
+                    contract_id: 1,
+                    ..Contract::default()
+                },
+                order: modified(101.5, 12.0),
+                ..OrderData::default()
+            }));
+            let untracked = IbOrder {
+                order_id: 8,
+                ..modified(101.5, 12.0)
+            };
+            let unreadable = IbOrder {
+                order_type: "REL".to_owned(),
+                ..modified(101.5, 12.0)
+            };
+            let no_quantity = modified(101.5, 0.0);
+
+            for (case, open) in [
+                ("another client's", open_order(other_client)),
+                ("another reference", open_order(other_ref)),
+                ("another contract", other_contract),
+                ("untracked", open_order(untracked)),
+                ("unreadable", open_order(unreadable)),
+                ("zero quantity", open_order(no_quantity)),
+            ] {
+                let (reports, held) = read(vec![open, status(0.0)]);
+                assert_eq!(reports.len(), 1, "{case}: {reports:?}");
+                assert_eq!(reports[0].reported, ReportedTerms::NONE, "{case}");
+                assert_eq!(reports[0].order.price, Some(dec!(100)), "{case}");
+                assert_eq!(held.price, Some(dec!(100)), "{case}");
+            }
+        }
+
+        /// An `OpenOrder` that does not read back clears the mark an earlier one left, so the
+        /// status after it states nothing.
+        #[test]
+        fn an_unreadable_open_order_withdraws_an_earlier_restatement() {
+            let unreadable = IbOrder {
+                order_type: "REL".to_owned(),
+                ..modified(103.0, 12.0)
+            };
+            let (reports, held) = read(vec![
+                open_order(modified(101.5, 12.0)),
+                open_order(unreadable),
+                status(0.0),
+            ]);
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert_eq!(reports[0].reported, ReportedTerms::NONE);
+            assert_eq!(held.price, Some(dec!(101.5)), "the first was restated");
+        }
+
+        /// The mark is the status's alone: a status of another order does not take it.
+        #[test]
+        fn a_restatement_is_reported_by_its_own_orders_status() {
+            let other = Ok(OrderUpdate::OrderStatus(OrderStatus {
+                order_id: 8,
+                client_id: CLIENT,
+                status: OrderStatusKind::Submitted,
+                ..OrderStatus::default()
+            }));
+            let (reports, _) = read(vec![open_order(modified(101.5, 12.0)), other, status(0.0)]);
+            assert_eq!(
+                reports.len(),
+                1,
+                "the other order is untracked: {reports:?}"
+            );
+            assert_eq!(reports[0].reported, ReportedTerms::ALL);
+        }
+
+        /// Another API client's status of the same IB order id, between an `OpenOrder` and its
+        /// status, leaves the mark for the status of this client's order.
+        #[test]
+        fn another_clients_status_of_the_id_does_not_take_a_restatement() {
+            let other_client = Ok(OrderUpdate::OrderStatus(OrderStatus {
+                order_id: IB_ID,
+                client_id: 904,
+                status: OrderStatusKind::Submitted,
+                ..OrderStatus::default()
+            }));
+            let (reports, _) = read(vec![
+                open_order(modified(101.5, 12.0)),
+                other_client,
+                status(0.0),
+            ]);
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert_eq!(reports[0].reported, ReportedTerms::ALL);
+            assert_eq!(reports[0].order.price, Some(dec!(101.5)));
+        }
+
+        /// A status that ends the order states the terms the `OpenOrder` before it restated.
+        #[test]
+        fn a_status_ending_the_order_states_its_restated_terms() {
+            for (kind, filled) in [
+                (OrderStatusKind::Filled, 12.0),
+                (OrderStatusKind::Cancelled, 3.0),
+                (OrderStatusKind::Inactive, 0.0),
+            ] {
+                let (reports, _) = read_reports(vec![
+                    open_order(modified(101.5, 12.0)),
+                    status_of(kind.clone(), filled),
+                ]);
+                assert_eq!(reports.len(), 1, "{kind:?}: {reports:?}");
+                assert_eq!(reports[0].reported, ReportedTerms::ALL, "{kind:?}");
+                assert_eq!(reports[0].order.price, Some(dec!(101.5)), "{kind:?}");
+                assert_eq!(reports[0].order.quantity, dec!(12), "{kind:?}");
+            }
         }
     }
 }

@@ -2,8 +2,12 @@ use crate::execution::{
     AccountStreamEvent,
     backfill::{FillRecoveryConfig, Watermark, backfill},
     error::ExecutionError,
+    order_deadlines::OrderDeadlines,
     request::{ExecutionRequest, RequestFuture, dropped_open},
-    unknown_outcome::{LookupOutcome, UnknownOutcomeLookup, look_up_unknown_outcome},
+    unknown_outcome::{
+        AmendLookupOutcome, LookupOutcome, UnknownOutcomeLookup, look_up_unknown_amend,
+        look_up_unknown_outcome,
+    },
 };
 use chrono::{DateTime, Utc};
 use derive_more::Constructor;
@@ -23,17 +27,21 @@ use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
     client::{ExecutionClient, OrderStatusClient, dedup::AccountEventDeduper},
     error::{
-        AccountReinitFailure, AccountStreamInitError, ConnectivityError, NotPlacedReason,
-        OrderError,
+        AccountReinitFailure, AccountStreamInitError, AmendRefusal, ConnectivityError,
+        NotPlacedReason, OrderError,
     },
-    indexer::{AccountEventIndexer, AccountIndexError},
+    indexer::{AccountEventIndexer, AccountIndexError, PartitionedSnapshot},
     map::ExecutionInstrumentMap,
     order::{
         Order, OrderEvent, OrderKey, UnindexedOrderKey,
+        amend::Amended,
+        deadline::OrderDeadline,
         id::ClientOrderId,
+        report::OrderReport,
         request::{
-            CancelReplaceAnswer, CancelThenOpen, OnCancelFailure, OrderRequestCancel,
-            OrderRequestOpen, OrderResponseCancel, UnindexedOrderResponseCancel,
+            CancelReplaceAnswer, CancelThenOpen, OnCancelFailure, OrderRequestAmend,
+            OrderRequestCancel, OrderRequestOpen, OrderResponseAmend, OrderResponseCancel,
+            UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
         state::{OrderState, UnindexedOrderState},
     },
@@ -209,6 +217,13 @@ pub struct ExecutionManager<RequestStream, Client> {
     /// account stream cannot do that — it has no access to the thing it must drain first.
     pub account_stream:
         BoxStream<'static, AccountStreamEvent<ExchangeIndex, AssetIndex, InstrumentIndex>>,
+
+    /// Where "now" comes from: the time stamped on an
+    /// [`AccountEventKind::OrderDeadline`] when an order's
+    /// [`cancel_after`](rustrade_execution::order::request::RequestOpen::cancel_after) runs out.
+    /// The wait itself is timed on tokio's monotonic clock. See
+    /// [`AccountStreamOptions::clock`].
+    pub clock: Clock,
 }
 
 /// Manual because [`BoxStream`] is not [`Debug`]; every other field is forwarded.
@@ -225,6 +240,7 @@ where
             .field("response_tx", &self.response_tx)
             .field("client", &self.client)
             .field("indexer", &self.indexer)
+            .field("clock", &self.clock)
             .field("account_stream", &"BoxStream<AccountStreamEvent>")
             .finish()
     }
@@ -331,6 +347,7 @@ where
         // reconnect can be one an earlier stream delivered.
         let deduper = AccountEventDeduper::new();
         let watermark = Arc::new(parking_lot::Mutex::new(None::<Watermark>));
+        let manager_clock = clock.clone();
         let account_stream = init_reconnecting_stream(move || {
             let client = client_clone.clone();
             let indexer = indexer_clone.clone();
@@ -479,6 +496,7 @@ where
                 client,
                 indexer,
                 account_stream,
+                manager_clock,
             ),
             response_rx.into_stream(),
         ))
@@ -527,36 +545,72 @@ where
         }
     }
 
-    /// Indexes an account snapshot, dropping and logging the balances of assets the map does not
-    /// register.
+    /// Indexes an account snapshot, dropping the balances of assets and the entries of instruments
+    /// the map does not register, and logging their names at `error!`.
+    ///
+    /// The snapshot was asked for the map's assets and instruments, and
+    /// [`ExecutionClient::account_snapshot`] returns those only, so such a balance or entry means
+    /// the client broke that contract. The one exception is a map that registers no asset, or no
+    /// instrument, for the exchange, such as one built for a venue that only prices another
+    /// venue's instruments: the snapshot then asked for every balance, or every instrument with
+    /// something to report, and the error names the map instead.
     fn index_snapshot(
         indexer: &AccountEventIndexer,
         snapshot: UnindexedAccountSnapshot,
     ) -> Result<AccountEvent, IndexError> {
-        let partitioned = indexer.snapshot_partitioned(snapshot)?;
-        let (indexed_snapshot, untracked) = (partitioned.snapshot, partitioned.untracked);
-        let untracked: Vec<&str> = untracked
+        let PartitionedSnapshot {
+            snapshot: indexed_snapshot,
+            untracked_assets,
+            untracked_instruments,
+            ..
+        } = indexer.snapshot_partitioned(snapshot)?;
+
+        let untracked: Vec<&str> = untracked_assets
             .iter()
             .map(|asset| asset.name().as_str())
             .collect();
         if !untracked.is_empty() {
-            if indexed_snapshot.balances.is_empty() {
-                // Every balance was dropped: more likely the asset names do not match the
-                // venue's than an account holding only unregistered assets, though that is
-                // possible too.
+            if indexer.map.exchange_assets().next().is_none() {
+                // The snapshot was asked for an empty list, which means every asset held, so the
+                // client kept the contract: the map is what registers nothing.
                 error!(
                     ?untracked,
-                    "Account snapshot kept no balance: none of its assets is registered in the \
-                     ExecutionInstrumentMap"
+                    "Account snapshot balances dropped: the ExecutionInstrumentMap registers no \
+                     asset for this exchange, so the snapshot asked for every balance"
                 );
             } else {
-                warn!(
+                error!(
                     ?untracked,
-                    "Account snapshot balances dropped for assets the ExecutionInstrumentMap \
-                     does not register"
+                    kept = indexed_snapshot.balances.len(),
+                    "Account snapshot balances dropped for assets the ExecutionInstrumentMap does \
+                     not register: the client returned balances it was not asked for"
                 );
             }
         }
+
+        let untracked: Vec<&str> = untracked_instruments
+            .iter()
+            .map(|instrument| instrument.name().as_str())
+            .collect();
+        if !untracked.is_empty() {
+            if indexer.map.exchange_instruments().next().is_none() {
+                // As for the assets: an empty list asked for every instrument.
+                error!(
+                    ?untracked,
+                    "Account snapshot instruments dropped: the ExecutionInstrumentMap registers \
+                     no instrument for this exchange, so the snapshot asked for every instrument"
+                );
+            } else {
+                error!(
+                    ?untracked,
+                    kept = indexed_snapshot.instruments.len(),
+                    "Account snapshot instruments dropped for instruments the \
+                     ExecutionInstrumentMap does not register: the client returned instruments \
+                     it was not asked for"
+                );
+            }
+        }
+
         Ok(AccountEvent {
             exchange: indexer.map.exchange.key,
             kind: AccountEventKind::Snapshot(indexed_snapshot),
@@ -662,6 +716,11 @@ where
         let mut held_opens = HeldGroups::default();
         // The `CancelThenOpen` groups sent as one venue request each.
         let mut in_flight_cancel_replaces = FuturesUnordered::new();
+        let mut in_flight_amends = FuturesUnordered::new();
+        // Lookups of the orders whose amend came back with its outcome unknown.
+        let mut in_flight_amend_lookups = FuturesUnordered::new();
+        // When each order sent with a `cancel_after` falls due.
+        let mut deadlines = OrderDeadlines::default();
 
         // Set once a Shutdown (or a closed request Stream) has been observed. New requests are no
         // longer accepted, but the loop keeps running until nothing is outstanding.
@@ -677,6 +736,8 @@ where
                 && in_flight_opens.is_empty()
                 && in_flight_cancel_replaces.is_empty()
                 && in_flight_lookups.is_empty()
+                && in_flight_amends.is_empty()
+                && in_flight_amend_lookups.is_empty()
             {
                 // A group is held only while one of its cancels is in flight: its cancels are sent
                 // when it is held, and the answer to its last one releases it. So no in-flight
@@ -725,6 +786,23 @@ where
                 Either::Right(in_flight_lookups.select_next_some())
             };
 
+            let next_amend_response = if in_flight_amends.is_empty() {
+                Either::Left(std::future::pending())
+            } else {
+                Either::Right(in_flight_amends.select_next_some())
+            };
+
+            let next_amend_lookup = if in_flight_amend_lookups.is_empty() {
+                Either::Left(std::future::pending())
+            } else {
+                Either::Right(in_flight_amend_lookups.select_next_some())
+            };
+
+            let next_deadline = match deadlines.next() {
+                Some(due) => Either::Right(tokio::time::sleep_until(due)),
+                None => Either::Left(std::future::pending()),
+            };
+
             tokio::select! {
                 // Process exchange AccountStream events (balances, trades, order updates)
                 event = self.account_stream.next(), if !account_stream_done => match event {
@@ -749,6 +827,9 @@ where
                     // bounded by `request_timeout`.
                     Some(ExecutionRequest::Drain) | None => {
                         draining = true;
+                        // No cancel can be sent from here on, and a deadline must not hold the
+                        // drain open: the drain waits only on what is in flight.
+                        deadlines.close();
                     }
                     Some(ExecutionRequest::Cancel(request)) => {
                         in_flight_cancels.push(Self::send_cancel(
@@ -756,9 +837,23 @@ where
                         ));
                     },
                     Some(ExecutionRequest::Open(request)) => {
+                        deadlines.arm(&request, Instant::now());
                         in_flight_opens.push(Self::send_open(
                             &self.client, &self.indexer, self.request_timeout, request,
                         ));
+                    }
+                    Some(ExecutionRequest::Amend(request)) => {
+                        match Self::send_amend(
+                            &self.client, &self.indexer, self.request_timeout, request,
+                        ) {
+                            Ok(amend) => in_flight_amends.push(amend),
+                            // Refused here, unsent: the client does not declare it.
+                            Err(refused) => {
+                                if self.response_tx.send(*refused).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     Some(ExecutionRequest::CancelThenOpen(group)) => {
                         // Index every open now, so a misconfigured key panics on the request that
@@ -766,10 +861,21 @@ where
                         group.opens.iter().for_each(|open| {
                             Self::index_request(&self.indexer, open, "open");
                         });
+                        // Armed only if the group goes as one venue request now; otherwise each
+                        // open is armed when it is sent, once the cancels are answered. The send
+                        // takes the group, so keep the timed opens: only those arm.
+                        let timed: Vec<_> = group
+                            .opens
+                            .iter()
+                            .filter(|open| open.state.cancel_after.is_some())
+                            .cloned()
+                            .collect();
                         let group = match Self::send_cancel_replace(
                             &self.client, &self.indexer, self.request_timeout, group,
                         ) {
                             Ok(cancel_replace) => {
+                                let sent = Instant::now();
+                                timed.iter().for_each(|open| deadlines.arm(open, sent));
                                 in_flight_cancel_replaces.push(cancel_replace);
                                 continue;
                             }
@@ -788,6 +894,8 @@ where
                                 }));
                             }
                             Hold::Opens(opens) => {
+                                let sent = Instant::now();
+                                opens.iter().for_each(|open| deadlines.arm(open, sent));
                                 in_flight_opens.extend(opens.into_iter().map(|open| {
                                     Self::send_open(
                                         &self.client, &self.indexer, self.request_timeout, open,
@@ -818,6 +926,8 @@ where
                     let Some(opens) = self.release(held_opens.answer(group, cid, failed)) else {
                         break;
                     };
+                    let sent = Instant::now();
+                    opens.iter().for_each(|open| deadlines.arm(open, sent));
                     in_flight_opens.extend(opens.into_iter().map(|open| {
                         Self::send_open(&self.client, &self.indexer, self.request_timeout, open)
                     }));
@@ -825,13 +935,20 @@ where
 
                 // Process the answer to a group sent as one venue request
                 ((cancel, open, sent), answer) = next_cancel_replace => {
+                    let open_key = open.key.clone();
                     let (cancel_event, open_answer) =
                         self.process_cancel_replace_answer(cancel, open, answer);
                     let (open_event, lookup) = match open_answer {
                         NativeOpen::Answered(open, response) => {
+                            if Self::open_ended(&response) {
+                                deadlines.disarm(&open.key);
+                            }
                             self.process_open_answer(open, sent, response)
                         }
-                        NativeOpen::Dropped(dropped) => (dropped, None),
+                        NativeOpen::Dropped(dropped) => {
+                            deadlines.disarm(&open_key);
+                            (dropped, None)
+                        }
                     };
                     // The cancel's answer goes first, as when the group is sequenced here.
                     let mut events = [cancel_event, open_event].into_iter();
@@ -843,6 +960,9 @@ where
 
                 // Process next ExecutionRequest::Open response
                 ((request, sent), response) = next_open_response => {
+                    if Self::open_ended(&response) {
+                        deadlines.disarm(&request.key);
+                    }
                     let (event, lookup) = self.process_open_answer(request, sent, response);
 
                     if self.response_tx.send(event).is_err() {
@@ -857,6 +977,40 @@ where
                     if let Some(event) = self.process_lookup_outcome(request, outcome)
                         && self.response_tx.send(event).is_err()
                     {
+                        break;
+                    }
+                }
+
+                // Process next ExecutionRequest::Amend response
+                ((request, sent), response) = next_amend_response => {
+                    let (event, lookup) = self.process_amend_answer(request, sent, response);
+
+                    if self.response_tx.send(event).is_err() {
+                        break;
+                    }
+
+                    in_flight_amend_lookups.extend(lookup);
+                }
+
+                // Process the next lookup of an order whose amend outcome was unknown
+                (request, outcome) = next_amend_lookup => {
+                    if let Some(event) = self.process_amend_lookup_outcome(request, outcome)
+                        && self.response_tx.send(event).is_err()
+                    {
+                        break;
+                    }
+                }
+
+                // Report each order whose `cancel_after` ran out, for the engine to cancel
+                () = next_deadline => {
+                    let time = self.clock.now();
+                    let mut events = deadlines.take_due(Instant::now()).into_iter().map(|key| {
+                        AccountStreamEvent::Item(AccountEvent {
+                            exchange: key.exchange,
+                            kind: AccountEventKind::OrderDeadline(OrderDeadline::new(key, time)),
+                        })
+                    });
+                    if events.any(|event| self.response_tx.send(event).is_err()) {
                         break;
                     }
                 }
@@ -1085,7 +1239,10 @@ where
         );
         AccountStreamEvent::Item(AccountEvent {
             exchange: open.key.exchange,
-            kind: AccountEventKind::OrderSnapshot(Snapshot(dropped_open(open, cancel.clone()))),
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(dropped_open(
+                open,
+                cancel.clone(),
+            )))),
         })
     }
 
@@ -1210,7 +1367,7 @@ where
 
         AccountStreamEvent::Item(AccountEvent {
             exchange: request.key.exchange,
-            kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
                 key: request.key,
                 side,
                 price,
@@ -1218,7 +1375,7 @@ where
                 kind,
                 time_in_force,
                 state: self.indexer.order_state(state),
-            })),
+            }))),
         })
     }
 
@@ -1285,14 +1442,29 @@ where
         (event, lookup)
     }
 
+    /// Whether an open's answer says its order has ended, so a deadline has nothing left to
+    /// cancel: refused, filled or cancelled at once. An unknown outcome or a timeout has not: the
+    /// order may be working.
+    fn open_ended(
+        response: &Result<
+            Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
+            tokio::time::error::Elapsed,
+        >,
+    ) -> bool {
+        matches!(response, Ok(order) if order.state.has_ended())
+    }
+
     /// The key `request` was sent under, as the venue knows it, to look its order up by.
     ///
     /// The request was indexed when it was sent, so this does not fail in practice; if it did, the
     /// order is not looked up and the engine's in-flight deadline flags it.
-    fn lookup_key(
+    fn lookup_key<Kind>(
         &self,
-        request: &OrderRequestOpen<ExchangeIndex, InstrumentIndex>,
-    ) -> Option<UnindexedOrderKey> {
+        request: &OrderEvent<Kind, ExchangeIndex, InstrumentIndex>,
+    ) -> Option<UnindexedOrderKey>
+    where
+        Kind: Clone + Debug,
+    {
         match self.indexer.order_request(request) {
             Ok(request) => Some(UnindexedOrderKey {
                 exchange: request.key.exchange,
@@ -1305,7 +1477,7 @@ where
                     exchange = %self.indexer.map.exchange.value,
                     ?request,
                     %error,
-                    "ExecutionManager cannot look up an order whose open outcome is unknown: its key does not index"
+                    "ExecutionManager cannot look up an order whose request's outcome is unknown: its key does not index"
                 );
                 None
             }
@@ -1412,8 +1584,215 @@ where
         );
         Some(AccountStreamEvent::Item(AccountEvent {
             exchange: order.key.exchange,
-            kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(order))),
         }))
+    }
+
+    /// Send the amend `request` to the client, bounded by `timeout`, with the instant it was
+    /// sent; or, when the client does not declare it ([`ExecutionClient::amend_support`]), the
+    /// answer refusing it, unsent.
+    ///
+    /// # Panics
+    /// See [`index_request`](Self::index_request).
+    fn send_amend<'a>(
+        client: &'a Client,
+        indexer: &'a AccountEventIndexer,
+        timeout: std::time::Duration,
+        request: OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
+    ) -> Result<
+        RequestFuture<
+            (OrderRequestAmend<ExchangeIndex, InstrumentIndex>, Instant),
+            impl Future<Output = UnindexedOrderResponseAmend> + 'a,
+        >,
+        Box<AccountStreamEvent>,
+    > {
+        let client_request = Self::index_request(indexer, &request, "amend");
+        if let Err(refusal) = client.amend_support().permits(&client_request.state) {
+            debug!(
+                exchange = %indexer.map.exchange.value,
+                instrument = ?request.key.instrument,
+                cid = %request.key.cid,
+                %refusal,
+                "ExecutionManager refused an amend the client does not declare - not sent"
+            );
+            return Err(Box::new(Self::amend_event(
+                request.key,
+                Err(OrderError::AmendRefused(refusal)),
+            )));
+        }
+        Ok(RequestFuture::new(
+            client.amend_order(client_request),
+            timeout,
+            (request, Instant::now()),
+        ))
+    }
+
+    /// The `OrderAmended` event answering an amend of the order under `key`.
+    fn amend_event(
+        key: OrderKey<ExchangeIndex, InstrumentIndex>,
+        state: Result<Amended, OrderError<AssetIndex, InstrumentIndex>>,
+    ) -> AccountStreamEvent {
+        AccountStreamEvent::Item(AccountEvent {
+            exchange: key.exchange,
+            kind: AccountEventKind::OrderAmended(OrderResponseAmend { key, state }),
+        })
+    }
+
+    /// The event that answers the amend `request`, sent at `sent`, from the client's `response`
+    /// or its timeout; and, when that answer leaves the outcome unknown, the lookup of the order
+    /// to start, as [`process_open_answer`](Self::process_open_answer) does for an open.
+    fn process_amend_answer(
+        &self,
+        request: OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
+        sent: Instant,
+        response: Result<UnindexedOrderResponseAmend, tokio::time::error::Elapsed>,
+    ) -> (
+        AccountStreamEvent,
+        Option<
+            impl Future<
+                Output = (
+                    OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
+                    AmendLookupOutcome,
+                ),
+            > + use<RequestStream, Client>,
+        >,
+    ) {
+        let state = match response {
+            Ok(OrderResponseAmend { key, state }) => {
+                self.check_response_key(&request.key, key, "amend");
+                state.map_err(|error| self.indexer.order_error(error))
+            }
+            Err(_elapsed) => Err(OrderError::Connectivity(ConnectivityError::Timeout)),
+        };
+        let unknown = matches!(&state, Err(error) if error.is_outcome_unknown());
+        let event = Self::amend_event(request.key.clone(), state);
+
+        let lookup = unknown.then_some(request).and_then(|request| {
+            let key = self.lookup_key(&request)?;
+            if self.unknown_outcome.attempts == 0 {
+                warn!(
+                    exchange = %key.exchange,
+                    instrument = %key.instrument,
+                    cid = %key.cid,
+                    "ExecutionManager received an amend whose outcome is unknown - lookups are off, so it stays in flight"
+                );
+                return None;
+            }
+            warn!(
+                exchange = %key.exchange,
+                instrument = %key.instrument,
+                cid = %key.cid,
+                "ExecutionManager received an amend whose outcome is unknown - looking the order up at the venue"
+            );
+            Some(Self::look_up_amend(
+                Arc::clone(&self.client),
+                key,
+                request,
+                sent,
+                self.unknown_outcome,
+                self.request_timeout,
+            ))
+        });
+
+        (event, lookup)
+    }
+
+    /// Look up at the venue the order an amend whose outcome came back unknown was for.
+    ///
+    /// Owns what it uses, as [`look_up`](Self::look_up) does.
+    async fn look_up_amend(
+        client: Arc<Client>,
+        key: UnindexedOrderKey,
+        request: OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
+        sent: Instant,
+        policy: UnknownOutcomeLookup,
+        lookup_timeout: std::time::Duration,
+    ) -> (
+        OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
+        AmendLookupOutcome,
+    ) {
+        let outcome = look_up_unknown_amend(
+            client.as_ref(),
+            &key,
+            &request.state.current,
+            sent,
+            policy,
+            lookup_timeout,
+        )
+        .await;
+        (request, outcome)
+    }
+
+    /// The event that reports what the lookup of an amended order found: the order as the venue
+    /// lists it, as the amend's answer; its end, as an order snapshot; or the amend not applied.
+    /// `None` if the lookups ran out, leaving the amend in flight.
+    fn process_amend_lookup_outcome(
+        &self,
+        request: OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
+        outcome: AmendLookupOutcome,
+    ) -> Option<AccountStreamEvent> {
+        let OrderRequestAmend { key, state: amend } = request;
+        let event = match outcome {
+            AmendLookupOutcome::Live(order) => {
+                let Order {
+                    price,
+                    quantity,
+                    kind,
+                    state: open,
+                    ..
+                } = *order;
+                let previous_id = open.id.contradicts(&amend.id).then_some(amend.id);
+                Self::amend_event(
+                    key,
+                    Ok(Amended::new(open, price, quantity, kind, previous_id)),
+                )
+            }
+            AmendLookupOutcome::Ended(order) => {
+                let Order {
+                    side,
+                    price,
+                    quantity,
+                    kind,
+                    time_in_force,
+                    state: ended,
+                    ..
+                } = *order;
+                AccountStreamEvent::Item(AccountEvent {
+                    exchange: key.exchange,
+                    kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(
+                        Order {
+                            key,
+                            side,
+                            price,
+                            quantity,
+                            kind,
+                            time_in_force,
+                            state: self
+                                .indexer
+                                .order_state(UnindexedOrderState::Inactive(ended)),
+                        },
+                    ))),
+                })
+            }
+            AmendLookupOutcome::NotApplied => {
+                Self::amend_event(key, Err(OrderError::AmendRefused(AmendRefusal::NotApplied)))
+            }
+            AmendLookupOutcome::Exhausted => {
+                warn!(
+                    exchange = %self.indexer.map.exchange.value,
+                    instrument = ?key.instrument,
+                    cid = %key.cid,
+                    "ExecutionManager could not settle an amend whose outcome is unknown - it stays in flight"
+                );
+                return None;
+            }
+        };
+
+        info!(
+            exchange = %self.indexer.map.exchange.value,
+            "ExecutionManager settled an amend whose outcome was unknown"
+        );
+        Some(event)
     }
 
     fn process_open_timeout(
@@ -1423,7 +1802,7 @@ where
 
         AccountStreamEvent::Item(AccountEvent {
             exchange: key.exchange,
-            kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
                 key,
                 side: state.side,
                 price: state.price,
@@ -1431,7 +1810,7 @@ where
                 kind: state.kind,
                 time_in_force: state.time_in_force,
                 state: OrderState::inactive(OrderError::Connectivity(ConnectivityError::Timeout)),
-            })),
+            }))),
         })
     }
 }
@@ -1557,16 +1936,18 @@ mod tests {
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         AccountSnapshot, FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope,
-        UnindexedAccountEvent, UnindexedAccountSnapshot,
+        InstrumentAccountSnapshot, UnindexedAccountEvent, UnindexedAccountSnapshot,
         balance::AssetBalance,
-        error::{ApiError, ClientError, UnindexedClientError, UnindexedOrderError},
+        error::{AmendField, ApiError, ClientError, UnindexedClientError, UnindexedOrderError},
         map::generate_execution_instrument_map,
         order::{
             OrderKey, OrderKind, TimeInForce, UnindexedInactiveOrder,
+            amend::{AmendAllowed, AmendPatch, AmendSupport, AmendTarget, RequestAmend},
             id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
             request::{RequestCancel, RequestOpen},
             state::{ActiveOrderState, Cancelled, InactiveOrderState, Open},
         },
+        position::PositionReport,
         trade::{AssetFees, Trade, TradeId, TradesRead},
     };
     use rustrade_instrument::{
@@ -1745,6 +2126,7 @@ mod tests {
             client: Arc::new(client),
             indexer,
             account_stream: futures::stream::empty().boxed(),
+            clock: Clock::default(),
         }
         .run()
         .await;
@@ -1766,7 +2148,7 @@ mod tests {
                 AccountStreamEvent::Item(AccountEvent {
                     kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
                     ..
-                }) if order.key == *key && order.state == OrderState::inactive(rejection.clone())
+                }) if order.order.key == *key && order.order.state == OrderState::inactive(rejection.clone())
             )),
             "the open's answer must reach the Engine under the request's key: {events:?}"
         );
@@ -1831,6 +2213,8 @@ mod tests {
         snapshot_fail_on: &'static [usize],
         /// The assets the account snapshot holds a balance for.
         snapshot_balances: Vec<AssetNameExchange>,
+        /// The instruments the account snapshot lists, each with no order.
+        snapshot_instruments: Vec<InstrumentNameExchange>,
         snapshots: Arc<std::sync::atomic::AtomicUsize>,
         /// The answers `fetch_trades` gives, in turn; an empty read once they run out.
         reads: Arc<
@@ -1899,7 +2283,18 @@ mod tests {
                         )
                     })
                     .collect(),
-                vec![],
+                self.snapshot_instruments
+                    .iter()
+                    .map(|instrument| {
+                        InstrumentAccountSnapshot::new(
+                            instrument.clone(),
+                            vec![],
+                            true,
+                            PositionReport::Unreported,
+                            None,
+                        )
+                    })
+                    .collect(),
             ))
         }
 
@@ -2023,7 +2418,7 @@ mod tests {
             Arc::new(client),
             AccountEventIndexer::new(Arc::new(map)),
             AccountStreamOptions::default()
-                .with_reconnect(ReconnectionBackoffPolicy::new(1, 1, 1))
+                .with_reconnect(ReconnectionBackoffPolicy::new(1, 1, 1, 0))
                 .with_clock(clock),
         )
         .await
@@ -2773,7 +3168,13 @@ mod tests {
         // Capacity 1, so three events sent while the stream is not read lag it.
         let (event_tx, event_rx) = tokio::sync::broadcast::channel(1);
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = MockExecution::new(ExchangeId::Mock, sim_now.clone(), request_tx, event_rx);
+        let client = MockExecution::new(
+            ExchangeId::Mock,
+            sim_now.clone(),
+            request_tx,
+            event_rx,
+            AmendSupport::NONE,
+        );
 
         // The venue: an empty snapshot, and its one fill when a read's span holds its time.
         let fill = missed_trade("a", 10);
@@ -2782,21 +3183,22 @@ mod tests {
             async move {
                 while let Some(MockExchangeRequest { kind, .. }) = request_rx.recv().await {
                     match kind {
-                        MockExchangeRequestKind::FetchAccountSnapshot { response_tx } => {
-                            let _ = response_tx.send(UnindexedAccountSnapshot::new(
+                        MockExchangeRequestKind::FetchAccountSnapshot { response_tx, .. } => {
+                            let _ = response_tx.send(Ok(UnindexedAccountSnapshot::new(
                                 ExchangeId::Mock,
                                 vec![],
                                 vec![],
-                            ));
+                            )));
                         }
                         MockExchangeRequestKind::FetchTrades {
                             response_tx,
                             start,
                             end,
+                            ..
                         } => {
                             let held = (start..=end).contains(&fill.time_exchange);
-                            let _ =
-                                response_tx.send(held.then(|| fill.clone()).into_iter().collect());
+                            let _ = response_tx
+                                .send(Ok(held.then(|| fill.clone()).into_iter().collect()));
                         }
                         other => panic!("unexpected request {other:?}"),
                     }
@@ -2814,7 +3216,7 @@ mod tests {
             Arc::new(client),
             AccountEventIndexer::new(Arc::new(map)),
             AccountStreamOptions::default()
-                .with_reconnect(ReconnectionBackoffPolicy::new(1, 1, 1))
+                .with_reconnect(ReconnectionBackoffPolicy::new(1, 1, 1, 0))
                 .with_clock(Clock::new(sim_now)),
         )
         .await
@@ -2870,7 +3272,7 @@ mod tests {
 
     #[test]
     fn account_stream_options_setters_set_their_field() {
-        let reconnect = ReconnectionBackoffPolicy::new(7, 3, 9);
+        let reconnect = ReconnectionBackoffPolicy::new(7, 3, 9, 25);
         let fill_recovery = FillRecoveryConfig::default().with_max_pages(3);
         let options = AccountStreamOptions::default()
             .with_reconnect(reconnect.clone())
@@ -2911,22 +3313,43 @@ mod tests {
         })
     }
 
-    /// Fetch the account snapshot of a client holding balances for `held`, and index it, with the
-    /// map registering `btc` and `usdt` only: `(kept, warn, debug, error)`, the balances kept and
-    /// the logs.
-    fn snapshot_balances_kept(held: &[&str]) -> (usize, usize, usize, usize) {
+    /// Fetch the account snapshot of a client holding balances for `held` that returns them all,
+    /// whatever it is asked for, and index it against `instruments`' map for `EXCHANGE`: the
+    /// balances kept and the events logged.
+    fn index_held_snapshot(
+        instruments: &IndexedInstruments,
+        held: &[&str],
+    ) -> (usize, Vec<rustrade_instrument::test_utils::logs::Logged>) {
+        let (snapshot, logged) = index_held_account(instruments, held, &[]);
+        (snapshot.balances.len(), logged)
+    }
+
+    /// Fetch the account snapshot of a client holding balances for `held` and listing
+    /// `listed`, all returned whatever it is asked for, and index it against `instruments`' map
+    /// for `EXCHANGE`: the snapshot kept and the events logged.
+    fn index_held_account(
+        instruments: &IndexedInstruments,
+        held: &[&str],
+        listed: &[&str],
+    ) -> (
+        AccountSnapshot,
+        Vec<rustrade_instrument::test_utils::logs::Logged>,
+    ) {
         type Manager = ExecutionManager<
             futures::stream::Pending<ExecutionRequest<ExchangeIndex, InstrumentIndex>>,
             FlakyAccountClient,
         >;
-        let instruments = IndexedInstruments::new(vec![instrument(EXCHANGE, "btc", "usdt")]);
-        let map = generate_execution_instrument_map(&instruments, EXCHANGE).unwrap();
+        let map = generate_execution_instrument_map(instruments, EXCHANGE).unwrap();
         let indexer = AccountEventIndexer::new(Arc::new(map));
         let client = Arc::new(FlakyAccountClient {
             snapshot_balances: held.iter().map(|a| AssetNameExchange::new(*a)).collect(),
+            snapshot_instruments: listed
+                .iter()
+                .map(|name| InstrumentNameExchange::new(*name))
+                .collect(),
             ..Default::default()
         });
-        with_log_counts(|| {
+        rustrade_instrument::test_utils::logs::capture(|| {
             let event = futures::executor::block_on(Manager::fetch_account_snapshot(
                 &client,
                 &indexer,
@@ -2941,16 +3364,32 @@ mod tests {
             let AccountEventKind::Snapshot(snapshot) = indexed.kind else {
                 panic!("expected a snapshot");
             };
-            snapshot.balances.len()
+            snapshot
         })
     }
 
+    /// [`index_held_snapshot`] with the map registering `btc` and `usdt` only:
+    /// `(kept, warn, debug, error)`, the balances kept and the logs.
+    fn snapshot_balances_kept(held: &[&str]) -> (usize, usize, usize, usize) {
+        let instruments = IndexedInstruments::new(vec![instrument(EXCHANGE, "btc", "usdt")]);
+        let (kept, logged) = index_held_snapshot(&instruments, held);
+        let count = |level| logged.iter().filter(|event| event.level == level).count();
+        (
+            kept,
+            count(tracing::Level::WARN),
+            count(tracing::Level::DEBUG),
+            count(tracing::Level::ERROR),
+        )
+    }
+
+    /// A balance the client was not asked for breaks `account_snapshot`'s contract: it is dropped
+    /// and the snapshot kept, with one error naming every such asset.
     #[test]
-    fn a_snapshot_drops_an_unregistered_balance_with_one_warning() {
-        // The registered balances are kept; bnb and sol are named in a single warning.
+    fn a_snapshot_drops_an_unregistered_balance_with_one_error() {
+        // The registered balances are kept; bnb and sol are named in a single error.
         assert_eq!(
             snapshot_balances_kept(&["usdt", "bnb", "btc", "sol"]),
-            (2, 1, 0, 0)
+            (2, 0, 0, 1)
         );
         // Nothing to drop, nothing logged.
         assert_eq!(snapshot_balances_kept(&["usdt", "btc"]), (2, 0, 0, 0));
@@ -2979,9 +3418,111 @@ mod tests {
         );
     }
 
+    /// An instrument the client was not asked for breaks `account_snapshot`'s contract as a
+    /// balance does: its entry is dropped and the snapshot kept, with one error naming every such
+    /// instrument. A map that registers no instrument for the exchange asked for every one, so
+    /// the error names the map instead.
     #[test]
-    fn a_snapshot_that_keeps_no_balance_is_an_error() {
+    fn a_snapshot_drops_an_unregistered_instrument_with_one_error() {
+        use rustrade_instrument::instrument::data_venue::DataVenue;
+
+        let errors = |logged: &[rustrade_instrument::test_utils::logs::Logged]| {
+            logged
+                .iter()
+                .filter(|event| event.level == tracing::Level::ERROR)
+                .map(|event| event.message().to_string())
+                .collect::<Vec<_>>()
+        };
+        let instruments = IndexedInstruments::new(vec![instrument(EXCHANGE, "btc", "usdt")]);
+        let registered = generate_execution_instrument_map(&instruments, EXCHANGE)
+            .unwrap()
+            .exchange_instruments()
+            .next()
+            .expect("the map registers the instrument")
+            .clone();
+
+        let (snapshot, logged) = index_held_account(
+            &instruments,
+            &["usdt"],
+            &["ETHUSDT", registered.name().as_str(), "SOLUSDT"],
+        );
+        assert_eq!(snapshot.balances.len(), 1, "the balance is kept");
+        assert_eq!(
+            snapshot.instruments.len(),
+            1,
+            "the registered entry is kept"
+        );
+        let errors_logged = errors(&logged);
+        assert_eq!(errors_logged.len(), 1, "{logged:?}");
+        assert!(
+            errors_logged[0].contains("not asked for"),
+            "{errors_logged:?}"
+        );
+        let named = logged
+            .iter()
+            .find(|event| event.level == tracing::Level::ERROR)
+            .and_then(|event| event.fields.iter().find(|(name, _)| *name == "untracked"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        assert_eq!(named, r#"["ETHUSDT", "SOLUSDT"]"#);
+
+        // Nothing to drop, nothing logged.
+        let (snapshot, logged) =
+            index_held_account(&instruments, &[], &[registered.name().as_str()]);
+        assert_eq!(snapshot.instruments.len(), 1);
+        assert!(errors(&logged).is_empty(), "{logged:?}");
+
+        // `EXCHANGE` only prices another venue's instrument, so it registers no instrument.
+        let pricing_only = IndexedInstruments::new(vec![
+            instrument(ExchangeId::Kraken, "btc", "usdt")
+                .with_data_venue(DataVenue::new(EXCHANGE, None)),
+        ]);
+        let (snapshot, logged) = index_held_account(&pricing_only, &[], &["ETHUSDT"]);
+        assert!(snapshot.instruments.is_empty());
+        let errors_logged = errors(&logged);
+        assert_eq!(errors_logged.len(), 1, "{logged:?}");
+        assert!(
+            errors_logged[0].contains("registers no instrument"),
+            "{errors_logged:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_that_keeps_no_balance_logs_the_same_error() {
         assert_eq!(snapshot_balances_kept(&["bnb", "sol"]), (0, 0, 0, 1));
+    }
+
+    /// A map that registers no asset for the exchange asks the snapshot for every balance, so the
+    /// error names the map, not the client, as the cause of the dropped balances.
+    #[test]
+    fn a_snapshot_against_a_map_with_no_assets_blames_the_map() {
+        use rustrade_instrument::instrument::data_venue::DataVenue;
+
+        // `EXCHANGE` only prices another venue's instrument, so it has an index but no asset.
+        let instruments = IndexedInstruments::new(vec![
+            instrument(ExchangeId::Kraken, "btc", "usdt")
+                .with_data_venue(DataVenue::new(EXCHANGE, None)),
+        ]);
+        let (kept, logged) = index_held_snapshot(&instruments, &["usdt"]);
+
+        let errors = logged
+            .iter()
+            .filter(|event| event.level == tracing::Level::ERROR)
+            .map(|event| event.message())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, 0);
+        assert_eq!(errors.len(), 1, "{logged:?}");
+        assert!(errors[0].contains("registers no asset"), "{errors:?}");
+
+        // A map that registers assets blames the client instead.
+        let instruments = IndexedInstruments::new(vec![instrument(EXCHANGE, "btc", "usdt")]);
+        let (_, logged) = index_held_snapshot(&instruments, &["bnb"]);
+        assert!(
+            logged
+                .iter()
+                .any(|event| event.message().contains("not asked for")),
+            "{logged:?}"
+        );
     }
 
     #[test]
@@ -3070,6 +3611,7 @@ mod tests {
                 .unwrap(),
             )),
             account_stream: futures::stream::empty().boxed(),
+            clock: Clock::default(),
         };
         let debug = format!("{manager:?}");
         assert!(debug.starts_with("ExecutionManager"), "{debug}");
@@ -3092,6 +3634,8 @@ mod tests {
         Live(rust_decimal::Decimal),
         /// The ended-order read finds the order cancelled.
         Cancelled,
+        /// The open-order listing holds the order at this limit price, nothing filled.
+        LiveAt(rust_decimal::Decimal),
     }
 
     /// Answers every open with `open_answer`, or never, and each lookup of the order with the next
@@ -3102,6 +3646,10 @@ mod tests {
         /// `None` never answers an open, so the manager times it out.
         open_answer: Option<UnindexedOrderError>,
         lookups: Arc<std::sync::Mutex<std::collections::VecDeque<Lookup>>>,
+        amend_support: AmendSupport,
+        /// `None` never answers an amend, so the manager times it out.
+        amend_answer: Option<Result<Amended, UnindexedOrderError>>,
+        amends_sent: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl LookupClient {
@@ -3109,7 +3657,26 @@ mod tests {
             Self {
                 open_answer,
                 lookups: Arc::new(std::sync::Mutex::new(lookups.into())),
+                amend_support: AmendSupport::NONE,
+                amend_answer: None,
+                amends_sent: Arc::default(),
             }
+        }
+
+        fn with_amends(
+            self,
+            support: AmendSupport,
+            answer: Option<Result<Amended, UnindexedOrderError>>,
+        ) -> Self {
+            Self {
+                amend_support: support,
+                amend_answer: answer,
+                ..self
+            }
+        }
+
+        fn amends_sent(&self) -> usize {
+            self.amends_sent.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn lookups_left(&self) -> usize {
@@ -3189,6 +3756,24 @@ mod tests {
         {
             let lookup = self.lookups.lock().unwrap().pop_front();
             Ok(match lookup {
+                Some(Lookup::LiveAt(price)) => vec![Order {
+                    key: OrderKey {
+                        exchange: EXCHANGE,
+                        instrument: instruments[0].clone(),
+                        strategy: StrategyId::unknown(),
+                        cid: ClientOrderId::new(LOOKUP_CID),
+                    },
+                    side: Side::Buy,
+                    price: Some(price),
+                    quantity: dec!(1),
+                    kind: OrderKind::Limit,
+                    time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    state: Open::new(
+                        VenueOrderId::Assigned(OrderId::new("venue-id")),
+                        DateTime::<Utc>::MIN_UTC,
+                        dec!(0),
+                    ),
+                }],
                 Some(Lookup::Live(filled_quantity)) => vec![Order {
                     key: OrderKey {
                         exchange: EXCHANGE,
@@ -3219,6 +3804,25 @@ mod tests {
         ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
         {
             unreachable!("ExecutionManager::run does not fetch trades")
+        }
+
+        fn amend_support(&self) -> AmendSupport {
+            self.amend_support
+        }
+
+        async fn amend_order(
+            &self,
+            request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+        ) -> UnindexedOrderResponseAmend {
+            self.amends_sent
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(answer) = self.amend_answer.clone() else {
+                return std::future::pending().await;
+            };
+            OrderResponseAmend {
+                key: request.key.into_owned_instrument(),
+                state: answer,
+            }
         }
     }
 
@@ -3296,6 +3900,7 @@ mod tests {
             client: Arc::new(client),
             indexer,
             account_stream: futures::stream::empty().boxed(),
+            clock: Clock::default(),
         }
         .run()
         .await;
@@ -3305,14 +3910,218 @@ mod tests {
             .filter_map(|event| async move {
                 match event {
                     rustrade_data::streams::reconnect::Event::Item(AccountEvent {
-                        kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
+                        kind: AccountEventKind::OrderSnapshot(Snapshot(report)),
                         ..
-                    }) => Some(order),
+                    }) => Some(report.order),
                     _ => None,
                 }
             })
             .collect()
             .await
+    }
+
+    /// The order the amend tests amend: a limit buy of 1 at 100, as [`LookupClient`] lists it.
+    fn amend_target() -> AmendTarget {
+        AmendTarget {
+            side: Side::Buy,
+            price: Some(dec!(100)),
+            quantity: dec!(1),
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            reduce_only: Some(rustrade_execution::order::request::ReduceOnly::No),
+        }
+    }
+
+    /// Send one amend, repricing the order to 99, through a manager over `client`, with `policy`,
+    /// and collect the amend answers and order snapshots it forwards once it drains.
+    async fn run_amend_with_lookups(
+        client: LookupClient,
+        policy: UnknownOutcomeLookup,
+    ) -> Vec<AccountEventKind<ExchangeIndex, AssetIndex, InstrumentIndex>> {
+        let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        let Ok(map) = generate_execution_instrument_map(&instruments, EXCHANGE) else {
+            panic!("the instrument map should build");
+        };
+        let indexer = AccountEventIndexer::new(Arc::new(map));
+        let requests = futures::stream::iter([ExecutionRequest::Amend(OrderRequestAmend {
+            key: OrderKey {
+                exchange: indexer.map.exchange.key,
+                instrument: InstrumentIndex(0),
+                strategy: StrategyId::new("test"),
+                cid: ClientOrderId::new(LOOKUP_CID),
+            },
+            state: RequestAmend::new(
+                VenueOrderId::Assigned(OrderId::new("venue-id")),
+                AmendPatch::default().with_price(dec!(99)),
+                amend_target(),
+                dec!(0),
+            ),
+        })]);
+        let (response_tx, response_rx) = mpsc_unbounded();
+
+        ExecutionManager {
+            request_stream: requests,
+            request_timeout: std::time::Duration::from_secs(5),
+            unknown_outcome: policy,
+            response_tx,
+            client: Arc::new(client),
+            indexer,
+            account_stream: futures::stream::empty().boxed(),
+            clock: Clock::default(),
+        }
+        .run()
+        .await;
+
+        response_rx
+            .into_stream()
+            .filter_map(|event| async move {
+                match event {
+                    rustrade_data::streams::reconnect::Event::Item(AccountEvent {
+                        kind, ..
+                    }) => Some(kind),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await
+    }
+
+    fn amended_at(price: rust_decimal::Decimal) -> Amended {
+        Amended::new(
+            Open::new(
+                VenueOrderId::Assigned(OrderId::new("venue-id")),
+                DateTime::<Utc>::MIN_UTC,
+                dec!(0),
+            ),
+            Some(price),
+            dec!(1),
+            OrderKind::Limit,
+            None,
+        )
+    }
+
+    fn amend_answer(
+        event: &AccountEventKind<ExchangeIndex, AssetIndex, InstrumentIndex>,
+    ) -> &Result<Amended, OrderError<AssetIndex, InstrumentIndex>> {
+        match event {
+            AccountEventKind::OrderAmended(response) => {
+                assert_eq!(
+                    response.key.strategy,
+                    StrategyId::new("test"),
+                    "the request's key"
+                );
+                &response.state
+            }
+            other => panic!("expected an amend's answer, got {other:?}"),
+        }
+    }
+
+    /// An amend the client does not declare is answered as refused, without reaching it.
+    #[tokio::test(start_paused = true)]
+    async fn an_amend_the_client_does_not_declare_is_refused_unsent() {
+        let client = LookupClient::new(None, vec![]).with_amends(
+            AmendSupport::ALL.with_price(AmendAllowed::Unsupported),
+            Some(Ok(amended_at(dec!(99)))),
+        );
+
+        let events = run_amend_with_lookups(client.clone(), UnknownOutcomeLookup::default()).await;
+
+        assert_eq!(events.len(), 1, "{events:#?}");
+        assert_eq!(
+            amend_answer(&events[0]),
+            &Err(OrderError::AmendRefused(AmendRefusal::Unsupported {
+                field: AmendField::Price
+            }))
+        );
+        assert_eq!(client.amends_sent(), 0);
+    }
+
+    /// A declared amend is sent, and its answer forwarded under the request's key.
+    #[tokio::test(start_paused = true)]
+    async fn a_declared_amend_is_sent_and_answered() {
+        let client = LookupClient::new(None, vec![])
+            .with_amends(AmendSupport::ALL, Some(Ok(amended_at(dec!(99)))));
+
+        let events = run_amend_with_lookups(client.clone(), UnknownOutcomeLookup::default()).await;
+
+        assert_eq!(events.len(), 1, "{events:#?}");
+        assert_eq!(amend_answer(&events[0]), &Ok(amended_at(dec!(99))));
+        assert_eq!(client.amends_sent(), 1);
+    }
+
+    /// An amend that times out is answered as unknown, then the order is looked up: listed as it
+    /// was, it is asked about again; listed amended, its terms are the amend's answer.
+    #[tokio::test(start_paused = true)]
+    async fn an_amend_that_times_out_is_settled_by_the_order_the_venue_lists() {
+        let client = LookupClient::new(
+            None,
+            vec![Lookup::LiveAt(dec!(100)), Lookup::LiveAt(dec!(99))],
+        )
+        .with_amends(AmendSupport::ALL, None);
+
+        let events = run_amend_with_lookups(
+            client.clone(),
+            UnknownOutcomeLookup::default()
+                .with_grace(std::time::Duration::ZERO)
+                .with_unknowns_to_conclude(2),
+        )
+        .await;
+
+        assert_eq!(events.len(), 2, "{events:#?}");
+        assert!(
+            matches!(amend_answer(&events[0]), Err(error) if error.is_outcome_unknown()),
+            "{:?}",
+            events[0]
+        );
+        assert_eq!(amend_answer(&events[1]), &Ok(amended_at(dec!(99))));
+        assert_eq!(client.lookups_left(), 0);
+    }
+
+    /// Listed as it was before the amend as many times as the policy asks, the amend is concluded
+    /// not made.
+    #[tokio::test(start_paused = true)]
+    async fn an_amend_the_venue_never_shows_is_concluded_not_applied() {
+        let client = LookupClient::new(
+            None,
+            vec![
+                Lookup::LiveAt(dec!(100)),
+                Lookup::Unknown,
+                Lookup::LiveAt(dec!(100)),
+            ],
+        )
+        .with_amends(AmendSupport::ALL, None);
+
+        let events = run_amend_with_lookups(
+            client.clone(),
+            UnknownOutcomeLookup::default()
+                .with_grace(std::time::Duration::ZERO)
+                .with_unknowns_to_conclude(2),
+        )
+        .await;
+
+        assert_eq!(events.len(), 2, "{events:#?}");
+        assert_eq!(
+            amend_answer(&events[1]),
+            &Err(OrderError::AmendRefused(AmendRefusal::NotApplied)),
+            "a venue that does not know the order breaks no run"
+        );
+        assert_eq!(client.lookups_left(), 0);
+    }
+
+    /// Found ended, the order's end is forwarded as its snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn an_amended_order_found_ended_is_reported_ended() {
+        let client =
+            LookupClient::new(None, vec![Lookup::Cancelled]).with_amends(AmendSupport::ALL, None);
+
+        let events = run_amend_with_lookups(client, UnknownOutcomeLookup::default()).await;
+
+        assert_eq!(events.len(), 2, "{events:#?}");
+        assert!(matches!(
+            &events[1],
+            AccountEventKind::OrderSnapshot(Snapshot(order))
+                if matches!(order.order.state, OrderState::Inactive(InactiveOrderState::Cancelled(_)))
+        ));
     }
 
     fn is_unknown_outcome(
@@ -3869,6 +4678,7 @@ mod tests {
                 client: Arc::new(client.clone()),
                 indexer: AccountEventIndexer::new(Arc::new(map)),
                 account_stream: futures::stream::empty().boxed(),
+                clock: Clock::default(),
             }
             .run()
             .await;
@@ -3892,8 +4702,8 @@ mod tests {
                         ..
                     }) => format!(
                         "snapshot {} {}",
-                        order.key.cid,
-                        match order.state {
+                        order.order.key.cid,
+                        match order.order.state {
                             OrderState::Active(_) => "active".to_string(),
                             OrderState::Inactive(state) => format!("{state:?}"),
                         }
@@ -4320,6 +5130,180 @@ mod tests {
                     format!("snapshot exit {}", dropped("stop")),
                 ]
             );
+        }
+
+        /// `RequestOpen::cancel_after`: each order sent with one is reported to the engine when its
+        /// time runs out, timed from when the manager sends it.
+        mod order_deadlines {
+            use super::*;
+
+            /// `open(cid)` with its remainder cancelled `secs` after it is sent.
+            fn open_after(cid: &str, secs: u64) -> OrderRequestOpen {
+                let mut request = open(cid);
+                request.state = request
+                    .state
+                    .with_cancel_after(std::time::Duration::from_secs(secs));
+                request
+            }
+
+            /// Run `requests` through a manager over `client`, draining after `drain_after`
+            /// seconds, and describe the order snapshots it forwards (`snapshot <cid> <ok|ended>`)
+            /// and the deadlines (`deadline <cid> <seconds>`, stamped on a clock that reads the
+            /// seconds since the run began on tokio's paused clock).
+            async fn run_with<C>(
+                client: C,
+                requests: Vec<ExecutionRequest>,
+                drain_after: u64,
+            ) -> Vec<String>
+            where
+                C: ExecutionClient + OrderStatusClient + Send + Sync + 'static,
+                C::AccountStream: Send,
+            {
+                let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+                let Ok(map) = generate_execution_instrument_map(&instruments, EXCHANGE) else {
+                    panic!("the instrument map should build");
+                };
+                let (response_tx, response_rx) = mpsc_unbounded();
+                let start = Instant::now();
+                let clock = Clock::new(move || {
+                    let elapsed = i64::try_from(start.elapsed().as_secs()).unwrap();
+                    DateTime::<Utc>::from_timestamp(elapsed, 0).unwrap()
+                });
+                let drain = futures::stream::once(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(drain_after)).await;
+                    ExecutionRequest::Drain
+                });
+
+                ExecutionManager {
+                    request_stream: futures::stream::iter(requests).chain(drain).boxed(),
+                    request_timeout: std::time::Duration::from_secs(5),
+                    unknown_outcome: UnknownOutcomeLookup::default(),
+                    response_tx,
+                    client: Arc::new(client),
+                    indexer: AccountEventIndexer::new(Arc::new(map)),
+                    account_stream: futures::stream::empty().boxed(),
+                    clock,
+                }
+                .run()
+                .await;
+
+                response_rx
+                    .into_stream()
+                    .filter_map(|event| async move {
+                        match event {
+                            AccountStreamEvent::Item(AccountEvent {
+                                kind: AccountEventKind::OrderDeadline(deadline),
+                                ..
+                            }) => Some(format!(
+                                "deadline {} {}",
+                                deadline.key.cid,
+                                deadline.deadline.timestamp()
+                            )),
+                            AccountStreamEvent::Item(AccountEvent {
+                                kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
+                                ..
+                            }) => Some(format!(
+                                "snapshot {} {}",
+                                order.order.key.cid,
+                                if order.order.state.has_ended() {
+                                    "ended"
+                                } else {
+                                    "ok"
+                                }
+                            )),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+                    .await
+            }
+
+            /// An open the venue accepts is reported when its time runs out, on the manager's
+            /// clock; one sent without a `cancel_after` is not.
+            #[tokio::test(start_paused = true)]
+            async fn an_accepted_open_is_reported_when_its_time_runs_out() {
+                let events = run_with(
+                    ScriptedClient::new(vec![]),
+                    vec![
+                        ExecutionRequest::Open(open_after("timed", 3)),
+                        ExecutionRequest::Open(open("untimed")),
+                    ],
+                    10,
+                )
+                .await;
+
+                let mut snapshots = events[..2].to_vec();
+                snapshots.sort();
+                assert_eq!(snapshots, ["snapshot timed ok", "snapshot untimed ok"]);
+                assert_eq!(events[2..], ["deadline timed 3"]);
+            }
+
+            /// An open the venue refuses has nothing left to cancel, so its deadline is dropped.
+            #[tokio::test(start_paused = true)]
+            async fn a_refused_open_is_not_reported() {
+                let events = run_with(
+                    RejectingClient::default(),
+                    vec![ExecutionRequest::Open(open_after("refused", 3))],
+                    10,
+                )
+                .await;
+
+                assert_eq!(events, ["snapshot refused ended"]);
+            }
+
+            /// A drain drops the deadlines still to come: no cancel could be sent.
+            #[tokio::test(start_paused = true)]
+            async fn a_drain_drops_the_deadlines_to_come() {
+                let events = run_with(
+                    ScriptedClient::new(vec![]),
+                    vec![ExecutionRequest::Open(open_after("timed", 10))],
+                    5,
+                )
+                .await;
+
+                assert_eq!(events, ["snapshot timed ok"]);
+            }
+
+            /// An open held behind a group's cancel is timed from when it is sent, once the
+            /// cancel has answered.
+            #[tokio::test(start_paused = true)]
+            async fn a_held_open_is_timed_from_when_it_is_sent() {
+                let events = run_with(
+                    ScriptedClient::new(vec![("stop", 2, Answer::Cancelled)]),
+                    vec![ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
+                        vec![cancel("stop")],
+                        vec![open_after("exit", 3)],
+                    ))],
+                    10,
+                )
+                .await;
+
+                assert_eq!(events, ["snapshot exit ok", "deadline exit 5"]);
+            }
+
+            /// A group sent as one venue request times its open from when it is sent, and drops
+            /// the deadline when the open is refused or never attempted.
+            #[tokio::test(start_paused = true)]
+            async fn a_native_group_times_its_open_unless_it_ended() {
+                let native = |native| async move {
+                    run_with(
+                        ScriptedClient::native(native),
+                        vec![ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
+                            vec![cancel("stop")],
+                            vec![open_after("exit", 3)],
+                        ))],
+                        10,
+                    )
+                    .await
+                };
+
+                assert_eq!(
+                    native(Native::Both).await,
+                    ["snapshot exit ok", "deadline exit 3"]
+                );
+                assert_eq!(native(Native::OpenRejected).await, ["snapshot exit ended"]);
+                assert_eq!(native(Native::CancelFailed).await, ["snapshot exit ended"]);
+            }
         }
     }
 }

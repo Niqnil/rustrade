@@ -17,7 +17,7 @@ use rustrade::{
         audit::{AuditTick, EngineAudit},
         clock::{EngineClock, EngineInstant, HistoricalClock},
         command::Command,
-        error::{EngineError, RecoverableEngineError},
+        error::{EngineError, RecoverableEngineError, UnrecoverableEngineError},
         execution_tx::MultiExchangeTxMap,
         in_flight::{InFlightDeadlines, InFlightOverdue, InFlightRequest},
         process_with_audit,
@@ -31,6 +31,7 @@ use rustrade::{
                 data::{DefaultInstrumentMarketData, InstrumentDataState},
                 filter::InstrumentFilter,
             },
+            order::{applied::OrderNotAdoptedReason, terms::OrderTerms},
             position::{OmsMode, PositionDrift, PositionExited, SplitRoundingPolicy},
             trading::TradingState,
         },
@@ -56,14 +57,17 @@ use rustrade_execution::{
     MarketSnapshot, PerContractFeeModel,
     balance::{AssetBalance, AssetBalanceUpdate, Balance, BalanceUpdate},
     cash_flow::CashFlow,
+    error::{AmendRefusal, ApiError, OrderError},
     order::{
         Order, OrderKey, OrderKind, TimeInForce,
+        amend::{AmendPatch, AmendTarget, Amended},
         id::{ClientOrderId, OrderId, PositionId, StrategyId, VenueOrderId},
+        report::{OrderReport, Replaces, ReportedTerms},
         request::{
-            CancelThenOpen, CancelThenOpenError, OrderRequestCancel, OrderRequestOpen,
-            OrderResponseCancel, ReduceOnly, RequestCancel, RequestOpen,
+            CancelThenOpen, CancelThenOpenError, OrderAmend, OrderRequestCancel, OrderRequestOpen,
+            OrderResponseAmend, OrderResponseCancel, ReduceOnly, RequestCancel, RequestOpen,
         },
-        state::{ActiveOrderState, Cancelled, Filled, Open, OrderState},
+        state::{ActiveOrderState, Cancelled, Filled, InactiveOrderState, Open, OrderState},
     },
     position::{Position, PositionReport},
     trade::{AssetFees, Trade, TradeId, TradeOrigin},
@@ -429,7 +433,7 @@ fn test_engine_process_engine_event_with_audit() {
     // CID must be "netting" (PositionId::NETTING.0) to match the order the engine placed.
     let event = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(0),
@@ -446,7 +450,7 @@ fn test_engine_process_engine_event_with_audit() {
                 time_exchange: time_plus_days(STARTING_TIMESTAMP, 3),
                 filled_quantity: dec!(1),
             }),
-        })),
+        }))),
     }));
     let audit = process_with_audit(&mut engine, event.clone());
     assert_eq!(audit.context.sequence, Sequence(16));
@@ -620,7 +624,6 @@ fn test_engine_process_engine_event_with_audit() {
             .instruments
             .instrument_index(&InstrumentIndex(1))
             .orders
-            .0
             .get(&gen_cid(1))
             .unwrap(),
         &Order {
@@ -664,7 +667,7 @@ fn test_engine_process_engine_event_with_audit() {
     // Simulate Order FullyFilled update for Sequence(21) LIMIT eth_btc_sell_order
     let event = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(1),
@@ -682,7 +685,7 @@ fn test_engine_process_engine_event_with_audit() {
                 dec!(1),
                 None,
             )),
-        })),
+        }))),
     }));
     let audit = process_with_audit(&mut engine, event.clone());
     assert_eq!(audit.context.sequence, Sequence(24));
@@ -844,6 +847,57 @@ fn test_pnl_unrealised_updates_on_market_tick() {
         ticked.time_exchange_update,
         time_plus_days(STARTING_TIMESTAMP, 5)
     );
+}
+
+/// The Engine logs each user command it actions at DEBUG, payload included, never louder. A
+/// simulation or training loop can command an order on every step, so an INFO line per command
+/// would dominate a user's log.
+#[test]
+fn test_engine_logs_each_user_command_at_debug() {
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_engine(TradingState::Disabled, execution_tx);
+    let snapshot = account_event_snapshot(&engine.state.assets);
+    let _ = process_with_audit(&mut engine, snapshot);
+
+    let open = OrderRequestOpen {
+        key: OrderKey {
+            exchange: ExchangeIndex(0),
+            instrument: InstrumentIndex(1),
+            strategy: strategy_id(),
+            cid: gen_cid(1),
+        },
+        state: RequestOpen::new(
+            Side::Sell,
+            Some(dec!(0.05)),
+            dec!(1),
+            OrderKind::Limit,
+            TimeInForce::GoodUntilCancelled { post_only: true },
+        ),
+    };
+    let commands = [
+        Command::SendOpenRequests(OneOrMany::One(open)),
+        Command::CancelOrders(InstrumentFilter::None),
+        Command::ClosePositions(InstrumentFilter::None),
+    ];
+
+    let ((), events) = rustrade_instrument::test_utils::logs::capture(|| {
+        for command in commands {
+            let _ = process_with_audit(&mut engine, EngineEvent::Command(command));
+        }
+    });
+
+    let actioning: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event
+                .message()
+                .starts_with("Engine actioning user Command::")
+        })
+        .collect();
+    assert_eq!(actioning.len(), 3, "one line per command: {events:?}");
+    for event in actioning {
+        assert_eq!(event.level, tracing::Level::DEBUG, "{event:?}");
+    }
 }
 
 /// Routes a `BalanceStreamUpdate` (the WS-sourced partial) end-to-end through
@@ -1100,11 +1154,7 @@ fn build_engine_with_deadlines(
             Underlying::new("btc", "usdt"),
             Some(InstrumentSpec::new(
                 InstrumentSpecPrice::new(dec!(0.01), dec!(0.01)),
-                InstrumentSpecQuantity::new(
-                    OrderQuantityUnits::Quote,
-                    dec!(0.00001),
-                    dec!(0.00001),
-                ),
+                InstrumentSpecQuantity::new(OrderQuantityUnits::Base, dec!(0.00001), dec!(0.00001)),
                 InstrumentSpecNotional::new(dec!(5.0)),
             )),
         ))
@@ -1115,7 +1165,7 @@ fn build_engine_with_deadlines(
             Underlying::new("eth", "btc"),
             Some(InstrumentSpec::new(
                 InstrumentSpecPrice::new(dec!(0.00001), dec!(0.00001)),
-                InstrumentSpecQuantity::new(OrderQuantityUnits::Quote, dec!(0.0001), dec!(0.0001)),
+                InstrumentSpecQuantity::new(OrderQuantityUnits::Base, dec!(0.0001), dec!(0.0001)),
                 InstrumentSpecNotional::new(dec!(0.0001)),
             )),
         ))
@@ -1196,7 +1246,7 @@ fn account_event_order_response(
 ) -> EngineEvent<DataKind> {
     EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(instrument),
@@ -1213,7 +1263,7 @@ fn account_event_order_response(
                 time_exchange: time_plus_days(STARTING_TIMESTAMP, time_plus),
                 filled_quantity: Decimal::try_from(filled).unwrap(),
             }),
-        })),
+        }))),
     }))
 }
 
@@ -2083,7 +2133,7 @@ fn test_contract_expiry_replica_parity_price_bail_then_settle_then_duplicate() {
         replica,
         EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
             exchange: ExchangeIndex(0),
-            kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
                 key: OrderKey {
                     exchange: ExchangeIndex(0),
                     instrument: option,
@@ -2100,7 +2150,7 @@ fn test_contract_expiry_replica_parity_price_bail_then_settle_then_duplicate() {
                     time_exchange: time_plus_days(STARTING_TIMESTAMP, 3),
                     filled_quantity: dec!(0),
                 }),
-            })),
+            }))),
         }))
     );
     assert_eq!(
@@ -2478,7 +2528,7 @@ fn test_command_send_requests_unknown_instrument_rejected_before_send() {
     let known_orders = &engine.state.instruments.instrument_index(&known).orders.0;
     assert_eq!(known_orders.len(), 1);
     assert!(matches!(
-        known_orders[&known_cancel.key.cid].state,
+        known_orders[&known_cancel.key.cid].order.state,
         ActiveOrderState::CancelInFlight(_)
     ));
 
@@ -2533,6 +2583,7 @@ fn test_command_send_open_requests_duplicate_cid_rejected_before_send() {
     };
     let tracked_quantity = |engine: &TestEngine| {
         engine.state.instruments.instrument_index(&known).orders.0[&ClientOrderId::new("dup")]
+            .order
             .quantity
     };
 
@@ -2603,6 +2654,553 @@ fn test_command_send_open_requests_duplicate_cid_rejected_before_send() {
             .contains_key(&ClientOrderId::new("dup")),
         "the refused request's position routing is not recorded"
     );
+}
+
+/// An amend is built from the order the engine tracks, sent, and recorded in flight; one the
+/// engine cannot send is refused unsent: an order it does not track, an amend that changes
+/// nothing, or a second amend of one order in a batch. The answer commits the amend's values.
+#[test]
+fn test_command_send_amend_requests_builds_each_from_the_tracked_order() {
+    let (execution_tx, mut execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine(TradingState::Disabled, execution_tx);
+    send_spot_price(&mut engine, 1, dec!(45_000));
+    let known = InstrumentIndex(1);
+    let cid = ClientOrderId::new("rest");
+
+    // The resting order the amends change: opened, then acknowledged by the venue.
+    let open = open_request(known, "rest");
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendOpenRequests(OneOrMany::One(open.clone()))),
+    );
+    assert!(matches!(
+        execution_rx.rx.try_recv(),
+        Ok(ExecutionRequest::Open(_))
+    ));
+    let venue_open = Open {
+        id: VenueOrderId::Assigned(OrderId::new("venue-1")),
+        time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
+        filled_quantity: dec!(0.25),
+    };
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
+                key: open.key.clone(),
+                side: open.state.side,
+                price: open.state.price,
+                quantity: open.state.quantity,
+                kind: open.state.kind,
+                time_in_force: open.state.time_in_force,
+                state: OrderState::active(venue_open.clone()),
+            }))),
+        })),
+    );
+
+    let amend = |cid: &str, patch: AmendPatch| OrderAmend {
+        key: OrderKey {
+            cid: ClientOrderId::new(cid),
+            ..open.key.clone()
+        },
+        state: patch,
+    };
+    let unchanged = amend("rest", AmendPatch::default().with_price(dec!(45_000)));
+    let valid = amend("rest", AmendPatch::default().with_price(dec!(44_000)));
+    let again = amend("rest", AmendPatch::default().with_quantity(dec!(2)));
+    let untracked = amend("nothing", AmendPatch::default().with_price(dec!(44_000)));
+
+    let audit = process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendAmendRequests(OneOrMany::Many(vec![
+            unchanged.clone(),
+            valid.clone(),
+            again.clone(),
+            untracked.clone(),
+        ]))),
+    );
+    let EngineAudit::Process(audit) = audit.event else {
+        panic!("expected EngineAudit::Process");
+    };
+    assert!(
+        audit.errors.is_empty(),
+        "a refused amend must not stop the engine"
+    );
+    let NoneOneOrMany::One(EngineOutput::Commanded(ActionOutput::Amends(output))) = audit.outputs
+    else {
+        panic!("expected one Amends output, got {:?}", audit.outputs);
+    };
+
+    let refused = |refusal| EngineError::Recoverable(RecoverableEngineError::AmendRefused(refusal));
+    let errors: Vec<_> = output
+        .errors
+        .iter()
+        .map(|error| (**error).clone())
+        .collect();
+    assert_eq!(
+        errors,
+        vec![
+            (unchanged, refused(AmendRefusal::NoChange)),
+            (again, refused(AmendRefusal::RequestInFlight)),
+            (untracked, refused(AmendRefusal::Untracked)),
+        ]
+    );
+
+    let sent: Vec<_> = output.sent_iter().cloned().collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let request = &sent[0];
+    assert_eq!(request.key, valid.key);
+    assert_eq!(request.state.id, venue_open.id);
+    assert_eq!(request.state.patch, valid.state);
+    assert_eq!(
+        request.state.current,
+        AmendTarget {
+            side: Side::Buy,
+            price: Some(dec!(45_000)),
+            quantity: dec!(1),
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            reduce_only: Some(ReduceOnly::No),
+        }
+    );
+    assert_eq!(request.state.filled, dec!(0.25));
+    match execution_rx.rx.try_recv() {
+        Ok(ExecutionRequest::Amend(sent)) => assert_eq!(&sent, request),
+        other => panic!("expected the amend to be sent, got {other:?}"),
+    }
+    assert!(
+        execution_rx.rx.try_recv().is_err(),
+        "no refused amend may be sent"
+    );
+
+    let order = |engine: &TestEngine| {
+        engine.state.instruments.instrument_index(&known).orders.0[&cid]
+            .order
+            .clone()
+    };
+    assert!(matches!(
+        order(&engine).state,
+        ActiveOrderState::AmendInFlight(_)
+    ));
+
+    // The venue's answer commits the new price.
+    let amended = Open {
+        time_exchange: time_plus_days(STARTING_TIMESTAMP, 2),
+        ..venue_open
+    };
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::OrderAmended(OrderResponseAmend {
+                key: valid.key.clone(),
+                state: Ok(Amended::new(
+                    amended.clone(),
+                    Some(dec!(44_000)),
+                    dec!(1),
+                    OrderKind::Limit,
+                    None,
+                )),
+            }),
+        })),
+    );
+    let order = order(&engine);
+    assert_eq!(order.price, Some(dec!(44_000)));
+    assert_eq!(order.state, ActiveOrderState::Open(amended));
+}
+
+/// An order changed at the venue is tracked on the terms the venue reports for it, and the change
+/// is an output: an order snapshot stating a new quantity and price is adopted, and the next amend
+/// is built from those terms. An account snapshot listing the order with another time in force is
+/// not adopted but reported as diverged.
+#[test]
+fn test_an_order_changed_at_the_venue_is_adopted_and_reported() {
+    let (execution_tx, mut execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine(TradingState::Disabled, execution_tx);
+    send_spot_price(&mut engine, 1, dec!(45_000));
+    let known = InstrumentIndex(1);
+    let open = open_request(known, "rest");
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendOpenRequests(OneOrMany::One(open.clone()))),
+    );
+    assert!(matches!(
+        execution_rx.rx.try_recv(),
+        Ok(ExecutionRequest::Open(_))
+    ));
+    let order =
+        |state: Open, price: Decimal, quantity: Decimal, time_in_force: TimeInForce| Order {
+            key: open.key.clone(),
+            side: open.state.side,
+            price: Some(price),
+            quantity,
+            kind: open.state.kind,
+            time_in_force,
+            state: OrderState::active(state),
+        };
+    let working = |days| Open {
+        id: VenueOrderId::Assigned(OrderId::new("venue-1")),
+        time_exchange: time_plus_days(STARTING_TIMESTAMP, days),
+        filled_quantity: dec!(0.25),
+    };
+    let gtc = open.state.time_in_force;
+    let outputs = |engine: &mut TestEngine, kind| {
+        let audit = process_with_audit(
+            engine,
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                exchange: ExchangeIndex(0),
+                kind,
+            })),
+        );
+        let EngineAudit::Process(audit) = audit.event else {
+            panic!("expected a processed event");
+        };
+        audit.outputs.into_iter().collect::<Vec<_>>()
+    };
+
+    // The acknowledgement echoes the request and states nothing.
+    let acked = outputs(
+        &mut engine,
+        AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(order(
+            working(1),
+            dec!(45_000),
+            dec!(1),
+            gtc,
+        )))),
+    );
+    assert!(acked.is_empty(), "{acked:?}");
+
+    // The venue reports the order resized and repriced.
+    let changed = outputs(
+        &mut engine,
+        AccountEventKind::OrderSnapshot(Snapshot(OrderReport::new(
+            order(working(2), dec!(44_000), dec!(3), gtc),
+            ReportedTerms::ALL,
+        ))),
+    );
+    let [EngineOutput::OrderTermsChanged(changed)] = changed.as_slice() else {
+        panic!("expected one OrderTermsChanged, got {changed:?}");
+    };
+    let terms = |price, quantity, time_in_force| OrderTerms {
+        price: Some(price),
+        quantity,
+        kind: OrderKind::Limit,
+        time_in_force,
+    };
+    assert_eq!(changed.key, open.key);
+    assert_eq!(changed.from, terms(dec!(45_000), dec!(1), gtc));
+    assert_eq!(changed.to, terms(dec!(44_000), dec!(3), gtc));
+
+    // The next amend starts from the terms the venue reported.
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendAmendRequests(OneOrMany::One(OrderAmend {
+            key: open.key.clone(),
+            state: AmendPatch::default().with_price(dec!(43_000)),
+        }))),
+    );
+    match execution_rx.rx.try_recv() {
+        Ok(ExecutionRequest::Amend(sent)) => {
+            assert_eq!(sent.state.current.price, Some(dec!(44_000)));
+            assert_eq!(sent.state.current.quantity, dec!(3));
+        }
+        other => panic!("expected the amend to be sent, got {other:?}"),
+    }
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::OrderAmended(OrderResponseAmend {
+                key: open.key.clone(),
+                state: Ok(Amended::new(
+                    working(3),
+                    Some(dec!(43_000)),
+                    dec!(3),
+                    OrderKind::Limit,
+                    None,
+                )),
+            }),
+        })),
+    );
+
+    // A listing of the order with another time in force: the engine keeps its own.
+    let ioc = TimeInForce::ImmediateOrCancel;
+    let listed = outputs(
+        &mut engine,
+        AccountEventKind::Snapshot(AccountSnapshot {
+            exchange: ExchangeIndex(0),
+            balances: vec![],
+            instruments: vec![InstrumentAccountSnapshot::new(
+                known,
+                vec![OrderReport::new(
+                    order(working(4), dec!(43_000), dec!(3), ioc),
+                    ReportedTerms::ALL,
+                )],
+                false,
+                PositionReport::Unreported,
+                None,
+            )],
+        }),
+    );
+    let [EngineOutput::OrderTermsDiverged(diverged)] = listed.as_slice() else {
+        panic!("expected one OrderTermsDiverged, got {listed:?}");
+    };
+    assert_eq!(diverged.key, open.key);
+    assert_eq!(diverged.tracked, terms(dec!(43_000), dec!(3), gtc));
+    assert_eq!(diverged.reported, terms(dec!(43_000), dec!(3), ioc));
+    assert_eq!(diverged.terms, ReportedTerms::NONE.with_time_in_force(true));
+    assert!(!diverged.amend_in_flight);
+    let tracked = &engine.state.instruments.instrument_index(&known).orders.0[&open.key.cid].order;
+    assert_eq!(tracked.time_in_force, gtc);
+    assert_eq!(tracked.state, ActiveOrderState::Open(working(4)));
+}
+
+/// An order the engine did not send, adopted from the venue's listing, is amended with its
+/// reduce-only flag reported as not known, rather than guessed.
+#[test]
+fn test_an_adopted_order_is_amended_with_its_reduce_only_unknown() {
+    let (execution_tx, mut execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine(TradingState::Disabled, execution_tx);
+    send_spot_price(&mut engine, 1, dec!(45_000));
+    let adopted = open_request(InstrumentIndex(1), "adopted");
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
+                key: adopted.key.clone(),
+                side: adopted.state.side,
+                price: adopted.state.price,
+                quantity: adopted.state.quantity,
+                kind: adopted.state.kind,
+                time_in_force: adopted.state.time_in_force,
+                state: OrderState::active(Open {
+                    id: VenueOrderId::Assigned(OrderId::new("venue-adopted")),
+                    time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
+                    filled_quantity: dec!(0),
+                }),
+            }))),
+        })),
+    );
+
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendAmendRequests(OneOrMany::One(OrderAmend {
+            key: adopted.key.clone(),
+            state: AmendPatch::default().with_price(dec!(44_000)),
+        }))),
+    );
+    match execution_rx.rx.try_recv() {
+        Ok(ExecutionRequest::Amend(sent)) => {
+            assert_eq!(sent.key, adopted.key);
+            assert_eq!(sent.state.current.reduce_only, None);
+        }
+        other => panic!("expected the amend to be sent, got {other:?}"),
+    }
+}
+
+/// An order the venue reports working that the engine did not send is adopted and reported, from
+/// an order snapshot or an account snapshot, and one reported with no positive quantity is
+/// refused and reported, untracked.
+#[test]
+fn test_an_untracked_order_is_adopted_or_refused_observably() {
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine(TradingState::Disabled, execution_tx);
+    send_spot_price(&mut engine, 1, dec!(45_000));
+    let instrument = InstrumentIndex(1);
+    let order = |cid: &str, quantity: Decimal| {
+        let request = open_request(instrument, cid);
+        Order {
+            key: request.key,
+            side: request.state.side,
+            price: request.state.price,
+            quantity,
+            kind: request.state.kind,
+            time_in_force: request.state.time_in_force,
+            state: OrderState::active(Open {
+                id: VenueOrderId::Assigned(OrderId::new(format!("venue-{cid}"))),
+                time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
+                filled_quantity: dec!(0),
+            }),
+        }
+    };
+    let outputs = |engine: &mut TestEngine, kind| {
+        let audit = process_with_audit(
+            engine,
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                exchange: ExchangeIndex(0),
+                kind,
+            })),
+        );
+        let EngineAudit::Process(audit) = audit.event else {
+            panic!("expected a processed event");
+        };
+        audit.outputs.into_iter().collect::<Vec<_>>()
+    };
+    let tracked = |engine: &TestEngine, cid: &str| {
+        engine
+            .state
+            .instruments
+            .instrument_index(&instrument)
+            .orders
+            .get(&ClientOrderId::new(cid))
+            .cloned()
+    };
+
+    // An order snapshot of an order the engine never sent.
+    let streamed = order("streamed", dec!(1));
+    let adopted = outputs(
+        &mut engine,
+        AccountEventKind::OrderSnapshot(Snapshot(OrderReport::new(
+            streamed.clone(),
+            ReportedTerms::ALL,
+        ))),
+    );
+    let [EngineOutput::OrderAdopted(adopted)] = adopted.as_slice() else {
+        panic!("expected one OrderAdopted, got {adopted:?}");
+    };
+    assert_eq!(Some(&adopted.order), tracked(&engine, "streamed").as_ref());
+    assert_eq!(adopted.order.key, streamed.key);
+    assert_eq!(adopted.reported, ReportedTerms::ALL);
+
+    // An account snapshot listing one more, stating nothing, and one with no quantity.
+    let listed = order("listed", dec!(2));
+    let placeholder = order("placeholder", dec!(0));
+    let snapshot = outputs(
+        &mut engine,
+        AccountEventKind::Snapshot(AccountSnapshot {
+            exchange: ExchangeIndex(0),
+            balances: vec![],
+            instruments: vec![InstrumentAccountSnapshot::new(
+                instrument,
+                vec![
+                    OrderReport::state_only(streamed),
+                    OrderReport::state_only(listed.clone()),
+                    OrderReport::state_only(placeholder.clone()),
+                ],
+                false,
+                PositionReport::Unreported,
+                None,
+            )],
+        }),
+    );
+    let [
+        EngineOutput::OrderAdopted(adopted),
+        EngineOutput::OrderNotAdopted(refused),
+    ] = snapshot.as_slice()
+    else {
+        panic!("expected one OrderAdopted then one OrderNotAdopted, got {snapshot:?}");
+    };
+    assert_eq!(adopted.order.key, listed.key);
+    assert_eq!(adopted.reported, ReportedTerms::NONE);
+    assert_eq!(
+        tracked(&engine, "listed").map(|order| order.quantity),
+        Some(dec!(2))
+    );
+    assert_eq!(refused.order.key, placeholder.key);
+    assert_eq!(refused.reason, OrderNotAdoptedReason::QuantityNotPositive);
+    assert_eq!(tracked(&engine, "placeholder"), None);
+}
+
+/// An order a venue reports replaced under a new client order id and venue order id moves to
+/// them, reported as one `OrderReplaced` ahead of the terms the replacement changed; the old
+/// order's cancel, reported under its old ids, then ends nothing.
+#[test]
+fn test_an_order_replaced_at_the_venue_is_followed_observably() {
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine(TradingState::Disabled, execution_tx);
+    send_spot_price(&mut engine, 1, dec!(45_000));
+    let instrument = InstrumentIndex(1);
+    let order = |cid: &str, price: Decimal, state: OrderState| {
+        let request = open_request(instrument, cid);
+        Order {
+            key: request.key,
+            side: request.state.side,
+            price: Some(price),
+            quantity: request.state.quantity,
+            kind: request.state.kind,
+            time_in_force: request.state.time_in_force,
+            state,
+        }
+    };
+    let working = |venue_id: &str, days| {
+        OrderState::active(Open {
+            id: VenueOrderId::Assigned(OrderId::new(venue_id)),
+            time_exchange: time_plus_days(STARTING_TIMESTAMP, days),
+            filled_quantity: dec!(0),
+        })
+    };
+    let outputs = |engine: &mut TestEngine, report: OrderReport| {
+        let audit = process_with_audit(
+            engine,
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                exchange: ExchangeIndex(0),
+                kind: AccountEventKind::OrderSnapshot(Snapshot(report)),
+            })),
+        );
+        let EngineAudit::Process(audit) = audit.event else {
+            panic!("expected a processed event");
+        };
+        audit.outputs.into_iter().collect::<Vec<_>>()
+    };
+    let tracked = |engine: &TestEngine, cid: &str| {
+        engine
+            .state
+            .instruments
+            .instrument_index(&instrument)
+            .orders
+            .get(&ClientOrderId::new(cid))
+            .cloned()
+    };
+
+    let resting = order("resting", dec!(44_000), working("venue-1", 1));
+    outputs(
+        &mut engine,
+        OrderReport::new(resting.clone(), ReportedTerms::ALL),
+    );
+
+    let replacement = order("replacement", dec!(44_500), working("venue-2", 2));
+    let replaced = outputs(
+        &mut engine,
+        OrderReport::new(replacement.clone(), ReportedTerms::ALL).with_replaces(
+            Replaces::new(OrderId::new("venue-1")).with_cid(resting.key.cid.clone()),
+        ),
+    );
+    let [
+        EngineOutput::OrderReplaced(replaced),
+        EngineOutput::OrderTermsChanged(changed),
+    ] = replaced.as_slice()
+    else {
+        panic!("expected one OrderReplaced then one OrderTermsChanged, got {replaced:?}");
+    };
+    assert_eq!(replaced.key.cid, replacement.key.cid);
+    assert_eq!(replaced.id, OrderId::new("venue-2"));
+    assert_eq!(
+        replaced.replaced,
+        Replaces::new(OrderId::new("venue-1")).with_cid(resting.key.cid.clone())
+    );
+    assert_eq!(changed.key.cid, replacement.key.cid);
+    assert_eq!(tracked(&engine, "resting"), None);
+    assert_eq!(
+        tracked(&engine, "replacement").and_then(|order| order.price),
+        Some(dec!(44_500))
+    );
+
+    // The old order's cancel, under either cid, names the venue order id replaced.
+    for cid in ["resting", "replacement"] {
+        let cancelled = order(
+            cid,
+            dec!(44_000),
+            OrderState::inactive(Cancelled::new(
+                OrderId::new("venue-1"),
+                time_plus_days(STARTING_TIMESTAMP, 3),
+                Some(dec!(0)),
+            )),
+        );
+        let ended = outputs(&mut engine, OrderReport::state_only(cancelled));
+        assert!(ended.is_empty(), "{cid}: {ended:?}");
+        assert!(tracked(&engine, "replacement").is_some(), "{cid}");
+    }
 }
 
 /// A `CancelThenOpen` group is sent whole, as one request, or refused whole, unsent and
@@ -2728,12 +3326,12 @@ fn test_command_send_cancel_then_open_requests_sends_each_group_whole_or_not_at_
 
     let orders = &engine.state.instruments.instrument_index(&known).orders.0;
     assert!(matches!(
-        orders[&ClientOrderId::new("stop")].state,
+        orders[&ClientOrderId::new("stop")].order.state,
         ActiveOrderState::CancelInFlight(_)
     ));
     for open in ["exit", "fresh"] {
         assert!(matches!(
-            orders[&ClientOrderId::new(open)].state,
+            orders[&ClientOrderId::new(open)].order.state,
             ActiveOrderState::OpenInFlight(_)
         ));
     }
@@ -2845,6 +3443,140 @@ fn test_strategy_cancel_then_open_groups_are_sent_after_plain_requests() {
         },
     );
     assert!(engine.generate_algo_orders().cancel_then_opens.is_none());
+}
+
+/// Cancels its resting order "cancelled", and amends the price of it, of the resting order "rest"
+/// and of an order it does not track.
+struct AmendStrategy;
+
+impl AlgoStrategy for AmendStrategy {
+    type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
+
+    fn generate_algo_orders(
+        &self,
+        _: &Self::State,
+    ) -> (
+        impl IntoIterator<Item = OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
+        impl IntoIterator<Item = OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
+    ) {
+        (
+            [cancel_request(InstrumentIndex(1), "cancelled")],
+            std::iter::empty(),
+        )
+    }
+
+    fn generate_amends(
+        &self,
+        _: &Self::State,
+    ) -> impl IntoIterator<Item = OrderAmend<ExchangeIndex, InstrumentIndex>> {
+        ["rest", "cancelled", "nothing"].map(|cid| OrderAmend {
+            key: cancel_request(InstrumentIndex(1), cid).key,
+            state: AmendPatch::default().with_price(dec!(44_000)),
+        })
+    }
+}
+
+/// A strategy's amends are built from the orders the engine tracks, pass the risk manager, and are
+/// sent after its cancels, each built again from its order as it then stands: an amend of an
+/// order the strategy also cancels is refused unsent, as is one of an order the engine does not
+/// track. They are reported in the algo output's `amends`, which an output without an amend leaves
+/// `None`.
+#[test]
+fn test_strategy_amends_are_sent_after_cancels() {
+    use rustrade::engine::action::generate_algo_orders::GenerateAlgoOrders;
+    use rustrade::engine::state::order::in_flight_recorder::InFlightRequestRecorder;
+
+    let (execution_tx, mut execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine_with_strategy(
+        TradingState::Enabled,
+        execution_tx,
+        OmsMode::Netting,
+        AmendStrategy,
+    );
+    let known = InstrumentIndex(1);
+
+    // The two resting orders: opened, then acknowledged by the venue.
+    for cid in ["rest", "cancelled"] {
+        let open = open_request(known, cid);
+        engine
+            .state
+            .record_in_flight_open(&open, STARTING_TIMESTAMP);
+        engine.state.update_from_account(&AccountEvent {
+            exchange: ExchangeIndex(0),
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
+                key: open.key.clone(),
+                side: open.state.side,
+                price: open.state.price,
+                quantity: open.state.quantity,
+                kind: open.state.kind,
+                time_in_force: open.state.time_in_force,
+                state: OrderState::active(Open {
+                    id: VenueOrderId::Assigned(OrderId::new(format!("venue-{cid}"))),
+                    time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
+                    filled_quantity: dec!(0),
+                }),
+            }))),
+        });
+    }
+
+    let output = engine.generate_algo_orders();
+    let amends = output
+        .amends
+        .as_deref()
+        .expect("the strategy generated amends");
+    assert!(
+        amends.refused.is_none(),
+        "the default risk manager approves"
+    );
+    let sent: Vec<_> = amends
+        .sent
+        .sent_iter()
+        .map(|amend| amend.key.cid.clone())
+        .collect();
+    assert_eq!(sent, [ClientOrderId::new("rest")]);
+    let errors: Vec<_> = amends
+        .sent
+        .errors
+        .iter()
+        .map(|error| (error.0.key.cid.clone(), error.1.clone()))
+        .collect();
+    let refused = |refusal| EngineError::Recoverable(RecoverableEngineError::AmendRefused(refusal));
+    assert_eq!(
+        errors,
+        [
+            (
+                ClientOrderId::new("nothing"),
+                refused(AmendRefusal::Untracked)
+            ),
+            (
+                ClientOrderId::new("cancelled"),
+                refused(AmendRefusal::RequestInFlight)
+            ),
+        ]
+    );
+
+    assert!(matches!(
+        execution_rx.rx.try_recv(),
+        Ok(ExecutionRequest::Cancel(cancel)) if cancel.key.cid == ClientOrderId::new("cancelled")
+    ));
+    assert!(matches!(
+        execution_rx.rx.try_recv(),
+        Ok(ExecutionRequest::Amend(amend))
+            if amend.key.cid == ClientOrderId::new("rest") && amend.state.patch.price == Some(dec!(44_000))
+    ));
+    assert!(execution_rx.rx.try_recv().is_err());
+
+    // A strategy without amends leaves the field `None`.
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_option_engine_with_strategy(
+        TradingState::Enabled,
+        execution_tx,
+        OmsMode::Netting,
+        FixedInstrumentStrategy {
+            instrument: InstrumentIndex(1),
+        },
+    );
+    assert!(engine.generate_algo_orders().amends.is_none());
 }
 
 /// Emits one cancel and one open for a fixed instrument, from both the algo and the
@@ -3133,6 +3865,9 @@ fn test_corporate_action_replica_parity_floor_split() {
     );
     open_position_via_trade(&mut engine, 0, 3, Side::Buy, dec!(100), dec!(1), "dust");
 
+    // A resting order, half filled, which the split rescales in both.
+    engine.process(account_event_order_response(0, 4, Side::Buy, 1.0, 0.5));
+
     // Seed the replica from the exact pre-split state.
     let pre_split_state = engine.state.clone();
 
@@ -3202,6 +3937,17 @@ fn test_corporate_action_replica_parity_floor_split() {
     assert_eq!(survivor.price_entry_average, dec!(200));
     assert_eq!(survivor.quantity_abs_max, dec!(10.5));
     assert_eq!(survivor.pnl_unrealised, dec!(-1000));
+
+    // The resting order rescaled: quantity 1 × 0.5, filled 0.5 × 0.5.
+    let order = live_instrument
+        .orders
+        .get(&gen_cid(0))
+        .expect("still tracked");
+    assert_eq!(order.quantity, dec!(0.5));
+    assert_eq!(
+        order.state.open_meta().map(|open| open.filled_quantity),
+        Some(dec!(0.25))
+    );
 
     // Idempotency key recorded in both.
     assert!(
@@ -4441,6 +5187,8 @@ fn test_corporate_action_option_replica_parity_standard_split() {
     engine.process(market_event_trade(1, 0, dec!(1200)));
     engine.process(market_event_trade(1, 1, dec!(60_000)));
     open_option_position(&mut engine, dec!(2), dec!(1_000));
+    // A resting order on the option, half filled, which the split rescales in both.
+    engine.process(account_event_order_response(0, 2, Side::Buy, 1.0, 0.5));
 
     // Seed the replica from the exact pre-split state.
     let pre_split_state = engine.state.clone();
@@ -4500,6 +5248,14 @@ fn test_corporate_action_option_replica_parity_standard_split() {
     let position = option_live.position.positions.values().next().unwrap();
     assert_eq!(position.quantity_abs, dec!(4));
     assert_eq!(position.price_entry_average, dec!(500));
+
+    // The option's resting order rescaled: contracts 1 × 2, filled 0.5 × 2.
+    let order = option_live.orders.get(&gen_cid(0)).expect("still tracked");
+    assert_eq!(order.quantity, dec!(2));
+    assert_eq!(
+        order.state.open_meta().map(|open| open.filled_quantity),
+        Some(dec!(1))
+    );
 }
 
 /// Replica-parity for the **non-standard** option-split branch: a reverse (or fractional-forward)
@@ -5200,7 +5956,7 @@ fn send_order_ack(
 ) {
     let event = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(0),
@@ -5217,7 +5973,7 @@ fn send_order_ack(
                 time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
                 filled_quantity: dec!(0),
             }),
-        })),
+        }))),
     }));
     engine.process(event);
 }
@@ -5262,7 +6018,7 @@ fn send_fully_filled_snapshot(
 ) {
     let event = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(0),
@@ -5280,7 +6036,7 @@ fn send_fully_filled_snapshot(
                 dec!(1),
                 None,
             )),
-        })),
+        }))),
     }));
     engine.process(event);
 }
@@ -5384,7 +6140,7 @@ fn send_fully_filled_open_snapshot(
 ) {
     let event = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(0),
@@ -5402,7 +6158,7 @@ fn send_fully_filled_open_snapshot(
                 time_exchange: time_plus_days(STARTING_TIMESTAMP, 2),
                 filled_quantity: dec!(1),
             }),
-        })),
+        }))),
     }));
     engine.process(event);
 }
@@ -6227,9 +6983,10 @@ fn test_contract_expiry_clears_pending_fills() {
 //   hedging routing-table prune on a floor-to-zero reverse split.
 // ---------------------------------------------------------------------------
 
-/// Equity/spot path: a resting order on the splitting instrument is surfaced via
-/// `OpenOrdersAtSplit` (and left in the book — a broker price-adjusts it, the engine never cancels).
-/// The option path already asserts this observable; this pins it on the equity leg too.
+/// Equity/spot path: a resting order on the splitting instrument is rescaled in the engine's view
+/// and surfaced via `OpenOrdersAtSplit` with its terms before and after (and left in the book — the
+/// venue adjusts or cancels it, the engine never cancels). The option path already asserts this
+/// observable; this pins it on the equity leg too.
 #[test]
 fn test_corporate_action_spot_split_surfaces_open_orders_at_split() {
     let (execution_tx, _execution_rx) = mpsc_unbounded();
@@ -6258,7 +7015,7 @@ fn test_corporate_action_spot_split_surfaces_open_orders_at_split() {
         _ => panic!("expected EngineAudit::Process"),
     };
 
-    // The resting order is surfaced for the equity instrument, carrying its pre-split terms.
+    // The resting order is surfaced for the equity instrument, with its terms before and after.
     let surfaced = outputs
         .iter()
         .find_map(|o| match o {
@@ -6271,23 +7028,23 @@ fn test_corporate_action_spot_split_surfaces_open_orders_at_split() {
         })
         .expect("equity split must surface the instrument's resting orders via OpenOrdersAtSplit");
     assert!(
-        surfaced
-            .iter()
-            .any(|order| order.cid == gen_cid(0) && order.quantity_pre_split == dec!(1)),
-        "OpenOrdersAtSplit must carry the resting order at its pre-split quantity"
+        surfaced.iter().any(|order| order.cid == gen_cid(0)
+            && order.pre_split.quantity == dec!(1)
+            && order.post_split.quantity == dec!(0.5)),
+        "OpenOrdersAtSplit must carry the resting order's quantity before and after the split"
     );
 
-    // The order is NOT cancelled — it still rests in the engine's order book post-split.
-    assert!(
-        engine
-            .state
-            .instruments
-            .instrument_index(&InstrumentIndex(0))
-            .orders
-            .0
-            .contains_key(&gen_cid(0)),
-        "the resting order must be left in place (surfaced, not cancelled)"
-    );
+    // The order is NOT cancelled — it still rests in the engine's order book post-split, rescaled,
+    // waiting for the venue's word on the split.
+    let tracked = engine
+        .state
+        .instruments
+        .instrument_index(&InstrumentIndex(0))
+        .orders
+        .tracked(&gen_cid(0))
+        .expect("the resting order must be left in place (surfaced, not cancelled)");
+    assert_eq!(tracked.order.quantity, dec!(0.5));
+    assert!(tracked.split_unreported());
 }
 
 /// Forward split (`ratio > 1`) on a populated spot position via the audit path: contracts scale up,
@@ -7983,7 +8740,7 @@ fn test_hedging_pending_fill_replayed_on_fully_filled_ack() {
     // Ack arrives, but terminal: Inactive(FullyFilled) rather than Active(Open).
     let event = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: OrderKey {
                 exchange: ExchangeIndex(0),
                 instrument: InstrumentIndex(0),
@@ -8001,7 +8758,7 @@ fn test_hedging_pending_fill_replayed_on_fully_filled_ack() {
                 dec!(1),
                 None,
             )),
-        })),
+        }))),
     }));
     engine.process(event);
 
@@ -8166,16 +8923,6 @@ fn test_venue_checkpoint_is_answered_with_the_engine_positions() {
             instruments: vec![],
         },
         0,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-        Default::default(),
     );
     let venue_checkpoint = SimulatedVenue::new(&config, FnvHashMap::default()).checkpoint();
     let before = engine.state.clone();
@@ -8309,7 +9056,6 @@ fn test_in_flight_deadline_flags_each_request_once() {
         .instruments
         .instrument_index(&instrument)
         .orders
-        .0
         .get(&cid)
         .expect("the order is still tracked");
     assert!(
@@ -8520,7 +9266,6 @@ fn test_open_timed_out_by_the_manager_is_tracked_when_the_venue_reports_it() {
             .instruments
             .instrument_index(&instrument)
             .orders
-            .0
             .get(&cid)
             .map(|order| order.state.clone())
     };
@@ -8540,7 +9285,7 @@ fn test_open_timed_out_by_the_manager_is_tracked_when_the_venue_reports_it() {
     // What `ExecutionManager::process_open_timeout` sends when no answer came in time.
     let timeout = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: request.key.clone(),
             side: request.state.side,
             price: request.state.price,
@@ -8548,7 +9293,7 @@ fn test_open_timed_out_by_the_manager_is_tracked_when_the_venue_reports_it() {
             kind: request.state.kind,
             time_in_force: request.state.time_in_force,
             state: OrderState::inactive(OrderError::Connectivity(ConnectivityError::Timeout)),
-        })),
+        }))),
     }));
     process_with_audit(&mut engine, timeout);
     assert!(
@@ -8587,7 +9332,7 @@ fn test_open_timed_out_by_the_manager_is_tracked_when_the_venue_reports_it() {
     // reported it working since, so the order stays tracked and no rejection is counted.
     let never_placed = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
         exchange: ExchangeIndex(0),
-        kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
             key: request.key.clone(),
             side: request.state.side,
             price: request.state.price,
@@ -8595,7 +9340,7 @@ fn test_open_timed_out_by_the_manager_is_tracked_when_the_venue_reports_it() {
             kind: request.state.kind,
             time_in_force: request.state.time_in_force,
             state: OrderState::inactive(OrderError::NotPlaced(NotPlacedReason::UnknownToVenue)),
-        })),
+        }))),
     }));
     process_with_audit(&mut engine, never_placed);
     assert!(
@@ -8876,7 +9621,7 @@ fn test_hedging_pending_fill_keeps_the_fee_value_it_arrived_with() {
         &mut engine,
         EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
             exchange: ExchangeIndex(0),
-            kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
                 key: OrderKey {
                     exchange: ExchangeIndex(0),
                     instrument: InstrumentIndex(1),
@@ -8893,7 +9638,7 @@ fn test_hedging_pending_fill_keeps_the_fee_value_it_arrived_with() {
                     time_exchange: time_plus_days(STARTING_TIMESTAMP, 3),
                     filled_quantity: dec!(0),
                 }),
-            })),
+            }))),
         })),
     );
 
@@ -9174,4 +9919,500 @@ fn test_contract_expiry_lapse_long_ignores_an_ambiguous_underlying() {
             .instrument_index(&InstrumentIndex(0))
             .expiration_processed
     );
+}
+
+// ---------------------------------------------------------------------------
+// Order deadlines: `RequestOpen::cancel_after` running out
+// ---------------------------------------------------------------------------
+
+/// The account event a driver sends when the `cancel_after` of the order `cid` on btc_usdt runs
+/// out at day `day`.
+fn order_deadline_event(cid: ClientOrderId, day: u64) -> EngineEvent<DataKind> {
+    EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::OrderDeadline(
+            rustrade_execution::order::deadline::OrderDeadline::new(
+                OrderKey {
+                    exchange: ExchangeIndex(0),
+                    instrument: InstrumentIndex(0),
+                    strategy: strategy_id(),
+                    cid,
+                },
+                time_plus_days(STARTING_TIMESTAMP, day),
+            ),
+        ),
+    }))
+}
+
+/// The order deadline outputs among `audit`'s outputs.
+fn order_deadline_outputs(
+    audit: AuditTick<
+        EngineAudit<
+            EngineEvent<DataKind>,
+            EngineOutput<OnTradingDisabledOutput, OnDisconnectOutput>,
+        >,
+    >,
+) -> Vec<rustrade::engine::order_deadline::OrderDeadlineOutput> {
+    let EngineAudit::Process(audit) = audit.event else {
+        panic!("expected EngineAudit::Process");
+    };
+    audit
+        .outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            EngineOutput::OrderDeadline(output) => Some(output),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The cancels the engine has sent since this was last called.
+fn cancels_sent(execution_rx: &mut UnboundedRx<ExecutionRequest>) -> Vec<OrderRequestCancel> {
+    std::iter::from_fn(|| execution_rx.rx.try_recv().ok())
+        .filter_map(|request| match request {
+            ExecutionRequest::Cancel(cancel) => Some(cancel),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An engine holding the btc_usdt limit buy `gen_cid(0)`, sent at day 0 and, when `acknowledged`,
+/// open at the venue since day 1 under `gen_order_id(0)`. Its open request has been read off the
+/// returned receiver.
+fn engine_with_working_order(acknowledged: bool) -> (TestEngine, UnboundedRx<ExecutionRequest>) {
+    let (execution_tx, mut execution_rx) = mpsc_unbounded();
+    let mut engine = build_engine(TradingState::Disabled, execution_tx);
+    let mut request = open_request(InstrumentIndex(0), "unused");
+    request.key.cid = gen_cid(0);
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendOpenRequests(OneOrMany::One(request))),
+    );
+    if acknowledged {
+        process_with_audit(
+            &mut engine,
+            account_event_order_response(0, 1, Side::Buy, 1.0, 0.0),
+        );
+    }
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+    (engine, execution_rx)
+}
+
+fn tracked_order_state(engine: &TestEngine, cid: &ClientOrderId) -> Option<ActiveOrderState> {
+    engine
+        .state
+        .instruments
+        .instrument_index(&InstrumentIndex(0))
+        .orders
+        .get(cid)
+        .map(|order| order.state.clone())
+}
+
+/// A deadline on a working order sends one ordinary cancel, by the venue's order id, with trading
+/// disabled, and reports it. The deadline moves the engine's clock to it.
+#[test]
+fn test_order_deadline_cancels_a_working_order() {
+    use rustrade::engine::order_deadline::OrderDeadlineOutput;
+    let (mut engine, mut execution_rx) = engine_with_working_order(true);
+
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 2));
+
+    assert_eq!(engine.time(), time_plus_days(STARTING_TIMESTAMP, 2));
+    let outputs = order_deadline_outputs(audit);
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    let OrderDeadlineOutput::Cancel(cancel) = &outputs[0] else {
+        panic!("expected a cancel: {outputs:?}");
+    };
+    assert!(cancel.errors.is_none(), "{cancel:?}");
+    let sent = cancels_sent(&mut execution_rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].key.cid, gen_cid(0));
+    assert_eq!(
+        sent[0].state.id,
+        Some(VenueOrderId::Assigned(gen_order_id(0)))
+    );
+    assert_eq!(cancel.sent_iter().cloned().collect::<Vec<_>>(), sent);
+    assert!(matches!(
+        tracked_order_state(&engine, &gen_cid(0)),
+        Some(ActiveOrderState::CancelInFlight(_))
+    ));
+}
+
+/// A deadline's cancel that cannot reach the execution link reports that unrecoverable error in
+/// the audit's errors, as a strategy's cancel does, so the engine stops.
+#[test]
+fn test_order_deadline_cancel_on_a_closed_execution_link_is_an_audit_error() {
+    let (mut engine, execution_rx) = engine_with_working_order(true);
+    drop(execution_rx);
+
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 2));
+
+    let EngineAudit::Process(audit) = audit.event else {
+        panic!("expected EngineAudit::Process");
+    };
+    let errors = audit.errors.into_iter().collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        matches!(
+            errors[0],
+            UnrecoverableEngineError::ExecutionChannelTerminated(_)
+        ),
+        "{errors:?}"
+    );
+}
+
+/// A deadline reached before the venue acknowledged the open sends nothing then, and cancels the
+/// order on the event that acknowledges it, once.
+#[test]
+fn test_order_deadline_on_an_unacknowledged_open_cancels_it_on_the_ack() {
+    use rustrade::engine::order_deadline::OrderDeadlineOutput;
+    let (mut engine, mut execution_rx) = engine_with_working_order(false);
+
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 1));
+    assert!(matches!(
+        order_deadline_outputs(audit).as_slice(),
+        [OrderDeadlineOutput::AwaitingAck(key)] if key.cid == gen_cid(0)
+    ));
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+
+    let audit = process_with_audit(
+        &mut engine,
+        account_event_order_response(0, 2, Side::Buy, 1.0, 0.0),
+    );
+    let outputs = order_deadline_outputs(audit);
+    assert!(
+        matches!(outputs.as_slice(), [OrderDeadlineOutput::Cancel(cancel)] if !cancel.sent.is_none()),
+        "{outputs:?}"
+    );
+    let sent = cancels_sent(&mut execution_rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0].state.id,
+        Some(VenueOrderId::Assigned(gen_order_id(0)))
+    );
+
+    let audit = process_with_audit(&mut engine, market_event_trade(3, 0, dec!(50_000)));
+    assert!(order_deadline_outputs(audit).is_empty());
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+}
+
+/// An unacknowledged open the venue then refuses is dropped: nothing is ever cancelled.
+#[test]
+fn test_order_deadline_on_an_open_the_venue_refuses_sends_nothing() {
+    let (mut engine, mut execution_rx) = engine_with_working_order(false);
+    process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 1));
+
+    let refused = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
+            key: OrderKey {
+                exchange: ExchangeIndex(0),
+                instrument: InstrumentIndex(0),
+                strategy: strategy_id(),
+                cid: gen_cid(0),
+            },
+            side: Side::Buy,
+            price: Some(dec!(45_000)),
+            quantity: dec!(1),
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            state: OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+                ApiError::OrderRejected("refused".into()),
+            ))),
+        }))),
+    }));
+    let audit = process_with_audit(&mut engine, refused);
+    assert!(order_deadline_outputs(audit).is_empty());
+    assert_eq!(tracked_order_state(&engine, &gen_cid(0)), None);
+
+    let audit = process_with_audit(&mut engine, market_event_trade(3, 0, dec!(50_000)));
+    assert!(order_deadline_outputs(audit).is_empty());
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+}
+
+/// A deadline on an order already being cancelled sends nothing, and if that cancel fails the
+/// order is left working: a deadline sends at most one cancel. One on an order the engine does
+/// not track sends nothing either. Each is reported.
+#[test]
+fn test_order_deadline_leaves_a_cancelling_or_untracked_order_alone() {
+    use rustrade::engine::order_deadline::OrderDeadlineOutput;
+    let (mut engine, mut execution_rx) = engine_with_working_order(true);
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendCancelRequests(OneOrMany::One(cancel_request(
+            InstrumentIndex(0),
+            gen_cid(0).0.as_str(),
+        )))),
+    );
+    assert_eq!(cancels_sent(&mut execution_rx).len(), 1);
+
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 2));
+    let outputs = order_deadline_outputs(audit);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [OrderDeadlineOutput::AlreadyCancelling(key)] if key.cid == gen_cid(0)
+        ),
+        "{outputs:?} {:?}",
+        tracked_order_state(&engine, &gen_cid(0))
+    );
+
+    // The strategy's cancel fails, so the order is working again.
+    let failed = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::OrderCancelled(OrderResponseCancel {
+            key: OrderKey {
+                exchange: ExchangeIndex(0),
+                instrument: InstrumentIndex(0),
+                strategy: strategy_id(),
+                cid: gen_cid(0),
+            },
+            state: Err(OrderError::Rejected(ApiError::OrderRejected("busy".into()))),
+        }),
+    }));
+    process_with_audit(&mut engine, failed);
+    assert!(matches!(
+        tracked_order_state(&engine, &gen_cid(0)),
+        Some(ActiveOrderState::Open(_))
+    ));
+    let audit = process_with_audit(&mut engine, market_event_trade(3, 0, dec!(50_000)));
+    assert!(order_deadline_outputs(audit).is_empty());
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+
+    let audit = process_with_audit(
+        &mut engine,
+        order_deadline_event(ClientOrderId::new("unknown"), 4),
+    );
+    assert!(matches!(
+        order_deadline_outputs(audit).as_slice(),
+        [OrderDeadlineOutput::NotTracked(key)] if key.cid == ClientOrderId::new("unknown")
+    ));
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+}
+
+/// Start a drain on `engine`, and read the drain request off `execution_rx`.
+fn start_drain(engine: &mut TestEngine, execution_rx: &mut UnboundedRx<ExecutionRequest>) {
+    process_with_audit(
+        engine,
+        EngineEvent::Shutdown(rustrade::shutdown::Shutdown::AfterDrain),
+    );
+    let drained = std::iter::from_fn(|| execution_rx.rx.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        matches!(drained.as_slice(), [ExecutionRequest::Drain]),
+        "{drained:?}"
+    );
+}
+
+/// A deadline that reaches a draining engine is reported and sends nothing: the driver accepts no
+/// more requests, so a cancel could not reach the venue.
+#[test]
+fn test_order_deadline_during_a_drain_sends_nothing() {
+    use rustrade::engine::order_deadline::OrderDeadlineOutput;
+    let (mut engine, mut execution_rx) = engine_with_working_order(true);
+    start_drain(&mut engine, &mut execution_rx);
+
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 2));
+
+    assert!(matches!(
+        order_deadline_outputs(audit).as_slice(),
+        [OrderDeadlineOutput::Draining(key)] if key.cid == gen_cid(0)
+    ));
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+    assert!(matches!(
+        tracked_order_state(&engine, &gen_cid(0)),
+        Some(ActiveOrderState::Open(_))
+    ));
+}
+
+/// A drain drops an open held for its acknowledgement: acknowledged during the drain, it is not
+/// cancelled.
+#[test]
+fn test_order_deadline_awaiting_ack_is_dropped_by_a_drain() {
+    use rustrade::engine::order_deadline::OrderDeadlineOutput;
+    let (mut engine, mut execution_rx) = engine_with_working_order(false);
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 1));
+    assert!(matches!(
+        order_deadline_outputs(audit).as_slice(),
+        [OrderDeadlineOutput::AwaitingAck(_)]
+    ));
+    start_drain(&mut engine, &mut execution_rx);
+
+    let audit = process_with_audit(
+        &mut engine,
+        account_event_order_response(0, 1, Side::Buy, 1.0, 0.0),
+    );
+
+    assert!(order_deadline_outputs(audit).is_empty());
+    assert!(cancels_sent(&mut execution_rx).is_empty());
+    assert!(matches!(
+        tracked_order_state(&engine, &gen_cid(0)),
+        Some(ActiveOrderState::Open(_))
+    ));
+}
+
+/// A deadline comes from the driver's own timer, so it is not evidence the account link is up.
+#[test]
+fn test_order_deadline_does_not_mark_the_account_link_healthy() {
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_engine(TradingState::Disabled, execution_tx);
+    let account = |engine: &TestEngine| {
+        engine
+            .state
+            .connectivity
+            .connectivity(&ExchangeId::BinanceSpot)
+            .account()
+    };
+    assert_eq!(account(&engine), Health::Reconnecting);
+
+    process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 1));
+
+    assert_eq!(account(&engine), Health::Reconnecting);
+}
+
+/// A deadline on an order with an amend in flight cancels it at once, by the id the venue last
+/// gave it.
+#[test]
+fn test_order_deadline_cancels_an_order_being_amended() {
+    use rustrade::engine::order_deadline::OrderDeadlineOutput;
+    let (mut engine, mut execution_rx) = engine_with_working_order(true);
+    let key = OrderKey {
+        exchange: ExchangeIndex(0),
+        instrument: InstrumentIndex(0),
+        strategy: strategy_id(),
+        cid: gen_cid(0),
+    };
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendAmendRequests(OneOrMany::One(OrderAmend {
+            key,
+            state: AmendPatch::default().with_price(dec!(44_000)),
+        }))),
+    );
+    assert!(matches!(
+        tracked_order_state(&engine, &gen_cid(0)),
+        Some(ActiveOrderState::AmendInFlight(_))
+    ));
+
+    let audit = process_with_audit(&mut engine, order_deadline_event(gen_cid(0), 2));
+
+    assert!(matches!(
+        order_deadline_outputs(audit).as_slice(),
+        [OrderDeadlineOutput::Cancel(_)]
+    ));
+    let sent = cancels_sent(&mut execution_rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0].state.id,
+        Some(VenueOrderId::Assigned(gen_order_id(0)))
+    );
+}
+
+/// Counts the WARNs `rustrade::engine::state::fee` logs that reach it.
+struct FeeWarnings(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FeeWarnings {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let metadata = event.metadata();
+        if *metadata.level() == tracing::Level::WARN
+            && metadata.module_path() == Some("rustrade::engine::state::fee")
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// How the replica is given the engine's audit.
+#[derive(Clone, Copy, Debug)]
+enum Replay {
+    /// Through `StateReplicaManager::run`.
+    Run,
+    /// By calling `StateReplicaManager::update_from_event` directly.
+    Direct,
+}
+
+/// The fee WARNs that reach the subscriber while the engine applies a fill whose ETH fee nothing
+/// values (ETH pairs only with BTC, the fill is on BTCUSDT), and then while a
+/// `StateReplicaManager` replays it. `env_filter` is an `EnvFilter` directive placed in front, and
+/// `dedup` adds the `ReplicaLogFilter`.
+fn fee_warnings_with_a_replica(env_filter: Option<&str>, dedup: bool, replay: Replay) -> usize {
+    use rustrade::engine::audit::{Auditor, ProcessAudit, state_replica::StateReplicaManager};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tracing_subscriber::Layer;
+
+    let (execution_tx, _execution_rx) = mpsc_unbounded();
+    let mut engine = build_engine(TradingState::Disabled, execution_tx);
+    let seed = <TestEngine as Auditor<
+        EngineAudit<
+            EngineEvent<DataKind>,
+            EngineOutput<OnTradingDisabledOutput, OnDisconnectOutput>,
+        >,
+    >>::audit_snapshot(&mut engine);
+    let fill = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::Trade(Trade::new(
+            gen_trade_id(0),
+            gen_order_id(0),
+            InstrumentIndex(0),
+            strategy_id(),
+            time_plus_days(STARTING_TIMESTAMP, 1),
+            Side::Buy,
+            dec!(50000),
+            dec!(0.1),
+            None,
+            AssetFees::new(AssetIndex(1), dec!(0.001), None),
+        )),
+    }));
+
+    let count = Arc::new(AtomicUsize::new(0));
+    // `Layer::and_then` by path: `Option`'s own `and_then` would shadow it.
+    let layer = Layer::and_then(
+        Layer::and_then(
+            env_filter.map(tracing_subscriber::EnvFilter::new),
+            dedup.then_some(rustrade::logging::ReplicaLogFilter),
+        ),
+        FeeWarnings(Arc::clone(&count)),
+    );
+    rustrade_instrument::test_utils::logs::with_layer(layer, || {
+        let audit = process_with_audit(&mut engine, fill);
+        match replay {
+            Replay::Run => {
+                StateReplicaManager::new(seed, std::iter::once(audit))
+                    .run()
+                    .unwrap();
+            }
+            Replay::Direct => {
+                let EngineAudit::Process(ProcessAudit { event, outputs, .. }) = audit.event else {
+                    panic!("the fill should be audited as processed");
+                };
+                let no_updates: DummyAuditUpdates = std::iter::empty();
+                StateReplicaManager::new(seed, no_updates).update_from_event(event, &outputs);
+            }
+        }
+    });
+    count.load(Ordering::Relaxed)
+}
+
+/// A `StateReplicaManager` applies each fill through the same path as the engine, so it logs the
+/// engine's fee WARN again; the `ReplicaLogFilter` drops its copy. It does so under a level filter
+/// that excludes the replica's INFO span and under a filter naming only another target, both of
+/// which disable that span, and when the replica is updated directly rather than through `run`.
+#[test]
+fn test_state_replica_fee_warning_is_written_once_behind_the_replica_log_filter() {
+    for replay in [Replay::Run, Replay::Direct] {
+        assert_eq!(
+            fee_warnings_with_a_replica(None, false, replay),
+            2,
+            "{replay:?}"
+        );
+        for env_filter in [None, Some("warn"), Some("rustrade::engine::state=debug")] {
+            assert_eq!(
+                fee_warnings_with_a_replica(env_filter, true, replay),
+                1,
+                "{replay:?} {env_filter:?}"
+            );
+        }
+    }
 }

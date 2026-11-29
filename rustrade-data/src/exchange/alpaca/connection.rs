@@ -71,7 +71,7 @@ use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Validator,
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage, connect},
+    protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -129,6 +129,7 @@ impl AlpacaConnections {
             kind,
             slots,
             timeout,
+            connect_timeout,
         } = request;
 
         self.0
@@ -138,6 +139,7 @@ impl AlpacaConnections {
                 kind,
                 slots,
                 timeout,
+                connect_timeout,
                 batch: (),
             })
             .await
@@ -155,6 +157,7 @@ pub(super) struct AttachRequest {
     /// The distinct pairs requested, in request order.
     pub(super) slots: Vec<Slot>,
     pub(super) timeout: Duration,
+    pub(super) connect_timeout: Duration,
 }
 
 /// What a handshake waits for Alpaca to report.
@@ -254,8 +257,9 @@ impl Protocol for Alpaca {
     async fn connect(
         credentials: &AlpacaCredentials,
         url: &Url,
+        connect_timeout: Duration,
     ) -> Result<(WebSocket, ()), SocketError> {
-        let mut websocket = connect(url.clone()).await?;
+        let mut websocket = connect_with_timeout(url.clone(), connect_timeout).await?;
         alpaca_authenticate(&mut websocket, credentials)
             .await
             .map_err(connection_limit_context)?;
@@ -345,20 +349,13 @@ impl Stream for AlpacaAttachment {
 
 impl sealed::Sealed for AlpacaAttachment {}
 
-/// Alpaca hands a stream nothing on attaching.
-impl SharedTransport for AlpacaAttachment {
-    type Attached = ();
+impl SharedTransport for AlpacaAttachment {}
 
-    fn take_attached(&mut self) {
-        self.0.take_attached()
-    }
-}
-
-/// Add to a refused authentication what usually causes it.
+/// Type a refused authentication that names the connection limit, adding what usually causes it.
 fn connection_limit_context(error: SocketError) -> SocketError {
     match error {
         SocketError::Subscribe(message) if message.contains("connection limit exceeded") => {
-            SocketError::Subscribe(format!(
+            SocketError::ConnectionLimit(format!(
                 "{message} (Alpaca allows one connection per feed: another subscriber built \
                  separately, or another process, holds it. Streams sharing a feed must be opened \
                  by clones of one subscriber)"
@@ -423,6 +420,8 @@ fn classify(message: &WsMessage) -> Classified<'_> {
             // Corrections and cancel errors accompany trades, and belong to whoever holds them.
             "t" | "c" | "x" => AlpacaChannel::Trades,
             "q" => AlpacaChannel::Quotes,
+            "s" => AlpacaChannel::Statuses,
+            "l" => AlpacaChannel::Lulds,
             kind => {
                 debug!(kind, "Alpaca message of a type no stream subscribes to");
                 continue;
@@ -504,6 +503,7 @@ mod tests {
                 .map(|(channel, symbol)| slot(*channel, symbol))
                 .collect(),
             timeout: Duration::from_secs(1),
+            connect_timeout: Duration::from_secs(1),
             batch: (),
         };
 
@@ -600,6 +600,25 @@ mod tests {
 
         assert_eq!(received(&mut first), [vec![trade("AAPL")]]);
         assert_eq!(received(&mut second), [vec![trade("AAPL")]]);
+    }
+
+    #[test]
+    fn statuses_and_bands_reach_only_the_streams_holding_their_channel() {
+        let mut registry = Registry::default();
+        let (_, mut statuses) = attach(&mut registry, &[(AlpacaChannel::Statuses, "AAPL")]);
+        let (_, mut bands) = attach(&mut registry, &[(AlpacaChannel::Lulds, "AAPL")]);
+        let (_, mut trades) = attach(&mut registry, &[(TRADES, "AAPL")]);
+
+        let status = json!({"T": "s", "S": "AAPL", "sc": "H", "rc": "T1", "t": "2026-09-25T10:00:00Z", "z": "C"});
+        let band = json!({"T": "l", "S": "AAPL", "u": 2.0, "d": 1.0, "i": "B", "t": "2026-09-25T10:00:00Z", "z": "C"});
+        deliver(
+            &mut registry,
+            &frame(&[status.clone(), band.clone(), trade("AAPL")]),
+        );
+
+        assert_eq!(received(&mut statuses), [vec![status]]);
+        assert_eq!(received(&mut bands), [vec![band]]);
+        assert_eq!(received(&mut trades), [vec![trade("AAPL")]]);
     }
 
     #[test]
@@ -778,6 +797,8 @@ mod tests {
             slot(TRADES, "AAPL"),
             slot(QUOTES, "MSFT"),
             slot(TRADES, "SPY"),
+            slot(AlpacaChannel::Statuses, "TSLA"),
+            slot(AlpacaChannel::Lulds, "TSLA"),
         ];
 
         let parse = |message: &WsMessage| match message {
@@ -788,7 +809,13 @@ mod tests {
         let (subscribe, _) = Alpaca::subscribe(&mut Registry::default(), 0, &pairs);
         assert_eq!(
             parse(&only(subscribe)),
-            json!({"action": "subscribe", "trades": ["AAPL", "SPY"], "quotes": ["MSFT"]}),
+            json!({
+                "action": "subscribe",
+                "trades": ["AAPL", "SPY"],
+                "quotes": ["MSFT"],
+                "statuses": ["TSLA"],
+                "lulds": ["TSLA"],
+            }),
         );
 
         let (unsubscribe, awaiting) = Alpaca::release(&pairs[..1]);
@@ -797,5 +824,26 @@ mod tests {
             json!({"action": "unsubscribe", "trades": ["AAPL"]}),
         );
         assert!(awaiting.is_some(), "an unsubscribe is awaited");
+    }
+
+    /// Only a refusal naming the connection limit is typed as one. Any other refused
+    /// authentication stays a `Subscribe` error, so bad credentials are never reported as a feed
+    /// another connection holds.
+    #[test]
+    fn only_a_refusal_naming_the_connection_limit_is_typed_as_one() {
+        let limit = connection_limit_context(SocketError::Subscribe(
+            "connection limit exceeded".to_owned(),
+        ));
+        assert!(
+            matches!(&limit, SocketError::ConnectionLimit(message)
+                if message.starts_with("connection limit exceeded")),
+            "{limit:?}"
+        );
+
+        let refused = connection_limit_context(SocketError::Subscribe("auth failed".to_owned()));
+        assert!(
+            matches!(&refused, SocketError::Subscribe(message) if message == "auth failed"),
+            "{refused:?}"
+        );
     }
 }

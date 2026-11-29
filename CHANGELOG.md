@@ -7,6 +7,2037 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-11-29
+
+### Added
+
+- **London Strategic Edge: one client for LSE Data 3.0** (`rustrade-data`, `lse`). The provider
+  retired its previous hosts; `LseClient` reads its single `/v3` host. Besides candles and the
+  option print tape (see Changed), it adds `fetch_option_chain` (one page of an underlying's
+  contracts with their latest Greeks), `fetch_option_greeks` (one contract's Greeks per traded
+  minute), `fetch_markets` and `fetch_pairs` (the catalogue, with what the key may download), and
+  `usage` (`LseUsage`: the plan's rows per day and per download, weekly bytes, and how far back
+  each market goes). **The retrieved data is not redistributable**, and use by or for an
+  organisation needs the provider's licence: <https://londonstrategicedge.com/licence>,
+  <https://londonstrategicedge.com/terms>.
+
+- **London Strategic Edge: verified exports and macroeconomic series on LSE Data 3.0**
+  (`rustrade-data`, `lse`). **The retrieved data is not redistributable**, and use by or for an
+  organisation needs the provider's licence: <https://londonstrategicedge.com/licence>,
+  <https://londonstrategicedge.com/terms>.
+  - `LseClient::fetch_export` returns one selection's file in memory, and `download_export` streams
+    it to disk; both check it against the provider's size and SHA-256 headers before returning
+    anything. A download writes its own `<destination>.<process id>-<n>.part`, then syncs, renames
+    and syncs the directory, so the destination holds a whole verified file or is untouched, and two
+    downloads to one destination never share a `.part` file; it is removed on any error and when the
+    future is dropped. `LseExistingFile` chooses between refusing an
+    existing destination (the default, checked before any request) and replacing it atomically.
+    An `LseExportRequest` names the market, symbol, `LseExportData` (`Candles(interval)`,
+    `TradeSlice`, `Greeks`), an `LseWindow` (timestamps with an exclusive end, to the nanosecond, or
+    trading days with both ends included), the format (Parquet or CSV) and split adjustment;
+    `file_name()` gives a name that records the selection. A selection with nothing stored is
+    `Ok(None)`.
+  - `macroeconomic`: `fetch_macro_summary`, `fetch_macro_catalogue` (one page of a kind's series,
+    filtered by country, code or search) and one typed read per kind: `fetch_macro_observations`
+    (`day, value`), `fetch_macro_yields` (`day, close`) and `fetch_macro_releases` (`released_at`
+    and the actual, previous, consensus and forecast figures as the provider's text, with a
+    non-scaling `LseReleaseValue::parse` into a number and its unit).
+
+- **London Strategic Edge: UK, European and Canadian equities stream live, each connector on its
+  market's socket** (`rustrade-data`, `rustrade-instrument`, `lse`; part of #914). **The retrieved
+  data is not redistributable**, and use by or for an organisation needs the provider's licence:
+  <https://londonstrategicedge.com/licence>, <https://londonstrategicedge.com/terms>.
+  - New connectors `LseUkEquities` (`VOD.L`, priced in pence), `LseEuEquities` (`ASML.EU`, trades
+    only: its bid and ask are the provider's model, stamped `spread_basis: "modeled"`, and it
+    publishes no size, so each trade's `amount` is `0`) and `LseCaEquities` (`RY.TO`), with the
+    `ExchangeId`s `LseUkEquities`, `LseEuEquities` and `LseCaEquities` (appended, so no index
+    moves), in the support matrix and `DynamicStreams`.
+  - The provider serves its markets over four sockets, now `WEBSOCKET_URL_DATA`,
+    `WEBSOCKET_URL_CHICAGO`, `WEBSOCKET_URL_LONDON` and `WEBSOCKET_URL_TSX`, and each connector
+    names its own. `LseSubscriber::with_endpoint(exchange, url)` streams a connector over another
+    socket, such as futures or the major forex pairs over the Chicago one.
+  - Each connection sends the provider's `{"action":"ping"}` every `connection::KEEPALIVE` (60 s),
+    and a connection that delivers nothing between two pings is treated as lost.
+
+- **A refused connection over the venue's connection limit is typed** (`rustrade-integration`,
+  `rustrade-data`). `SocketError::ConnectionLimit(message)` and
+  `DataError::ConnectionLimitReached { message }` report it for London Strategic Edge
+  (`TOO_MANY_CONNECTIONS`, one connection per key per socket) and Alpaca (`connection limit
+  exceeded`, one per feed), so a caller can tell it from refused credentials without matching
+  text. A retry succeeds only once the other connection closes.
+
+- **Market stream initialisation is bounded** (`rustrade-data`, `rustrade-integration`). An attempt
+  to initialise a market stream (connect, subscribe, wait for acknowledgements, fetch any initial
+  snapshots) that stalled left the stream waiting with nothing yielded and nothing retried, and a
+  silence timeout could not catch it because its timer starts only once the stream is up. Each
+  attempt built through `init_market_stream` (and so `StreamBuilder` and `DynamicStreams`) is now
+  abandoned after `MarketStreamOptions::init_timeout`, by default `DEFAULT_INIT_TIMEOUT` (60 s),
+  set with `with_init_timeout` (zero refused with `MarketStreamOptionsError::InitTimeoutZero`) or
+  removed with `without_init_timeout`. Expiry is the new `DataError::InitTimeout { timeout }`: the
+  `init` error on the first attempt, and inside `ReinitFailed` on a re-initialisation, which is
+  retried with the stream's backoff. Within an attempt:
+  - Establishing a WebSocket connection (TCP, TLS and upgrade together) is bounded by the new
+    `Connector::connect_timeout()` (default 10 s), for every exchange including the shared Alpaca,
+    LSE and Massive connections, and reported as the new `DataError::ConnectTimeout { timeout }`.
+  - `rustrade_integration::protocol::websocket::connect` now gives up after
+    `DEFAULT_CONNECT_TIMEOUT` (10 s), and the new `connect_with_timeout` takes the bound. Either
+    reports `SocketError::ConnectTimeout { timeout }`. This also bounds Alpaca's account stream
+    connect in `rustrade-execution`.
+  - Binance spot and futures order book snapshots are fetched with a timeout of
+    `HTTP_BOOK_L2_SNAPSHOT_TIMEOUT` (10 s), reported as `SocketError::HttpTimeout`.
+  The rustdoc of `MarketStream::init`, `Subscriber::subscribe` and `SnapshotFetcher` now states
+  that the future may be dropped at any `.await`. `IbkrMarketStream` (`ibkr` feature) applies the
+  timeout to each attempt to open its connection. That attempt blocks on a thread of its own, so
+  one that times out stops at its next step and closes what it connected, and the stream's next
+  attempt waits for it, so that no two of the stream's connections use the same client ID at once.
+
+- **A refused IB client ID has its own error** (`rustrade-data`, `ibkr` feature). When TWS/Gateway
+  refuses an `IbkrMarketStream` connection because another connection holds its client ID (IB code
+  326), the error is now the new `DataError::IbkrClientIdInUse { client_id }` instead of a
+  `DataError::Socket` string, so a caller can tell it from an unreachable host without matching
+  text. `init` returns it for the first attempt without retrying; a started stream yields it inside
+  `ReinitFailed` and retries after its backoff. TWS/Gateway can hold an ID briefly after its
+  connection closes, so a retry after a backoff can succeed; a refusal that persists means the ID
+  is shared with another connection.
+
+- **Option lapse instructions** (`rustrade-execution`, `rustrade`). The new optional
+  `OptionExerciseClient` trait sends a venue an instruction about how a held option is exercised:
+  so far `ExerciseInstruction::Lapse`, which lets a long option expire unexercised, in the money
+  or not, as a do-not-exercise instruction does. It covers an `ExerciseQuantity`: the whole
+  position, or a number of contracts on a venue that takes one. Accepted, it answers an
+  `ExerciseAck`; refused, `ApiError::ExerciseRefused` with an `ExerciseRefusal` (`NoPosition`,
+  `ShortPosition`, `QuantityUnsupported`, `Expired`, `NotExpiryDay`, `PastDeadline`, and `Other`
+  with the venue's own message for a reason none of these names). The simulated venue honours
+  it (`SimulatedVenue::instruct_exercise`, the mock client, and `PaperVenue::instruct_exercise`):
+  an instructed long lapses at zero at expiry whatever `LongOptionExpiry` says, needs no price
+  for the underlying, and is still sold by an `ExpirySellOut` when it is in the money and the
+  account cannot afford to exercise it, as brokers sell such a long whatever the holder
+  instructed (judged as if exercised, so a kept instructed long spends the account's money like
+  any other). It takes whole positions only, holds for whatever long the position is at expiry,
+  is dropped when the position goes flat or short (a sell-out of the whole position included),
+  and is kept in the venue's snapshot (an additive field; format version unchanged). The new
+  `MockExecutionConfig::lapse_deadline` (`LapseDeadline`, anchored as the other expiry-day rules
+  are) refuses instructions from a set time before each option's close or expiry; by default
+  they are taken until expiry. `LapseDeadline::expiry_day_only` also refuses an instruction sent
+  on any date but the option's expiry day, dated in its session calendar's zone, with
+  `NotExpiryDay`, judged before the position as a venue that takes instructions only on the
+  expiry day judges it; it needs a session calendar whatever the anchor. The new anchor
+  `ExpiryAnchor::AtLocalTime { time, early_close }` places a rule at a local time of day on the
+  expiry's date in the option's calendar zone, `early_close` on a date the calendar closes early:
+  Alpaca takes do-not-exercise instructions until 17:15 New York, and until 14:30 on a 13:00
+  early close, which no offset from the close matches. It needs a session calendar, may fall
+  after the close, and is refused with the new `ExpiryAnchorError::AfterExpiry` if it falls after
+  the expiry (stamp the expiry at or after the deadline). `ExpiryRule` gains `LapseDeadline` and
+  `VenueRestoreError` gains `LapseWithoutLong`.
+
+- **Alpaca do-not-exercise** (`rustrade-execution`, feature `alpaca`). `AlpacaClient` implements
+  `OptionExerciseClient` with `POST /v2/positions/{symbol}/do-not-exercise`, for a whole position
+  only: a quantity of contracts is refused with `QuantityUnsupported` without sending anything,
+  as is a name that is not an OCC option symbol, with `InstrumentInvalid`. Alpaca's paper API
+  takes the instruction only on the contract's expiration day, until 5:15 PM New York time, or
+  2:30 PM when the market closes early at 1:00 PM, and judges that before the position. Its
+  refusals, all but one under the same generic code, are read by their message: `NotExpiryDay`
+  (dated from the symbol), `PastDeadline` (the stated time on the expiration day in New York),
+  `NoPosition`, and `ShortPosition` by its own code.
+  `NoPosition` is also read from the 404 "long position not found" that the paper API sends for a
+  contract the account does not hold, in place of the documented 403. Any other is `Other` with
+  Alpaca's code and message. A request whose outcome is unknown, such as
+  one that timed out, is reported as a connectivity error and not sent again.
+
+- **American option pricing benchmark** (`rustrade-pricing`, benches only). The new `american`
+  benchmark times `price`, `greeks` and `implied_volatility` with `FiniteDifferenceModel` on
+  grids of 400×200 (the default), 200×100 and 100×50, over 48 American calls and puts: expiries
+  from 7 to 365 days, strikes one standard deviation either side of the money and at it, with and
+  without a cash dividend. It reports cases per second, so the cost of a coarser grid, or of a
+  change to the solver, can be measured. Run it with `cargo bench -p rustrade-pricing`.
+
+- **Trading status from market data: halts and pauses** (`rustrade-data`, #881). The new
+  `DataKind::TradingStatus` reports a change in whether an instrument can trade at its venue: a
+  `TradingState` (`Trading`, `Halted`, `Paused` for a timed volatility pause, `QuoteOnly`,
+  `Unknown`), an optional `HaltReason`, and the venue's own code. The IBKR stream's quote
+  subscriptions report IB's Halted tick this way, on change only, with no extra market data line:
+  -1 is `Unknown`, 0 `Trading`, 1 `Halted` (regulatory), 2 `Paused` (volatility), delayed data
+  included. IB documents 0 as sent only for a contract in a TWS watchlist, so a contract that
+  trades normally may report no status at all; IB sends no Limit Up-Limit Down price bands.
+- **IBKR live candles** (`rustrade-data`, `rustrade-instrument`, #1019). `IbkrMarketStream` takes a
+  candle subscription (`IbkrSubscription::candles`, `IbkrCandleRequest`): completed bars only,
+  each emitted once and never revised, stamped with its `close_time`. It asks IB for its historical
+  bars kept up to date, the bars `IbkrHistoricalData::fetch_candles` returns, so that a live candle
+  matches a later history read for that period. A bar counts as complete on IB's update for it
+  after its end, on the first update of a later bar, or `candles::BAR_SETTLE` (2 s) after its end,
+  timed on IB's clock (IB's server time, sampled at connect and every ten minutes, counted forward
+  on the monotonic clock; an offset from the host's clock over 1 s is logged as a warning). An
+  update for a bar already emitted is dropped with a warning. After a reconnect each candle
+  subscription resumes after the last candle the stream yielded, its request reaching back over
+  the gap, deduplicated by bar open. It starts with the bar forming when the stream connects, or at
+  `since`, to continue from a history read. Sizes are 5 seconds to 30 minutes
+  (`IbkrLiveBarSize`), from trades, the midpoint, the bid, the ask or aggregated trades
+  (`IbkrBarSource`). Without a live market data subscription IB sends the history and then code
+  2188, after which no live bar comes, so the subscription ends with
+  `DataError::MarketDataNotAvailable` (`codes::RECENT_HISTORY_NOT_SUBSCRIBED`). A candle
+  subscription whose channel `ibapi` closes without an end or an error ends with
+  `DataError::ConnectionLost`, so the stream reconnects, rather than looking again at once without
+  end. Not yet checked against a live subscription: how late IB's closing update comes, and so
+  `BAR_SETTLE`, may change.
+- **`DataError::InvalidSubscription`** (`rustrade-data`). `IbkrMarketStream::init` refuses, before
+  connecting, a subscription built or deserialized past its constructor's check: depth rows
+  outside 1-20, or a candle `since` later than one bar from now.
+
+- **Alpaca trading status and Limit Up-Limit Down bands** (`rustrade-data`, #881). Two new
+  subscription kinds read the Alpaca stock feeds' `statuses` and `lulds` channels, on the feed's
+  shared connection: `TradingStatuses` yields `TradingStatus`, and `PriceBands` yields the new
+  `PriceBand` (optional upper and lower limits, a `PriceBandUpdate` saying why it was published,
+  and the venue's code), also as the new `DataKind::PriceBand`. Both are served by the typed
+  `Streams` builder and by `DynamicStreams` (`SubKind::TradingStatuses`, `SubKind::PriceBands`,
+  with `select_trading_statuses` / `select_price_bands` and their `select_all_*` forms) on
+  `AlpacaIex` and `AlpacaSip` only: the crypto feed has neither, and a crypto subscription to one
+  does not compile. Status and reason codes are read by tape, since the two US tape plans spell
+  them differently: a halt is `Halted` with a typed reason, a Limit Up-Limit Down or volatility
+  pause is `Paused`, a quotation resumption `QuoteOnly`, and a resumption `Trading` with no reason.
+  Codes that report no trading state (imbalances, indications, the short sale restriction) are not
+  reported, so they cannot overwrite the real state; an undocumented code or tape is dropped with
+  a warning once per connection. A blank reason code is no reason. Tape B re-sends a halt every
+  few seconds with a blank reason while it lasts, so a tape A or B halt with a blank reason for a
+  symbol already halted or paused on that connection is a repeat and is not reported: without
+  this, each repeat would turn a Limit Up-Limit Down pause into a halt. A band's zero limit is
+  `None`.
+  Alpaca does not document the band indicator, so it is read by tape as each plan defines it: A–F
+  on tapes C and O; on tapes A and B a republished band is `Restated`, any other band `Other`, and
+  a limit-state message, which is not a band, is not reported. The raw codes are kept in
+  `venue_code` (`"<tape>:<sc>:<rc>"` for a status, `"<tape>:<i>"` for a band). The engine's
+  `DefaultInstrumentMarketData` and the simulated venue ignore price bands. Alpaca does not say
+  which stock feeds publish these channels; the IEX and delayed SIP feeds send both in session.
+
+- **IBKR market data: typed refusals and delayed data** (`rustrade-data`, `rustrade-instrument`,
+  #877). A subscription IB refuses now ends with a typed error instead of a `DataError::Socket`
+  string: `DataError::SubscriptionLimitReached` when the account's market data lines (IB code
+  101) or depth requests (309) are all in use, and `DataError::MarketDataNotAvailable` when the
+  account has no market data for the instrument (354, 10089, 10168) or a competing live session
+  has precedence (10197). Both carry the exchange, the instrument, and IB's code and message; only
+  that subscription ends, and the stream's other subscriptions continue. IB offers no way to read
+  how many lines are free, and its cap is shared by TWS and every API connection on the username,
+  so no count is offered. `IbkrStreamConfig::with_market_data_type` asks IB for frozen, delayed or
+  delayed-frozen data (`IbkrMarketDataType`), so an account without a live subscription, such as
+  OPRA for US options, can stream delayed quotes; delayed events carry no mark that they are
+  delayed. Errors and logs now name a subscription by its instrument rather than the contract's
+  symbol, which is the same for every option on an underlying. IB's message codes the workspace
+  acts on are in `rustrade_instrument::ibkr::codes`.
+
+- **The Alpaca client follows an order Alpaca replaces.** Alpaca carries out a replace as a new
+  order under a new order id and client order id. Every live report of the replacement, on the
+  account stream and in `account_snapshot`'s open orders, is now linked to the order it replaces
+  (`OrderReport::replaces`), by order id and, on the stream, by client order id once it has seen
+  the `pending_replace` or the `replaced`, so the engine keeps one order with its strategy and
+  fills. The stream sends the old order's end after the replacement's first event, holding it for
+  up to 5 s if it arrives first. For an equity order, Alpaca's stream sends only the old order's
+  `replaced` and nothing for the replacement until it next changes, so the stream reads the
+  replacement over REST (`GET /v2/orders/{id}`) and reports it from that read. Quantities are
+  reported as Alpaca states them, which are taken to count the old order's fills; that was not
+  observed for a partly filled order, and a replacement reporting less filled than the old order
+  is logged at `warn`. `fetch_open_orders` returns orders without the link. An order replaced
+  while the stream was disconnected is followed by the reconnect's check: a replacement listed
+  open in place of an order held is linked to it, and an order held that Alpaca reports
+  `replaced` is read along its `replaced_by` chain (`GET /v2/orders/{id}`, at most 8 replaces) to
+  the order now standing for it, which is reported live or ended and linked straight to the order
+  held. A replacement Alpaca does not know, an order replaced that names no replacement, or a
+  longer chain leaves the order held recovered as cancelled, with a warning.
+  `fetch_ended_orders` still reports an order replaced as cancelled under its own key.
+- **An instrument spec from loaded order rules** (`rustrade-execution`).
+  `OrderRules::instrument_spec(unit)` describes the rules as an `InstrumentSpec`, and
+  `BinanceSpot::load_specs` / `BinanceMargin::load_specs` load a set of symbols' rules from
+  `exchangeInfo` (holding them for the pre-send check, as `load_rules` does) and return each as a
+  spec counted in `OrderQuantityUnits::Base`, for an instrument keyed by any asset type. The
+  spec's quantity step, which `Instrument::quantity_step` gives the engine to round a position to
+  when a fill's fee is taken from the base asset, is the grid a market order's quantity must sit
+  on: the grid the lot and market lot steps share, or the lot step where the market step is off.
+  A position on it can be closed by an order of any kind. The quantity minimum is the larger of
+  the two, and the price minimum and tick and the notional minimum carry over. When a `Decimal`
+  cannot hold the shared grid, the conversion fails with
+  `InstrumentSpecError::QuantityGridOverflow` rather than taking the finer step. A spec is a copy
+  of the rules as loaded: a later reload of the rules does not change it.
+- **Hyperliquid clients follow an order the venue replaces.** A modify gives an order a new venue
+  id and restarts its size and fill. The account stream now reports the new order linked to the
+  one it replaced (`OrderReport::replaces`), with the fill of the old order added back to its
+  size and fill, and leaves out the old order's `canceled` record, so the engine keeps one order
+  instead of ending it. The two records are paired within one `orderUpdates` message by coin,
+  cloid and status time; records that cannot be paired unambiguously are read as before. Every
+  later report of the new order, from the stream, `fetch_order_status`, `fetch_open_orders` or
+  the account snapshot, has the earlier fills added back too, across repeated modifies. The
+  client learns them from the account stream and holds them in memory, so a modify it did not
+  see on its stream is reported without them.
+- **Option pricing: American and European prices, implied volatility and Greeks, with discrete
+  cash dividends** (new crate `rustrade-pricing`). Pure computation, with no I/O, clock or market
+  data access, so a backtest and a live system that feed it the same quotes get the same
+  answers.
+  - **`OptionModel` trait**: `value` gives the price, delta, gamma and theta at a volatility;
+    `vega`, `rho` and `greeks` default to central differences, and a model can override them. A
+    user can implement it for their own model and keep the rest of the crate.
+  - **`FiniteDifferenceModel`** prices American and European calls and puts with a Crank-Nicolson
+    grid. Discrete cash dividends drop the stock on their ex-dividend instants (`CashDividend`), a
+    continuous yield can be given as well, and early exercise is solved exactly at each time step
+    when the yield is not negative. Delta and gamma come from the grid; theta from the
+    Black-Scholes equation; vega and rho bump the input on the same grid. The grid size is
+    configurable (`FiniteDifferenceModel::new`), and results are bit-identical across platforms
+    for a given `libm` version: the transcendental functions come from the pure-Rust `libm`
+    crate. Inputs too extreme for the grid to represent are refused with
+    `PricingError::OutsideModelRange` rather than giving NaN.
+  - **`implied_volatility`** solves for the volatility at which any `OptionModel` reproduces a
+    price, by Brent's method. When none exists it returns an `ImpliedVolatilityError` that says
+    why, checked before any search: `BelowIntrinsic` (below the no-arbitrage floor),
+    `AtIntrinsic` (at the floor, where no volatility is determined), `AboveUpperBound`,
+    `NoConvergence`, or an invalid price, input or setting. It never returns NaN or a made-up zero.
+  - **`mid_price`** turns a bid and ask into a midpoint, or a `QuoteError` for a quote with none:
+    no quote, one-sided, zero bid, crossed, or an invalid side.
+  - **`OptionInputs`** holds the contract and market inputs. Times are years of 365 days counted
+    to the second (`year_fraction`), and rates are continuously compounded. Greeks are per unit
+    of each input: vega per 1.0 of volatility, rho per 1.0 of rate, theta per year.
+    `OptionInputs`, `CashDividend` and `ImpliedVolatilityConfig` are `#[non_exhaustive]`, so
+    fields can be added later: build them with `new` and the `with_*` setters (the config from
+    `Default`).
+
+- **Earnings releases, from SEC EDGAR (past) and Alpha Vantage (coming and past), and a store
+  that answers them as of any instant** (`rustrade-data`, #879).
+  - **New `earnings` module** with one record for every provider: `EarningsRelease` carries the
+    issuer's symbol, the fiscal period's end, the release's date and `ReleaseTiming`
+    (`BeforeOpen`, `DuringSession`, `AfterClose`, `Unknown`), a `ReleaseStatus` (`Reported`,
+    `Confirmed`, `Projected`, `Postponed`, `Canceled`, `Unknown`), `known_at` and a
+    `ReleaseSource`. Both structs are `#[non_exhaustive]`, so fields can be added later: build
+    them with `EarningsRelease::new` and `ReleaseSource::new` (plus `with_record_id` and
+    `with_updated_at`). `EarningsRelease::key` identifies the release, so a later record of the
+    same release supersedes an earlier one.
+  - **An `EarningsKey` names the fiscal period by the month end nearest its last day**
+    (`earnings::nearest_month_end`). Providers disagree on that day: SEC gives the exact end, a
+    weekday for an issuer whose fiscal year has 52 or 53 weeks (a quarter ending Saturday 26
+    September), and Alpha Vantage rounds it to the month end (30 September). Both name the same
+    key; the record keeps the provider's date. A key's fields are read with `symbol()` and
+    `period()`, and `EarningsKey::new` normalises.
+  - **`known_at` is the earliest instant the record is known to have been public**, so a
+    backtest that keeps only records known at its clock uses only what had been made public by
+    then. It is not when a provider could return the record: a backtest replaying one provider as
+    a live feed applies that provider's delay itself.
+  - **New `EarningsStore`: the next and the previous release of a symbol as of an instant**,
+    from the records put in, whatever their provider. A query as of T uses only records known by
+    T (`known_at <= T`). Of one release's visible records, a `Reported` one stands over any other,
+    so a calendar's estimate known later does not hide a release; then the later `known_at`,
+    `observed_at` and `updated_at`, then the later insertion. A `Canceled` release is neither
+    next nor previous, and a `Postponed` one is next whatever its date. Any other release has
+    happened once its standing record is `Reported` or dated before T's date in the store's time
+    zone (`EarningsStore::new(zone)`, one zone per store); on its own date, with no `Reported`
+    record yet, it is still next. `current` gives a release's standing record and `observations`
+    all of its records. Every record is kept, so an earlier instant's answer stays the same.
+  - **New `exchange::sec_edgar` (feature `sec-edgar`):** `SecEdgarClient::earnings_releases`
+    reads a company's filing index and pairs each 10-Q or 10-K with the latest 8-K furnishing
+    Item 2.02 ("Results of Operations") filed between the period's end and the report. Taking
+    the latest skips other figures some issuers furnish under the same item first, such as
+    quarterly production numbers. Each release is dated, timed against the 09:30–16:00 New York
+    session, and stamped `known_at` from the acceptance time in its filing header.
+    `company_tickers` maps tickers to CIKs.
+  - **SEC requires a declared sender:** `SecEdgarClient::new` takes a User-Agent with a name and
+    a contact email, refuses one without both, and keeps it out of `Debug`. The client paces its
+    requests to 9 a second (SEC allows 10), shared by its clones.
+  - **Known limitations:** the newest period appears only once its 10-Q or 10-K is filed, which
+    can be weeks after the release. A release whose 8-K was filed late is dated late (Item 2.02
+    allows four business days), and its timing describes the 8-K's acceptance, which can come
+    hours after the release. A later Item 2.02 filing before the report, such as an updated
+    outlook, is taken as the release. Early closes are not known, so a release after one reads as
+    during the session. Foreign private issuers (20-F, 6-K filers) are refused with
+    `SecEdgarError::ForeignPrivateIssuer`. Some 8-Ks before 2012 lack their item list, so their
+    releases can be missing. EDGAR has no coming dates.
+  - SEC states that information on sec.gov may be copied and redistributed, citing SEC as the
+    source.
+  - **New `exchange::alpha_vantage` (feature `alpha-vantage`):** `AlphaVantageClient` reads Alpha
+    Vantage's earnings calendar (`earnings_calendar`, coming releases within three, six or twelve
+    months, for one company or all) and its earnings history (`earnings_history`, one company's
+    past quarterly releases). **Alpha Vantage's data is for personal, non-commercial use only:**
+    use by or for a firm, or giving others access, needs a commercial licence. See
+    <https://www.alphavantage.co/terms_of_service/>.
+    - Calendar records are `ReleaseStatus::Unknown`, since the calendar does not say whether a
+      date is announced or estimated, and are known when fetched. The calendar lists only dates
+      Alpha Vantage has, so a company without one is missing.
+    - Past releases are `Reported` and known by their session bound: 09:30 New York on the
+      release date for a release before the open, else 00:00 New York the next day. A release
+      whose bound has not passed when fetched is `Unknown`, known when fetched.
+    - Alpha Vantage answers a refused request (its request rate, its daily allowance, a
+      premium-only call) with HTTP 200 and a notice; on the CSV calendar the notice arrives cut
+      into the columns. Both read as `AlphaVantageError::Refused`. An unknown symbol's empty
+      history is `NotFound`.
+    - The client paces its requests to 50 a minute (a free key allows one a second and 25 a day;
+      `with_requests_per_minute` for a premium plan), keeps the API key out of `Debug`, and
+      removes it from every error.
+
+- **Cash dividends known as of any instant, and stock splits, from Alpha Vantage**
+  (`rustrade-data`, #1036).
+  - **New `dividends` module** with one record for every provider: `Dividend` carries the
+    symbol, the ex-date, the amount per share as paid (`Decimal`, not adjusted for later splits),
+    the declaration, record and payment dates where given, `known_at` and a `DividendProvenance`
+    (`DividendProvider`, `record_id`, `observed_at`). Both structs are `#[non_exhaustive]`: build
+    them with `new` and the `with_*` setters. A dividend is identified by its symbol and ex-date.
+  - **New `DividendStore`: the next and the previous dividend of a symbol as of an instant, and
+    every one known by then** (`known(symbol, as_of, ex_dates)`, the question an option pricer
+    asks for the ex-dates up to an expiry). A query as of T uses only records known by T. Of one
+    dividend's records the later `known_at` stands, then the later `observed_at`, then the later
+    insertion. A dividend has gone ex from the start of its ex-date in the store's time zone.
+    `current` gives a dividend's standing record and `observations` all of its records. The store
+    does not project undeclared dividends or restate amounts for splits.
+  - **`AlphaVantageClient::dividends`** reads a company's past and declared coming dividends. Each
+    is known at the end of its declaration date (00:00 New York the next day), or, with no
+    declaration date (most dividends before 2016), from the start of its ex-date, so a backtest
+    does not see it coming; never later than it was fetched. Rows with an amount of zero, which
+    Alpha Vantage lists with full dates, are skipped and logged at DEBUG.
+  - **`AlphaVantageClient` implements `StockSplitSource`**, one request per symbol, the filter's
+    dates applied to each split's `effective_date`. Alpha Vantage rounds the factor to four
+    decimals, so a ratio of whole numbers with a denominator up to 100 within half a unit of its
+    last decimal is taken as the split (a one-for-three reverse split's `0.3333` is exactly 1/3).
+    A filter with no symbol is refused with `InvalidInput`; a symbol named twice is fetched once.
+  - **Known limitations:** Alpha Vantage answers an unknown symbol like one with no dividends or
+    splits, with an empty list. It gives no currency and does not mark a dividend as regular or
+    special. Splits carry no declaration date. Two dividends on one ex-date are one dividend in
+    the store, a withdrawn dividend stays, and a corrected amount counts from the original
+    record's `known_at`.
+  - **Alpha Vantage's data is for personal, non-commercial use only:** use by or for a firm, or
+    giving others access, needs a commercial licence. See
+    <https://www.alphavantage.co/terms_of_service/>. A free key's 25 requests a day cover
+    dividends and splits for about 12 companies.
+
+- **Cancel an order's unfilled remainder after a set time** (`rustrade-execution`, `rustrade`,
+  #919).
+  - **New `RequestOpen::cancel_after: Option<Duration>`**, set with `with_cancel_after`. It is an
+    instruction to the driver and the engine, not to the venue, so it composes with any time in
+    force: send a day limit with a short `cancel_after` where a venue takes no immediate-or-cancel
+    order. A client that sends the request directly ignores it.
+  - **The driver times it from when it sends the open**, so the time includes the request's
+    latency: `ExecutionManager` on tokio's monotonic clock, `SimRunner` and `SimStepper` on
+    simulated time. When it runs out, the driver sends a new
+    `AccountEventKind::OrderDeadline(OrderDeadline)` on the account stream. It is not evidence
+    that the account link is up. The deadline is dropped if the open is refused, filled or
+    cancelled at once, and when the manager drains.
+  - **The engine sends an ordinary cancel** and reports it as a new
+    `EngineOutput::OrderDeadline(OrderDeadlineOutput)`: `Cancel`, `AwaitingAck`,
+    `AlreadyCancelling`, `NotTracked` or `Draining`. It does so whatever the trading state, but
+    sends nothing during a drain, when the driver accepts no more requests. An open the venue
+    has not acknowledged yet is cancelled once it is acknowledged. An order being amended is
+    cancelled by the id the venue last gave it. An order already being cancelled is left to that
+    cancel, so a deadline sends at most one. A cancel refused because the order filled first is
+    an ordinary refused cancel.
+  - **In a simulation,** a deadline at an instant follows every account event at that instant
+    and precedes its market data. One shorter than the trip to the venue is delivered when the
+    open arrives. None is delivered after the last source event.
+  - **Known limitations:** a deadline lives in the driver's memory, so a restart loses it and an
+    order first seen in a snapshot has none (use `TimeInForce::GoodTillDate` for a bound the
+    venue enforces). An amend does not restart the timer.
+  - New `OrderState::has_ended`: filled, cancelled, expired or refused, but not an open whose
+    outcome is unknown.
+
+- **Amend in place: change a working order's price, total quantity or trigger price without
+  cancelling it** (`rustrade-execution`, `rustrade`, #892). Where the venue allows it, the order
+  keeps its identity, and often its place in the queue, instead of being replaced.
+  - **The request:** an `OrderAmend` names the order by its key and carries an `AmendPatch` (new
+    in `rustrade_execution::order::amend`), built from `AmendPatch::default()` and its `with_*`
+    methods. `quantity` is the new total, filled part included, and must stay above the quantity
+    filled. The engine builds the `RequestAmend` the client receives from the order it tracks:
+    the venue id, the order as it stands (`AmendTarget`) and the quantity filled.
+    `AmendTarget::reduce_only` is `None` when the engine did not send the order, such as one
+    adopted from the venue's listing of open orders. A client that sends the whole order again
+    reads it with `AmendTarget::known_reduce_only`, which refuses the amend
+    (`AmendRefusal::ReduceOnlyUnknown`) rather than guess the flag.
+  - **What a client can amend:** `ExecutionClient::amend_support` returns an `AmendSupport`: per
+    field, `AmendAllowed::{Unsupported, Any, DecreaseOnly}`, plus whether several fields can
+    change at once, whether the order keeps its venue id, and the queue priority after an amend
+    (`AmendPriority`). The `ExecutionManager` refuses an amend the client does not permit without
+    sending it. `ExecutionClient::amend_order` sends the amend. Both are default methods
+    (`AmendSupport::NONE`, and a refusal), so existing clients are unaffected and refuse every
+    amend. A wrapping client must forward both or neither.
+  - **The answer:** `AccountEventKind::OrderAmended`, once per amend. `Ok(Amended)` is the order
+    as the venue amended it, with `previous_id` set when the venue now addresses it by another id.
+    A refusal is the new `OrderError::AmendRefused(AmendRefusal)`, and leaves the order unchanged.
+  - **A lost answer** (a connectivity error or a timeout) is resolved by looking the order up, as
+    for an open or a cancel. The new values listed mean the amend was made. The old values listed
+    are not conclusive, since the venue may not have caught up: the manager keeps looking, and
+    when it runs out of attempts answers `AmendRefusal::NotApplied`.
+  - **Engine state:** while an amend is in flight the order is
+    `ActiveOrderState::AmendInFlight`. It keeps working at its old values: fills advance it, and
+    the amend's values are taken only from its answer. One request at a time per order: an amend
+    of an order with an open, cancel or amend in flight is refused (`AmendRefusal::RequestInFlight`).
+    A cancel of such an order is still sent, including by `Command::CancelOrders` and at contract
+    expiry. While an amend raising the quantity is in flight, a fill beyond the old total retires
+    the order only once it reaches the new total. An `Ok(Amended)` is applied only to the amend it
+    answers: one for an order with no amend in flight, or naming another venue order, is ignored.
+  - **From a strategy:** `AlgoStrategy::generate_amends` and `RiskManager::check_amends`, both
+    with defaults, so existing implementations are unaffected. The default check approves an
+    amend that only lowers the quantity. It passes any other amend through `RiskManager::check`
+    as the open the amended order would leave resting, and refuses it if `check` refuses or
+    adjusts that open. An order whose reduce-only flag is not known is checked as one that may
+    add exposure. The amends appear in `GenerateAlgoOrdersOutput::amends`.
+  - **From a command:** `Command::SendAmendRequests`, reported in `ActionOutput::Amends`. Like the
+    other commands, it skips the risk manager.
+  - **The engine** refuses an amend unsent, as `RecoverableEngineError::AmendRefused`, when it
+    does not track the order, when the amend changes nothing, raises a quantity to or below the
+    quantity filled, or names a field the order's kind does not have, or when the order has a
+    request in flight. Amends are sent after every other request in the same batch, so an amend
+    of an order that a cancel in that batch has claimed is refused.
+  - **Venues:** the simulated venue amends, as below. Every live client in the library still
+    declares `AmendSupport::NONE`, so an amend is answered as refused there, never silently
+    dropped.
+- **The simulated venue amends a resting limit order in place** (`rustrade-execution`,
+  `rustrade`, #892). This covers `MockExecution`, the paper venue and the backtest runner. **By
+  default it now amends, where it refused before.**
+  - **What it amends:** price and total quantity, alone or together. It has no conditional orders,
+    so it never amends a trigger price.
+  - **Queue priority:** the order keeps its place only when its quantity is lowered and its price
+    is left alone. Any other amend moves it behind every order at its new price. `amend_support`
+    declares `AmendPriority::KeptOnQuantityDecrease`.
+  - **Reported:** every amend stamps the order's `Open::time_exchange` with the amend's time,
+    whether or not it keeps its place, and the account stream reports the amended order's
+    `OrderSnapshot` after the balances it restated, before the answer. On a venue configured with
+    `reassign_id`, that snapshot names the new id.
+  - **Cost:** the order's hold is released and the amended order costed afresh against the
+    venue's current market, as one change.
+    - A new price that crosses the market trades as a taker, up to the size the market has. The
+      rest stays on the book at the new price, under the same id. The fill is reported under the
+      order's id from before the amend.
+    - An amend the account cannot afford is refused with `ApiError::BalanceInsufficient` (or a
+      borrow limit), and changes nothing.
+    - A margin order keeps its loan and borrows only for what the amend adds. It repays what it no
+      longer needs only where the venue repays on a cancel.
+    - The interest on a new borrow waits for a trade only while the order has traded nothing.
+  - **Refused, changing nothing:**
+    - a post-only order whose new price would cross the market: the new
+      `AmendRefusal::WouldTakeLiquidity`;
+    - with `AmendRefusal::Venue`: an order held for a later bar or a fresh market, an order seeded
+      through `initial_state`, an option order, and, on a market that is stale under
+      `StaleMarketPolicy::Wait`, an amend that reprices the order or would trade (a quantity-only
+      amend of an order the market does not reach is made);
+    - an amend raising a CFD sell, or repricing it through the market, that the configured
+      shortability does not allow, measured with the order's own old quantity left out.
+    - The venue checks an amend against the order as it holds it, not the order its sender
+      tracked.
+    - An amend of an order the venue no longer holds gets the answer a cancel would get, such as
+      `ApiError::OrderAlreadyFullyFilled`, or `OrderAlreadyExpired` once its deadline has passed.
+  - **Configured by the new `MockExecutionConfig::amend`**, an `AmendConfig`:
+    - what may change (`price`, `quantity`, as `AmendAllowed`), and whether both at once
+      (`multi_field`);
+    - whether an amended order gets a new venue order id (`reassign_id`), so a test can exercise
+      `Amended::previous_id`.
+    - The default, `AmendConfig::FULL`, amends both fields and keeps the id. `AmendConfig::NONE`
+      restores the old behaviour.
+    - `AmendConfig::support` gives the `AmendSupport` that `MockExecution` declares. The
+      `rustrade` execution builders take it from the venue's config. A client built by hand
+      must pass the same.
+- **A typed refusal for a time in force that is not taken, and the simulated venue refuses what
+  its live venue refuses** (`rustrade-execution`, #902).
+  - **New `OrderError::UnsupportedTimeInForce { time_in_force, reason }`:** the order was refused
+    without being sent, because its time in force is not taken for it. Non-transient. Built with
+    `OrderError::unsupported_time_in_force`.
+  - **`AlpacaClient` refuses an options order whose time in force Alpaca does not take**, before
+    sending it. Alpaca takes an options order only as `day` (`GoodUntilEndOfDay`) or `gtc`
+    (`GoodUntilCancelled` without post-only), and rejects any other with HTTP 422. The set is
+    `AlpacaClient::OPTION_TIME_IN_FORCE`. Equity orders map as before.
+  - **`AlpacaClient` refuses a crypto order whose time in force Alpaca does not take**, before
+    sending it. Alpaca takes a crypto order (a `BASE/QUOTE` symbol) only as `gtc` (without
+    post-only) or `ioc`, and rejects `day`, `fok`, `opg` and `cls`. The set is
+    `AlpacaClient::CRYPTO_TIME_IN_FORCE`. A simulated venue standing in for Alpaca crypto alone
+    can take it as its `Spot` rule. One that also trades equities cannot, because both are `Spot`.
+  - **New `MockExecutionConfig::time_in_force: TimeInForceRules`:** which time in force the
+    simulated venue takes for each kind of instrument, so a backtest refuses what the live venue
+    refuses. `TimeInForceRules::with_accepted` with `InstrumentKindDiscriminant::Option` and
+    `AlpacaClient::OPTION_TIME_IN_FORCE` refuses an options IOC as Alpaca does. A rule only
+    narrows what the venue models. A config without it has no rules.
+  - **New `TimeInForceKind` and `TimeInForce::kind`:** the payload-free spelling of a time in
+    force, with post-only as its own kind.
+
+- **The simulated venue takes a day limit order, expiring it when the session closes**
+  (`rustrade-execution`, `rustrade-instrument`, `rustrade`, #905).
+  - **New `MockExecutionConfig::session_close: Option<SessionCalendarConfig>`**, opt-in. Its one
+    variant, `SessionCalendarConfig::Daily(DailyClose)`, is a close time in an IANA time zone,
+    every weekday except the holidays and early closes it is given. Without it, a
+    `GoodUntilEndOfDay` limit order is still refused.
+  - **With it, the venue accepts a day limit order and expires it at the first instant after the
+    next session close.** The deadline is fixed when the order is accepted. An amend does not move
+    it, a snapshot keeps it, and it is kept while the order is held for a fresh market. Something
+    trading at the close itself can still fill the order. An order sent after the close, on a
+    weekend, or before the open expires at the next close. The order keeps reporting
+    `GoodUntilEndOfDay`, and a cancel after expiry is answered `OrderAlreadyExpired`. A marketable
+    day limit that fills in part rests its remainder.
+  - **A close per class of instrument:** `MockExecutionConfig::session_close_overrides`
+    (`SessionCloseOverrides`, keyed like `FeeModelOverrides`: by name, by kind and underlying, or
+    by kind) gives the instruments an entry matches their own close, such as 16:15 for index
+    options on a venue closing at 16:00. Such an instrument takes a day order without
+    `session_close`, keeps its close when a calendar is attached, and the venue warns of an entry
+    no instrument matches.
+  - **Known limitations:** holidays and early closes only as listed (none are built in); no open
+    time, so an order sent after the close can fill on after-hours data.
+  - **New `rustrade_instrument::calendar`:** the `SessionCalendar` trait (`next_close_after`,
+    strictly after; `session_close_on`, the close of the session on an instant's own local date
+    or `None` on a day without one; UTC in and out; `closes_early_on`, whether that date's
+    session closes early; and `zone`, the time zone it dates sessions in, for a rule set by local
+    date), `CalendarError`, `DailyClose`,
+    `instant_at_local` (local time to UTC, with the daylight-saving rule `DailyAccrual` already
+    used), and a re-export of `chrono_tz::Tz`.
+  - **Holidays and early closes:** `SessionDates` lists a market's holidays and early-close days
+    by local date, once for every class of instrument trading there; `SessionDates::new` and
+    deserialising refuse a weekend date and a date in both lists (`SessionDatesError`).
+    `DailyClose::with_dates(dates, early_close)` gives a close rule those dates and its own
+    early-close time (16:00 options close early at 13:00, 16:15 ones at 13:15), refusing
+    early-close days with no early-close time and an early close not before the regular close
+    (`DailyCloseError`). Serialised, a `DailyClose` adds `early_close`, `holidays` and
+    `early_closes` to `close` and `zone`, each left out when empty, and refuses an unknown field.
+  - **A calendar of your own:** `SimulatedVenue::with_session_calendar` and
+    `SimVenueOptions::session_calendar` override the configured close. A day order seeded in
+    `initial_state` expires at the close after the instant the live venue accepted it, placed
+    by the options' calendar when one is given. `with_session_calendar` returns a
+    `VenueConfigError`: `SessionCalendar` for a seeded day order the calendar cannot place, or
+    `ExpiryRule` for an expiry sell-out or expiry-day cutoff it cannot place.
+  - **New `VenueRestoreError::SessionCalendar`:** a restored snapshot holds a seeded day order whose
+    close the configured calendar cannot place.
+
+- **Fees tiered by premium and by order size, and fee models per instrument**
+  (`rustrade-execution`, `rustrade`, #908).
+  - **New `FeeBasis::PerContractByPrice(PriceBands)`:** a per-contract charge whose rate depends on
+    the fill's price, such as an index option's exchange fee tiered by premium. `PriceBands` is a
+    list of `PriceBand { from, per_contract }`, each charging from its price (inclusive) until the
+    next band's. `PriceBands::new` and deserialising refuse an empty list, a first band that does
+    not start at zero, and prices that do not strictly increase (`PriceBandsError`). A price below
+    zero pays the first band.
+  - **New `FeeComponent::from_order_quantity(min)`:** charges a component only on fills of orders
+    of at least `min` contracts in all, counted on the order's whole quantity, not the fill's. A
+    negative threshold is refused (`FeeModelError::NegativeOrderQuantity`).
+  - **New `FeeInput::order_quantity`**, set with `with_order_quantity`. `None` means the order's
+    size is unknown, and a threshold component is then charged, which overstates rather than
+    understates the fee. The simulated venue always sets it. The engine's `InstrumentState`
+    reads it from the order it tracks, and leaves it unknown for a fill of an order it does not
+    track, or no longer tracks because the order's terminal update arrived first.
+  - **New `FeeModelOverrides` and `MockExecutionConfig::fee_model_overrides`**, set with
+    `with_fee_model_overrides`: fee models in place of `fee_model`, by the instrument's exact name,
+    by its kind and underlying, or by its kind, in that order of precedence. `resolve` picks one
+    for an instrument. A key by kind and underlying separates the options on an underlying from
+    the underlying itself; two option families on one underlying need keys by name. Serialised,
+    the entries by kind and underlying are a list, each naming its model `value`, and a repeated
+    entry or an unknown key is refused (`FeeModelOverridesError`). When it is built, the simulated
+    venue logs a warning for each entry by name, or by kind and underlying, that none of its
+    instruments matches.
+  - **`FeeModelOverrides` is `InstrumentOverrides<FeeModelConfig>`** (`rustrade-instrument`): the
+    keys, the order of precedence, the serialised form and the check for entries no instrument
+    matches (`unmatched`, returning `UnmatchedOverride`s) are generic over the value, so other
+    per-instrument settings can be keyed the same way. `FeeModelOverridesError` is
+    `InstrumentOverridesError`.
+  - The `CompositeFeeModel` rustdoc has an index option example of both new rules.
+  - The `CompositeFeeModel` rustdoc also has IBKR's US option commissions at one volume tier, with
+    their premium bands, minimum per order and pass-through clearing and regulatory fees, and says
+    what a fee model cannot express: monthly volume tiers, and exchange and regulatory fees that
+    depend on where an order executes (#878).
+
+- **A fee schedule that changes over time** (`rustrade-execution`, `rustrade`, #912).
+  - **New `FeeModelConfig::Dated(DatedFeeModel)`:** an initial model, then a list of `FeeChange`s,
+    each a whole model in effect from its `from` time. A fill is charged by the model in effect at
+    its time: the last change at or before it, else the initial model. A backtest spanning a fee
+    revision then charges each fill the fees of its day rather than today's.
+  - **`DatedFeeModel::new` refuses** changes whose times are not strictly increasing
+    (`FeeModelError::ChangesNotIncreasing`) and a dated model inside another
+    (`FeeModelError::NestedDated`). Deserialising validates the same way. An empty list of changes
+    charges as the initial model.
+  - **The simulated venue and the engine price a fill at its exchange time.** A resting order
+    holds the fee in effect when it rested. If its fill costs differently because the schedule
+    changed in between, the venue costs the fill afresh, and cancels the order if the account can
+    no longer afford it.
+
+- **A composable fee model** (`rustrade-execution`, `rustrade`, #907).
+  - **New `FeeModelConfig::Composite(CompositeFeeModel)`:** a list of `FeeComponent`s whose
+    charges add. A component charges a `FeeBasis`: per contract, per underlying unit, a share of
+    notional, or once per order. It can be limited to one `Side` and to one `Liquidity`, and
+    bounded by a minimum and a maximum per order. This expresses a $0 commission with regulatory
+    pass-through fees (the `CompositeFeeModel` rustdoc has Alpaca's US option fees as an
+    example), a commission with a minimum per order, or a ticket charge per order.
+  - **Bounds and per-order charges are charged by difference** on what the order has filled in
+    total. An order pays the same however it is split into fills, and a rested remainder holds
+    exactly what its fills are charged. The fee is not rounded; a venue that rounds each fee type
+    up to the cent charges up to a cent more per fee type per rounding.
+  - **A fee model per instrument kind**, in place of `fee_model`, for a venue whose options and
+    shares pay different fees: see `MockExecutionConfig::fee_model_overrides` (#908).
+  - **The engine's `InstrumentState::fee_model`** reads what a fill's order had filled before it
+    from `Trade::order_filled_quantity`. A fill that does not report it is priced as its order's
+    first, so a per-order charge is charged on each such fill.
+  - **The spot margin liquidation** sizes its forced trade by searching on the settlement under a
+    fee model that is not linear in quantity, instead of scaling one unit's price. Without this,
+    a per-order charge would have bought back more or less than the debt.
+
+- **The simulated venue sells out a long option the account cannot afford to exercise**
+  (`rustrade-execution`, #917).
+  - **New `MockExecutionConfig::expiry_sell_out: Option<ExpirySellOut>`**, opt-in. At the instant
+    its anchor places for each physically settled option, a long in the money that the account
+    cannot afford to exercise is sold, as a broker sells out an account short of buying power
+    (Alpaca sells in the last hour before the expiry day's close). A call's exercise needs the strike's cash:
+    free quote, plus on a spot margin venue what it would lend for a buy. A put's needs free shares,
+    which excludes shares securing a short call, and balances reserved for working orders, the
+    option's own included, are not free. Longs checked at one instant share what the account has,
+    in name order: each spends on what goes on to expiry, the contracts kept and any its sale left
+    unsold.
+  - **`ExpiryAnchor`** (`#[non_exhaustive]`), set by `ExpirySellOut::new(anchor)` and read by
+    `anchor()`: `BeforeClose(Duration)` checks that long before the session close on the expiry's
+    date in the option's own calendar (its `session_close_overrides` entry, else the venue's
+    `session_close` or `with_session_calendar`); `BeforeExpiry(Duration)` checks that long before
+    the expiry instant, for a venue trading around the clock. Serialised externally tagged in
+    snake case, as `"anchor": {"before_close": {"secs": 3600, "nanos": 0}}`.
+    `ExpiryAnchor::instant` places it, or says why not (`ExpiryAnchorError`).
+  - **`BeforeClose` refusals:** building the venue (`VenueConfigError::ExpiryRule`), restoring
+    it (`VenueRestoreError::ExpiryRule`) or attaching a calendar refuses an option whose expiry
+    falls on a date with no session, whose expiry day closes after its expiry (stamp the expiry at
+    or after the close; a close equal to it is accepted), or whose calendar cannot answer; the
+    error is an `ExpiryRuleUnplaceable` naming the rule (`ExpiryRule::SellOut`) and the option.
+    An option with no calendar at all is built, so that `with_session_calendar` can supply one,
+    and the venue panics when its clock first moves (`advance_time`, `apply_market`) or on
+    `next_deadline` if none has. An expiry stamped at midnight UTC falls on the previous New York
+    date, so it is anchored to that day's close, as the venue also settles it that evening.
+  - **`SellOutAffordability`:** `PerPosition`, the default, sells the whole position unless all of
+    it is affordable. `PerContract` keeps the contracts the account can exercise and sells the rest.
+  - **The sale** cancels the orders working on the option, then sells as a market sell fills
+    (fill model, slippage, depth, taker sell-side fee), at a price cut by an optional haircut in
+    `[0, 1)`. It is reported as a `TradeOrigin::Liquidation` trade with no client order id, and
+    `next_deadline` includes each check. What is not sold, because it is affordable or out of the
+    money, or because nothing prices the sale or the underlying, goes on to expiry under
+    `long_option_expiry`. Cash-settled options are never sold.
+  - **Known limitations:** one check at the instant set, against the market held then; one anchor
+    for every option, so classes sold out at different offsets before their closes cannot be
+    modelled; one exercise's proceeds do not fund another. Orders between the check and expiry
+    are refused only under the expiry-day cutoff (below).
+  - `TradeOrigin::Liquidation`'s rustdoc now also covers this sale.
+
+- **The simulated venue refuses orders that open a position in an option about to expire**
+  (`rustrade-execution`).
+  - **New `MockExecutionConfig::expiry_day_cutoff: Option<ExpiryDayCutoff>`**, opt-in, set with
+    `with_expiry_day_cutoff`. From the instant `ExpiryDayCutoff::new(anchor)` places for an option
+    until its expiry, the venue refuses an order on it of which any part would open or increase a
+    position, as a broker stops taking new exposure in an option on its expiry day. Every option
+    is covered, cash-settled too. Serialised as `{"anchor": {"before_close": {...}}}`.
+  - **What counts as closing:** an order is measured against the position as it would stand once
+    every order already working on its side filled, in acceptance order, so working orders that
+    together close the whole position leave nothing for a new one to close. An order that would
+    close the position and open the other side is refused whole. The venue amends no option
+    order, so the cutoff cannot be passed by amending a closing order upwards.
+  - **New `ApiError::OpenRefused(OpenRefusal)`**, with `OpenRefusal::ExpiryDayCutoff { cutoff }`
+    (`#[non_exhaustive]`): an order refused because it would open a position while only closing
+    orders are taken. The simulated venue reports it; live clients report such a refusal as
+    `OrderRejected` until their venue's wording is confirmed.
+  - **Placement** follows the expiry sell-out's: `BeforeClose` anchors to the option's own session
+    close, refusals at build, restore or `with_session_calendar` are a
+    `VenueConfigError::ExpiryRule` / `VenueRestoreError::ExpiryRule` naming
+    `ExpiryRule::DayCutoff`, and an option with no calendar at all panics when the clock first
+    moves, or on any order on it before its expiry, closing ones included.
+  - **Known limitations:** orders accepted before the cutoff keep working and may fill until
+    expiry (or until a sell-out check cancels them); one anchor for every option, so classes cut
+    off at different offsets, or at one time of day whatever their close, cannot be modelled.
+
+- **The simulated venue refuses orders that break an instrument's order rules**
+  (`rustrade-execution`, #1023).
+  - **New `MockExecutionConfig::order_rules: BTreeMap<InstrumentNameExchange, OrderRules>`**,
+    opt-in and empty by default, set with `with_order_rules(instrument, rules)` or
+    `with_order_rules_from(map)`, which takes the map a live client's `load_rules` returns or one
+    built by hand. An instrument with no entry is not checked. Rules are never derived from an
+    instrument's spec. `SimulatedVenue::order_rules(instrument)` reads them back.
+  - **What is refused, never rounded,** with the error a live client loading the same rules
+    returns (`OrderError::InvalidPrecision` / `OrderError::OutOfBounds`): on arrival, everything
+    `OrderRules::check` checks, and a market order's notional at the price the venue's fill model
+    gives before slippage, times the quantity asked for; an amend, a client's or
+    `modify_externally`'s, on the whole order as amended, except an external amend to no more
+    than has filled, which ends the order. No exemption for a closing order.
+  - **A held market order** (`MarketOrderTiming::NextBar`, or `StaleMarketPolicy::Wait` on a stale
+    market) has its notional checked at release, at the release price. One that breaks the rule
+    releases its hold and ends as `InactiveOrderState::OpenFailed` with the same
+    `OrderError::OutOfBounds`, which an order-state lookup reports too.
+  - **New `OrderRules::check_market_notional(reference_price, quantity)`**, the market-notional
+    check for any caller holding a price it trusts, returning the same typed `OutOfBounds`.
+    `ValueRule` and `OrderRules` now derive `PartialOrd` and `Ord`.
+  - **Building or restoring the venue refuses** rules for an instrument it does not trade, and a
+    rule whose minimum is above its maximum: new `VenueConfigError::OrderRules` /
+    `VenueRestoreError::OrderRules` carrying `InvalidOrderRules` (`UnknownInstrument`,
+    `MinAboveMax` naming an `OrderRulesField`).
+  - **Known limitations:** rules are fixed for the venue's life (a live client reloads them); the
+    market notional is measured at the venue's own unslipped price, not the live venue's reference
+    price; filters `OrderRules` has no field for are not enforced; a split does not restate the
+    rules; orders seeded through `initial_state` are not checked.
+
+- **`AlpacaClient::fetch_options_late_close_underlyings`** (`rustrade-execution`, `alpaca`
+  feature, #1017): the symbols of the underlyings whose options close at 16:15 ET instead of
+  16:00 ET (13:15 instead of 13:00 on an early close), sorted, read from the assets Alpaca marks
+  `options_late_close` with one `GET /v2/assets` request, inactive ones included. Use it to give
+  those underlyings' options their own close in a simulated venue's `session_close_overrides`,
+  from which its expiry-day cutoff and sell-out are measured; the rustdoc has an example. Key
+  only the underlyings your instruments use, as the venue warns of each entry no instrument
+  matches. Known limitation: the list is as of the request, and Alpaca gives no date on which an
+  underlying joined or left it.
+
+- **The engine tracks an order on the terms the venue states for it, and reports a change**
+  (`rustrade`). An order changed at the venue other than by the engine's own amend (in the
+  venue's interface, by another API client, or by the venue) was tracked on its old terms: its
+  remaining quantity was counted against the wrong total, an order resized to what filled was not
+  retired, and the next amend was built from stale values.
+  - **What is adopted**, and only where the report's `ReportedTerms` say the venue stated it: the
+    total quantity; the limit price of a kind with a fixed one; the trigger of a stop or
+    take-profit, within the same kind; and the venue's kind or time in force for an order tracked
+    with the stand-in `OrderKind::ConditionalUnresolved` (of the same family, bringing its limit
+    price with it) or `TimeInForce::Unreported`. A trailing order's moving stop, or a restated
+    activation price, is no change.
+  - **What is not:** a change of kind or time in force, of a trailing order's offsets, or a limit
+    price reported gone. The engine keeps its terms and reports the difference.
+  - **When:** from the venue's first report of an order whose open is in flight, and from any
+    later report that reports no less filled than the state held, each stated term only when
+    the report is stamped no earlier than the venue last stated that term
+    (`TrackedOrder::terms_times`: per term, the latest report stating it, or the venue's answer to
+    an amend setting it). Terms are ordered by their own time, not by the order's state, so a
+    report stating no terms (a listing or a placement answer on another path, stamped a little
+    later) cannot hide a change, nor can one stating only some terms hide a change to the others;
+    a report whose state does not
+    supersede the one held changes only the terms, and retires the order if they leave nothing to
+    fill. Behind a cancel in flight the order is not retired, since the cancel's answer ends it (a
+    refused cancel retires an order the adopted terms left nothing to fill). Nothing is adopted
+    while an amend is in flight: the amend's answer settles the terms.
+  - **New outputs:** `EngineOutput::OrderTermsChanged` (`key`, `from`, `to`) for terms adopted,
+    and `EngineOutput::OrderTermsDiverged` (`key`, `tracked`, `reported`, `terms`,
+    `amend_in_flight`) for terms not adopted, including terms matching neither side of an amend in
+    flight. Both are emitted for an order snapshot and for an account snapshot, ahead of that
+    event's other outputs. A divergence that persists is reported again with each report stating
+    the term. Their types, `OrderTerms`, `OrderTermsChanged` and `OrderTermsDiverged`, are in
+    `engine::state::order::terms`. `OrderReportsApplied` (what one or more reports did: the
+    changes and divergences, and the untracked orders adopted or refused) is in
+    `engine::state::order::applied`.
+  - **New `ReportedTerms::union` and `ReportedTerms::is_none`** (`rustrade-execution`).
+  - **New `ReportedTerms::from_venue_read` and `ReportedTerms::from_read`**
+    (`rustrade-execution`), the terms a report states when it read an order's terms from the
+    venue: every one, less a zero or missing limit price on a kind that has one and a zero
+    quantity. `from_venue_read` states them on the venue's time and none on this host's;
+    `from_read` states them whatever the time, for a producer that meets the ordering obligation
+    below. A producer, a client written outside this crate included, builds its flags with them.
+    `OrderReport`'s producer obligations say when a report may state terms: when its timestamp
+    is the venue's time for them, or when every report of the order stating terms comes off one
+    channel in the venue's order, stamped on receipt with a time that never goes back.
+  - **New `OrderKind::has_limit_price`** (`rustrade-execution`): whether orders of the kind carry
+    a limit price in `Order::price`. A `TrailingStopLimit` carries none, since its limit follows
+    from its stop.
+  - **New `AmendTarget::known_time_in_force`** (`rustrade-execution`), refusing with
+    `AmendRefusal::TimeInForceUnknown` for an order whose time in force the venue never stated, for
+    a client that must send the whole order again to amend it.
+
+- **The engine reports each order it begins tracking from a venue's report** (`rustrade`). An
+  order the venue reports working that the engine has no request for (placed by hand, by another
+  API client on the account, or by an earlier run and listed again after a restart or reconnect)
+  is tracked, as before, and now also reported as `EngineOutput::OrderAdopted`, carrying the
+  order as tracked and the terms its report stated (`reported`). Whether to cancel it, hand it to
+  a strategy or leave it is the consumer's decision. A report of such an order whose quantity is
+  zero or negative is not tracked, and is reported as `EngineOutput::OrderNotAdopted`, carrying
+  the order as reported and an `OrderNotAdoptedReason` (`QuantityNotPositive`). The refusal is not
+  remembered, so it is emitted again for every such report of the order. Both are emitted
+  for an order snapshot and for an account snapshot, after that event's `OrderTermsDiverged`
+  outputs. The types are in `engine::state::order::applied`.
+
+- **The engine follows an order a venue replaces** (`rustrade`, `rustrade-execution`). Some venues
+  carry out a change to a working order by replacing it, under a new venue order id, a new client
+  order id, or both. A report can now say so: `OrderReport` gains `replaces`, an optional
+  `Replaces { id, cid }` naming the venue order id, and the client order id when it changed, of
+  the order replaced (`OrderReport::with_replaces`, `Replaces::new`, `Replaces::with_cid`).
+  `OrderReport`'s rustdoc gives the producer's obligations: link only on the venue's own word and
+  on a report naming the replacement's venue order id, report the replacement in totals (fills of
+  the order replaced included), and send the old order's end after the replacement. A report linked to an order the engine tracks keeps it one
+  order:
+  - **A new venue order id** under the same client order id is followed when the link names the
+    id held.
+  - **A new client order id**: the order moves to it, found by the client order id the link names
+    or else by its venue order id, keeping its strategy, fills and terms, with no cancel reported.
+    A cancel or amend in flight under the old id is dropped, and its answer is ignored. The
+    order's position routing and reduce-only record move with it (`ReduceOnlyBook::rekey`).
+  - **Late reports of the order replaced**, naming a venue order id it was replaced from, are
+    ignored, working or ended, so the cancel of the old order a venue reports alongside its
+    replacement no longer ends the order. A late fill on such an id still counts towards the order
+    and routes to its position, also after the order retires. `TrackedOrder::superseded_ids` holds
+    the last `MAX_SUPERSEDED_IDS` (16) of them; serialised beside the order once any is set.
+  - Each replace followed is reported as `EngineOutput::OrderReplaced` (`OrderReplaced { key, id,
+    replaced }`, in `engine::state::order::applied`, and `OrderReportsApplied::replaced`), before
+    any other output of the event. The engine's own amend answered under a new venue order id
+    records the old id in the same way, without that output.
+
+  A link is ignored on a report naming no venue order id, and on a report under a client order id
+  already retired, such as a replay of a replace already followed. An unlinked report naming a
+  different venue order id is still refused. The live clients do not link replaces yet.
+
+- **The simulated venue links a reassigned order to the id it replaces, and can restart it**
+  (`rustrade-execution`). With `AmendConfig::reassign_id`, the account stream's report of the
+  amended order now carries `replaces`. The new `AmendConfig::filled_restarts` (with
+  `with_filled_restarts`; off in `FULL` and `NONE`) models a venue that replaces the order with a
+  new one: the order under the old id is then reported cancelled, with what filled under it, after
+  the report of the amended order, which stays in totals.
+
+- **A test hook to change a resting order on the simulated venue from outside any client**
+  (`rustrade-execution`). `SimulatedVenue::modify_externally(cid, change)` amends the order as a
+  change made in the venue's own interface would, and reports it only on the account stream, for a
+  test of how a consumer learns of an order changed without it. `change` is an `ExternalChange`
+  (an `AmendPatch` converts into one): the patch, and optionally a new client order id
+  (`ExternalChange::with_cid`). The change never passes through a client, so the venue's
+  `AmendConfig` (what a client may ask to amend) does not limit it, and it may change an order
+  seeded through `initial_state`, which then holds what it needs. The book's rules apply as to
+  `amend_order`: the venue's refusals, trading, queue priority, a reassigned id and the reported
+  events. Two differ:
+  - **A new client order id renames the order**, as a venue's amend or replace under a new client
+    order id does. The order works on under the new id with its venue order id (unless one is
+    reassigned), its queue position as the priority rule allows, its deadline and its hold, and
+    the old id no longer finds it. Its snapshot is linked to the order it renames
+    (`OrderReport::replaces`: its venue order id before the change, and the old client order id).
+    A new id that already names an order the venue holds is refused with `AmendRefusal::Venue`.
+  - **An amend to a positive quantity no more than the filled quantity ends the order**, as a
+    Binance spot amend does, instead of being refused: its hold is released and it is reported
+    ended as `Expired`, with what filled, its quantity cut to that. A price in the patch is not
+    applied, and the market refusals do not apply. Whether other venues end such an order or
+    refuse the amend is not known, so the rule is not configurable yet. A client's own amend is
+    still refused (`AmendRefusal::QuantityNotAboveFilled`).
+
+  A running `MockExchange` takes it as `MockExchangeRequest::modify_externally`, whose events go
+  to the account stream. `RestingOrder` gains `kept_place_since`: the time an order joined its
+  queue, kept when an amend that keeps its place moves its `time_exchange`.
+  `OpenOrders::amend_renaming` and `AccountState::amend_order_renaming` amend an order queued
+  under one client order id onto another.
+- **Building the engine state logs each instrument without a quantity step** (`rustrade`).
+  `EngineStateBuilder::try_build` (and `build`) checks every instrument's
+  `Instrument::try_quantity_step` once per build. An instrument whose spec gives no step (counted
+  in a unit other than the one a position is counted in, or an increment not above zero) is
+  logged at `warn` with the reason, naming the asset the spec counts in where it names one, since
+  neither a position left by a base-asset fee nor a close order is then rounded to a step. An
+  instrument with no spec is logged at `debug`, as is normal when running without specs.
+
+### Changed
+- **Breaking: reconnect waits are jittered, fully by default** (`rustrade-data`).
+  `ReconnectionBackoffPolicy` gains `backoff_jitter_percent`: each wait is drawn at random from
+  the top that many percent of the backoff. At the new `DEFAULT_BACKOFF_JITTER_PERCENT` (100) a
+  wait falls anywhere from no wait to all of the backoff. Streams that drop together, such as
+  every stream to a venue that dropped them all at once, no longer reconnect at the same instants,
+  in bursts against the venue's connection limits. A wait the policy draws is still never longer
+  than `backoff_ms_max`, and `0` gives exactly the old waits. On average a wait is now half the
+  backoff, so a stream retries sooner than before, and about twice as often once the backoff
+  reaches its cap; a lower percent keeps a floor under each wait, and a higher `backoff_ms_max`
+  retries less often. A retry-after hint given to `with_reconnect_backoff_reporting_hinted` that
+  is longer than the drawn wait is still waited exactly, with no jitter.
+  `STREAM_RECONNECTION_POLICY` uses the default, so market streams and `AccountStreamOptions`
+  (`rustrade`) jitter by default, and a configuration deserialized without the field gets it.
+  Building the policy with a struct literal or `::new` now needs the fourth value. IBKR's wait
+  after a connection that ends at once is jittered the same way. The backoff no longer overflows
+  a very large `backoff_ms_max`, and a `backoff_ms_initial` above the cap now waits the cap.
+- **Breaking: a refused IB client ID has its own error when `IbkrClient` connects**
+  (`rustrade-execution`, `ibkr` feature). When TWS/Gateway refuses the connection because another
+  connection holds the client ID (IB code 326), `IbkrClient::connect_sync` and
+  `connect_sync_lenient` now return the new `IbkrConnectError::ClientIdInUse { client_id }` instead
+  of a `ConnectivityError::Socket` string, so a caller can tell it from an unreachable host without
+  matching text. `connect_sync_lenient` now returns `IbkrConnectError` instead of
+  `UnindexedClientError` (never its `Contracts` variant). Any other connect failure stays
+  `IbkrConnectError::Connect`, its socket message now prefixed `IB connect:`. TWS/Gateway can hold
+  an ID briefly after its connection closes, so connecting again after a backoff can succeed; a
+  refusal that persists means the ID is shared with another connection. The library does not
+  retry.
+- **Breaking: London Strategic Edge history moves to `LseClient` on LSE Data 3.0**
+  (`rustrade-data`, `lse`). The data is not redistributable and an organisation needs the
+  provider's licence (<https://londonstrategicedge.com/licence>).
+  - `fetch_candles`, `collect_candles`, `fetch_option_flow`, `collect_option_flow` and the
+    catalogue are on `LseClient`; `LseVaultClient` is removed (see the entry on exports below).
+    `reference` (`fetch_catalog`, `LseCatalogEntry`) is replaced by `catalogue`.
+  - A candle fetch takes an `LseCandleRequest` (market, symbol as the market's REST listing spells
+    it, interval, range, and `as_published()` for unadjusted prices). It downloads aligned chunks
+    of `with_chunk_bars` bars (default 50,000), each checked against its SHA-256 and size before
+    any bar is yielded, and fills `trade_count`. A chunk the provider stores nothing for yields no
+    bars.
+  - Option candles are plain `Candle`s from `fetch_option_candles(ticker, interval, ..)`;
+    `LseOptionCandle` and `collect_option_candles` are removed.
+  - `LseOptionPrint` loses `id` (the provider no longer sends one) and renames `volume` to `size`,
+    and gains `pair_id` and `venue`. The print tape is paged by time rather than by offset, because
+    the provider orders prints sharing an instant differently from one request to the next;
+    `with_page_limit` is removed.
+  - `LseCandleSource::new` and `resolve` take the `LseMarketCode` the symbol is listed in, and
+    `replay_candles` takes an `Arc<LseClient>`. Symbols stay in the websocket spelling (`EUR/USD`,
+    `VOD.L`) and are translated for REST by `market::rest_symbol_for`.
+  - `LseError::Api` and `RateLimited` carry the provider's error `code`. `UnknownMarket` and
+    `NonMonotonicCandles` are new, and `UnexpectedCandleRange` reports the bar's open and the
+    window. `CursorOverflow`, `NonMonotonicCandlePage` and `OptionFlowWindowSaturated` are removed,
+    and `UnexpectedOptionFlowRow` names the contract's `ticker` instead of a print id.
+  - Each client admits one request at a time by default (was two): the provider allows one
+    download per key. Requests start a second apart by default (was 300 ms), the free plan's 60
+    calls per minute; `with_pace` lowers it for a larger allowance.
+- **Breaking: London Strategic Edge exports, bond yields and the economic calendar move to LSE
+  Data 3.0** (`rustrade-data`, `lse`). The data is not redistributable and an organisation needs
+  the provider's licence (<https://londonstrategicedge.com/licence>).
+  - The export job flow is removed with the hosts it ran on: `LseVaultClient` (`submit_export`,
+    `export_status`, `await_export`, the old `download_export`), `LseExport`, `LseExportJob`,
+    `LseExportJobStatus`, `LseExportStatus`, `LseExportTimeframe` and `LseExportRange` (whose end
+    was exclusive; an `LseWindow` of dates includes both ends). Exports are single requests on
+    `LseClient` (see Added); a cut transfer is requested again, since the provider no longer
+    resumes one.
+  - `bond_yield`, `calendar`, `data_api` (`LseDataApiClient`) and `quota` (`QuotaStatus`) are
+    removed; bond yields, economic observations and releases are read from `macroeconomic` by the
+    catalogue's codes (`US10Y`, `US.inflation_rate`). The provider's new series carry no release
+    impact level and no country or maturity vocabulary of their own.
+  - The Parquet decoder (`lse-parquet`) reads LSE Data 3.0 files: `read_export(path, data,
+    exchange, instrument)` takes the `LseExportData` the file was exported as, and
+    `read_export_rows` yields `(time, DataKind)` without an instrument key. Candles are checked and
+    stamped as on the CSV path (shared rules, `close_time` = open + interval) and prices convert
+    through their shortest decimal text, so a bar is the same from either format; the trade slice
+    decodes to `PublicTrade`s. Greeks are not decoded (`fetch_option_greeks` reads them).
+    `symbols_in_export` is removed: the files carry no symbol, so nothing checks that a file
+    belongs to its instrument.
+  - `LseError`: `IntegrityMismatch` becomes `{ expected, actual }`, and `MissingChecksum`,
+    `DestinationExists`, `ExportMismatch`, `UnsupportedExportData` and `UnexpectedTradeKind` are
+    new; a damaged download is classified `Network` (resumable).
+    `QuotaExceeded`, `ExportFailed`, `ExportTimeout`, `ExportJobMismatch`, `SymbolMismatch` and the
+    bond-yield and calendar variants are removed, as is `LseErrorKind::Timeout`.
+    `TimestampNotRepresentable` reports the value and its unit.
+- **Breaking: the London Strategic Edge websocket moves to LSE Data 3.0's four sockets**
+  (`rustrade-data`, `lse`; part of #914). The data is not redistributable and an organisation needs
+  the provider's licence (<https://londonstrategicedge.com/licence>).
+  - `WEBSOCKET_URL` is replaced by one constant per socket (see Added). `LseCrypto` streams on
+    the London socket; `LseEquities` is US stocks and ETFs only, with UK, European and Canadian
+    listings on their own connectors.
+  - A subscriber holds one connection per socket, not one in all, so the subscription cap (16 per
+    connection on a free key) is per socket.
+  - A subscription whose listing its connector's socket does not stream is refused before
+    connecting: `.L`, `.EU`, `.TO` and `.F` belong to the UK, European, Canadian and futures
+    connectors, FX, crypto and CFDs take `BASE/QUOTE` pairs, and US equities refuse those
+    suffixes and the Asian ones no socket streams (`.HK`, `.KS`, `.T`, `.NS`, `.AX`, `.TW`). The
+    provider confirms such a symbol and then sends nothing for it.
+  - Replay is removed, as the provider removed it: `LseSubscriber::with_resume`, the `resume`
+    module (`LseResumeState`), `transformer::LseResume`, `LseTick::replay` and
+    `LseMessage::ReplayStarted`. A reconnect resumes live, and missed ticks are not recovered.
+  - `LseTick::time_exchange` keeps the nanoseconds the major forex pairs and European equities
+    send (was rounded to microseconds), and a numeric `ts` is refused.
+  - `LseTick::volume` is an `Option<Decimal>`: `None` where the provider sends `null`, as on every
+    European equity tick. A trade decoded from such a tick has `amount` `0`.
+  - `market::LseDataset`, `LseSlug`, `slug` and the errors `LseError::UnknownDataset` and
+    `AmbiguousSlug` are removed; the websocket category check is declared per connector.
+  - `market::quote_asset` and `market::underlying` return a `Result`: `.TO` is CAD (was USD), and
+    a `.EU` listing is refused with the new `LseError::UnknownQuoteAsset`, since the provider
+    publishes no currency for listings from several European venues. `instrument_index_for` and
+    `LseCandleSource::resolve` return that error for a `.EU` symbol.
+- **Breaking: the shared-connection stream no longer hands its transformer anything on
+  attaching** (`rustrade-data`). `SharedTransport::Attached`, `SharedTransport::take_attached` and
+  `AttachedTransformer` are removed; only London Strategic Edge replay used them.
+- **Breaking: Alpaca's refused connection is `ConnectionLimit`** (`rustrade-data`, `alpaca`). A
+  connection refused because another holds the feed returns `SocketError::ConnectionLimit`
+  (`DataError::ConnectionLimitReached` from a stream) instead of `SocketError::Subscribe`.
+- **Breaking: `SocketError` is `#[non_exhaustive]`** (`rustrade-integration`). It gains
+  `ConnectTimeout { timeout }`, and future failure kinds are added the same way, so a `match` on it
+  needs a wildcard arm.
+- **Breaking: IBKR name-only contracts move out of `ContractRegistry`** (`rustrade-instrument`,
+  `rustrade-data`, `rustrade-execution`, `ibkr`). `ContractRegistry::register_by_name_only` put a
+  contract under a name for lookups by name only and removed the name's contract ID mapping, so on
+  a registry shared with an `IbkrClient`, registering a traded name that way for a market data
+  subscription left IB's fills, orders and positions for it unattributed: the client dropped them.
+  `register_by_name_only` is removed, and every name in a `ContractRegistry` now has a contract ID
+  that maps back to it. Lookups by name only use the new `ContractsByName` (`insert`,
+  `get_contract`), which takes any contract, resolved or not, and keeps no contract ID mapping.
+  Both implement the new read-only `ContractLookup`, and `IbkrMarketStream::init` takes any
+  `ContractLookup` by value instead of an `Arc<ContractRegistry>`, so a market data stream can read
+  an `IbkrClient`'s `contract_registry().clone()` without being able to change it. Migrate
+  `registry.register_by_name_only(name, contract)` to `contracts.insert(name, contract)` on a
+  `ContractsByName`, and pass it (or the registry) to `init` without the `Arc`: a clone of either
+  shares its contents.
+  `ContractRegistry::register` and `IbkrClient::register_contract` now document that registering a
+  name again with another contract frees its earlier contract ID, so fills IB still reports under
+  that ID are no longer attributed to the name.
+- **Breaking: the simulated venue's reads refuse an instrument it does not know**
+  (`rustrade-execution`). `MockExecution::account_snapshot`, `fetch_open_orders` and
+  `fetch_trades` left out a requested instrument the venue neither trades nor holds an order on,
+  including one it trades spelled in another case (`btcusdt` for `BTCUSDT`), so a read filtered to
+  it returned nothing, as if it had no orders, fills or position, where a live venue refuses a
+  symbol it does not list. All three now fail with `ApiError::InstrumentInvalid` on the first such
+  instrument, as `open_order` already did. An empty `instruments` slice is not checked. The venue
+  decides, so `SimulatedVenue::account_snapshot` and `SimulatedVenue::orders_open` return
+  `Result<_, UnindexedApiError>`, the new `SimulatedVenue::trades_between` is what
+  `fetch_trades` reads, and `MockExchangeRequest::fetch_account_snapshot`, `fetch_orders_open`
+  and `fetch_trades` answer with a `Result` (`fetch_trades` also takes the instruments). With
+  this, every client refuses an instrument it cannot match (Alpaca's `fetch_trades` still reads a
+  contract past its expiry without a lookup), so the `ExecutionClient` contract on
+  `account_snapshot`, `fetch_open_orders` and `fetch_trades` says it must.
+- **Breaking: Binance isolated margin reads refuse a pair the client is not configured for**
+  (`rustrade-execution`, `binance`). `BinanceMargin::account_snapshot`, `fetch_open_orders` and
+  `fetch_trades` on an isolated client left out, with a warning, a requested instrument not in
+  `BinanceMarginConfig::isolated_symbols` under that exact name, case included, so a read
+  filtered only to it returned nothing, as if it had no orders, fills or isolated balance. All
+  three now fail with `ApiError::InstrumentInvalid` on the first such instrument, before sending
+  anything to Binance. Add the pair to `isolated_symbols`, or correct the name. An empty
+  `instruments` slice still reads every configured pair.
+- **Breaking: IBKR reads refuse an instrument the client cannot match to IB's reports**
+  (`rustrade-execution`, `ibkr`). `IbkrClient::account_snapshot`, `fetch_open_orders` and
+  `fetch_trades` silently left out a requested instrument that is not in the client's contract
+  registry under that exact name, case included (`aapl` for a registered `AAPL`), so a read
+  filtered to it returned nothing, as if it had no orders, fills or position. All three now fail
+  with `ApiError::InstrumentInvalid` on the first such instrument, before sending anything to IB.
+  Register the contract with `IbkrClient::register_contract`, or correct the name. An empty
+  `instruments` slice is not checked.
+- **Breaking: Alpaca reads refuse an instrument Alpaca does not list under that name**
+  (`rustrade-execution`, `alpaca`). `AlpacaClient::account_snapshot` reported a requested equity
+  or option Alpaca does not list (`NOPE`) as flat with no open orders, complete, without having
+  looked, and a crypto pair named without its `/` (`BTCUSD`) the same way while the pair had open
+  orders and a balance, which Alpaca reports under `BTC/USD`; `fetch_open_orders` and
+  `fetch_trades` returned nothing for either. All three now check, before reading anything, that
+  Alpaca lists each requested name, ignoring case, and fail with `ApiError::InstrumentInvalid` on
+  the first it does not; for a name Alpaca lists under another symbol, the reason names that
+  symbol. Each name not yet known costs one request, `GET /v2/options/contracts/{symbol}` for an
+  OCC symbol and `GET /v2/assets/{symbol}` for any other, against the rate limit shared with
+  orders; a listed name is remembered for the client's life, by every clone. An inactive asset
+  or an expired contract is still listed, so its history can be read. Alpaca does not keep
+  every expired contract (one that expired in January 2023 is no longer found), so
+  `fetch_trades` does not look up an OCC symbol whose expiry, read from the symbol, is before
+  today (UTC): it reads that contract's trades, and a misspelt past contract reads as having
+  none. `account_snapshot` and `fetch_open_orders` look up every name, so they refuse a contract
+  Alpaca no longer keeps. An empty `instruments` slice is not checked. An empty name, `.` or `..`
+  is refused without a request. The `ExecutionClient` documentation now tabulates how each client
+  matches instrument names, what spelling it reports, and what it does with a name it cannot
+  match, and `CONTRIBUTING.md` states the rule new clients follow.
+- **Breaking: `StockSplitSource::fetch_splits` returns a stream that borrows only the source**
+  (`rustrade-integration`). The stream's type captured `filter` too, though every implementation
+  copies what it needs from the filter first, so a caller could not pass a temporary filter and
+  keep the stream. The signature now ends `+ use<'_, Self>`, and the trait documents that the
+  stream borrows `self` only. An implementation outside this repo must add `+ use<'_>` to its
+  `fetch_splits` return type; callers need no change.
+- **Breaking: Hyperliquid perpetual reads refuse a coin no DEX listed, or one spelled otherwise**
+  (`rustrade-execution`, #1047). `HyperliquidClient` checked a requested perpetual's form, DEX and
+  collateral, but not that the DEX lists its coin, so `account_snapshot` listed an unlisted
+  perpetual (`FOOBAR-USDC-PERP`) with no open orders, complete, without having looked; under
+  another spelling of a listed coin (`btc-USDC-PERP` for `BTC`) it did so while the perpetual had
+  open orders, reported under Hyperliquid's spelling. `account_snapshot`, `fetch_open_orders` and
+  `fetch_trades` now fail with `ApiError::InstrumentInvalid` before reading anything for a coin
+  no DEX traded listed when the client connected, or one spelled otherwise than Hyperliquid, even
+  only in ASCII case. A delisted perpetual stays listed, so its history can still be read.
+  `open_order` refused both already, but told a misspelled coin to reconnect; its reason now names
+  the spelling to use. The client reads each DEX's perpetuals once, at `connect`, so a perpetual
+  listed since is refused until the client connects again, as for orders. An empty `instruments`
+  slice is not checked.
+- **Breaking: Hyperliquid spot reads refuse an instrument naming no spot pair the client trades**
+  (`rustrade-execution`, #1043). `HyperliquidSpotClient::account_snapshot` listed every requested
+  instrument with no open orders, complete, even one naming no listed pair, so it reported an
+  instrument it had not looked at; under another spelling of a listed pair (`hype-usdc-SPOT` for
+  `HYPE-USDC-SPOT`) it did so while the pair had open orders, reported under Hyperliquid's
+  spelling. `account_snapshot`, `fetch_open_orders` and `fetch_trades` now fail with
+  `ApiError::InstrumentInvalid` before reading anything, as the perpetuals client does, for a name
+  that is not `BASE-QUOTE-SPOT`, names no pair in `spotMeta`, or spells a listed pair's tokens
+  otherwise than Hyperliquid; the reason names the spelling to use, as `open_order`'s refusal
+  does. A pair the client holds no record of makes it read `spotMeta` again first, as before.
+  When that read fails, the pair may have been listed since, so the reads fail with the read's
+  error (a `ConnectivityError` for a network fault), and `open_order` leaves the order
+  `NotPlaced(NotSent)` for a network fault, or rejects it with a rate limit, instead of refusing
+  the instrument. An empty `instruments` slice is not checked.
+- **Breaking: `ExecutionClient::account_snapshot` must return balances for the requested assets
+  only** (`rustrade-execution`, `rustrade`, #998). They are matched as `fetch_balances` matches
+  them: an empty slice means every asset held, and names are compared ignoring ASCII case. The
+  contract said a client may return others; every client in the workspace now filters (see
+  Fixed), so an implementation outside it must too. The `ExecutionManager` still drops a balance
+  for an unregistered asset, but logs it at `error!` instead of `warn!`, as a client that broke
+  the contract (or, when the map registers no asset for the exchange, as a map that asked for
+  every balance). To carry the assets to the simulated venue, `SimulatedVenue::account_snapshot`
+  and `MockExchangeRequest::fetch_account_snapshot` take them, and
+  `MockExchangeRequestKind::FetchAccountSnapshot` carries them in a new `assets` field; pass
+  `&[]` or an empty `Vec` to keep every balance.
+- **Breaking: `ExecutionClient::account_snapshot` states its contract for `instruments`**
+  (`rustrade-execution`, `rustrade`, #1041). A client returns entries for the requested
+  instruments only, each one it read listed whether or not it has orders; an instrument it could
+  not read is left out, listed incomplete and `Unreported`, or fails the call, never listed with
+  an empty, complete order list; an empty slice means every instrument with something to report
+  (Binance spot and cross margin need instruments and read none). The `ExecutionManager` now
+  drops an entry for an instrument the map does not register and logs the names at `error!` once
+  per snapshot, as it does a stray balance, instead of failing the whole snapshot (and with it
+  every account-stream open); that holds for every snapshot it indexes, a `Snapshot` event on the
+  account stream included. `AccountEventIndexer::snapshot_partitioned` skips such an entry too:
+  `PartitionedSnapshot::untracked` is renamed `untracked_assets`, beside a new
+  `untracked_instruments`. `AccountEventIndexer::snapshot` still fails on either.
+  `SimulatedVenue::account_snapshot` and `MockExchangeRequest::fetch_account_snapshot` take the
+  instruments, and `MockExchangeRequestKind::FetchAccountSnapshot` carries them in a new
+  `instruments` field; pass `&[]` or an empty `Vec` for every instrument.
+- **Breaking: `IbkrSubscriptionKind` is `#[non_exhaustive]` and no longer `Copy`**
+  (`rustrade-data`, #1019). It gains `Candles(IbkrCandleRequest)`; a `match` on it needs a
+  wildcard arm, and a copy of it a `.clone()`. It also derives `PartialEq` and `Eq`.
+- **Breaking: `rustrade::logging::AuditSpanFilter` is renamed `ReplicaLogFilter`** (`rustrade`).
+  It no longer looks at a span: it drops the log lines a `StateReplicaManager` repeats while it
+  updates its replica (see Fixed). There is no deprecated alias: replace `AuditSpanFilter` with
+  `ReplicaLogFilter` where a subscriber is built by hand. `init_logging` and `init_json_logging`
+  install it as before.
+- **A third-asset fee the engine cannot value logs one WARN per instrument, then DEBUG**
+  (`rustrade`). It logged at INFO on every such fill. Now the fill that takes the instrument's
+  `TearSheet::fills_fee_unconverted` from zero to one logs a WARN, and later ones log at DEBUG.
+  The WARN goes to the instrument's first such fill whatever its fee asset or reason, including
+  one that arrives before the pricing instrument's first price. `TearSheetGenerator::reset`
+  re-arms it. Each fill is still reported as `EngineOutput::FeeConversion` and counted.
+- **The engine logs each user command and each routine order update at DEBUG, not INFO**
+  (`rustrade`). Every `Command` the engine actions (`SendOpenRequests`, `SendCancelRequests`,
+  `SendCancelThenOpenRequests`, `SendAmendRequests`, `ClosePositions`, `CancelOrders`, each with its
+  payload), a fill sized to trade free base past the position it reduces, an order followed or
+  re-keyed after a venue replaced it, and an order's terms adopted from a venue's report. At high
+  order rates (backtests, simulations, reinforcement-learning training) these lines dominated an
+  INFO log. INFO keeps lifecycle, connectivity and margin events and anything unusual; enable
+  `rustrade::engine=debug` to see the per-order lines again.
+- **Breaking: the IBKR market data stream reconnects and resubscribes by itself** (`rustrade-data`,
+  `rustrade-instrument`, #877). `IbkrMarketStream::init` is now `async`, takes a
+  `MarketStreamOptions` (reconnect backoff and optional silence timeout, as for the other venues'
+  market streams), and yields `MarketStreamResult` (`reconnect::Event<ExchangeId,
+  Result<MarketEvent, DataError>>`) rather than bare results. When the connection is lost (the
+  socket to TWS/Gateway closing, TWS/Gateway losing its link to IB's servers (1100) or regaining it
+  with its subscriptions lost (1101), or the `ibapi` client shutting down) the stream yields the new
+  `DataError::ConnectionLost`, then `Event::Reconnecting`, then connects again and makes every
+  subscription anew; each failed attempt yields `DataError::ReinitFailed`. A connection made during
+  a link outage is remade on the 1102 restore, and connections that end soon after opening space
+  their reconnects out with the backoff. Before, a socket loss ended the stream, and a 1101 left
+  every subscription silent with nothing reported. The stream no longer ends by itself, not even
+  when every subscription has ended (it stays open, silent): drop it to stop it. `disconnect` is
+  removed (dropping closes the connection, on a thread of its own, so the dropping task never
+  blocks), and the per-connection stream is no longer public. Every request passes a per-connection
+  rate limiter, `IbkrStreamConfig::max_messages_per_second` (default 40; IB documents 50 per second
+  for all clients of one gateway together), so resubscribing many lines does not exceed IB's message
+  rate; a serialized configuration without it still loads. IB's link codes 1100, 1101 and 1102 are
+  in `rustrade_instrument::ibkr::codes`.
+- **Breaking: `IbkrStreamConfig` is `#[non_exhaustive]`, and `QuoteAggregator::new` takes the
+  instrument's security type** (`rustrade-data`, #877). Build the configuration with
+  `IbkrStreamConfig::new(host, port, client_id)` (or `Default`) and the `with_*` methods rather
+  than a struct literal; a serialized configuration without `market_data_type` still loads, as
+  live. The security type decides which prices mean "no quote" (see Fixed).
+- **Breaking: `DataKind` is `#[non_exhaustive]`** (`rustrade-data`, #881). It gains
+  `TradingStatus` (see Added), and kinds will keep being added as venues publish them, so a `match`
+  on it outside `rustrade-data` needs a wildcard arm. The engine's `DefaultInstrumentMarketData` and
+  the simulated venue ignore `TradingStatus`; a kind added later that reaches their wildcard arm is
+  logged (a rate-limited warning naming it) rather than ignored silently.
+- **Breaking: `SubKind` and `DynamicStreams` are `#[non_exhaustive]`, and `SubKind` gains
+  `TradingStatuses` and `PriceBands`** (`rustrade-data`, #881). Kinds keep being added as venues
+  publish them, so a `match` on `SubKind` outside `rustrade-data` needs a wildcard arm.
+  `DynamicStreams` gains the public fields `trading_statuses` and `price_bands`; it is
+  `#[non_exhaustive]` so that a later kind's field is not a breaking change, which means
+  destructuring it outside `rustrade-data` needs `..` and only its `init*` constructors build it.
+  `DynamicStreams::select_all` requires `MarketStreamResult<_, TradingStatus>` and
+  `MarketStreamResult<_, PriceBand>` to convert into its output too;
+  `MarketStreamResult<_, DataKind>` does.
+- **Breaking: `BarterError` is renamed `RustradeError`, and `BarterStreamExt` is renamed
+  `RustradeStreamExt`** (`rustrade`, `rustrade-integration`). The old names came from the project
+  rustrade was forked from. There are no deprecated aliases: replace `rustrade::error::BarterError`
+  with `rustrade::error::RustradeError`, and `rustrade_integration::stream::ext::BarterStreamExt`
+  with `rustrade_integration::stream::ext::RustradeStreamExt`. The variants, methods and serde
+  representation are unchanged.
+- **Breaking: a split rescales the engine's view of the orders it tracks** (`rustrade`). On a
+  stock split, the engine kept each tracked order on its pre-split terms, so a strategy read an
+  order for 10 shares at 100 after a 2-for-1 split where the venue now held one for 20 at 50. A
+  reverse split was worse: the venue's next report showed less filled than the engine held, so
+  the engine refused it as stale and kept the old terms. Now `process_corporate_action` rescales
+  each order of the split equity, and each order of an option a standard split adjusts, exactly,
+  with no rounding: the quantity and the filled quantity × the ratio, and the limit price, every
+  trigger and activation price, a trailing stop-limit's stop price and limit offset, and an
+  absolute trailing offset ÷ the ratio. A percentage or basis-point offset is unchanged. An amend in flight
+  has its new values rescaled too. The venue's next report of each order replaces the rescaled
+  state whatever its time, even with less filled, and every term it states is taken
+  (`TrackedOrder::split_unreported` is `true` until then). A fill does not count, as it states no
+  terms. The engine still sends nothing on a split. `OpenOrderAtSplit` replaces
+  `price_pre_split` and `quantity_pre_split` with `pre_split` and `post_split`, each an
+  `OrderTerms`, so a stop order's trigger is listed too, and is now `#[non_exhaustive]` (build
+  one with `OpenOrderAtSplit::new`); an `OpenOrdersAtSplit` output serialized before this change
+  does not read back. A serialized `TrackedOrder` carries `split_unreported` while it is `true`,
+  and one without the field reads back with it `false`. The audit replica applies the same
+  rescale. A rescale that overflows `Decimal` rejects the whole action with
+  `ArithmeticOverflow`, as a position's does. What the simulated venue does on a split is in the
+  next entry.
+- **A split cancels the simulated venue's orders on the split equity** (`rustrade-execution`,
+  `rustrade`). The simulated venue did nothing on a split: it kept each order on its pre-split
+  terms and filled it against post-split prices, so a backtest had to cancel the orders itself.
+  `SimulatedVenue::apply_corporate_action` now applies a stock split as many venues do: it
+  cancels every order on the instrument, resting or held, releasing what each held and reporting
+  each as an ended `Cancelled` order snapshot stamped at the split, which the engine takes in
+  place of the rescaled order. Until the instrument's next market observation the venue trades
+  nothing on it: a market order is refused as unpriced, and a limit order, arriving or amended,
+  rests uncrossed (`VenueInstrumentMarket::split_at`). The market it holds, restated, still values
+  what the account holds. An action id applied once is not applied again
+  (`CorporateActionResponse`), and the venue's snapshot keeps the ids. A backtest (`SimRunner`,
+  `SimStepper`) hands each injected `EngineEvent::CorporateAction` to the venues listing its
+  instrument as well as to the engine, and drops the market it folded for the instrument. A paper
+  venue applies one sent with `PaperVenue::apply_corporate_action`, and a `MockExchange` one sent
+  as `MockExchangeRequest::corporate_action`. A backtest with orders resting across a split now ends
+  them at the split, unless the venue is configured to adjust them (see the next entry). What a
+  split does to the options on the split equity is two entries below.
+- **A split restates the simulated venue's holdings, and can adjust its buy limits**
+  (`rustrade-execution`, `rustrade-instrument`, `rustrade`). On a stock split the simulated venue
+  now restates the account's balance of the split equity (`total`, `free`, and a loan's principal
+  and interest, multiplied by the ratio), and the market and borrow price window it values them
+  at (prices divided by the ratio, sizes multiplied). `SimulatedVenue::apply_corporate_action`,
+  `PaperVenue::apply_corporate_action`, `MockExchangeRequest::corporate_action` and
+  `request_corporate_action` take the action's `SplitRoundingPolicy`, which a backtest passes on
+  from the `EngineEvent::CorporateAction`, so the venue rounds as the engine does. Under `Floor`
+  the balance is rounded down to a whole share and the fraction is paid as cash in lieu into the
+  quote asset, at the held market's mid divided by the ratio (an approximation of the broker's
+  price), reported as a balance snapshot. The new `MockExecutionConfig::split` (`SplitConfig`, one
+  `SplitAction` for a forward split and one for a reverse) chooses what happens to the orders:
+  `Cancel`, the default, or `Adjust`, which adjusts each resting buy limit as FINRA Rule 5330 has
+  US brokers do (price divided by the ratio and rounded down to the tick, unfilled quantity
+  multiplied and rounded down to a whole share under `Floor`, then to the quantity step) and
+  cancels every other order. `SplitConfig::ADJUST_FORWARD` adjusts on a forward split and cancels
+  on a reverse one, as Rule 5330 does. An adjusted order keeps its venue order id and is reported
+  as an `Open` snapshot, which the engine takes in place of its own rescale; with no tick or step
+  and fractional shares the two agree exactly. One whose hold the account can no longer afford is
+  cancelled instead, with a warning. New `CorporateActionRefusal` reasons, each changing
+  nothing: `HeldByAnotherInstrument` (an order on another instrument holds the equity),
+  `FractionalShortUnderFloor` (under `Floor`, a loan or a holding below zero the split leaves
+  fractional), `NoPriceForCashInLieu` (cash in lieu to pay and no market to price it) and
+  `Overflow`. `SplitRoundingPolicy` moves to `rustrade_instrument::corporate_action`, still
+  re-exported at `rustrade::SplitRoundingPolicy` and
+  `rustrade::engine::state::position::SplitRoundingPolicy`, and gains
+  `SplitRoundingPolicy::round_shares`, with which the engine and the venue both round.
+- **A split restates the simulated venue's options on the split equity** (`rustrade-execution`).
+  The simulated venue left options on a split equity untouched: their strikes and the account's
+  positions kept their pre-split terms, so an option settled at expiry against the wrong strike
+  and contract count, and a short call's collateral no longer matched the shares the restated
+  balance held. Every order on an option on the equity is now cancelled at the split, whatever
+  `SplitConfig` says, as options exchanges cancel the resting orders in options a split adjusts.
+  On a standard split (a whole-number forward split, `SplitAdjustmentKind::Standard`) the venue
+  adjusts the options as listed options are adjusted, matching the engine: every option's strike
+  is divided by the ratio, exactly, with the contract size unchanged; the account's position in
+  it is multiplied by the ratio and its entry price divided by it; and the market held for it is
+  restated and trades nothing until observed again, as the equity's is. Short collateral follows:
+  a call holds the restated shares, and a put the restated strike times the restated contracts.
+  Where the exact division rounds the strike in its last decimal place, the venue holds or
+  releases the difference in the quote asset and reports the balance, or refuses the split with
+  the new `CorporateActionRefusal::OptionCollateralShortfall` if too little of it is free.
+  `SimulatedVenue::instruments` reports the
+  restated strikes, and the venue's snapshot carries them, so a restore gives the options their
+  restated strikes (new `VenueRestoreError::RestatedStrikeOfNonOption` for a snapshot that names
+  something else). A non-standard split (a reverse split, or a ratio that is not a whole number)
+  changes what each contract delivers, and the options then trade under a new symbol, which the
+  venue does not model: it is refused with the new
+  `CorporateActionRefusal::OptionExposureAtNonStandardSplit` while the account holds a position in,
+  or has an order on, an option on the equity, changing nothing so it can be applied once they are
+  closed. With none, the options are left as they are.
+- **Breaking: `OrderQuantityUnits::Base`, and why an instrument has no quantity step**
+  (`rustrade-instrument`, #981). The new variant counts quantities in the instrument's own base
+  asset without naming it, so a spec in it cannot disagree with the base. Before, a spot spec had
+  to name the base as `OrderQuantityUnits::Asset`, and on an unindexed instrument a name spelled
+  unlike the base's (`BTC` and `btc`) made `Instrument::quantity_step` return `None` with no
+  error. `Asset` is compared with the base as the next entry says, and an instrument index
+  registers no asset for `Base`.
+  `Instrument::try_quantity_step` returns the same step as `quantity_step`, or a
+  `StepUnavailable` saying why there is none: `NoSpec`, `OtherUnit` naming the spec's unit, or
+  `NotPositive` with the increment. A `match` on `OrderQuantityUnits` needs an arm for `Base`.
+- **Breaking: asset keys are compared as assets, not spellings** (`rustrade-instrument`,
+  `rustrade-execution`, `rustrade`, #986). On unindexed keys, `Trade::holding_move` missed a spot
+  fee the venue reported in the base spelled in another case (`BTC` against a base built as
+  `btc`): the fee was not netted and the position not rounded to the step, so a mirror of the
+  engine's positions overstated the account by the fee, with nothing reported. An indexed client
+  resolves both names to one `AssetIndex`, so the engine and such a mirror disagreed.
+  `Instrument::quantity_step` had the same flaw for an `OrderQuantityUnits::Asset` naming the
+  base. The new trait `asset::SameAsset` says whether two keys name one asset on one exchange: an
+  `AssetNameExchange`, and an `Asset` by its `name_exchange`, ignoring ASCII case, the rule the
+  instrument index enforces uniqueness under and an indexed client resolves names by; an
+  `AssetIndex` or `AssetNameInternal` by `==`. `holding_move`, `quantity_step`,
+  `try_quantity_step`, `Position::apply_carry` and the engine's instrument state now require
+  `AssetKey: SameAsset` instead of `PartialEq`, so a custom asset key type needs an
+  implementation. `PartialEq` on the key types stays exact. The new `Underlying::classify`
+  returns which asset of the pair a fee is in, `FeeAsset::Base`, `Quote` or `Other` (such as
+  BNB), by the same rule.
+- **Breaking: the simulated venue refuses a configuration that spells one asset two ways, and
+  can return its configuration errors** (`rustrade-execution`, `rustrade`, #991). The venue keyed
+  balances and looked up prices and the fee asset by exact spelling, so a configuration naming one
+  asset as `BTC` in one place and `btc` in another split it in two, silently: a buy credited a new
+  `btc` balance beside the configured `BTC`, and a fee asset configured as `bnb` against a `BNB`
+  balance fell back to the base/quote fee rule. A live venue spells each asset one way. The venue
+  now reads every asset name its configuration gives it (the instruments' base, quote and
+  settlement assets, the account's balances, the fee asset, the spot margin configuration and the
+  fee model overrides) and refuses two that name one asset under `SameAsset` but differ in
+  spelling, with `AssetSpelledTwice` naming both and where each was read. New
+  `SimulatedVenue::try_new` and `try_new_market_driven` return a `VenueConfigError` for this and
+  for every refusal `new` and `new_market_driven` panicked on (a duplicate seeded order, a seeded
+  position with no entry price, an unsecured short option, a seeded day order the session close
+  cannot place); those two still panic, with the error. `SimulatedVenue::from_snapshot` refuses
+  the same with the new `VenueRestoreError::AssetSpelledTwice`. The backtest and paper trading
+  builders now return such a configuration as `RustradeError::ExecutionBuilder` instead of
+  panicking.
+- **Breaking (`rustrade-execution`, `alpaca` feature): a replaced order, and a replacement Alpaca
+  rejects, end as an order snapshot.** The account stream reports Alpaca's `replaced` event as
+  an `OrderSnapshot` of a cancelled order with what it filled, instead of `OrderCancelled`, so a
+  reader that followed the replace ignores the end of the order it left. A `rejected` event for
+  a replacement, which Alpaca sends when the old order filled first, is reported the same way
+  instead of `OrderCancelled` with a rejection error, since the order was working; every
+  `rejected` event naming an order it replaces is read so, whatever its reason. A `rejected`
+  event for any other order is unchanged. A `replaced` payload whose side or type cannot be read
+  is still reported as `OrderCancelled`.
+- **`binance-sdk` 78.0.0 → 78.1.0** (`rustrade-execution`, `binance` feature, #968). The SDK adds
+  Binance spot's optional quote notional limit to its order parameters, and an optional event
+  filter to the user-data stream subscription. The clients set neither, so the requests they send
+  are unchanged, and the SDK internals the clients rely on are unchanged.
+- **Breaking: `Orders` tracks each order as a `TrackedOrder`** (`rustrade`). `Orders.0` maps a
+  `ClientOrderId` to a `TrackedOrder` (its `order`, and `terms_times()`: a `TermsTimes` saying
+  when the venue last stated each term) rather than to the `Order` itself, so that the times of
+  an order's terms live with it and survive a restored engine. Read the order through `.order`,
+  or through the new `Orders::get`, `Orders::iter` and `Orders::values`, which yield the `Order`s;
+  `Orders::tracked` yields the `TrackedOrder`. `OrderManager::orders` is unchanged, and
+  `Orders::new` still takes the orders themselves. In JSON and other self-describing formats the
+  serialized form is unchanged, with `terms_times` beside the order's fields once set, so an
+  `Orders` serialized before reads back. In a format that is not self-describing, such as
+  bincode, it changes and an old one does not read back.
+- **Breaking: the engine's order snapshot path takes the whole report and returns what it did**
+  (`rustrade`).
+  - `OrderManager::update_from_order_snapshot` takes a `Snapshot<&OrderReport>` and returns a
+    `SnapshotApplied` (whether it retired the order, and in `orders` the `OrderReportsApplied`
+    saying what it did to the order). `InstrumentState::update_from_order_snapshot` takes a
+    `Snapshot<&OrderReport>` too, and `InstrumentState::update_from_account_snapshot` returns the
+    `OrderReportsApplied` of its reports.
+  - `FillsApplied` gains an `orders` field (an `OrderReportsApplied`, defaulting when deserialised)
+    and a third type parameter, `ExchangeKey`, defaulting to `ExchangeIndex`.
+  - `UpdateFromAccountOutput::PositionDrift(drift)` is replaced by
+    `UpdateFromAccountOutput::AccountSnapshot { drift, orders }`, which carries what the
+    snapshot's order reports did alongside its position drift.
+  - **An order is retired against the quantity tracked, not the snapshot's.** A snapshot that
+    does not state its quantity no longer retires an order on a quantity that may be an echo of
+    the placement. Every arm now retires at or below zero remaining, so an order reported filled
+    beyond its quantity is retired (with a warning) rather than kept. While an amend is in flight,
+    an order is retired only once nothing is left of the greater of its quantity and the amend's.
+  - `OrderKind::is_conditional_unresolved` is public (`rustrade-execution`).
+- **Breaking: `MockExecutionConfig` is built with `new` and `with_*` setters** (`rustrade-execution`,
+  #921). Adding a setting no longer breaks every caller.
+  - It is `#[non_exhaustive]`: outside `rustrade-execution`, a struct literal (including one with
+    `..base`) no longer compiles. The fields stay public, so a built config can still be read and
+    changed in place.
+  - `MockExecutionConfig::new(mocked_exchange, initial_state, latency_ms)` takes only the three
+    settings with no neutral value; every other setting takes its documented default. It replaces
+    the positional `new` that took every field.
+  - Each other setting has a consuming `with_*` setter named after its field. The setters for an
+    optional setting (`with_spot_margin`, `with_fee_asset`, `with_session_close`,
+    `with_expiry_sell_out`) take the value itself.
+  - Serialised configs are unchanged: the same three fields are required and the rest default.
+- **Breaking: `ExecutionManager` has a `clock` field** (`rustrade`, #919). It stamps an
+  `AccountEventKind::OrderDeadline`. `ExecutionManager::new` takes it as its last argument, and a
+  struct literal must set it. `ExecutionManager::init` takes it from `AccountStreamOptions::clock`.
+
+- **Breaking: the fee model API** (`rustrade-execution`, #907, #908, #912).
+  - `FeeModel::compute_fee` takes a `&FeeInput`, which adds the fill's side, its time, the
+    order's prior filled quantity and the order's whole quantity to the price, quantity, contract
+    size and liquidity it took before. Build one with
+    `FeeInput::new(side, price, quantity, contract_size, time)`, then `with_liquidity`,
+    `with_prior_filled` and `with_order_quantity`.
+  - `FeeModelConfig` is no longer `Copy`, and is `#[non_exhaustive]`: clone it where it was
+    copied, and give a `match` on it a wildcard arm.
+
+- **Breaking: amend in place grows the engine's enums, output and order-tracking traits**
+  (`rustrade-execution`, `rustrade`, #892).
+  - **New variants:** `ActiveOrderState::AmendInFlight`, `ExecutionRequest::Amend`,
+    `InFlightRequest::Amend`, `Command::SendAmendRequests` and `ActionOutput::Amends`. An
+    exhaustive `match` on any of them needs an arm for each.
+  - **`GenerateAlgoOrdersOutput` has an `amends` field.** A struct literal must set it (`None`
+    for no amends); `GenerateAlgoOrdersOutput::new` sets it.
+  - **New required trait methods:** `InFlightRequestRecorder::record_in_flight_amend` and
+    `OrderManager::update_from_amend_response`. A custom `InstrumentDataState` implements
+    `record_in_flight_amend`; one that tracks no orders can leave its body empty.
+  - **The engine's `GenerateAlgoOrders` implementation requires `State: PreparesAmend`.**
+    `EngineState` implements it; a custom engine state must implement it too.
+- **Breaking: the simulated venue's configs gain amend fields** (`rustrade-execution`, #892).
+  - `MockExecutionConfig` has an `amend` field. `MockExecutionConfig::new` sets it to
+    `AmendConfig::default()`, which amends both fields; `with_amend(AmendConfig::NONE)` refuses
+    every amend. A serialized config without it reads as `AmendConfig::FULL`.
+  - `MockExecutionClientConfig` and `MockExecution` have an `amend_support` field, which the
+    `rustrade` builders fill from the venue's config. Their struct literals and `new`
+    constructors must set it.
+- **Breaking: a refused time in force is now `OrderError::UnsupportedTimeInForce`**
+  (`rustrade-execution`, #902). It was `OrderError::Rejected(ApiError::OrderRejected(..))`.
+  - `AlpacaClient`: a post-only order, a `GoodTillDate` order, and a bracket order with a time in
+    force other than `day` or `gtc`.
+  - The simulated venue: `AtOpen` and `AtClose` on any order, `GoodUntilEndOfDay` on a limit order,
+    and post-only on a market order.
+  - A caller matching on the old error for these cases must match the new variant.
+  - `MockExecutionConfig` has a `time_in_force` field. `MockExecutionConfig::new` sets it to
+    `TimeInForceRules::default()`, no rules; `with_time_in_force` sets others.
+
+- **Breaking: the Binance and IBKR clients refuse a time in force they cannot send with
+  `OrderError::UnsupportedTimeInForce`** (`rustrade-execution`, #923).
+  - **`BinanceSpot` and `BinanceMargin` take `GoodUntilCancelled` and `ImmediateOrCancel` on
+    every order kind, post-only on a limit order alone** (sent as `LIMIT_MAKER`), **and
+    `FillOrKill` on a limit-priced order alone** (limit, stop-limit, take-profit-limit or
+    fixed-limit trailing stop). They refuse anything else before any request. The set is
+    `BinanceSpot::TIME_IN_FORCE` (also `BinanceMargin::TIME_IN_FORCE`). A simulated venue
+    standing in for Binance can take it as its `Spot` rule (a rule per instrument kind cannot
+    limit post-only or `FillOrKill` to some order kinds).
+  - **No time in force is dropped any more.** A market, stop, take-profit or trailing order
+    carries no `timeInForce` to Binance and works as a market order, which can fill in part.
+    Sent with `GoodUntilEndOfDay`, `GoodTillDate`, `AtOpen`, `AtClose`, post-only or
+    `FillOrKill`, it used to go out without it. A post-only market order took liquidity, a
+    `FillOrKill` one could fill in part, and a `GoodTillDate` stop never expired. Such an order
+    is now refused.
+  - The Binance refusals that were `OrderError::UnsupportedOrderType` for a limit-priced order's
+    time in force are now `UnsupportedTimeInForce`.
+  - `BinanceSpot` checks the order kind and time in force before loading the symbol's rules or
+    connecting, so such a refusal costs no request.
+  - `IbkrClient`: post-only, `AtClose` on an order other than a market or limit order, and an
+    `AtClose` bracket were `OrderError::Rejected(ApiError::OrderRejected(..))`.
+    `OrderMappingError::into_order_error` gives the error for a mapping failure.
+
+- **Breaking: the Hyperliquid clients refuse a time in force they cannot honour with
+  `OrderError::UnsupportedTimeInForce`** (`rustrade-execution`, #925).
+  - **`HyperliquidClient` and `HyperliquidSpotClient` take, per order kind:**
+    - a limit order: `GoodUntilCancelled`, post-only (sent as `Alo`) and `ImmediateOrCancel`;
+    - a stop or take-profit order, which places a market order once triggered:
+      `GoodUntilCancelled` and `ImmediateOrCancel`;
+    - a stop-limit or take-profit-limit order: `GoodUntilCancelled` alone. The limit order it
+      places once triggered rests until cancelled, as seen on testnet.
+
+    They refuse anything else before any request. The set is `HyperliquidClient::TIME_IN_FORCE`
+    (also `HyperliquidSpotClient::TIME_IN_FORCE`). A simulated venue standing in for Hyperliquid
+    can take it as its `Perpetual` or `Spot` rule (a rule per instrument kind cannot limit
+    post-only or `ImmediateOrCancel` to some order kinds).
+  - **No time in force is changed or dropped any more.** `FillOrKill` used to go out as `Ioc`,
+    which can fill in part. `GoodUntilEndOfDay`, `GoodTillDate`, `AtOpen` and `AtClose` went out
+    as `Gtc`, so the order rested until cancelled. A trigger order carries no time in force, so
+    whatever it was sent with was dropped. Such an order is now refused, and the `warn!`s logged
+    for the changes are gone.
+  - `common::map_tif` is removed. A market, trailing or unresolved order is still refused with
+    `UnsupportedOrderType`, whatever its time in force.
+
+- **Breaking: `IbkrClient` refuses an order type IB does not take with
+  `OrderError::UnsupportedOrderType`** (`rustrade-execution`, #926). It was
+  `OrderError::Rejected(ApiError::OrderRejected(..))`, the error for a venue's refusal, although
+  the order was never sent.
+  - The order kinds: `TakeProfit`, `TakeProfitLimit`, `TrailingStopFixedLimit`, a `TrailingStop`
+    with an `activation_price`, and `ConditionalUnresolved`.
+  - The trailing offset type: `TrailingOffsetType::BasisPoints` on a `TrailingStop` or
+    `TrailingStopLimit` (IB takes an amount or a percentage).
+  - A caller matching on the old error for these cases must match the new variant. A mapping
+    failure about the request's values (a missing or unexpected limit price,
+    a non-positive stop price, a price that does not convert, bracket prices, the client order
+    id) stays `Rejected(OrderRejected)`.
+
+- **Breaking: `MockExecutionConfig` has an `expiry_sell_out` field** (`rustrade-execution`,
+  #917). `MockExecutionConfig::new` sets it to `None`, holding every long to expiry;
+  `with_expiry_sell_out` sets a rule. A serialized config without it reads as `None`.
+
+- **Breaking: `MockExecutionConfig` has an `expiry_day_cutoff` field** (`rustrade-execution`).
+  `MockExecutionConfig::new` sets it to `None`, taking opening orders until expiry;
+  `with_expiry_day_cutoff` sets a cutoff. A serialized config without it reads as `None`.
+
+- **Breaking: `MockExecutionConfig` has a `session_close_overrides` field** (`rustrade-execution`).
+  `MockExecutionConfig::new` sets it empty; `with_session_close_overrides` sets overrides. A
+  serialized config without it reads as empty.
+
+- **Breaking: day limit orders on the simulated venue** (`rustrade-execution`,
+  `rustrade-instrument`, #905).
+  - `MockExecutionConfig` has a `session_close` field. `MockExecutionConfig::new` sets it to
+    `None`; `with_session_close` sets a calendar.
+  - `RestingOrder` has a `deadline` field and is `#[non_exhaustive]`: build one with
+    `RestingOrder::new`. `OpenOrders::insert` and `OpenOrders::hold`, and `AccountState::book`
+    and `AccountState::hold`, take a `RestingOrder` instead of an order and its reservation.
+  - `rustrade-instrument` depends on `chrono-tz`.
+
+- **`binance-sdk` 77.2.0 → 78.0.0** (`rustrade-execution`, `binance` feature, #931). The SDK now
+  keeps the body of a REST error answer, and answers HTTP 409 with its own `ConflictError`, which
+  the clients read as a refusal, as they read a 409 before.
+  - **Binance spot's cancel-replace is sent through the SDK.** Its legs are read from the
+    `data` of the SDK's error, which 77.2.0 dropped and which the client therefore fetched with
+    its own signed HTTP request. Each leg is answered as before. The request keeps its 5 s bound,
+    and is never sent twice: the SDK re-sends a request whose answer it could not read, which
+    for an order the venue may already have acted on. The weight reported by an error answer,
+    a partial failure included, no longer reaches the rate limiter, as for every other REST
+    request the SDK fails: the SDK's error does not keep the answer's headers.
+
+- **Breaking: new `TimeInForce::Unreported`, and clients read back a time in force they cannot
+  name as it, not as a guess** (`rustrade-execution`, #950). A report used to put a plausible time
+  in force on an order whose real one it did not know, so a reader could not tell a guess from the
+  venue's word.
+  - `TimeInForce::Unreported` (and `TimeInForceKind::Unreported`) is only read back, never placed.
+    Every client and the simulated venue refuse it with `OrderError::UnsupportedTimeInForce`. An
+    exhaustive `match` on `TimeInForce` or `TimeInForceKind` needs an arm for it.
+  - **Hyperliquid:** open orders, account-stream updates and order lookups carry no time in force,
+    so they report `Unreported`. They reported plain good-until-cancelled, which was wrong for every
+    post-only and immediate-or-cancel order.
+  - **Binance spot and margin:** a `LIMIT_MAKER` order reads back as post-only
+    (`GoodUntilCancelled { post_only: true }`); it read back as plain good-until-cancelled, since
+    Binance reports its `timeInForce` as `GTC`. `GTD`, an unknown value and a missing one read as
+    `Unreported`; `GTD` read as `GoodUntilEndOfDay`, and the other two as good-until-cancelled.
+  - **Alpaca:** `opg` and `cls` read back as `AtOpen` and `AtClose`; they read as
+    `GoodUntilEndOfDay`. An unknown value reads as `Unreported`, with a warning.
+  - **IBKR:** an order this client does not track (placed elsewhere, or before a restart) whose time
+    in force this client does not send (day-till-cancelled, auction, good-till-crossing), or whose
+    good-till-date time does not parse, is now read with `Unreported`. It was left out of
+    open-order listings, ended-order lookups and reconnect snapshots altogether.
+
+- **Breaking: an order snapshot says which of its order's terms the venue stated**
+  (`rustrade-execution`, `rustrade`). A report's price, quantity, kind and time in force may be
+  the venue's current values, an echo of what the order was placed with, or a stand-in, and a
+  reader could not tell which.
+  - **New `OrderReport { order, reported }`** in `order::report`: the order as before, and a
+    `ReportedTerms` saying which of `quantity`, `price`, `kind` and `time_in_force` are the
+    venue's current values. `OrderReport` is `#[non_exhaustive]`: build one with
+    `OrderReport::new` or `OrderReport::state_only`. `ReportedTerms` is `#[non_exhaustive]`: build one from
+    `ReportedTerms::NONE` or `ReportedTerms::ALL` and the `with_*` setters.
+    `OrderReport::new` never states a `TimeInForce::Unreported` or an
+    `OrderKind::ConditionalUnresolved`; `OrderReport::state_only` states no term.
+  - **`AccountEventKind::OrderSnapshot` carries a `Snapshot<OrderReport>`, and
+    `InstrumentAccountSnapshot::orders` is a `Vec<OrderReport>`.** Read the order as
+    `report.order`. Serialised, the order's fields stay where they were and `reported` sits
+    beside them; a snapshot serialised without it reads as stating no term.
+  - **Hyperliquid states the terms its reads carry.** An open-order listing states every term,
+    less the quantity on a row without `origSz`, the kind on a row whose type is missing,
+    unknown or triggered, the price on a row whose type is missing or unknown (its `limitPx` may
+    be a market trigger's worst fill price), and a time in force it reads as `Unreported`. An
+    account-stream update carries no type, so it states only its quantity.
+  - **The simulated venue states every term** of each order it reports, in snapshots and its
+    account snapshot alike, since its own book is where the terms live.
+  - **Binance spot and margin state the terms their reads carry.** An account-stream report and an
+    open-order row state every term, less a limit price that is zero or missing on a kind that
+    has one, a kind the row leaves unresolved (filled in from the order the client placed, or left
+    `ConditionalUnresolved`), a time in force read as `Unreported`, and a zero quantity (an order
+    sized in the quote asset). A report or row stamped with this host's clock, because Binance
+    sent no time, states none, and so does a row whose only time is its creation.
+  - **A Binance spot keep-priority amend is reported as the order's new state**, on its new
+    quantity, where it was logged and dropped. The stream's deduplication now tells a report's
+    stated terms apart, so the amend is not taken for a replay of the order's acknowledgement.
+    - **An amend under a new client order id** is reported under the new id, linked to the order
+      it renames (`OrderReport::replaces`: the same venue order id, and the old client order id),
+      so the engine moves the order to the new id, keeping its strategy and fills. Binance links
+      the two ids only in the amend's own report, and no longer finds the order by the old id.
+      The client's record of live orders follows the rename, so a reconnect asks about the order
+      by the id Binance knows it by.
+    - **A rename made while the account stream was disconnected** is followed by the reconnect's
+      check of the orders held as live: an order listed open under a new client order id with the
+      venue order id held for it is reported under its new id, linked to the order held, with no
+      further request; one not listed, which Binance no longer knows by the old client order id
+      (`-2013`), is looked up by the venue order id held and reported, live or ended, likewise.
+      An order held without its venue order id cannot be followed, and is still dropped as
+      unknown. `fetch_ended_orders` looks such an order up by its venue order id too, and leaves
+      it out when it is found renamed, since every order it returns carries the key asked for.
+    - **A client order id a rename left is not mistaken for the order held.** Binance accepts a
+      new order under it, and a lookup by it then finds that order. A lookup, on reconnect or in
+      `fetch_ended_orders`, that finds an order under another venue order id than the one held
+      looks the order held up by its venue order id instead, and the reconnect's listing does not
+      count an order listed under the held client order id but another venue order id as the
+      order held.
+    - **An amend down to the filled quantity or below ends the order**: Binance sends that one
+      report with order status `EXPIRED` (expiry reason `EXHAUSTED`) and no `EXPIRED` report
+      after it, so it is reported as an order snapshot ended as `Expired`, with what filled, on
+      its new terms, and linked when the amend renamed the order. Any order status that leaves
+      the order nothing to fill (`EXPIRED`, `EXPIRED_IN_MATCH`, `FILLED`) is read so. An amend
+      whose order status is neither live nor one of those, or missing, is logged and dropped.
+  - **Alpaca states the terms its reads carry.** An account-stream snapshot and an open order in
+    `account_snapshot` state every term, less a limit price that does not parse and a time in
+    force read as `Unreported`. One stamped with this host's clock, because Alpaca sent no time,
+    states none. A listed order without `updated_at` states its terms on `created_at`: Alpaca
+    never changes an order's terms in place, as a replace is a new order. An order of a kind
+    without a limit price holds none, whatever Alpaca's `limit_price` says.
+  - **IBKR states the terms its account stream carries.** IB sends an order's terms (`openOrder`)
+    when it is placed, modified in place (as by hand in TWS) or listed on the connection, each
+    followed by its status. For an order the client tracks, the account stream's `OrderSnapshot`
+    of that status states every term IB sent, with the status's fill; an `openOrder` whose terms
+    don't read back, a zero quantity included, restates none. A trailing stop-limit's stop is
+    stated as the client holds it (as placed, or as listed when the client adopted the order):
+    IB re-sends the order each time its stop trails, and lists the trailed stop, which is the
+    order's state rather than a term changed.
+    Every other report states none: IB gives an order no time, so the stream, which carries
+    IB's messages in order, is the only path whose host-time stamps order them. A change made
+    while the gateway is logged out of IB, as by hand in another session that took over the
+    login, reaches the stream when IB sends the order's terms on the gateway's next login, and
+    again when the stream lists the open orders after the gap. The client's own record of the
+    order takes the new terms too, so its later statuses, its ended-order lookups and its
+    reading of a cancellation as an expiry use them; an order modified by hand used to keep
+    the terms it was placed with in all of these.
+  - **IBKR's open-order listings report the terms IB lists for an order the client tracks**
+    (`fetch_open_orders`, `account_snapshot`), where they reported the terms it was placed with.
+    They state none. A tracked order whose listed terms do not read back keeps the terms held,
+    and a tracked trailing stop-limit keeps the stop held for it.
+  - **IBKR stamps the order reports it times itself with this host's clock held so that it never
+    goes back** (statuses, placement and cancel answers, open-order listings, an ended order IB
+    lists without a completion time, and the `TradeAmended` of a corrected execution), across the
+    client's threads, so a wall-clock step back cannot stamp a later report earlier.
+  - **Every other producer states no term yet**, the engine's own snapshots included. The engine
+    adopts the terms a report states (see Added, "The engine tracks an order on the terms the
+    venue states").
+
+- **New dependency releases wait 7 days before this workspace takes them** (development and
+  CI only; dependents are unaffected). Malicious releases are usually found and yanked within
+  hours, so the wait keeps a short-lived one out.
+  - **Dependabot** holds back version updates for crates, GitHub Actions and the Rust toolchain
+    until a release is 7 days old. Patch updates outside the high-risk list merge without review
+    once CI passes, so this matters most for them.
+  - **Cargo** (`.cargo/config.toml`, Cargo 1.100+) resolves no crates.io release younger than 7
+    days, in `cargo update`, the weekly latest-deps job and Dependabot's own cargo runs. So a
+    crate's Dependabot security update waits until the fix is 7 days old (GitHub Actions and
+    toolchain security updates do not). An exact (`=`) requirement on a younger release makes
+    `cargo update` fail as "too new"; `CONTRIBUTING.md` gives the override.
+  - **For users:** the window does not reach a dependent's build, which resolves rustrade's
+    dependencies itself. The README's "Dependency Security" section and the `rustrade` crate docs
+    show how to set the same window in your own Cargo config.
+- **Crate documentation describes rustrade** (all crates; documentation only). The crate-level
+  docs of `rustrade`, `rustrade-data`, `rustrade-execution`, `rustrade-instrument` and
+  `rustrade-integration` are rewritten to describe what each crate does today, and doc comments
+  no longer use the name of the project rustrade was forked from. The `rustrade` docs link to the
+  examples on `main` (the old link pointed to a branch that no longer exists), and the
+  `rustrade-data` docs and README now list the `alpha-vantage` and `sec-edgar` features too. The
+  `rustrade-data` and `rustrade` package descriptions are updated to match.
+- **Binance order book snapshots share one HTTP client per initialisation** (`rustrade-data`).
+  Initialising a Binance Spot or USD-M futures L2 order book stream fetches one snapshot per
+  instrument; those requests now share one client, and with it one TLS configuration and
+  connection pool, instead of building both for every instrument.
+
+### Fixed
+
+- **A shared Alpaca, Massive or London Strategic Edge socket whose writes stop draining is reported
+  lost** (`rustrade-data`, `alpaca`, `massive`, `lse`). The task that owns a shared socket waited
+  without limit for each frame it wrote. A peer that stopped reading, or a route that dropped
+  everything, could hold it inside a write once the socket buffers filled, which stalled every
+  stream on the socket with no error and, for Massive and LSE, kept the keepalive from noticing.
+  Each write now has a limit: a ping must be written before the next is due, so a dead pinged socket
+  is still noticed within two keepalive intervals; a subscribe's frames within the subscription
+  timeout, which now also covers the wait for its answer; a release's frames and the wait for its
+  confirmation within ten seconds, and the close within ten more. A write that misses its limit
+  loses the socket, so its streams end and reconnect, and an attach whose subscribe misses it fails
+  with `SocketError::Subscribe`.
+- **`IbkrMarketStream` waits for a close it runs inline before reconnecting** (`rustrade-data`,
+  `ibkr`, #1081). A dropped connection closes on a thread of its own, and the next connection
+  waits for it before connecting with the same client ID. When the OS refused that thread, the
+  close ran on the dropping thread instead, but the next connection did not wait for it, so it
+  could connect while the old connection was still open. It now waits. Such a drop still blocks
+  the thread it runs on, an async worker included, until `ibapi`'s disconnect returns; the
+  rustdoc says so.
+- **The Binance clients no longer follow HTTP redirects** (`rustrade-execution`, `binance`).
+  binance-sdk builds its own HTTP client, which followed up to ten redirects. It sends the API key
+  as the custom `X-MBX-APIKEY` header, which a redirect to another host carried along, and a 301
+  or 302 turned an order `POST` into a `GET`. `BinanceSpot` and `BinanceMargin` now have the SDK's
+  client refuse redirects, and report a REST answer with a 3xx as `ApiError::RequestRejected`,
+  naming the status and where it pointed: an order or cancel so answered was not acted on, and is
+  not sent again. Before, such an answer read as an unreadable one, with an unknown outcome.
+- **London Strategic Edge candles, option prints, exports, bond yields and economic releases work
+  again** (`rustrade-data`, `lse`; part of #914). The provider retired the hosts they were read
+  from; `LseClient` reads LSE Data 3.0 instead (see Added and Changed).
+- **London Strategic Edge live ticks flow again** (`rustrade-data`, `lse`; part of #914). The
+  provider moved crypto to its London socket, refused any subscribe carrying a replay window with
+  `REPLAY_REMOVED`, and closes a London connection after ten minutes without a client message;
+  each connector now streams on its market's socket, subscribes without a window and pings the
+  provider (see Changed). A close by the provider is reported with its code and reason.
+- **The Alpaca clients no longer follow HTTP redirects** (`rustrade-execution`, `alpaca`;
+  `rustrade-data`). `AlpacaClient` and `AlpacaRestClient` send the API key and secret as custom
+  headers, which reqwest's default policy carries across a redirect to another host, and a 301 or
+  302 turned an order `POST` into a `GET`. A 3xx is now returned unfollowed: `AlpacaClient`
+  reports it as `ApiError::RequestRejected`, naming the status and where it pointed (an order so
+  answered was not placed), and `AlpacaRestClient` as `AlpacaRestError::Api` with the 3xx status.
+  `AlphaVantageClient` no longer follows redirects either: the `Referer` a followed redirect sends
+  holds the request's URL, whose query carries the API key. It reports a 3xx as
+  `AlphaVantageError::Api`.
+- **`AlpacaClient` reads a 404 as "not found" only when Alpaca sent it** (`rustrade-execution`,
+  `alpaca`). Every 404 used to count as Alpaca knowing nothing under the id or symbol asked for,
+  so a wrong base URL, or a proxy answering 404, made an order lookup report the order unknown, a
+  followed replacement read as cancelled, and an instrument refused as unlisted, with no error
+  saying the URL was wrong. Now only Alpaca's not-found answer (code `40410000`) counts. Any
+  other 404 fails the request with `ApiError::RequestRejected`, naming the answer: one without
+  that code, and one worded "endpoint not found", which Alpaca sends for a path it serves nothing
+  under. Other requests that met such a 404, cancels among them, reported
+  `ApiError::OrderRejected("order not found: …")`, and a do-not-exercise
+  `ExerciseRefusal::Other`; both now report the same `RequestRejected`. A cancel Alpaca answers
+  with its not-found answer still reports `OrderRejected("order not found: …")`.
+
+- **A failed market stream initialisation no longer leaves tasks running** (`rustrade-data`). On
+  an exchange with application-level pings, an initialisation that failed after subscribing left
+  its ping task and the task writing to the socket running, and the connection open, until the
+  venue closed it. Both tasks are now started only once the initialisation can no longer fail.
+
+- **A name repeated in a read's `instruments` is read once** (`rustrade-execution`, `binance`,
+  `alpaca`). Binance spot and margin, cross and isolated, queried once per listed name, so
+  `["BTCUSDT", "BTCUSDT"]` returned each open order and trade twice, and two `account_snapshot`
+  entries, at twice the request weight. Alpaca's `account_snapshot` gave the repeat a second
+  entry, its position `Unreported` and its orders not complete. Each read now answers as for the
+  name given once, and a pair named twice in `BinanceMarginConfig::isolated_symbols` is kept
+  once. The `ExecutionClient` "# Instrument names" docs now state this for every client; the
+  others already met it. The engine never repeats a name, so only direct callers were affected.
+
+- **EDGAR earnings releases furnished after the report are no longer dropped** (`rustrade-data`,
+  `sec-edgar`). `SecEdgarClient::earnings_releases` paired a period only with an Item 2.02 8-K
+  filed no later than its 10-Q or 10-K, so a release whose 8-K reached EDGAR after the report,
+  within Item 2.02's four business days, left the period with no release. Such an 8-K is now
+  paired when the event it reports (its report date) falls after the period end and no later
+  than the report, and it is filed no later than the next period's end, with no limit while no
+  later report is filed. As before, the latest candidate by filing date wins, and the release is
+  dated by the 8-K's acceptance, so it reads as late as the filing.
+
+- **Binance reads refuse a miscased or empty symbol as `InstrumentInvalid`**
+  (`rustrade-execution`, `binance`). Binance refuses a symbol in lower case (`-1100`) or empty
+  (`-1105`, or `-1102` on margin `myTrades`), as its open-order and trade reads answer, and a read
+  naming one instrument reported that as `ApiError::RequestRejected`, while an unlisted symbol
+  (`-1121`) was already `ApiError::InstrumentInvalid`. Every read filtered to an instrument (the
+  filtered `fetch_open_orders` and `fetch_trades`, `account_snapshot`'s open orders,
+  `fetch_commission_rates` and the margin pair reads) now reports any of these codes refusing the
+  symbol as `InstrumentInvalid`, naming the instrument. Order lookups by key
+  (`fetch_ended_orders`, `fetch_order_status`) leave such an order out as unknown, as they already
+  did for an unlisted symbol. Margin's refusal texts do not name the parameter, so on a lookup,
+  which also sends a client order id, they count as the symbol's only when the symbol is
+  miscased or empty; others, such as `BTC/USDT`, still fail the lookup.
+- **Alpaca's `fetch_shortability` matches the name ignoring case** (`rustrade-execution`,
+  `alpaca`). It sent the name to `GET /v2/assets/{symbol}` as spelled, and Alpaca's lookup matches
+  case, so `aapl` was refused as an unknown instrument. It now sends the name upper-cased, as the
+  client's other reads match names.
+- **Alpaca's trade and open-order reads match instrument names ignoring case**
+  (`rustrade-execution`, `alpaca`). `AlpacaClient::fetch_trades` matched requested names exactly,
+  so a name in another case than Alpaca's symbol (`spy` for `SPY`) read no trades, and
+  `fetch_open_orders` sent the name to Alpaca as spelled. Both now match ignoring case, as
+  `account_snapshot` already did, and send Alpaca's spelling once per symbol. What they find keeps
+  Alpaca's symbol, as the account stream reports it, so a fill read again after a reconnect is
+  still recognised as one the stream delivered. The account stream's own fill recovery after a
+  reconnect matches the same way.
+- **Databento's historical streams no longer borrow the client or the request**
+  (`rustrade-data`). `DatabentoHistorical::fetch_candles_stream`, `fetch_trades_stream` and
+  `fetch_quotes_stream` return a stream that owns its decoder, but its type borrowed the client
+  (mutably) and the request parameters, so a caller could not make a second request with the same
+  client, or drop the parameters, while reading the stream. It now borrows neither.
+- **The simulated venue's account snapshot reports only the requested instruments**
+  (`rustrade-execution`, #1041). `MockExecution` dropped the instruments it was asked for, and the
+  venue reported every instrument with an order and every CFD and option, so a venue trading more
+  instruments than the engine registered failed its snapshot at startup and on every reconnect,
+  where a live client succeeded. Each requested instrument the venue trades is now listed, orders
+  or not, as `ExecutionClient::account_snapshot` now requires. Names are matched exactly, as the
+  venue's other reads match them, so a requested name that differs from the venue's only in case
+  is now left out, where the instrument map's case-insensitive lookup used to index it.
+- **The Databento DBN file loaders no longer tie their iterator to the path**
+  (`rustrade-data`). `load_trades_from_dbn` and `load_quotes_from_dbn` return an iterator that
+  owns the open file, but its type borrowed `path`, so a caller could not drop the path, such as
+  a temporary `PathBuf`, while iterating. It now borrows nothing.
+- **An IBKR tick-by-tick halt marker is no longer reported as a trade** (`rustrade-data`, #881).
+  IB marks halts in tick-by-tick data with a tick of zero price and zero size, which the trades
+  subscription passed on as a `PublicTrade` at price 0. It is now skipped.
+- **Hyperliquid and simulated-venue account snapshots report only the requested assets'
+  balances** (`rustrade-execution`, #998). Hyperliquid perp and spot, and `MockExecution`, ignored
+  `account_snapshot`'s `assets` and returned every balance, though their `fetch_balances` filtered.
+  An account holding an asset the caller did not register made the `ExecutionManager` warn at
+  startup and on every account-stream reconnect, and a backtest saw balances a live venue would
+  not have reported.
+- **`DuplicateSeededOrder`'s message no longer says the id was listed twice "among its open and
+  cancelled orders"** (`rustrade-execution`). Restoring a venue snapshot raises it for a repeated
+  id among the filled, expired and refused orders too, so the message now says "among its orders".
+- **IBKR `fetch_shortability` ends at once on a competing live session** (`rustrade-execution`,
+  `rustrade-instrument`). IB's notice 10197, no market data on a paper account while the same
+  user is logged in to a live session elsewhere, was gathered like any other notice, so the read
+  waited out `IbkrConfig::shortability_timeout` (10 s by default) before failing with
+  `ApiError::RequestRejected`. It now ends the read at once, as the not-subscribed notices do,
+  with the same error. `rustrade_instrument::ibkr::codes::MARKET_DATA_NOT_AVAILABLE_CODES` holds
+  every code after which IB sends no market data (354, 10089, 10168 and 10197); the market data
+  stream and `fetch_shortability` both read it.
+- **`ReplicaLogFilter` (formerly `AuditSpanFilter`) drops a replica's log lines whatever the log
+  filters** (`rustrade`). A `StateReplicaManager` applies the audit stream through the same
+  `EngineState` methods as the engine, so each log line on that path is written twice unless the
+  filter drops the replica's copy. The filter keyed on the replica's INFO span, so a level filter
+  excluding INFO (such as `RUST_LOG=warn`) or one naming only other targets disabled the span and
+  let every copy through, as did any span entered beneath it.
+  `StateReplicaManager::update_from_event` now marks its thread while it applies an event, and the
+  filter drops what is logged then, also when `update_from_event` is called directly. The span
+  remains, as context. `ReplicaLogFilter`,
+  `AUDIT_REPLICA_STATE_UPDATE_SPAN_NAME` and `StateReplicaManager` now document that a subscriber
+  built by hand needs the filter added; `init_logging` and `init_json_logging` install it.
+- **IBKR quotes no longer report IB's "no quote" price as a price** (`rustrade-data`, #877). IB
+  sends a price of -1 for a side it has no quote on, for example while the market is closed, and
+  the IBKR stream's `OrderBookL1` carried it as a level at -1. The side is now withdrawn (`None`,
+  with its size) and the book is emitted, so a consumer sees the side go. For an instrument whose
+  price cannot be negative (stocks, options, futures options, warrants, bonds, funds, currencies,
+  crypto) any negative price withdraws the side; for one whose price can be (futures, spreads,
+  indices, commodities, CFDs), only -1 with a size of 0 or no size does.
+
+- **`fetch_balances` matches assets ignoring case, and Hyperliquid honours the filter**
+  (`rustrade-execution`, #996). The Binance spot, Binance margin and IBKR clients and the
+  simulated venue matched the requested assets by exact spelling, so asking for `btc` on a venue
+  that names it `BTC` returned nothing, with no error. They now match as `SameAsset` compares
+  names, as Alpaca already did, and return each balance under the venue's spelling. The Hyperliquid
+  perpetual and spot clients ignored the requested assets and returned every balance; they now
+  return only those asked for. On a per-DEX perpetual account a HIP-3 DEX's balance is named
+  `{dex}:{collateral}` (e.g. `xyz:USDC`); a unified account names each collateral token bare.
+- **The weekly Alpaca live tests run in the US regular session, one equity stream at a time**
+  (`rustrade-data` tests, CI). The IEX and SIP stream tests now run serially: Alpaca allows one
+  connection per data feed, and in parallel they failed with "connection limit exceeded". The tests
+  that wait for IEX or SIP trades and quotes read Alpaca's clock first and fail at once, with the
+  clock in the message, when the session is closed, instead of waiting out their timeout while
+  holding the feed's connection. The `Alpaca Weekly` workflow is scheduled before the open and
+  waits for it by Alpaca's clock, since its scheduled runs were starting after the close. It also
+  fails when the paper account is not flat after the tests, and when its test job is cancelled
+  while waiting for the paper account.
+- **Alpaca REST requests time out** (`rustrade-execution`, `alpaca`, #979). The client's HTTP client
+  had no timeout, so a request on a connection that stopped answering without closing could wait
+  forever: a placement, cancel, order lookup, listing or page of account activities. Each attempt
+  is now bounded by `AlpacaConfig::request_timeout`, from connecting to the last byte of the
+  answer (10 seconds by default, `DEFAULT_REQUEST_TIMEOUT`; `request_timeout_ms` in a config
+  file; `AlpacaConfig::with_request_timeout`), with 5 seconds of it for the connection. A retry
+  after a rate-limit refusal has the whole timeout again, so a request refused more than once can
+  take longer in all. A request that runs out fails with
+  `ConnectivityError::Timeout`, where every transport failure was a `Socket` error before. An
+  order or cancel that times out may have reached Alpaca and been carried out, so it fails as
+  `OrderError::Connectivity`, whose outcome is unknown until the order is looked up.
+- **The engine keeps an order's venue order id when a report names the order by its client order
+  id alone** (`rustrade`). A working report carrying `VenueOrderId::ClientAssigned` for an order
+  the engine already held a venue id for replaced the held state whole, id included, whenever it
+  was the later state. The engine then lost the id it had learned, and could no longer refuse a
+  report of a different venue order under the same client order id. The report's state is now
+  taken with the held id kept, for an `Open` order, an order with a cancel or an amend in flight,
+  a cancel's carried state, and an amend's answer.
+- **The Binance margin docs now say that margin debt and margin notices are streamed for cross
+  margin only** (`rustrade-execution`, `binance`). They said only that Binance had not been seen to
+  send `liabilityChange` for an isolated pair, and described how an isolated pair's
+  `marginLevelChange` was delivered. Binance has confirmed
+  ([forum thread](https://dev.binance.vision/t/39387)) that both events are sent for the cross
+  account alone and name no pair. An isolated client receives no `MarginDebt` or `Notice` events
+  from the stream: it reads its pairs' debt, margin level and liquidation price from
+  `account_snapshot`, which Binance suggests reading again after a pair's order and balance
+  events. `IsolatedMarginRisk`'s freshness note no longer points to a margin-level notice for an
+  isolated pair either. The client still handles either event for an isolated pair, should Binance
+  start sending them.
+
+- **An unparseable Alpaca account stream message no longer panics the connection task when it is
+  logged** (`rustrade-execution`, `alpaca`). The log line quoted the message's first 200 bytes by
+  slicing at byte 200, which panics when that byte falls inside a multi-byte character. A
+  `trade_updates` payload that failed to deserialize hit this whenever `warn` was enabled, as
+  production log filters usually are; a non-JSON frame hit it at `trace`. The line now quotes the
+  first 200 characters, as the Binance clients' log lines do.
+
+- **A venue's report of an untracked working order with no positive quantity no longer reads as
+  a finished order** (`rustrade`). Such a quantity is a placeholder or a value the producer could
+  not read. The engine used to take the order as having nothing left to fill, remember it as
+  retired, and so ignore every later report of it, while the order might still be working. It is
+  now refused, reported as `EngineOutput::OrderNotAdopted`, and not remembered, so a later report
+  with a positive quantity tracks it.
+
+- **An amend answered under a new venue order id keeps that id's fill routing** (`rustrade`). The
+  new id was never indexed, so a fill on it reached the order only by a scan of the working
+  orders, and once the amend had left the order nothing to fill, not at all: such a fill opened a
+  position under its raw order id. The new id is now indexed beside the old one, and kept for a
+  late fill when the order retires.
+
+- **An order adopted from a venue's report replays the fills parked for its id** (`rustrade`). A
+  fill that arrived while another order's open was in flight was parked, and stayed parked when a
+  report adopted the order it named, until a cancel's answer found no open in flight and dropped
+  it unapplied. It is now applied when a report adopts the order it names, as for an order whose
+  own open is answered.
+
+- **A completed order keeps its fill routing when it had an amend or a cancel in flight**
+  (`rustrade`). A snapshot completing an order restores its live routing for a fill reported
+  after it, but only did so for an order tracked `Open`; one completed with a request in flight
+  left a late fill to the bounded fallback for retired orders.
+
+- **The simulated venue answers a market order with no price** (`rustrade-execution`). A market
+  order's price is ignored, but its answer, and its record once filled or cancelled, carried the
+  price its request did, while a held one carried none. Every record of a market order now
+  carries `price: None`.
+
+- **A Hyperliquid order that fills in part when placed is no longer reported fully filled**
+  (`rustrade-execution`, `hyperliquid` feature). Hyperliquid answers such a placement `filled`,
+  with only the part that filled. Both clients reported every `filled` answer as a full fill,
+  so the engine retired a `Gtc` order whose rest was still resting on the book.
+  - A `Gtc` limit order (or a limit order a trigger places) is now reported open under its oid,
+    with that part filled. An `Ioc` limit order (or a market order a trigger places) cancelled
+    the rest, so it is reported cancelled with that part filled.
+  - Only an order that filled whole is reported fully filled. An answer whose filled size does
+    not parse leaves the order's outcome unknown, rather than read as a full fill.
+
+- **A Hyperliquid order that filled in part and had the rest cancelled is no longer reported
+  fully filled on the account stream or by an order lookup** (`rustrade-execution`, `hyperliquid`
+  feature, #962). Hyperliquid marks such an order `filled` too, as it does an `Ioc` limit order
+  that meets less than its size, with the cancelled remainder as its size. Both clients read every
+  `filled` record as a full fill of the order's whole quantity.
+  - A `filled` record with a remainder is now reported cancelled, with the part that filled.
+    Only one with nothing left is reported fully filled.
+  - A `filled` record whose remainder does not parse ends the order as cancelled with its fill
+    unknown, with a warning, rather than read as a full fill.
+  - Unchanged, and now documented: an `open` record doesn't show a fill the order made when it was
+    placed, so it reports nothing filled. The fill itself arrives as a trade. The engine never
+    lets an open snapshot with a smaller fill replace the one it holds.
+
+- **Hyperliquid open-order listings and order lookups report each order's kind, trigger and time
+  in force** (`rustrade-execution`, `hyperliquid` feature). They reported every order as a
+  `Limit` order with `TimeInForce::Unreported`, a stop or take-profit order included.
+  - **Listings** (`fetch_open_orders`, `account_snapshot`, and the reconnect check of the
+    account streams) read `frontendOpenOrders` instead of `openOrders`, at the same weight (20).
+    **Lookups** (`fetch_order_status`, and the reconnect check) read the same fields from
+    `orderStatus`.
+  - **Kind:** `Limit`, `Stop`, `StopLimit`, `TakeProfit` or `TakeProfitLimit`, the trigger
+    kinds with their trigger price. A stop or take-profit market order reports no price: its
+    `limitPx` is only the worst price its market order may fill at. A type with no `OrderKind`
+    reads as `Limit`, with a warning.
+  - **Time in force:** `Gtc`, `Alo` and `Ioc` read as `GoodUntilCancelled`, post-only
+    `GoodUntilCancelled` and `ImmediateOrCancel`. A trigger order not yet triggered has none on
+    Hyperliquid, and reads as `Unreported`, as does any other value (with a warning).
+  - **A triggered order** is listed as the `Limit` order it placed, `Gtc`, under the same id:
+    Hyperliquid's listing no longer carries its trigger price. A lookup still reports the order
+    as placed, with its trigger, and with `Unreported`.
+  - The account stream's order updates carry none of these, so they still report `Limit` and
+    `Unreported`.
+  - **Breaking:** `hyperliquid::common::OpenOrder` has a new field, `terms` (the new
+    `OrderTerms`: `order_type`, `trigger_condition`, `tif`, `trigger_px`), and both are
+    `#[non_exhaustive]`: they are parsed from the venue, not built.
+
+- **`parquet` 60.2.0** (`rustrade-data`, feature `lse-parquet`). 60.1.0 carried
+  RUSTSEC-2026-0595: writing an encrypted Parquet file with bloom filters left the filters in
+  plaintext. Nothing here was exposed: the crate only decodes Parquet and does not enable
+  `parquet`'s `encryption` feature. The requirement is raised to 60.2.0, so a dependent that
+  enables `lse-parquet` resolves 60.2.0 or later.
+
+- **`url` 2.5.9, and the Massive client refuses a non-http(s) `next_url`** (`rustrade-data`,
+  feature `massive`). `url` 2.5.8 carried RUSTSEC-2026-0592: `Url::origin()` recursed once per
+  nested `blob:` prefix, so a long enough URL overflowed the stack and aborted the process. The
+  Massive REST client calls it on the `next_url` a server returns while paginating, so a hostile
+  or compromised server could crash the program. The workspace now requires `url` 2.5.9 (with
+  `form_urlencoded` 1.2.3, which it needs), so a downstream lock file moves to `url` 2.5.9 or
+  later, and the client refuses any `next_url` whose scheme is
+  not http or https before resolving its origin, with `MassiveError::UntrustedNextUrl`. That
+  check also refuses a `blob:` URL wrapping the API's own address, whose origin matched the
+  client's before. `url` 2.5.9 also follows the URL Standard more closely: a `^` in a path is now
+  percent-encoded, and a `blob:` URL whose inner scheme is not http, https or file has an opaque
+  origin.
+
+- **`Cargo.lock` takes `quinn-udp` 0.5.16.** 0.5.14 carried RUSTSEC-2026-0538: on OpenBSD,
+  NetBSD, Solaris, illumos and Apple platforms without `fast-apple-datapath`, a datagram larger
+  than the receive buffer left the receive loop spinning instead of returning `WouldBlock`, until
+  a later datagram fit. Nothing here compiles it: it arrives only through
+  `reqwest`'s optional HTTP/3 support, which no crate in the workspace enables. The bump clears
+  the advisory from `cargo audit`.
+
+- **`Cargo.lock` takes `rustix` 1.1.6, and the audit ignore lists cover `zstd-safe` 5.0.2's
+  unsound warnings.** `rustix` 1.1.4 carried RUSTSEC-2026-0486 (its xattr functions could mark
+  unwritten bytes as initialized). It reaches the build only through the `hyperliquid` feature
+  (`ethers-core` -> `tempfile`), and nothing here calls those functions. The eight `zstd-safe` 5.0.2
+  warnings (RUSTSEC-2026-0395, -0397, -0399 to -0402, -0404, -0406) concern a copy that is never
+  compiled, like the RUSTSEC-2026-0403 entry already ignored. They are now ignored in `deny.toml`
+  and the CI audit job, because any warning made that job report a check run, which
+  intermittently failed. `cargo audit` now reports no vulnerabilities and no warnings.
+
+- **The audit ignore lists cover the new `chrono`, `chrono-tz` and `humantime` unmaintained
+  notices, and two new `zip` 0.6.6 advisories.** RustSec now lists `chrono` (RUSTSEC-2026-0543)
+  and `chrono-tz` (RUSTSEC-2026-0555) as unmaintained, and `humantime` (RUSTSEC-2026-0542) with
+  them. These are informational notices, not vulnerabilities. `chrono` and `chrono-tz` are direct
+  dependencies, and `chrono`'s `DateTime<Utc>` is in every crate's public API, so moving off them
+  is a breaking change of its own, tracked in #975. `humantime` arrives only through
+  `hyperliquid_rust_sdk`. The `zip` advisories (RUSTSEC-2026-0545, -0548) concern the same copy
+  as the `zip` entries already ignored, which is never compiled. `cargo deny` and `cargo audit`
+  pass again.
+
+- **The audit ignore lists drop `rkyv`'s RUSTSEC-2026-0235** (#1033, thanks @zyl71).
+  `rust_decimal` 1.43.0 no longer depends on `rkyv`, so the entry matched nothing in
+  `Cargo.lock`. It is gone from `deny.toml` and from the CI audit job's list.
+
+- **`IbkrHistoricalData`'s requests no longer wait forever** (`rustrade-data`, `ibkr` feature,
+  #883). Its requests had no deadline: one IB never answered never returned, and a candle or
+  calculator request caught by a dropped connection waited through every reconnect attempt,
+  holding a blocking-pool thread either way.
+  - **Every request now gives up after two minutes by default**, with the new
+    `DataError::RequestTimeout { operation }`: `fetch_candles`, `fetch_historical_ticks`,
+    `fetch_historical_bid_ask`, `calculate_theoretical_greeks`, `calculate_implied_volatility`
+    and `fetch_option_chain`, `operation` naming the method. The bound runs from the call. For
+    the candle and calculator requests it also covers a wait for the connection to come back
+    and the request to be resent. A tick or option chain request that runs out of time fails
+    whole, rather than returning what had arrived as a truncated result.
+  - **New `IbkrHistoricalData::connect_with(url, client_id, IbkrHistoricalDataConfig)`** sets
+    the bound: `IbkrHistoricalDataConfig::default().with_request_timeout(..)`, or `None` for no
+    limit. `connect` uses the default.
+  - With `from_client`, the candle and calculator requests follow the client's own `ibapi`
+    `one_shot_timeout`, and are unbounded without one. The tick and option chain requests use
+    the default bound.
+  - **A tick or option chain request whose subscription closes before IB marks the end**
+    (the connection dropped mid-answer) now sets `truncation_error`, where it returned what
+    had arrived as complete.
+  - The six requests' other error messages now name the method too.
+
+- **A refused option buyback no longer panics the simulated venue when a charge has overdrawn
+  the account** (`rustrade-execution`). A buyback of a short option releases the short's
+  collateral to pay with. When the account still could not pay, the venue reserved the
+  collateral again, and that reserve panicked if `free` had been below zero before the release,
+  as a CFD holding cost can leave it. The venue now undoes the release exactly, as it already did
+  for a resting order's hold, so the buyback is refused and the collateral stays held.
+- **A Binance margin order or cancel is sent once** (`rustrade-execution`, `binance` feature,
+  #932). The new-order and cancel requests used the SDK's default of 3 retries, and the SDK
+  re-sends a request whose answer body it could not read, and a cancel that failed without an
+  answer. The venue may have acted by then, so an order could be placed twice, the second answer
+  hiding the first order, and a cancel that worked could come back as `-2011` (unknown order).
+  Both requests now go out once, on an HTTP client of their own that waits 5 s for the answer
+  (it was the SDK's 1 s), as the spot cancel-replace does. A lost answer, cut short or later
+  than 5 s, leaves the outcome unknown (`OrderError::Connectivity`), as any other transport
+  failure does. Reads keep the retries and the 1 s bound.
+
 ## [0.22.0] - 2026-11-09
 
 ### Added

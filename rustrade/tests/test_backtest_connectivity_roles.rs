@@ -107,25 +107,15 @@ fn market_events(
 }
 
 fn mock_config() -> MockExecutionConfig {
-    MockExecutionConfig {
-        mocked_exchange: EXECUTION,
-        initial_state: AccountSnapshot {
+    MockExecutionConfig::new(
+        EXECUTION,
+        AccountSnapshot {
             exchange: EXECUTION,
             balances: vec![],
             instruments: vec![],
         },
-        latency_ms: 0,
-        fee_model: Default::default(),
-        fill_model: Default::default(),
-        spot_fee_asset: Default::default(),
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    }
+        0,
+    )
 }
 
 fn engine_state(instruments: &IndexedInstruments) -> BacktestState {

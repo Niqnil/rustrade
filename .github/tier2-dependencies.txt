@@ -587,10 +587,13 @@ ibapi=5.7.0  # 2026-11-08 | Financial protocol, community-maintained, no officia
 #     TickType::ComboImpliedBid/Ask (TickType is not #[non_exhaustive]; our matches have wildcards),
 #     blocking `is_terminated()` on subscriptions, `HistoricalScheduleBuilder::trading_hours`.
 #   rustrade compiles unchanged: `cargo check --locked --workspace --all-targets --all-features` is warning-free.
-binance-sdk=77.2.0  # 2026-10-30 | Exchange SDK, signing/IO. PINNED: margin user-data stream couples to 3 `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify all 3 before merge:
-#   1. common::websocket::WebsocketApi::send_message      — signature + WebsocketMessageSendOptions signing fields (margin WS subscribe send)
-#   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path (margin WS event delivery)
-#   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (hand-rolled `userListenToken` POST, which the SDK binds no endpoint for; and the margin new-order POST, decoded into our own answer type)
+binance-sdk=78.1.0  # 2026-11-17 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+#   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
+#   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
+#   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
+# Since 78.0.0, ALSO re-verify the SDK's REST error mapping (status -> `ConnectorError` variant, `body`/`data`):
+# the classifiers in client/binance/shared.rs and the cancel-replace legs (cancel_replace.rs) read it, and their
+# tests get their errors from the SDK itself (client/binance/sdk_errors.rs), so a changed mapping fails a test.
 # Since 75.0.0, ALSO re-verify that a disconnected connection stays closed (DisconnectOnDrop's rustdoc relies
 # on it). Since 76.0.0 a test pins it: `a_disconnected_connection_leaves_no_task_behind` (client/binance/
 # shared.rs) disconnects a spot session and a margin connection on a local WS server and requires every SDK
@@ -1082,6 +1085,91 @@ binance-sdk=77.2.0  # 2026-10-30 | Exchange SDK, signing/IO. PINNED: margin user
 # `[features]` identical). Our Cargo.lock delta is binance-sdk's version + checksum alone.
 # CONSUMER-SIDE API CHURN: NONE (we use the configuration builders only, so the new pub field breaks no
 # struct literal).
+#
+# Re-verified against the =78.0.0 crates.io source on 2026-11-12 (77.2.0 -> 78.0.0). .crate sha256
+# 5d2ea2a8dbfc75f96e4dd9263a504f3ee206f88ae62503fa46a97f09d1e9e0e8 matches the index; publisher unchanged
+# (solutionsGH); published from git 6ffea724c98fba61d5dbf2236740983b3042dd6a. No CHANGELOG ships in the crate.
+# In `src/common/`, only errors.rs, utils.rs (`http_request` and its tests) and websocket.rs (the WS-API
+# response handler, ~:2438-2470, and tests) changed. In `src/spot/` and `src/margin_trading/`, only
+# `rest_api/mod.rs` doc lines and `rest_api/apis/*` changed (`body: None` in error literals, raw-string test
+# noise); no model, websocket_api or websocket_streams file changed, so no spot or margin field type changed.
+# The internals in use HOLD:
+#   2. `WebsocketEventEmitter::subscribe` (websocket.rs:138-157) unchanged, and websocket.rs:60-160 is
+#      byte-identical to 77.2.0: one task, one unbounded channel, sequential
+#      `while let Some(event) = rx.recv().await { callback(event) }`; `Subscription::unsubscribe` still
+#      `handle.abort()` (:83-85). `subscribe_on_ws_events` (spot/websocket_api/mod.rs:96) still calls it.
+#   3. `send_request` (utils.rs:1014) same 7 args; still injects `timestamp` when signed (:1032-1035), signs
+#      via `signature_gen.get_signature` (:1038-1050), appends `signature` (:1065-1067) and sets
+#      `X-MBX-APIKEY` (:1097). Callers margin.rs:881, :1304 and margin/collateral.rs:275 compile unchanged.
+#   (1. `send_message`, websocket.rs:2121, unchanged in signature and options; no caller.)
+# The disconnected-connection property holds: `begin_reconnect` rejects a close-initiated connection
+# (websocket.rs:308, :316), `init_connect` skips renewal and reconnect once close is initiated (:1255-1263),
+# and the retry path never retries after a close (:601). Still pinned by
+# `a_disconnected_connection_leaves_no_task_behind` (client/binance/shared.rs).
+# What changed, and why it matters to us (binance-connector-rust#121, which we filed):
+#   - `ConnectorError` (errors.rs:103) and every struct variant are `#[non_exhaustive]`; each response variant
+#     gains `body: Option<serde_json::Value>`, the parsed error body. New `body()` (:198) and `data()` (:218,
+#     the body's non-null `data`). New `ConflictError` for HTTP 409 (utils.rs:905), which 77.2.0 answered as
+#     `ConnectorClientError`. Other statuses map as before; codeless transport/decode messages unchanged.
+#   - `WebsocketError` is `#[non_exhaustive]`; `ResponseError` too, gaining `data` (the error object's
+#     non-null `data`); `retry_after` is read from `data.retryAfter` (websocket.rs:2457-2462).
+#   - No constructors: a consumer can no longer build these errors. Our tests now get them from the SDK by
+#     serving canned answers (client/binance/sdk_errors.rs).
+#   - Spot `order_cancel_replace` (spot/rest_api/mod.rs:2473) can now report a partial failure's legs through
+#     `ConnectorError::data()`, so the hand-rolled signed cancel-replace request is gone; it goes through the SDK
+#     on its own REST client (5 s timeout, `retries(0)`).
+# SDK HAZARD (unchanged since at least 77.2.0, recorded so the next bump rechecks it): `http_request` re-sends a
+# request whose response body it could not read (utils.rs:819-825, `attempt <= retries`, ANY method), so a
+# POST the venue already acted on is sent again. Only GET/DELETE are retried on a transport error
+# (`should_retry_request`, :670-685). The cancel-replace client sets `retries(0)` for this reason.
+# Outside the compiled modules: generated changes across stocks, staking, simple_earn, wallet, sub_account,
+# derivatives, w3w_prediction, fiat, crypto_loan, vip_loan and others (two new models), none compiled under
+# `spot` + `margin_trading`.
+# Security: PASS. `unsafe` is the same 10 test-only blocks in utils.rs (all after `#[cfg(test)]` at :1467);
+# build.rs identical; the set of URL literals is identical to 77.2.0; env read still only
+# `BINANCE_CONNECTOR_RUST_USER_AGENT` (utils.rs:458); no new filesystem, process, signing or encoded-blob sites.
+# Both standing caveats carry forward unchanged (the full signed WS API request at DEBUG, websocket.rs:2156;
+# the UA env read). No OSV/RUSTSEC advisory.
+# Dependency surface: Cargo.toml differs only in `version` (32 direct deps, `[features]` identical). Our
+# Cargo.lock delta is binance-sdk's version + checksum alone.
+# CONSUMER-SIDE API CHURN: patterns on the error variants need `..`, and `classify_connector_error` a wildcard
+# arm (a future variant is read as outcome-unknown) plus `ConflictError` with the refusals; ~75 test
+# constructions moved to SDK-made errors.
+#
+# Re-verified against the =78.1.0 crates.io source on 2026-11-17 (78.0.0 -> 78.1.0). .crate sha256
+# 066311c575748d6f07c8aa1ea15e46bdfd74fa9ebe5b540a93571af99966adaf matches the index and our Cargo.lock;
+# publisher unchanged (solutionsGH, 2026-11-12); published from git c23dd2da4d8c475f177612150171359393fa2719,
+# one commit ("Release v78.1.0") after 78.0.0's 6ffea724. No CHANGELOG ships in the crate.
+# `src/common/` is BYTE-IDENTICAL to 78.0.0 (utils.rs md5 789335de5bdf445e6d598411b730680b, websocket.rs
+# b66fb659138af42f6bbb37663189dc3c), so every internal in use, the REST error mapping and the
+# disconnected-connection property hold unchanged:
+#   2. `WebsocketEventEmitter::subscribe` (websocket.rs:138, sequential `rx.recv()` loop at :151);
+#      `subscribe_on_ws_events` (spot/websocket_api/mod.rs:96) still calls it.
+#   3. `send_request` (utils.rs:1014), same 7 args, signing and `X-MBX-APIKEY` unchanged.
+#   (1. `send_message` unchanged; no caller.) The `http_request` re-send HAZARD recorded at 78.0.0 is unchanged.
+# Still pinned by `a_disconnected_connection_leaves_no_task_behind` and the SDK-made errors in
+# client/binance/sdk_errors.rs.
+# What changed in the compiled modules (all generated, all additive; 584 added lines in `src/`):
+#   - Spot "Quote Notional Limit": an optional `quote_notional_limit` (`quoteNotionalLimit`, BUY only, the
+#     most quote asset the order may spend) on the new-order, order-test and cancel-replace params, REST and
+#     WS API, and `above_`/`below_`/working/pending variants on the order-list params; each is sent only
+#     when set. Exchange info symbols gain `market_`/`limit_quote_notional_limit_allowed`; execution
+#     reports gain `Qq` (the limit) and `eV` (the effective self-trade-prevention mode).
+#   - Spot WS API `userDataStream.subscribe` params gain an optional `filter`, sent only when set.
+#   - `src/margin_trading/`: raw-string test noise only (`r#""#` -> `r""`).
+# Outside the compiled modules: alpha and derivatives WS stream `id` clone removals, new USD-M algo-order
+# fields, stocks price-stream fields, doc lines; none compiled under `spot` + `margin_trading`.
+# Security: PASS. `src/common/` and build.rs identical; the set of URL literals is identical to 78.0.0; no
+# new `unsafe`, env, filesystem, process, signing or encoded-blob sites in the diff. Both standing caveats
+# carry forward unchanged. No OSV/RUSTSEC advisory (CI `cargo audit` and `cargo deny` pass).
+# Dependency surface: Cargo.toml differs only in `version` (32 direct deps, `[features]` identical). Our
+# Cargo.lock delta is binance-sdk's version + checksum, plus a Windows-only re-resolution that drops the
+# duplicate windows-sys 0.60 / windows-targets 0.53 (quinn-udp now on the windows-sys 0.61 already in the tree).
+# CONSUMER-SIDE API CHURN: one test, `the_params_carry_both_legs_and_the_policys_mode`
+# (client/binance/cancel_replace.rs), names every `OrderCancelReplaceParams` field and now names
+# `quote_notional_limit`, asserted unset. The clients build params through the builder, so the field
+# defaults to None and the wire request is unchanged. Our own `ExecutionReport` reads only the keys it uses,
+# so the new `Qq`/`eV` keys pass through.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:
@@ -1102,6 +1190,8 @@ quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements)
 #   UTF-8 and the lossy conversion could never have substituted a replacement character. The two
 #   `quick_xml::de::from_str` call sites (the serde path, which is the bulk of Flex parsing) are
 #   untouched by the QName change.
+csv  # 2026-11-13 | New direct dep, optional, behind `rustrade-data`'s `alpha-vantage` feature (reads Alpha Vantage's earnings calendar, served only as CSV with quoted fields; parsed in memory via `ReaderBuilder::from_reader`). Reviewed @ 1.4.0 with csv-core 0.1.13: BurntSushi/rust-csv, Unlicense/MIT, ~291M downloads, released 2025-10-17, repo active. `.crate` sha256 of both match Cargo.lock. No build.rs (`build = false`), no proc macro, no network, env or process use in library src; filesystem access only in the opt-in `from_path` constructors, which we do not call. csv-core has zero `unsafe`; csv has four, all `str::from_utf8_unchecked` in `string_record.rs` (get, as_slice, iterator next/next_back), each behind UTF-8 validation on every construction path read (`StringRecord::read` validates and errors on invalid UTF-8). No cargo features. Deps: csv-core (-> memchr, default features off), itoa, ryu, serde_core (no serde_derive). NET-NEW SURFACE: none in Cargo.lock (already transitive via `dbn` and `prettytable-rs`); the lock diff is the `rustrade-data -> csv` edge alone; under `alpha-vantage` alone it adds the csv and csv-core nodes. No RUSTSEC advisories for csv or csv-core. Also enabled by `rustrade-data`'s `lse` feature since 2026-11-27 (parses the provider's verified CSV export chunks in memory, same API; under `lse` alone it likewise adds the csv and csv-core nodes). Not pinned: any version bump needs review.
+libm  # 2026-11-13 | New direct dep of `rustrade-pricing` (exp, ln, erfc, sinh, tanh for the option models), chosen so results are bit-identical across platforms rather than depending on the platform's C maths library. Reviewed @ 0.2.16: rust-lang/compiler-builtins (Rust project, multiple maintainers), MIT, ~590M downloads, released 2026-01-24. `.crate` sha256 b6d2cec3... matches Cargo.lock. Zero runtime dependencies (dev-dep no-panic only). build.rs + configure.rs read only cargo's CARGO_CFG_*/TARGET/OPT_LEVEL env and the opt-in ENSURE_NO_PANIC, and emit cfgs; no network, filesystem or process use in build or library. `unsafe` is confined to the `arch` module (default feature): `sqrtsd`/`sqrtss` inline asm and FMA with CPUID detection on x86 SSE2, plus aarch64/wasm intrinsics; sqrt and fma are correctly rounded in hardware and software alike, so the arch paths do not change results. The functions we call (exp, log, erfc, sinh, tanh) are pure software on every target. NET-NEW SURFACE: none in Cargo.lock (already transitive via num-traits); the lock diff is the `rustrade-pricing -> libm` edge. No RUSTSEC advisories. Not pinned: any version bump needs review, and must re-check that the called functions stay software implementations (a hardware path with different rounding would break cross-platform determinism).
 parquet  # 2026-07-28 | New direct dep (Parquet decode of provider bulk exports). Reviewed @ 59.1.0 and re-verified @ 59.3.0 (2026-09-13), Apache-2.0, apache/arrow-rs (ASF-governed, ~65M downloads). MUST stay `default-features = false, features = ["zstd"]` — that is what keeps `arrow` out, and re-enabling defaults pulls arrow-array/buffer/data/schema/select/ipc, base64, brotli, flate2, lz4, snap and simdutf8 in one line. Under the pinned feature set: no build.rs; no network, process-spawn or env access anywhere in the library (the only `env::var` is in `src/bin/parquet-fromcsv.rs`, a CLI binary we do not build); 19 `unsafe` sites in the compiled paths, all in columnar decode hot spots (bit packing, RLE, byte-stream-split, bloom filter) and idiomatic for the crate class. Tree is 12 direct deps. Net-new surface, measured by diffing Cargo.lock before/after rather than eyeballed: COMPILED ON ORDINARY TARGETS — seq-macro, twox-hash, libm, num-bigint 0.5 (see below), and a second major of ahash (0.8.12, now built alongside the pre-existing 0.7.8). libm is not a new dependency edge: it arrives because parquet's tree turns on the `libm` feature of the already-present num-traits. LOCKFILE-ONLY — const-random and const-random-macro enter Cargo.lock via ahash 0.8 but are target-gated and absent from `cargo tree` on every target we ship; parquet gates ahash's `compile-time-rng` feature (the only thing that pulls const-random) on `cfg(target_arch = "wasm32")`, so they build only for wasm32. Re-check them if this workspace ever targets it -- any downstream consumer targeting wasm32 will compile const-random-macro: const-random-macro is a build-time proc-macro pulling getrandom + tiny-keccak, i.e. a compile-time RNG. ALREADY PRESENT, not new — zstd/zstd-safe/zstd-sys, chrono, bytes, hashbrown, half, num-*, getrandom, once_cell, zerocopy, tiny-keccak. Verified the arrow-free column-reader API compiles and decodes real 4-column and 7-column artifacts (370,531 rows) — the feature reduction is real, not theoretical. 59.2.0 dropped the `paste` dependency outright, which retires the RUSTSEC-2024-0436 exception this entry used to carry: `paste` is no longer in Cargo.lock at all, so there is nothing left to accept. 59.2.0 also moved parquet from num-bigint 0.4 to 0.5 (deps: num-integer + num-traits only, no new surface); 0.4.6 remains in the tree for other consumers, which `bans.multiple-versions = "warn"` permits. 59.3.0 changes the dependency set no further — its list is byte-identical to 59.2.0, and no `arrow-*` crate appears anywhere in Cargo.lock. Not pinned — any version bump still needs review, and must re-check that `arrow` has not become non-optional.
 #   UPDATE 2026-09-16: the second ahash major recorded above is gone, and not through anything
 #   parquet did. rust_decimal 1.43.0 (#288) dropped its rkyv 0.7 support, which removed rkyv,
@@ -1208,6 +1298,23 @@ parquet  # 2026-07-28 | New direct dep (Parquet decode of provider bulk exports)
 #   examples/lse_export.rs; the #[ignore]d real-artifact canary was not re-run for this bump.
 #   LOCK DELTA: zero packages added or removed; the PR's only Cargo.lock change is parquet's
 #   version and checksum.
+#   UPDATE 2026-11-29 (60.1.0 -> 60.2.0, the fix for RUSTSEC-2026-0595, an encrypted-write bloom
+#   filter left in plaintext): re-verified against the checksum-verified .crate (sha256 matches the
+#   index; published 2026-11-21 16:11Z by the same publisher as 60.1.0), read only, nothing built
+#   from it. ARROW IS STILL OPTIONAL: the dependency requirements are identical; the only manifest
+#   changes are hashbrown's no-dependency `inline-more` feature, a new `file_experimental =
+#   ["arrow"]` feature that only `experimental` enables, arrow/experimental-gated bench and example
+#   targets, and a dev-dependency bump. Still no build.rs, and no network, process or env access in
+#   the library. UNSAFE: no new site in the modules our features compile; the five added `unsafe`
+#   lines are four `get_unchecked` reads in the arrow writer's new byte-array interner (arrow-gated;
+#   each read is bounded by the length prefix the interner itself wrote, and it rejects a value
+#   longer than u32::MAX) and a counting allocator in tests. The advisory fix is write-side: the
+#   writer refuses bloom filters on an encrypted column, behind the `encryption` feature, which we
+#   do not enable. The requirement in rustrade-data is raised to 60.2.0, so a dependent that
+#   enables `lse-parquet` cannot resolve the advisory's version. LOCK DELTA: parquet's version and
+#   checksum only (`cargo update -p parquet --precise` also moved tempfile's getrandom edge from
+#   0.3.4 to 0.4.2, both already locked; that hunk was reverted, and the lock validates with
+#   `--locked`).
 databento  # 2026-09-13 | Direct dep (historical + live market data). Meets the criteria above on three counts — network/IO, credential handling (API key via `DATABENTO_API_KEY`), and financial data — but was never listed when it was introduced; this entry closes that gap rather than recording a new dependency. Reviewed @ 0.61.0, Apache-2.0, databento/databento-rs — a first-party vendor SDK, not community-maintained, which is the opposite of the ibapi risk profile above. No build.rs. Zero `unsafe` in the `databento` crate itself. The unsafe lives one level down in `dbn` (0.69.0, Apache-2.0, no build.rs, same vendor), where a grep over src reports 133 occurrences — that count includes `unsafe impl`, `unsafe fn`, blocks and comments alike, so it over-counts distinct sites. They cluster exactly where a zero-copy wire-format decoder puts them: record_ref.rs (25), decode/dbn/fsm.rs (17), record_buf.rs (16), record/conv.rs (8), plus the sync/async encode paths. Idiomatic for the crate class, same justification parquet's 19 sites get. A further 21 occurrences in dbn's python/record.rs are NOT compiled: they sit behind dbn's opt-in `python` feature, and `pyo3` is absent from Cargo.lock — re-check if the feature set ever changes. That surface is not merely theoretical, and this is the reason to keep reading dbn's changelog and not only databento's: 0.61.0 fixes an unsound `AsRef<[u8]>` for `RecordBuf` that could yield a slice longer than the backing buffer, and a metadata count bug that made decoding read into the start of records. Treat dbn bumps as soundness-relevant. 16 direct deps (async-compression, bon, chrono, dbn, futures, hex, reqwest, serde, serde_json, sha2, thiserror, time, tokio, tokio-util, tracing, zstd), all already in the tree. Not pinned — any version bump still needs review.
 #   Re-verified @ 0.62.0 on 2026-09-29 (databento 0.61.0 -> 0.62.0, dbn + dbn-macros 0.69.0 -> 0.70.0),
 #   against the crates.io sources. Published from git: databento 0.62.0 = 0f4a7ea542fc5a5eac54e8f73d50d8888bf51910

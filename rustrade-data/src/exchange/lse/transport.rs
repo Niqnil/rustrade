@@ -1,50 +1,43 @@
-//! Authenticated, rationed REST transport shared by the London Strategic Edge hosts. Internal: the
-//! host clients are the public surface.
+//! Authenticated, rationed REST transport behind [`LseClient`](super::client::LseClient).
+//! Internal: the client is the public surface.
 //!
-//! The provider serves from **two hosts** that differ in path, payload shape and symbol key but
-//! agree on everything this module covers: the `x-api-key` header, the `LSE_API_KEY` variable
-//! behind it, the `User-Agent` their shared CDN demands, the redirect policy that keeps the key
-//! off a server-supplied host, the request rationing, and the mapping from a non-success status to
-//! an [`LseError`].
-//!
-//! [`LseHttpCore`] holds exactly that common part. The host-specific clients —
-//! [`LseVaultClient`](super::vault::LseVaultClient) for the vault data plane and
-//! [`LseDataApiClient`](super::data_api::LseDataApiClient) for the reference host — wrap one and
-//! add their own endpoints and their own configuration on top.
+//! [`LseHttpCore`] holds the `x-api-key` header, the `LSE_API_KEY` variable behind it, the
+//! `User-Agent` the provider's CDN demands, the redirect policy that keeps the key off a
+//! server-supplied host, the request rationing, the mapping from a non-success status to an
+//! [`LseError`], and the verified download of a file answer.
 //!
 //! # ⚠️ One core is one ration pool
 //!
 //! Rationing belongs to a core, so two clients built separately ration **independently** and their
-//! aggregate rate is the sum of theirs. That is the right default for two hosts, whose limits are
-//! enforced separately, but it is not a claim that the provider's *allowance* is per-host: the
-//! vault reports a single [`calls_per_minute`](super::quota::QuotaStatus::calls_per_minute) and
-//! whether the other host draws on the same pool has not been measured. A consumer driving both
-//! should budget as though it were shared.
+//! aggregate rate is the sum of theirs. The provider's limits are per key, not per client: a
+//! consumer driving several clients with one key should clone one client instead.
 
 use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
-use crate::exchange::lse::error::{LseError, extract_detail};
+use crate::exchange::lse::error::{LseError, extract_refusal};
 use reqwest::header::{HeaderMap, HeaderValue};
+use sha2::{Digest, Sha256};
 use std::{env, sync::Arc, time::Duration};
 use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
     sync::{Mutex, Semaphore, SemaphorePermit},
     time::{Instant, sleep_until},
 };
 use tracing::debug;
 
-/// Header carrying the API key. Identical on both hosts.
+/// Header carrying the API key.
 const API_KEY_HEADER: &str = "x-api-key";
 
 /// Environment variable read by [`LseHttpCore::from_env`].
 ///
-/// One key authenticates both hosts, so both clients read this same variable.
+/// One key authenticates every surface, the websocket included, so all of them read this variable.
 pub(crate) const API_KEY_ENV: &str = "LSE_API_KEY";
 
 /// Total deadline for a JSON request: connect, send, and read the whole body.
 ///
 /// Sound for the JSON endpoints, whose bodies are a page of rows at most. It is **not** sound for
-/// an export artifact, which is why [`download_export`](super::export) overrides it per-request —
-/// `reqwest` applies this as a total deadline "from when the request starts connecting until the
-/// response body has finished", so a multi-gigabyte transfer would abort mid-body however healthy
+/// a file answer, which is why [`get_file_into`](LseHttpCore::get_file_into) overrides it per
+/// request — `reqwest` applies this as a total deadline "from when the request starts connecting
+/// until the response body has finished", so a large transfer would abort mid-body however healthy
 /// the connection.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -52,31 +45,76 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Resets after each successful read, so it detects a *stalled* connection without bounding total
 /// transfer time — the correct tool for a body whose length is not known up front.
+///
+/// It also bounds the wait for the response headers, and a file answer sends none until the
+/// provider has built the whole file. That build is short: exports at 87% and 98% of the
+/// 2,500,000-row cap, as Parquet and as CSV, each answered within 1.1 s (measured 2026-11-28). A
+/// file taking longer than this would fail as [`LseError::Http`] after its rows were charged.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `User-Agent` sent on every request to either host.
+/// `User-Agent` sent on every request.
 ///
-/// Set explicitly because both hosts sit behind a CDN that rejects some agents outright —
-/// measured: a request carrying `Python-urllib`'s default agent receives `403` with
-/// `error code: 1010` from **both** `api.londonstrategicedge.com` and
-/// `data-api.londonstrategicedge.com`, never reaching the API. `reqwest` sends no `User-Agent` by
-/// default, which leaves that outcome to the CDN's discretion rather than to anything this crate
+/// Set explicitly because the provider's hosts have sat behind a CDN that rejects some agents
+/// outright — measured on its earlier hosts: a request carrying `Python-urllib`'s default agent
+/// received `403` with `error code: 1010`, never reaching the API. `reqwest` sends no `User-Agent`
+/// by default, which leaves that outcome to the CDN's discretion rather than to anything this crate
 /// controls. An edge rejection is also invisible to the provider's allowance accounting, so it
 /// fails in a way that looks nothing like an API error.
 const USER_AGENT: &str = concat!("rustrade-data/", env!("CARGO_PKG_VERSION"));
 
 /// Default minimum delay between the *starts* of two requests.
 ///
-/// Derived from the provider's documented allowance of 200 calls per minute, which is one call per
-/// 300ms. This is *proactive courtesy only* — it never inspects a `429`, never retries, and never
-/// adapts.
-pub(crate) const DEFAULT_PACE: Duration = Duration::from_millis(300);
+/// One second: the free plan's allowance of 60 calls per minute, which `/v3/usage` reports as
+/// `calls_per_minute`. Every call counts against it, refused ones included. A paid plan's figure
+/// is not documented; a caller on a larger allowance can lower the pace. This is *proactive
+/// courtesy only* — it never inspects a `429`, never retries, and never adapts.
+pub(crate) const DEFAULT_PACE: Duration = Duration::from_secs(1);
 
 /// Default ceiling on requests in flight at once.
 ///
-/// The provider reports its own ceiling as
-/// [`vault_concurrency`](super::quota::QuotaStatus::vault_concurrency), measured at 2.
-pub(crate) const DEFAULT_CONCURRENCY: usize = 2;
+/// One, because the provider holds **one download open per key** on every plan and refuses a
+/// second with `429 connections-exhausted` (or `exports-busy`). A JSON call does not take that
+/// slot, so a caller issuing only JSON calls may raise it with `with_concurrency`.
+pub(crate) const DEFAULT_CONCURRENCY: usize = 1;
+
+/// Total deadline for a file download: connect, send, and read the whole body.
+///
+/// The provider caps one export at 2,500,000 rows, a few tens of megabytes as Parquet and a few
+/// hundred as CSV, so ten minutes leaves room for a slow link while bounding how long a trickling
+/// transfer can hold the key's single download slot. A *stalled* transfer is caught much sooner by
+/// [`READ_TIMEOUT`].
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Header carrying the SHA-256 of a file answer, as hex.
+const CHECKSUM_HEADER: &str = "x-checksum-sha256";
+
+/// Header carrying the rows the provider charged an export against the plan.
+const ROWS_HEADER: &str = "x-export-rows";
+
+/// Header carrying the provider's own identifier for an export, for a support request.
+const EXPORT_ID_HEADER: &str = "x-export-id";
+
+/// Header saying whether an export's prices are adjusted for splits (`1`) or as published (`0`).
+const ADJUSTED_HEADER: &str = "x-lse3-adjusted";
+
+/// What the provider's headers said about a verified file answer.
+///
+/// Built only after every byte has arrived and matched the declared length and SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileHead {
+    /// The body's length in bytes, as received.
+    pub(crate) bytes: u64,
+    /// The body's SHA-256, lowercase hex, as received and declared.
+    pub(crate) sha256: String,
+    /// `x-export-rows`: the rows charged, which for aggregated candles is not the file's row count.
+    pub(crate) rows_charged: Option<u64>,
+    /// `x-export-id`.
+    pub(crate) export_id: Option<String>,
+    /// The `filename` of `Content-Disposition`.
+    pub(crate) file_name: Option<String>,
+    /// `x-lse3-adjusted`, read as a boolean.
+    pub(crate) adjusted: Option<bool>,
+}
 
 /// Shared gate every request passes through: bounds concurrency, then spaces request starts.
 ///
@@ -87,9 +125,10 @@ pub(crate) const DEFAULT_CONCURRENCY: usize = 2;
 /// Pacing a single paged fetch is a claim about that fetch only. A multi-instrument replay such as
 /// [`replay_candles`](super::backtest::replay_candles) drives N fetches concurrently, so N
 /// independently-paced streams produce an aggregate rate of N per `pace` — which is exactly what
-/// [`DEFAULT_PACE`]'s "200 calls per minute" derivation says must not happen, and N in-flight
-/// requests against a `vault_concurrency` of 2. Both bounds therefore belong to the client, not to
-/// any one call site, so that they hold for every entry point without the caller re-deriving them.
+/// [`DEFAULT_PACE`]'s calls-per-minute derivation says must not happen, and N in-flight
+/// requests against the provider's one download per key. Both bounds therefore belong to the
+/// client, not to any one call site, so that they hold for every entry point without the caller
+/// re-deriving them.
 #[derive(Debug)]
 struct RequestGate {
     /// Configured in-flight ceiling. Retained separately because [`Semaphore`] reports only the
@@ -119,12 +158,12 @@ impl RequestGate {
     ///
     /// # The permit is acquired *before* the pacing wait, deliberately
     /// A caller therefore holds a permit while sleeping to its slot, so `concurrency` bounds
-    /// **admitted** callers rather than requests actually in flight — with a `pace` of 300ms and a
-    /// concurrency of 2, the steady state is one request on the wire and one waiting, not two on
-    /// the wire. Acquiring in the other order would let an unbounded number of callers queue on
-    /// the pacing mutex and then release together, which is the burst the concurrency limit exists
-    /// to prevent. The cost is that `concurrency` reads as a slightly stricter limit than its name
-    /// suggests; the benefit is that neither bound can be exceeded.
+    /// **admitted** callers rather than requests actually in flight — with a `pace` of one second
+    /// and a concurrency raised to 2, the steady state is one request on the wire and one waiting,
+    /// not two on the wire. Acquiring in the other order would let an unbounded number of callers
+    /// queue on the pacing mutex and then release together, which is the burst the concurrency
+    /// limit exists to prevent. The cost is that `concurrency` reads as a slightly stricter limit
+    /// than its name suggests; the benefit is that neither bound can be exceeded.
     ///
     /// `None` is returned only if the semaphore were closed, which cannot happen: it is private to
     /// this type and nothing closes it. Degrading to an unpaced-but-still-spaced request beats
@@ -148,11 +187,11 @@ impl RequestGate {
     }
 }
 
-/// Authenticated, rationed transport against one London Strategic Edge host.
+/// Authenticated, rationed transport against the London Strategic Edge REST host.
 ///
 /// Holds one configured [`reqwest::Client`] (auth header, agent, timeouts, redirect policy), the
-/// host's base URL, and the [gate](RequestGate) that rations requests. Host clients wrap one of
-/// these; see the [module documentation](self) for what is shared and what is not.
+/// base URL, and the [gate](RequestGate) that rations requests. See the
+/// [module documentation](self) for what clones share and what separately built cores do not.
 #[derive(Clone)]
 pub(crate) struct LseHttpCore {
     http: reqwest::Client,
@@ -182,8 +221,8 @@ impl LseHttpCore {
     /// `Proxy-Authorization` and `WWW-Authenticate` — **not** a custom header. Under reqwest's
     /// default [`Policy::limited(10)`](reqwest::redirect::Policy::limited) a single server-issued
     /// 302 would therefore re-issue the request, live key attached, against whatever host the
-    /// provider named. The vault's download endpoint is exactly the shape that hands off to object
-    /// storage, and in a CI workflow that key is a repository secret.
+    /// provider named. A download endpoint is exactly the shape that hands off to object storage,
+    /// and in a CI workflow that key is a repository secret.
     ///
     /// [`Policy::none`](reqwest::redirect::Policy::none) makes the "this client only ever requests
     /// URLs it builds itself" invariant structural rather than a property of the provider's
@@ -211,10 +250,10 @@ impl LseHttpCore {
             .read_timeout(READ_TIMEOUT)
             // The key above is a client-wide default header, and reqwest strips only
             // `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and `WWW-Authenticate`
-            // when a redirect crosses hosts -- a custom `x-api-key` survives the hop. `set_sensitive`
-            // redacts `Debug` output and does nothing here. Without this line the default
-            // `Policy::limited(10)` would forward the live key to any host the provider names, which
-            // is precisely the invariant a caller-supplied base URL and `download_export` claim to hold.
+            // when a redirect crosses hosts -- a custom `x-api-key` survives the hop.
+            // `set_sensitive` redacts `Debug` output and does nothing here. Without this line the
+            // default `Policy::limited(10)` would forward the live key to any host the provider
+            // names, which is precisely the invariant a caller-supplied base URL claims to hold.
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
@@ -275,11 +314,6 @@ impl LseHttpCore {
         &self.base_url
     }
 
-    /// The configured, authenticated HTTP client.
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.http
-    }
-
     /// The configured minimum delay between request starts.
     pub(crate) fn pace(&self) -> Duration {
         self.pace
@@ -290,15 +324,13 @@ impl LseHttpCore {
         self.gate.concurrency
     }
 
-    /// Issue an authenticated `GET` against a path under the base URL and deserialise the JSON body.
+    /// Issue an authenticated `GET` against a path under the base URL and deserialise its JSON.
     ///
     /// Rationed by this core's shared gate, so a caller driving several of these concurrently does
     /// not have to pace them itself.
     ///
     /// # Errors
-    /// Maps a `429` to [`LseError::RateLimited`] (carrying `Retry-After` when present), any other
-    /// non-success status to [`LseError::Api`] with the provider's diagnostic unwrapped from its
-    /// envelope, and a body that will not decode to [`LseError::Deserialize`].
+    /// See [`checked`](Self::checked); a body that will not decode is [`LseError::Deserialize`].
     pub(crate) async fn get_json<T>(
         &self,
         path: &str,
@@ -312,42 +344,161 @@ impl LseHttpCore {
         let _permit = self.enter_gate().await;
 
         let url = format!("{}/{path}", self.base_url);
-        let response = self.http.get(&url).query(query).send().await?;
-        let status = response.status();
+        let response = Self::checked(self.http.get(&url).query(query).send().await?).await?;
 
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            // Surfaced and terminal: pacing policy belongs to the caller, so this never sleeps and
-            // retries on their behalf.
-            let retry_after = parse_retry_after(response.headers());
-
-            // Drain before dropping, so the connection can go back to the pool. A 429 body is a
-            // short JSON detail; dropping the response unread closes the connection instead, and
-            // the caller's retry then pays a fresh TLS handshake for nothing. Discarded rather
-            // than reported -- `retry_after` is already the actionable part, and a read failure
-            // here must not mask the rate limit.
-            let _ = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES).await;
-
-            return Err(LseError::RateLimited { retry_after });
-        }
-
-        if !status.is_success() {
-            let body = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES).await?;
-            return Err(LseError::Api {
-                status: status.as_u16(),
-                message: extract_detail(&body),
-            });
-        }
-
-        // `bytes()`, not `text()`: `text()` copies the whole body out of the response's buffer into a
-        // fresh `String` first, purely to validate UTF-8 that `serde_json` validates again. A
-        // multi-year one-minute backfill runs to hundreds of pages, so that copy is not free, and
-        // `len` for the log line is available either way.
+        // `bytes()`, not `text()`: `text()` copies the whole body into a fresh `String` purely to
+        // validate UTF-8 that `serde_json` validates again.
         let body = response.bytes().await?;
         debug!(len = body.len(), path, "lse response received");
 
         serde_json::from_slice(&body).map_err(|error| LseError::Deserialize {
             message: format!("{path}: {error}"),
         })
+    }
+
+    /// Issue an authenticated `GET` for a file answer and hand back its verified body.
+    ///
+    /// The whole body is held in memory, so callers must bound what they ask for;
+    /// [`fetch_candles`](super::client::LseClient::fetch_candles) asks for chunks of a bounded
+    /// number of bars. See [`get_file_into`](Self::get_file_into) for what is verified.
+    ///
+    /// # Errors
+    /// See [`get_file_into`](Self::get_file_into).
+    pub(crate) async fn get_file(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<(Vec<u8>, FileHead), LseError> {
+        let mut body = Vec::new();
+        let head = self.get_file_into(path, query, &mut body).await?;
+        Ok((body, head))
+    }
+
+    /// Issue an authenticated `GET` for a file answer and stream its body into `sink`, verifying
+    /// it as it goes.
+    ///
+    /// The provider builds a file whole before sending it, then sends its exact length in
+    /// `Content-Length` and its SHA-256 in `x-checksum-sha256`. Each chunk is hashed as it arrives
+    /// and written to `sink`; after the last byte, the count and the digest must both match.
+    ///
+    /// A failure leaves whatever was written in `sink`: the caller discards it. The provider
+    /// ignores range requests and keeps nothing once it has sent a file, so a cut or damaged
+    /// transfer can only be requested again whole.
+    ///
+    /// `x-export-rows` is not checked: it is not the file's row count. A six-hour hourly read
+    /// declared 6 rows and carried 6, but a three-day one declared 4,178 and carried 73 (measured
+    /// 2026-11-27), so it appears to count the stored rows the bars were built from. The checksum
+    /// already covers every byte of the body.
+    ///
+    /// Rationed by this core's gate, and the permit is held until the last byte: the provider holds
+    /// one download open per key.
+    ///
+    /// # Errors
+    /// See [`checked`](Self::checked) for a refusal. A success answer without a usable checksum is
+    /// [`LseError::MissingChecksum`], and a body that hashes otherwise is
+    /// [`LseError::IntegrityMismatch`]. A body cut short of its `Content-Length` is refused by the
+    /// HTTP stack as [`LseError::Http`]. A failed write to `sink` is [`LseError::Io`].
+    pub(crate) async fn get_file_into<W>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        sink: &mut W,
+    ) -> Result<FileHead, LseError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let _permit = self.enter_gate().await;
+
+        let url = format!("{}/{path}", self.base_url);
+        let request = self.http.get(&url).query(query).timeout(DOWNLOAD_TIMEOUT);
+        let mut response = Self::checked(request.send().await?).await?;
+
+        let headers = response.headers();
+        let declared_sha256 = header_str(headers, CHECKSUM_HEADER)
+            .map(str::to_ascii_lowercase)
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(LseError::MissingChecksum)?;
+        let rows_charged = header_str(headers, ROWS_HEADER).and_then(|rows| rows.parse().ok());
+        let export_id = header_str(headers, EXPORT_ID_HEADER).map(str::to_owned);
+        let file_name = header_str(headers, reqwest::header::CONTENT_DISPOSITION.as_str())
+            .and_then(disposition_file_name);
+        let adjusted = header_str(headers, ADJUSTED_HEADER).and_then(|flag| match flag {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        });
+
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        while let Some(chunk) = response.chunk().await? {
+            hasher.update(&chunk);
+            received += chunk.len() as u64;
+            sink.write_all(&chunk)
+                .await
+                .map_err(|source| LseError::Io {
+                    message: format!("writing the body of {path}"),
+                    source,
+                })?;
+        }
+        sink.flush().await.map_err(|source| LseError::Io {
+            message: format!("flushing the body of {path}"),
+            source,
+        })?;
+
+        // A body cut short of its `Content-Length` never gets here: the HTTP stack refuses it. The
+        // checksum covers every byte of what did arrive.
+        let actual = hex::encode(hasher.finalize());
+        if actual != declared_sha256 {
+            return Err(LseError::IntegrityMismatch {
+                expected: declared_sha256,
+                actual,
+            });
+        }
+        debug!(len = received, path, "lse file received and verified");
+
+        Ok(FileHead {
+            bytes: received,
+            sha256: actual,
+            rows_charged,
+            export_id,
+            file_name,
+            adjusted,
+        })
+    }
+
+    /// Pass a success response through, or turn a refusal into its typed error.
+    ///
+    /// # Errors
+    /// A `429` is [`LseError::RateLimited`], carrying `Retry-After` and the provider's code when
+    /// present. Any other non-success status, an unfollowed redirect included, is
+    /// [`LseError::Api`] with the provider's code and sentence.
+    async fn checked(response: reqwest::Response) -> Result<reqwest::Response, LseError> {
+        let status = response.status();
+
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            // Surfaced and terminal: pacing policy belongs to the caller, so this never sleeps and
+            // retries on their behalf.
+            let retry_after = parse_retry_after(response.headers());
+            // A read failure here must not mask the rate limit, so it costs only the code.
+            let code = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES)
+                .await
+                .ok()
+                .and_then(|body| extract_refusal(&body).0);
+
+            return Err(LseError::RateLimited { retry_after, code });
+        }
+
+        if !status.is_success() {
+            let body = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES).await?;
+            let (code, message) = extract_refusal(&body);
+            return Err(LseError::Api {
+                status: status.as_u16(),
+                code,
+                message,
+            });
+        }
+
+        Ok(response)
     }
 }
 
@@ -370,6 +521,33 @@ pub(crate) fn api_key_from_env() -> Result<String, String> {
     env::var(API_KEY_ENV).map_err(|error| match error {
         env::VarError::NotPresent => format!("{API_KEY_ENV} is not set"),
         env::VarError::NotUnicode(_) => format!("{API_KEY_ENV} is set but is not valid UTF-8"),
+    })
+}
+
+/// A header's value as trimmed text, if present and visible ASCII.
+fn header_str<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+}
+
+/// The `filename` parameter of a `Content-Disposition` value, quoted or not.
+///
+/// The provider sends `attachment; filename="AAPL_us_stocks_1m_....parquet"`. Only the plain
+/// `filename` parameter is read; the provider sends no extended `filename*` form.
+fn disposition_file_name(value: &str) -> Option<String> {
+    value.split(';').find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("filename") {
+            return None;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|quoted| quoted.strip_suffix('"'))
+            .unwrap_or(value);
+        (!value.is_empty()).then(|| value.to_owned())
     })
 }
 
@@ -481,8 +659,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn two_cores_built_separately_do_not_share_a_gate() {
-        // The claim the module documentation makes: rationing is per core, so a consumer driving
-        // both hosts gets the sum of the two rates, not one shared budget.
+        // The claim the module documentation makes: rationing is per core, so two clients built
+        // separately get the sum of the two rates, not one shared budget.
         let one = LseHttpCore::new("k", TEST_BASE).unwrap();
         let two = LseHttpCore::new("k", TEST_BASE).unwrap();
 
@@ -498,7 +676,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn clones_of_one_core_share_its_gate() {
         // The counterpart claim: cloning a client must not multiply its rate.
-        let core = LseHttpCore::new("k", TEST_BASE).unwrap();
+        // Two permits, so the second caller waits on the pace alone; with the default one it
+        // would wait for the first permit, which this test never releases.
+        let mut core = LseHttpCore::new("k", TEST_BASE).unwrap();
+        core.set_concurrency(2);
         let clone = core.clone();
 
         let start = Instant::now();
@@ -571,7 +752,7 @@ mod tests {
         assert_eq!(parse_retry_after(&HeaderMap::new()), None);
     }
 
-    /// The bound that makes the `vault_concurrency` claim true: however many callers want in, only
+    /// The bound that makes the `with_concurrency` claim true: however many callers want in, only
     /// `concurrency` of them are ever inside at once.
     #[tokio::test]
     async fn the_gate_never_admits_more_callers_than_its_concurrency() {

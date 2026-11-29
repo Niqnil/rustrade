@@ -1,13 +1,16 @@
 use crate::{
     UnindexedAccountSnapshot,
     balance::{AssetBalance, Balance, MarginDetails},
+    error::OrderError,
     exchange::mock::orders::{
-        AlreadyResting, OpenOrder, OpenOrderEntry, OpenOrders, Reservation, RestingOrder, as_open,
+        AlreadyResting, NotQueued, OpenOrder, OpenOrderEntry, OpenOrders, Rank, Reservation,
+        RestingOrder, as_open,
     },
     margin::MarginEffect,
     order::{
         Order, UnindexedInactiveOrder,
         id::ClientOrderId,
+        report::OrderReport,
         state::{Cancelled, Expired, Filled, InactiveOrderState, Open, OrderState},
     },
     trade::Trade,
@@ -21,6 +24,14 @@ use rustrade_instrument::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// An order the venue accepted and later refused, its state the error it was refused with: see
+/// [`AccountState::ack_refused`].
+pub type RefusedOrder = Order<
+    ExchangeId,
+    InstrumentNameExchange,
+    OrderError<AssetNameExchange, InstrumentNameExchange>,
+>;
 
 #[derive(Debug)]
 pub struct AccountState {
@@ -43,6 +54,10 @@ pub struct AccountState {
     /// else records an expiry, so a snapshot has no other source for it — whereas a fill is already
     /// in [`trades`](Self::trades). Grows with the run, like `trades` and `orders_cancelled`.
     orders_expired: FnvHashMap<ClientOrderId, Order<ExchangeId, InstrumentNameExchange, Expired>>,
+    /// Orders the venue accepted, held, and then refused on release for breaking an order rule,
+    /// each with the error it was refused with, kept so an order-state lookup can report how it
+    /// ended. Grows with the run, like `orders_cancelled`.
+    orders_refused: FnvHashMap<ClientOrderId, RefusedOrder>,
     trades: Vec<Trade<AssetNameExchange, InstrumentNameExchange>>,
     /// Whether this is a margin account, which reports every balance's loan, or a cash account,
     /// which reports none and borrows nothing. Set by [`enable_margin`](Self::enable_margin).
@@ -68,6 +83,7 @@ impl AccountState {
             orders_cancelled,
             orders_filled: FnvHashMap::default(),
             orders_expired: FnvHashMap::default(),
+            orders_refused: FnvHashMap::default(),
             trades,
             margin: false,
             loans_changed: 0,
@@ -168,8 +184,54 @@ impl AccountState {
         self.orders_open.remove(cid)
     }
 
-    /// Puts `order` on the book holding `reservation`, unless an order is already resting under
-    /// its [`ClientOrderId`].
+    /// Replaces the order queued under `order`'s [`ClientOrderId`] with `order`, the same order
+    /// amended, holding `reservation`: see [`OpenOrders::amend`]. Returns the order it replaced,
+    /// with what was held against it.
+    ///
+    /// The caller has already committed `reservation` in place of the replaced one's, and
+    /// reported the replaced reservation's
+    /// [`unreported_interest`](Reservation::unreported_interest) or carried it into
+    /// `reservation`: dropped, that charge is never reported.
+    ///
+    /// # Errors
+    /// [`NotQueued`], as [`OpenOrders::amend`], leaving the book exactly as it was.
+    pub fn amend_order(
+        &mut self,
+        order: OpenOrder,
+        reservation: Option<Reservation>,
+        rank: Rank,
+    ) -> Result<RestingOrder, NotQueued> {
+        self.orders_open.amend(order, reservation, rank)
+    }
+
+    /// [`amend_order`](Self::amend_order) for the order queued under `from`, moving it to
+    /// `order`'s [`ClientOrderId`]: see [`OpenOrders::amend_renaming`]. Forgets how an earlier
+    /// order under the new id ended, as [`book`](Self::book) does.
+    ///
+    /// # Errors
+    /// [`NotQueued`], as [`OpenOrders::amend_renaming`], leaving the book exactly as it was.
+    ///
+    /// # Panics
+    /// As [`OpenOrders::amend_renaming`].
+    pub fn amend_order_renaming(
+        &mut self,
+        from: &ClientOrderId,
+        order: OpenOrder,
+        reservation: Option<Reservation>,
+        rank: Rank,
+    ) -> Result<RestingOrder, NotQueued> {
+        let cid = order.key.cid.clone();
+        let replaced = self
+            .orders_open
+            .amend_renaming(from, order, reservation, rank)?;
+        if *from != cid {
+            self.forget_ended(&cid);
+        }
+        Ok(replaced)
+    }
+
+    /// Puts `resting` on the book, the order holding its reservation until its deadline if it has
+    /// one, unless an order is already resting under its [`ClientOrderId`].
     ///
     /// A client order id names one order at a time, not one for good: once an order has ended its
     /// id may name a new one. So booking forgets how an earlier order under the same id ended,
@@ -177,32 +239,36 @@ impl AccountState {
     /// it twice.
     ///
     /// # Errors
-    /// [`AlreadyResting`], with `order` and `reservation` handed back and nothing changed, if an
-    /// order is already resting under its id. See [`OpenOrders::insert`].
-    pub fn book(
-        &mut self,
-        order: OpenOrder,
-        reservation: Option<Reservation>,
-    ) -> Result<(), AlreadyResting> {
-        let cid = order.key.cid.clone();
-        self.orders_open.insert(order, reservation)?;
+    /// [`AlreadyResting`], with `resting` handed back and nothing changed, if an order is already
+    /// resting under its id. See [`OpenOrders::insert`].
+    pub fn book(&mut self, resting: RestingOrder) -> Result<(), AlreadyResting> {
+        let cid = resting.order.key.cid.clone();
+        self.orders_open.insert(resting)?;
         self.forget_ended(&cid);
         Ok(())
     }
 
-    /// Holds `order` until its venue releases it, with `reservation` held against it, unless an
-    /// order is already resting under its [`ClientOrderId`]. Forgets how an earlier order under
+    /// Gives each open order with no deadline the one `deadline_for` answers for it. See
+    /// [`OpenOrders::resolve_deadlines`].
+    ///
+    /// # Errors
+    /// The first error `deadline_for` returns.
+    pub fn resolve_deadlines<E>(
+        &mut self,
+        deadline_for: impl FnMut(&OpenOrder) -> Result<Option<DateTime<Utc>>, E>,
+    ) -> Result<(), E> {
+        self.orders_open.resolve_deadlines(deadline_for)
+    }
+
+    /// Holds `resting` until its venue releases it, with its reservation held against it, unless
+    /// an order is already resting under its [`ClientOrderId`]. Forgets how an earlier order under
     /// the id ended, as [`book`](Self::book) does.
     ///
     /// # Errors
     /// [`AlreadyResting`], as for [`book`](Self::book). See [`OpenOrders::hold`].
-    pub fn hold(
-        &mut self,
-        order: OpenOrder,
-        reservation: Option<Reservation>,
-    ) -> Result<(), AlreadyResting> {
-        let cid = order.key.cid.clone();
-        self.orders_open.hold(order, reservation)?;
+    pub fn hold(&mut self, resting: RestingOrder) -> Result<(), AlreadyResting> {
+        let cid = resting.order.key.cid.clone();
+        self.orders_open.hold(resting)?;
         self.forget_ended(&cid);
         Ok(())
     }
@@ -219,6 +285,7 @@ impl AccountState {
         self.orders_cancelled.remove(cid);
         self.orders_filled.remove(cid);
         self.orders_expired.remove(cid);
+        self.orders_refused.remove(cid);
     }
 
     /// Records that `order` was cancelled, so it is reported by a later account snapshot and a
@@ -264,11 +331,23 @@ impl AccountState {
             Some(filled.clone().map_state(InactiveOrderState::FullyFilled))
         } else if let Some(cancelled) = self.orders_cancelled.get(cid) {
             Some(cancelled.clone().map_state(InactiveOrderState::Cancelled))
+        } else if let Some(expired) = self.orders_expired.get(cid) {
+            Some(expired.clone().map_state(InactiveOrderState::Expired))
         } else {
-            self.orders_expired
+            self.orders_refused
                 .get(cid)
-                .map(|expired| expired.clone().map_state(InactiveOrderState::Expired))
+                .map(|refused| refused.clone().map_state(InactiveOrderState::OpenFailed))
         }
+    }
+
+    /// Records that `order`, accepted and held, was refused on release with the error it carries
+    /// as its state, so an order-state lookup can report it. Not listed by an account snapshot,
+    /// like a filled order.
+    ///
+    /// Replaces whatever the ledgers held for an earlier order under the same id.
+    pub fn ack_refused(&mut self, order: RefusedOrder) {
+        self.forget_ended(&order.key.cid);
+        self.orders_refused.insert(order.key.cid.clone(), order);
     }
 
     /// Records that `order` reached its own deadline, so it is reported by a later account snapshot
@@ -337,6 +416,32 @@ impl AccountState {
         self.trades
             .iter()
             .filter(move |trade| trade.time_exchange >= time_since)
+    }
+
+    /// What `asset`'s balance would be once each of `reservations` that holds it is released in
+    /// turn by [`release_reservation`](Self::release_reservation) with `auto_repay_at_cancel`,
+    /// changing nothing. `None` for an asset the account has never held.
+    ///
+    /// For a caller that must know what cancelling orders leaves before it decides to cancel them.
+    pub fn balance_after_releases<'a>(
+        &self,
+        asset: &AssetNameExchange,
+        reservations: impl IntoIterator<Item = &'a Reservation>,
+        auto_repay_at_cancel: bool,
+    ) -> Option<Balance> {
+        let mut balance = self.balances.get(asset)?.balance;
+        for reservation in reservations {
+            if reservation.asset != *asset {
+                continue;
+            }
+            // As `release`, then `repay_loan`, do it.
+            balance.free += reservation.amount;
+            if auto_repay_at_cancel && !reservation.loan().is_zero() {
+                let available = reservation.loan().min(balance.free);
+                repay(&mut balance, available);
+            }
+        }
+        Some(balance)
     }
 
     pub fn balance_mut(
@@ -450,6 +555,30 @@ impl AccountState {
         );
 
         balance.balance.free += amount;
+        balance.time_exchange = time_exchange;
+
+        balance.clone()
+    }
+
+    /// Takes back `amount` of `asset` that a [`release`](Self::release) just gave to `free`,
+    /// whatever `free` holds now: the exact inverse of `release`.
+    ///
+    /// For a caller that released a hold to try something in its place and must put the hold back
+    /// when that is refused. Unlike [`reserve`](Self::reserve) it is never refused: a
+    /// [`charge`](Self::charge) may have taken `free` below zero while the hold was out of it, and
+    /// undoing the release must leave `free` there, not refuse to restore the hold.
+    ///
+    /// # Panics
+    /// Panics if `asset` has no balance — see [`reserve`](Self::reserve).
+    pub fn restore_hold(
+        &mut self,
+        asset: &AssetNameExchange,
+        amount: Decimal,
+        time_exchange: DateTime<Utc>,
+    ) -> AssetBalance<AssetNameExchange> {
+        let balance = self.balance_expect(asset);
+
+        balance.balance.free -= amount;
         balance.time_exchange = time_exchange;
 
         balance.clone()
@@ -945,9 +1074,9 @@ pub struct Lending {
 /// which order it holds, silently.
 ///
 /// Also what restoring an [`AccountStateSnapshot`] that lists one id twice among its open orders,
-/// or twice among its cancelled, filled or expired ones, returns.
+/// or twice among its cancelled, filled, expired or refused ones, returns.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("account snapshot lists {0} more than once among its open and cancelled orders")]
+#[error("account snapshot lists {0} more than once among its orders")]
 pub struct DuplicateSeededOrder(pub ClientOrderId);
 
 /// An [`AccountState`] as plain data, which [`AccountState::from_snapshot`] rebuilds exactly: one
@@ -962,6 +1091,8 @@ pub struct AccountStateSnapshot {
     orders_cancelled: Vec<Order<ExchangeId, InstrumentNameExchange, Cancelled>>,
     orders_filled: Vec<Order<ExchangeId, InstrumentNameExchange, Filled>>,
     orders_expired: Vec<Order<ExchangeId, InstrumentNameExchange, Expired>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    orders_refused: Vec<RefusedOrder>,
     trades: Vec<Trade<AssetNameExchange, InstrumentNameExchange>>,
     margin: bool,
     loans_changed: u64,
@@ -994,6 +1125,11 @@ impl AccountStateSnapshot {
                     .iter()
                     .map(|order| &order.key.instrument),
             )
+            .chain(
+                self.orders_refused
+                    .iter()
+                    .map(|order| &order.key.instrument),
+            )
             .chain(self.trades.iter().map(|trade| &trade.instrument))
     }
 }
@@ -1022,6 +1158,7 @@ impl AccountState {
             orders_cancelled: by_id(&self.orders_cancelled),
             orders_filled: by_id(&self.orders_filled),
             orders_expired: by_id(&self.orders_expired),
+            orders_refused: by_id(&self.orders_refused),
             trades: self.trades.clone(),
             margin: self.margin,
             loans_changed: self.loans_changed,
@@ -1033,7 +1170,7 @@ impl AccountState {
     ///
     /// # Errors
     /// [`DuplicateSeededOrder`] if `snapshot` lists one [`ClientOrderId`] twice among its open
-    /// orders, or twice among its cancelled, its filled or its expired orders.
+    /// orders, or twice among its cancelled, its filled, its expired or its refused orders.
     pub fn from_snapshot(snapshot: AccountStateSnapshot) -> Result<Self, DuplicateSeededOrder> {
         fn by_id<State>(
             orders: Vec<Order<ExchangeId, InstrumentNameExchange, State>>,
@@ -1057,6 +1194,7 @@ impl AccountState {
             orders_cancelled,
             orders_filled,
             orders_expired,
+            orders_refused,
             trades,
             margin,
             loans_changed,
@@ -1071,6 +1209,7 @@ impl AccountState {
             orders_cancelled: by_id(orders_cancelled)?,
             orders_filled: by_id(orders_filled)?,
             orders_expired: by_id(orders_expired)?,
+            orders_refused: by_id(orders_refused)?,
             trades,
             margin,
             loans_changed,
@@ -1102,7 +1241,9 @@ impl TryFrom<UnindexedAccountSnapshot> for AccountState {
 
         let mut orders_open = OpenOrders::default();
         let mut orders_cancelled = FnvHashMap::default();
-        for order in instruments.into_iter().flat_map(|snapshot| snapshot.orders) {
+        for OrderReport { order, .. } in
+            instruments.into_iter().flat_map(|snapshot| snapshot.orders)
+        {
             match &order.state {
                 OrderState::Active(_) => {
                     // `as_open` yields `None` for an active order that is not yet open — an
@@ -1116,7 +1257,7 @@ impl TryFrom<UnindexedAccountSnapshot> for AccountState {
                     }
                     // Seeded, not booked here: the venue holds nothing against it.
                     orders_open
-                        .insert(open, None)
+                        .insert(RestingOrder::new(open, None))
                         .map_err(|_| DuplicateSeededOrder(cid))?;
                 }
                 OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
@@ -1149,6 +1290,7 @@ impl TryFrom<UnindexedAccountSnapshot> for AccountState {
             orders_cancelled,
             orders_filled: FnvHashMap::default(),
             orders_expired: FnvHashMap::default(),
+            orders_refused: FnvHashMap::default(),
             trades: vec![],
             margin: false,
             loans_changed: 0,
@@ -1433,12 +1575,37 @@ mod tests {
         assert_eq!(credited.balance, Balance::new(dec!(65), dec!(5)));
     }
 
+    #[test]
+    fn restoring_a_hold_undoes_its_release_even_with_free_below_zero() {
+        let mut account = account_with_usd(dec!(100));
+        account
+            .reserve(&usd(), dec!(60), DateTime::<Utc>::MIN_UTC)
+            .unwrap();
+        let _ = account.charge(&usd(), dec!(-50), DateTime::<Utc>::MIN_UTC);
+        assert_eq!(usd_balance(&account), Balance::new(dec!(50), dec!(-10)));
+
+        let released = account.release(&usd(), dec!(60), DateTime::<Utc>::MIN_UTC);
+        assert_eq!(released.balance, Balance::new(dec!(50), dec!(50)));
+
+        let later = DateTime::<Utc>::MIN_UTC + chrono::TimeDelta::seconds(1);
+        let restored = account.restore_hold(&usd(), dec!(60), later);
+        assert_eq!(
+            restored.balance,
+            Balance::new(dec!(50), dec!(-10)),
+            "held again although free is below the hold"
+        );
+        assert_eq!(restored.time_exchange, later);
+        assert_eq!(usd_balance(&account), Balance::new(dec!(50), dec!(-10)));
+    }
+
     /// A snapshot holding `orders`, as a configured `initial_state` would.
     fn snapshot_of(orders: impl IntoIterator<Item = UnindexedOrder>) -> UnindexedAccountSnapshot {
         let mut orders = orders.into_iter();
         let first = orders.next().unwrap();
         let mut snapshot = spot_config_holding("1", "1000", first).initial_state;
-        snapshot.instruments[0].orders.extend(orders);
+        snapshot.instruments[0]
+            .orders
+            .extend(orders.map(OrderReport::state_only));
         snapshot
     }
 
@@ -1640,5 +1807,61 @@ mod tests {
         account.repay_loan(&usd(), dec!(20), at);
         assert_eq!(account.loans_changed(), 1);
         assert_eq!(account.loans().count(), 0);
+    }
+
+    #[test]
+    fn balance_after_releases_predicts_releasing_each_reservation_in_turn() {
+        let held = |amount, borrowed, excess_borrowed| Reservation {
+            asset: usd(),
+            amount,
+            borrowed,
+            excess_borrowed,
+            effect: MarginEffect::Borrow,
+            unreported_interest: vec![],
+        };
+        // The second's loan is more than the first's repay leaves free, so the order counts.
+        let reservations = [
+            held(dec!(1), dec!(1), Decimal::ZERO),
+            held(dec!(1), dec!(1), dec!(2)),
+            Reservation {
+                asset: AssetNameExchange::new("eur"),
+                ..held(dec!(5), dec!(5), Decimal::ZERO)
+            },
+        ];
+        let at = Utc::now();
+        let account = || {
+            AccountState::new(
+                FnvHashMap::from_iter([(
+                    usd(),
+                    AssetBalance::new(
+                        usd(),
+                        Balance::new_margin(dec!(2), Decimal::ZERO, dec!(4), dec!(0.5)),
+                        at,
+                    ),
+                )]),
+                OpenOrders::default(),
+                FnvHashMap::default(),
+                vec![],
+            )
+        };
+
+        let mut predictions = vec![];
+        for auto_repay_at_cancel in [true, false] {
+            let predicted =
+                account().balance_after_releases(&usd(), &reservations, auto_repay_at_cancel);
+
+            let mut released = account();
+            for reservation in reservations.iter().filter(|held| held.asset == usd()) {
+                released.release_reservation(reservation, auto_repay_at_cancel, at);
+            }
+            assert_eq!(predicted, Some(usd_balance(&released)));
+            predictions.push(predicted);
+        }
+        assert_ne!(predictions[0], predictions[1], "only one of them repays");
+        assert_eq!(
+            account().balance_after_releases(&AssetNameExchange::new("eur"), &reservations, true),
+            None,
+            "an asset never held"
+        );
     }
 }

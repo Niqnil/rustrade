@@ -37,10 +37,8 @@ jobs:
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
-        with:
-          components: rustfmt, clippy
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
 
       # Fails in seconds on a tag that does not match every crate's version, before the tests run
       # rather than after them. The publish step checks again, since it can be re-run on its own.
@@ -81,8 +79,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
 
       # Trusted publishing: no long-lived crates.io token exists. The token this returns expires
       # after 30 minutes and is revoked when the job ends.
@@ -97,9 +95,17 @@ jobs:
       # The script publishes with `--no-verify`, so no build script or proc macro runs while the
       # token is set; the validate job, which has no token, builds and tests the tree. Dropping that
       # flag would hand the token to every dependency's build script.
+      #
+      # Packaging a crate resolves its dependencies, including the workspace crates this run
+      # published seconds earlier, from the crates.io index, where `.cargo/config.toml`'s 7-day
+      # minimum publish age refuses them as too new (checked with `cargo package` on Cargo 1.100).
+      # The override lifts it for this step only. Other dependencies stay as the committed
+      # `Cargo.lock` locks them: the validate job builds `--locked`, so a lock that does not cover
+      # every requirement fails there, before anything is published.
       - name: Publish crates
         run: ./.github/scripts/publish-crates.sh
         env:
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
           RELEASE_TAG: ${{ github.ref_name }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 

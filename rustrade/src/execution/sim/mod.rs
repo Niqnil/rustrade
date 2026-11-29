@@ -4,7 +4,7 @@ use crate::{
         clock::{EngineClock, HistoricalClock},
         state::position::PositionSeed,
     },
-    error::BarterError,
+    error::RustradeError,
     execution::{
         AccountStreamEvent,
         request::{ExecutionRequest, dropped_open},
@@ -17,19 +17,23 @@ use futures::{Stream, stream::FusedStream};
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
-    exchange::mock::{SimulatedVenue, VenueOutcome},
+    error::OrderError,
+    exchange::mock::{CorporateActionResponse, SimulatedVenue, VenueOutcome},
     indexer::AccountEventIndexer,
     market::MarketObservation,
     order::{
-        Order, OrderEvent,
+        Order, OrderEvent, UnindexedOrderKey,
+        deadline::OrderDeadline,
+        report::OrderReport,
         request::{
-            CancelThenOpen, OnCancelFailure, OrderRequestCancel, OrderRequestOpen,
-            UnindexedOrderResponseCancel,
+            CancelThenOpen, OnCancelFailure, OrderRequestAmend, OrderRequestCancel,
+            OrderRequestOpen, UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
         state::UnindexedOrderState,
     },
 };
 use rustrade_instrument::{
+    corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     exchange::{ExchangeId, ExchangeIndex},
     instrument::{InstrumentIndex, name::InstrumentNameExchange},
 };
@@ -108,6 +112,8 @@ enum Deliverable {
     OpenResponse(Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>),
     /// The response to an [`ExecutionRequest::Cancel`].
     CancelResponse(UnindexedOrderResponseCancel),
+    /// The response to an [`ExecutionRequest::Amend`].
+    AmendResponse(UnindexedOrderResponseAmend),
 }
 
 /// Something a venue has yet to do: a request the `Engine` has issued, or a deadline of its own.
@@ -119,6 +125,7 @@ enum Deliverable {
 enum Action {
     Open(OrderRequestOpen<ExchangeId, InstrumentNameExchange>),
     Cancel(OrderRequestCancel<ExchangeId, InstrumentNameExchange>),
+    Amend(OrderRequestAmend<ExchangeId, InstrumentNameExchange>),
     /// Cancel, then open once the cancels' answers have reached the `Engine` side: see
     /// [`ExecutionRequest::CancelThenOpen`] and [`SimRunner`]'s `# A cancel-then-open group`.
     CancelThenOpen {
@@ -287,7 +294,7 @@ impl Ord for ScheduledEvent {
 /// three thousand simultaneous fills reach this limit too. The budget is per source event —
 /// `since_source` is reset when a source event is returned, *before* that event is routed to the
 /// venues, and when a venue is woken at its own deadline — so the accounting is right, but a run abandoned this way is reporting a wide book
-/// rather than the feedback cycle [`BarterError::SimFeedbackLoop`] names. Raise the limit with
+/// rather than the feedback cycle [`RustradeError::SimFeedbackLoop`] names. Raise the limit with
 /// [`SimRunner::with_feedback_limit`] if that is the case.
 ///
 /// # Booking a request does not spend from it
@@ -309,8 +316,16 @@ const CLASS_AUX: u8 = 1;
 /// Precedence of an account deliverable within one instant.
 const CLASS_ACCOUNT: u8 = 2;
 
+/// Precedence of an order's [`cancel_after`] deadline within one instant: after every account
+/// deliverable, so a fill or acknowledgement stamped at the deadline reaches the `Engine` first,
+/// and before market data, so the cancel the `Engine` sends at the deadline acts before a tick
+/// stamped then can fill the order.
+///
+/// [`cancel_after`]: rustrade_execution::order::request::RequestOpen::cancel_after
+const CLASS_DEADLINE: u8 = 3;
+
 /// Precedence of a market data event within one instant.
-const CLASS_MARKET: u8 = 3;
+const CLASS_MARKET: u8 = 4;
 
 /// Precedence of a source event within one instant. See [`SimRunner`]'s ordering contract.
 fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
@@ -385,7 +400,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// | 0 | venue-bound actions — requests this runner has yet to book, venues' own deadlines |
 /// | 1 | auxiliary and control — corporate actions, contract expiries |
 /// | 2 | account — balances, trades, order responses |
-/// | 3 | market data |
+/// | 3 | order deadlines — an order's `cancel_after` running out |
+/// | 4 | market data |
 ///
 /// Actions leading is the tie-break described above: of the things stamped `T`, a venue acts on
 /// what it was handed before the `Engine` is shown anything. Auxiliary events keeping the next tie
@@ -393,7 +409,26 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// fill stamped at that instant is applied to it. Account events preceding market data at one
 /// instant is the rule this type exists for — a fill stamped at `T` must reach the `Engine` before
 /// the market event at `T` marks the resulting position to that price, or the terminal
-/// `pnl_unrealised` describes a position the run did not hold.
+/// `pnl_unrealised` describes a position the run did not hold. An order deadline follows every
+/// account event at its instant, so the `Engine` has a fill stamped at the deadline before it
+/// decides what is left to cancel, and precedes market data, so the cancel it sends acts before a
+/// tick at that instant could fill the order. See `# An order's cancel_after`.
+///
+/// # A corporate action reaches the venues too
+/// A [`CorporateAction`](EngineEvent::CorporateAction) in the source is handed to every venue whose
+/// own exchange lists its instrument, with [`SimulatedVenue::apply_corporate_action`], before the
+/// `Engine` is shown it, as a market event is, with the event's rounding `policy`. On a stock split
+/// the venue cancels or adjusts the orders on the instrument, by its
+/// [`MockExecutionConfig::split`](rustrade_execution::client::mock::MockExecutionConfig::split)
+/// rule, restates the account's holding of it, and trades nothing on it until its next market
+/// event. What the venue caused reaches the `Engine` one `from_venue` leg later, so the `Engine`
+/// has already applied the split to its own state when the venue's reports arrive. Options on the
+/// instrument keep their pre-split terms: see the method's `# What it does not do yet`.
+///
+/// The split acts only on what the venue holds when the runner takes it from the source. An order
+/// the `Engine` sent before the split that reaches the venue after it, one `to_venue` leg later,
+/// arrives as a new order on its pre-split terms and is neither cancelled nor adjusted, as at a
+/// live venue that receives it after its own adjustment.
 ///
 /// `class` is compared inside the queue's own ordering, not only where the queue is weighed against
 /// the source. Comparing it at the peek alone would let the queue hand back a low-priority entry
@@ -403,7 +438,7 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// produced precedes that request's response, so "the `Engine` has the response" implies "the
 /// `Engine` has already seen every account event for that order".
 ///
-/// ## Only three of the four classes are ever emitted
+/// ## Only four of the five classes are ever emitted
 ///
 /// An action is a queue entry, not an event: it is run against its venue and produces the next
 /// entries, and the `Engine` never sees it. It shares the queue because both directions are events
@@ -483,6 +518,24 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// - A deadline before the session start, such as that of a seeded order already past it, is
 ///   reached at the session start, so nothing is stamped before the run began.
 ///
+/// # An order's `cancel_after`
+/// An open sent with a
+/// [`cancel_after`](rustrade_execution::order::request::RequestOpen::cancel_after) is timed as the
+/// `ExecutionManager` times it live: from when the open is sent, so its deadline falls
+/// `cancel_after` after the open left, on simulated time. When it falls due this runner emits an
+/// [`AccountEventKind::OrderDeadline`], and the `Engine` cancels what is left of the order.
+///
+/// - An open the venue refused, filled or cancelled at once has no deadline, as live.
+/// - A `cancel_after` shorter than `to_venue` falls due before the open arrives. It is emitted
+///   when the open arrives instead; the `Engine` holds the order for its acknowledgement either
+///   way, so the cancel goes at the same instant.
+/// - An open held behind the cancels of a cancel-then-open group is timed from when it is sent,
+///   once their answers are back.
+/// - A deadline counts as an emitted deliverable towards the feedback budget, so a strategy that
+///   reopens on every zero-delay cancel is reported as a cycle.
+/// - Simulated time ends with the source, as for a venue's own deadlines: no order deadline after
+///   the last source event is emitted.
+///
 /// # Latency is simulated, never slept
 /// A request issued at `T` reaches its venue at `T + to_venue` and its result becomes visible at
 /// `T + to_venue + from_venue`. Both are simulated offsets applied to the queue key, so a run's
@@ -535,7 +588,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// account event then outranks every later source event forever: simulated time never advances and
 /// the source is never drawn again. At most [`with_feedback_limit`](Self::with_feedback_limit)
 /// account deliverables are therefore emitted with no intervening source event or venue deadline,
-/// after which the run is abandoned with [`BarterError::SimFeedbackLoop`], readable via [`error`](Self::error).
+/// after which the run is abandoned with [`RustradeError::SimFeedbackLoop`], readable via
+/// [`error`](Self::error).
 ///
 /// # Panics
 /// Panics if a venue reports an account event or response whose exchange, asset or instrument is
@@ -554,7 +608,7 @@ where
     /// from a caller's loop instead of from a source.
     core: SimCore<MarketKind>,
     /// Why the run was abandoned, if it was. Read through [`SimRunner::error`].
-    error: Option<BarterError>,
+    error: Option<RustradeError>,
     source_done: bool,
     /// Latch: [`Shutdown::AfterDrain`] is emitted exactly once, when the source is exhausted.
     drain_signalled: bool,
@@ -657,7 +711,7 @@ where
     /// single market event, or for a book deep enough that one tick fills that many resting orders
     /// — see [`DEFAULT_FEEDBACK_LIMIT`]. Raising it will not rescue a true zero-delay cycle — that
     /// has no limit at which it terminates — so a run hitting even a large limit is otherwise
-    /// reporting the configuration described in [`BarterError::SimFeedbackLoop`].
+    /// reporting the configuration described in [`RustradeError::SimFeedbackLoop`].
     pub fn with_feedback_limit(mut self, limit: usize) -> Self {
         self.core.feedback_limit = limit;
         self
@@ -671,7 +725,7 @@ where
     /// must check this once the stream has ended**, before treating the terminal state as a
     /// result: the statistics of an abandoned run describe only the portion of the dataset that was
     /// read. [`backtest`](crate::backtest::backtest) does so.
-    pub fn error(&self) -> Option<&BarterError> {
+    pub fn error(&self) -> Option<&RustradeError> {
         self.error.as_ref()
     }
 
@@ -923,7 +977,12 @@ where
         let seeding = venues
             .values()
             .map(|slot| {
-                let mut snapshot = slot.venue.account_snapshot();
+                // Asked for every instrument, the venue names none it could refuse.
+                let mut snapshot = slot.venue.account_snapshot(&[], &[]).map_err(|error| {
+                    SimFault(format!(
+                        "could not read the venue's initial account: {error}"
+                    ))
+                })?;
                 for balance in &mut snapshot.balances {
                     balance.time_exchange = time_engine_start;
                 }
@@ -984,7 +1043,7 @@ where
     }
 
     /// Whether emitting the queue's head would exceed the feedback budget. See [`check_feedback`].
-    pub(crate) fn check_feedback(&self) -> Option<BarterError> {
+    pub(crate) fn check_feedback(&self) -> Option<RustradeError> {
         check_feedback(
             &self.venues,
             &self.pending,
@@ -1114,12 +1173,13 @@ where
 /// Folds one source event into per-instrument market state, hands it to every venue trading it,
 /// and schedules whatever resting orders it filled.
 ///
-/// Anything that is not a market data item is ignored, an account event or a command, except a
-/// reconnect. A reconnect carries no price, and is deliberately *not* treated as clearing the
-/// market: a gap in a feed does not mean the instrument stopped having a price, and a venue that
-/// forgot its market on every reconnect would refuse to match orders it should have matched. It
-/// does say that nothing more is arriving from its exchange, so each venue marks the instruments
-/// it trades whose market data comes from that exchange with
+/// A [`CorporateAction`](EngineEvent::CorporateAction) is handed to the venues too: see
+/// [`route_corporate_action`]. Anything else that is not a market data item is ignored, an account
+/// event or a command, except a reconnect. A reconnect carries no price, and is deliberately *not*
+/// treated as clearing the market: a gap in a feed does not mean the instrument stopped having a
+/// price, and a venue that forgot its market on every reconnect would refuse to match orders it
+/// should have matched. It does say that nothing more is arriving from its exchange, so each venue
+/// marks the instruments it trades whose market data comes from that exchange with
 /// [`SimulatedVenue::mark_market_stale`] at `time`, the instant the source carried it at. Only
 /// [`StaleMarketPolicy::Wait`](rustrade_execution::fill::StaleMarketPolicy::Wait) reads the mark.
 /// The end of the data needs no mark: nothing arrives after it, and
@@ -1163,6 +1223,27 @@ where
                     slot.venue.mark_market_stale(name, time);
                 }
             }
+            return Ok(Routed::Now);
+        }
+        EngineEvent::CorporateAction {
+            id,
+            instrument,
+            kind,
+            policy,
+            effective_time,
+        } => {
+            route_corporate_action::<MarketKind>(
+                venues,
+                market,
+                pending,
+                seq,
+                wakeups,
+                id,
+                *instrument,
+                kind,
+                *policy,
+                *effective_time,
+            )?;
             return Ok(Routed::Now);
         }
         _ => return Ok(Routed::Now),
@@ -1220,6 +1301,73 @@ where
     Ok(routed)
 }
 
+/// Hands a corporate action to every venue whose own exchange lists `instrument`, with
+/// [`SimulatedVenue::apply_corporate_action`] under the event's `policy`, and schedules what each
+/// caused, one `from_venue` leg after `effective_time`, as a tick-caused fill is.
+///
+/// The source event is shown to the `Engine` at once, and it ranks ahead of account deliverables at
+/// its instant, so the `Engine` applies the action to its own state before it sees what the venue
+/// did: an order the venue cancelled on a split arrives as a report of an order the `Engine` has
+/// already rescaled.
+///
+/// When any venue applies it, the market folded so far for `instrument` is dropped, so the next
+/// event starts a new fold rather than mixing post-split prices into pre-split ones.
+#[allow(clippy::too_many_arguments)] // The queue's parts, borrowed apart as `route_market` borrows them.
+fn route_corporate_action<MarketKind>(
+    venues: &mut FnvIndexMap<ExchangeIndex, SimVenue>,
+    market: &mut FnvHashMap<InstrumentIndex, MarketKind::State>,
+    pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
+    seq: &mut u64,
+    wakeups: &mut Wakeups,
+    id: &str,
+    instrument: InstrumentIndex,
+    kind: &CorporateActionKind,
+    policy: SplitRoundingPolicy,
+    effective_time: DateTime<Utc>,
+) -> Result<(), SimFault>
+where
+    MarketKind: VenueMarketUpdate,
+{
+    let mut applied = false;
+    for (exchange, slot) in venues.iter_mut() {
+        let Some(name) = slot
+            .indexer
+            .map
+            .find_own_instrument_name_exchange(instrument)
+        else {
+            continue;
+        };
+
+        // No clone: the name borrows `slot.indexer`, a field apart from `slot.venue`.
+        let outcome = slot
+            .venue
+            .apply_corporate_action(id, name, kind, policy, effective_time);
+        applied |= outcome.response == CorporateActionResponse::Applied;
+
+        // The action moves the venue's clock, and cancelling an order can end a loan, so either
+        // can move its next deadline.
+        wakeups.arm(pending, seq, *exchange, &slot.venue);
+
+        if outcome.events.is_empty() {
+            continue;
+        }
+
+        let delivers = checked_offset(
+            effective_time,
+            slot.from_venue,
+            "what a corporate action caused arriving at the Engine",
+        )?;
+
+        schedule_events(pending, seq, *exchange, delivers, outcome.events);
+    }
+
+    if applied {
+        market.remove(&instrument);
+    }
+
+    Ok(())
+}
+
 /// Decide whether emitting another account deliverable would exceed the feedback budget.
 ///
 /// Returns the error to abandon the run with, or `None` to proceed. `None` on an empty queue or an
@@ -1238,7 +1386,7 @@ fn check_feedback(
     pending: &BinaryHeap<Reverse<ScheduledEvent>>,
     since_source: usize,
     limit: usize,
-) -> Option<BarterError> {
+) -> Option<RustradeError> {
     if since_source < limit {
         return None;
     }
@@ -1249,7 +1397,7 @@ fn check_feedback(
         return None;
     }
 
-    Some(BarterError::SimFeedbackLoop {
+    Some(RustradeError::SimFeedbackLoop {
         exchange: venues.get(&next.exchange)?.venue.exchange,
         time: next.time,
         limit,
@@ -1322,6 +1470,9 @@ fn drain_requests(
                 }
                 ExecutionRequest::Cancel(request) => {
                     Action::Cancel(index_request(&slot.indexer, &request, "cancel")?)
+                }
+                ExecutionRequest::Amend(request) => {
+                    Action::Amend(index_request(&slot.indexer, &request, "amend")?)
                 }
                 ExecutionRequest::CancelThenOpen(group) => {
                     let CancelThenOpen {
@@ -1440,14 +1591,26 @@ fn act(
     );
 
     match action {
-        Action::Open(request) => schedule(
-            pending,
-            seq,
-            exchange,
-            delivers,
-            slot.venue.open_order(request),
-            Deliverable::OpenResponse,
-        ),
+        Action::Open(request) => {
+            let deadline = request
+                .state
+                .cancel_after
+                .map(|after| (request.key.clone(), after));
+            let outcome = slot.venue.open_order(request);
+            if let Some((key, after)) = deadline
+                && !outcome.response.state.has_ended()
+            {
+                schedule_deadline(pending, seq, exchange, time, slot.to_venue, key, after);
+            }
+            schedule(
+                pending,
+                seq,
+                exchange,
+                delivers,
+                outcome,
+                Deliverable::OpenResponse,
+            );
+        }
         Action::Cancel(request) => schedule(
             pending,
             seq,
@@ -1456,6 +1619,28 @@ fn act(
             slot.venue.cancel_order(request),
             Deliverable::CancelResponse,
         ),
+        // Checked against what the venue declares first, as the `ExecutionManager` checks a
+        // live client's.
+        Action::Amend(request) => {
+            let outcome = match slot.venue.amend_support().permits(&request.state) {
+                Ok(()) => slot.venue.amend_order(request),
+                Err(refusal) => VenueOutcome {
+                    events: Vec::new(),
+                    response: UnindexedOrderResponseAmend {
+                        key: request.key,
+                        state: Err(OrderError::AmendRefused(refusal)),
+                    },
+                },
+            };
+            schedule(
+                pending,
+                seq,
+                exchange,
+                delivers,
+                outcome,
+                Deliverable::AmendResponse,
+            );
+        }
         Action::CancelThenOpen {
             cancels,
             opens,
@@ -1593,6 +1778,43 @@ fn schedule<Response>(
     );
 }
 
+/// Queue the deadline of an open with a `cancel_after`, acted on at `arrived` after `to_venue`.
+///
+/// The `ExecutionManager` starts the timer when it sends the open, so the deadline is
+/// `cancel_after` after the open left, `arrived - to_venue`. One shorter than the trip to the
+/// venue is queued at `arrived` instead, since nothing can be queued before the instant being
+/// acted on. The `Engine` then holds the order for its acknowledgement either way, so it is
+/// cancelled at the same instant. A deadline past what [`DateTime<Utc>`] holds is never reached,
+/// so it is not queued.
+fn schedule_deadline(
+    pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
+    seq: &mut u64,
+    exchange: ExchangeIndex,
+    arrived: DateTime<Utc>,
+    to_venue: TimeDelta,
+    key: UnindexedOrderKey,
+    cancel_after: std::time::Duration,
+) {
+    let Some(due) = TimeDelta::from_std(cancel_after)
+        .ok()
+        .and_then(|after| after.checked_sub(&to_venue))
+        .and_then(|offset| arrived.checked_add_signed(offset.max(TimeDelta::zero())))
+    else {
+        return;
+    };
+    push(
+        pending,
+        seq,
+        due,
+        CLASS_DEADLINE,
+        exchange,
+        Payload::Deliver(Deliverable::Account(UnindexedAccountEvent {
+            exchange: key.exchange,
+            kind: AccountEventKind::OrderDeadline(OrderDeadline::new(key, due)),
+        })),
+    );
+}
+
 /// Push account events onto the queue, in the order the venue gave them.
 ///
 /// Split out of [`schedule`] because a fill caused by a market event has no response to accompany
@@ -1673,6 +1895,12 @@ fn step<MarketKind>(
                 },
             );
         }
+        // Simulated time ends with the last source event, as for a venue's own deadlines: see
+        // `SimRunner`'s `# Termination`.
+        Payload::Deliver(Deliverable::Account(UnindexedAccountEvent {
+            kind: AccountEventKind::OrderDeadline(_),
+            ..
+        })) if wakeups.stopped => return Ok(Step::Acted),
         Payload::Deliver(payload) => payload,
     };
 
@@ -1704,7 +1932,7 @@ fn step<MarketKind>(
 
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
                 exchange: key.exchange,
-                kind: AccountEventKind::OrderSnapshot(Snapshot(Order {
+                kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
                     key,
                     side,
                     price,
@@ -1712,7 +1940,7 @@ fn step<MarketKind>(
                     kind,
                     time_in_force,
                     state,
-                })),
+                }))),
             }))
         }
         Deliverable::CancelResponse(response) => {
@@ -1728,6 +1956,21 @@ fn step<MarketKind>(
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
                 exchange: response.key.exchange,
                 kind: AccountEventKind::OrderCancelled(response),
+            }))
+        }
+        Deliverable::AmendResponse(response) => {
+            let response = slot
+                .indexer
+                .order_response_amend(response)
+                .map_err(|error| {
+                    SimFault(format!(
+                        "venue returned an unindexable amend response: {error}"
+                    ))
+                })?;
+
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                exchange: response.key.exchange,
+                kind: AccountEventKind::OrderAmended(response),
             }))
         }
     }))
@@ -1827,25 +2070,15 @@ mod tests {
     }
 
     fn config(latency_ms: u64) -> MockExecutionConfig {
-        MockExecutionConfig {
-            mocked_exchange: EXCHANGE,
-            initial_state: AccountSnapshot {
+        MockExecutionConfig::new(
+            EXCHANGE,
+            AccountSnapshot {
                 exchange: EXCHANGE,
                 balances: vec![funded("btc", dec!(100)), funded("usdt", dec!(10_000_000))],
                 instruments: vec![],
             },
             latency_ms,
-            fee_model: Default::default(),
-            fill_model: Default::default(),
-            spot_fee_asset: Default::default(),
-            slippage: Default::default(),
-            market_order_timing: Default::default(),
-            stale_market: Default::default(),
-            spot_margin: None,
-            fee_asset: None,
-            long_option_expiry: Default::default(),
-            short_put_collateral: Default::default(),
-        }
+        )
     }
 
     /// A market `Item` at `millis`, priced at `price`.
@@ -1901,21 +2134,15 @@ mod tests {
     /// The fixture's configuration, holding each market order for its instrument's next bar and
     /// filling it at that bar's open.
     fn next_bar_config(latency_ms: u64) -> MockExecutionConfig {
-        MockExecutionConfig {
-            market_order_timing: MarketOrderTiming::NextBar(NextBarPrice::Open),
-            ..config(latency_ms)
-        }
+        config(latency_ms).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
     }
 
     /// The fixture's configuration, holding a market order on a market not observed fresh within
     /// 5ms for its next fresh observation.
     fn stale_wait_config() -> MockExecutionConfig {
-        MockExecutionConfig {
-            stale_market: StaleMarketPolicy::Wait {
-                max_age: std::time::Duration::from_millis(5),
-            },
-            ..config(0)
-        }
+        config(0).with_stale_market(StaleMarketPolicy::Wait {
+            max_age: std::time::Duration::from_millis(5),
+        })
     }
 
     /// The state the last order snapshot in `events` reports.
@@ -1927,7 +2154,7 @@ mod tests {
                 EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
                     kind: AccountEventKind::OrderSnapshot(order),
                     ..
-                })) => Some(&order.0.state),
+                })) => Some(&order.0.order.state),
                 _ => None,
             })
             .expect("the run reported an order")
@@ -1938,12 +2165,29 @@ mod tests {
         Timed::new(EngineEvent::ContractExpiry(instrument_key()), at(millis))
     }
 
+    /// A 2-for-1 split of the fixture instrument, effective at `millis`.
+    fn split(millis: i64) -> Timed<EngineEvent<DataKind>> {
+        Timed::new(
+            EngineEvent::CorporateAction {
+                id: "split".into(),
+                instrument: instrument_key(),
+                kind: rustrade_instrument::corporate_action::CorporateActionKind::StockSplit {
+                    ratio: rustrade_instrument::corporate_action::SplitRatio::new(dec!(2)).unwrap(),
+                },
+                policy: crate::SplitRoundingPolicy::Fractional,
+                effective_time: at(millis),
+            },
+            at(millis),
+        )
+    }
+
     /// A compact label for an emitted event, so a test asserts the *sequence* a run produces rather
     /// than restating each event's contents — which is what every ordering guarantee here is about.
     fn label(event: &EngineEvent<DataKind>) -> &'static str {
         match event {
             EngineEvent::Market(_) => "market",
             EngineEvent::ContractExpiry(_) => "aux",
+            EngineEvent::CorporateAction { .. } => "split",
             EngineEvent::Shutdown(Shutdown::AfterDrain) => "after_drain",
             EngineEvent::Shutdown(Shutdown::Immediate) => "shutdown",
             EngineEvent::Account(AccountStreamEvent::Item(event)) => match &event.kind {
@@ -1952,6 +2196,7 @@ mod tests {
                 AccountEventKind::Trade(_) => "trade",
                 AccountEventKind::OrderSnapshot(_) => "order",
                 AccountEventKind::OrderCancelled(_) => "cancelled",
+                AccountEventKind::OrderDeadline(_) => "deadline",
                 _ => "account_other",
             },
             _ => "other",
@@ -2095,6 +2340,27 @@ mod tests {
             cid
         }
 
+        /// A buy limit at `price` whose remainder is to be cancelled `cancel_after_ms` after it
+        /// is sent.
+        fn send_limit_cancelled_after(&self, price: Decimal, cancel_after_ms: u64) {
+            self.send(ExecutionRequest::Open(OrderRequestOpen {
+                key: OrderKey {
+                    exchange: self.exchange,
+                    instrument: instrument_key(),
+                    strategy: StrategyId::new("test"),
+                    cid: ClientOrderId::random(),
+                },
+                state: RequestOpen::new(
+                    Side::Buy,
+                    Some(price),
+                    dec!(0.01),
+                    OrderKind::Limit,
+                    TimeInForce::GoodUntilCancelled { post_only: false },
+                )
+                .with_cancel_after(std::time::Duration::from_millis(cancel_after_ms)),
+            }));
+        }
+
         fn send_cancel(&self, cid: ClientOrderId) {
             self.send(ExecutionRequest::Cancel(OrderRequestCancel {
                 key: OrderKey {
@@ -2234,9 +2500,10 @@ mod tests {
         // them in exactly the reverse of the expected order rather than coincidentally agreeing.
         for (class, seq) in [
             (CLASS_MARKET, 0),
-            (CLASS_ACCOUNT, 1),
-            (CLASS_AUX, 2),
-            (CLASS_ACTION, 3),
+            (CLASS_DEADLINE, 1),
+            (CLASS_ACCOUNT, 2),
+            (CLASS_AUX, 3),
+            (CLASS_ACTION, 4),
         ] {
             heap.push(Reverse(ScheduledEvent {
                 time: at(10),
@@ -2253,8 +2520,15 @@ mod tests {
 
         assert_eq!(
             popped,
-            vec![CLASS_ACTION, CLASS_AUX, CLASS_ACCOUNT, CLASS_MARKET],
-            "at one instant the venue acts first and market data is marked last"
+            vec![
+                CLASS_ACTION,
+                CLASS_AUX,
+                CLASS_ACCOUNT,
+                CLASS_DEADLINE,
+                CLASS_MARKET
+            ],
+            "at one instant the venue acts first, an order deadline follows the account events, \
+             and market data is marked last"
         );
     }
 
@@ -2369,6 +2643,151 @@ mod tests {
             ],
             "the aux event at instant 10 leads the fill scheduled at instant 10"
         );
+    }
+
+    /// A split in the source reaches the venue, which cancels the order resting on the instrument.
+    /// The `Engine` is shown the split first, and the cancel one `from_venue` leg later.
+    #[tokio::test]
+    async fn a_split_cancels_the_venue_s_orders_after_the_engine_is_shown_it() {
+        let mut harness = Harness::new(
+            100,
+            vec![market(0, dec!(100)), split(200), market(400, dec!(50))],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        harness.clock.advance_to(at(0));
+        let cid = harness.send_limit(dec!(90));
+
+        let events = harness.rest_events().await;
+
+        let labels = events.iter().map(label).collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                "balance",
+                "order",
+                "split",
+                "balance",
+                "order",
+                "balance",
+                "market",
+                "after_drain"
+            ],
+            "the open rests, then the split, then its cancel, then the holding restated"
+        );
+        let EngineEvent::Account(AccountStreamEvent::Item(cancel)) = &events[4] else {
+            unreachable!("labelled an order above");
+        };
+        let AccountEventKind::OrderSnapshot(report) = &cancel.kind else {
+            unreachable!("labelled an order above");
+        };
+        assert_eq!(report.0.order.key.cid, cid);
+        let OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) = &report.0.order.state
+        else {
+            panic!("the split cancels the order: {:?}", report.0.order.state);
+        };
+        assert_eq!(cancelled.time_exchange, at(200), "stamped at the split");
+        assert_eq!(cancel.exchange, harness.exchange);
+        assert_eq!(
+            harness.venue_market().unwrap().split_at,
+            None,
+            "the market after the split ended the wait"
+        );
+    }
+
+    /// The venue trades nothing on the instrument between the split and its next market event.
+    #[tokio::test]
+    async fn after_a_split_the_venue_waits_for_the_instrument_s_next_market_event() {
+        let mut harness = Harness::new(0, vec![market(0, dec!(100)), split(10)]);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        assert_eq!(harness.next().await, Some("split"));
+
+        assert_eq!(harness.venue_market().unwrap().split_at, Some(at(10)));
+        harness.clock.advance_to(at(10));
+        harness.send_open(dec!(100));
+
+        let events = harness.rest_events().await;
+        assert!(
+            matches!(
+                last_order_state(&events),
+                OrderState::Inactive(InactiveOrderState::OpenFailed(_))
+            ),
+            "a market order is refused as unpriced: {events:#?}"
+        );
+    }
+
+    /// An L1 book at `millis`, quoting `bid` / `ask`.
+    ///
+    /// `millis` must be after 0: the fold keeps only a book newer than the one it holds, and the
+    /// empty book it starts with is stamped at the epoch, which is `at(0)`.
+    fn l1(millis: i64, bid: Decimal, ask: Decimal) -> Timed<EngineEvent<DataKind>> {
+        assert!(millis > 0, "a book at the epoch is not folded");
+        Timed::new(
+            EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+                time_exchange: at(millis),
+                time_received: at(millis),
+                exchange: EXCHANGE,
+                instrument: instrument_key(),
+                kind: DataKind::OrderBookL1(rustrade_data::subscription::book::OrderBookL1 {
+                    last_update_time: at(millis),
+                    best_bid: Some(rustrade_data::books::Level::new(bid, dec!(1))),
+                    best_ask: Some(rustrade_data::books::Level::new(ask, dec!(1))),
+                }),
+            })),
+            at(millis),
+        )
+    }
+
+    /// The book folded before a split does not survive it: a trade after the split is the venue's
+    /// whole market, with no pre-split bid or ask beside it.
+    #[tokio::test]
+    async fn the_market_folded_before_a_split_is_dropped() {
+        let mut harness = Harness::new(
+            0,
+            vec![l1(5, dec!(99), dec!(101)), split(10), market(20, dec!(50))],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        assert_eq!(
+            harness.venue_market().unwrap().snapshot.best_bid,
+            Some(dec!(99)),
+            "the pre-split book is folded"
+        );
+
+        let _ = harness.rest_events().await;
+
+        let market = harness.venue_market().unwrap();
+        assert_eq!(market.snapshot.last_price, Some(dec!(50)));
+        assert_eq!(market.snapshot.best_bid, None);
+        assert_eq!(market.snapshot.best_ask, None);
+    }
+
+    /// A split the venue does not apply keeps the folded market: here, the same split again, which
+    /// the venue has already applied.
+    #[tokio::test]
+    async fn a_split_the_venue_does_not_apply_keeps_the_folded_market() {
+        let mut harness = Harness::new(
+            0,
+            vec![
+                l1(5, dec!(99), dec!(101)),
+                split(10),
+                l1(20, dec!(49), dec!(51)),
+                split(30),
+                market(40, dec!(50)),
+            ],
+        );
+
+        let _ = harness.rest_events().await;
+
+        let market = harness.venue_market().unwrap();
+        assert_eq!(market.snapshot.last_price, Some(dec!(50)));
+        assert_eq!(
+            market.snapshot.best_bid,
+            Some(dec!(49)),
+            "the post-split book is kept"
+        );
+        assert_eq!(market.split_at, None, "the repeated split marked nothing");
     }
 
     /// Simulated latency moves a fill to a later instant, and the source is read up to it.
@@ -2532,7 +2951,7 @@ mod tests {
         assert!(harness.runner.is_terminated());
         assert_eq!(
             harness.runner.error(),
-            Some(&BarterError::SimFeedbackLoop {
+            Some(&RustradeError::SimFeedbackLoop {
                 exchange: EXCHANGE,
                 time: at(10),
                 limit: 4,
@@ -2602,25 +3021,177 @@ mod tests {
         let refused = SimExecutionBuilder::new(&instruments)
             .add_venue_with_options(config(0), options.clone());
         assert!(
-            matches!(&refused, Err(BarterError::ExecutionBuilder(reason)) if reason.contains("no spot_margin")),
+            matches!(&refused, Err(RustradeError::ExecutionBuilder(reason)) if reason.contains("no spot_margin")),
             "{refused:?}"
         );
 
-        let margin = MockExecutionConfig {
-            spot_margin: Some(
-                SpotMarginConfig::new(
-                    AssetNameExchange::new("usdt"),
-                    dec!(3),
-                    MarginEffect::Borrow,
-                )
-                .unwrap(),
-            ),
-            ..config(0)
-        };
+        let margin = config(0).with_spot_margin(
+            SpotMarginConfig::new(
+                AssetNameExchange::new("usdt"),
+                dec!(3),
+                MarginEffect::Borrow,
+            )
+            .unwrap(),
+        );
         assert!(
             SimExecutionBuilder::new(&instruments)
                 .add_venue_with_options(margin, options)
                 .is_ok()
+        );
+    }
+
+    /// A configuration the venue refuses is the builder's error, not a panic.
+    #[test]
+    fn a_venue_configuration_spelling_one_asset_two_ways_is_refused() {
+        let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        let mut respelled = config(0);
+        respelled.initial_state.balances[0].asset = AssetNameExchange::new("BTC");
+
+        let refused = SimExecutionBuilder::new(&instruments).add_venue(respelled);
+
+        assert!(
+            matches!(
+                &refused,
+                Err(RustradeError::ExecutionBuilder(reason))
+                    if reason.contains("cannot be built: the configuration spells one asset two ways")
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// A session calendar handed in through the options is the venue's: without it a day limit
+    /// order is refused, and with it the order rests.
+    #[test]
+    fn a_session_calendar_in_the_options_lets_the_venue_take_a_day_limit() {
+        use rustrade_instrument::calendar::{DailyClose, Tz};
+
+        let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        let day_limit = || OrderRequestOpen {
+            key: OrderKey {
+                exchange: EXCHANGE,
+                instrument: rustrade_instrument::instrument::name::InstrumentNameExchange::new(
+                    "btc_usdt",
+                ),
+                strategy: StrategyId::new("test"),
+                cid: ClientOrderId::new("day"),
+            },
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(100)),
+                dec!(1),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilEndOfDay,
+            ),
+        };
+
+        let mut plain = builder::market_driven_venue(
+            &config(0),
+            SimVenueOptions::default(),
+            &instruments,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                plain.open_order(day_limit()).response.state,
+                OrderState::Inactive(InactiveOrderState::OpenFailed(_))
+            ),
+            "no calendar, no day limit"
+        );
+
+        let close = DailyClose::new(
+            chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+            "America/New_York".parse::<Tz>().unwrap(),
+        );
+        let options = SimVenueOptions::default().with_session_calendar(Arc::new(close));
+        let mut venue =
+            builder::market_driven_venue(&config(0), options, &instruments, None).unwrap();
+        let rested = venue.open_order(day_limit());
+        assert!(
+            matches!(rested.response.state, OrderState::Active(_)),
+            "{:?}",
+            rested.response.state
+        );
+    }
+
+    /// A calendar in the options replaces the configured close entirely: a seeded day order is
+    /// placed by it, not first by the configured close (which it would then keep). Without one,
+    /// the configured close places it.
+    #[test]
+    fn a_session_calendar_in_the_options_places_seeded_day_orders_over_the_configured_close() {
+        use chrono::{NaiveTime, TimeZone, Utc};
+        use rustrade_execution::{
+            InstrumentAccountSnapshot,
+            client::mock::SessionCalendarConfig,
+            order::{
+                Order,
+                id::{OrderId, VenueOrderId},
+                state::Open,
+            },
+            position::PositionReport,
+        };
+        use rustrade_instrument::{
+            calendar::{DailyClose, Tz},
+            instrument::name::InstrumentNameExchange,
+        };
+
+        let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        // Accepted Monday 2026-11-09 at 15:00 UTC.
+        let accepted = Utc.with_ymd_and_hms(2026, 11, 9, 15, 0, 0).unwrap();
+        let mut config = config(0);
+        // 16:00 New York would place it at Monday 21:00 UTC.
+        config.session_close = Some(SessionCalendarConfig::Daily(DailyClose::new(
+            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+            "America/New_York".parse::<Tz>().unwrap(),
+        )));
+        config.initial_state.instruments = vec![InstrumentAccountSnapshot {
+            instrument: InstrumentNameExchange::new("btc_usdt"),
+            orders: vec![OrderReport::state_only(Order {
+                key: OrderKey {
+                    exchange: EXCHANGE,
+                    instrument: InstrumentNameExchange::new("btc_usdt"),
+                    strategy: StrategyId::new("test"),
+                    cid: ClientOrderId::new("seeded"),
+                },
+                side: Side::Buy,
+                price: Some(dec!(100)),
+                quantity: dec!(1),
+                kind: OrderKind::Limit,
+                time_in_force: TimeInForce::GoodUntilEndOfDay,
+                state: OrderState::active(Open::new(
+                    VenueOrderId::Assigned(OrderId::new("seeded")),
+                    accepted,
+                    Decimal::ZERO,
+                )),
+            })],
+            orders_complete: true,
+            position: PositionReport::Unreported,
+            isolated: None,
+        }];
+
+        // With no calendar in the options, the configured close places it.
+        let configured =
+            builder::market_driven_venue(&config, SimVenueOptions::default(), &instruments, None)
+                .unwrap();
+        assert_eq!(
+            configured.next_deadline(),
+            Some(
+                Utc.with_ymd_and_hms(2026, 11, 9, 21, 0, 0).unwrap()
+                    + chrono::TimeDelta::nanoseconds(1)
+            )
+        );
+
+        // 12:00 UTC places it at Tuesday noon, the first close after 15:00 Monday.
+        let noon = DailyClose::new(NaiveTime::from_hms_opt(12, 0, 0).unwrap(), Tz::UTC);
+        let options = SimVenueOptions::default().with_session_calendar(Arc::new(noon));
+        let venue = builder::market_driven_venue(&config, options, &instruments, None).unwrap();
+
+        assert_eq!(
+            venue.next_deadline(),
+            Some(
+                Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()
+                    + chrono::TimeDelta::nanoseconds(1)
+            )
         );
     }
 
@@ -2953,7 +3524,7 @@ mod tests {
                 events[3]
             );
         };
-        assert_eq!(expired.state.time_exchange(), Some(at(300)));
+        assert_eq!(expired.order.state.time_exchange(), Some(at(300)));
     }
 
     /// A deadline that falls on a tick's instant is reached before the tick, as any venue-bound
@@ -3187,8 +3758,8 @@ mod tests {
                     kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
                     ..
                 })) => Some((
-                    order.key.cid.clone(),
-                    matches!(order.state, OrderState::Active(_)),
+                    order.order.key.cid.clone(),
+                    matches!(order.order.state, OrderState::Active(_)),
                 )),
                 _ => None,
             })
@@ -3257,7 +3828,7 @@ mod tests {
                 EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
                     kind: AccountEventKind::OrderSnapshot(Snapshot(order)),
                     ..
-                })) => Some((order.key.cid.clone(), order.state.clone())),
+                })) => Some((order.order.key.cid.clone(), order.order.state.clone())),
                 _ => None,
             })
             .collect();
@@ -3272,7 +3843,7 @@ mod tests {
         );
         let venue = &harness.runner.venues()[&harness.exchange].venue;
         assert!(
-            venue.orders_open(&[]).is_empty(),
+            venue.orders_open(&[]).unwrap().is_empty(),
             "the venue never saw the opens"
         );
     }
@@ -3363,6 +3934,122 @@ mod tests {
                     cancel: first_unknown,
                 },
             ))
+        );
+    }
+
+    /// An amend of the resting buy under `cid`, moving its price to `price`.
+    fn amend_to(exchange: ExchangeIndex, cid: ClientOrderId, price: Decimal) -> ExecutionRequest {
+        use rustrade_execution::order::{
+            amend::{AmendPatch, AmendTarget, RequestAmend},
+            id::VenueOrderId,
+            request::OrderRequestAmend,
+        };
+        ExecutionRequest::Amend(OrderRequestAmend {
+            key: OrderKey {
+                exchange,
+                instrument: instrument_key(),
+                strategy: StrategyId::new("test"),
+                cid,
+            },
+            state: RequestAmend::new(
+                VenueOrderId::ClientAssigned,
+                AmendPatch::default().with_price(price),
+                AmendTarget {
+                    side: Side::Buy,
+                    price: Some(dec!(1)),
+                    quantity: dec!(0.01),
+                    kind: OrderKind::Limit,
+                    time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    reduce_only: None,
+                },
+                Decimal::ZERO,
+            ),
+        })
+    }
+
+    /// Every amend response in a run: the price it set, or the error it was refused with.
+    fn amend_outcomes(events: &[EngineEvent<DataKind>]) -> Vec<Result<Option<Decimal>, String>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::OrderAmended(response),
+                    ..
+                })) => Some(
+                    response
+                        .state
+                        .as_ref()
+                        .map(|amended| amended.price)
+                        .map_err(|error| error.to_string()),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An amend reaches the venue, which moves the order, then restates its hold and reports the
+    /// order as it now rests before answering.
+    #[tokio::test]
+    async fn an_amend_moves_a_resting_order_and_restates_its_hold_first() {
+        let mut harness = Harness::new(
+            0,
+            vec![
+                market(10, dec!(200)),
+                market(100, dec!(200)),
+                market(700, dec!(200)),
+            ],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        harness.clock.advance_to(at(10));
+        let cid = harness.send_limit(dec!(1));
+        assert_eq!(harness.next().await, Some("balance"));
+        assert_eq!(harness.next().await, Some("order"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(100));
+        harness.send(amend_to(harness.exchange, cid, dec!(2)));
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec!["balance", "order", "account_other", "market", "after_drain"]
+        );
+        assert_eq!(amend_outcomes(&events), vec![Ok(Some(dec!(2)))]);
+    }
+
+    /// An amend the venue's config does not allow is refused without reaching the venue, as the
+    /// `ExecutionManager` refuses one a live client does not declare.
+    #[tokio::test]
+    async fn an_amend_the_venue_does_not_declare_is_refused_unsent() {
+        let mut harness = Harness::with_config(
+            config(0).with_amend(rustrade_execution::client::mock::AmendConfig::NONE),
+            vec![
+                market(10, dec!(200)),
+                market(100, dec!(200)),
+                market(700, dec!(200)),
+            ],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        harness.clock.advance_to(at(10));
+        let cid = harness.send_limit(dec!(1));
+        assert_eq!(harness.next().await, Some("balance"));
+        assert_eq!(harness.next().await, Some("order"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(100));
+        harness.send(amend_to(harness.exchange, cid, dec!(2)));
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec!["account_other", "market", "after_drain"],
+            "refused with nothing restated"
+        );
+        assert_eq!(
+            amend_outcomes(&events),
+            vec![Err("amend refused: the price cannot be amended".to_owned())]
         );
     }
 
@@ -3976,5 +4663,166 @@ mod tests {
                 "after_drain"
             ],
         );
+    }
+
+    /// The instant stamped on each order deadline in `events`, in delivery order.
+    fn deadline_times(events: &[EngineEvent<DataKind>]) -> Vec<DateTime<Utc>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::OrderDeadline(deadline),
+                    ..
+                })) => Some(deadline.deadline),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An order's deadline falls `cancel_after` after it was sent, between ticks if that is
+    /// where it falls, and a tick at the deadline's instant follows it.
+    #[tokio::test]
+    async fn an_order_deadline_falls_cancel_after_the_open_was_sent() {
+        let mut harness = Harness::new(
+            0,
+            vec![
+                market(10, dec!(200)),
+                market(500, dec!(200)),
+                market(700, dec!(200)),
+            ],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        harness.send_limit_cancelled_after(dec!(1), 490);
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec![
+                "balance",
+                "order",
+                "deadline",
+                "market",
+                "market",
+                "after_drain"
+            ],
+            "the deadline at 500 precedes the tick at 500"
+        );
+        assert_eq!(deadline_times(&events), vec![at(500)]);
+    }
+
+    /// With latency, the deadline still counts from when the open left, not when it arrived;
+    /// one shorter than the trip to the venue is emitted when the open arrives, ahead of the
+    /// venue's answer.
+    #[tokio::test]
+    async fn an_order_deadline_counts_from_when_the_open_left() {
+        let mut harness = Harness::new(200, vec![market(10, dec!(200)), market(900, dec!(200))]);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        // Sent at 10, at the venue at 110, answered at 210.
+        harness.send_limit_cancelled_after(dec!(1), 300);
+        harness.send_limit_cancelled_after(dec!(1), 50);
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec![
+                "deadline", // the short one, at the open's arrival
+                "balance",
+                "order",
+                "balance",
+                "order",
+                "deadline",
+                "market",
+                "after_drain"
+            ],
+        );
+        assert_eq!(deadline_times(&events), vec![at(110), at(310)]);
+    }
+
+    /// The venue's answer to an open at the deadline's instant reaches the `Engine` first: a
+    /// zero `cancel_after` falls due as the open is answered, and follows the answer.
+    #[tokio::test]
+    async fn an_answer_at_the_deadlines_instant_precedes_it() {
+        let mut harness = Harness::new(0, vec![market(10, dec!(200)), market(500, dec!(200))]);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        harness.send_limit_cancelled_after(dec!(1), 0);
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec!["balance", "order", "deadline", "market", "after_drain"],
+        );
+        assert_eq!(deadline_times(&events), vec![at(10)]);
+    }
+
+    /// An open the venue refuses has no deadline, as live.
+    #[tokio::test]
+    async fn a_refused_open_has_no_deadline() {
+        let mut harness = Harness::new(0, vec![market(10, dec!(200)), market(900, dec!(200))]);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        // 0.01 at two billion costs twenty million, twice the quote balance.
+        harness.send_limit_cancelled_after(dec!(2_000_000_000), 100);
+
+        let events = harness.rest_events().await;
+        assert!(
+            matches!(last_order_state(&events), OrderState::Inactive(_)),
+            "the open is refused: {events:?}"
+        );
+        assert!(deadline_times(&events).is_empty(), "{events:?}");
+    }
+
+    /// Simulated time ends with the source: a deadline after the last source event is not emitted.
+    #[tokio::test]
+    async fn an_order_deadline_after_the_last_source_event_is_not_emitted() {
+        let mut harness = Harness::new(0, vec![market(10, dec!(200)), market(100, dec!(200))]);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        harness.send_limit_cancelled_after(dec!(1), 490);
+
+        assert_eq!(
+            harness.rest().await,
+            vec!["balance", "order", "market", "after_drain"],
+        );
+    }
+
+    /// An open held behind a group's cancel is timed from when it is sent, once the cancel's
+    /// answer is back.
+    #[tokio::test]
+    async fn a_groups_open_is_timed_from_when_it_is_sent() {
+        let mut harness = Harness::new(200, vec![market(10, dec!(200)), market(900, dec!(200))]);
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        let resting = harness.send_limit(dec!(1));
+        assert_eq!(harness.next().await, Some("balance"));
+        assert_eq!(harness.next().await, Some("order"));
+
+        // Sent at 210: the cancel acts at 310 and is answered at 410, when the open leaves.
+        harness.clock.advance_to(at(210));
+        let exit = ClientOrderId::random();
+        let ExecutionRequest::CancelThenOpen(mut group) =
+            cancel_then_open(harness.exchange, &[&resting], &[&exit])
+        else {
+            unreachable!("cancel_then_open builds a group");
+        };
+        group.opens[0].state.cancel_after = Some(std::time::Duration::from_millis(300));
+        harness.send(ExecutionRequest::CancelThenOpen(group));
+
+        let events = harness.rest_events().await;
+        assert_eq!(deadline_times(&events), vec![at(710)], "{events:?}");
     }
 }

@@ -5,21 +5,36 @@
 //! each must fall in. A client that loads those rules refuses an order that breaks them without
 //! sending it, so the caller gets a typed error that says which value and which limit
 //! ([`OrderError::InvalidPrecision`] for the grid, [`OrderError::OutOfBounds`] for the range)
-//! rather than a venue's text after a round trip. It never rounds: rounding would place a
+//! rather than a venue's text after a round trip. A
+//! [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) given an instrument's rules
+//! ([`MockExecutionConfig::order_rules`](crate::client::mock::MockExecutionConfig::order_rules))
+//! refuses the same orders with the same errors. Neither ever rounds: rounding would place a
 //! different order from the one asked for. A caller that sizes or prices an order puts it on the
 //! grid first, with [`ValueRule::round_down`] / [`ValueRule::round_up`], or
 //! [`OrderRules::round_quantity_down`] / [`OrderRules::round_quantity_up`] for a quantity.
 //!
 //! A pass is not a guarantee. The check covers the rules a client has loaded, from the last time
 //! it loaded them, and only the ones that can be read off the request. The venue has the last say.
+//!
+//! [`OrderRules::instrument_spec`] describes the same rules as an [`InstrumentSpec`], the static
+//! description an [`Instrument`](rustrade_instrument::instrument::Instrument) carries, whose
+//! quantity step sets the grid a position is rounded to.
 
 use crate::{
     error::{Bound, BoundsViolation, OrderError, OrderField, PrecisionLimit, PrecisionViolation},
     order::{OrderKind, TrailingOffsetType},
 };
 use rust_decimal::Decimal;
-use rustrade_instrument::Side;
+use rustrade_instrument::{
+    Side,
+    instrument::spec::{
+        InstrumentSpec, InstrumentSpecNotional, InstrumentSpecPrice, InstrumentSpecQuantity,
+        OrderQuantityUnits,
+    },
+};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use thiserror::Error;
 
 /// Whether a client checks an order against its instrument's [`OrderRules`] before sending it.
 #[non_exhaustive]
@@ -40,7 +55,9 @@ pub enum PreSendRules {
 /// Each part is optional. A venue that publishes a zero for one means the rule is off, and
 /// [`ValueRule::new`] reads zero that way.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[derive(
+    Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
+)]
 pub struct ValueRule {
     /// The smallest value allowed.
     pub min: Option<Decimal>,
@@ -204,7 +221,9 @@ fn common_step(a: Decimal, b: Decimal) -> Option<Decimal> {
 /// Venue-agnostic: a client fills it from its venue's rules and calls [`check`](Self::check).
 /// [`Default`] is no rules at all, which passes every order.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[derive(
+    Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
+)]
 pub struct OrderRules {
     /// The grid and range of a limit, stop and trigger price, and of a trailing order's
     /// activation price.
@@ -221,7 +240,7 @@ pub struct OrderRules {
     /// [`check`](Self::check) never applies it: a market order has no price of its own, and the
     /// venue measures its notional at a price of its own choosing, such as a reference price or
     /// an average of recent trades, that the check cannot know. A caller that holds a price it
-    /// trusts can compare that price times the quantity with this rule's `min` and `max`.
+    /// trusts checks it with [`check_market_notional`](Self::check_market_notional).
     #[serde(default)]
     pub market_notional: ValueRule,
     /// The range of a trailing order's offset, in basis points, when its trigger trails above the
@@ -277,13 +296,9 @@ impl OrderRules {
 
     /// Whether these rules check nothing.
     pub fn is_off(&self) -> bool {
-        self.price.is_off()
-            && self.quantity.is_off()
-            && self.market_quantity.is_off()
-            && self.notional.is_off()
-            && self.market_notional.is_off()
-            && self.trailing_offset_above.is_off()
-            && self.trailing_offset_below.is_off()
+        // Through `by_field`, whose destructuring makes a rule added to the struct fail to compile
+        // until it is listed, so a new rule cannot be left out of this answer.
+        self.by_field().iter().all(|(_, rule)| rule.is_off())
     }
 
     /// The largest quantity at or below `quantity` that an order of `kind` may have on the grid:
@@ -304,6 +319,66 @@ impl OrderRules {
     #[must_use]
     pub fn round_quantity_up(&self, kind: OrderKind, quantity: Decimal) -> Option<Decimal> {
         round_up_to(quantity, self.quantity_grid(kind)?)
+    }
+
+    /// These rules as an [`InstrumentSpec`] whose quantity is counted in `unit`.
+    ///
+    /// For rules that count an order's quantity in the instrument's own base asset, as on spot,
+    /// pass [`OrderQuantityUnits::Base`]: it names no asset, so the spec fits any `AssetKey` and
+    /// cannot disagree with the base an instrument gives it.
+    ///
+    /// The spec has one quantity step where these rules have two, one for every order and one
+    /// more for a market order. It takes the grid a market order's quantity must sit on, the one
+    /// [`round_quantity_down`](Self::round_quantity_down) rounds a market order to: the grid
+    /// [`quantity`](Self::quantity)'s and [`market_quantity`](Self::market_quantity)'s steps
+    /// share, or the one step that is on. That grid lies on every order kind's grid, so a
+    /// position rounded to it can be closed by an order of any kind, a market order included.
+    /// [`Trade::holding_move`](crate::trade::Trade::holding_move) rounds a position to this step
+    /// toward zero when a fill's fee is taken from the base asset. Where the market step is
+    /// coarser than the lot step, a position built from limit fills can sit between its points
+    /// and lose up to one step to dust there. Where a venue's market step is off, the two grids
+    /// are the same.
+    ///
+    /// - **Quantity:** that step, and the larger of the two minimums, the smallest quantity every
+    ///   order kind may have.
+    /// - **Price:** [`price`](Self::price)'s minimum and step, as the minimum and tick size.
+    /// - **Notional:** [`notional`](Self::notional)'s minimum.
+    ///
+    /// A part that is off becomes zero, which the spec reads as no rule. The maximums,
+    /// [`market_notional`](Self::market_notional) and the trailing offsets have no place in a spec
+    /// and are left out.
+    ///
+    /// The spec is a copy of these rules as they are now. A venue can change its rules, and a
+    /// client that reloads them does not change a spec made earlier.
+    ///
+    /// # Errors
+    /// [`InstrumentSpecError::QuantityGridOverflow`] when a [`Decimal`] cannot hold the step of
+    /// the grid the two quantity steps share. Neither step alone is put in its place: a position
+    /// rounded to the finer grid alone could be left with a quantity a market order cannot close.
+    pub fn instrument_spec<AssetKey>(
+        &self,
+        unit: OrderQuantityUnits<AssetKey>,
+    ) -> Result<InstrumentSpec<AssetKey>, InstrumentSpecError> {
+        let increment = self
+            .quantity_grid(OrderKind::Market)
+            .ok_or(InstrumentSpecError::QuantityGridOverflow {
+                quantity: self.quantity.grid().unwrap_or_default(),
+                market_quantity: self.market_quantity.grid().unwrap_or_default(),
+            })?
+            .unwrap_or_default();
+        let min_quantity = self
+            .quantity
+            .min
+            .max(self.market_quantity.min)
+            .unwrap_or_default();
+        Ok(InstrumentSpec::new(
+            InstrumentSpecPrice::new(
+                self.price.min.unwrap_or_default(),
+                self.price.grid().unwrap_or_default(),
+            ),
+            InstrumentSpecQuantity::new(unit, min_quantity, increment),
+            InstrumentSpecNotional::new(self.notional.min.unwrap_or_default()),
+        ))
     }
 
     /// The step of the grid an order of `kind`'s quantity must sit on: `Some(None)` when there is
@@ -339,8 +414,9 @@ impl OrderRules {
     /// - **Notional**, `price × quantity`, only where the price is the order's own limit: a limit,
     ///   stop-limit, take-profit-limit or fixed-limit trailing order. Never a market, plain stop
     ///   or trailing-stop order: the venue prices them at a reference price this check cannot
-    ///   know, which is also why [`market_notional`](Self::market_notional) is never checked. An
-    ///   order with no `price` skips it.
+    ///   know, which is also why [`market_notional`](Self::market_notional) is not checked here
+    ///   (see [`check_market_notional`](Self::check_market_notional)). An order with no `price`
+    ///   skips it.
     ///
     /// A closing order is checked like any other: a venue that enforces a minimum notional
     /// enforces it on a close too, so an exemption would move the refusal to the venue.
@@ -403,6 +479,56 @@ impl OrderRules {
         Ok(())
     }
 
+    /// Check a market order's notional, `reference_price × quantity`, against the range of
+    /// [`market_notional`](Self::market_notional), for a caller that holds a price it trusts to
+    /// stand for the one the venue will measure the order at. The rule's `step` is not used.
+    ///
+    /// [`check`](Self::check) checks the rest of a market order. A
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) calls both, this one with the
+    /// price its fill model gives before slippage.
+    ///
+    /// # Errors
+    /// [`OrderError::OutOfBounds`] on [`OrderField::Notional`], its
+    /// [`value`](BoundsViolation::value) the reference price times the quantity, when that is
+    /// outside the range.
+    pub fn check_market_notional<AssetKey, InstrumentKey>(
+        &self,
+        reference_price: Decimal,
+        quantity: Decimal,
+    ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
+        // A product beyond `Decimal`'s range is beyond any maximum too.
+        let notional = reference_price.saturating_mul(quantity);
+        ValueRule {
+            step: None,
+            ..self.market_notional
+        }
+        .check(OrderField::Notional, notional)
+    }
+
+    /// Each rule of these rules, with which one it is.
+    pub(crate) fn by_field(&self) -> [(OrderRulesField, &ValueRule); 7] {
+        // Destructured without `..`, so a rule added to the struct fails to compile here until it
+        // is listed, rather than escaping the validation built on this.
+        let Self {
+            price,
+            quantity,
+            market_quantity,
+            notional,
+            market_notional,
+            trailing_offset_above,
+            trailing_offset_below,
+        } = self;
+        [
+            (OrderRulesField::Price, price),
+            (OrderRulesField::Quantity, quantity),
+            (OrderRulesField::MarketQuantity, market_quantity),
+            (OrderRulesField::Notional, notional),
+            (OrderRulesField::MarketNotional, market_notional),
+            (OrderRulesField::TrailingOffsetAbove, trailing_offset_above),
+            (OrderRulesField::TrailingOffsetBelow, trailing_offset_below),
+        ]
+    }
+
     /// Check a trailing order's offset against the range for its direction: see
     /// [`check`](Self::check).
     fn check_trailing_offset<AssetKey, InstrumentKey>(
@@ -457,6 +583,59 @@ impl OrderRules {
         };
         range.check(OrderField::TrailingOffset, offset)
     }
+}
+
+/// One of the rules an [`OrderRules`] holds, as an error names it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderRulesField {
+    /// [`OrderRules::price`].
+    Price,
+    /// [`OrderRules::quantity`].
+    Quantity,
+    /// [`OrderRules::market_quantity`].
+    MarketQuantity,
+    /// [`OrderRules::notional`].
+    Notional,
+    /// [`OrderRules::market_notional`].
+    MarketNotional,
+    /// [`OrderRules::trailing_offset_above`].
+    TrailingOffsetAbove,
+    /// [`OrderRules::trailing_offset_below`].
+    TrailingOffsetBelow,
+}
+
+impl fmt::Display for OrderRulesField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Price => "price",
+            Self::Quantity => "quantity",
+            Self::MarketQuantity => "market_quantity",
+            Self::Notional => "notional",
+            Self::MarketNotional => "market_notional",
+            Self::TrailingOffsetAbove => "trailing_offset_above",
+            Self::TrailingOffsetBelow => "trailing_offset_below",
+        })
+    }
+}
+
+/// Why [`OrderRules::instrument_spec`] could not describe an instrument's rules.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Error)]
+pub enum InstrumentSpecError {
+    /// A [`Decimal`] cannot hold the step of the grid the quantity step and the market quantity
+    /// step share.
+    #[error(
+        "no Decimal holds the grid the quantity step {quantity} and the market quantity step \
+         {market_quantity} share"
+    )]
+    QuantityGridOverflow {
+        /// [`OrderRules::quantity`]'s step.
+        quantity: Decimal,
+        /// [`OrderRules::market_quantity`]'s step.
+        market_quantity: Decimal,
+    },
 }
 
 #[cfg(test)]
@@ -1317,6 +1496,78 @@ mod tests {
     }
 
     #[test]
+    fn a_market_notional_is_checked_at_the_reference_price_times_the_quantity() {
+        // A step of 3 that would put 6 off the grid: the step is not used.
+        let rules =
+            OrderRules::default().with_market_notional(ValueRule::new(dec!(5), dec!(10), dec!(3)));
+        let check =
+            |reference, quantity| rules.check_market_notional::<(), ()>(reference, quantity);
+
+        assert_eq!(check(dec!(2), dec!(3)), Ok(()), "6, in range, off the step");
+        assert_eq!(check(dec!(5), dec!(1)), Ok(()), "the minimum is inclusive");
+        assert_eq!(check(dec!(2), dec!(5)), Ok(()), "and so is the maximum");
+        assert_eq!(
+            check(dec!(2), dec!(2.4)),
+            Err(bounds(OrderField::Notional, Bound::Min, dec!(5), dec!(4.8)))
+        );
+        assert_eq!(
+            check(dec!(2), dec!(5.5)),
+            Err(bounds(OrderField::Notional, Bound::Max, dec!(10), dec!(11)))
+        );
+    }
+
+    #[test]
+    fn a_market_notional_beyond_the_decimal_range_is_above_the_maximum_not_a_panic() {
+        let rules =
+            OrderRules::default().with_market_notional(ValueRule::new(dec!(0), dec!(10), dec!(0)));
+
+        assert_eq!(
+            rules.check_market_notional::<(), ()>(Decimal::MAX, dec!(2)),
+            Err(bounds(
+                OrderField::Notional,
+                Bound::Max,
+                dec!(10),
+                Decimal::MAX
+            ))
+        );
+    }
+
+    #[test]
+    fn an_off_market_notional_passes_any_market_order() {
+        assert_eq!(
+            rules().check_market_notional::<(), ()>(dec!(0.0001), dec!(0.001)),
+            Ok(()),
+            "the notional rule alone does not apply to a market order"
+        );
+    }
+
+    #[test]
+    fn by_field_names_each_rule_once_in_order() {
+        let distinct = |n: u32| ValueRule::new(Decimal::from(n), Decimal::ZERO, Decimal::ZERO);
+        let rules = OrderRules::new(distinct(1), distinct(2), distinct(3), distinct(4))
+            .with_market_notional(distinct(5))
+            .with_trailing_offsets(distinct(6), distinct(7));
+
+        let named = rules
+            .by_field()
+            .map(|(field, rule)| (field.to_string(), rule.min));
+
+        assert_eq!(
+            named,
+            [
+                ("price", 1),
+                ("quantity", 2),
+                ("market_quantity", 3),
+                ("notional", 4),
+                ("market_notional", 5),
+                ("trailing_offset_above", 6),
+                ("trailing_offset_below", 7),
+            ]
+            .map(|(name, min)| (name.to_owned(), Some(Decimal::from(min))))
+        );
+    }
+
+    #[test]
     fn the_new_rules_count_towards_being_on_and_new_leaves_them_off() {
         let on = ValueRule::new(dec!(1), dec!(0), dec!(0));
         let off = ValueRule::default();
@@ -1360,5 +1611,121 @@ mod tests {
         };
         let on = ValueRule::new(dec!(1), dec!(0), dec!(0));
         assert_eq!(loaded, OrderRules::new(on, on, on, on));
+    }
+
+    /// The spec of BTCUSDT-like rules with a lot step of `lot` and a market step of `market`,
+    /// each `0` for off, counted in the base. Steps whose shared grid a `Decimal` holds.
+    fn spec_with_steps<AssetKey>(lot: Decimal, market: Decimal) -> InstrumentSpec<AssetKey> {
+        let rules = OrderRules::new(
+            ValueRule::new(dec!(0.01), dec!(1000000), dec!(0.01)),
+            ValueRule::new(dec!(0.001), dec!(100), lot),
+            ValueRule::new(dec!(0), dec!(10), market),
+            ValueRule::new(dec!(5), dec!(9000000), dec!(0)),
+        );
+        match rules.instrument_spec(OrderQuantityUnits::Base) {
+            Ok(spec) => spec,
+            Err(error) => panic!("steps {lot} and {market}: {error}"),
+        }
+    }
+
+    #[test]
+    fn a_spec_takes_the_market_orders_quantity_grid_and_the_minimums() {
+        let spec = spec_with_steps::<&str>(dec!(0.001), dec!(0));
+        assert_eq!(
+            spec,
+            InstrumentSpec::new(
+                InstrumentSpecPrice::new(dec!(0.01), dec!(0.01)),
+                InstrumentSpecQuantity::new(OrderQuantityUnits::Base, dec!(0.001), dec!(0.001)),
+                InstrumentSpecNotional::new(dec!(5)),
+            )
+        );
+        // Both steps on: the grid they share, which a market order is rounded to.
+        let shared = spec_with_steps::<&str>(dec!(0.05), dec!(0.02));
+        assert_eq!(shared.quantity.increment, dec!(0.1));
+        assert_eq!(
+            rules_with_steps(dec!(0.05), dec!(0.02))
+                .round_quantity_down(OrderKind::Market, dec!(0.19)),
+            Some(shared.quantity.increment)
+        );
+        // The market step alone.
+        assert_eq!(
+            spec_with_steps::<&str>(dec!(0), dec!(0.02))
+                .quantity
+                .increment,
+            dec!(0.02)
+        );
+    }
+
+    fn rules_with_steps(lot: Decimal, market: Decimal) -> OrderRules {
+        OrderRules::new(
+            ValueRule::default(),
+            stepped(lot),
+            stepped(market),
+            ValueRule::default(),
+        )
+    }
+
+    #[test]
+    fn a_spec_takes_the_larger_quantity_minimum_and_zero_for_what_is_off() {
+        let rules = OrderRules::new(
+            ValueRule::default(),
+            ValueRule::new(dec!(0.001), dec!(0), dec!(0)),
+            ValueRule::new(dec!(0.01), dec!(0), dec!(0)),
+            ValueRule::default(),
+        );
+        assert_eq!(
+            rules.instrument_spec(OrderQuantityUnits::<()>::Contract),
+            Ok(InstrumentSpec::new(
+                InstrumentSpecPrice::new(dec!(0), dec!(0)),
+                InstrumentSpecQuantity::new(OrderQuantityUnits::Contract, dec!(0.01), dec!(0)),
+                InstrumentSpecNotional::new(dec!(0)),
+            ))
+        );
+
+        let lot_minimum_only = OrderRules::new(
+            ValueRule::default(),
+            ValueRule::new(dec!(0.001), dec!(0), dec!(0)),
+            ValueRule::default(),
+            ValueRule::default(),
+        );
+        let min = |rules: OrderRules| {
+            rules
+                .instrument_spec(OrderQuantityUnits::<()>::Quote)
+                .map(|spec| spec.quantity.min)
+        };
+        assert_eq!(min(lot_minimum_only), Ok(dec!(0.001)));
+        assert_eq!(min(OrderRules::default()), Ok(dec!(0)));
+    }
+
+    #[test]
+    fn a_spec_whose_shared_quantity_grid_a_decimal_cannot_hold_is_refused() {
+        let a = Decimal::from_i128_with_scale(7_922_816_251_426_433_759_354_395_033, 27);
+        let b = Decimal::from_i128_with_scale(7_922_816_251_426_433_759_354_395_031, 27);
+        assert_eq!(
+            rules_with_steps(a, b).instrument_spec(OrderQuantityUnits::<()>::Contract),
+            Err(InstrumentSpecError::QuantityGridOverflow {
+                quantity: a,
+                market_quantity: b,
+            })
+        );
+    }
+
+    /// The spec's step is the one an instrument rounds positions to, however the instrument
+    /// spells its base.
+    #[test]
+    fn a_spec_gives_a_spot_instrument_its_quantity_step() {
+        use rustrade_instrument::{
+            Underlying, asset::name::AssetNameExchange, exchange::ExchangeId,
+            instrument::Instrument,
+        };
+
+        let instrument = Instrument::spot(
+            ExchangeId::BinanceSpot,
+            "binance_spot-btc_usdt",
+            "BTCUSDT",
+            Underlying::<AssetNameExchange>::new("BTC", "USDT"),
+            Some(spec_with_steps(dec!(0.05), dec!(0.02))),
+        );
+        assert_eq!(instrument.quantity_step(), Some(dec!(0.1)));
     }
 }

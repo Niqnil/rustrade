@@ -88,8 +88,8 @@ fn at(offset_ms: i64) -> DateTime<Utc> {
 enum Step {
     /// A trade printed at this price.
     Trade(Decimal),
-    /// The client sends this order.
-    Order(RequestOpen, &'static str),
+    /// The client sends this order. Boxed: a request is several times a price's size.
+    Order(Box<RequestOpen>, &'static str),
 }
 
 fn script() -> Vec<(i64, Step)> {
@@ -99,24 +99,27 @@ fn script() -> Vec<(i64, Step)> {
         // Rests below the market, then fills when the market trades through it.
         (
             1_500,
-            Step::Order(limit(Side::Buy, dec!(1), dec!(97), gtc()), "rest"),
+            Step::Order(Box::new(limit(Side::Buy, dec!(1), dec!(97), gtc())), "rest"),
         ),
         (2_000, Step::Trade(dec!(98))),
         (3_000, Step::Trade(dec!(95))),
         // Sent at 95, reaches the venue at 3_550, after the market has moved to 96.
-        (3_500, Step::Order(market(Side::Buy, dec!(1)), "market")),
+        (
+            3_500,
+            Step::Order(Box::new(market(Side::Buy, dec!(1))), "market"),
+        ),
         (3_520, Step::Trade(dec!(96))),
         (4_000, Step::Trade(dec!(101))),
         // Rests above the market until its deadline, with nothing arriving after it.
         (
             4_500,
             Step::Order(
-                limit(
+                Box::new(limit(
                     Side::Sell,
                     dec!(1),
                     dec!(110),
                     TimeInForce::GoodTillDate { expiry },
-                ),
+                )),
                 "expires",
             ),
         ),
@@ -169,25 +172,18 @@ fn funded(asset: &str, amount: Decimal) -> AssetBalance<AssetNameExchange> {
 }
 
 fn config() -> MockExecutionConfig {
-    MockExecutionConfig {
-        mocked_exchange: EXCHANGE,
-        initial_state: AccountSnapshot {
+    MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![funded("btc", dec!(10)), funded("usdt", dec!(100_000))],
             instruments: vec![],
         },
-        latency_ms: LATENCY_MS,
-        fee_model: FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(0.001))),
-        fill_model: Default::default(),
-        spot_fee_asset: Default::default(),
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    }
+        LATENCY_MS,
+    )
+    .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
+        0.001
+    ))))
 }
 
 /// What both runs must agree on: each fill, and each expiry, with its instant.
@@ -219,9 +215,9 @@ fn booked<Exchange, Asset, Instrument>(
             quantity: trade.quantity,
             fee: trade.fees.fees,
         }),
-        AccountEventKind::OrderSnapshot(order) => match order.0.state {
+        AccountEventKind::OrderSnapshot(order) => match order.0.order.state {
             OrderState::Inactive(InactiveOrderState::Expired(expired)) => Some(Booked::Expired {
-                cid: order.0.key.cid,
+                cid: order.0.order.key.cid,
                 time: expired.time_exchange,
             }),
             _ => None,
@@ -268,7 +264,7 @@ async fn paper_run() -> Vec<Booked> {
                         strategy: StrategyId::new("paper"),
                         cid: ClientOrderId::new(cid),
                     },
-                    state: request,
+                    state: *request,
                 }))
                 .unwrap(),
         }
@@ -305,7 +301,7 @@ fn backtest_run() -> Vec<Booked> {
             ),
             Step::Order(request, cid) => (
                 offset_ms + (LATENCY_MS / 2) as i64,
-                Input::Book(request, cid),
+                Input::Book(*request, cid),
             ),
         })
         .collect::<Vec<_>>();
@@ -389,17 +385,14 @@ fn observe(
 
 /// `config()` on a margin account, lending up to three times its value in usdt.
 fn margin_config() -> MockExecutionConfig {
-    MockExecutionConfig {
-        spot_margin: Some(
-            SpotMarginConfig::new(
-                AssetNameExchange::new("usdt"),
-                dec!(3),
-                MarginEffect::Borrow,
-            )
-            .unwrap(),
-        ),
-        ..config()
-    }
+    config().with_spot_margin(
+        SpotMarginConfig::new(
+            AssetNameExchange::new("usdt"),
+            dec!(3),
+            MarginEffect::Borrow,
+        )
+        .unwrap(),
+    )
 }
 
 /// Feeds a paper venue's market.
@@ -494,6 +487,45 @@ async fn a_cash_paper_venue_s_handle_answers_that_it_lends_against_no_instrument
         matches!(
             answer,
             Err(ClientError::Api(ApiError::InstrumentInvalid(..)))
+        ),
+        "{answer:?}"
+    );
+}
+
+/// An exercise instruction sent through the handle reaches the venue, which refuses one for an
+/// instrument that is not an option, as a live venue's client does; and finds a stopped venue
+/// offline.
+#[tokio::test(start_paused = true)]
+async fn a_paper_venue_s_handle_sends_an_exercise_instruction() {
+    use rustrade_execution::exercise::{ExerciseInstruction, ExerciseQuantity};
+
+    let instruments = instruments();
+    let name = InstrumentNameExchange::new("btc_usdt");
+    let lapse = ExerciseInstruction::Lapse {
+        contracts: ExerciseQuantity::WholePosition,
+    };
+    let (build, venue, _market_tx) = paper_build(&instruments, config());
+    let _execution = build.init().await.unwrap();
+
+    let answer = venue.instruct_exercise(&name, lapse).await;
+
+    assert!(
+        matches!(
+            &answer,
+            Err(ClientError::Api(ApiError::InstrumentInvalid(instrument, _))) if *instrument == name
+        ),
+        "{answer:?}"
+    );
+
+    let (build, venue, _market_tx) = paper_build(&instruments, config());
+    drop(build);
+    let answer = venue.instruct_exercise(&name, lapse).await;
+    assert!(
+        matches!(
+            answer,
+            Err(ClientError::Connectivity(
+                ConnectivityError::ExchangeOffline(EXCHANGE)
+            ))
         ),
         "{answer:?}"
     );
@@ -707,13 +739,11 @@ async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
     >();
     let (_tap, feed) = PaperMarketFeed::tap(market_rx);
 
-    let other_exchange = MockExecutionConfig {
-        mocked_exchange: ExchangeId::Kraken,
-        ..margin_config()
-    };
+    let mut other_exchange = margin_config();
+    other_exchange.mocked_exchange = ExchangeId::Kraken;
     let kraken = IndexedInstruments::new([instrument(ExchangeId::Kraken, "btc", "usdt")]);
     let refused = ExecutionBuilder::new(&kraken).add_paper(
-        other_exchange,
+        other_exchange.clone(),
         PaperOptions::default().with_checkpoint(checkpoint.clone()),
         TokioClock::starting_at(start()),
         &feed,
@@ -726,10 +756,8 @@ async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
         "{error}"
     );
 
-    let cash = MockExecutionConfig {
-        spot_margin: None,
-        ..margin_config()
-    };
+    let mut cash = margin_config();
+    cash.spot_margin = None;
     let checkpoint_v1 = checkpoint.clone();
     let refused = ExecutionBuilder::new(&instruments).add_paper(
         cash,
@@ -749,10 +777,7 @@ async fn a_paper_venue_refuses_a_checkpoint_of_another_venue() {
     other_version["version"] = serde_json::json!(EngineCheckpoint::VERSION + 1);
     let other_version: EngineCheckpoint = serde_json::from_value(other_version).unwrap();
     let refused = ExecutionBuilder::new(&kraken).add_paper(
-        MockExecutionConfig {
-            mocked_exchange: ExchangeId::Kraken,
-            ..margin_config()
-        },
+        other_exchange,
         PaperOptions::default().with_checkpoint(other_version),
         TokioClock::starting_at(start()),
         &feed,

@@ -11,11 +11,11 @@
 //! order submission/cancel and account snapshot / balance / open-order / trade queries over REST,
 //! plus a live account event stream ([`ExecutionClient::account_stream`]) over Binance's margin
 //! user-data stream (a listen key from `POST /sapi/v2/margin/listen-key`), which carries fills,
-//! orders, balances, margin debt and margin notices, and after a reconnect recovers missed fills
-//! and reports how orders ended meanwhile. It also
-//! implements [`OrderStatusClient`], looking orders up by client order id, and reports a pair's
-//! borrow terms ([`ShortabilityClient`]) and how much this account can borrow for it
-//! ([`BorrowCapacityClient`]). Two reads beyond the traits cover what the account stream does not
+//! orders, balances and, on cross, margin debt and margin notices, and after a reconnect recovers
+//! missed fills and reports how orders ended meanwhile. It also implements [`OrderStatusClient`],
+//! looking orders up by client order id, and reports a pair's borrow terms
+//! ([`ShortabilityClient`]) and how much this account can borrow for it ([`BorrowCapacityClient`]).
+//! Two reads beyond the traits cover what the account stream does not
 //! carry: the interest charged ([`BinanceMargin::fetch_margin_interest`]) and forced liquidations
 //! ([`BinanceMargin::fetch_forced_liquidations`]). [`BinanceMargin::fetch_collateral_ratios`]
 //! reads cross margin's per-asset collateral ratios, for liquidation, borrowing and transfers
@@ -75,23 +75,25 @@ use super::restatement::{SharedStreamClock, StreamClock, restatement_time};
 use super::rules::RulesLoader;
 use super::server_time::{ServerTime, SigningClock, default_server_time_sync, read_server_time};
 use super::shared::{
-    AbortOnDropStream, BINANCE_MAX_TRADES, BinanceOrderType, BinanceTimeInForce,
-    FILL_RECOVERY_TIMEOUT_SECS, MyTradesFrom, ORDER_EXECUTIONS_BUDGET, OpenOrderListing,
-    PlacementResponse, RateLimitTracker, RequestKind, SharedDedupCache, TrailingOrderError,
+    AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
+    BinanceTimeInForce, CallerText, FILL_RECOVERY_TIMEOUT_SECS, MyTradesFrom,
+    ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS, OpenOrderListing, PlacementResponse,
+    RateLimitTracker, RequestKind, SharedDedupCache, TrailingOrderError, Unclassified,
     UnrecoveredFills, WeightPool, WireInt, answer_time, binance_filled_qty,
     classify_order_kind_tif, classify_rest_order_error, classify_rest_query_error,
-    convert_ended_order, convert_open_order_listing, convert_open_order_owned_symbol,
-    dedup_key_from_event, drop_after, gap_failed, gap_time, is_duplicate, is_unknown_order,
-    new_dedup_cache, optional_decimal, placed_order_state, recovered_order_cids,
-    recovered_order_totals, response_decode_error, rest_call_with_retry, rest_read_with_retry,
-    trailing_params, unreadable_answer,
+    classify_rest_symbol_query_error, convert_ended_order, convert_open_order_listing,
+    convert_open_order_owned_symbol, dedup_key_from_event, drop_after, gap_failed, gap_time,
+    is_duplicate, is_unknown_order, new_dedup_cache, optional_decimal, placed_order_state,
+    recovered_order_cids, recovered_order_totals, refusing_redirects, response_decode_error,
+    rest_call_with_retry, rest_read_with_retry, trailing_params, unreadable_answer,
 };
-use crate::rules::{OrderRules, PreSendRules};
+use crate::client::listed_order::ListedOrder;
+use crate::rules::{InstrumentSpecError, OrderRules, PreSendRules};
 use crate::{
     AccountEventKind, AccountSnapshot, FillRecoveryFailure, InstrumentAccountSnapshot,
     InstrumentBalanceSnapshot, IsolatedInstrumentState, IsolatedMarginRisk, UnindexedAccountEvent,
     UnindexedAccountSnapshot,
-    balance::{AssetBalance, Balance},
+    balance::{AssetBalance, Balance, is_requested},
     borrow_capacity::BorrowCapacity,
     client::{
         BorrowCapacityClient, ExecutionClient, OrderStatusClient, ShortabilityClient,
@@ -104,7 +106,8 @@ use crate::{
     error::{ApiError, OrderError, UnindexedClientError},
     margin::{MarginBorrow, MarginEffect, MarginPlacement, OrderLoan},
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind, UnindexedInactiveOrder,
+        UnindexedOrderKey,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
         state::{Cancelled, Open, OrderState, UnindexedOrderState},
@@ -114,7 +117,10 @@ use crate::{
     trade::{AssetFees, TimeSource, Trade, TradeId, TradesRead},
 };
 use binance_sdk::{
-    common::{config::ConfigurationRestApi, constants::MARGIN_TRADING_REST_API_PROD_URL},
+    common::{
+        config::{ConfigurationRestApi, ConfigurationRestApiBuilder},
+        constants::MARGIN_TRADING_REST_API_PROD_URL,
+    },
     margin_trading::{
         MarginTradingRestApi,
         rest_api::{
@@ -139,13 +145,16 @@ use binance_sdk::{
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use fnv::FnvHashSet;
 use futures::stream::BoxStream;
+use itertools::Itertools as _;
 use loans::{MAX_LOANS, SharedLoans};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     exchange::ExchangeId,
-    instrument::{kind::InstrumentKindDiscriminant, name::InstrumentNameExchange},
+    instrument::{
+        kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
+    },
 };
 use serde::Deserialize;
 use smol_str::format_smolstr;
@@ -218,8 +227,9 @@ pub struct BinanceMarginConfig {
     /// *after* `account_stream` is called is **not** picked up — reconfigure and restart the
     /// stream for it.
     ///
-    /// Ignored for cross margin (`is_isolated = false`). Empty by default; a `true` +
-    /// empty-set combination is a misconfiguration that panics in [`BinanceMargin::new`].
+    /// A pair named more than once is kept once, where first named. Ignored for cross margin
+    /// (`is_isolated = false`). Empty by default; a `true` + empty-set combination is a
+    /// misconfiguration that panics in [`BinanceMargin::new`].
     #[serde(default)]
     pub isolated_symbols: Vec<InstrumentNameExchange>,
     /// The [`MarginEffect`] of an order whose request carries none.
@@ -451,8 +461,9 @@ impl BinanceMarginConfig {
 /// minutes after. Since 2026-10-14
 /// Binance refuses the earlier margin streams' credentials (`POST /sapi/v1/userListenToken` and
 /// `POST /sapi/v1/margin/listen-key`) with `-3086` for new accounts and for accounts it has
-/// migrated, and the v2 key is open to every account. One stream carries fills, orders, balances,
-/// margin debt and margin notices, for the cross account and every isolated pair alike.
+/// migrated, and the v2 key is open to every account. One stream carries fills, orders and
+/// balances for the cross account and every isolated pair alike, and margin debt and margin notices
+/// for the cross account only.
 ///
 /// # Margin balances & debt-freshness
 /// Balances carry per-asset margin debt: [`Balance::net_asset`](crate::balance::Balance::net_asset)
@@ -461,9 +472,12 @@ impl BinanceMarginConfig {
 /// from the REST [`account_snapshot`](Self::account_snapshot) (`BalanceSnapshot`). The WS stream
 /// keeps `free`/`locked` live via `BalanceStreamUpdate`, which **never** clobbers debt, and keeps
 /// debt live via [`AccountEventKind::MarginDebt`], one per asset a `liabilityChange` lists, on a
-/// cross account: Binance has not been seen to send that event for an isolated pair. A debt change
-/// sent while the stream is down is not recovered, so call `account_snapshot` at startup and after
-/// a reconnect (see [`account_stream`](Self::account_stream)'s cold-start note).
+/// cross account only: Binance sends that event for cross margin alone, as it has confirmed
+/// ([forum thread](https://dev.binance.vision/t/39387)). An isolated pair's debt comes from
+/// `account_snapshot`; Binance suggests taking the pair's order and balance events as the cue to
+/// read it again. A debt change sent while the stream is down is not recovered, so call `account_snapshot`
+/// at startup and after a reconnect (see [`account_stream`](Self::account_stream)'s cold-start
+/// note).
 ///
 /// As Binance documents it, margin interest is charged hourly on what is borrowed and accrues as
 /// the asset's unpaid `interest`, which comes out of `total` only when it is repaid. `net_asset`
@@ -508,13 +522,21 @@ impl BinanceMarginConfig {
 #[derive(Clone)]
 pub struct BinanceMargin {
     config: Arc<BinanceMarginConfig>,
-    // REST client for cancels and queries (account snapshots, balances, trades).
+    // REST client for queries (account snapshots, balances, trades) and the account stream's
+    // listen key.
     rest: Arc<RestApi>,
-    // Production-configured REST config (credentials + base path) for the new-order and cancel
-    // requests, and the collateral ratio read, sent through the SDK's `common::utils::send_request`
-    // rather than the typed `RestApi` surface, since the SDK's response types cannot decode their
-    // answers whole (see `NewOrderAnswer`, `CancelOrderAnswer` and `fetch_collateral_ratios`).
+    // Production-configured REST config (credentials + base path) for the collateral ratio read,
+    // sent through the SDK's `common::utils::send_request` rather than the typed `RestApi`
+    // surface, since the SDK's response type cannot decode its answer whole (see
+    // `fetch_collateral_ratios`).
     rest_config: Arc<ConfigurationRestApi>,
+    // `rest_config` with the SDK's retries off and `ORDER_REST_TIMEOUT_MS`, for the new-order and
+    // cancel requests, also sent through `send_request` (see `NewOrderAnswer` and
+    // `CancelOrderAnswer`). The SDK re-sends a request whose answer body it could not read, and a
+    // GET or DELETE that failed without an answer. By then the venue may have acted, so a re-sent
+    // order could be placed twice, and a re-sent cancel answered "unknown order" for an order the
+    // first one cancelled. Built on its own, so it has its own HTTP client and connection pool.
+    order_rest_config: Arc<ConfigurationRestApi>,
     // shared rate-limit tracker across all REST calls
     rate_limiter: Arc<RateLimitTracker>,
     // The orders seen live and not yet seen end, which a reconnect asks about. Shared by every
@@ -543,6 +565,23 @@ impl std::fmt::Debug for BinanceMargin {
 }
 
 impl BinanceMargin {
+    /// The time in force this client takes: `GoodUntilCancelled` and `ImmediateOrCancel` on every
+    /// order kind, `post_only` only on a limit order (sent as `LIMIT_MAKER`), and `FillOrKill`
+    /// only on a limit-priced order (limit, stop-limit, take-profit-limit or fixed-limit trailing
+    /// stop). It refuses any other with [`OrderError::UnsupportedTimeInForce`] before sending the
+    /// order.
+    ///
+    /// A market, stop, take-profit or trailing order goes out without a `timeInForce`, since
+    /// Binance takes none for them: it works on arrival, or rests until triggered and then works
+    /// as a market order, which fills what it can and expires the rest. So it could take
+    /// liquidity or fill in part, and is refused with `post_only` or `FillOrKill`.
+    ///
+    /// A simulated venue standing in for Binance margin can take this set as its rule for `Spot`
+    /// instruments, through [`TimeInForceRules`](crate::client::mock::TimeInForceRules). That rule
+    /// is per instrument kind, so the simulated venue still takes `post_only` and `FillOrKill` on
+    /// the order kinds this client refuses them on.
+    pub const TIME_IN_FORCE: &'static [TimeInForceKind] = BINANCE_TIME_IN_FORCE;
+
     /// Tell the client the kinds of orders it may not know, by client order id, such as after a
     /// restart, so that it reports them with these kinds where Binance's reports cannot describe
     /// them.
@@ -617,6 +656,36 @@ impl BinanceMargin {
         instruments: &[InstrumentNameExchange],
     ) -> Result<HashMap<InstrumentNameExchange, OrderRules>, UnindexedClientError> {
         self.rules.load(instruments).await
+    }
+
+    /// Load the order rules of `instruments` from Binance now, as
+    /// [`load_rules`](Self::load_rules) does, and return each instrument's as an
+    /// [`InstrumentSpec`] whose quantity is counted in
+    /// [`OrderQuantityUnits::Base`](rustrade_instrument::instrument::spec::OrderQuantityUnits::Base),
+    /// the instrument's own base asset. The rules are the pair's spot rules, as
+    /// [`load_rules`](Self::load_rules) says.
+    ///
+    /// The spec's quantity step is the grid a market order's quantity sits on, which an order of
+    /// any kind can close: see [`OrderRules::instrument_spec`]. It is a copy of the rules as
+    /// loaded; the rules this client checks orders against are reloaded later, the spec is not.
+    ///
+    /// The spec names no asset, so it fits an instrument keyed by any `AssetKey`, indexed or not,
+    /// and [`Instrument::quantity_step`](rustrade_instrument::instrument::Instrument::quantity_step)
+    /// reads its step however the instrument spells its base. `AssetKey` is the asset key type of
+    /// the instruments the specs are for; name it (`load_specs::<AssetNameExchange>(..)`) where
+    /// it cannot be inferred.
+    ///
+    /// # Errors
+    /// As [`load_rules`](Self::load_rules). An instrument whose rules make no spec maps to its
+    /// [`InstrumentSpecError`].
+    pub async fn load_specs<AssetKey>(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> Result<
+        HashMap<InstrumentNameExchange, Result<InstrumentSpec<AssetKey>, InstrumentSpecError>>,
+        UnindexedClientError,
+    > {
+        self.rules.load_specs(instruments).await
     }
 
     /// The next hourly interest rate of each of `assets` on this client's cross or isolated
@@ -694,7 +763,8 @@ impl BinanceMargin {
     ///
     /// # Errors
     ///
-    /// - [`ApiError::InstrumentInvalid`] for a symbol Binance does not list.
+    /// - [`ApiError::InstrumentInvalid`] for a symbol Binance does not list, or one it refuses
+    ///   as spelled: in lower case, or empty.
     /// - [`UnindexedClientError::Internal`] for an answer missing a rate, with a rate that does
     ///   not read as a decimal, or for another symbol.
     pub async fn fetch_commission_rates(
@@ -741,6 +811,9 @@ impl BinanceMargin {
     /// - An order with `Borrow` has a request weight of 1500 against the account's UID limit,
     ///   against 6 for the other effects. Place them accordingly.
     /// - `isIsolated` is config-driven (`"TRUE"` for isolated, `"FALSE"` for cross).
+    /// - A time in force outside [`BinanceMargin::TIME_IN_FORCE`], `post_only` on any kind but a
+    ///   limit order, or `FillOrKill` on a kind that is not limit-priced, returns
+    ///   [`OrderError::UnsupportedTimeInForce`] before any request.
     /// - A `TrailingStop` is sent as a `STOP_LOSS` with `trailingDelta` in basis points, and a
     ///   `TrailingStopFixedLimit` as a `STOP_LOSS_LIMIT` with `trailingDelta` and its fixed limit
     ///   as `price`; an activation price goes as `stopPrice`. An Absolute offset, and
@@ -755,6 +828,11 @@ impl BinanceMargin {
     ///   reports a borrowed amount without its asset or the other way round) returns
     ///   [`OrderError::Connectivity`]: the venue acted on the request, so the order may be live,
     ///   and its outcome is unknown rather than refused.
+    /// - The request is sent once. An answer lost on the way (cut short, or not received within
+    ///   5 s) returns [`OrderError::Connectivity`] instead of the order being sent again, since
+    ///   the venue may have placed it: look the order up by its client order id before placing it
+    ///   again. Only a rate-limit refusal, which Binance answers without placing the order, is
+    ///   sent again.
     /// - The order's time is the answer's `transactTime`. An answer without a readable one is
     ///   still read, at the local time, and logged with a `warn!`.
     /// - The order's kind is known to the client from the moment its request is sent, so a stream
@@ -813,11 +891,11 @@ impl BinanceMargin {
             self.config.is_isolated,
         ) {
             Ok(params) => params,
-            Err(BuildOrderError::Unsupported) => {
-                return inactive(OrderState::inactive(OrderError::UnsupportedOrderType(
-                    format!(
-                        "BinanceMargin does not support OrderKind::{kind:?} with {time_in_force:?}"
-                    ),
+            Err(BuildOrderError::Unsupported(refused)) => {
+                return inactive(OrderState::inactive(refused.into_order_error(
+                    "BinanceMargin",
+                    kind,
+                    time_in_force,
                 )));
             }
             Err(BuildOrderError::Trailing(refused)) => {
@@ -850,7 +928,7 @@ impl BinanceMargin {
             // `NewOrderAnswer` (see there) rather than the SDK's response type.
             let query = new_order_query(params);
             let response = match rest_call_with_retry(
-                &self.rest_config,
+                &self.order_rest_config,
                 &self.rate_limiter,
                 RequestKind::Order,
                 |cfg| {
@@ -993,27 +1071,48 @@ impl BinanceMargin {
         }
     }
 
-    /// Build the production-configured margin REST configuration (credentials + base path).
+    /// The production-configured margin REST configuration (credentials + base path), signed on
+    /// `signing`'s clock when set.
     ///
     /// The base path is pinned to production (`https://api.binance.com`): margin/SAPI has no
-    /// testnet, and the config is reused both for the SDK `RestApi` and the requests sent through
-    /// `send_request` (the new-order, cancel and collateral ratio requests, which join their paths
-    /// onto this base).
+    /// testnet. The config serves the SDK `RestApi`s (margin and spot) and the collateral ratio
+    /// read sent through `send_request`, which joins its path onto this base.
+    fn rest_config_builder(
+        config: &BinanceMarginConfig,
+        signing: Option<&SigningClock>,
+    ) -> ConfigurationRestApiBuilder {
+        let builder = ConfigurationRestApi::builder()
+            .api_key(config.api_key.clone())
+            .api_secret(config.secret_key.clone())
+            .base_path(MARGIN_TRADING_REST_API_PROD_URL)
+            .agent(refusing_redirects());
+        match signing {
+            Some(signing) => builder.timestamp_provider(signing.provider()),
+            None => builder,
+        }
+    }
+
+    /// [`rest_config_builder`](Self::rest_config_builder)'s configuration for the new-order and
+    /// cancel requests: the SDK's retries off, so the SDK sends each once, and each bounded by
+    /// [`ORDER_REST_TIMEOUT_MS`]. A request whose answer is lost therefore fails with a transport
+    /// error, which leaves its outcome unknown for the caller to look up, rather than being sent
+    /// again after the venue may have acted on it. [`rest_call_with_retry`] still sends a request
+    /// again after a rate-limit refusal, which Binance answers without acting on it.
+    fn order_rest_config_builder(
+        config: &BinanceMarginConfig,
+        signing: Option<&SigningClock>,
+    ) -> ConfigurationRestApiBuilder {
+        Self::rest_config_builder(config, signing)
+            .timeout(ORDER_REST_TIMEOUT_MS)
+            .retries(0)
+    }
+
+    /// The REST configuration `builder` describes.
     ///
     /// # Panics
     /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
     #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
-    fn build_rest_config(
-        config: &BinanceMarginConfig,
-        signing: Option<&SigningClock>,
-    ) -> ConfigurationRestApi {
-        let mut builder = ConfigurationRestApi::builder()
-            .api_key(config.api_key.clone())
-            .api_secret(config.secret_key.clone())
-            .base_path(MARGIN_TRADING_REST_API_PROD_URL);
-        if let Some(signing) = signing {
-            builder = builder.timestamp_provider(signing.provider());
-        }
+    fn build_rest_config(builder: ConfigurationRestApiBuilder) -> ConfigurationRestApi {
         builder
             .build()
             .expect("failed to build Binance margin REST configuration")
@@ -1025,33 +1124,36 @@ impl BinanceMargin {
     /// all" affordance), so every isolated snapshot/query iterates an explicit symbol set:
     /// - empty `instruments` (the "return all" sentinel) → the full configured
     ///   [`isolated_symbols`](BinanceMarginConfig::isolated_symbols);
-    /// - non-empty → `instruments ∩ isolated_symbols`; any requested instrument NOT in
-    ///   `isolated_symbols` is skipped with a `warn!` (there is no configured isolated
-    ///   token/stream/snapshot for it — returning it would be a silent mismatch).
+    /// - non-empty → `instruments`, each named once, in the order first named; each must be in
+    ///   `isolated_symbols` exactly, case included.
+    ///
+    /// # Errors
+    /// [`ApiError::InstrumentInvalid`] on the first requested instrument not in
+    /// `isolated_symbols`: the client reads no isolated account for it, so a read filtered to it
+    /// would report it empty without having read anything about it.
     ///
     /// Shared by `account_snapshot`, `fetch_open_orders`, and `fetch_trades` so their instrument,
     /// open-order, and trade sets cannot drift apart.
     fn effective_isolated_set(
         &self,
         instruments: &[InstrumentNameExchange],
-    ) -> Vec<InstrumentNameExchange> {
+    ) -> Result<Vec<InstrumentNameExchange>, UnindexedClientError> {
         if instruments.is_empty() {
-            return self.config.isolated_symbols.clone();
+            return Ok(self.config.isolated_symbols.clone());
         }
-        instruments
+        match instruments
             .iter()
-            .filter(|inst| {
-                let in_set = self.config.isolated_symbols.contains(*inst);
-                if !in_set {
-                    warn!(
-                        instrument = %inst.name(),
-                        "BinanceMargin isolated: requested instrument not in configured isolated_symbols — skipping"
-                    );
-                }
-                in_set
-            })
-            .cloned()
-            .collect()
+            .find(|instrument| !self.config.isolated_symbols.contains(instrument))
+        {
+            Some(unconfigured) => Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(
+                unconfigured.clone(),
+                format!(
+                    "{unconfigured} is not in this isolated margin client's isolated_symbols, \
+                     so no isolated account is read for it"
+                ),
+            ))),
+            None => Ok(instruments.iter().unique().cloned().collect()),
+        }
     }
 
     /// Isolated-margin `account_snapshot`: per-pair balances + risk attached per-instrument, with
@@ -1063,16 +1165,8 @@ impl BinanceMargin {
     ) -> Result<UnindexedAccountSnapshot, UnindexedClientError> {
         use futures::{StreamExt as _, TryStreamExt as _};
 
-        let effective = self.effective_isolated_set(instruments);
-        if effective.is_empty() {
-            // No configured isolated pair matched: a no-symbol isolated call is invalid, so there is
-            // nothing to query — return an empty snapshot rather than an account-wide one.
-            return Ok(AccountSnapshot::new(
-                ExchangeId::BinanceMargin,
-                Vec::new(),
-                Vec::new(),
-            ));
-        }
+        // Never empty: `new` refuses an isolated client with no configured pair.
+        let effective = self.effective_isolated_set(instruments)?;
 
         // Per-pair isolated balances + risk (chunked ≤5 symbols/request), keyed by instrument,
         // each chunk's stamped by when its request was sent.
@@ -1106,11 +1200,11 @@ impl BinanceMargin {
             .buffer_unordered(8)
             .map(|result| {
                 let (inst, listing) = result?;
-                self.remember_live(&listing.orders);
+                self.remember_live(listing.orders.iter().map(|listed| &listed.order));
                 let wrapped = listing
                     .orders
                     .into_iter()
-                    .map(active_order_snapshot)
+                    .map(ListedOrder::into_report)
                     .collect();
                 let isolated = balances_by_symbol.remove(&inst);
                 if isolated.is_none() {
@@ -1165,7 +1259,7 @@ impl ExecutionClient for BinanceMargin {
     ///   `Deserialize`-only and a deserialized config bypasses the named constructor. The
     ///   `ExecutionClient::new` signature returns `Self`, not `Result`, so an unusable config is a
     ///   fail-fast panic (consistent with the credential `expect`s above), not a recoverable error.
-    fn new(config: Self::Config) -> Self {
+    fn new(mut config: Self::Config) -> Self {
         if config.testnet {
             warn!(
                 "BinanceMarginConfig.testnet = true is ignored: Binance margin has no testnet; \
@@ -1176,12 +1270,21 @@ impl ExecutionClient for BinanceMargin {
             !(config.is_isolated && config.isolated_symbols.is_empty()),
             "BinanceMarginConfig: is_isolated = true requires a non-empty isolated_symbols"
         );
-        // Built once and shared: one clone is consumed by the SDK `RestApi`, the original is retained
-        // for the new-order, cancel and collateral ratio requests via `send_request`.
+        // A pair named twice is one pair: kept once, so no read or stream covers it twice.
+        config.isolated_symbols = config.isolated_symbols.into_iter().unique().collect();
+        // Built once and shared: one clone is consumed by each SDK `RestApi`, the original is
+        // retained for the collateral ratio read via `send_request`.
         // `ConfigurationRestApi: Clone` and is cheap to copy (its `reqwest::Client` is
-        // `Arc`-backed), avoiding redundant credential clones from building it twice.
+        // `Arc`-backed), so the clones share one HTTP client and connection pool. The order
+        // requests' config is built on its own, with its own client and pool, since the SDK sets
+        // the timeout per client.
         let signing = config.server_time_sync.then(SigningClock::default);
-        let rest_config = Self::build_rest_config(&config, signing.as_ref());
+        let rest_config =
+            Self::build_rest_config(Self::rest_config_builder(&config, signing.as_ref()));
+        let order_rest_config = Arc::new(Self::build_rest_config(Self::order_rest_config_builder(
+            &config,
+            signing.as_ref(),
+        )));
         let rest = Arc::new(MarginTradingRestApi::production(rest_config.clone()));
         // The rules come from the spot `exchangeInfo`, a public endpoint on the spot weight pool,
         // and the commission rates from the spot account. Their tracker is this client's own: a
@@ -1207,6 +1310,7 @@ impl ExecutionClient for BinanceMargin {
             config: Arc::new(config),
             rest,
             rest_config,
+            order_rest_config,
             rate_limiter: Arc::new(
                 RateLimitTracker::new(WeightPool::Sapi).with_server_time(server_time),
             ),
@@ -1242,6 +1346,11 @@ impl ExecutionClient for BinanceMargin {
     /// A successful answer that cannot be read (one that does not decode, or has no readable `orderId`)
     /// returns [`OrderError::Connectivity`]: the venue acted on the cancel, so whether the order
     /// is still working is unknown.
+    ///
+    /// The request is sent once. An answer lost on the way (cut short, or not received within 5 s)
+    /// also returns [`OrderError::Connectivity`], instead of the cancel being sent again, since the
+    /// venue may have cancelled the order: a second cancel would then be refused as an unknown
+    /// order. Only a rate-limit refusal, which Binance answers without acting, is sent again.
     async fn cancel_order(
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
@@ -1274,7 +1383,7 @@ impl ExecutionClient for BinanceMargin {
         // `CancelOrderAnswer` (see there) rather than the SDK's response type.
         let query = cancel_order_query(params);
         let response = match rest_call_with_retry(
-            &self.rest_config,
+            &self.order_rest_config,
             &self.rate_limiter,
             RequestKind::Order,
             |cfg| {
@@ -1368,8 +1477,10 @@ impl ExecutionClient for BinanceMargin {
     /// via [`InstrumentAccountSnapshot::isolated`] rather than folded into the asset-keyed
     /// top-level `balances` (which is left **empty**) — isolated sub-accounts are per-`(pair, asset)`
     /// and would collide in the asset-keyed model. The instrument set is the effective isolated set
-    /// (`isolated_symbols`, or `instruments ∩ isolated_symbols` with out-of-set instruments skipped);
-    /// each instrument's open orders and isolated balances are fetched over that same set.
+    /// (`isolated_symbols` for an empty `instruments`, or else `instruments`, each of which must be
+    /// in `isolated_symbols`); each instrument's open orders and isolated balances are fetched over
+    /// that same set. A requested instrument not in `isolated_symbols`, exactly, fails the read
+    /// with [`ApiError::InstrumentInvalid`] before anything is sent.
     ///
     /// # Known limitation: balances can lag a fill
     /// Binance's REST account view can trail its matching engine. A cross account read straight
@@ -1415,7 +1526,7 @@ impl ExecutionClient for BinanceMargin {
         // fetch_margin_open_orders_for_instrument.
         use futures::{StreamExt as _, TryStreamExt as _};
         let instrument_snapshots: Vec<_> =
-            futures::stream::iter(instruments.iter().cloned().map(|instrument| {
+            futures::stream::iter(instruments.iter().unique().cloned().map(|instrument| {
                 fetch_margin_open_orders_for_instrument(
                     self.rest.clone(),
                     self.rate_limiter.clone(),
@@ -1429,11 +1540,11 @@ impl ExecutionClient for BinanceMargin {
             .buffer_unordered(8)
             .map(|result| {
                 let (inst, listing) = result?;
-                self.remember_live(&listing.orders);
+                self.remember_live(listing.orders.iter().map(|listed| &listed.order));
                 let wrapped = listing
                     .orders
                     .into_iter()
-                    .map(active_order_snapshot)
+                    .map(ListedOrder::into_report)
                     .collect();
                 Ok::<_, UnindexedClientError>(InstrumentAccountSnapshot::new(
                     inst,
@@ -1500,8 +1611,9 @@ impl ExecutionClient for BinanceMargin {
     /// instruments concurrently, per-symbol.
     ///
     /// **Isolated**: per-symbol on the venue — always iterates the effective isolated set (empty
-    /// `instruments` → configured `isolated_symbols`; out-of-set instruments skipped with a warning);
-    /// never issues a no-symbol isolated call.
+    /// `instruments` → configured `isolated_symbols`); never issues a no-symbol isolated call. A
+    /// requested instrument not in `isolated_symbols`, exactly, fails the read with
+    /// [`ApiError::InstrumentInvalid`] before anything is sent.
     ///
     /// **A conditional order is listed with the kind this client knows it by**, or else as
     /// [`OrderKind::ConditionalUnresolved`]: the REST row cannot tell a fixed from a trailing one
@@ -1516,7 +1628,7 @@ impl ExecutionClient for BinanceMargin {
         // isolated call, which would error). The empty-`instruments` sentinel resolves to the
         // configured isolated_symbols.
         if self.config.is_isolated {
-            let effective = self.effective_isolated_set(instruments);
+            let effective = self.effective_isolated_set(instruments)?;
             let capacity = effective.len();
             return futures::stream::iter(effective.into_iter().map(|instrument| {
                 fetch_margin_open_orders_for_instrument(
@@ -1533,7 +1645,7 @@ impl ExecutionClient for BinanceMargin {
                 Vec::with_capacity(capacity),
                 |mut acc: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
                  (_, listing)| async move {
-                    acc.extend(listing.orders);
+                    acc.extend(listing.orders.into_iter().map(|listed| listed.order));
                     Ok(acc)
                 },
             )
@@ -1554,7 +1666,7 @@ impl ExecutionClient for BinanceMargin {
             self.remember_live(&orders);
             return Ok(orders);
         }
-        futures::stream::iter(instruments.iter().cloned().map(|instrument| {
+        futures::stream::iter(instruments.iter().unique().cloned().map(|instrument| {
             fetch_margin_open_orders_for_instrument(
                 self.rest.clone(),
                 self.rate_limiter.clone(),
@@ -1568,7 +1680,7 @@ impl ExecutionClient for BinanceMargin {
         .try_fold(
             Vec::with_capacity(instruments.len()),
             |mut acc: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, (_, listing)| async move {
-                acc.extend(listing.orders);
+                acc.extend(listing.orders.into_iter().map(|listed| listed.order));
                 Ok(acc)
             },
         )
@@ -1585,9 +1697,9 @@ impl ExecutionClient for BinanceMargin {
     /// **Cross**: an empty `instruments` slice has nothing to query and reads nothing; callers
     /// wanting all trades must enumerate instruments explicitly.
     ///
-    /// **Isolated**: the empty sentinel resolves to the configured `isolated_symbols` (the effective
-    /// isolated set; out-of-set instruments skipped with a warning), iterated per-symbol (Design
-    /// decision #4).
+    /// **Isolated**: the empty sentinel resolves to the configured `isolated_symbols`, iterated
+    /// per-symbol. A requested instrument not in `isolated_symbols`, exactly, fails the read with
+    /// [`ApiError::InstrumentInvalid`] before anything is sent.
     ///
     /// **Complete:** each instrument is read to the span's end within the call, with no page cap,
     /// so the read is always complete (`resume: None`).
@@ -1612,23 +1724,22 @@ impl ExecutionClient for BinanceMargin {
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         use futures::StreamExt as _;
 
+        // Resolve the effective instrument set, refusing an unconfigured isolated pair before
+        // anything else, an empty span included. Isolated resolves the empty sentinel to the
+        // configured isolated_symbols; cross keeps the slice verbatim (no no-symbol "all" form).
+        let effective: Vec<InstrumentNameExchange> = if self.config.is_isolated {
+            self.effective_isolated_set(instruments)?
+        } else {
+            instruments.iter().unique().cloned().collect()
+        };
         if start > end {
             return Ok(TradesRead::complete(Vec::new()));
         }
-
-        // Resolve the effective instrument set. Isolated resolves the empty sentinel to the
-        // configured isolated_symbols; cross keeps the slice verbatim (no no-symbol "all" form).
-        let effective: Vec<InstrumentNameExchange> = if self.config.is_isolated {
-            self.effective_isolated_set(instruments)
-        } else {
-            instruments.to_vec()
-        };
         if effective.is_empty() {
-            // Distinguish the two empty causes: cross with an empty `instruments` slice (the
-            // documented no-op sentinel) vs. isolated with no configured `isolated_symbols` matched.
+            // Only cross with an empty `instruments` slice (the documented no-op sentinel): the
+            // isolated set is never empty, since `new` refuses an isolated client with no pair.
             debug!(
-                is_isolated = self.config.is_isolated,
-                "BinanceMargin fetch_trades: empty effective instrument set — returning empty result"
+                "BinanceMargin fetch_trades: cross with no instruments — returning empty result"
             );
             return Ok(TradesRead::complete(Vec::new()));
         }
@@ -1673,8 +1784,8 @@ impl ExecutionClient for BinanceMargin {
         Ok(TradesRead::complete(all_trades))
     }
 
-    /// Live stream of account events (fills, order updates, balances, margin debt and notices)
-    /// over Binance's margin user-data stream.
+    /// Live stream of account events (fills, order updates, balances and, on cross, margin debt
+    /// and notices) over Binance's margin user-data stream.
     ///
     /// Gets a listen key (`POST /sapi/v2/margin/listen-key`, weight 1), connects to
     /// `wss://fstream.binance.com/private/ws` and subscribes the key, then keeps the stream live
@@ -1726,12 +1837,22 @@ impl ExecutionClient for BinanceMargin {
     /// [`AccountNotice::status`](crate::AccountNotice::status) and its margin level (`l`) in
     /// [`margin_level`](crate::AccountNotice::margin_level).
     ///
-    /// The event's `s` is its status, so it names no pair. A cross account's notice names no
-    /// instrument. An isolated pair's is delivered to an isolated client naming no instrument,
-    /// with a `warn`, whichever pair it is about, since losing a margin call costs more than losing
-    /// its attribution; a cross client does not receive it. So an isolated client's notice can be
-    /// about any isolated pair of the account, one it is not configured for included, and two
-    /// isolated clients on one account each receive it.
+    /// Binance sends `marginLevelChange` for the cross account only, as it has confirmed
+    /// ([forum thread](https://dev.binance.vision/t/39387)), and the event's `s` is its status, so
+    /// it names no pair. A cross client's notices are about the account as a whole and name no
+    /// instrument. **An isolated client receives no margin notices from the stream.** It watches
+    /// its pairs' margin through [`ExecutionClient::account_snapshot`], whose
+    /// [`InstrumentAccountSnapshot::isolated`](crate::InstrumentAccountSnapshot::isolated) carries
+    /// each pair's margin level and liquidation price; Binance suggests taking the pair's order and
+    /// balance events as the cue to read it again. Each read is a REST request, and nothing is
+    /// pushed when a pair's margin level falls, so how often the caller reads bounds how late it
+    /// sees a pair near liquidation.
+    ///
+    /// Should Binance start sending the event for an isolated pair, it would be delivered to an
+    /// isolated client naming no instrument, with a `warn`, since losing a margin call costs more
+    /// than losing its attribution; a cross client would not receive it. Such a notice could be
+    /// about any isolated pair of the account, one the client is not configured for included, and
+    /// two isolated clients on one account would each receive it.
     ///
     /// A notice with no time is stamped on arrival. Each arrival is logged at `info`, before
     /// dedup. A notice sent while the stream is disconnected is not recovered.
@@ -1745,10 +1866,12 @@ impl ExecutionClient for BinanceMargin {
     /// `DEBT_CHANGE`, → `Other`, with Binance's type verbatim in
     /// [`venue_kind`](crate::MarginDebtUpdate::venue_kind).
     /// - **Cross** updates name no instrument: they are the account's debt in that asset.
-    /// - **Isolated** debt is not known to be streamed. Binance has not been seen to send
-    ///   `liabilityChange` for an isolated pair: a borrow and a repay there came with balance
-    ///   updates alone. One that did arrive would name its pair, from the frame. An isolated
-    ///   client reads its pairs' debt from [`ExecutionClient::account_snapshot`].
+    /// - **Isolated** debt is not streamed. Binance sends `liabilityChange` for the cross account
+    ///   only, as it has confirmed (see "Margin notices" above): a borrow, a repay or an interest
+    ///   charge on an isolated pair comes with order and balance updates alone. An isolated client
+    ///   reads its pairs' debt from [`ExecutionClient::account_snapshot`]; Binance suggests taking
+    ///   those updates as the cue to read it again. Should Binance start sending the event for an
+    ///   isolated pair, it would be kept only if it named its pair.
     ///
     /// Binance posts an interest charge some time after the period it is for; when is not
     /// documented. An asset with no name, or whose `p` or `i` cannot be read, is dropped with a
@@ -1815,8 +1938,8 @@ impl ExecutionClient for BinanceMargin {
     /// reported. A pair whose base and quote could not be read at the start has its balance frames
     /// dropped with a `warn`; its fills and orders are unaffected.
     ///
-    /// Debt totals (`borrowed`/`interest`) are not known to be streamed for an isolated pair (see
-    /// "Margin debt" above), so they come from
+    /// Debt totals (`borrowed`/`interest`) are not streamed for an isolated pair (see "Margin debt"
+    /// above), so they come from
     /// [`account_snapshot`](ExecutionClient::account_snapshot), and from the
     /// [`InstrumentBalanceSnapshot`](AccountEventKind::InstrumentBalanceSnapshot)s the stream
     /// restates after each reconnect (see the
@@ -1908,13 +2031,17 @@ impl ExecutionClient for BinanceMargin {
 /// eight at a time. Binance's `FILLED` is reported with its average price, `CANCELED` with what
 /// filled before it, `EXPIRED` and `EXPIRED_IN_MATCH` (self-trade prevention) as expired, and
 /// `REJECTED` as [`OpenFailed`](crate::order::state::InactiveOrderState::OpenFailed). An order
-/// Binance does not know under the key's symbol (`-2013`, or `-1121` for a symbol that does not
-/// exist) is omitted. A row whose status this version does not know is omitted too, with a
-/// warning, as is a `PENDING_CANCEL` one.
+/// Binance does not know under the key's symbol is omitted: `-2013`, or a symbol Binance does not
+/// list (`-1121`) or refuses as spelled (in lower case, or empty), under which no order can exist.
+/// Margin's refusal of a malformed parameter does not say which one, so it counts as the
+/// symbol's only when the symbol shows the fault (a lower-case letter, or empty); any other, such
+/// as for `BTC/USDT` or a client order id Binance will not take, fails the read. A row whose
+/// status this version does not know is omitted too, with a warning, as is a `PENDING_CANCEL`
+/// one.
 ///
 /// In isolated mode a key's symbol is asked about whether or not it is one of
 /// [`isolated_symbols`](BinanceMarginConfig::isolated_symbols), since an order can be placed on any
-/// pair. Any error other than those two codes fails the call, including one Binance gives for a
+/// pair. Any other error fails the call, including one Binance gives for a
 /// pair with no isolated account.
 ///
 /// The account stream runs the same lookup itself after a reconnect; see
@@ -2686,11 +2813,17 @@ async fn fetch_margin_order_lookup(
     .await
     {
         Ok(response) => response,
-        Err(e) if is_unknown_order(&e) => {
+        Err(e) if is_unknown_order(&e, &key.instrument, CallerText::SymbolAndOther) => {
             debug!(instrument = %key.instrument, cid = %key.cid, error = %e, "BinanceMargin does not know this order");
             return Ok(OrderLookup::Unknown);
         }
-        Err(e) => return Err(classify_rest_query_error(&e, Some(&key.instrument))),
+        Err(e) => {
+            return Err(classify_rest_symbol_query_error(
+                &e,
+                &key.instrument,
+                CallerText::SymbolAndOther,
+            ));
+        }
     };
 
     let row = response.data().await.map_err(response_decode_error)?;
@@ -2729,7 +2862,7 @@ async fn fetch_margin_order_cid(
     .await
     {
         Ok(response) => response,
-        Err(e) if is_unknown_order(&e) => {
+        Err(e) if is_unknown_order(&e, instrument, CallerText::SymbolOnly) => {
             debug!(%instrument, order_id, error = %e, "BinanceMargin does not know this order");
             return Ok(None);
         }
@@ -2762,7 +2895,7 @@ async fn listed_margin_open_cids(
             RequestKind::Essential,
         )
         .await?;
-        listed.extend(listing.orders.into_iter().map(|order| order.key.cid));
+        listed.extend(listing.orders.into_iter().map(|entry| entry.order.key.cid));
     }
     Ok(listed)
 }
@@ -2794,7 +2927,7 @@ async fn recover_margin_ended_orders(
                 is_isolated,
             )
         },
-        |key| {
+        |key, _| {
             // Held as live, so the client knows its kind, which the row may not show.
             let recorded_kind = known.lock().kind_of(&key.cid);
             fetch_margin_order_lookup(
@@ -3045,59 +3178,15 @@ fn filter_and_convert_margin_balances(
     assets: &[AssetNameExchange],
     time: DateTime<Utc>,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
-    // Empty assets slice means "return all" — skip building the set entirely.
-    if assets.is_empty() {
-        return user_assets
-            .into_iter()
-            .filter_map(|b| convert_margin_balance_entry(b, time))
-            .collect();
-    }
-    // For small slices (≤16 assets), linear scan avoids allocation and hashing overhead.
-    if assets.len() <= 16 {
-        return user_assets
-            .into_iter()
-            .filter_map(|b| {
-                let asset_name_str = b.asset.as_deref()?;
-                if !assets.iter().any(|a| a.name().as_str() == asset_name_str) {
-                    return None;
-                }
-                convert_margin_balance_entry(b, time)
-            })
-            .collect();
-    }
-    use std::collections::HashSet;
-    let asset_set: HashSet<&str> = assets.iter().map(|a| a.name().as_str()).collect();
     user_assets
         .into_iter()
-        .filter_map(|b| {
-            let asset_name_str = b.asset.as_deref()?;
-            if !asset_set.contains(asset_name_str) {
-                return None;
-            }
-            convert_margin_balance_entry(b, time)
+        .filter(|b| {
+            b.asset
+                .as_deref()
+                .is_some_and(|name| is_requested(assets, &AssetNameExchange::new(name)))
         })
+        .filter_map(|b| convert_margin_balance_entry(b, time))
         .collect()
-}
-
-/// Wrap a fetched `Open` order as an `OrderState::active` snapshot for `account_snapshot`.
-///
-/// `account_snapshot` reports open orders wrapped in `OrderState::active(..)`, whereas
-/// `fetch_open_orders` returns the bare `Open` — both share
-/// [`fetch_margin_open_orders_for_instrument`], so this is the single wrap used by the cross and
-/// isolated snapshot paths.
-fn active_order_snapshot(
-    o: Order<ExchangeId, InstrumentNameExchange, Open>,
-) -> Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>
-{
-    Order {
-        key: o.key,
-        side: o.side,
-        price: o.price,
-        quantity: o.quantity,
-        kind: o.kind,
-        time_in_force: o.time_in_force,
-        state: OrderState::active(o.state),
-    }
 }
 
 /// Convert one side (base or quote) of an isolated `assets[]` entry into a margin [`AssetBalance`].
@@ -3382,8 +3471,8 @@ fn convert_margin_trade(
 /// Failure modes when constructing [`MarginAccountNewOrderParams`] from a rustrade request.
 #[derive(Debug)]
 enum BuildOrderError {
-    /// The `OrderKind`/`TimeInForce` combination is not supported on Binance margin.
-    Unsupported,
+    /// Binance does not take the order's kind, or its time in force for that kind.
+    Unsupported(Unclassified),
     /// The SDK params builder rejected the inputs (carries the builder's error message).
     Build(String),
     /// A trailing order cannot be sent as asked.
@@ -3491,7 +3580,7 @@ fn build_new_order_params(
     };
 
     let (binance_type, binance_tif) =
-        convert_order_kind_tif_margin(kind, time_in_force).ok_or(BuildOrderError::Unsupported)?;
+        convert_order_kind_tif_margin(kind, time_in_force).map_err(BuildOrderError::Unsupported)?;
 
     // isIsolated is config-driven: "TRUE" for isolated, "FALSE" for cross.
     let mut builder = MarginAccountNewOrderParams::builder(symbol, binance_side, binance_type)
@@ -3689,17 +3778,21 @@ struct NewOrderAnswer {
 /// result onto margin's SDK output types — a [`MarginAccountNewOrderTypeEnum`] and a
 /// [`MarginAccountNewOrderTimeInForceEnum`]. Mirrors spot's own `convert_order_kind_tif` adapter.
 ///
-/// Returns `None` for unsupported combinations, as spot does: a `TrailingStop` maps to a
-/// `STOP_LOSS` and a `TrailingStopFixedLimit` to a `STOP_LOSS_LIMIT` (with the `trailingDelta`
-/// [`build_new_order_params`] adds), and `TrailingStopLimit` and Absolute trailing offsets are
-/// unsupported.
+/// Refuses what spot refuses: a time in force outside [`BinanceMargin::TIME_IN_FORCE`],
+/// `post_only` on any kind but a limit order, `FillOrKill` on a kind that is not limit-priced,
+/// `TrailingStopLimit` and Absolute trailing offsets.
+/// A `TrailingStop` maps to a `STOP_LOSS` and a `TrailingStopFixedLimit` to a `STOP_LOSS_LIMIT`
+/// (with the `trailingDelta` [`build_new_order_params`] adds).
 fn convert_order_kind_tif_margin(
     kind: OrderKind,
     tif: TimeInForce,
-) -> Option<(
-    MarginAccountNewOrderTypeEnum,
-    Option<MarginAccountNewOrderTimeInForceEnum>,
-)> {
+) -> Result<
+    (
+        MarginAccountNewOrderTypeEnum,
+        Option<MarginAccountNewOrderTimeInForceEnum>,
+    ),
+    Unclassified,
+> {
     let (binance_type, binance_tif) = classify_order_kind_tif(kind, tif)?;
     let margin_type = match binance_type {
         BinanceOrderType::Market => MarginAccountNewOrderTypeEnum::Market,
@@ -3715,16 +3808,49 @@ fn convert_order_kind_tif_margin(
         BinanceTimeInForce::Ioc => MarginAccountNewOrderTimeInForceEnum::Ioc,
         BinanceTimeInForce::Fok => MarginAccountNewOrderTimeInForceEnum::Fok,
     });
-    Some((margin_type, margin_tif))
+    Ok((margin_type, margin_tif))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::client::binance::sdk_errors;
     use crate::client::binance::shared::convert_open_order;
     use crate::order::state::ActiveOrderState;
     use binance_sdk::margin_trading::rest_api::QueryMarginAccountsOpenOrdersResponseInner;
+
+    /// A balance read returns the assets asked for, in any spelling, under Binance's own.
+    #[test]
+    fn margin_balances_are_filtered_by_asset_ignoring_case() {
+        let entry = |asset: &str| QueryCrossMarginAccountDetailsResponseUserAssetsInner {
+            asset: Some(asset.to_owned()),
+            free: Some("1".to_owned()),
+            locked: Some("0".to_owned()),
+            borrowed: Some("0".to_owned()),
+            interest: Some("0".to_owned()),
+            ..Default::default()
+        };
+        let names = |assets: &[AssetNameExchange]| {
+            filter_and_convert_margin_balances(
+                vec![entry("BTC"), entry("USDT"), entry("ETH")],
+                assets,
+                Utc::now(),
+            )
+            .into_iter()
+            .map(|balance| balance.asset.name().to_string())
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            names(&[
+                AssetNameExchange::new("btc"),
+                AssetNameExchange::new("Usdt")
+            ]),
+            ["BTC", "USDT"]
+        );
+        assert_eq!(names(&[]), ["BTC", "USDT", "ETH"]);
+    }
 
     #[test]
     fn margin_effect_default_is_no_side_effect() {
@@ -4257,7 +4383,10 @@ mod tests {
             gtc(),
             MarginEffect::NoSideEffect,
         );
-        assert!(matches!(absolute, Err(BuildOrderError::Unsupported)));
+        assert!(matches!(
+            absolute,
+            Err(BuildOrderError::Unsupported(Unclassified::OrderKind))
+        ));
 
         // Refused unsent: a fixed limit without its price, and an activation price of zero.
         let no_limit = params(
@@ -4309,7 +4438,10 @@ mod tests {
             gtc(),
             MarginEffect::Borrow,
         );
-        assert!(matches!(absolute, Err(BuildOrderError::Unsupported)));
+        assert!(matches!(
+            absolute,
+            Err(BuildOrderError::Unsupported(Unclassified::OrderKind))
+        ));
 
         let trailing_stop_limit = params(
             Side::Sell,
@@ -4325,7 +4457,7 @@ mod tests {
         );
         assert!(matches!(
             trailing_stop_limit,
-            Err(BuildOrderError::Unsupported)
+            Err(BuildOrderError::Unsupported(Unclassified::OrderKind))
         ));
 
         // Only read back from a venue, never placed.
@@ -4339,7 +4471,10 @@ mod tests {
             gtc(),
             MarginEffect::Borrow,
         );
-        assert!(matches!(unresolved, Err(BuildOrderError::Unsupported)));
+        assert!(matches!(
+            unresolved,
+            Err(BuildOrderError::Unsupported(Unclassified::OrderKind))
+        ));
     }
 
     /// An offset that is not a whole number of basis points is refused, not rounded.
@@ -4755,7 +4890,7 @@ mod tests {
     fn effective_isolated_set_empty_returns_all_configured() {
         let client = isolated_client(&["BTCUSDT", "ETHUSDT"]);
         assert_eq!(
-            client.effective_isolated_set(&[]),
+            client.effective_isolated_set(&[]).unwrap(),
             vec![
                 InstrumentNameExchange::new("BTCUSDT"),
                 InstrumentNameExchange::new("ETHUSDT"),
@@ -4764,25 +4899,70 @@ mod tests {
     }
 
     #[test]
-    fn effective_isolated_set_intersects_requested() {
-        let client = isolated_client(&["BTCUSDT", "ETHUSDT"]);
+    fn effective_isolated_set_is_the_requested_configured_pairs() {
+        let client = isolated_client(&["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
         assert_eq!(
-            client.effective_isolated_set(&[InstrumentNameExchange::new("ETHUSDT")]),
-            vec![InstrumentNameExchange::new("ETHUSDT")]
+            client
+                .effective_isolated_set(&[
+                    InstrumentNameExchange::new("SOLUSDT"),
+                    InstrumentNameExchange::new("ETHUSDT"),
+                ])
+                .unwrap(),
+            vec![
+                InstrumentNameExchange::new("SOLUSDT"),
+                InstrumentNameExchange::new("ETHUSDT"),
+            ]
+        );
+    }
+
+    /// A pair named twice, in the configuration or in a read's `instruments`, is one pair, kept
+    /// where first named.
+    #[test]
+    fn effective_isolated_set_names_each_pair_once() {
+        let client = isolated_client(&["BTCUSDT", "ETHUSDT", "BTCUSDT"]);
+        let names = |names: &[&str]| -> Vec<InstrumentNameExchange> {
+            names
+                .iter()
+                .map(|name| InstrumentNameExchange::new(*name))
+                .collect()
+        };
+        assert_eq!(
+            client.config.isolated_symbols,
+            names(&["BTCUSDT", "ETHUSDT"])
+        );
+        assert_eq!(
+            client.effective_isolated_set(&[]).unwrap(),
+            names(&["BTCUSDT", "ETHUSDT"])
+        );
+        assert_eq!(
+            client
+                .effective_isolated_set(&names(&["ETHUSDT", "BTCUSDT", "ETHUSDT"]))
+                .unwrap(),
+            names(&["ETHUSDT", "BTCUSDT"])
         );
     }
 
     #[test]
-    fn effective_isolated_set_skips_out_of_set() {
+    fn effective_isolated_set_refuses_the_first_unconfigured_pair() {
         let client = isolated_client(&["BTCUSDT", "ETHUSDT"]);
-        // DOGEUSDT is not configured → skipped (warn), only BTCUSDT survives.
-        assert_eq!(
-            client.effective_isolated_set(&[
-                InstrumentNameExchange::new("BTCUSDT"),
-                InstrumentNameExchange::new("DOGEUSDT"),
-            ]),
-            vec![InstrumentNameExchange::new("BTCUSDT")]
-        );
+        // Not configured, and configured only in another case.
+        for (requested, refused) in [
+            (&["BTCUSDT", "DOGEUSDT", "XRPUSDT"][..], "DOGEUSDT"),
+            (&["ethusdt", "BTCUSDT"][..], "ethusdt"),
+        ] {
+            let requested: Vec<_> = requested
+                .iter()
+                .map(|name| InstrumentNameExchange::new(*name))
+                .collect();
+            match client.effective_isolated_set(&requested) {
+                Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(instrument, reason))) => {
+                    assert_eq!(instrument, InstrumentNameExchange::new(refused));
+                    assert!(reason.contains(refused), "{reason}");
+                    assert!(reason.contains("isolated_symbols"), "{reason}");
+                }
+                other => panic!("{requested:?}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -5917,12 +6097,24 @@ mod tests {
         );
     }
 
-    /// A REST config whose requests go to `server`.
+    /// A REST config whose requests go to `server`, refusing redirects as the client's own do.
     fn margin_rest_config_at(server: &wiremock::MockServer) -> ConfigurationRestApi {
         ConfigurationRestApi::builder()
             .api_key("key")
             .api_secret("secret")
             .base_path(server.uri())
+            .agent(refusing_redirects())
+            .build()
+            .unwrap()
+    }
+
+    /// The client's own order config for `config`, with its requests sent to `base`.
+    fn margin_order_rest_config_at(
+        config: &BinanceMarginConfig,
+        base: &str,
+    ) -> ConfigurationRestApi {
+        BinanceMargin::order_rest_config_builder(config, None)
+            .base_path(base)
             .build()
             .unwrap()
     }
@@ -5952,6 +6144,8 @@ mod tests {
             <BinanceMargin as ExecutionClient>::new(config.with_server_time_sync(false));
         client.rest = margin_rest_at(server);
         client.rest_config = Arc::new(margin_rest_config_at(server));
+        client.order_rest_config =
+            Arc::new(margin_order_rest_config_at(&client.config, &server.uri()));
         client.spot_rest = Arc::new(binance_sdk::spot::SpotRestApi::from_config(
             margin_rest_config_at(server),
         ));
@@ -6200,6 +6394,278 @@ mod tests {
         );
     }
 
+    /// The client order id lookup by order id (fill recovery) carries no text from the caller but
+    /// the symbol, so margin's refusal of a malformed parameter, which names none, is the
+    /// symbol's: no order exists.
+    #[tokio::test]
+    async fn margin_order_id_lookup_reads_a_malformed_parameter_as_no_order() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/sapi/v1/margin/order"))
+            .and(wiremock::matchers::query_param("orderId", "7"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"code": -1100, "msg": "Illegal characters found in a parameter."}),
+            ))
+            .mount(&server)
+            .await;
+        let client = margin_client_at(&server, false);
+        let found = fetch_margin_order_cid(
+            &client.rest,
+            &client.rate_limiter,
+            &InstrumentNameExchange::new("BTC/USDT"),
+            7,
+            false,
+        )
+        .await;
+        assert!(matches!(found, Ok(None)), "got {found:?}");
+    }
+
+    #[tokio::test]
+    async fn margin_filtered_reads_of_a_miscased_or_empty_symbol_refuse_it() {
+        // Binance's margin texts name no parameter: the symbol is the read's only text.
+        let cases = [
+            (
+                "/sapi/v1/margin/openOrders",
+                "btcusdt",
+                -1100,
+                "Illegal characters found in a parameter.",
+            ),
+            (
+                "/sapi/v1/margin/openOrders",
+                "",
+                -1105,
+                "A parameter was empty.",
+            ),
+            (
+                "/sapi/v1/margin/myTrades",
+                "",
+                -1102,
+                "Mandatory parameter 'symbol' was not sent, was empty/null, or malformed.",
+            ),
+        ];
+        for (endpoint, name, code, msg) in cases {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path(endpoint))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({"code": code, "msg": msg})),
+                )
+                .mount(&server)
+                .await;
+            let client = margin_client_at(&server, false);
+            let asked = InstrumentNameExchange::new(name);
+            let instruments = std::slice::from_ref(&asked);
+            let read = if endpoint.ends_with("openOrders") {
+                client.fetch_open_orders(instruments).await.map(drop)
+            } else {
+                let end = Utc::now();
+                client
+                    .fetch_trades(end - chrono::Duration::hours(1), end, instruments)
+                    .await
+                    .map(drop)
+            };
+            match read {
+                Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(instrument, _))) => {
+                    assert_eq!(instrument, asked, "{endpoint} {name:?}");
+                }
+                other => panic!("{endpoint} {name:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_reads_refuse_an_unconfigured_pair_before_sending() {
+        // The client is configured for BTCUSDT only.
+        for name in ["ETHUSDT", "btcusdt"] {
+            let server = wiremock::MockServer::start().await;
+            let client = margin_client_at(&server, true);
+            let instruments = [
+                InstrumentNameExchange::new("BTCUSDT"),
+                InstrumentNameExchange::new(name),
+            ];
+            let end = Utc::now();
+            let start = end - chrono::Duration::hours(1);
+            let reads = [
+                (
+                    "account_snapshot",
+                    client.account_snapshot(&[], &instruments).await.map(drop),
+                ),
+                (
+                    "fetch_open_orders",
+                    client.fetch_open_orders(&instruments).await.map(drop),
+                ),
+                (
+                    "fetch_trades",
+                    client
+                        .fetch_trades(start, end, &instruments)
+                        .await
+                        .map(drop),
+                ),
+                // An empty span reads nothing, but the name is still refused.
+                (
+                    "fetch_trades, empty span",
+                    client
+                        .fetch_trades(end, start, &instruments)
+                        .await
+                        .map(drop),
+                ),
+            ];
+            for (read, result) in reads {
+                match result {
+                    Err(UnindexedClientError::Api(ApiError::InstrumentInvalid(instrument, _))) => {
+                        assert_eq!(instrument, InstrumentNameExchange::new(name), "{read}");
+                    }
+                    other => panic!("{read} {name}: {other:?}"),
+                }
+            }
+            assert_eq!(margin_requests(&server).await, vec![], "{name}");
+        }
+    }
+
+    /// A name repeated in `instruments` is read once, cross or isolated: each read sends what it
+    /// sends for the name named once and returns each order, trade and snapshot entry once.
+    #[tokio::test]
+    async fn a_repeated_instrument_name_is_read_once() {
+        async fn read(is_isolated: bool, instruments: &[InstrumentNameExchange]) -> [usize; 4] {
+            let now = Utc::now();
+            let asset = |name: &str| {
+                serde_json::json!({
+                    "asset": name, "free": "1", "locked": "0", "borrowed": "0", "interest": "0",
+                    "netAsset": "1",
+                })
+            };
+            let (account_path, body) = if is_isolated {
+                (
+                    "/sapi/v1/margin/isolated/account",
+                    serde_json::json!({ "assets": [{
+                        "symbol": "BTCUSDT", "baseAsset": asset("BTC"), "quoteAsset": asset("USDT"),
+                    }] }),
+                )
+            } else {
+                (
+                    "/sapi/v1/margin/account",
+                    serde_json::json!({ "userAssets": [] }),
+                )
+            };
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(account_path))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/sapi/v1/margin/openOrders"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([margin_order_row("listed", "NEW")])),
+                )
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
+                .respond_with(venue(vec![(
+                    1,
+                    (now - chrono::Duration::minutes(5)).timestamp_millis(),
+                )]))
+                .mount(&server)
+                .await;
+            let client = margin_client_at(&server, is_isolated);
+
+            let orders = client.fetch_open_orders(instruments).await.unwrap();
+            let trades = client
+                .fetch_trades(now - chrono::Duration::minutes(10), now, instruments)
+                .await
+                .unwrap();
+            let snapshot = client.account_snapshot(&[], instruments).await.unwrap();
+            [
+                orders.len(),
+                trades.trades.len(),
+                snapshot.instruments.len(),
+                margin_requests(&server).await.len(),
+            ]
+        }
+
+        let btc = InstrumentNameExchange::new("BTCUSDT");
+        for is_isolated in [false, true] {
+            let once = read(is_isolated, std::slice::from_ref(&btc)).await;
+            assert_eq!(&once[..3], &[1, 1, 1], "isolated {is_isolated}: {once:?}");
+            assert_eq!(
+                read(is_isolated, &[btc.clone(), btc.clone()]).await,
+                once,
+                "isolated {is_isolated}"
+            );
+        }
+    }
+
+    /// A span that starts and ends at one millisecond is read, and holds a trade at it; only a
+    /// span that ends before it starts is empty unread.
+    #[tokio::test]
+    async fn margin_fetch_trades_reads_a_one_millisecond_span() {
+        let server = wiremock::MockServer::start().await;
+        let at = Utc::now().timestamp_millis() - 10 * 60 * 1000;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
+            .respond_with(venue(vec![(1, at)]))
+            .mount(&server)
+            .await;
+        let client = margin_client_at(&server, false);
+        let instruments = [InstrumentNameExchange::new("BTCUSDT")];
+        let instant = DateTime::from_timestamp_millis(at).unwrap();
+
+        let inverted = client
+            .fetch_trades(
+                instant + chrono::Duration::milliseconds(1),
+                instant,
+                &instruments,
+            )
+            .await
+            .unwrap();
+        assert!(inverted.trades.is_empty());
+        assert_eq!(margin_requests(&server).await, vec![]);
+
+        let read = client
+            .fetch_trades(instant, instant, &instruments)
+            .await
+            .unwrap();
+        let times: Vec<_> = read
+            .trades
+            .iter()
+            .map(|trade| trade.time_exchange)
+            .collect();
+        assert_eq!(times, vec![instant]);
+    }
+
+    #[tokio::test]
+    async fn margin_order_id_lookup_fails_on_an_error_that_does_not_refuse_the_order() {
+        // Another parameter's fault, and a fault that is not a parameter's, are not "no order".
+        for (code, msg) in [
+            (
+                -1102,
+                "Mandatory parameter 'orderId' was not sent, was empty/null, or malformed.",
+            ),
+            (-1022, "Signature for this request is not valid."),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/sapi/v1/margin/order"))
+                .and(wiremock::matchers::query_param("orderId", "7"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({"code": code, "msg": msg})),
+                )
+                .mount(&server)
+                .await;
+            let client = margin_client_at(&server, false);
+            let found = fetch_margin_order_cid(
+                &client.rest,
+                &client.rate_limiter,
+                &InstrumentNameExchange::new("BTCUSDT"),
+                7,
+                false,
+            )
+            .await;
+            assert!(found.is_err(), "{code}: got {found:?}");
+        }
+    }
+
     #[tokio::test]
     async fn margin_fetch_ended_orders_asks_the_configured_account_and_omits_the_rest() {
         use crate::order::state::InactiveOrderState;
@@ -6209,12 +6675,32 @@ mod tests {
             mount_margin_order(&server, "live", margin_row_response("live", "NEW")).await;
             mount_margin_order(&server, "unknown", margin_venue_error(-2013)).await;
             mount_margin_order(&server, "no-symbol", margin_venue_error(-1121)).await;
+            // A miscased or empty symbol, in margin's words, which name no parameter.
+            let refused = |code: i64, msg: &str| {
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"code": code, "msg": msg}))
+            };
+            mount_margin_order(
+                &server,
+                "miscased",
+                refused(-1100, "Illegal characters found in a parameter."),
+            )
+            .await;
+            mount_margin_order(&server, "empty", refused(-1105, "A parameter was empty.")).await;
             let client = margin_client_at(&server, is_isolated);
             let keys = ["filled", "live", "unknown"].map(|cid| margin_key("BTCUSDT", cid));
 
             let ended = client
                 .fetch_ended_orders(
-                    &[keys.to_vec(), vec![margin_key("NOSUCH", "no-symbol")]].concat(),
+                    &[
+                        keys.to_vec(),
+                        vec![
+                            margin_key("NOSUCH", "no-symbol"),
+                            margin_key("btcusdt", "miscased"),
+                            margin_key("", "empty"),
+                        ],
+                    ]
+                    .concat(),
                 )
                 .await
                 .unwrap();
@@ -6225,7 +6711,7 @@ mod tests {
             assert_eq!(order.key, keys[0], "the strategy asked survives");
             assert!(matches!(order.state, InactiveOrderState::FullyFilled(_)));
             let requests = margin_requests(&server).await;
-            assert_eq!(requests.len(), 4);
+            assert_eq!(requests.len(), 6);
             for (path, isolated) in requests {
                 assert_eq!(path, "/sapi/v1/margin/order");
                 assert_eq!(
@@ -6416,9 +6902,9 @@ mod tests {
         let AccountEventKind::OrderSnapshot(snapshot) = &event.kind else {
             panic!("an order snapshot: {event:?}");
         };
-        assert_eq!(snapshot.0.kind, trailing_stop);
+        assert_eq!(snapshot.0.order.kind, trailing_stop);
         assert!(matches!(
-            snapshot.0.state,
+            snapshot.0.order.state,
             OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(_))
         ));
         assert!(!known.lock().contains(&ClientOrderId::new("trailing")));
@@ -6474,10 +6960,10 @@ mod tests {
             let AccountEventKind::OrderSnapshot(snapshot) = &event.kind else {
                 panic!("an order snapshot: {event:?}");
             };
-            assert_eq!(snapshot.0.key.cid, ClientOrderId::new("gone"));
-            assert_eq!(snapshot.0.key.strategy, StrategyId::unknown());
+            assert_eq!(snapshot.0.order.key.cid, ClientOrderId::new("gone"));
+            assert_eq!(snapshot.0.order.key.strategy, StrategyId::unknown());
             assert!(matches!(
-                snapshot.0.state,
+                snapshot.0.order.state,
                 OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(_))
             ));
             let mut requests = margin_requests(&server).await;
@@ -6667,7 +7153,7 @@ mod tests {
         wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "timezone": "UTC", "serverTime": 1_700_000_000_000_i64,
             "symbols": [{
-                "symbol": "BTCUSDT", "status": "TRADING",
+                "symbol": "BTCUSDT", "status": "TRADING", "baseAsset": "BTC",
                 "filters": [
                     {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "0", "tickSize": "0.01"},
                     {"filterType": "LOT_SIZE", "minQty": "0.001", "maxQty": "100", "stepSize": "0.001"},
@@ -6870,6 +7356,48 @@ mod tests {
         );
     }
 
+    /// `load_specs` returns each pair's spot rules as a spec counted in its base, and holds
+    /// the rules, so the first order needs no load.
+    #[tokio::test]
+    async fn load_specs_returns_the_specs_and_the_first_order_reuses_the_rules() {
+        use rustrade_instrument::instrument::spec::{
+            InstrumentSpecNotional, InstrumentSpecPrice, InstrumentSpecQuantity, OrderQuantityUnits,
+        };
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(btcusdt_exchange_info())
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_order_accepted(&server, 0).await;
+        let client = margin_client_at(&server, false);
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+
+        let loaded = client
+            .load_specs::<AssetNameExchange>(std::slice::from_ref(&btcusdt))
+            .await;
+        assert_eq!(
+            loaded,
+            Ok(HashMap::from([(
+                btcusdt.clone(),
+                Ok(InstrumentSpec::new(
+                    InstrumentSpecPrice::new(dec!(0.01), dec!(0.01)),
+                    InstrumentSpecQuantity::new(OrderQuantityUnits::Base, dec!(0.001), dec!(0.001)),
+                    InstrumentSpecNotional::new(dec!(5)),
+                )),
+            )]))
+        );
+
+        let mut request = margin_open_request(&btcusdt, "x");
+        request.state.price = Some(dec!(100.001));
+        let refused = client.open_order(request).await;
+        assert!(
+            matches!(refused.state, OrderState::Inactive(_)),
+            "{refused:?}"
+        );
+    }
+
     /// Loading no symbols asks Binance for nothing.
     #[tokio::test]
     async fn load_rules_of_no_symbols_sends_no_request() {
@@ -6881,6 +7409,61 @@ mod tests {
             .await;
         let client = margin_client_at(&server, false);
         assert_eq!(client.load_rules(&[]).await, Ok(HashMap::new()));
+    }
+
+    /// A time in force Binance does not take for the order is refused with
+    /// `UnsupportedTimeInForce` before any request, rather than dropped.
+    #[tokio::test]
+    async fn a_time_in_force_binance_does_not_take_is_refused_unsent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = margin_client_at(&server, false);
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+
+        for (kind, time_in_force) in [
+            (
+                OrderKind::Limit,
+                TimeInForce::GoodTillDate {
+                    expiry: chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
+                },
+            ),
+            (OrderKind::Market, TimeInForce::AtOpen),
+            (
+                OrderKind::TakeProfit {
+                    trigger_price: Decimal::from(150),
+                },
+                TimeInForce::GoodUntilCancelled { post_only: true },
+            ),
+            (
+                OrderKind::Stop {
+                    trigger_price: Decimal::from(150),
+                },
+                TimeInForce::FillOrKill,
+            ),
+        ] {
+            let mut request = margin_open_request(&btcusdt, "tif");
+            request.state.kind = kind;
+            request.state.time_in_force = time_in_force;
+            if kind != OrderKind::Limit {
+                request.state.price = None;
+            }
+
+            let refused = client.open_order(request).await;
+
+            assert!(
+                matches!(
+                    refused.state,
+                    OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                        OrderError::UnsupportedTimeInForce { time_in_force: tif, .. }
+                    )) if tif == time_in_force
+                ),
+                "{refused:?}"
+            );
+        }
     }
 
     /// A cross account refuses a trailing `STOP_LOSS` with `-3111`. The order fails as
@@ -7429,6 +8012,56 @@ mod tests {
         }
     }
 
+    /// An open answered with a redirect is refused, not followed: the API key goes to no other
+    /// host, the order is not sent again, and the refusal is `RequestRejected`.
+    #[tokio::test]
+    async fn an_open_answered_with_a_redirect_is_refused_unfollowed() {
+        let (server, elsewhere) = sdk_errors::redirecting().await;
+        let client = margin_client_at(&server, false);
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+
+        let placed = client
+            .open_margin_order(margin_open_request(&btcusdt, "x"))
+            .await;
+
+        let OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+            OrderError::Rejected(ApiError::RequestRejected(said)),
+        )) = &placed.order.state
+        else {
+            panic!("{placed:?}");
+        };
+        assert!(said.contains("HTTP 302"), "{said}");
+        assert!(said.contains(&elsewhere.uri()), "{said}");
+        let requests = margin_requests(&server).await;
+        let orders = requests
+            .iter()
+            .filter(|(path, _)| path == "/sapi/v1/margin/order");
+        assert_eq!(orders.count(), 1, "{requests:?}");
+    }
+
+    /// The account REST client does not follow a redirect either: the 3xx itself is the answer.
+    #[tokio::test]
+    async fn the_account_rest_client_refuses_redirects() {
+        let (server, _elsewhere) = sdk_errors::redirecting().await;
+        let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
+        let built = BinanceMargin::rest_config_builder(&config, None)
+            .base_path(server.uri())
+            .build()
+            .unwrap();
+        let answer = binance_sdk::common::utils::send_request::<serde_json::Value>(
+            &built,
+            "/sapi/v1/margin/account",
+            reqwest::Method::GET,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 302);
+    }
+
     /// A cancel answered with a success that cannot be read was acted on, so whether the order
     /// still works is unknown: `Connectivity`, not a refusal, and the order stays held live.
     #[tokio::test]
@@ -7556,6 +8189,94 @@ mod tests {
             cancelled.time_exchange >= before && cancelled.time_exchange <= Utc::now(),
             "{cancelled:?}"
         );
+    }
+
+    /// Both REST configs sign with the config's credentials, on the signing clock when there is
+    /// one, against production. The order config sends each request once, bounded by
+    /// `ORDER_REST_TIMEOUT_MS`; the other keeps the SDK's retries for the reads, which are safe to
+    /// send again.
+    #[test]
+    fn the_margin_rest_configs_sign_alike_and_the_order_config_sends_once() {
+        let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
+        let signing = SigningClock::default();
+        for signing in [None, Some(&signing)] {
+            for (built, label) in [
+                (BinanceMargin::rest_config_builder(&config, signing), "rest"),
+                (
+                    BinanceMargin::order_rest_config_builder(&config, signing),
+                    "order",
+                ),
+            ] {
+                let built = built.build().unwrap();
+                assert_eq!(built.api_key.as_deref(), Some("key"), "{label}");
+                assert_eq!(built.api_secret.as_deref(), Some("secret"), "{label}");
+                assert_eq!(
+                    built.base_path.as_deref(),
+                    Some(MARGIN_TRADING_REST_API_PROD_URL),
+                    "{label}"
+                );
+                assert_eq!(
+                    built.timestamp_provider.is_some(),
+                    signing.is_some(),
+                    "{label}"
+                );
+            }
+        }
+        let order = BinanceMargin::order_rest_config_builder(&config, None)
+            .build()
+            .unwrap();
+        assert_eq!(order.retries, 0);
+        assert_eq!(order.timeout, ORDER_REST_TIMEOUT_MS);
+        let rest = BinanceMargin::rest_config_builder(&config, None)
+            .build()
+            .unwrap();
+        assert_ne!(rest.retries, 0);
+    }
+
+    /// A margin order or cancel whose answer is cut short, after the venue has acted on it, is
+    /// sent once rather than again, and its outcome is left unknown.
+    #[tokio::test]
+    async fn a_margin_order_or_cancel_whose_answer_is_cut_short_is_sent_once() {
+        let server = wiremock::MockServer::start().await;
+        let cut_short = sdk_errors::CutShortServer::start().await;
+        let mut client = margin_client_at(&server, false);
+        client.rules = rules_over(&client, PreSendRules::Off);
+        client.order_rest_config =
+            Arc::new(margin_order_rest_config_at(&client.config, cut_short.url()));
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+
+        let placed = client
+            .open_order(margin_open_request(&btcusdt, "placed"))
+            .await;
+        assert!(
+            matches!(
+                placed.state,
+                OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                    OrderError::Connectivity(_)
+                ))
+            ),
+            "{placed:?}"
+        );
+        assert_eq!(cut_short.requests(), 1, "the order is sent once");
+
+        let cancelled = client
+            .cancel_order(OrderRequestCancel {
+                key: OrderKey::new(
+                    ExchangeId::BinanceMargin,
+                    &btcusdt,
+                    StrategyId::new("strategy"),
+                    ClientOrderId::new("placed"),
+                ),
+                state: crate::order::request::RequestCancel {
+                    id: Some(VenueOrderId::Assigned(OrderId::new("7"))),
+                },
+            })
+            .await;
+        assert!(
+            matches!(cancelled.state, Err(OrderError::Connectivity(_))),
+            "{cancelled:?}"
+        );
+        assert_eq!(cut_short.requests(), 2, "the cancel is sent once");
     }
 
     /// The cancel query is the one the SDK's own call sends, field for field, with every optional

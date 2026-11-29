@@ -39,11 +39,15 @@
 //! Order placement tests work on paper accounts regardless of market hours, but orders
 //! for equities placed outside regular/extended hours may sit unfilled until markets open.
 //! Crypto orders (e.g., BTC/USD) can be placed 24/7.
+//!
+//! Tests whose name contains `market_hours` need the US regular session open, and fail when it is
+//! closed. Skip them outside it with `-- --ignored --skip market_hours`.
 
 #![cfg(feature = "alpaca")]
 // Test code: unwrap/expect panics are the correct failure mode for test assertions
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
     AccountEventKind,
@@ -53,7 +57,8 @@ use rustrade_execution::{
     },
     order::{
         OrderKey, OrderKind, TimeInForce, TrailingOffsetType,
-        id::{ClientOrderId, StrategyId},
+        id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
+        report::{Replaces, ReportedTerms, UnindexedOrderReport},
         request::RequestOpen,
         state::{ActiveOrderState, InactiveOrderState, OrderState},
     },
@@ -133,6 +138,32 @@ async fn await_no_open_orders(client: &AlpacaClient, instrument: &InstrumentName
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Cancel every open order on `instrument`, as best it can, then wait until none is listed: the
+/// cleanup of a test that failed before its own cancel, so the shared paper account is left flat.
+async fn cancel_open_orders(client: &AlpacaClient, instrument: &InstrumentNameExchange) {
+    for order in client
+        .fetch_open_orders(std::slice::from_ref(instrument))
+        .await
+        .unwrap_or_default()
+    {
+        let cancelled = client
+            .cancel_order(rustrade_execution::order::OrderEvent {
+                key: OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument,
+                    strategy: order.key.strategy.clone(),
+                    cid: order.key.cid.clone(),
+                },
+                state: rustrade_execution::order::request::RequestCancel {
+                    id: Some(order.state.id.clone()),
+                },
+            })
+            .await;
+        println!("cleanup cancel of {}: {:?}", order.key.cid, cancelled.state);
+    }
+    await_no_open_orders(client, instrument).await;
 }
 
 // ============================================================================
@@ -284,6 +315,34 @@ async fn test_fetch_shortability() {
     );
 }
 
+#[tokio::test]
+#[ignore]
+async fn test_fetch_options_late_close_underlyings() {
+    use rustrade_instrument::asset::name::AssetNameExchange;
+
+    init_logging();
+    let client = AlpacaClient::new(test_config());
+
+    let symbols = client
+        .fetch_options_late_close_underlyings()
+        .await
+        .expect("late-close underlyings");
+    println!("{} late-close underlyings: {symbols:?}", symbols.len());
+
+    // Alpaca support names SPY, QQQ and IWM as closing at 16:15 ET.
+    for symbol in ["SPY", "QQQ", "IWM"] {
+        assert!(
+            symbols.contains(&AssetNameExchange::new(symbol)),
+            "{symbol} closes late: {symbols:?}"
+        );
+    }
+    assert!(
+        !symbols.contains(&AssetNameExchange::new("AAPL")),
+        "a single stock's options close at 16:00 ET: {symbols:?}"
+    );
+    assert!(symbols.is_sorted(), "{symbols:?}");
+}
+
 // ============================================================================
 // Open Orders Tests
 // ============================================================================
@@ -386,6 +445,129 @@ async fn test_fetch_option_events() {
             trade.origin, trade.instrument, trade.side, trade.quantity, trade.price
         );
         assert!((start..=end).contains(&trade.time_exchange));
+    }
+}
+
+/// A GET to Alpaca's paper trading API, authenticated, without going through the client: its
+/// status and its body as JSON (`Null` when it is not JSON).
+async fn paper_get(path: &str) -> (reqwest::StatusCode, serde_json::Value) {
+    let api_key = std::env::var("ALPACA_API_KEY").expect("ALPACA_API_KEY env var required");
+    let secret_key =
+        std::env::var("ALPACA_SECRET_KEY").expect("ALPACA_SECRET_KEY env var required");
+    let response = reqwest::Client::new()
+        .get(format!("https://paper-api.alpaca.markets{path}"))
+        .header("APCA-API-KEY-ID", api_key)
+        .header("APCA-API-SECRET-KEY", secret_key)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("send");
+    let status = response.status();
+    let body = response.json().await.unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// The symbol of a listed SPY call expiring on `expiry` (any day from `expiry` on when `from_on`),
+/// which the account holds no position in; `None` when Alpaca lists none.
+async fn unheld_spy_call(
+    expiry: chrono::NaiveDate,
+    from_on: bool,
+) -> Option<InstrumentNameExchange> {
+    let dates = if from_on {
+        format!("expiration_date_gte={expiry}")
+    } else {
+        format!("expiration_date={expiry}")
+    };
+    let (status, listed) = paper_get(&format!(
+        "/v2/options/contracts?underlying_symbols=SPY&status=active&type=call&{dates}&limit=50"
+    ))
+    .await;
+    assert!(status.is_success(), "contract listing: {status} {listed}");
+    for symbol in listed["option_contracts"]
+        .as_array()
+        .expect("option_contracts")
+        .iter()
+        .filter_map(|listed| listed["symbol"].as_str())
+    {
+        match paper_get(&format!("/v2/positions/{symbol}")).await {
+            (reqwest::StatusCode::NOT_FOUND, _) => {
+                return Some(InstrumentNameExchange::new(symbol));
+            }
+            (status, _) if status.is_success() => continue,
+            (status, body) => panic!("position read for {symbol}: {status} {body}"),
+        }
+    }
+    None
+}
+
+/// What Alpaca refuses a do-not-exercise with when the account holds no position, so this changes
+/// nothing and runs at any hour. Alpaca takes one only on the contract's expiration day, until a
+/// deadline that day, and judges that before the position:
+/// - a contract expiring after today: not its expiry day, dated from the contract;
+/// - a contract Alpaca does not list: an invalid instrument;
+/// - on an expiration day, a contract expiring today: no position before the deadline, and past
+///   the deadline after it.
+#[tokio::test]
+#[ignore]
+async fn test_instruct_exercise_without_a_position() {
+    use chrono_tz::America::New_York;
+    use rustrade_execution::{
+        client::OptionExerciseClient,
+        error::{ApiError, ClientError, ExerciseRefusal},
+        exercise::{ExerciseInstruction, ExerciseQuantity},
+    };
+
+    init_logging();
+    let client = AlpacaClient::new(test_config());
+    let lapse = ExerciseInstruction::Lapse {
+        contracts: ExerciseQuantity::WholePosition,
+    };
+    let now = chrono::Utc::now();
+    let today = now.with_timezone(&New_York).date_naive();
+
+    let later = unheld_spy_call(today + chrono::TimeDelta::days(1), true)
+        .await
+        .expect("a listed SPY call expiring after today, not held");
+    let not_today = client.instruct_exercise(&later, lapse).await;
+    println!("{later}, expiring later: {not_today:?}");
+    let ClientError::Api(ApiError::ExerciseRefused(ExerciseRefusal::NotExpiryDay { expiry_day })) =
+        not_today.expect_err("refused")
+    else {
+        panic!("expected NotExpiryDay for {later}");
+    };
+    assert!(
+        later
+            .name()
+            .contains(&expiry_day.format("%y%m%d").to_string()),
+        "{expiry_day} is {later}'s expiry"
+    );
+
+    // Well formed, but no SPY call has a $9,999 strike.
+    let unlisted = InstrumentNameExchange::new("SPY301220C09999000");
+    let not_listed = client.instruct_exercise(&unlisted, lapse).await;
+    println!("{unlisted}, not listed: {not_listed:?}");
+    assert!(
+        matches!(
+            not_listed,
+            Err(ClientError::Api(ApiError::InstrumentInvalid(..)))
+        ),
+        "{not_listed:?}"
+    );
+
+    let Some(expiring) = unheld_spy_call(today, false).await else {
+        println!("No SPY call expires today ({today}): the expiry-day answers are not checked");
+        return;
+    };
+    let on_the_day = client.instruct_exercise(&expiring, lapse).await;
+    println!("{expiring}, expiring today, not held: {on_the_day:?}");
+    match on_the_day.expect_err("refused") {
+        ClientError::Api(ApiError::ExerciseRefused(ExerciseRefusal::NoPosition)) => {}
+        ClientError::Api(ApiError::ExerciseRefused(ExerciseRefusal::PastDeadline { deadline })) => {
+            println!("Deadline: {}", deadline.with_timezone(&New_York));
+            assert!(deadline <= chrono::Utc::now(), "the deadline has passed");
+            assert_eq!(deadline.with_timezone(&New_York).date_naive(), today);
+        }
+        other => panic!("expected NoPosition or PastDeadline for {expiring}, got {other:?}"),
     }
 }
 
@@ -534,7 +716,10 @@ async fn assert_snapshot_lists_the_order_then_drops_it(
         "{instrument}'s order list is not declared complete"
     );
     assert!(
-        snapshot.orders.iter().any(|order| order.key.cid == cid),
+        snapshot
+            .orders
+            .iter()
+            .any(|order| order.order.key.cid == cid),
         "the resting {instrument} order is not listed under its client id {cid}: {:?}",
         snapshot.orders
     );
@@ -572,7 +757,11 @@ async fn assert_snapshot_lists_the_order_then_drops_it(
                     snapshot.orders_complete,
                     "{instrument}'s order list is not declared complete"
                 );
-                if snapshot.orders.iter().all(|order| order.key.cid != cid) {
+                if snapshot
+                    .orders
+                    .iter()
+                    .all(|order| order.order.key.cid != cid)
+                {
                     return;
                 }
                 format!("still listed: {:?}", snapshot.orders)
@@ -623,6 +812,423 @@ async fn test_snapshot_lists_a_crypto_order_under_its_client_id_and_complete() {
         ),
     )
     .await;
+}
+
+/// The terms an order rests on, as `(quantity, price, kind, time in force)`.
+fn terms(
+    report: &UnindexedOrderReport,
+) -> (
+    rust_decimal::Decimal,
+    Option<rust_decimal::Decimal>,
+    OrderKind,
+    TimeInForce,
+) {
+    let order = &report.order;
+    (order.quantity, order.price, order.kind, order.time_in_force)
+}
+
+/// What the account stream and an account snapshot report about a resting order placed with
+/// `request`: the stream's first snapshot of it within ten seconds, if any, and the snapshot's
+/// listing of it. The order is cancelled before either is returned, so a failed assertion on them
+/// leaves nothing resting.
+async fn reports_of_a_resting_order(
+    instrument: &InstrumentNameExchange,
+    request: RequestOpen,
+) -> (Option<UnindexedOrderReport>, Option<UnindexedOrderReport>) {
+    let client = AlpacaClient::new(test_config());
+    let instruments = [instrument.clone()];
+    let mut stream = client
+        .account_stream(&[], &instruments)
+        .await
+        .expect("account_stream failed");
+    let cid = ClientOrderId::new(format!(
+        "test-terms-{}",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let key = OrderKey {
+        exchange: ExchangeId::AlpacaBroker,
+        instrument,
+        strategy: StrategyId::new("test-strategy"),
+        cid: cid.clone(),
+    };
+
+    let response = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: request,
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &response.state else {
+        panic!(
+            "{instrument} limit order did not rest: {:?}",
+            response.state
+        );
+    };
+
+    let streamed = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            if let AccountEventKind::OrderSnapshot(snapshot) = event.kind
+                && snapshot.0.order.key.cid == cid
+            {
+                return Some(snapshot.0);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let listed = client
+        .account_snapshot(&[], &instruments)
+        .await
+        .expect("account_snapshot failed")
+        .instruments
+        .into_iter()
+        .flat_map(|snapshot| snapshot.orders)
+        .find(|order| order.order.key.cid == cid);
+
+    let cancelled = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key,
+            state: rustrade_execution::order::request::RequestCancel {
+                id: Some(open.id.clone()),
+            },
+        })
+        .await;
+    assert!(
+        cancelled.state.is_ok(),
+        "Cancel rejected: {:?}",
+        cancelled.state
+    );
+    await_no_open_orders(&client, instrument).await;
+    (streamed, listed)
+}
+
+/// A resting crypto order is reported on the terms it was placed with, every one stated, by the
+/// account stream and by an account snapshot alike. Crypto trades around the clock, so the
+/// stream acknowledges it at any hour.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_a_resting_crypto_order_states_its_terms() {
+    init_logging();
+    let request = RequestOpen::new(
+        Side::Buy,
+        Some(dec!(1000.00)),
+        dec!(0.01),
+        OrderKind::Limit,
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    );
+    let expected = (
+        request.quantity,
+        request.price,
+        request.kind,
+        request.time_in_force,
+    );
+    let (streamed, listed) = reports_of_a_resting_order(&btc_instrument(), request).await;
+
+    let streamed = streamed.expect("the stream reports the order");
+    assert_eq!(streamed.reported, ReportedTerms::ALL, "{streamed:?}");
+    assert_eq!(terms(&streamed), expected);
+    let listed = listed.expect("the account snapshot lists the order");
+    assert_eq!(listed.reported, ReportedTerms::ALL, "{listed:?}");
+    assert_eq!(terms(&listed), expected);
+}
+
+/// A resting equity order is listed on the terms it was placed with, every one stated. Outside
+/// market hours it waits for the session, so the stream's report of it, if any, is checked only
+/// when it comes.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_a_resting_equity_order_states_its_terms() {
+    init_logging();
+    let request = RequestOpen::new(
+        Side::Buy,
+        Some(dec!(1.00)),
+        dec!(1),
+        OrderKind::Limit,
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    );
+    let expected = (
+        request.quantity,
+        request.price,
+        request.kind,
+        request.time_in_force,
+    );
+    let (streamed, listed) = reports_of_a_resting_order(&spy_instrument(), request).await;
+
+    match streamed {
+        Some(streamed) => {
+            assert_eq!(streamed.reported, ReportedTerms::ALL, "{streamed:?}");
+            assert_eq!(terms(&streamed), expected);
+        }
+        None => println!("the stream did not report the equity order within ten seconds"),
+    }
+    let listed = listed.expect("the account snapshot lists the order");
+    assert_eq!(listed.reported, ReportedTerms::ALL, "{listed:?}");
+    assert_eq!(terms(&listed), expected);
+}
+
+/// Replace a resting buy limit order on `instrument` at Alpaca, by a `PATCH` to `new_price` this
+/// client does not send itself, and check the order goes on as its replacement: the account
+/// stream reports the replacement linked to the order it replaces, by its order id and client
+/// order id, then the old order ended as cancelled, and an account snapshot lists the
+/// replacement linked by order id. `price` must be far enough from the market that the order
+/// rests. Cancels what it placed, also when a step fails.
+async fn assert_a_replaced_order_is_followed(
+    instrument: InstrumentNameExchange,
+    quantity: Decimal,
+    price: Decimal,
+    new_price: &str,
+    time_in_force: TimeInForce,
+) {
+    let config = test_config();
+    let api_key = std::env::var("ALPACA_API_KEY").expect("ALPACA_API_KEY env var required");
+    let secret_key =
+        std::env::var("ALPACA_SECRET_KEY").expect("ALPACA_SECRET_KEY env var required");
+    let client = AlpacaClient::new(config.clone());
+    let instruments = [instrument.clone()];
+    let mut stream = client
+        .account_stream(&[], &instruments)
+        .await
+        .expect("account_stream failed");
+    let old_cid = ClientOrderId::new(format!(
+        "test-replace-{}",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let key = |cid: &ClientOrderId| OrderKey {
+        exchange: ExchangeId::AlpacaBroker,
+        instrument: &instrument,
+        strategy: StrategyId::new("test-strategy"),
+        cid: cid.clone(),
+    };
+
+    let response = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key(&old_cid),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(price),
+                quantity,
+                OrderKind::Limit,
+                time_in_force,
+            ),
+        })
+        .await;
+    // From here until the order is cancelled, a failure cancels what rests before panicking:
+    // even an answer that is not `Open` may leave an order resting at Alpaca.
+    let OrderState::Active(ActiveOrderState::Open(open)) = &response.state else {
+        eprintln!(
+            "the {instrument} limit order did not rest: {:?}",
+            response.state
+        );
+        cancel_open_orders(&client, &instrument).await;
+        panic!(
+            "the {instrument} limit order did not rest: {:?}",
+            response.state
+        );
+    };
+    let VenueOrderId::Assigned(old_id) = &open.id else {
+        eprintln!("Alpaca names the order it placed: {open:?}");
+        cancel_open_orders(&client, &instrument).await;
+        panic!("Alpaca names the order it placed: {open:?}");
+    };
+
+    let http = reqwest::Client::new();
+    let order_url = format!("{}/v2/orders/{old_id}", config.rest_base_url());
+    let replace = async {
+        // Alpaca refuses to replace an order it has not yet acknowledged `new`; an equity order
+        // can stay `accepted` or `pending_new` for a moment after it is placed.
+        let mut acknowledged = false;
+        for _ in 0..40 {
+            let order: serde_json::Value = http
+                .get(&order_url)
+                .header("APCA-API-KEY-ID", &api_key)
+                .header("APCA-API-SECRET-KEY", &secret_key)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|error| format!("the order could not be read: {error}"))?
+                .json()
+                .await
+                .map_err(|error| format!("the order read is not JSON: {error}"))?;
+            if !matches!(order["status"].as_str(), Some("accepted" | "pending_new")) {
+                acknowledged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !acknowledged {
+            return Err("Alpaca did not acknowledge the order `new` within ten seconds".to_owned());
+        }
+        let replaced: serde_json::Value = http
+            .patch(&order_url)
+            .header("APCA-API-KEY-ID", &api_key)
+            .header("APCA-API-SECRET-KEY", &secret_key)
+            .json(&serde_json::json!({ "limit_price": new_price }))
+            .send()
+            .await
+            .map_err(|error| format!("the replace request was not sent: {error}"))?
+            .error_for_status()
+            .map_err(|error| format!("Alpaca refused the replace: {error}"))?
+            .json()
+            .await
+            .map_err(|error| format!("the replace answer is not JSON: {error}"))?;
+        let field = |name: &str| {
+            replaced[name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("the replace answer has no `{name}`: {replaced}"))
+        };
+        Ok::<_, String>((
+            OrderId::new(field("id")?),
+            ClientOrderId::new(field("client_order_id")?),
+        ))
+    };
+    let (new_id, new_cid) = match replace.await {
+        Ok(ids) => ids,
+        Err(error) => {
+            // Printed first, so a cleanup that panics too does not hide it.
+            eprintln!("{error}");
+            cancel_open_orders(&client, &instrument).await;
+            panic!("{error}");
+        }
+    };
+
+    // The stream's reports of either order until the old one has ended, within ten seconds.
+    let streamed = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut reports = Vec::new();
+        while let Some(event) = stream.next().await {
+            let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
+                continue;
+            };
+            let report = snapshot.0;
+            if report.order.key.cid != old_cid && report.order.key.cid != new_cid {
+                continue;
+            }
+            let ended = report.order.key.cid == old_cid
+                && matches!(report.order.state, OrderState::Inactive(_));
+            reports.push(report);
+            if ended {
+                break;
+            }
+        }
+        reports
+    })
+    .await
+    .unwrap_or_default();
+    let listed = client
+        .account_snapshot(&[], &instruments)
+        .await
+        .map(|snapshot| {
+            snapshot
+                .instruments
+                .into_iter()
+                .flat_map(|snapshot| snapshot.orders)
+                .find(|order| order.order.key.cid == new_cid)
+        });
+
+    let cancelled = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key(&new_cid),
+            state: rustrade_execution::order::request::RequestCancel {
+                id: Some(VenueOrderId::Assigned(new_id.clone())),
+            },
+        })
+        .await;
+    if cancelled.state.is_err() {
+        eprintln!("Cancel rejected: {:?}", cancelled.state);
+        cancel_open_orders(&client, &instrument).await;
+        panic!("Cancel rejected: {:?}", cancelled.state);
+    }
+    await_no_open_orders(&client, &instrument).await;
+
+    let linked = streamed
+        .iter()
+        .position(|report| {
+            report.order.key.cid == new_cid
+                && report.replaces == Some(Replaces::new(old_id.clone()).with_cid(old_cid.clone()))
+        })
+        .unwrap_or_else(|| panic!("the replacement is reported linked: {streamed:#?}"));
+    let ended = streamed
+        .iter()
+        .position(|report| {
+            report.order.key.cid == old_cid
+                && matches!(
+                    report.order.state,
+                    OrderState::Inactive(InactiveOrderState::Cancelled(_))
+                )
+        })
+        .unwrap_or_else(|| panic!("the old order is reported ended: {streamed:#?}"));
+    assert!(linked < ended, "the replacement comes first: {streamed:#?}");
+    let listed = listed
+        .expect("account_snapshot failed")
+        .expect("the account snapshot lists the replacement");
+    assert_eq!(listed.replaces, Some(Replaces::new(old_id.clone())));
+}
+
+/// A replaced crypto order is followed (see [`assert_a_replaced_order_is_followed`]). Alpaca
+/// reports the replacement on the stream itself. Crypto, so it runs at any hour.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_a_replaced_crypto_order_is_followed() {
+    init_logging();
+    assert_a_replaced_order_is_followed(
+        btc_instrument(),
+        dec!(0.01),
+        dec!(1000.00),
+        "1001",
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    )
+    .await;
+}
+
+/// A replaced equity order is followed (see [`assert_a_replaced_order_is_followed`]). In regular
+/// hours Alpaca streams only `replaced` for the old order and nothing for the replacement, so
+/// the client reads the replacement over REST before it reports the old order ended.
+///
+/// Needs the US regular session open, and fails at once when it is closed: an equity order placed
+/// outside it waits `accepted`, which Alpaca refuses to replace. The `market_hours` suffix lets a
+/// run at any hour skip it (`--skip market_hours`).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_a_replaced_equity_order_is_followed_market_hours() {
+    init_logging();
+    require_regular_session().await;
+    assert_a_replaced_order_is_followed(
+        spy_instrument(),
+        dec!(1),
+        dec!(1.00),
+        "1.01",
+        TimeInForce::GoodUntilEndOfDay,
+    )
+    .await;
+}
+
+/// Panic unless Alpaca's clock says the US regular session is open.
+async fn require_regular_session() {
+    let api_key = std::env::var("ALPACA_API_KEY").expect("ALPACA_API_KEY env var required");
+    let secret_key =
+        std::env::var("ALPACA_SECRET_KEY").expect("ALPACA_SECRET_KEY env var required");
+    let clock: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/v2/clock", test_config().rest_base_url()))
+        .header("APCA-API-KEY-ID", api_key)
+        .header("APCA-API-SECRET-KEY", secret_key)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .expect("Alpaca's clock is readable")
+        .json()
+        .await
+        .expect("Alpaca's clock is JSON");
+    assert_eq!(
+        clock["is_open"],
+        serde_json::Value::Bool(true),
+        "this test needs the US regular session open; Alpaca's clock: {clock}"
+    );
 }
 
 #[tokio::test]
@@ -842,7 +1448,7 @@ async fn test_account_stream_with_order() {
                         let order = snapshot.value();
                         println!(
                             "  OrderSnapshot: {:?} {} {}",
-                            order.side, order.quantity, order.key.instrument
+                            order.order.side, order.order.quantity, order.order.key.instrument
                         );
                     }
                     AccountEventKind::OrderCancelled(resp) => {

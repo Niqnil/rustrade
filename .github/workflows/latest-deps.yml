@@ -15,6 +15,12 @@ name: "Latest Deps (early warning)"
 #
 # Scope: tests the newest *semver-compatible* versions (what `cargo build` gives a
 # consumer). Breakage that requires a major-version bump is out of scope.
+#
+# `.cargo/config.toml`'s 7-day minimum publish age applies here too, so this job never
+# builds (or runs the build scripts of) a release younger than a week, and drift shows
+# up a week after the release. An exact (`=`) requirement bumped to a release younger
+# than 7 days fails `cargo update` with "is too new"; that is not drift, and the issue
+# closes on the first green run after the release ages.
 
 on:
   schedule:
@@ -48,12 +54,12 @@ jobs:
         with:
           mold-version: ${{ env.MOLD_VERSION }}
 
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
 
       # Distinct cache key: this job mutates Cargo.lock, so it must not share the
       # `--locked` jobs' caches.
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           shared-key: "rustrade-latest-deps"
 
@@ -82,7 +88,7 @@ jobs:
 
           - Failing run: ${RUN_URL}
 
-          This is an *early warning*, not a regression in our own code, and it does **not** block any PR. To investigate locally:
+          This is an *early warning*, not a regression in our own code, and it does **not** block any PR. If \`cargo update\` failed with "is too new", an exact (\`=\`) requirement names a release younger than the 7-day minimum publish age in \`.cargo/config.toml\`: that is not drift, and this issue closes on the first green run after the release ages. To investigate locally:
 
           \`\`\`
           cargo update

@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-instrument"
-version = "0.22.0"
+version = "0.23.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -44,6 +44,8 @@ rust_decimal = { workspace = true }
 
 # Misc
 chrono = { workspace = true, features = ["serde"] }
+# IANA time zones for a session calendar's close, which moves with daylight saving.
+chrono-tz = { workspace = true, features = ["serde"] }
 derive_more = { workspace = true, features = ["display"] }
 thiserror = { workspace = true }
 

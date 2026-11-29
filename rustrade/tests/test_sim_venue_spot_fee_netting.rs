@@ -29,7 +29,6 @@ use rustrade_execution::{
     client::mock::MockExecutionConfig,
     exchange::mock::SimulatedVenue,
     fee::{FeeModelConfig, PerContractFeeModel, PercentageFeeModel},
-    fill::SimFillConfig,
     indexer::AccountEventIndexer,
     map::generate_execution_instrument_map,
     market::MarketSnapshot,
@@ -120,25 +119,17 @@ fn funded(asset: AssetNameExchange, amount: Decimal) -> AssetBalance<AssetNameEx
 }
 
 fn venue(fee_model: FeeModelConfig, spot_fee_asset: SpotFeeAsset) -> SimulatedVenue {
-    let config = MockExecutionConfig {
-        mocked_exchange: EXCHANGE,
-        initial_state: AccountSnapshot {
+    let config = MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![funded(base(), INITIAL_BASE), funded(quote(), INITIAL_QUOTE)],
             instruments: vec![],
         },
-        latency_ms: 0,
-        fee_model,
-        fill_model: SimFillConfig::default(),
-        spot_fee_asset,
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    };
+        0,
+    )
+    .with_fee_model(fee_model)
+    .with_spot_fee_asset(spot_fee_asset);
     let spot = Instrument {
         exchange: EXCHANGE,
         name_internal: instrument(EXCHANGE, "btc", "usdt").name_internal,
@@ -205,7 +196,7 @@ fn run(fee_model: FeeModelConfig, spot_fee_asset: SpotFeeAsset, seed: u64) -> Ru
         .underlying
         .base;
 
-    let mut venue = venue(fee_model, spot_fee_asset);
+    let mut venue = venue(fee_model.clone(), spot_fee_asset);
     let mut rng = Rng(seed);
     let mut realised_exited = Decimal::ZERO;
     // Fees of fills that moved no holding on a flat instrument. Such a fill opens no position, so
@@ -324,7 +315,7 @@ fn fee_models() -> [FeeModelConfig; 5] {
 fn under_quote_fees_the_account_and_the_engine_agree_fill_by_fill() {
     for fee_model in fee_models() {
         for seed in [1, 7, 42] {
-            let stats = run(fee_model, SpotFeeAsset::Quote, seed);
+            let stats = run(fee_model.clone(), SpotFeeAsset::Quote, seed);
             assert_eq!(stats.base_fees, 0, "no fee is charged in base");
         }
     }
@@ -336,7 +327,7 @@ fn under_received_fees_the_account_and_the_engine_agree_fill_by_fill() {
     let (mut fees_above_quantity, mut fees_equal_to_quantity) = (0, 0);
     for fee_model in fee_models() {
         for seed in [1, 7, 42] {
-            let stats = run(fee_model, SpotFeeAsset::Received, seed);
+            let stats = run(fee_model.clone(), SpotFeeAsset::Received, seed);
             assert!(stats.base_fees > 0, "{fee_model:?}: some buys pay in base");
             fees_above_quantity += stats.fees_above_quantity;
             fees_equal_to_quantity += stats.fees_equal_to_quantity;

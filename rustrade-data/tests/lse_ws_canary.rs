@@ -2,12 +2,12 @@
 //!
 //! # Why this exists
 //!
-//! `lse_ws_handshake.rs` drives this integration against a synthetic server, which proves the client
-//! behaves correctly *given* the protocol as this repository understands it. Nothing in it can
-//! notice that the provider's understanding has changed. That is this file's job, and it is the only
-//! test in the crate that ever reaches the real socket — the provider prohibits redistributing its
-//! data (<https://londonstrategicedge.com/terms>), so no recorded frame may be committed here and
-//! every other test is necessarily synthetic.
+//! `lse_ws_handshake.rs` drives this integration against a synthetic server, which proves the
+//! client behaves correctly *given* the protocol as this repository understands it. Nothing in it
+//! can notice that the provider's understanding has changed. That is this file's job, and it is the
+//! only test in the crate that ever reaches the real socket — the provider prohibits redistributing
+//! its data (<https://londonstrategicedge.com/terms>), so no recorded frame may be committed here
+//! and every other test is necessarily synthetic.
 //!
 //! The restriction reaches this file's output too. `lse-weekly.yml` runs it with `--nocapture` in a
 //! public repository, so whatever a passing run prints is published in the workflow log. That is
@@ -34,24 +34,21 @@
 //!    whichever frames happen to arrive cannot see it, because the frames that arrive are fine; it
 //!    is the absent ones that matter. So delivery is required per symbol, not in aggregate.
 //! 2. **A tick's decoded instant is plausible — and on a 24/7 venue, recent.** The provider spells
-//!    `ts` three ways and changes spelling per dataset and between live and replayed frames. Every
-//!    one of those spellings decodes to *a* `DateTime` — a seconds-vs-milliseconds epoch misread
-//!    lands in 1970 or in the fifty-third century, and a dropped timezone lands hours out — so the
-//!    decode cannot be checked by whether it succeeded, only by whether the answer is plausible.
-//!    The *tight* recency window is held only against continuously-traded crypto, because a venue
-//!    that keeps market hours serves a stale instant legitimately; see the note below.
+//!    `ts` several ways and changes spelling per market (separator, fraction digits, offset). Every
+//!    one of those spellings decodes to *a* `DateTime` — a dropped timezone lands hours out — so
+//!    the decode cannot be checked by whether it succeeded, only by whether the answer is
+//!    plausible. The *tight* recency window is held only against continuously-traded crypto,
+//!    because a venue that keeps market hours serves a stale instant legitimately; see the note
+//!    below.
 //! 3. **A symbol the provider does not offer is rejected before subscribing.** This passes only if
-//!    the `authenticated` frame still carries a usable symbol list: were the list to disappear or be
-//!    renamed, the guard degrades to a warning by design, the provider confirms the bogus symbol,
-//!    and the batch would succeed. That silent degradation is exactly what this catches.
-//! 4. **A resumed reconnect leaves no gap and rolls nothing back.** Resumption is the one part of
-//!    this integration whose correctness rests on the *provider's* half of a bargain — that `start`
-//!    is inclusive, is honoured at the resolution it was sent at, and replays from exactly where it
-//!    is pointed. Every other test asserts that against fixtures this repository wrote, and a
-//!    fixture cannot notice the provider changing its mind. So one test disconnects deliberately,
-//!    stays away long enough that a resubscribe ignoring the watermark would be unmistakable, and
-//!    reconnects: the resumed stream must begin at the watermark rather than at the reconnect, and
-//!    never before it.
+//!    the `authenticated` frame still carries a usable symbol list: were the list to disappear or
+//!    be renamed, the guard degrades to a warning by design, the provider confirms the bogus
+//!    symbol, and the batch would succeed. That silent degradation is exactly what this catches.
+//! 4. **Each connector's socket streams its listings.** A symbol sent to a socket that does not
+//!    stream it is confirmed and silent, so the socket each connector names is checked by delivery:
+//!    a UK listing on the London socket, a European one there too, and a Canadian one on the TSX
+//!    socket must each deliver a tick. A listing delivers its last price on subscribing even while
+//!    its market is shut, so this holds at any hour.
 //! 5. **The crypto tape delivers at a rate, not merely at all.** A subscription can be confirmed,
 //!    tick, decode cleanly and still carry a small fraction of the feed. Whole sessions have been
 //!    reported running at a couple of percent of normal throughput with the socket up, no error
@@ -90,22 +87,21 @@
 //!
 //! # Why every test here is `#[serial]`
 //!
-//! The provider permits **one** WebSocket connection per API key, and says so plainly when it
-//! refuses a second: `TOO_MANY_CONNECTIONS: Max 1 concurrent websocket connection(s) for this API
-//! key; 1 already open from this same address.` Every test below opens a socket, each through a
-//! subscriber of its own, and Rust's harness runs the tests in a file in parallel, so unserialised
-//! they contend for the one slot: whichever connects first proceeds and the rest fail inside their
-//! `expect`, before asserting anything at all.
+//! The provider permits **one** WebSocket connection per API key per socket, and says so plainly
+//! when it refuses a second: `TOO_MANY_CONNECTIONS: Max 1 concurrent websocket connection(s) for
+//! this API key; 1 already open from this same address.` Most tests below open a connection to the
+//! same socket, each through a subscriber of its own, and Rust's harness runs the tests in a file
+//! in parallel, so unserialised they contend for the one slot: whichever connects first proceeds
+//! and the rest fail inside their `expect`, before asserting anything at all.
 //!
-//! That failure is worse than an ordinary flake, for the reason the vault canary gives about its
-//! own cap: it presents as four red tests on the surface this file exists to watch, it is not a
+//! That failure is worse than an ordinary flake, for the reason the client canary gives about
+//! its own cap: it presents as four red tests on the surface this file exists to watch, it is not a
 //! provider-side change, and it reads exactly like one. A drift detector that cries wolf is one
 //! people learn to ignore.
 //!
-//! Serialising holds the binary to a single socket at a time — which the resume test already
-//! assumed, since it drops one connection before opening the next. It is also what makes signal 5
+//! Serialising holds the binary to one test's connections at a time. It is also what makes signal 5
 //! well defined: a rate is only meaningful as a measurement of the whole of what this key is being
-//! served, and one connection per key is what guarantees that is what it counts.
+//! served on that socket, and one connection per socket is what guarantees that is what it counts.
 //!
 //! # ⚠️ A closed venue is not a silent one — measured
 //!
@@ -171,17 +167,15 @@
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use futures_util::{Stream, StreamExt};
 use rustrade_data::{
-    Identifier, MarketStream, NoInitialSnapshots,
+    Identifier,
     error::DataError,
     event::{DataKind, MarketEvent},
     exchange::lse::{
-        LseCfd, LseCrypto, LseOptions,
+        LseCaEquities, LseCfd, LseCrypto, LseEuEquities, LseOptions, LseUkEquities,
+        client::LseClient,
         live::LseSubscriber,
         market::LseMarket,
         options::{LseOptionContract, LseOptionPrint},
-        resume::LseResumeState,
-        stream::LseStream,
-        vault::LseVaultClient,
     },
     streams::{
         Streams,
@@ -221,8 +215,8 @@ const KEY_ENV: &str = "LSE_API_KEY";
 
 /// How long to wait for every subscribed symbol to tick.
 ///
-/// Generous against the measured rates — one busy crypto symbol replayed six figures of ticks per
-/// hour — so a timeout here means silence, not slowness.
+/// Generous against the measured rates — one busy crypto symbol carries tens of ticks a second — so
+/// a timeout here means silence, not slowness.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How long the rate signal counts ticks for, once the first one has arrived.
@@ -269,28 +263,6 @@ const MAX_CLOSED_VENUE_TICK_AGE: ChronoDuration = ChronoDuration::days(7);
 ///
 /// Non-zero only for clock skew — the provider stamps in the past by construction.
 const MAX_TICK_LEAD: ChronoDuration = ChronoDuration::minutes(2);
-
-/// How long the resume canary's two connections stay apart.
-///
-/// This is the whole measurement: a reconnect that ignores the watermark begins at *now*, this far
-/// past it, while a resumed one begins *at* it. The two are only distinguishable if the pause is
-/// comfortably wider than the tick spacing, and it is — a busy crypto symbol prints roughly thirty
-/// ticks a second, so this is hundreds of ticks of separation. It is also short enough that the
-/// replay it triggers drains in a second or two rather than the minutes a whole-window resume takes.
-const RESUME_PAUSE: Duration = Duration::from_secs(20);
-
-/// How far past the watermark the resumed stream's earliest event may be stamped.
-///
-/// A correct resume begins *at* the watermark, so this is slack for a quiet stretch at that instant
-/// — not for the reconnect. It has to stay well under [`RESUME_PAUSE`] or it stops distinguishing a
-/// replay from a fresh live subscription, which is the only thing this bound is for.
-const RESUME_GAP_TOLERANCE: ChronoDuration = ChronoDuration::seconds(5);
-
-/// How many events the resume canary's first connection takes before disconnecting.
-///
-/// Only has to be enough to seed a watermark. The arithmetic being exercised is per instant, not
-/// per batch, so a larger sample would buy nothing but wall-clock.
-const TICKS_BEFORE_DISCONNECT: usize = 25;
 
 /// Build a subscriber, or `None` when the key is **absent** (skip rather than fail).
 ///
@@ -426,8 +398,9 @@ fn assert_every_frame_decoded(failures: &Arc<AtomicUsize>) {
 /// Drive `stream` until every instrument in `expected` has delivered a tick, or the deadline.
 ///
 /// Returns the instruments that never ticked **and** the newest instant seen. The caller decides
-/// what both mean for its venue: whether silence is a failure (a 24/7 venue) or a skip (a venue that
-/// closes), and whether the newest instant was recent enough to have exercised the tight window.
+/// what both mean for its venue: whether silence is a failure (a 24/7 venue) or a skip (a venue
+/// that closes), and whether the newest instant was recent enough to have exercised the tight
+/// window.
 async fn collect_first_tick_per_instrument<S>(
     mut stream: S,
     expected: &[MarketDataInstrument],
@@ -685,7 +658,7 @@ async fn the_crypto_tape_delivers_at_a_rate_rather_than_a_trickle() {
 
 /// Covers the space-separated timestamp spelling, which the crypto test above cannot reach: the
 /// provider sends `2026-01-02 09:37:21.690159+00:00` on this venue and the `T`-separated form on
-/// crypto, and [`DateTime::parse_from_rfc3339`] rejects the former outright.
+/// crypto.
 #[tokio::test]
 #[ignore = "opens a live connection and spends the shared provider allowance; run on demand"]
 #[serial]
@@ -723,9 +696,9 @@ async fn a_cfd_tick_decodes_to_a_plausible_instant() {
             .await;
 
     // ⚠️ BEFORE the match below, and that ordering is the whole point. This is the one test whose
-    // silence is a legitimate SKIP, so it is the one place where a total decode failure -- the exact
-    // shape change this file exists to catch -- would otherwise be read as "the market is shut" and
-    // reported as a pass.
+    // silence is a legitimate SKIP, so it is the one place where a total decode failure -- the
+    // exact shape change this file exists to catch -- would otherwise be read as "the market is
+    // shut" and reported as a pass.
     assert_every_frame_decoded(&failures);
 
     // The plausibility assertion already ran inside the collector, on every tick that arrived. What
@@ -747,6 +720,77 @@ async fn a_cfd_tick_decodes_to_a_plausible_instant() {
             "CANARY_OK: the space-separated timestamp spelling decoded to {newest}, live and recent",
         ),
     }
+}
+
+/// Each connector names the socket its listings stream on, and a socket confirms a symbol it does
+/// not stream and then sends nothing for it, so the only proof a connector names the right socket
+/// is a tick. A listing delivers its last price on subscribing even while its market is shut, so
+/// silence here is a failure at any hour, and the wide plausibility band applies.
+#[tokio::test]
+#[ignore = "opens live connections to two sockets; run on demand"]
+#[serial]
+async fn every_market_socket_delivers_its_listings() {
+    let Some(subscriber) = subscriber() else {
+        return;
+    };
+
+    let uk = MarketDataInstrument::from(("vod.l", "gbx", MarketDataInstrumentKind::Spot));
+    let eu = MarketDataInstrument::from(("asml.eu", "eur", MarketDataInstrumentKind::Spot));
+    let ca = MarketDataInstrument::from(("ry.to", "cad", MarketDataInstrumentKind::Spot));
+    let expected = [uk.clone(), eu.clone(), ca.clone()];
+
+    let streams = Streams::<PublicTrades>::builder()
+        .subscribe(
+            subscriber.clone(),
+            [Subscription::<
+                LseUkEquities,
+                MarketDataInstrument,
+                PublicTrades,
+            >::new(
+                LseUkEquities::default(), uk, PublicTrades
+            )],
+        )
+        .subscribe(
+            subscriber.clone(),
+            [Subscription::<
+                LseEuEquities,
+                MarketDataInstrument,
+                PublicTrades,
+            >::new(
+                LseEuEquities::default(), eu, PublicTrades
+            )],
+        )
+        .subscribe(
+            subscriber,
+            [Subscription::<
+                LseCaEquities,
+                MarketDataInstrument,
+                PublicTrades,
+            >::new(
+                LseCaEquities::default(), ca, PublicTrades
+            )],
+        )
+        .init()
+        .await
+        .expect("subscribing to published UK, European and Canadian listings should succeed");
+
+    let (failures, on_error) = decode_failures();
+    let stream = streams.select_all().with_error_handler(on_error);
+
+    let (silent, newest) =
+        collect_first_tick_per_instrument(Box::pin(stream), &expected, MAX_CLOSED_VENUE_TICK_AGE)
+            .await;
+
+    assert_every_frame_decoded(&failures);
+    assert!(
+        silent.is_empty(),
+        "{silent:?} were confirmed but delivered no tick in {DELIVERY_TIMEOUT:?}, not even the \
+         last price a listing sends on subscribing - the connector names a socket that does not \
+         stream its listings, or the provider moved them",
+    );
+    println!(
+        "CANARY_OK: the London and TSX sockets each delivered their listings (newest {newest:?})"
+    );
 }
 
 /// The pre-subscribe guard is only as good as the list it checks against. If the provider stopped
@@ -780,198 +824,11 @@ async fn a_symbol_the_provider_does_not_offer_is_rejected_before_subscribing() {
     println!("CANARY_OK: an unoffered symbol was rejected before any subscribe was sent");
 }
 
-/// One connection to the provider, resume state and all, with nothing wrapped around it.
+/// The underlying the options signal subscribes, and whose tape decides whether the session is
+/// open.
 ///
-/// The reconnecting stream the other tests build is deliberately avoided here: it decides for itself
-/// when to reconnect, and this test's entire signal is *what a reconnect does*, which means owning
-/// both connections explicitly. What is driven is still production code — this is the same
-/// [`LseStream`] that [`StreamSelector`](rustrade_data::exchange::StreamSelector) resolves to.
-async fn connection(
-    subscriber: &LseSubscriber,
-    subscriptions: &[Subscription<LseCrypto, MarketDataInstrument, PublicTrades>],
-) -> LseStream<LseCrypto, MarketDataInstrument, PublicTrades> {
-    <LseStream<_, _, _> as MarketStream<LseCrypto, MarketDataInstrument, PublicTrades>>::init::<
-        NoInitialSnapshots,
-    >(subscriber, subscriptions)
-    .await
-    .expect("subscribing to a continuously-traded crypto symbol should succeed")
-}
-
-/// Drive `stream` until `is_last` accepts an event or the deadline passes, returning what arrived.
-///
-/// A decode failure fails the test rather than being skipped: on this file's surface it is itself a
-/// shape-change signal, and silently dropping it would let a resumed stream that delivers nothing
-/// *readable* look the same as one that delivers nothing at all.
-async fn collect_until<S, F>(
-    stream: &mut S,
-    deadline: Instant,
-    mut is_last: F,
-) -> Vec<MarketEvent<MarketDataInstrument, PublicTrade>>
-where
-    S: Stream<Item = Result<MarketEvent<MarketDataInstrument, PublicTrade>, DataError>> + Unpin,
-    F: FnMut(&MarketEvent<MarketDataInstrument, PublicTrade>) -> bool,
-{
-    let mut collected = Vec::new();
-
-    let _ = tokio::time::timeout_at(deadline, async {
-        while let Some(item) = stream.next().await {
-            let event = item.expect("the market stream yielded an error instead of an event");
-            let last = is_last(&event);
-            collected.push(event);
-
-            if last {
-                break;
-            }
-        }
-    })
-    .await;
-
-    collected
-}
-
-/// Resumption, end to end against the real provider: disconnect, wait, reconnect, and check the
-/// seam.
-///
-/// # Why this cannot be a synthetic test
-///
-/// Every other resume test in this repository asserts the *client* half of the contract — that the
-/// watermark advances on delivery, that `start` carries the stored instant to the microsecond, that
-/// the replayed prefix is skipped by position. All of them are checked against frames this
-/// repository wrote, so all of them would keep passing if the provider changed the *server* half:
-/// if `start` stopped being inclusive, stopped being honoured at microsecond resolution, or began
-/// replaying from somewhere other than where it was pointed. That half has only ever been verified
-/// by hand. This makes it repeatable.
-///
-/// # What the two bounds actually separate
-///
-/// After the pause, a stream that consulted the watermark and one that ignored it look identical in
-/// every respect but one: where their first event is *stamped*. A live-only resubscribe begins at
-/// the reconnect — a whole [`RESUME_PAUSE`] past the watermark. A resumed one begins at the
-/// watermark itself. So the earliest resumed instant is required to sit **at or after** the
-/// watermark (nothing already delivered is served a second time, which is what a mis-scaled or
-/// timezone-shifted `start` would cause) and **no later than** a small tolerance past it (the
-/// window was really replayed). Reaching a live instant afterwards is required too, so the check
-/// covers the whole pause rather than only its first tick.
-///
-/// # ⚠️ What it deliberately does NOT decide
-///
-/// **The tie-group prefix.** `start` is inclusive, so the provider re-serves every tick sharing the
-/// watermark instant and the transformer drops the ones already delivered by position. Deciding
-/// whether it dropped *exactly* the right number needs the provider's own total at that instant,
-/// which is not observable — and inferring it from the tick signatures is not available either,
-/// because identical consecutive ticks are genuine on this feed and are never de-duplicated, so a
-/// legitimate repeat and a re-delivered duplicate are the same bytes. The counts on both sides of
-/// the seam are therefore printed rather than asserted; the positional arithmetic itself is covered
-/// exactly, against known totals, by the transformer's unit tests. Crypto also quantises to the
-/// millisecond, which is why a rounding error in `start` cannot be caught here — that is what
-/// `the_epoch_form_round_trips_an_instant_to_the_microsecond` is for.
-#[tokio::test]
-#[ignore = "opens two live connections and pauses between them; run on demand"]
-#[serial]
-async fn a_resumed_reconnect_replays_from_the_watermark_rather_than_from_now() {
-    let Some(subscriber) = subscriber() else {
-        return;
-    };
-
-    // Crypto for the same reason the delivery test uses it: it never closes, so a pause of a known
-    // length is a window of known content rather than possibly a shut market.
-    let state = Arc::new(LseResumeState::new());
-    let subscriber = subscriber.with_resume(Arc::clone(&state));
-    let subscriptions = [
-        Subscription::<LseCrypto, MarketDataInstrument, PublicTrades>::new(
-            LseCrypto::default(),
-            spot("btc"),
-            PublicTrades,
-        ),
-    ];
-
-    // First connection: take enough ticks to seed a watermark, then hang up.
-    let mut opened = connection(&subscriber, &subscriptions).await;
-    let mut taken = 0;
-    let delivered = collect_until(&mut opened, Instant::now() + DELIVERY_TIMEOUT, |_| {
-        taken += 1;
-        taken >= TICKS_BEFORE_DISCONNECT
-    })
-    .await;
-    drop(opened);
-
-    let watermark = delivered
-        .last()
-        .map(|event| event.time_exchange)
-        .expect("a continuously-traded symbol delivered no tick to resume from");
-    for event in &delivered {
-        assert_stamped_plausibly(&event.instrument, event.time_exchange, MAX_TICK_AGE);
-    }
-    println!(
-        "CANARY: {} tick(s) taken, watermark {watermark}",
-        delivered.len()
-    );
-
-    tokio::time::sleep(RESUME_PAUSE).await;
-
-    // Second connection: the same subscriber, so the same resume state, which is exactly what the
-    // reconnecting stream does when it re-runs the subscribe.
-    let mut resumed_stream = connection(&subscriber, &subscriptions).await;
-    let reopened_at = Utc::now();
-    let resumed = collect_until(
-        &mut resumed_stream,
-        Instant::now() + DELIVERY_TIMEOUT,
-        |event| event.time_exchange >= reopened_at,
-    )
-    .await;
-
-    for event in &resumed {
-        assert_stamped_plausibly(&event.instrument, event.time_exchange, MAX_TICK_AGE);
-    }
-
-    let earliest = resumed
-        .iter()
-        .map(|event| event.time_exchange)
-        .min()
-        .expect("the resumed subscription delivered no tick at all");
-
-    assert!(
-        earliest >= watermark,
-        "the resumed stream served {earliest}, which is before the watermark {watermark} - the \
-         provider replayed further back than it was asked to, or `start` no longer means what this \
-         integration sends it as, and events already delivered are being served again",
-    );
-    assert!(
-        earliest - watermark <= RESUME_GAP_TOLERANCE,
-        "the resumed stream began at {earliest}, {} past the watermark {watermark} after a \
-         {RESUME_PAUSE:?} pause - the historical window was not replayed, so the reconnect left \
-         the gap resumption exists to close",
-        earliest - watermark,
-    );
-    assert!(
-        resumed
-            .last()
-            .is_some_and(|event| event.time_exchange >= reopened_at),
-        "the resumed stream never reached a live instant within {DELIVERY_TIMEOUT:?} - it began at \
-         the watermark but did not deliver the whole pause, so the window is covered at its start \
-         and not at its end",
-    );
-
-    // Reported, not asserted -- see the note on the tie-group prefix above.
-    println!(
-        "CANARY_OK: resumed at {earliest} from watermark {watermark} after a {RESUME_PAUSE:?} \
-         pause, {} tick(s) replayed to catch up ({} delivered at the watermark instant before the \
-         disconnect, {} served at it after)",
-        resumed.len(),
-        delivered
-            .iter()
-            .filter(|event| event.time_exchange == watermark)
-            .count(),
-        resumed
-            .iter()
-            .filter(|event| event.time_exchange == watermark)
-            .count(),
-    );
-}
-
-/// The underlying the options signal subscribes, and whose tape decides whether the session is open.
-///
-/// The busiest the provider carries, so a settled minute of it is empty only when the market is shut.
+/// The busiest the provider carries, so a settled minute of it is empty only when the market is
+/// shut.
 const OPTIONS_UNDERLYING: &str = "SPY";
 
 /// How many of the underlying's busiest contracts to register.
@@ -982,8 +839,8 @@ const OPTION_CONTRACTS: usize = 10;
 
 /// How far before now the open-market probe window ends.
 ///
-/// Past the vault's settle margin, which refuses a range ending closer to now than that because the
-/// provider can serve one incomplete, with a margin on top for clock skew.
+/// Past the print tape's settle margin, which refuses a range ending closer to now than that
+/// because the provider can serve one incomplete, with a margin on top for clock skew.
 const OPEN_PROBE_END: ChronoDuration = ChronoDuration::seconds(90);
 
 /// 15:00 UTC is inside the US options session on both sides of the DST change, so a minute there
@@ -1014,11 +871,12 @@ fn option_instrument(contract: &LseOptionContract) -> MarketDataInstrument {
 /// A slice of the provider's own print tape, and whether it shows the session open *now*.
 ///
 /// A settled minute ending just before now holding prints means the market is open. An empty one
-/// means it is shut — or that ingestion is lagging, which the provider does episodically — and either
-/// way the print signal cannot be judged, so contracts are taken from a recent session instead.
-async fn option_tape(vault: &LseVaultClient) -> (Vec<LseOptionPrint>, bool) {
+/// means it is shut — or that ingestion is lagging, which the provider does episodically — and
+/// either way the print signal cannot be judged, so contracts are taken from a recent session
+/// instead.
+async fn option_tape(client: &LseClient) -> (Vec<LseOptionPrint>, bool) {
     let end = Utc::now() - OPEN_PROBE_END;
-    let recent = vault
+    let recent = client
         .collect_option_flow(
             Some(OPTIONS_UNDERLYING),
             end - ChronoDuration::minutes(1),
@@ -1039,7 +897,7 @@ async fn option_tape(vault: &LseVaultClient) -> (Vec<LseOptionPrint>, bool) {
         }
 
         let start = day.and_time(CLOSED_PROBE_TIME).and_utc();
-        let prints = vault
+        let prints = client
             .collect_option_flow(
                 Some(OPTIONS_UNDERLYING),
                 start,
@@ -1067,14 +925,15 @@ async fn option_contracts_spell_subscribe_and_print_as_expected() {
     let Some(subscriber) = subscriber() else {
         return;
     };
-    let vault = LseVaultClient::from_env()
+    let client = LseClient::from_env()
         .unwrap_or_else(|error| panic!("{KEY_ENV} is set but unusable: {error}"));
 
-    let (tape, open) = option_tape(&vault).await;
+    let (tape, open) = option_tape(&client).await;
 
-    // Spelling: every contract on the tape, rebuilt from its parts, must name the provider's ticker.
-    // A wrong spelling is the quietest failure this dataset has: the contract is accepted, its prints
-    // arrive under the real ticker, and the stream counts them as someone else's and drops them.
+    // Spelling: every contract on the tape, rebuilt from its parts, must name the provider's
+    // ticker. A wrong spelling is the quietest failure this dataset has: the contract is accepted,
+    // its prints arrive under the real ticker, and the stream counts them as someone else's and
+    // drops them.
     let mut prints_per_contract = HashMap::<&LseOptionContract, usize>::new();
     for print in &tape {
         *prints_per_contract.entry(&print.contract).or_default() += 1;

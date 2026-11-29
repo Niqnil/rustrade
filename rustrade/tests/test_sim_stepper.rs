@@ -38,7 +38,7 @@ use rustrade::{
             trading::TradingState,
         },
     },
-    error::BarterError,
+    error::RustradeError,
     execution::{
         AccountStreamEvent,
         sim::{
@@ -67,7 +67,7 @@ use rustrade_execution::{
     PeriodicMarginInterest, SpotMarginConfig,
     balance::{AssetBalance, Balance, MarginDetails},
     cash_flow::{CashFlow, CashFlowKind},
-    client::mock::MockExecutionConfig,
+    client::mock::{MockExecutionConfig, SplitConfig},
     fill::{MarketOrderTiming, NextBarPrice, StaleMarketPolicy},
     holding_cost::{DayCount, RateSeries},
     order::{
@@ -119,25 +119,15 @@ fn instruments() -> IndexedInstruments {
 }
 
 fn config(latency_ms: u64) -> MockExecutionConfig {
-    MockExecutionConfig {
-        mocked_exchange: EXCHANGE,
-        initial_state: AccountSnapshot {
+    MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![],
             instruments: vec![],
         },
         latency_ms,
-        fee_model: Default::default(),
-        fill_model: Default::default(),
-        spot_fee_asset: Default::default(),
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    }
+    )
 }
 
 fn usdt(total: Decimal) -> SimStart {
@@ -346,11 +336,11 @@ fn refused<'a>(events: impl IntoIterator<Item = &'a EngineEvent<DataKind>>) -> V
                 kind: AccountEventKind::OrderSnapshot(snapshot),
                 ..
             })) if matches!(
-                snapshot.0.state,
+                snapshot.0.order.state,
                 OrderState::Inactive(InactiveOrderState::OpenFailed(_))
             ) =>
             {
-                Some(snapshot.0.key.cid.clone())
+                Some(snapshot.0.order.key.cid.clone())
             }
             _ => None,
         })
@@ -719,10 +709,7 @@ fn latency_delays_a_fill_to_the_first_step_that_reaches_it() {
 
 /// A session whose venue holds each market order for its instrument's next bar.
 fn next_bar_session(start: SimStart) -> Session<DefaultStrategy<State>> {
-    let config = MockExecutionConfig {
-        market_order_timing: MarketOrderTiming::NextBar(NextBarPrice::Open),
-        ..config(0)
-    };
+    let config = config(0).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
     session_configured(config, start, None, DefaultStrategy::default())
 }
 
@@ -792,12 +779,9 @@ fn under_next_bar_an_order_fills_at_the_next_bars_open_before_that_bar_is_shown(
 
 /// A session whose venue holds a market order on a market not observed fresh within a second.
 fn stale_wait_session(start: SimStart) -> Session<DefaultStrategy<State>> {
-    let config = MockExecutionConfig {
-        stale_market: StaleMarketPolicy::Wait {
-            max_age: std::time::Duration::from_secs(1),
-        },
-        ..config(0)
-    };
+    let config = config(0).with_stale_market(StaleMarketPolicy::Wait {
+        max_age: std::time::Duration::from_secs(1),
+    });
     session_configured(config, start, None, DefaultStrategy::default())
 }
 
@@ -1022,8 +1006,8 @@ fn under_next_bar_finish_expires_an_order_still_held() {
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
                 kind: AccountEventKind::OrderSnapshot(snapshot),
                 ..
-            })) if snapshot.0.key.cid == ClientOrderId::new("held")
-                && matches!(snapshot.0.state, OrderState::Inactive(InactiveOrderState::Expired(_)))
+            })) if snapshot.0.order.key.cid == ClientOrderId::new("held")
+                && matches!(snapshot.0.order.state, OrderState::Inactive(InactiveOrderState::Expired(_)))
         )),
         "the order is answered as expired: {:?}",
         events(&finished)
@@ -1059,7 +1043,7 @@ fn finish_delivers_what_is_still_owed_and_ends_the_session() {
     assert!(s.stepper.has_ended());
     assert!(matches!(
         s.stepper.step(&mut s.engine, at(6), []),
-        Err(BarterError::SimStep(SimStepError::Finished))
+        Err(RustradeError::SimStep(SimStepError::Finished))
     ));
 }
 
@@ -1076,7 +1060,7 @@ fn an_error_ends_the_session_and_every_later_call_returns_it() {
         .unwrap_err();
     assert_eq!(
         not_later,
-        BarterError::SimStep(SimStepError::NotLater {
+        RustradeError::SimStep(SimStepError::NotLater {
             time: at(3),
             previous: at(3),
         })
@@ -1100,7 +1084,7 @@ fn the_first_step_may_open_the_session_but_no_step_may_go_back() {
         s.stepper
             .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
             .unwrap_err(),
-        BarterError::SimStep(SimStepError::NotLater {
+        RustradeError::SimStep(SimStepError::NotLater {
             time: at(3),
             previous: at(6),
         })
@@ -1122,18 +1106,180 @@ fn a_corporate_action_effective_at_another_instant_is_refused() {
 
     assert_eq!(
         s.stepper.step(&mut s.engine, at(3), [split]).unwrap_err(),
-        BarterError::SimStep(SimStepError::OffInstant {
+        RustradeError::SimStep(SimStepError::OffInstant {
             time: at(3),
             found: at(4),
         })
     );
 }
 
+/// The client order ids of the orders the `Engine` tracks on `instrument`.
+fn tracked<Strategy>(engine: &TestEngine<Strategy>, instrument: usize) -> Vec<ClientOrderId> {
+    engine
+        .state
+        .instruments
+        .instruments(&InstrumentFilter::None)
+        .nth(instrument)
+        .map(|state| state.orders.0.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A split reaches the venue as well as the `Engine`: the venue cancels the order resting on the
+/// split instrument, and the `Engine`, having rescaled its view of the order, takes the cancel and
+/// stops tracking it. The order on the other instrument is untouched on both sides.
+#[test]
+fn a_split_cancels_the_split_instrument_s_order_on_the_venue_and_in_the_engine() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(3),
+            [bar(BTC, 3, dec!(100)), bar(ETH, 3, dec!(50))],
+        )
+        .unwrap();
+    s.engine
+        .action(&limit_order(BTC, Side::Buy, dec!(1), dec!(95), "btc"));
+    s.engine
+        .action(&limit_order(ETH, Side::Buy, dec!(1), dec!(45), "eth"));
+    s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(tracked(&s.engine, BTC), [ClientOrderId::new("btc")]);
+
+    let split = EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(BTC),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(dec!(2)).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(4),
+    };
+    let audits = s.stepper.step(&mut s.engine, at(4), [split]).unwrap();
+
+    let cancelled = events(&audits)
+        .into_iter()
+        .filter_map(|event| match event {
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                kind: AccountEventKind::OrderSnapshot(report),
+                ..
+            })) if matches!(
+                report.value().order.state,
+                OrderState::Inactive(InactiveOrderState::Cancelled(_))
+            ) =>
+            {
+                Some(report.value().order.key.cid.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cancelled, [ClientOrderId::new("btc")]);
+    assert!(
+        tracked(&s.engine, BTC).is_empty(),
+        "the engine took the cancel"
+    );
+    assert_eq!(tracked(&s.engine, ETH), [ClientOrderId::new("eth")]);
+}
+
+/// With the venue adjusting buy limits on a forward split, and no tick, no quantity step and
+/// fractional shares to round to, the venue's adjustment of a resting buy limit is exactly the
+/// `Engine`'s own rescale of it: the `Engine` takes the venue's report with no term diverging.
+#[test]
+fn a_buy_limit_the_venue_adjusts_on_a_split_matches_the_engine_s_rescale_of_it() {
+    let mut s = session_configured(
+        config(0).with_split(SplitConfig::ADJUST_FORWARD),
+        usdt(dec!(10_000)),
+        None,
+        DefaultStrategy::default(),
+    );
+    s.stepper
+        .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
+        .unwrap();
+    s.engine
+        .action(&limit_order(BTC, Side::Buy, dec!(1.5), dec!(95), "btc"));
+    s.stepper.settle(&mut s.engine).unwrap();
+
+    let split = EngineEvent::CorporateAction {
+        id: "split".into(),
+        instrument: InstrumentIndex::new(BTC),
+        kind: CorporateActionKind::StockSplit {
+            ratio: SplitRatio::new(dec!(2)).unwrap(),
+        },
+        policy: SplitRoundingPolicy::Fractional,
+        effective_time: at(4),
+    };
+    let audits = s.stepper.step(&mut s.engine, at(4), [split]).unwrap();
+
+    let outputs = audits
+        .iter()
+        .filter_map(|audit| match audit {
+            EngineAudit::Process(process) => Some(process.outputs.iter()),
+            EngineAudit::FeedEnded => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    let rescaled = outputs
+        .iter()
+        .find_map(|output| match output {
+            rustrade::engine::EngineOutput::OpenOrdersAtSplit { orders, .. } => Some(orders),
+            _ => None,
+        })
+        .expect("the Engine rescales the order");
+    assert_eq!(rescaled.len(), 1);
+    let engine = &rescaled[0].post_split;
+    let venue = events(&audits)
+        .into_iter()
+        .find_map(|event| match event {
+            EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                kind: AccountEventKind::OrderSnapshot(report),
+                ..
+            })) if matches!(report.value().order.state, OrderState::Active(_)) => {
+                Some(&report.value().order)
+            }
+            _ => None,
+        })
+        .expect("the venue reports the adjusted order");
+
+    assert_eq!(
+        (venue.price, venue.quantity, venue.kind, venue.time_in_force),
+        (
+            engine.price,
+            engine.quantity,
+            engine.kind,
+            engine.time_in_force
+        )
+    );
+    assert_eq!((engine.price, engine.quantity), (Some(dec!(47.5)), dec!(3)));
+    assert!(
+        !outputs.iter().any(|output| matches!(
+            output,
+            rustrade::engine::EngineOutput::OrderTermsDiverged(_)
+        )),
+        "{outputs:#?}"
+    );
+    let tracked = s
+        .engine
+        .state
+        .instruments
+        .instruments(&InstrumentFilter::None)
+        .nth(BTC)
+        .and_then(|state| state.orders.0.get(&ClientOrderId::new("btc")))
+        .expect("still tracked")
+        .clone();
+    assert!(
+        !tracked.split_unreported(),
+        "the Engine took the venue's report"
+    );
+    assert_eq!(
+        (tracked.order.price, tracked.order.quantity),
+        (Some(dec!(47.5)), dec!(3))
+    );
+}
+
 #[test]
 fn a_start_is_refused_for_a_configuration_that_already_has_an_opening_account() {
     let instruments = instruments();
-    let with_balance = MockExecutionConfig {
-        initial_state: AccountSnapshot {
+    let with_balance = MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![AssetBalance {
                 asset: AssetNameExchange::new("usdt"),
@@ -1142,10 +1288,11 @@ fn a_start_is_refused_for_a_configuration_that_already_has_an_opening_account() 
             }],
             instruments: vec![],
         },
-        ..config(0)
-    };
-    let with_instrument = MockExecutionConfig {
-        initial_state: AccountSnapshot {
+        0,
+    );
+    let with_instrument = MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![],
             instruments: vec![InstrumentAccountSnapshot {
@@ -1156,15 +1303,15 @@ fn a_start_is_refused_for_a_configuration_that_already_has_an_opening_account() 
                 isolated: None,
             }],
         },
-        ..config(0)
-    };
+        0,
+    );
 
     for config in [with_balance, with_instrument] {
         assert_eq!(
             SimExecutionBuilder::new(&instruments)
                 .add_venue_with_start(config, SimVenueOptions::default(), usdt(dec!(1)))
                 .unwrap_err(),
-            BarterError::SimStart(SimStartError::InitialStateNotEmpty { exchange: EXCHANGE })
+            RustradeError::SimStart(SimStartError::InitialStateNotEmpty { exchange: EXCHANGE })
         );
     }
 }
@@ -1181,7 +1328,7 @@ fn an_event_stamped_at_another_instant_is_refused() {
                 [bar(BTC, 3, dec!(100)), bar(ETH, 4, dec!(50))]
             )
             .unwrap_err(),
-        BarterError::SimStep(SimStepError::OffInstant {
+        RustradeError::SimStep(SimStepError::OffInstant {
             time: at(3),
             found: at(4),
         })
@@ -1197,7 +1344,7 @@ fn an_engine_built_with_another_clock_is_refused() {
         s.stepper
             .step(&mut other.engine, at(3), [bar(BTC, 3, dec!(100))])
             .unwrap_err(),
-        BarterError::SimStep(SimStepError::WrongEngine)
+        RustradeError::SimStep(SimStepError::WrongEngine)
     );
 }
 
@@ -1270,17 +1417,14 @@ fn a_start_holding_a_cfd_closes_against_its_entry_and_pays_back_its_margin() {
 
 /// A venue lending spot margin up to `max_leverage`, valued in USDT.
 fn lending(max_leverage: Decimal) -> MockExecutionConfig {
-    MockExecutionConfig {
-        spot_margin: Some(
-            SpotMarginConfig::new(
-                AssetNameExchange::new("usdt"),
-                max_leverage,
-                MarginEffect::Borrow,
-            )
-            .unwrap(),
-        ),
-        ..config(0)
-    }
+    config(0).with_spot_margin(
+        SpotMarginConfig::new(
+            AssetNameExchange::new("usdt"),
+            max_leverage,
+            MarginEffect::Borrow,
+        )
+        .unwrap(),
+    )
 }
 
 /// Short 1 BTC at 30000, with 40000 USDT: 10000 of equity owing 30000.
@@ -1437,10 +1581,8 @@ fn a_strategy_routing_interest_to_its_base_puts_a_new_shorts_borrow_charge_on_it
 
 #[test]
 fn under_next_bar_a_routed_borrow_charge_reaches_the_short_its_held_order_opens() {
-    let config = MockExecutionConfig {
-        market_order_timing: MarketOrderTiming::NextBar(NextBarPrice::Open),
-        ..lending(dec!(4))
-    };
+    let config =
+        lending(dec!(4)).with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
     let mut s = session_modelling(
         config,
         SimVenueOptions::default().with_margin_interest(btc_loans_hourly()),
@@ -1524,7 +1666,10 @@ fn an_engine_not_seeded_with_the_venues_start_is_refused() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BarterError::SimStep(SimStepError::StartMismatch(_))),
+        matches!(
+            error,
+            RustradeError::SimStep(SimStepError::StartMismatch(_))
+        ),
         "{error}"
     );
 }
@@ -1551,7 +1696,10 @@ fn an_engine_seeded_at_another_quantity_or_entry_is_refused() {
 
         let error = s.stepper.settle(&mut s.engine).unwrap_err();
         assert!(
-            matches!(error, BarterError::SimStep(SimStepError::StartMismatch(_))),
+            matches!(
+                error,
+                RustradeError::SimStep(SimStepError::StartMismatch(_))
+            ),
             "{error}"
         );
     }
@@ -1560,8 +1708,9 @@ fn an_engine_seeded_at_another_quantity_or_entry_is_refused() {
 #[test]
 fn a_venue_whose_opening_account_it_cannot_index_is_refused() {
     let instruments = instruments();
-    let unknown_asset = MockExecutionConfig {
-        initial_state: AccountSnapshot {
+    let unknown_asset = MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances: vec![AssetBalance {
                 asset: AssetNameExchange::new("doge"),
@@ -1570,8 +1719,8 @@ fn a_venue_whose_opening_account_it_cannot_index_is_refused() {
             }],
             instruments: vec![],
         },
-        ..config(0)
-    };
+        0,
+    );
     let build = SimExecutionBuilder::new(&instruments)
         .add_venue(unknown_asset)
         .unwrap()
@@ -1582,7 +1731,7 @@ fn a_venue_whose_opening_account_it_cannot_index_is_refused() {
     assert!(
         matches!(
             &error,
-            BarterError::SimStep(SimStepError::Misconfigured(reason))
+            RustradeError::SimStep(SimStepError::Misconfigured(reason))
                 if reason.starts_with("SimStepper venue produced an unindexable AccountEvent")
         ),
         "{error}"
@@ -1603,7 +1752,10 @@ fn a_terminal_audit_ends_the_session() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BarterError::SimStep(SimStepError::EngineStopped(_))),
+        matches!(
+            error,
+            RustradeError::SimStep(SimStepError::EngineStopped(_))
+        ),
         "{error}"
     );
     assert!(s.stepper.has_ended());
@@ -1622,7 +1774,7 @@ fn shutting_the_engine_down_fails_the_next_call_without_delivering_it() {
         s.stepper
             .step(&mut s.engine, at(6), [bar(BTC, 6, dec!(110))])
             .unwrap_err(),
-        BarterError::SimStep(SimStepError::Finished)
+        RustradeError::SimStep(SimStepError::Finished)
     );
     assert_eq!(
         price(&s.engine, BTC),
@@ -1632,7 +1784,7 @@ fn shutting_the_engine_down_fails_the_next_call_without_delivering_it() {
     assert!(s.stepper.has_ended());
     assert_eq!(
         s.stepper.settle(&mut s.engine).unwrap_err(),
-        BarterError::SimStep(SimStepError::Finished)
+        RustradeError::SimStep(SimStepError::Finished)
     );
 
     // `settle` and `finish` observe it the same way.
@@ -1645,7 +1797,7 @@ fn shutting_the_engine_down_fails_the_next_call_without_delivering_it() {
         };
         assert_eq!(
             result.unwrap_err(),
-            BarterError::SimStep(SimStepError::Finished)
+            RustradeError::SimStep(SimStepError::Finished)
         );
     }
 }
@@ -1667,7 +1819,7 @@ fn a_shutdown_from_a_strategy_hook_fails_the_call_it_happens_in() {
         .unwrap_err();
 
     // The trading state update is auxiliary, so it goes first, and the bar after it is never shown.
-    assert_eq!(error, BarterError::SimStep(SimStepError::Finished));
+    assert_eq!(error, RustradeError::SimStep(SimStepError::Finished));
     assert_eq!(price(&s.engine, BTC), None);
     assert!(s.stepper.has_ended());
 }
@@ -1871,11 +2023,11 @@ fn a_step_with_no_events_delivers_a_deadline_it_reaches() {
                 kind: AccountEventKind::OrderSnapshot(snapshot),
                 ..
             })) if matches!(
-                snapshot.0.state,
+                snapshot.0.order.state,
                 OrderState::Inactive(InactiveOrderState::Expired(_))
             ) =>
             {
-                Some(snapshot.0.key.cid.clone())
+                Some(snapshot.0.order.key.cid.clone())
             }
             _ => None,
         })
@@ -1920,7 +2072,7 @@ fn each_call_starts_a_fresh_feedback_budget() {
     s.engine.action(&order(BTC, Side::Buy, dec!(1), "over"));
     let error = s.stepper.settle(&mut s.engine).unwrap_err();
     assert!(
-        matches!(error, BarterError::SimFeedbackLoop { limit, .. } if limit == per_order - 1),
+        matches!(error, RustradeError::SimFeedbackLoop { limit, .. } if limit == per_order - 1),
         "{error}"
     );
 }
@@ -2148,4 +2300,67 @@ async fn stepping_books_what_a_backtest_over_the_same_bars_books() {
             "{asset}"
         );
     }
+}
+
+/// A limit whose `cancel_after` runs out before a bar crosses it is cancelled by the engine at its
+/// deadline, on simulated time, so the bar that would have filled it fills nothing.
+#[test]
+fn a_limit_whose_cancel_after_runs_out_is_cancelled_before_a_later_bar_can_fill_it() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step(&mut s.engine, at(3), [bar(BTC, 3, dec!(100))])
+        .unwrap();
+
+    let Command::SendOpenRequests(OneOrMany::One(mut request)) =
+        limit_order(BTC, Side::Buy, dec!(1), dec!(95), "timed")
+    else {
+        unreachable!()
+    };
+    request.state = request
+        .state
+        .with_cancel_after(std::time::Duration::from_secs(2));
+    s.engine
+        .action(&Command::SendOpenRequests(OneOrMany::One(request)));
+    let resting = s.stepper.settle(&mut s.engine).unwrap();
+    assert!(fills(events(&resting)).is_empty(), "the limit rests");
+
+    let stepped = s
+        .stepper
+        .step(&mut s.engine, at(6), [bar(BTC, 6, dec!(94))])
+        .unwrap();
+
+    let cancels_sent = stepped
+        .iter()
+        .filter_map(|audit| match audit {
+            EngineAudit::Process(process) => Some(process.outputs.iter()),
+            EngineAudit::FeedEnded => None,
+        })
+        .flatten()
+        .filter(|output| {
+            matches!(
+                output,
+                rustrade::engine::EngineOutput::OrderDeadline(
+                    rustrade::engine::order_deadline::OrderDeadlineOutput::Cancel(cancel)
+                ) if !cancel.sent.is_none()
+            )
+        })
+        .count();
+    assert_eq!(cancels_sent, 1, "{stepped:?}");
+    let cancelled_at = events(&stepped).into_iter().find_map(|event| match event {
+        EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+            kind: AccountEventKind::OrderCancelled(response),
+            ..
+        })) => response
+            .state
+            .as_ref()
+            .ok()
+            .map(|cancelled| cancelled.time_exchange),
+        _ => None,
+    });
+    assert_eq!(cancelled_at, Some(at(5)), "{stepped:?}");
+    assert!(
+        fills(events(&stepped)).is_empty(),
+        "the bar at 6 fills nothing"
+    );
+    assert_eq!(position(&s.engine, BTC), None);
 }

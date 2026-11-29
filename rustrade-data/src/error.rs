@@ -1,7 +1,9 @@
 #[cfg(feature = "databento")]
 use crate::exchange::databento::DatabentoErrorKind;
 use crate::subscription::{SubKind, candle::CandleInterval};
-use rustrade_instrument::{exchange::ExchangeId, index::error::IndexError};
+use rustrade_instrument::{
+    exchange::ExchangeId, index::error::IndexError, instrument::name::InstrumentNameExchange,
+};
 use rustrade_integration::{
     error::SocketError,
     subscription::{SubscriptionId, display_subscription_ids},
@@ -153,6 +155,122 @@ pub enum DataError {
     /// up on a feed that stays silent is the caller's decision.
     #[error("no market event received for {threshold:?}, so the stream is reconnecting")]
     SilenceTimeout { threshold: Duration },
+
+    /// A connection to the venue was not established within `timeout`: the TCP connect, the TLS
+    /// handshake and the WebSocket upgrade together. The attempt was abandoned.
+    ///
+    /// `timeout` is the integration's
+    /// [`Connector::connect_timeout`](crate::exchange::Connector::connect_timeout). Returned by a
+    /// stream's first initialisation, and inside [`ReinitFailed`](Self::ReinitFailed) when a
+    /// re-initialisation's connect times out, which the stream then retries after its backoff.
+    #[error("connection to the venue not established within {timeout:?}")]
+    ConnectTimeout { timeout: Duration },
+
+    /// The venue refused the connection because the credentials, account or address already hold
+    /// as many connections as it allows: usually another subscriber built separately, or another
+    /// process, using the same key.
+    ///
+    /// `message` is the venue's own words with that context added. A retry succeeds only once the
+    /// other connection closes. Returned by a stream's first initialisation, and inside
+    /// [`ReinitFailed`](Self::ReinitFailed) when a re-initialisation is refused.
+    #[error("connection limit reached: {message}")]
+    ConnectionLimitReached { message: String },
+
+    /// A stream initialisation attempt (connecting, subscribing and fetching any initial
+    /// snapshots) did not complete within `timeout`, so it was abandoned.
+    ///
+    /// `timeout` is the stream's
+    /// [`MarketStreamOptions::init_timeout`](crate::streams::consumer::MarketStreamOptions::init_timeout).
+    /// It is the backstop for a step with no bound of its own: steps that have one report their
+    /// own error, such as [`ConnectTimeout`](Self::ConnectTimeout) or
+    /// [`SubscriptionsUnacknowledged`](Self::SubscriptionsUnacknowledged), when it expires first.
+    /// Returned by a stream's first initialisation, and inside
+    /// [`ReinitFailed`](Self::ReinitFailed) for a re-initialisation, which the stream then retries
+    /// after its backoff.
+    #[error("stream initialisation did not complete within {timeout:?}")]
+    InitTimeout { timeout: Duration },
+
+    /// The stream's connection to the venue was lost, so every subscription on it ended, and the
+    /// stream will re-initialise.
+    ///
+    /// Yielded once per loss, immediately before the stream's
+    /// [`Reconnecting`](crate::streams::reconnect::Event::Reconnecting), by a stream that sees the
+    /// loss itself rather than only its connection closing. `reason` says what was lost, in the
+    /// venue's words where it gave any. On IBKR: the socket to TWS/Gateway, or TWS/Gateway's own
+    /// link to IB's servers (codes 1100, 1101). The stream re-initialises as after any other end;
+    /// giving up is the caller's decision.
+    #[error("{exchange} connection lost, so the stream is reconnecting: {reason}")]
+    ConnectionLost {
+        exchange: ExchangeId,
+        reason: String,
+    },
+
+    /// Interactive Brokers' TWS/Gateway refused the connection because another connection holds
+    /// `client_id` (IB code 326).
+    ///
+    /// TWS/Gateway can go on holding a client ID for a moment after the connection that held it
+    /// has closed, so a retry after a backoff can succeed once it lets the ID go. A refusal that
+    /// persists means another connection, in this process or another, is using the same client
+    /// ID: give each IB connection its own. Returned by a stream's first initialisation, and
+    /// inside [`ReinitFailed`](Self::ReinitFailed) when a re-initialisation is refused, which the
+    /// stream then retries after its backoff.
+    #[error("IB refused the connection: client ID {client_id} is already in use")]
+    IbkrClientIdInUse { client_id: i32 },
+
+    /// A one-shot request, named by `operation`, got no complete answer within the time set for
+    /// it, so it was given up.
+    ///
+    /// `operation` is the name of the public method that made the request, such as
+    /// `fetch_candles`.
+    ///
+    /// A configured request timeout produces it, such as the `request_timeout` of
+    /// `IbkrHistoricalDataConfig` (`ibkr` feature). It says nothing about whether the venue would
+    /// have answered later: retrying is the caller's decision.
+    #[error("{operation} got no complete answer in time")]
+    RequestTimeout { operation: String },
+
+    /// The venue refused the subscription to `instrument` because a cap on concurrent
+    /// subscriptions is reached.
+    ///
+    /// `code` and `message` are the venue's own. Only that subscription ends; the stream's other
+    /// subscriptions continue. The cap frees only when another subscription is cancelled, possibly
+    /// one held outside this stream: on IBKR, market data lines (code 101) and depth requests
+    /// (code 309) are shared by every session and API connection of the username, and the venue
+    /// offers no way to read how many are free. Freeing one and subscribing again is the caller's
+    /// decision.
+    #[error("{exchange} refused {instrument}: subscription limit reached ({code} {message})")]
+    SubscriptionLimitReached {
+        exchange: ExchangeId,
+        instrument: InstrumentNameExchange,
+        code: i32,
+        message: String,
+    },
+
+    /// The venue will not send market data for `instrument` to this account: it lacks the
+    /// subscription, or another session has precedence.
+    ///
+    /// `code` and `message` are the venue's own. Only that subscription ends; the stream's other
+    /// subscriptions continue. On IBKR: 354 (not subscribed), 10089 (the subscription does not
+    /// extend to the API), 10168 (not subscribed, and delayed data is not enabled), 10197 (a
+    /// competing live session), and for a candle subscription 2188 (the last 15 minutes of history,
+    /// and so live bars, need a market data subscription). An account without the live subscription may still get delayed
+    /// data, by asking for it on the stream's configuration.
+    #[error("{exchange} has no market data for {instrument} on this account ({code} {message})")]
+    MarketDataNotAvailable {
+        exchange: ExchangeId,
+        instrument: InstrumentNameExchange,
+        code: i32,
+        message: String,
+    },
+
+    /// A subscription asks for something the stream cannot make, such as a parameter outside the
+    /// venue's range. The stream refuses it before connecting; `reason` says what is wrong.
+    #[error("{exchange} cannot subscribe to {instrument}: {reason}")]
+    InvalidSubscription {
+        exchange: ExchangeId,
+        instrument: InstrumentNameExchange,
+        reason: String,
+    },
 }
 
 impl DataError {
@@ -178,6 +296,8 @@ impl From<SocketError> for DataError {
                 reason,
                 unacknowledged,
             },
+            SocketError::ConnectTimeout { timeout } => Self::ConnectTimeout { timeout },
+            SocketError::ConnectionLimit(message) => Self::ConnectionLimitReached { message },
             other => Self::Socket(other.to_string()),
         }
     }
@@ -196,6 +316,27 @@ impl From<crate::exchange::lse::error::LseError> for DataError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connect_timeout_keeps_its_type_and_timeout_through_the_conversion() {
+        let timeout = Duration::from_secs(10);
+
+        let error = DataError::from(SocketError::ConnectTimeout { timeout });
+
+        assert_eq!(error, DataError::ConnectTimeout { timeout });
+    }
+
+    #[test]
+    fn a_connection_limit_keeps_its_type_and_message_through_the_conversion() {
+        let error = DataError::from(SocketError::ConnectionLimit("one per key".to_owned()));
+
+        assert_eq!(
+            error,
+            DataError::ConnectionLimitReached {
+                message: "one per key".to_owned()
+            }
+        );
+    }
 
     #[test]
     fn an_unacknowledged_batch_keeps_its_subscriptions_through_the_conversion() {
@@ -254,6 +395,37 @@ mod tests {
                 input: DataError::SilenceTimeout {
                     threshold: Duration::from_secs(5),
                 },
+                expected: false,
+            },
+            TestCase {
+                // TC4: not terminal w/ DataError::ConnectionLost — as SilenceTimeout, the stream
+                // that yields it ends itself after it.
+                input: DataError::ConnectionLost {
+                    exchange: ExchangeId::Ibkr,
+                    reason: "socket closed".to_owned(),
+                },
+                expected: false,
+            },
+            TestCase {
+                // TC5: not terminal w/ DataError::InitTimeout — an attempt that failed ended no
+                // stream, and the next attempt follows after the backoff.
+                input: DataError::InitTimeout {
+                    timeout: Duration::from_secs(60),
+                },
+                expected: false,
+            },
+            TestCase {
+                // TC6: not terminal w/ DataError::ConnectTimeout — as InitTimeout, the attempt
+                // failed and the next one follows after the backoff.
+                input: DataError::ConnectTimeout {
+                    timeout: Duration::from_secs(10),
+                },
+                expected: false,
+            },
+            TestCase {
+                // TC7: not terminal w/ DataError::IbkrClientIdInUse — the refused attempt opened
+                // no stream, and TWS/Gateway may free the ID before the next one.
+                input: DataError::IbkrClientIdInUse { client_id: 7 },
                 expected: false,
             },
         ];

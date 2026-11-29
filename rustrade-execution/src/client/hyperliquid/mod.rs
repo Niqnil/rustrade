@@ -23,7 +23,7 @@
 //! - WebSocket (`InfoClient` with `with_reconnect`): account_stream via UserFills + OrderUpdates +
 //!   UserFundings subscriptions
 //! - REST (`InfoClient`), after each reconnect and through [`OrderStatusClient`]: how the orders
-//!   held as live ended, by `openOrders` and `orderStatus`
+//!   held as live ended, by `frontendOpenOrders` and `orderStatus`
 //!
 //! # SDK Delegation Model
 //!
@@ -95,7 +95,11 @@
 //!   `{coin}-{collateral}-PERP`, such as `BTC-USDC-PERP`, `xyz:TSLA-USDC-PERP` and
 //!   `flx:TSLA-USDH-PERP`. An order, cancel or filtered read on any other name, a perpetual on an
 //!   unconfigured DEX included, is refused with
-//!   [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid).
+//!   [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid). An order or
+//!   filtered read is refused too on a coin no DEX traded listed at connect, or one spelled
+//!   differently from Hyperliquid, if only in ASCII case (`btc-USDC-PERP` for `BTC`): every report
+//!   names a coin as Hyperliquid spells it. A cancel on such a coin is refused unsent too, with
+//!   the same error, though with a terser reason.
 //! - **Unconfigured DEXs.** Their fills and orders still arrive on the account stream and in the
 //!   venue's listings, but without the DEX's metadata they cannot be named, so they are left out,
 //!   logged at `warn` once per DEX.
@@ -136,12 +140,65 @@
 //! - `TakeProfitLimit` → limit order triggered at take-profit price (`tpsl: "tp"`, `is_market: false`)
 //!
 //! **Unsupported**: `TrailingStop`, `TrailingStopLimit`, `TrailingStopFixedLimit` (Hyperliquid
-//! does not support trailing stops)
+//! does not support trailing stops), refused with [`OrderError::UnsupportedOrderType`], as is
+//! `Market`.
 //!
-//! **SDK limitations** (hyperliquid_rust_sdk 0.6.x): neither the open orders this client reads
-//! nor `OrderUpdate` carry an order's trigger fields or time in force, so orders from both are
-//! reported as `OrderKind::Limit`, `GoodUntilCancelled`. Track `OrderKind` from the placement
-//! request.
+//! A trigger order carries no time in force; see [Time in force](#time-in-force).
+//!
+//! **Reading orders back.** An open-order listing (`frontendOpenOrders`) and an order lookup
+//! (`orderStatus`) report each order's kind, a trigger order's with its trigger price. They report
+//! its limit price too, except on a stop or take-profit market order, whose `limitPx` is only the
+//! worst price the market order it places may fill at. An order type that names no
+//! [`OrderKind`](crate::order::OrderKind) is read as `Limit`, with a `warn!`. The time in force is
+//! the one Hyperliquid reports: `Gtc`, `Alo` or `Ioc`. A trigger order that has not triggered
+//! reports none, so it is read as
+//! [`TimeInForce::Unreported`](crate::order::TimeInForce::Unreported). Once a stop-limit or
+//! take-profit-limit order triggers, the listing shows the order it placed, under the same id, as
+//! `Gtc` but without the trigger price, so it is read as that `Limit` order. `orderStatus` keeps
+//! the placement record, with its trigger and its missing time in force. The
+//! `orderUpdates` stream carries neither the kind nor the time in force, so the account stream
+//! reports its orders as `OrderKind::Limit` with `TimeInForce::Unreported`. Track the kind from
+//! the placement request.
+//!
+//! A modify gives an order a new `oid` (the cloid is kept) and restarts its size and fill. The
+//! account stream shows it as an `open` on the new `oid` and a `canceled` on the old, in one
+//! message, with the same cloid and status time and no field linking them. The client pairs
+//! them on those, reports the new order with `OrderReport::replaces`, and leaves out the old
+//! `canceled`. Records that arrive in separate messages are not paired, and a `canceled` read
+//! alone ends the order.
+//!
+//! Every later record of the new `oid`, on the stream or from `orderStatus` and the open-order
+//! listing, counts only what filled since the modify. The client remembers what filled before,
+//! learned from the pair, and adds it to each report of the new order, through any number of
+//! modifies, so its quantity and fill are totals. That memory is the client's, shared by its
+//! clones, and starts empty: an order modified while none of its account streams was reading,
+//! or before the process started, is reported without the fills before the modify.
+//!
+//! # Time in force
+//!
+//! Hyperliquid has three: `Gtc`, `Alo` (add liquidity only, a post-only order) and `Ioc`. It has
+//! no fill-or-kill, day, dated or auction orders. Both clients take, per order kind
+//! ([`HyperliquidClient::TIME_IN_FORCE`]):
+//!
+//! | Order kind | Taken |
+//! |---|---|
+//! | `Limit` | `GoodUntilCancelled` (`Gtc`), `post_only` (`Alo`), `ImmediateOrCancel` (`Ioc`) |
+//! | `Stop`, `TakeProfit` | `GoodUntilCancelled`, `ImmediateOrCancel` |
+//! | `StopLimit`, `TakeProfitLimit` | `GoodUntilCancelled` |
+//!
+//! They refuse any other unsent with [`OrderError::UnsupportedTimeInForce`], rather than send it
+//! changed or drop it. A trigger order carries no time in force to Hyperliquid, so a stop or
+//! take-profit order goes out the same whether it was given `GoodUntilCancelled` or
+//! `ImmediateOrCancel`. Once triggered, it places a market order, which fills what it can and
+//! takes liquidity, as both allow. A stop-limit or take-profit-limit order
+//! places a limit order that rests until cancelled (seen on testnet: the triggered order rests
+//! under the same id, as `Gtc`), which only `GoodUntilCancelled` describes.
+//!
+//! An order that fills in part when placed is answered `filled` with the part that filled, as
+//! seen on testnet. The clients report the order as Hyperliquid left it. A `Gtc` limit order
+//! rests the rest, so it is reported open under its oid with that part filled. An `Ioc` limit
+//! order cancels the rest, so it is reported cancelled with that part filled. Only an order that
+//! filled whole is reported fully filled.
 //!
 //! # Funding
 //!
@@ -188,6 +245,7 @@
 //!   since that would place an order other than the one requested. Read the rules with
 //!   [`HyperliquidClient::order_precision`] and round first. See [`precision`].
 
+mod carried;
 pub mod common;
 pub mod config;
 pub mod error;
@@ -206,7 +264,7 @@ use crate::client::order_recovery::{
 use crate::{
     AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot,
     UnindexedAccountEvent, UnindexedAccountSnapshot,
-    balance::AssetBalance,
+    balance::{AssetBalance, is_requested},
     client::{ExecutionClient, OrderStatusClient, VenueOrderStatus},
     emit_stream_terminated,
     error::{
@@ -214,23 +272,25 @@ use crate::{
         UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderKey, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
-        state::{Filled, Open, OrderState, UnindexedOrderState},
+        state::{Open, OrderState, UnindexedOrderState},
     },
     position::{Position, PositionReport},
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
+use carried::{CarriedFills, carry_into_open};
 use chrono::{DateTime, Utc};
 use common::{
-    CLOID_REQUIRED, CancelOnDropStream, InstrumentFilter, OpenOrderListing, UnknownCoins,
-    cancel_outcome, cid_to_cloid, cloid_to_cid, map_tif, millis_to_datetime, open_order_to_order,
-    parse_decimal, parse_side, span_millis, user_fills_by_time, warn_unknown_coins,
+    CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter,
+    OpenOrderListing, UnknownCoins, cancel_outcome, cid_to_cloid, classify_order, cloid_to_cid,
+    millis_to_datetime, open_order_to_order, parse_decimal, parse_side, placement_state,
+    span_millis, user_fills_by_time, warn_unknown_coins,
 };
 pub use config::{HyperliquidConfig, HyperliquidConfigError, Network};
 pub use error::HyperliquidConnectError;
-use error::{map_order_error, order_outcome_unanswered, order_rejection};
+use error::map_order_error;
 use ethers::signers::Signer;
 use fnv::FnvHashSet;
 use funding::{funding_cash_flow, send_fundings};
@@ -274,9 +334,25 @@ pub struct HyperliquidClient {
     /// The orders seen live and not yet seen end, which a reconnect asks about. Shared by every
     /// clone and every account stream, since an order placed through one ends on any of them.
     known_live: SharedKnownLiveOrders,
+    /// What each order a modify replaced had filled, carried into the order replacing it. Shared
+    /// by every clone, every account stream, which learns it, and every lookup, which adds it.
+    carried: CarriedFills,
 }
 
 impl HyperliquidClient {
+    /// The time in force this client takes: `GoodUntilCancelled` on every order kind it takes,
+    /// `post_only` only on a limit order (sent as `Alo`), and `ImmediateOrCancel` only on a limit,
+    /// stop or take-profit order. It refuses any other with
+    /// [`OrderError::UnsupportedTimeInForce`] before sending the order. See [Time in
+    /// force](crate::client::hyperliquid#time-in-force).
+    ///
+    /// A simulated venue standing in for Hyperliquid can take this set as its rule for `Perpetual`
+    /// instruments, through [`TimeInForceRules`](crate::client::mock::TimeInForceRules). That rule
+    /// is per instrument kind, so the simulated venue still takes `post_only` on a trigger order,
+    /// and `ImmediateOrCancel` on a stop-limit or take-profit-limit order, which this client
+    /// refuses.
+    pub const TIME_IN_FORCE: &'static [TimeInForceKind] = HYPERLIQUID_TIME_IN_FORCE;
+
     /// Create a new client asynchronously.
     ///
     /// Use this when calling from an async context (e.g., tokio tests).
@@ -327,6 +403,7 @@ impl HyperliquidClient {
             exchange_client: Arc::new(exchange_client),
             dexes: Arc::new(dexes),
             known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidPerp),
+            carried: CarriedFills::default(),
         })
     }
 
@@ -341,12 +418,13 @@ impl HyperliquidClient {
     /// [`OrderError::InvalidPrecision`] and sends nothing. Round with these rules first. See
     /// [`OrderPrecision`].
     ///
-    /// `None` when `instrument` names no perpetual this client trades, or one listed after the
+    /// `None` when `instrument` names no perpetual this client trades, spells its coin
+    /// differently from Hyperliquid (even only in ASCII case), or names one listed after the
     /// client connected: the client reads each DEX's perpetuals once, at
     /// [`connect`](Self::connect), so a perpetual listed since needs a new client.
     pub fn order_precision(&self, instrument: &InstrumentNameExchange) -> Option<OrderPrecision> {
-        let coin = self.dexes.coin(instrument).ok()?;
-        self.dexes.sz_decimals(coin).map(OrderPrecision::perp)
+        let (_, sz_decimals) = self.dexes.listed(instrument).ok()?;
+        Some(OrderPrecision::perp(sz_decimals))
     }
 
     /// Returns the wallet address as ethers H160.
@@ -355,14 +433,16 @@ impl HyperliquidClient {
     }
 
     /// Fail with [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) on
-    /// the first of `instruments` that names no perpetual this client trades. A read filtered to
-    /// it would otherwise report it empty without having looked.
+    /// the first of `instruments` that names no perpetual this client trades, spelled as
+    /// Hyperliquid spells it, and listed when the client connected. A read filtered to it would
+    /// otherwise report it empty without having looked; under another spelling of a listed
+    /// perpetual, it would miss the perpetual's orders, which are reported under Hyperliquid's.
     fn check_instruments(
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<(), UnindexedClientError> {
         for instrument in instruments {
-            self.dexes.coin(instrument).map_err(|reason| {
+            self.dexes.listed(instrument).map_err(|reason| {
                 UnindexedClientError::Api(crate::error::ApiError::InstrumentInvalid(
                     instrument.clone(),
                     reason,
@@ -438,18 +518,19 @@ impl ExecutionClient for HyperliquidClient {
     ///
     /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for a requested
     /// instrument that names no perpetual this client trades, such as one on a HIP-3 DEX it is not
-    /// configured with: it was not read, so nothing can be said about it.
+    /// configured with, one no DEX listed when the client connected, or one spelling a listed coin
+    /// differently, if only in ASCII case: it was not read, so nothing can be said about it.
     ///
     /// # Cost
     ///
     /// At once, `userAbstraction` (weight 20) and, for each DEX traded, the default one included,
-    /// a `clearinghouseState` (weight 2) and an `openOrders` (weight 20); then, under a unified
-    /// account or portfolio margin, `spotClearinghouseState` (weight 2). With `n` HIP-3 DEXs
+    /// a `clearinghouseState` (weight 2) and a `frontendOpenOrders` (weight 20); then, under a
+    /// unified account or portfolio margin, `spotClearinghouseState` (weight 2). With `n` HIP-3 DEXs
     /// that is `42 + 22n`, or `44 + 22n`, against Hyperliquid's limit of 1,200 a minute per IP
     /// address.
     async fn account_snapshot(
         &self,
-        _assets: &[AssetNameExchange],
+        assets: &[AssetNameExchange],
         instruments: &[InstrumentNameExchange],
     ) -> Result<UnindexedAccountSnapshot, UnindexedClientError> {
         self.check_instruments(instruments)?;
@@ -465,9 +546,11 @@ impl ExecutionClient for HyperliquidClient {
             perp_account::open_orders(info_client, address, dexes),
         )?;
         let now = Utc::now();
-        let balances =
+        let mut balances =
             perp_account::snapshot_balances(info_client, address, dexes, mode, &states, sent)
                 .await?;
+        // Hyperliquid has no per-asset read, so the requested assets are kept here.
+        balances.retain(|balance| is_requested(assets, &balance.asset));
 
         let instrument_filter = InstrumentFilter::new(instruments);
 
@@ -476,6 +559,7 @@ impl ExecutionClient for HyperliquidClient {
             &open_orders,
             ExchangeId::HyperliquidPerp,
             instruments,
+            &self.carried,
             |coin| dexes.instrument(coin),
         );
 
@@ -572,9 +656,9 @@ impl ExecutionClient for HyperliquidClient {
     ///   It holds up to 4,096 orders and forgets the oldest past that, logged at `warn`. An order
     ///   placed outside this client and never listed or reported to it is not covered. Every
     ///   instrument is checked, as the stream ignores `instruments`.
-    /// - **Cost.** One `openOrders` request (weight 20) per DEX traded, together listing every
-    ///   open order, then one `orderStatus` request (weight 2) for each held order the listing no
-    ///   longer shows, 8 at a time. Both count against Hyperliquid's REST limit of 1,200 a minute
+    /// - **Cost.** One `frontendOpenOrders` request (weight 20) per DEX traded, together listing
+    ///   every open order, then one `orderStatus` request (weight 2) for each held order the
+    ///   listing no longer shows, 8 at a time. Both count against Hyperliquid's REST limit of 1,200 a minute
     ///   per IP address. The cost is per stream: a perpetuals and a spot stream on one wallet each
     ///   make their own.
     /// - **Failures.** Each order's lookup is settled as it ends. An instrument whose listing or
@@ -662,7 +746,18 @@ impl ExecutionClient for HyperliquidClient {
             move |instruments| {
                 perp_listed_cids(list_client.clone(), list_dexes.clone(), user, instruments)
             },
-            move |key| perp_order_lookup(lookup_client.clone(), lookup_dexes.clone(), user, key),
+            {
+                let carried = self.carried.clone();
+                move |key| {
+                    perp_order_lookup(
+                        lookup_client.clone(),
+                        lookup_dexes.clone(),
+                        carried.clone(),
+                        user,
+                        key,
+                    )
+                }
+            },
         );
 
         // Spawn task to process fills
@@ -797,6 +892,7 @@ impl ExecutionClient for HyperliquidClient {
         let orders_cancel = cancel_token.clone();
         let orders_terminated = terminated;
         let orders_known = self.known_live.clone();
+        let orders_carried = self.carried.clone();
         let orders_dexes = self.dexes.clone();
         tokio::spawn(async move {
             let _ws_client = ws_client;
@@ -832,16 +928,20 @@ impl ExecutionClient for HyperliquidClient {
                         };
                         match msg {
                             Message::OrderUpdates(updates) => {
-                                for update in updates.data {
-                                    unknown_coins.warn_once(&update.order.coin);
-                                    unconfigured.warn_once(&orders_dexes, &update.order.coin);
-                                    if let Some(event) =
-                                        order_update_to_account_event(&update, &orders_dexes)
-                                        && !send_observed(&orders_known, &orders_event_tx, event)
-                                    {
-                                        debug!("Orders event channel closed");
-                                        return;
-                                    }
+                                let sent = common::order_updates_to_account_events(
+                                    &updates.data,
+                                    ExchangeId::HyperliquidPerp,
+                                    &orders_carried,
+                                    |update| {
+                                        unknown_coins.warn_once(&update.order.coin);
+                                        unconfigured.warn_once(&orders_dexes, &update.order.coin);
+                                        orders_dexes.instrument(&update.order.coin)
+                                    },
+                                    |event| send_observed(&orders_known, &orders_event_tx, event),
+                                );
+                                if !sent {
+                                    debug!("Orders event channel closed");
+                                    return;
                                 }
                             }
                             Message::NoData => {
@@ -1016,9 +1116,7 @@ impl ExecutionClient for HyperliquidClient {
         &self,
         request: OrderRequestOpen<ExchangeId, &InstrumentNameExchange>,
     ) -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
-        use hyperliquid_rust_sdk::{
-            ClientOrderRequest, ExchangeDataStatus, ExchangeResponseStatus,
-        };
+        use hyperliquid_rust_sdk::ClientOrderRequest;
 
         let make_inactive =
             |error: UnindexedOrderError| -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
@@ -1042,7 +1140,6 @@ impl ExecutionClient for HyperliquidClient {
                 msg,
             )))
         };
-        let make_unsupported = |msg: String| make_inactive(OrderError::UnsupportedOrderType(msg));
 
         // Hyperliquid has no order flag for borrowing, and under portfolio margin an order borrows
         // implicitly when it falls short, so the client cannot promise either way: no effect,
@@ -1056,38 +1153,20 @@ impl ExecutionClient for HyperliquidClient {
             ))
         };
 
-        let coin = match self.dexes.coin(request.key.instrument) {
-            Ok(coin) => coin.to_owned(),
+        // What Hyperliquid takes, kind and time in force, is decided in one place for both
+        // clients; see the module docs.
+        let wire_kind = match classify_order(request.state.kind, request.state.time_in_force) {
+            Ok(wire_kind) => wire_kind,
+            Err(refused) => {
+                return make_inactive(refused.into_order_error(request.state.time_in_force));
+            }
+        };
+
+        let (coin, sz_decimals) = match self.dexes.listed(request.key.instrument) {
+            Ok((coin, sz_decimals)) => (coin.to_owned(), sz_decimals),
             Err(reason) => return make_invalid_instrument(reason),
         };
         let is_buy = request.state.side == Side::Buy;
-
-        match request.state.kind {
-            OrderKind::Market => {
-                return make_unsupported(
-                    "Hyperliquid does not support market orders; use Limit with IOC time-in-force"
-                        .to_string(),
-                );
-            }
-            OrderKind::TrailingStop { .. }
-            | OrderKind::TrailingStopLimit { .. }
-            | OrderKind::TrailingStopFixedLimit { .. } => {
-                return make_unsupported(
-                    "Hyperliquid does not support trailing stop orders".to_string(),
-                );
-            }
-            OrderKind::ConditionalUnresolved { .. } => {
-                return make_unsupported(
-                    "an unresolved order kind is only read back from a venue, never placed"
-                        .to_string(),
-                );
-            }
-            OrderKind::Limit
-            | OrderKind::Stop { .. }
-            | OrderKind::StopLimit { .. }
-            | OrderKind::TakeProfit { .. }
-            | OrderKind::TakeProfitLimit { .. } => {}
-        }
 
         // The venue reports every order under its cloid, so an order placed without one could
         // not be matched to the id the caller tracks it by. See the module docs.
@@ -1095,18 +1174,9 @@ impl ExecutionClient for HyperliquidClient {
             return make_rejected(CLOID_REQUIRED.to_string());
         };
 
-        let tif = map_tif(&request.state.time_in_force).to_string();
-
-        let Some(precision) = self.order_precision(request.key.instrument) else {
-            return make_invalid_instrument(format!(
-                "{coin} was not listed when the client connected; reconnect to trade a perpetual \
-                 listed since"
-            ));
-        };
         let wire = match wire_order(
-            &precision,
-            request.state.kind,
-            tif,
+            &OrderPrecision::perp(sz_decimals),
+            wire_kind,
             request.state.price,
             request.state.quantity,
         ) {
@@ -1120,21 +1190,7 @@ impl ExecutionClient for HyperliquidClient {
                         .to_string(),
                 );
             }
-            Err(WireOrderError::UnsupportedKind) => {
-                return make_unsupported(format!(
-                    "Hyperliquid does not support {} orders",
-                    request.state.kind
-                ));
-            }
         };
-
-        // Logged only for an order about to be sent.
-        if matches!(request.state.time_in_force, TimeInForce::FillOrKill) {
-            warn!(
-                instrument = %request.key.instrument,
-                "FillOrKill not supported by Hyperliquid, using ImmediateOrCancel (may result in partial fills)"
-            );
-        }
 
         let order_request = ClientOrderRequest {
             asset: coin,
@@ -1167,65 +1223,13 @@ impl ExecutionClient for HyperliquidClient {
             }
         };
 
-        // Parse response
-        let state = match response {
-            ExchangeResponseStatus::Ok(exchange_resp) => {
-                // Check status from response data
-                let status = exchange_resp
-                    .data
-                    .and_then(|d| d.statuses.into_iter().next());
-
-                match status {
-                    Some(ExchangeDataStatus::Resting(resting)) => {
-                        debug!(oid = resting.oid, "Order resting");
-                        OrderState::active(Open {
-                            id: VenueOrderId::Assigned(OrderId(format_smolstr!("{}", resting.oid))),
-                            time_exchange: Utc::now(),
-                            filled_quantity: Decimal::ZERO,
-                        })
-                    }
-                    Some(ExchangeDataStatus::Filled(filled)) => {
-                        debug!(oid = filled.oid, avg_px = %filled.avg_px, "Order filled");
-                        // Hyperliquid provides avg_px for filled orders
-                        let avg_price = parse_decimal(&filled.avg_px, "avg_px");
-                        OrderState::fully_filled(Filled::new(
-                            OrderId(format_smolstr!("{}", filled.oid)),
-                            Utc::now(),
-                            parse_decimal(&filled.total_sz, "total_sz")
-                                .unwrap_or(request.state.quantity),
-                            avg_price,
-                        ))
-                    }
-                    Some(ExchangeDataStatus::Error(msg)) => {
-                        warn!(%msg, "Order rejected by exchange");
-                        OrderState::inactive(OrderError::Rejected(order_rejection(msg)))
-                    }
-                    Some(
-                        ExchangeDataStatus::WaitingForFill | ExchangeDataStatus::WaitingForTrigger,
-                    ) => {
-                        // The venue answered without an oid, so the order's only handle is the
-                        // cloid it was placed with. A standalone trigger order is answered
-                        // `resting` with an oid; these statuses belong to grouped orders.
-                        debug!(cid = %request.key.cid, "Order waiting under its cloid");
-                        OrderState::active(Open {
-                            id: VenueOrderId::ClientAssigned,
-                            time_exchange: Utc::now(),
-                            filled_quantity: Decimal::ZERO,
-                        })
-                    }
-                    Some(ExchangeDataStatus::Success) | None => {
-                        // The venue took the request without saying what became of the order,
-                        // so it may be live: the outcome is unknown, not a refusal.
-                        warn!(cid = %request.key.cid, "Order answered without its status; outcome unknown");
-                        OrderState::inactive(order_outcome_unanswered())
-                    }
-                }
-            }
-            ExchangeResponseStatus::Err(msg) => {
-                warn!(%msg, "Order rejected");
-                OrderState::inactive(OrderError::Rejected(order_rejection(msg)))
-            }
-        };
+        let state = placement_state(
+            response,
+            wire_kind,
+            request.state.quantity,
+            &request.key.cid,
+            ExchangeId::HyperliquidPerp,
+        );
         let order = Order {
             key: OrderKey {
                 exchange: ExchangeId::HyperliquidPerp,
@@ -1249,19 +1253,30 @@ impl ExecutionClient for HyperliquidClient {
     /// The collateral balances, read as [`account_snapshot`](ExecutionClient::account_snapshot)
     /// reads them: `userAbstraction` (weight 20), then either `spotClearinghouseState` or each
     /// DEX's `clearinghouseState` (weight 2 each).
+    ///
+    /// Only the balances of `assets` are returned, all when it is empty. The names depend on the
+    /// account mode: a per-DEX account names the default DEX's balance by its collateral (`USDC`)
+    /// and a HIP-3 DEX's as `{dex}:{collateral}` (`xyz:USDC`), so `USDC` asks for the default
+    /// DEX's alone; a unified or portfolio-margin account names each collateral token bare
+    /// (`USDC`, `USDH`), shared by every DEX margined in it, and has no `{dex}:` names.
     async fn fetch_balances(
         &self,
-        _assets: &[AssetNameExchange],
+        assets: &[AssetNameExchange],
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
-        perp_account::fetch_balances(&self.info_client, self.wallet_h160(), &self.dexes).await
+        let mut balances =
+            perp_account::fetch_balances(&self.info_client, self.wallet_h160(), &self.dexes)
+                .await?;
+        balances.retain(|balance| is_requested(assets, &balance.asset));
+        Ok(balances)
     }
 
-    /// Every open order on each DEX traded, with one `openOrders` (weight 20) per DEX.
+    /// Every open order on each DEX traded, with one `frontendOpenOrders` (weight 20) per DEX.
     ///
     /// # Errors
     ///
     /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for an instrument
-    /// in `instruments` that names no perpetual this client trades.
+    /// in `instruments` that names no perpetual this client trades, as for
+    /// [`account_snapshot`](HyperliquidClient#method.account_snapshot).
     async fn fetch_open_orders(
         &self,
         instruments: &[InstrumentNameExchange],
@@ -1282,7 +1297,9 @@ impl ExecutionClient for HyperliquidClient {
                 if !instrument_filter.matches(&instrument) {
                     return None;
                 }
-                open_order_to_order(order, ExchangeId::HyperliquidPerp, instrument)
+                let mut open = open_order_to_order(order, ExchangeId::HyperliquidPerp, instrument)?;
+                carry_into_open(&mut open, self.carried.get(order.oid));
+                Some(open)
             })
             .collect();
         remember_open(&self.known_live, &orders);
@@ -1298,7 +1315,8 @@ impl ExecutionClient for HyperliquidClient {
     /// # Errors
     ///
     /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for an instrument
-    /// in `instruments` that names no perpetual this client trades.
+    /// in `instruments` that names no perpetual this client trades, as for
+    /// [`account_snapshot`](HyperliquidClient#method.account_snapshot).
     async fn fetch_trades(
         &self,
         start: DateTime<Utc>,
@@ -1393,7 +1411,13 @@ impl OrderStatusClient for HyperliquidClient {
     ) -> Result<Vec<UnindexedInactiveOrder>, UnindexedClientError> {
         let address = self.wallet_h160();
         fetch_ended_by_key(orders, |key| {
-            perp_order_lookup(self.info_client.clone(), self.dexes.clone(), address, key)
+            perp_order_lookup(
+                self.info_client.clone(),
+                self.dexes.clone(),
+                self.carried.clone(),
+                address,
+                key,
+            )
         })
         .await
     }
@@ -1411,6 +1435,7 @@ impl OrderStatusClient for HyperliquidClient {
         perp_order_status(
             self.info_client.clone(),
             self.dexes.clone(),
+            self.carried.clone(),
             self.wallet_h160(),
             key.clone(),
         )
@@ -1423,11 +1448,12 @@ impl OrderStatusClient for HyperliquidClient {
 async fn perp_order_lookup(
     info_client: Arc<InfoClient>,
     dexes: Arc<PerpDexes>,
+    carried: CarriedFills,
     address: ethers::types::H160,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     Ok(lookup_of(
-        perp_order_status(info_client, dexes, address, key).await?,
+        perp_order_status(info_client, dexes, carried, address, key).await?,
     ))
 }
 
@@ -1436,17 +1462,18 @@ async fn perp_order_lookup(
 async fn perp_order_status(
     info_client: Arc<InfoClient>,
     dexes: Arc<PerpDexes>,
+    carried: CarriedFills,
     address: ethers::types::H160,
     key: UnindexedOrderKey,
 ) -> Result<Option<VenueOrderStatus>, UnindexedClientError> {
     let Some(record) = fetch_order_record(&info_client, address, &key.cid).await? else {
         return Ok(Some(VenueOrderStatus::Unknown));
     };
-    let instrument = dexes.instrument(&record.order.coin);
-    Ok(status_from_record(key, &record, instrument))
+    let instrument = dexes.instrument(&record.update.order.coin);
+    Ok(status_from_record(key, &record, instrument, &carried))
 }
 
-/// The client order ids `openOrders` (weight 20 per DEX traded) lists on the perpetuals
+/// The client order ids `frontendOpenOrders` (weight 20 per DEX traded) lists on the perpetuals
 /// `instruments`, for a reconnect's check of the orders held as live.
 async fn perp_listed_cids(
     info_client: Arc<InfoClient>,
@@ -1552,7 +1579,8 @@ fn fill_to_account_event(
 }
 
 /// Convert SDK OrderUpdate to AccountEvent::OrderSnapshot, `None` if its coin names no
-/// perpetual this client trades.
+/// perpetual this client trades. For tests: the stream converts whole messages.
+#[cfg(test)]
 fn order_update_to_account_event(
     update: &hyperliquid_rust_sdk::OrderUpdate,
     dexes: &PerpDexes,
@@ -1570,6 +1598,7 @@ fn order_update_to_account_event(
 mod tests {
     use super::*;
     use crate::client::dedup::{dedup_key_from_event, is_duplicate};
+    use crate::order::{OrderKind, TimeInForce};
     use rust_decimal_macros::dec;
     use rustrade_integration::collection::snapshot::Snapshot;
     use std::collections::HashMap;
@@ -1684,16 +1713,42 @@ mod tests {
         async fn a_perp_lookup_reads_how_the_order_ended() {
             let (_server, client) = serve(order_status("BTC")).await;
 
-            let lookup =
-                perp_order_lookup(client, Arc::default(), ethers::types::H160::zero(), key())
-                    .await
-                    .unwrap();
+            let lookup = perp_order_lookup(
+                client,
+                Arc::default(),
+                CarriedFills::default(),
+                ethers::types::H160::zero(),
+                key(),
+            )
+            .await
+            .unwrap();
 
             let OrderLookup::Ended(order) = lookup else {
                 panic!("expected an ended order, got {lookup:?}");
             };
             assert_eq!(order.key, key());
             assert!(matches!(order.state, InactiveOrderState::Cancelled(_)));
+        }
+
+        /// Ended orders are read with `orderStatus`, with what a replacement carries added.
+        #[tokio::test]
+        async fn perp_ended_orders_are_looked_up_with_their_carried_fill() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/info"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(order_status("BTC")))
+                .mount(&server)
+                .await;
+            let client = client_against(&server, HashMap::new()).await;
+            client.carried.carry(42, dec!(0.5));
+
+            let ended = client.fetch_ended_orders(&[key()]).await.unwrap();
+
+            let [order] = ended.as_slice() else {
+                panic!("expected one ended order, got {ended:?}");
+            };
+            assert_eq!(order.key, key());
+            assert_eq!(order.quantity, dec!(0.51));
         }
 
         /// One `orderStatus` answers a lookup, live, ended or unknown, without listing the open
@@ -1738,10 +1793,15 @@ mod tests {
         async fn a_perp_lookup_of_a_spot_order_is_unknown() {
             let (_server, client) = serve(order_status("@107")).await;
 
-            let lookup =
-                perp_order_lookup(client, Arc::default(), ethers::types::H160::zero(), key())
-                    .await
-                    .unwrap();
+            let lookup = perp_order_lookup(
+                client,
+                Arc::default(),
+                CarriedFills::default(),
+                ethers::types::H160::zero(),
+                key(),
+            )
+            .await
+            .unwrap();
 
             assert!(matches!(lookup, OrderLookup::Unknown));
         }
@@ -1771,6 +1831,43 @@ mod tests {
         }
     }
 
+    /// A balance read returns only the collateral asked for, in any spelling. A per-DEX account
+    /// names the default DEX's `USDC` and a HIP-3 DEX's `{dex}:{collateral}`; a unified account
+    /// names each collateral token bare.
+    #[tokio::test]
+    async fn balances_are_filtered_by_asset_ignoring_case() {
+        let names = |balances: Vec<AssetBalance<AssetNameExchange>>| {
+            let mut names = balances
+                .into_iter()
+                .map(|balance| balance.asset.name().to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let usdc = AssetNameExchange::new("usdc");
+
+        let server = perp_account::tests::balance_server_answering_after(
+            "default",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let client = client_against(&server, HashMap::new()).await;
+        let requested = [usdc.clone(), AssetNameExchange::new("XYZ:usdc")];
+        let balances = client.fetch_balances(&requested).await.unwrap();
+        assert_eq!(names(balances), ["USDC", "xyz:USDC"]);
+        let balances = client.fetch_balances(&[]).await.unwrap();
+        assert_eq!(names(balances), ["USDC", "flx:USDH", "xyz:USDC"]);
+
+        let server = perp_account::tests::balance_server_answering_after(
+            "unifiedAccount",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let client = client_against(&server, HashMap::new()).await;
+        let balances = client.fetch_balances(&[usdc]).await.unwrap();
+        assert_eq!(names(balances), ["USDC"]);
+    }
+
     /// A client trading `xyz` and `flx` against `server`, built without the network, that places
     /// and cancels on the assets in `coin_to_asset`. The default DEX lists `BTC`, with
     /// `szDecimals` 5 as on mainnet.
@@ -1792,6 +1889,7 @@ mod tests {
             exchange_client: Arc::new(exchange_client_against(server.uri(), coin_to_asset).await),
             dexes: Arc::new(dexes),
             known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidPerp),
+            carried: CarriedFills::default(),
         }
     }
 
@@ -1816,6 +1914,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An account snapshot reports the balances of the assets asked for, matched ignoring ASCII
+    /// case, and every balance for an empty list, as `fetch_balances` does.
+    #[tokio::test]
+    async fn account_snapshot_balances_are_filtered_by_asset_ignoring_case() {
+        let server = perp_account::tests::balance_server_answering_after(
+            "unifiedAccount",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let client = client_against(&server, HashMap::new()).await;
+        let assets = |names: &[&str]| -> Vec<AssetNameExchange> {
+            names
+                .iter()
+                .map(|name| AssetNameExchange::new(*name))
+                .collect()
+        };
+
+        let names = |balances: &[AssetBalance<AssetNameExchange>]| -> Vec<String> {
+            balances
+                .iter()
+                .map(|b| b.asset.name().to_string())
+                .collect()
+        };
+        let all = client.account_snapshot(&[], &[]).await.unwrap().balances;
+        assert!(names(&all).len() > 1 && names(&all).contains(&"USDC".to_owned()));
+
+        for (requested, expected) in [(vec!["usdc"], vec!["USDC"]), (vec!["eth"], vec![])] {
+            let requested = assets(&requested);
+            let snapshot = client.account_snapshot(&requested, &[]).await.unwrap();
+            let fetched = client.fetch_balances(&requested).await.unwrap();
+            assert_eq!(names(&snapshot.balances), expected, "{requested:?}");
+            // The two reads agree on which balances they report.
+            assert_eq!(names(&fetched), expected, "{requested:?}");
+        }
+        assert_eq!(
+            names(&client.fetch_balances(&[]).await.unwrap()),
+            names(&all)
+        );
     }
 
     mod open_order {
@@ -1904,13 +2042,11 @@ mod tests {
                 assert!(order.state.is_outcome_unknown(), "{case}");
             }
 
-            // Nothing listening: the send itself fails. A port bound and released, since a
-            // dropped mock server goes back to wiremock's pool still listening.
+            // Nothing listening: the send itself fails. Not a dropped mock server, which goes back
+            // to wiremock's pool still listening.
             let server = MockServer::start().await;
             let mut client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|listener| listener.local_addr())
-                .unwrap();
+            let (_refusing, closed) = crate::client::test_refusing::refusing_addr();
             client.exchange_client = Arc::new(
                 super::super::common::info_tests::exchange_client_against(
                     format!("http://{closed}"),
@@ -2014,6 +2150,18 @@ mod tests {
             price: Option<Decimal>,
             quantity: Decimal,
         ) -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
+            let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+            place_with(client, instrument, kind, gtc, price, quantity).await
+        }
+
+        async fn place_with(
+            client: &HyperliquidClient,
+            instrument: &InstrumentNameExchange,
+            kind: OrderKind,
+            time_in_force: TimeInForce,
+            price: Option<Decimal>,
+            quantity: Decimal,
+        ) -> Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState> {
             client
                 .open_order(OrderEvent {
                     key: OrderKey {
@@ -2022,13 +2170,7 @@ mod tests {
                         strategy: StrategyId::new("strategy"),
                         cid: ClientOrderId::uuid(),
                     },
-                    state: RequestOpen::new(
-                        Side::Buy,
-                        price,
-                        quantity,
-                        kind,
-                        TimeInForce::GoodUntilCancelled { post_only: false },
-                    ),
+                    state: RequestOpen::new(Side::Buy, price, quantity, kind, time_in_force),
                 })
                 .await
         }
@@ -2167,6 +2309,182 @@ mod tests {
                 (&sent[0]["p"], &sent[0]["s"]),
                 (&serde_json::json!("123456"), &serde_json::json!("0.00123"))
             );
+        }
+
+        /// An order whose time in force Hyperliquid cannot honour for its kind is refused unsent,
+        /// as is a kind it never takes, rather than sent with its time in force changed or
+        /// dropped.
+        #[tokio::test]
+        async fn an_order_hyperliquid_cannot_honour_is_refused_unsent() {
+            let server = resting_server().await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let btc = InstrumentNameExchange::from("BTC-USDC-PERP");
+            let trigger_price = dec!(60000);
+
+            for (kind, tif) in [
+                (OrderKind::Limit, TimeInForce::FillOrKill),
+                (OrderKind::Limit, TimeInForce::GoodUntilEndOfDay),
+                (OrderKind::Limit, TimeInForce::Unreported),
+                (
+                    OrderKind::Stop { trigger_price },
+                    TimeInForce::GoodUntilCancelled { post_only: true },
+                ),
+                (
+                    OrderKind::StopLimit { trigger_price },
+                    TimeInForce::ImmediateOrCancel,
+                ),
+                (
+                    OrderKind::TakeProfitLimit { trigger_price },
+                    TimeInForce::AtClose,
+                ),
+            ] {
+                let order =
+                    place_with(&client, &btc, kind, tif, Some(dec!(60000)), dec!(0.001)).await;
+                assert!(
+                    matches!(
+                        order.state,
+                        OrderState::Inactive(InactiveOrderState::OpenFailed(
+                            OrderError::UnsupportedTimeInForce { time_in_force, .. }
+                        )) if time_in_force == tif
+                    ),
+                    "{kind} {tif:?}: {:?}",
+                    order.state
+                );
+            }
+            let market = place_with(
+                &client,
+                &btc,
+                OrderKind::Market,
+                TimeInForce::ImmediateOrCancel,
+                None,
+                dec!(0.001),
+            )
+            .await;
+            assert!(
+                matches!(
+                    market.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(
+                        OrderError::UnsupportedOrderType(_)
+                    ))
+                ),
+                "{:?}",
+                market.state
+            );
+            assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
+        /// Hyperliquid answers a placement that filled in part `filled`, with the part that
+        /// filled. A `Gtc` order rests the rest, so it is open with that part filled; an `Ioc`
+        /// order cancelled the rest. Only an order of the size that filled is fully filled.
+        #[tokio::test]
+        async fn a_perp_placement_filled_in_part_is_open_or_cancelled_by_its_time_in_force() {
+            let server = server_responding(serde_json::json!({
+                "status": "ok",
+                "response": {"type": "order", "data": {"statuses": [
+                    {"filled": {"totalSz": "0.0004", "avgPx": "60000.0", "oid": 88}}
+                ]}},
+            }))
+            .await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let btc = InstrumentNameExchange::from("BTC-USDC-PERP");
+            let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+            let place = |tif, quantity| {
+                place_with(
+                    &client,
+                    &btc,
+                    OrderKind::Limit,
+                    tif,
+                    Some(dec!(60000)),
+                    quantity,
+                )
+            };
+
+            let rested = place(gtc, dec!(0.001)).await;
+            assert!(
+                matches!(
+                    &rested.state,
+                    OrderState::Active(crate::order::state::ActiveOrderState::Open(open))
+                        if open.filled_quantity == dec!(0.0004)
+                ),
+                "{:?}",
+                rested.state
+            );
+
+            let cancelled = place(TimeInForce::ImmediateOrCancel, dec!(0.001)).await;
+            assert!(
+                matches!(
+                    &cancelled.state,
+                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                        if cancelled.filled_quantity == Some(dec!(0.0004))
+                ),
+                "{:?}",
+                cancelled.state
+            );
+
+            let filled = place(gtc, dec!(0.0004)).await;
+            assert!(
+                matches!(
+                    filled.state,
+                    OrderState::Inactive(InactiveOrderState::FullyFilled(_))
+                ),
+                "{:?}",
+                filled.state
+            );
+        }
+
+        /// A limit order goes out with Hyperliquid's spelling of its time in force, and a trigger
+        /// order with none.
+        #[tokio::test]
+        async fn a_time_in_force_hyperliquid_honours_is_sent_in_its_spelling() {
+            let server = resting_server().await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let btc = InstrumentNameExchange::from("BTC-USDC-PERP");
+            let cases = [
+                (
+                    OrderKind::Limit,
+                    TimeInForce::GoodUntilCancelled { post_only: true },
+                    serde_json::json!({"limit": {"tif": "Alo"}}),
+                ),
+                (
+                    OrderKind::Limit,
+                    TimeInForce::ImmediateOrCancel,
+                    serde_json::json!({"limit": {"tif": "Ioc"}}),
+                ),
+                (
+                    OrderKind::Stop {
+                        trigger_price: dec!(55000),
+                    },
+                    TimeInForce::ImmediateOrCancel,
+                    serde_json::json!({
+                        "trigger": {"isMarket": true, "triggerPx": "55000", "tpsl": "sl"}
+                    }),
+                ),
+                (
+                    OrderKind::TakeProfitLimit {
+                        trigger_price: dec!(65000),
+                    },
+                    TimeInForce::GoodUntilCancelled { post_only: false },
+                    serde_json::json!({
+                        "trigger": {"isMarket": false, "triggerPx": "65000", "tpsl": "tp"}
+                    }),
+                ),
+            ];
+            for (kind, tif, _) in &cases {
+                let order =
+                    place_with(&client, &btc, *kind, *tif, Some(dec!(60000)), dec!(0.001)).await;
+                assert!(
+                    matches!(order.state, OrderState::Active(_)),
+                    "{kind} {tif:?}: {:?}",
+                    order.state
+                );
+            }
+            let sent: Vec<_> = sent_orders(&server)
+                .await
+                .into_iter()
+                .map(|order| order["t"].clone())
+                .collect();
+            let expected: Vec<_> = cases.into_iter().map(|(_, _, wire)| wire).collect();
+            assert_eq!(sent, expected);
         }
 
         #[tokio::test]
@@ -2349,6 +2667,10 @@ mod tests {
             "HYPE-USDC-SPOT",
         ];
 
+        /// Names a perpetual the client trades, but one no DEX listed when it connected, or
+        /// spelled differently from Hyperliquid's listing (`BTC`, `xyz:TSLA`).
+        const UNLISTED: [&str; 3] = ["FOOBAR-USDC-PERP", "btc-USDC-PERP", "xyz:tsla-USDC-PERP"];
+
         fn is_invalid(
             error: &ApiError<AssetNameExchange, InstrumentNameExchange>,
             name: &str,
@@ -2359,7 +2681,7 @@ mod tests {
         #[tokio::test]
         async fn an_order_on_a_name_the_client_does_not_trade_is_refused_unsent() {
             let (_server, client) = offline_client().await;
-            for name in REFUSED {
+            for name in REFUSED.into_iter().chain(UNLISTED) {
                 let instrument = InstrumentNameExchange::from(name);
                 let order = client
                     .open_order(OrderEvent {
@@ -2413,10 +2735,39 @@ mod tests {
             }
         }
 
+        /// The SDK addresses a cancel by the coin's asset id, read at connect from the same
+        /// listings, so it refuses an unlisted or misspelled coin before sending.
+        #[tokio::test]
+        async fn a_cancel_on_an_unlisted_coin_is_refused_unsent() {
+            let (server, client) = offline_client().await;
+            for name in UNLISTED {
+                let instrument = InstrumentNameExchange::from(name);
+                let response = client
+                    .cancel_order(OrderEvent {
+                        key: OrderKey {
+                            exchange: ExchangeId::HyperliquidPerp,
+                            instrument: &instrument,
+                            strategy: StrategyId::new("strategy"),
+                            cid: ClientOrderId::uuid(),
+                        },
+                        state: RequestCancel {
+                            id: Some(VenueOrderId::Assigned(OrderId::new("1"))),
+                        },
+                    })
+                    .await;
+                let Err(UnindexedOrderError::Rejected(error)) = &response.state else {
+                    panic!("{name}: expected a rejection, got {:?}", response.state);
+                };
+                assert!(is_invalid(error, name), "{name}: {error:?}");
+            }
+            let sent = server.received_requests().await.unwrap_or_default();
+            assert!(sent.is_empty(), "nothing sent: {sent:?}");
+        }
+
         #[tokio::test]
         async fn a_read_filtered_to_a_name_the_client_does_not_trade_fails_unsent() {
             let (_server, client) = offline_client().await;
-            for name in REFUSED {
+            for name in REFUSED.into_iter().chain(UNLISTED) {
                 let instruments = [InstrumentNameExchange::from(name)];
                 let snapshot = client.account_snapshot(&[], &instruments).await;
                 let open = client.fetch_open_orders(&instruments).await;
@@ -2734,12 +3085,12 @@ mod tests {
         assert_eq!(event.exchange, ExchangeId::HyperliquidPerp);
         match event.kind {
             AccountEventKind::OrderSnapshot(Snapshot(order)) => {
-                assert_eq!(order.key.instrument.as_ref(), "BTC-USDC-PERP");
-                assert_eq!(order.side, Side::Buy);
-                assert_eq!(order.price, Some(dec!(64000)));
-                assert_eq!(order.quantity, dec!(0.5));
+                assert_eq!(order.order.key.instrument.as_ref(), "BTC-USDC-PERP");
+                assert_eq!(order.order.side, Side::Buy);
+                assert_eq!(order.order.price, Some(dec!(64000)));
+                assert_eq!(order.order.quantity, dec!(0.5));
                 assert!(matches!(
-                    order.state,
+                    order.order.state,
                     crate::order::state::OrderState::Active(_)
                 ));
             }
@@ -2769,9 +3120,9 @@ mod tests {
 
         match event.kind {
             AccountEventKind::OrderSnapshot(Snapshot(order)) => {
-                assert_eq!(order.side, Side::Sell);
+                assert_eq!(order.order.side, Side::Sell);
                 assert!(matches!(
-                    order.state,
+                    order.order.state,
                     crate::order::state::OrderState::Inactive(
                         crate::order::state::InactiveOrderState::FullyFilled(_)
                     )
@@ -2803,9 +3154,9 @@ mod tests {
 
         match event.kind {
             AccountEventKind::OrderSnapshot(Snapshot(order)) => {
-                assert_eq!(order.key.instrument.as_ref(), "SOL-USDC-PERP");
+                assert_eq!(order.order.key.instrument.as_ref(), "SOL-USDC-PERP");
                 assert!(matches!(
-                    order.state,
+                    order.order.state,
                     crate::order::state::OrderState::Inactive(
                         crate::order::state::InactiveOrderState::Cancelled(_)
                     )

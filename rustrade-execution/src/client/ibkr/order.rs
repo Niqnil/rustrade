@@ -1,7 +1,10 @@
-use crate::order::{
-    Order as RustradeOrder, OrderKind, TimeInForce, TrailingOffsetType,
-    id::{ClientOrderId, StrategyId},
-    state::UnindexedOrderState,
+use crate::{
+    error::{ApiError, OrderError, UnindexedOrderError},
+    order::{
+        Order as RustradeOrder, OrderKind, TimeInForce, TrailingOffsetType,
+        id::{ClientOrderId, StrategyId},
+        state::UnindexedOrderState,
+    },
 };
 use fnv::{FnvHashMap, FnvHashSet};
 use ibapi::orders::{
@@ -84,18 +87,22 @@ pub struct BracketOrderResult {
 ///
 /// # Invariant
 ///
-/// This data is immutable after order placement, because this client never modifies an order it
-/// placed: the [`ExecutionClient`](crate::client::ExecutionClient) trait has no modify operation,
-/// so a change is a cancel and a new order (new order ID, new entry). IB itself does allow an open
-/// order's price, size and time in force to be modified in place, under the same order ID.
+/// The terms start as the order was placed with, or as a listing showed an adopted order. IB
+/// allows an open order's price, size and time in force to be modified in place, under the same
+/// order ID, and re-sends the order's terms on the order-update stream when it is: the account
+/// stream then restates them here (see
+/// [`ExecutionClient::account_stream`](crate::client::ExecutionClient::account_stream)).
 ///
 /// # Known limitation
 ///
-/// An order modified outside this client, such as by hand in TWS, keeps its placement context
-/// here. Its statuses, and the open- and ended-order listings that find it tracked, then report the
-/// price, quantity and time in force it was placed with, not the modified ones. A cancellation is
-/// also told apart from an expiry by the placement time in force, and a filled order whose filled
-/// quantity cannot be read is taken as filled for the placement quantity.
+/// Terms are restated only while the account stream runs. An order modified when it does not,
+/// such as by hand while the gateway was logged out, keeps the terms held here until IB re-sends
+/// them: on the stream once it runs again, as when recovery lists the open orders after a
+/// reconnect. Until then, the statuses and the ended-order listing report the terms held here,
+/// a cancellation is told apart from an expiry by the time in force held here, and a filled order
+/// whose filled quantity cannot be read is taken as filled for the quantity held here. The
+/// open-order listings report the terms IB lists, but for a trailing stop-limit's stop, which
+/// stays the one held here: IB lists the stop as it trails.
 #[derive(Debug, Clone)]
 pub struct OrderContext {
     pub instrument: InstrumentNameExchange,
@@ -107,9 +114,66 @@ pub struct OrderContext {
     pub time_in_force: TimeInForce,
 }
 
+impl OrderContext {
+    /// This context with the price, quantity, kind and time in force IB states for the order in
+    /// `order`, as [`order_shape_from_ib`] reads them back, with a good-till-date that names no
+    /// zone read in `session_zone`. The instrument and side are kept: IB modifies neither.
+    ///
+    /// A time in force that reads back as [`TimeInForce::Unreported`] replaces the one held, rather
+    /// than keeping it: IB states that the order no longer has it. So a cancellation of the order is
+    /// then read as a cancellation, not an expiry.
+    ///
+    /// A trailing stop-limit keeps the `stop_price` held, the stop at submission, and takes its
+    /// trail and limit offset from IB. IB moves the stop it lists as the market moves, and sends the
+    /// order again each time it does, so the stop IB states is the order's state, not a term
+    /// changed. A stop changed by hand cannot be told apart from one IB trailed, and is not read.
+    ///
+    /// # Errors
+    /// A description of what does not read back: what [`order_shape_from_ib`] refuses, or a total
+    /// quantity that is not a positive number. IB sends the side apart from the quantity, so a
+    /// quantity of zero or less is no order's.
+    pub(crate) fn with_terms_of(
+        &self,
+        order: &Order,
+        session_zone: Option<chrono_tz::Tz>,
+    ) -> Result<Self, String> {
+        let shape = order_shape_from_ib(order, session_zone)?;
+        let quantity = Decimal::try_from(order.total_quantity)
+            .map_err(|e| format!("total_quantity {}: {e}", order.total_quantity))?;
+        if quantity <= Decimal::ZERO {
+            return Err(format!("total_quantity {quantity} is not positive"));
+        }
+        let kind = match (shape.kind, &self.kind) {
+            (
+                OrderKind::TrailingStopLimit {
+                    offset,
+                    offset_type,
+                    limit_offset,
+                    ..
+                },
+                OrderKind::TrailingStopLimit { stop_price, .. },
+            ) => OrderKind::TrailingStopLimit {
+                offset,
+                offset_type,
+                stop_price: *stop_price,
+                limit_offset,
+            },
+            (kind, _) => kind,
+        };
+        Ok(Self {
+            instrument: self.instrument.clone(),
+            side: self.side,
+            price: shape.price,
+            quantity,
+            kind,
+            time_in_force: shape.time_in_force,
+        })
+    }
+}
+
 /// Bidirectional mapping between rustrade ClientOrderId and IB order IDs.
 ///
-/// IB uses `i32` order IDs from a sequence. Barter uses `ClientOrderId` (SmolStr).
+/// IB uses `i32` order IDs from a sequence. rustrade uses `ClientOrderId` (SmolStr).
 /// This map maintains the bidirectional relationship and stores order context
 /// for reconstructing full `Order` structs from `OrderStatus` callbacks.
 ///
@@ -326,6 +390,23 @@ impl OrderIdMap {
             .map(|(cid, ctx, _)| (cid.clone(), ctx.clone()))
     }
 
+    /// Replace the context of IB order `ib_id` with `context`, the terms IB now states for it, if
+    /// `ib_id` is tracked under `client_id`, and return the context it replaced. `None`, changing
+    /// nothing, when `ib_id` is not tracked, or is tracked under another id.
+    ///
+    /// The registration time is kept, so a restated order is reaped by
+    /// [`clear_stale`](Self::clear_stale) as it would have been.
+    pub(crate) fn restate(
+        &self,
+        ib_id: i32,
+        client_id: &ClientOrderId,
+        context: OrderContext,
+    ) -> Option<OrderContext> {
+        let mut inner = self.inner.write();
+        let (tracked_id, held, _) = inner.ib_to_entry.get_mut(&ib_id)?;
+        (tracked_id == client_id).then(|| std::mem::replace(held, context))
+    }
+
     /// Whether `client_id` now names a live order other than `ib_id`: the id was freed when `ib_id`
     /// ended and has since been registered again.
     pub fn names_other_order(&self, client_id: &ClientOrderId, ib_id: i32) -> bool {
@@ -518,13 +599,16 @@ pub(crate) struct OrderShape {
 /// Read back the shape of an order IB lists, the inverse of [`build_ib_order`].
 ///
 /// For an order this client did not place, or no longer tracks, such as one placed before a
-/// restart. A tracked order's shape is the one it was placed with.
+/// restart, and for the terms IB states for a tracked order ([`OrderContext::with_terms_of`]).
+///
+/// A time in force this client never sends (IB's day-till-cancelled, auction or good-till-crossing),
+/// or a good-till-date whose time does not parse, reads as [`TimeInForce::Unreported`], with a
+/// warning: the order is still reported, without a guessed time in force. A good-till-date that
+/// names no zone is read in `session_zone`, the gateway's (see [`parse_gtd_datetime`]).
 ///
 /// # Errors
-/// A description of what does not map: an order type or time in force [`build_ib_order`] never
-/// sends, a price the type needs that IB did not list, or a good-till-date time that does not
-/// parse. A good-till-date that names no zone is read in `session_zone`, the gateway's (see
-/// [`parse_gtd_datetime`]).
+/// A description of what does not map: an order type [`build_ib_order`] never sends, or a price
+/// the type needs that IB did not list.
 pub(crate) fn order_shape_from_ib(
     order: &Order,
     session_zone: Option<chrono_tz::Tz>,
@@ -541,15 +625,27 @@ pub(crate) fn order_shape_from_ib(
         IbTimeInForce::ImmediateOrCancel => TimeInForce::ImmediateOrCancel,
         IbTimeInForce::FillOrKill => TimeInForce::FillOrKill,
         IbTimeInForce::OnOpen => TimeInForce::AtOpen,
-        IbTimeInForce::GoodTillDate => TimeInForce::GoodTillDate {
-            expiry: parse_gtd_datetime(&order.good_till_date, session_zone).ok_or_else(|| {
-                format!(
-                    "good-till-date time {:?} does not parse",
-                    order.good_till_date
-                )
-            })?,
-        },
-        other => return Err(format!("time in force {other:?}")),
+        IbTimeInForce::GoodTillDate => {
+            match parse_gtd_datetime(&order.good_till_date, session_zone) {
+                Some(expiry) => TimeInForce::GoodTillDate { expiry },
+                None => {
+                    tracing::warn!(
+                        order_id = order.order_id,
+                        good_till_date = %order.good_till_date,
+                        "IBKR good-till-date time does not parse, reporting the time in force as Unreported"
+                    );
+                    TimeInForce::Unreported
+                }
+            }
+        }
+        other => {
+            tracing::warn!(
+                order_id = order.order_id,
+                time_in_force = ?other,
+                "IBKR time in force this client does not map, reporting it as Unreported"
+            );
+            TimeInForce::Unreported
+        }
     };
 
     // A trailing order is by percentage when IB lists a percentage, else by an amount in
@@ -693,6 +789,8 @@ pub enum OrderMappingError {
     /// order TYPE (MOC/LOC), not just the TIF; callers must route through
     /// `build_ib_order` which handles the type promotion.
     AtCloseRequiresOrderTypeChange,
+    /// [`TimeInForce::Unreported`] is only read back from a venue, never sent.
+    UnreportedTimeInForce,
     /// `ibapi` rejected a bracket's prices: one is not finite, or the take profit or stop loss is
     /// on the wrong side of the entry (for a buy, the take profit must be above the entry and the
     /// stop loss below; a sell the reverse).
@@ -734,12 +832,51 @@ impl std::fmt::Display for OrderMappingError {
                 "AtClose TIF must be routed through build_ib_order, which promotes \
                  the order to MOC/LOC; time_in_force_to_ib cannot map it directly"
             ),
+            Self::UnreportedTimeInForce => write!(
+                f,
+                "an Unreported time in force is only read back from a venue, never sent"
+            ),
             Self::InvalidBracketPrices(e) => write!(f, "invalid bracket prices: {e}"),
             Self::InvalidClientOrderId(cid) => write!(
                 f,
                 "client order id {cid} is not an IB order reference: at most \
                  {MAX_ORDER_REF_LEN} ASCII characters"
             ),
+        }
+    }
+}
+
+impl OrderMappingError {
+    /// The error an order with `time_in_force` is refused with, unsent, for this mapping failure.
+    ///
+    /// - [`OrderError::UnsupportedTimeInForce`] for a time in force this client cannot send for
+    ///   the order: `post_only`, `AtClose` on a kind other than market or limit, or `Unreported`.
+    /// - [`OrderError::UnsupportedOrderType`] for an order kind IB has no order type for
+    ///   ([`UnsupportedOrderKind`](Self::UnsupportedOrderKind)), or a trailing offset type it
+    ///   cannot express ([`UnsupportedOffsetType`](Self::UnsupportedOffsetType)).
+    /// - [`OrderError::Rejected`] with this error's message for every other failure, which is
+    ///   about the request's values rather than its order type or time in force.
+    ///
+    /// Each carries this error's message as its reason.
+    pub fn into_order_error(self, time_in_force: TimeInForce) -> UnindexedOrderError {
+        match self {
+            Self::PostOnlyNotSupported
+            | Self::UnsupportedOrderKindForAtClose(_)
+            | Self::AtCloseRequiresOrderTypeChange
+            | Self::UnreportedTimeInForce => {
+                OrderError::unsupported_time_in_force(time_in_force, self.to_string())
+            }
+            Self::UnsupportedOffsetType(_) | Self::UnsupportedOrderKind(_) => {
+                OrderError::UnsupportedOrderType(self.to_string())
+            }
+            Self::InvalidPrice(_)
+            | Self::MissingLimitPrice(_)
+            | Self::UnexpectedLimitPrice(_)
+            | Self::NonPositiveStopPrice(_)
+            | Self::InvalidBracketPrices(_)
+            | Self::InvalidClientOrderId(_) => {
+                OrderError::Rejected(ApiError::OrderRejected(self.to_string()))
+            }
         }
     }
 }
@@ -791,6 +928,7 @@ pub fn time_in_force_to_ib(tif: &TimeInForce) -> Result<IbTimeInForce, OrderMapp
         // `build_ib_order` intercepts AtClose; surfacing Err here lets other
         // callers (e.g. the bracket-order path) reject gracefully.
         TimeInForce::AtClose => Err(OrderMappingError::AtCloseRequiresOrderTypeChange),
+        TimeInForce::Unreported => Err(OrderMappingError::UnreportedTimeInForce),
     }
 }
 
@@ -833,7 +971,8 @@ fn require_limit_price(
 /// - `TakeProfitLimit` → `Err(UnsupportedOrderKind)` (IBKR has no native TP; use bracket orders)
 /// - `TrailingStop` with an `activation_price`, and `TrailingStopFixedLimit` →
 ///   `Err(UnsupportedOrderKind)` (IBKR has neither)
-/// - `BasisPoints` offset type → Error (not supported by IBKR)
+/// - `BasisPoints` offset type → `Err(UnsupportedOffsetType)` (IBKR takes an amount or a
+///   percentage)
 ///
 /// # Price Requirements
 ///
@@ -847,8 +986,13 @@ fn require_limit_price(
 ///
 /// - `AtClose` + `Market` → IB "MOC" (Market-on-Close)
 /// - `AtClose` + `Limit` → IB "LOC" (Limit-on-Close)
-/// - `AtClose` + Stop/Trailing → Error (not supported by IBKR)
+/// - `AtClose` + Stop/Trailing → `Err(UnsupportedOrderKindForAtClose)`
 /// - `GoodTillDate` → Sets both TIF and `good_till_date` field
+/// - `post_only` → `Err(PostOnlyNotSupported)`
+///
+/// [`OrderMappingError::into_order_error`] turns both refusals into
+/// [`OrderError::UnsupportedTimeInForce`], and an unsupported kind or offset type into
+/// [`OrderError::UnsupportedOrderType`].
 pub fn build_ib_order(
     side: rustrade_instrument::Side,
     quantity: f64,
@@ -1107,6 +1251,156 @@ pub fn build_ib_bracket_with_oca(
 mod tests {
     use super::*;
     use rust_decimal::Decimal;
+
+    /// A time in force the client cannot send for the order is refused as
+    /// `UnsupportedTimeInForce` naming it, not as a venue rejection; other mapping failures stay
+    /// `Rejected`.
+    #[test]
+    fn a_time_in_force_ib_cannot_take_is_refused_as_unsupported() {
+        let refusal = |kind: OrderKind, price: Option<Decimal>, tif: TimeInForce| {
+            build_ib_order(rustrade_instrument::Side::Buy, 1.0, &kind, price, &tif)
+                .map(|_| ())
+                .map_err(|e| e.into_order_error(tif))
+        };
+        let unsupported = |tif: TimeInForce, result: Result<(), UnindexedOrderError>| {
+            matches!(
+                result,
+                Err(OrderError::UnsupportedTimeInForce { time_in_force, .. })
+                    if time_in_force == tif
+            )
+        };
+
+        let post_only = TimeInForce::GoodUntilCancelled { post_only: true };
+        assert!(unsupported(
+            post_only,
+            refusal(OrderKind::Limit, Some(Decimal::ONE), post_only)
+        ));
+        let stop = OrderKind::Stop {
+            trigger_price: Decimal::ONE,
+        };
+        assert!(unsupported(
+            TimeInForce::AtClose,
+            refusal(stop, None, TimeInForce::AtClose)
+        ));
+        // The bracket path maps the time in force alone.
+        assert!(unsupported(
+            TimeInForce::AtClose,
+            time_in_force_to_ib(&TimeInForce::AtClose)
+                .map(|_| ())
+                .map_err(|e| e.into_order_error(TimeInForce::AtClose))
+        ));
+        // A time in force only ever read back is never sent, and the refusal says why.
+        let unreported = refusal(OrderKind::Market, None, TimeInForce::Unreported);
+        assert!(matches!(
+            &unreported,
+            Err(OrderError::UnsupportedTimeInForce { reason, .. }) if reason.contains("only read back")
+        ));
+        assert!(unsupported(TimeInForce::Unreported, unreported));
+
+        // A failure about the request's values is a rejection, not an unsupported type.
+        let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+        let rejected = |result| {
+            matches!(
+                result,
+                Err(OrderError::Rejected(ApiError::OrderRejected(_)))
+            )
+        };
+        assert!(rejected(refusal(OrderKind::Limit, None, gtc)));
+        let trailing_limit = |stop_price| OrderKind::TrailingStopLimit {
+            offset: Decimal::ONE,
+            offset_type: TrailingOffsetType::Absolute,
+            stop_price,
+            limit_offset: Decimal::ONE,
+        };
+        assert!(rejected(refusal(trailing_limit(Decimal::ZERO), None, gtc)));
+        assert!(rejected(refusal(
+            trailing_limit(Decimal::from(95)),
+            Some(Decimal::ONE),
+            gtc
+        )));
+        assert_eq!(refusal(OrderKind::Limit, Some(Decimal::ONE), gtc), Ok(()));
+    }
+
+    /// An order kind IB has no order type for, or a trailing offset type it cannot express, is
+    /// refused as `UnsupportedOrderType` with the mapping error's message, not as a venue
+    /// rejection.
+    #[test]
+    fn an_order_type_ib_cannot_take_is_refused_as_unsupported() {
+        let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+        let basis_points = TrailingOffsetType::BasisPoints;
+        for (kind, price) in [
+            (
+                OrderKind::TakeProfit {
+                    trigger_price: Decimal::from(150),
+                },
+                None,
+            ),
+            (
+                OrderKind::TakeProfitLimit {
+                    trigger_price: Decimal::from(150),
+                },
+                Some(Decimal::from(149)),
+            ),
+            (
+                OrderKind::TrailingStop {
+                    offset: Decimal::from(2),
+                    offset_type: TrailingOffsetType::Percentage,
+                    activation_price: Some(Decimal::from(150)),
+                },
+                None,
+            ),
+            (
+                OrderKind::TrailingStopFixedLimit {
+                    offset: Decimal::from(2),
+                    offset_type: TrailingOffsetType::Percentage,
+                    activation_price: None,
+                },
+                Some(Decimal::from(140)),
+            ),
+            (
+                OrderKind::ConditionalUnresolved {
+                    family: crate::order::ConditionalFamily::StopLimit,
+                    trigger_price: Some(Decimal::from(95)),
+                },
+                Some(Decimal::from(94)),
+            ),
+            (
+                OrderKind::TrailingStop {
+                    offset: Decimal::from(50),
+                    offset_type: basis_points,
+                    activation_price: None,
+                },
+                None,
+            ),
+            (
+                OrderKind::TrailingStopLimit {
+                    offset: Decimal::from(50),
+                    offset_type: basis_points,
+                    stop_price: Decimal::from(95),
+                    limit_offset: Decimal::ONE,
+                },
+                None,
+            ),
+        ] {
+            let mapping = build_ib_order(rustrade_instrument::Side::Sell, 1.0, &kind, price, &gtc)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    mapping,
+                    OrderMappingError::UnsupportedOrderKind(_)
+                        | OrderMappingError::UnsupportedOffsetType(_)
+                ),
+                "{kind}: {mapping:?}"
+            );
+            let message = mapping.to_string();
+            assert_eq!(
+                mapping.into_order_error(gtc),
+                OrderError::UnsupportedOrderType(message),
+                "{kind}"
+            );
+        }
+    }
 
     fn test_context() -> OrderContext {
         OrderContext {
@@ -2543,10 +2837,6 @@ mod tests {
         for (order, reason) in [
             (order("REL", IbTimeInForce::Day), "order type"),
             (
-                order("LMT", IbTimeInForce::DayTillCanceled),
-                "time in force",
-            ),
-            (
                 Order {
                     limit_price: None,
                     ..order("LMT", IbTimeInForce::Day)
@@ -2554,7 +2844,6 @@ mod tests {
                 "without limit_price",
             ),
             (order("STP", IbTimeInForce::Day), "without aux_price"),
-            (order("MKT", IbTimeInForce::GoodTillDate), "good-till-date"),
             (
                 Order {
                     aux_price: Some(2.0),
@@ -2587,11 +2876,188 @@ mod tests {
         }
     }
 
+    /// An order whose time in force this client does not map is still read, its time in force
+    /// Unreported rather than guessed, and a good-till-date whose time does not parse likewise.
+    #[test]
+    fn order_shape_from_ib_reads_a_time_in_force_it_cannot_map_as_unreported() {
+        let order = |tif: IbTimeInForce| Order {
+            order_type: "LMT".to_owned(),
+            tif,
+            limit_price: Some(1.0),
+            ..Order::default()
+        };
+        for tif in [
+            IbTimeInForce::DayTillCanceled,
+            IbTimeInForce::Auction,
+            IbTimeInForce::GoodTillCrossing,
+            IbTimeInForce::GoodTillDate,
+        ] {
+            let shape = order_shape_from_ib(&order(tif.clone()), None).unwrap();
+            assert_eq!(shape.time_in_force, TimeInForce::Unreported, "{tif:?}");
+            assert_eq!(shape.kind, OrderKind::Limit, "{tif:?}");
+            assert_eq!(shape.price, Some(Decimal::ONE), "{tif:?}");
+        }
+    }
+
     #[test]
     fn action_to_side_reads_a_short_sale_as_a_sell() {
         assert_eq!(action_to_side(&Action::Buy), Side::Buy);
         for action in [Action::Sell, Action::SellShort, Action::SellLong] {
             assert_eq!(action_to_side(&action), Side::Sell, "{action:?}");
         }
+    }
+
+    fn limit_context(price: Decimal, quantity: Decimal) -> OrderContext {
+        OrderContext {
+            instrument: InstrumentNameExchange::new("AAPL"),
+            side: Side::Buy,
+            price: Some(price),
+            quantity,
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+        }
+    }
+
+    /// A context takes the terms IB states for the order, and keeps its instrument and side; terms
+    /// that do not read back, or a quantity that is not a positive number, are refused. A time in
+    /// force this client does not map replaces the one held.
+    #[test]
+    fn a_context_takes_the_terms_ib_states() {
+        let held = limit_context(Decimal::from(100), Decimal::from(10));
+        let modified = Order {
+            action: Action::Sell,
+            order_type: "LMT".to_owned(),
+            total_quantity: 12.5,
+            limit_price: Some(101.25),
+            tif: IbTimeInForce::Day,
+            ..Order::default()
+        };
+
+        let stated = held.with_terms_of(&modified, None).unwrap();
+        assert_eq!(stated.instrument, held.instrument);
+        assert_eq!(stated.side, Side::Buy, "IB does not modify the side");
+        assert_eq!(stated.price, Some(Decimal::new(10125, 2)));
+        assert_eq!(stated.quantity, Decimal::new(125, 1));
+        assert_eq!(stated.kind, OrderKind::Limit);
+        assert_eq!(stated.time_in_force, TimeInForce::GoodUntilEndOfDay);
+
+        let unreadable = Order {
+            order_type: "REL".to_owned(),
+            ..modified.clone()
+        };
+        assert!(held.with_terms_of(&unreadable, None).is_err());
+        for quantity in [f64::NAN, 0.0, -1.0] {
+            let no_quantity = Order {
+                total_quantity: quantity,
+                ..modified.clone()
+            };
+            assert!(
+                held.with_terms_of(&no_quantity, None).is_err(),
+                "{quantity}"
+            );
+        }
+
+        let held_gtd = OrderContext {
+            time_in_force: TimeInForce::GoodTillDate {
+                expiry: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            },
+            ..held.clone()
+        };
+        let day_till_cancelled = Order {
+            tif: IbTimeInForce::DayTillCanceled,
+            ..modified
+        };
+        assert_eq!(
+            held_gtd
+                .with_terms_of(&day_till_cancelled, None)
+                .unwrap()
+                .time_in_force,
+            TimeInForce::Unreported,
+            "IB states the held time in force no longer holds"
+        );
+    }
+
+    /// A trailing stop-limit keeps the stop it was placed with when IB states the stop it has
+    /// trailed to, and takes a trail or limit offset IB states.
+    #[test]
+    fn a_trailing_stop_limit_keeps_the_stop_it_was_placed_with() {
+        let trailing = |offset: i64, stop: i64, limit_offset: i64| OrderKind::TrailingStopLimit {
+            offset: Decimal::new(offset, 4),
+            offset_type: TrailingOffsetType::Absolute,
+            stop_price: Decimal::new(stop, 5),
+            limit_offset: Decimal::new(limit_offset, 4),
+        };
+        let held = OrderContext {
+            price: None,
+            kind: trailing(50, 50_000, 5),
+            ..limit_context(Decimal::from(100), Decimal::from(20_000))
+        };
+        let listed = |aux: f64, trail_stop: f64, limit_offset: f64| Order {
+            action: Action::Sell,
+            order_type: "TRAIL LIMIT".to_owned(),
+            total_quantity: 20_000.0,
+            aux_price: Some(aux),
+            trail_stop_price: Some(trail_stop),
+            limit_price: Some(trail_stop - limit_offset),
+            limit_price_offset: Some(limit_offset),
+            tif: IbTimeInForce::GoodTillCanceled,
+            ..Order::default()
+        };
+
+        let trailed = held.with_terms_of(&listed(0.005, 1.09753, 0.0005), None);
+        assert_eq!(trailed.unwrap().kind, held.kind, "the stop IB trailed");
+
+        let re_trailed = held.with_terms_of(&listed(0.008, 1.09753, 0.0007), None);
+        assert_eq!(
+            re_trailed.unwrap().kind,
+            trailing(80, 50_000, 7),
+            "the trail and limit offset IB states, with the stop held"
+        );
+
+        let was_limit = limit_context(Decimal::from(100), Decimal::from(20_000));
+        assert_eq!(
+            was_limit
+                .with_terms_of(&listed(0.005, 1.09753, 0.0005), None)
+                .unwrap()
+                .kind,
+            trailing(50, 109_753, 5),
+            "no stop held: the one IB states"
+        );
+    }
+
+    /// A restatement replaces the context of the order tracked under the id given, and returns
+    /// the one it replaced. It changes nothing for an id not tracked, or tracked under another
+    /// client order id.
+    #[test]
+    fn a_restatement_replaces_the_context_of_its_own_order() {
+        let order_ids = OrderIdMap::new();
+        let cid = ClientOrderId::new("cid-7");
+        order_ids
+            .register(
+                cid.clone(),
+                7,
+                limit_context(Decimal::from(100), Decimal::from(10)),
+            )
+            .unwrap();
+        let restated = limit_context(Decimal::from(101), Decimal::from(12));
+
+        assert!(order_ids.restate(8, &cid, restated.clone()).is_none());
+        assert!(
+            order_ids
+                .restate(7, &ClientOrderId::new("cid-8"), restated.clone())
+                .is_none()
+        );
+        let held = |order_ids: &OrderIdMap| order_ids.get_client_id_and_context(7).unwrap().1;
+        assert_eq!(held(&order_ids).price, Some(Decimal::from(100)));
+
+        let before = order_ids.restate(7, &cid, restated).unwrap();
+        assert_eq!(before.price, Some(Decimal::from(100)));
+        assert_eq!(held(&order_ids).price, Some(Decimal::from(101)));
+        assert_eq!(held(&order_ids).quantity, Decimal::from(12));
+        assert_eq!(
+            order_ids.get_ib_id(&cid),
+            Some(7),
+            "still tracked under its id"
+        );
     }
 }

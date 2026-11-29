@@ -9,19 +9,22 @@
 //! the mock execution client, `SimRunner` moving the venue's clock past the expiry, the
 //! account-event indexer, and the engine's positions.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use fnv::FnvHashMap;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
-    EngineEvent,
+    EngineEvent, SplitRoundingPolicy, Timed,
     backtest::{
-        BacktestArgsConstant, BacktestArgsDynamic, aux_events::NoAuxEvents, backtest,
+        BacktestArgsConstant, BacktestArgsDynamic, aux_events::AuxEventsInMemory, backtest,
         market_data::MarketDataInMemory, summary::BacktestResult,
     },
     engine::{
@@ -67,8 +70,7 @@ use rustrade_execution::{
     balance::{AssetBalance, Balance},
     cash_flow::CashFlow,
     client::mock::MockExecutionConfig,
-    fee::FeeModelConfig,
-    fill::SimFillConfig,
+    expiry::{ExpiryAnchor, ExpirySellOut},
     order::{
         OrderKey, OrderKind, TimeInForce,
         id::{ClientOrderId, StrategyId},
@@ -78,6 +80,8 @@ use rustrade_execution::{
 use rustrade_instrument::{
     Side, Underlying,
     asset::{AssetIndex, ExchangeAsset, name::AssetNameExchange, name::AssetNameInternal},
+    calendar::{DailyClose, Tz},
+    corporate_action::{CorporateActionKind, SplitRatio},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
     instrument::{
@@ -116,25 +120,15 @@ fn funded(asset: &str, amount: Decimal) -> AssetBalance<AssetNameExchange> {
 
 /// A venue opening with `balances`.
 fn mock_config(balances: Vec<AssetBalance<AssetNameExchange>>) -> MockExecutionConfig {
-    MockExecutionConfig {
-        mocked_exchange: EXCHANGE,
-        initial_state: AccountSnapshot {
+    MockExecutionConfig::new(
+        EXCHANGE,
+        AccountSnapshot {
             exchange: EXCHANGE,
             balances,
             instruments: vec![],
         },
-        latency_ms: 0,
-        fee_model: FeeModelConfig::default(),
-        fill_model: SimFillConfig::default(),
-        spot_fee_asset: Default::default(),
-        slippage: Default::default(),
-        market_order_timing: Default::default(),
-        stale_market: Default::default(),
-        spot_margin: None,
-        fee_asset: None,
-        long_option_expiry: Default::default(),
-        short_put_collateral: Default::default(),
-    }
+        0,
+    )
 }
 
 type BacktestState = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
@@ -340,26 +334,99 @@ fn trade(
 /// for 150. SPY trades at 110 an hour before the call expires at 20:00, and again an hour after,
 /// so the run's clock passes the expiry with the underlying priced at 110.
 async fn run(settlement: OptionSettlement) -> BacktestResult<Daily, BacktestState> {
-    run_with(OptionKind::Call, settlement, false, dec!(110)).await
+    run_with(
+        OptionKind::Call,
+        settlement,
+        false,
+        dec!(110),
+        FUNDING,
+        None,
+    )
+    .await
 }
 
 /// A run as [`run`]'s, of an option of `kind`, which the strategy sells when `sell`, with SPY at
-/// `spy_at_expiry` around the expiry.
+/// `spy_at_expiry` around the expiry, on a venue funded with `usd` that sells out under
+/// `sell_out`. With a sell-out, the option also trades at 10 an hour before expiry.
 async fn run_with(
     kind: OptionKind,
     settlement: OptionSettlement,
     sell: bool,
     spy_at_expiry: Decimal,
+    usd: Decimal,
+    sell_out: Option<ExpirySellOut>,
+) -> BacktestResult<Daily, BacktestState> {
+    run_split(kind, settlement, sell, spy_at_expiry, usd, sell_out, None).await
+}
+
+/// A run as [`run_with`]'s, with SPY split by `split`'s ratio at its instant when given.
+async fn run_split(
+    kind: OptionKind,
+    settlement: OptionSettlement,
+    sell: bool,
+    spy_at_expiry: Decimal,
+    usd: Decimal,
+    sell_out: Option<ExpirySellOut>,
+    split: Option<(DateTime<Utc>, Decimal)>,
+) -> BacktestResult<Daily, BacktestState> {
+    run_venue(
+        kind,
+        settlement,
+        sell,
+        spy_at_expiry,
+        usd,
+        sell_out,
+        split,
+        SimVenueOptions::default(),
+    )
+    .await
+}
+
+/// A run as [`run_split`]'s, with the venue modelling what `venue_options` add.
+#[allow(clippy::too_many_arguments)] // Test helper: each argument is one varied input of a run.
+async fn run_venue(
+    kind: OptionKind,
+    settlement: OptionSettlement,
+    sell: bool,
+    spy_at_expiry: Decimal,
+    usd: Decimal,
+    sell_out: Option<ExpirySellOut>,
+    split: Option<(DateTime<Utc>, Decimal)>,
+    venue_options: SimVenueOptions,
 ) -> BacktestResult<Daily, BacktestState> {
     let instruments = instruments_of(kind, settlement);
     let (spy, call) = (key(&instruments, "SPY"), key(&instruments, "SPY_C100"));
 
-    let market_events = vec![
+    let mut market_events = vec![
         trade("2025-03-24T22:00:00Z", spy, dec!(100)),
         trade("2025-03-24T22:01:00Z", call, dec!(1.5)),
         trade("2025-03-25T19:00:00Z", spy, spy_at_expiry),
-        trade("2025-03-25T21:00:00Z", spy, spy_at_expiry),
     ];
+    if sell_out.is_some() {
+        market_events.push(trade("2025-03-25T19:00:00Z", call, dec!(10)));
+    }
+    market_events.push(trade("2025-03-25T21:00:00Z", spy, spy_at_expiry));
+    let mut config = mock_config(vec![funded("usd", usd), funded("spy", Decimal::ZERO)]);
+    config.expiry_sell_out = sell_out;
+    let aux_events = AuxEventsInMemory::new(Arc::new(
+        split
+            .into_iter()
+            .map(|(effective_time, ratio)| {
+                Timed::new(
+                    EngineEvent::CorporateAction {
+                        id: "spy-split".into(),
+                        instrument: spy,
+                        kind: CorporateActionKind::StockSplit {
+                            ratio: SplitRatio::new(ratio).unwrap(),
+                        },
+                        policy: SplitRoundingPolicy::Fractional,
+                        effective_time,
+                    },
+                    effective_time,
+                )
+            })
+            .collect(),
+    ));
 
     let engine_state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
         DefaultInstrumentMarketData::default()
@@ -371,15 +438,12 @@ async fn run_with(
 
     let args_constant = Arc::new(BacktestArgsConstant {
         instruments,
-        venue_options: FnvHashMap::default(),
-        executions: vec![ExecutionConfig::Mock(mock_config(vec![
-            funded("usd", FUNDING),
-            funded("spy", Decimal::ZERO),
-        ]))],
+        venue_options: FnvHashMap::from_iter([(EXCHANGE, venue_options)]),
+        executions: vec![ExecutionConfig::Mock(config)],
         market_data: MarketDataInMemory::new(Arc::new(market_events)),
         summary_interval: Daily,
         engine_state,
-        aux_events: NoAuxEvents,
+        aux_events,
     });
 
     backtest(
@@ -463,6 +527,94 @@ async fn a_backtest_exercised_call_ends_holding_the_underlying_bought_at_the_str
         FUNDING - dec!(150) - dec!(10_000)
     );
     assert_eq!(balance_end(&result, "spy").total, dec!(100));
+}
+
+/// SPY splits 2-for-1 at midnight, between the purchase and the expiry, and trades at 55 around
+/// the expiry. The venue and the engine both restate the call to two contracts struck at 50, so
+/// the venue exercises two contracts, buying 200 SPY at 50, and the engine's position closes on
+/// that settlement exactly, as it would without the split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backtest_call_held_through_a_standard_split_is_exercised_on_its_restated_terms() {
+    let result = run_split(
+        OptionKind::Call,
+        OptionSettlement::Physical,
+        false,
+        dec!(55),
+        FUNDING,
+        None,
+        Some((ts("2025-03-25T00:00:00Z"), dec!(2))),
+    )
+    .await;
+
+    assert_eq!(
+        open_positions(&result),
+        [("SPY".to_string(), dec!(200), dec!(50))]
+    );
+    assert_eq!(option_pnl(&result), dec!(-150));
+    assert_eq!(
+        balance_end(&result, "usd").total,
+        FUNDING - dec!(150) - dec!(10_000)
+    );
+    assert_eq!(balance_end(&result, "spy").total, dec!(200));
+}
+
+/// With only 10,000 to start, the account left with 9,850 after the premium cannot pay the strike,
+/// so a venue that sells out sells the call half an hour before expiry, at its last price of 10.
+/// The engine closes its position on the venue's trade, and the run ends flat with the sale's
+/// 1,000 in cash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backtest_call_the_account_cannot_exercise_is_sold_before_expiry() {
+    let result = run_with(
+        OptionKind::Call,
+        OptionSettlement::Physical,
+        false,
+        dec!(110),
+        dec!(10_000),
+        Some(ExpirySellOut::new(ExpiryAnchor::BeforeExpiry(
+            Duration::from_secs(30 * 60),
+        ))),
+    )
+    .await;
+
+    assert_eq!(open_positions(&result), []);
+    assert_eq!(option_pnl(&result), dec!(1_000) - dec!(150));
+    assert_eq!(
+        balance_end(&result, "usd").total,
+        dec!(10_000) - dec!(150) + dec!(1_000)
+    );
+    assert_eq!(balance_end(&result, "spy").total, Decimal::ZERO);
+}
+
+/// The same sale anchored half an hour before the close of the expiry day, from a calendar the
+/// venue options hand in after the venue is built. The call expires at 20:00Z, the 16:00 close in
+/// New York (EDT) itself, so it is sold at 19:30Z as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backtest_sell_out_before_the_close_takes_its_calendar_from_the_venue_options() {
+    let close = DailyClose::new(
+        NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+        "America/New_York".parse::<Tz>().unwrap(),
+    );
+    let result = run_venue(
+        OptionKind::Call,
+        OptionSettlement::Physical,
+        false,
+        dec!(110),
+        dec!(10_000),
+        Some(ExpirySellOut::new(ExpiryAnchor::BeforeClose(
+            Duration::from_secs(30 * 60),
+        ))),
+        None,
+        SimVenueOptions::default().with_session_calendar(Arc::new(close)),
+    )
+    .await;
+
+    assert_eq!(open_positions(&result), []);
+    // Sold, not exercised: no shares delivered, and the sale's 1,000 in cash.
+    assert_eq!(
+        balance_end(&result, "usd").total,
+        dec!(10_000) - dec!(150) + dec!(1_000)
+    );
+    assert_eq!(balance_end(&result, "spy").total, Decimal::ZERO);
 }
 
 /// Settled in cash, the same call pays its intrinsic value, 10 × 100, and the run ends flat.
@@ -587,7 +739,15 @@ fn a_start_holding_a_long_call_holds_it_on_both_sides_until_the_venue_settles_it
 /// ends holding the shares, and the option's PnL is the premium kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backtest_assigned_short_put_ends_holding_the_shares_bought_at_the_strike() {
-    let result = run_with(OptionKind::Put, OptionSettlement::Physical, true, dec!(90)).await;
+    let result = run_with(
+        OptionKind::Put,
+        OptionSettlement::Physical,
+        true,
+        dec!(90),
+        FUNDING,
+        None,
+    )
+    .await;
 
     assert_eq!(
         open_positions(&result),
@@ -609,7 +769,15 @@ async fn a_backtest_assigned_short_put_ends_holding_the_shares_bought_at_the_str
 /// the cash it held is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backtest_short_put_expiring_out_of_the_money_keeps_the_premium() {
-    let result = run_with(OptionKind::Put, OptionSettlement::Physical, true, dec!(110)).await;
+    let result = run_with(
+        OptionKind::Put,
+        OptionSettlement::Physical,
+        true,
+        dec!(110),
+        FUNDING,
+        None,
+    )
+    .await;
 
     assert_eq!(open_positions(&result), []);
     assert_eq!(option_pnl(&result), dec!(150));

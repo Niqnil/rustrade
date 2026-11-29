@@ -59,13 +59,15 @@ use crate::{
     UnindexedAccountEvent, UnindexedAccountSnapshot,
     balance::AssetBalance,
     borrow_capacity::BorrowCapacity,
-    error::UnindexedClientError,
+    error::{AmendField, AmendRefusal, OrderError, UnindexedClientError},
+    exercise::{ExerciseAck, ExerciseInstruction},
     order::{
-        Order, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, UnindexedInactiveOrder, UnindexedOrderKey,
+        amend::AmendSupport,
         bracket::{BracketOrderRequest, BracketOrderResult},
         request::{
-            CancelReplaceAnswer, OnCancelFailure, OrderRequestCancel, OrderRequestOpen,
-            UnindexedOrderResponseCancel,
+            CancelReplaceAnswer, OnCancelFailure, OrderRequestAmend, OrderRequestCancel,
+            OrderRequestOpen, UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
         state::{Open, UnindexedOrderState},
     },
@@ -104,10 +106,29 @@ pub mod venue_clock;
 #[cfg(any(feature = "alpaca", feature = "binance"))]
 pub(crate) mod reconnect_budget;
 
+// An open order from a venue's order listing, with the terms the listing states. Gated on the
+// clients that use it.
+#[cfg(any(feature = "alpaca", feature = "binance"))]
+pub(crate) mod listed_order;
+
+// A config timeout read (and for IBKR also written) as whole milliseconds. Gated on the clients
+// that use it.
+#[cfg(any(feature = "alpaca", feature = "ibkr"))]
+pub(crate) mod duration_millis;
+
+// Excerpts of venue text for log lines. Gated on the clients that use it.
+#[cfg(any(feature = "alpaca", feature = "binance"))]
+pub(crate) mod log_excerpt;
+
 // A REST stub on the test's own runtime, for the reconnect tests on a paused clock.
 #[cfg(all(test, any(feature = "alpaca", feature = "binance")))]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 pub(crate) mod test_http;
+
+// A loopback address that refuses connections, for the transport-failure tests.
+#[cfg(all(test, any(feature = "alpaca", feature = "hyperliquid")))]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+pub(crate) mod test_refusing;
 
 // Alpaca ExecutionClient implementation (options, equities, crypto — single unified API)
 #[cfg(feature = "alpaca")]
@@ -158,6 +179,32 @@ impl<'a> ClientInstrument<'a> {
 // Tokio runtime. This is a breaking change vs upstream — any `!Send` executor
 // implementation would fail to compile.
 /// A venue's account and order API, as the engine's `ExecutionManager` drives it.
+///
+/// # Instrument names
+///
+/// Each client matches a requested [`InstrumentNameExchange`] by one rule, given below, and never
+/// rewrites it: it does not turn one spelling into another, such as `BTCUSD` into `BTC/USD`. A
+/// requested instrument the client cannot match must be refused with
+/// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) by
+/// [`account_snapshot`](Self::account_snapshot), [`fetch_open_orders`](Self::fetch_open_orders)
+/// and [`fetch_trades`](Self::fetch_trades), never left out or reported flat or empty, since
+/// nothing was read about it. The one exception is in Alpaca's row.
+///
+/// A name repeated in `instruments` must be read once: the three reads answer as for that name
+/// given once, with one `account_snapshot` entry for it and each of its orders and trades once.
+/// This is about a name repeated exactly. Names that differ only in case are matched by each
+/// client's rule in the table below: Alpaca reads them as one symbol.
+///
+/// | Client | A name matches | What a read finds is reported under | A name it cannot match |
+/// |---|---|---|---|
+/// | Alpaca | Alpaca's symbol, ignoring case; a crypto pair as `BASE/QUOTE` | Alpaca's symbol; an `account_snapshot` entry takes the requested name | Refused, except a contract past its expiry in `fetch_trades`, which is read without a lookup |
+/// | Binance spot, cross margin | Binance's symbol exactly, as Binance enforces | The requested name | Binance's error: `InstrumentInvalid` for an unlisted, miscased or empty symbol |
+/// | Binance isolated margin | A name in `isolated_symbols`, exactly | The requested name | Refused |
+/// | Hyperliquid perpetuals, spot | Hyperliquid's spelling exactly | Hyperliquid's spelling | Refused |
+/// | IBKR | A name in the client's contract registry, exactly | The registered name | Refused |
+/// | Simulated (`MockExecution`) | A name the venue trades or holds an order on, exactly | The name traded | Refused |
+///
+/// Each client's own documentation gives the detail.
 ///
 /// # Wrapping a client
 ///
@@ -222,9 +269,10 @@ impl<'a> ClientInstrument<'a> {
 ///     error::UnindexedClientError,
 ///     order::{
 ///         Order, UnindexedInactiveOrder, UnindexedOrderKey,
+///         amend::AmendSupport,
 ///         request::{
-///             CancelReplaceAnswer, OnCancelFailure, OrderRequestCancel, OrderRequestOpen,
-///             UnindexedOrderResponseCancel,
+///             CancelReplaceAnswer, OnCancelFailure, OrderRequestAmend, OrderRequestCancel,
+///             OrderRequestOpen, UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
 ///         },
 ///         state::{Open, UnindexedOrderState},
 ///     },
@@ -373,6 +421,20 @@ impl<'a> ClientInstrument<'a> {
 ///         self.inner.cancel_replace(cancel, open, on_cancel_failure)
 ///     }
 ///
+///     // Forwarded together, so the wrapper amends what the inner client amends. Left out, every
+///     // amend is refused; forwarding only `amend_support` would declare amends that the default
+///     // `amend_order` then refuses.
+///     fn amend_support(&self) -> AmendSupport {
+///         self.inner.amend_support()
+///     }
+///
+///     fn amend_order(
+///         &self,
+///         request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+///     ) -> impl Future<Output = UnindexedOrderResponseAmend> + Send {
+///         self.inner.amend_order(request)
+///     }
+///
 ///     async fn fetch_balances(
 ///         &self,
 ///         assets: &[AssetNameExchange],
@@ -489,11 +551,37 @@ where
     ///
     /// # Assets
     ///
-    /// `assets` are the ones the caller registered. Return balances for those only when the venue
-    /// lets you ask, which saves bandwidth. A balance for another asset is not an error: the
-    /// `ExecutionManager` drops it and logs the asset names once per snapshot.
+    /// `assets` are the ones the caller registered. Return balances for those only, matched as
+    /// [`fetch_balances`](Self::fetch_balances) matches them: an empty slice means every asset
+    /// held, and names are compared ignoring ASCII case. Ask the venue for those alone when it
+    /// lets you, which saves bandwidth, and otherwise filter what it returns. The
+    /// `ExecutionManager` drops a balance for another asset and logs the asset names at `error!`
+    /// once per snapshot, as a client that broke this contract.
     ///
     /// Balances are stamped as [`fetch_balances`](Self::fetch_balances) describes.
+    ///
+    /// # Instruments
+    ///
+    /// `instruments` are the ones the caller registered. Return entries for those only, with
+    /// names matched as the venue matches them (the caller passes the names it registered). Ask
+    /// the venue for those alone when it lets you, and otherwise filter what it returns. The
+    /// `ExecutionManager` drops an entry for another instrument and logs the instrument names at
+    /// `error!` once per snapshot, as a client that broke this contract.
+    ///
+    /// - **Every requested instrument the client read gets an entry**, orders or not: an entry is
+    ///   what lets the engine retire an order it no longer lists (see `# Order completeness`).
+    ///   The position follows [`InstrumentAccountSnapshot::position`](crate::InstrumentAccountSnapshot::position).
+    /// - **A requested instrument the client cannot match** to the venue's names fails the call
+    ///   with [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid), as
+    ///   [`# Instrument names`](Self#instrument-names) says.
+    /// - **A requested instrument the client matched but could not read** is left out, or listed
+    ///   with `orders_complete: false` and [`PositionReport::Unreported`](crate::position::PositionReport::Unreported),
+    ///   or fails the call, as each client documents. It is never listed with an empty, complete
+    ///   order list, which would claim the venue holds no order on it.
+    /// - **An empty slice is the "return all" sentinel**, as for
+    ///   [`fetch_open_orders`](Self::fetch_open_orders): an entry for every instrument with
+    ///   something to report. Binance spot and cross margin need instruments, so an empty slice
+    ///   reads none there.
     ///
     /// # Order completeness
     ///
@@ -732,10 +820,79 @@ where
         None::<std::future::Ready<CancelReplaceAnswer>>
     }
 
+    /// What this client can amend in place: see [`AmendSupport`].
+    ///
+    /// The engine's `ExecutionManager` checks each amend against it with
+    /// [`AmendSupport::permits`], and refuses one it does not permit without calling
+    /// [`amend_order`](Self::amend_order).
+    ///
+    /// The default is [`AmendSupport::NONE`]: nothing can be amended.
+    ///
+    /// # Wrapping clients
+    /// A client that wraps another must forward both this and [`amend_order`](Self::amend_order),
+    /// or neither. Forwarding only this one declares amends that the default `amend_order` then
+    /// refuses; forwarding only `amend_order` leaves it never called.
+    fn amend_support(&self) -> AmendSupport {
+        AmendSupport::NONE
+    }
+
+    /// Amend a working order in place: change its price, total quantity or trigger price.
+    ///
+    /// Called only with an amend that [`amend_support`](Self::amend_support) permits.
+    ///
+    /// # Implementation obligations
+    /// - **Never a substitute.** Send the amend as the venue's amend, or refuse it. Never serve it
+    ///   by cancelling the order and placing another: the caller chose an amend, and can send a
+    ///   [`CancelThenOpen`] itself.
+    /// - **Answer once, with what the venue did.** `Ok(Amended)` carries the order as the venue
+    ///   reports it after the amend, with [`Amended::previous_id`] set when the venue now
+    ///   addresses it by a different identifier. Where the venue's answer does not repeat a value
+    ///   the amend set, use the amend's value.
+    /// - **Refused means unchanged.** [`OrderError::AmendRefused`], or a venue rejection
+    ///   ([`OrderError::Rejected`]), says the order is as it was. Refuse with
+    ///   [`AmendRefusal::Venue`] what the venue cannot amend but `amend_support` cannot declare,
+    ///   such as an instrument or an order kind, without sending it.
+    /// - **Unknown stays unknown.** When the venue's answer is lost, answer
+    ///   [`OrderError::Connectivity`]. The manager then looks the order up and adopts what the
+    ///   venue reports.
+    /// - **The future must resolve.** The manager bounds it with its `request_timeout`, and a
+    ///   timeout counts as an unknown outcome.
+    ///
+    /// The default refuses every amend with [`AmendRefusal::Unsupported`] for the first field it
+    /// changes, without sending anything.
+    ///
+    /// [`CancelThenOpen`]: crate::order::request::CancelThenOpen
+    /// [`Amended::previous_id`]: crate::order::amend::Amended::previous_id
+    /// [`AmendRefusal::Unsupported`]: crate::error::AmendRefusal::Unsupported
+    /// [`AmendRefusal::Venue`]: crate::error::AmendRefusal::Venue
+    /// [`OrderError::AmendRefused`]: crate::error::OrderError::AmendRefused
+    /// [`OrderError::Rejected`]: crate::error::OrderError::Rejected
+    /// [`OrderError::Connectivity`]: crate::error::OrderError::Connectivity
+    fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> impl Future<Output = UnindexedOrderResponseAmend> + Send {
+        let field = request
+            .state
+            .patch
+            .fields()
+            .next()
+            .unwrap_or(AmendField::Price);
+        std::future::ready(OrderEvent {
+            key: request.key.into_owned_instrument(),
+            state: Err(OrderError::AmendRefused(AmendRefusal::Unsupported {
+                field,
+            })),
+        })
+    }
+
     /// Fetch current balances for the specified assets.
     ///
     /// An empty `assets` slice is the "return all" sentinel: implementations must return
-    /// balances for every asset held. When non-empty, only the listed assets are returned.
+    /// balances for every asset held. When non-empty, only the listed assets are returned. An
+    /// asset is matched as [`SameAsset`](rustrade_instrument::asset::SameAsset) compares names,
+    /// ignoring ASCII case, so `btc` returns the balance a venue names `BTC`. Each balance is
+    /// named as the venue spells it.
     ///
     /// # Balance time
     ///
@@ -760,7 +917,9 @@ where
     ///
     /// An empty `instruments` slice is the "return all" sentinel: implementations must
     /// return open orders across all instruments. When non-empty, only orders for the
-    /// listed instruments are returned.
+    /// listed instruments are returned, and one the client cannot match is refused with
+    /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid), as
+    /// [`# Instrument names`](Self#instrument-names) says.
     fn fetch_open_orders(
         &self,
         instruments: &[InstrumentNameExchange],
@@ -773,7 +932,9 @@ where
     ///
     /// An empty `instruments` slice is the "return all" sentinel: implementations must
     /// return trades across all instruments. When non-empty, only trades for the listed
-    /// instruments are returned.
+    /// instruments are returned, and one the client cannot match is refused with
+    /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid), as
+    /// [`# Instrument names`](Self#instrument-names) says.
     ///
     /// # Bounded, resumable reads
     ///
@@ -1117,6 +1278,53 @@ pub trait BorrowCapacityClient: ExecutionClient {
     ) -> impl Future<Output = Result<BorrowCapacity, UnindexedClientError>> + Send;
 }
 
+/// Extension trait for clients that can instruct the venue how a held option is exercised.
+///
+/// At expiry, an option in the money is exercised automatically unless its holder instructs the
+/// broker otherwise. This sends that instruction: so far only
+/// [`Lapse`](ExerciseInstruction::Lapse), which lets a long option expire unexercised. Whether to
+/// send one, and for which positions, is the caller's decision.
+///
+/// # Type-Level Capability
+///
+/// A supertrait of [`ExecutionClient`], for the reason [`BracketOrderClient`] is one: only a client
+/// whose venue takes such instructions implements it. The mock client implements it, and its
+/// simulated venue honours the instruction at expiry; see
+/// [`SimulatedVenue::instruct_exercise`](crate::exchange::mock::SimulatedVenue::instruct_exercise).
+pub trait OptionExerciseClient: ExecutionClient {
+    /// Sends `instruction` for the long position held in the option `instrument`.
+    ///
+    /// # Contract
+    ///
+    /// - **Accepted is not applied.** `Ok` means the venue took the instruction. It takes effect
+    ///   when the option expires, as the venue applies it; the account stream reports the
+    ///   position's settlement then, as the venue reports any expiry.
+    /// - **No undo.** Venues document no way to withdraw an instruction once accepted, so this
+    ///   trait offers none.
+    /// - **Not retried.** A request whose outcome is unknown, such as one that timed out, is
+    ///   reported as a [`ClientError::Connectivity`](crate::error::ClientError::Connectivity) error
+    ///   and not sent again. A lapse instruction sent twice has the effect of one, so the caller
+    ///   may send it again; what the venue answers a repeat with is each implementation's to say.
+    /// - **May outlive its future.** A request dropped before its answer may still have reached
+    ///   the venue and been accepted.
+    /// - **What a later change to the position does** to an instruction is the venue's rule; each
+    ///   implementation says what it knows of it.
+    ///
+    /// # Errors
+    ///
+    /// - [`ApiError::ExerciseRefused`](crate::error::ApiError::ExerciseRefused) when the venue
+    ///   refuses the instruction, with an
+    ///   [`ExerciseRefusal`](crate::error::ExerciseRefusal) saying why; each implementation says
+    ///   which reasons its venue reports.
+    /// - [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for an
+    ///   instrument the venue does not know, or one that is not an option.
+    fn instruct_exercise(
+        &self,
+        instrument: &InstrumentNameExchange,
+        instruction: ExerciseInstruction,
+    ) -> impl Future<Output = Result<ExerciseAck, UnindexedClientError>> + Send;
+}
+
 /// The capability table, pinned.
 ///
 /// [`ExecutionClient::SUPPORTED_KINDS`] is a `const`: widening one, or adding a kind a client builds
@@ -1146,7 +1354,13 @@ mod tests {
 
         let (_event_tx, event_rx) = tokio::sync::broadcast::channel(1);
         let (request_tx, _request_rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = MockExecution::new(ExchangeId::Mock, Utc::now, request_tx, event_rx);
+        let client = MockExecution::new(
+            ExchangeId::Mock,
+            Utc::now,
+            request_tx,
+            event_rx,
+            AmendSupport::NONE,
+        );
         let terminated = |secs| UnindexedAccountEvent {
             exchange: ExchangeId::Mock,
             kind: AccountEventKind::StreamTerminated(StreamTerminationReason::RateLimited {

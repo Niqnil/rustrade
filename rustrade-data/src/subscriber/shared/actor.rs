@@ -1,7 +1,7 @@
 //! The task that owns a shared socket.
 
 use super::{
-    AttachId, AttachRequest, Attachment, Batch, Command, Detach, Frame, Handshake, Protocol,
+    AttachId, AttachRequest, Attachment, Command, Detach, Frame, Handshake, Protocol,
     RELEASE_TIMEOUT,
     registry::{Discarded, Registry},
 };
@@ -40,6 +40,23 @@ impl Keepalive {
             interval,
             next: Instant::now() + interval,
             unanswered: false,
+        }
+    }
+}
+
+/// How long one operation on the socket may take, counted from its start: every frame it writes
+/// and the answer it waits for share one deadline.
+#[derive(Clone, Copy)]
+struct Limit {
+    deadline: Instant,
+    length: Duration,
+}
+
+impl Limit {
+    fn starting_now(length: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + length,
+            length,
         }
     }
 }
@@ -113,9 +130,20 @@ impl<P: Protocol> Actor<P> {
 
             match event {
                 Event::Command(Some(Command::Attach(request, reply))) => {
+                    // A caller that stopped waiting before its turn, such as a stream whose
+                    // initialisation timed out, is not attached: attaching it could mean opening a
+                    // socket nobody reads, and its stream retries with a request of its own.
+                    if reply.is_closed() {
+                        debug!(
+                            exchange = %request.exchange,
+                            "skipped an attach to the {} connection whose caller stopped waiting",
+                            P::NAME,
+                        );
+                        continue;
+                    }
                     let attached = self.attach(*request).await;
-                    // A caller that stopped waiting drops the attachment with the reply, and its
-                    // detach follows.
+                    // A caller that stopped waiting during the attach drops the attachment with
+                    // the reply, and its detach follows.
                     let _ = reply.send(attached);
                 }
                 Event::Command(Some(Command::Detach(id))) => self.detach(id).await,
@@ -168,7 +196,7 @@ impl<P: Protocol> Actor<P> {
             }
             None => {
                 self.registry.forget_lost(&request);
-                self.connect(&request.url).await?;
+                self.connect(&request.url, request.connect_timeout).await?;
                 self.registry.hold_lost();
 
                 true
@@ -202,7 +230,7 @@ impl<P: Protocol> Actor<P> {
         P::check(&request, &socket.session, &self.registry)?;
 
         let exchange = request.exchange;
-        let timeout = request.timeout;
+        let limit = Limit::starting_now(request.timeout);
 
         // Request order first, so a batch reaches the wire in the order it was asked for. Scoped so
         // no borrowed slot is held across the handshake's awaits, which would demand `Sync` of it.
@@ -225,13 +253,13 @@ impl<P: Protocol> Actor<P> {
         let mut subscribed = Ok(());
         for message in messages {
             debug!(%exchange, payload = ?message, "sending {} subscription", P::NAME);
-            subscribed = self.send(message).await;
+            subscribed = self.send(message, limit).await;
             if subscribed.is_err() {
                 break;
             }
         }
         if subscribed.is_ok() {
-            subscribed = self.handshake(&mut handshake, timeout).await;
+            subscribed = self.handshake(&mut handshake, limit).await;
         }
 
         match subscribed {
@@ -280,24 +308,23 @@ impl<P: Protocol> Actor<P> {
         }
     }
 
-    /// Read until `handshake` settles, routing everything else as usual.
+    /// Read until `handshake` settles or `limit` runs out, routing everything else as usual.
     async fn handshake(
         &mut self,
         handshake: &mut P::Handshake,
-        timeout: Duration,
+        limit: Limit,
     ) -> Result<(), Refusal> {
         if handshake.is_settled() {
             return Ok(());
         }
 
-        let deadline = Instant::now() + timeout;
-
         loop {
-            let Ok(frame) = tokio::time::timeout_at(deadline, next_frame(&mut self.socket)).await
+            let Ok(frame) =
+                tokio::time::timeout_at(limit.deadline, next_frame(&mut self.socket)).await
             else {
                 return Err(Refusal::Failed(unsettled(
                     handshake,
-                    handshake.timed_out(timeout),
+                    handshake.timed_out(limit.length),
                 )));
             };
 
@@ -399,10 +426,11 @@ impl<P: Protocol> Actor<P> {
             socket.subscribed.remove(slot);
         }
 
+        let limit = Limit::starting_now(RELEASE_TIMEOUT);
         let (messages, handshake) = P::release(&slots);
         for message in messages {
             debug!(payload = ?message, "releasing {} subscriptions", P::NAME);
-            if self.send(message).await.is_err() {
+            if self.send(message, limit).await.is_err() {
                 return;
             }
         }
@@ -411,7 +439,7 @@ impl<P: Protocol> Actor<P> {
             return;
         };
 
-        match self.handshake(&mut handshake, RELEASE_TIMEOUT).await {
+        match self.handshake(&mut handshake, limit).await {
             Ok(()) => debug!(count = slots.len(), "{} subscriptions released", P::NAME),
             Err(Refusal::Refused(error) | Refusal::Failed(error)) => warn!(
                 %error,
@@ -422,8 +450,8 @@ impl<P: Protocol> Actor<P> {
         }
     }
 
-    async fn connect(&mut self, url: &Url) -> Result<(), SocketError> {
-        let (websocket, session) = P::connect(&self.credentials, url).await?;
+    async fn connect(&mut self, url: &Url, connect_timeout: Duration) -> Result<(), SocketError> {
+        let (websocket, session) = P::connect(&self.credentials, url, connect_timeout).await?;
 
         self.endpoint = Some(url.clone());
         self.socket = Some(Socket {
@@ -436,19 +464,33 @@ impl<P: Protocol> Actor<P> {
         Ok(())
     }
 
-    /// Send one frame. A failed send loses the socket.
-    async fn send(&mut self, message: WsMessage) -> Result<(), Refusal> {
+    /// Send one frame, giving up when `limit` runs out. A failed send loses the socket, and so
+    /// does one that does not complete in time.
+    ///
+    /// The limit is what keeps a socket whose writes no longer drain (a peer that stopped reading,
+    /// a route that drops everything) from holding this task, and with it every stream sharing the
+    /// socket, inside the send.
+    async fn send(&mut self, message: WsMessage, limit: Limit) -> Result<(), Refusal> {
         let Some(socket) = self.socket.as_mut() else {
             return Err(Refusal::Failed(not_open::<P>()));
         };
 
-        if let Err(error) = socket.websocket.send(message).await {
-            let cause = error.to_string();
-            self.lose(&cause);
-            return Err(Refusal::Failed(SocketError::WebSocket(Box::new(error))));
+        match tokio::time::timeout_at(limit.deadline, socket.websocket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                let cause = error.to_string();
+                self.lose(&cause);
+                Err(Refusal::Failed(SocketError::WebSocket(Box::new(error))))
+            }
+            Err(_elapsed) => {
+                let cause = format!("a frame could not be sent within {:?}", limit.length);
+                self.lose(&cause);
+                Err(Refusal::Failed(SocketError::Subscribe(format!(
+                    "{} connection lost: {cause}",
+                    P::NAME
+                ))))
+            }
         }
-
-        Ok(())
     }
 
     /// Ping the provider, or lose the socket if it delivered nothing since the last ping.
@@ -471,11 +513,14 @@ impl<P: Protocol> Actor<P> {
             return;
         }
 
+        // Bounded by the interval, so a ping that cannot be written loses the socket by the time
+        // the next ping is due, as one that goes unanswered does.
+        let limit = Limit::starting_now(keepalive.interval);
         keepalive.unanswered = true;
-        keepalive.next = Instant::now() + keepalive.interval;
+        keepalive.next = limit.deadline;
 
         // A failed send loses the socket, which is all there is to do about it.
-        let _ = self.send(WsMessage::Ping(Default::default())).await;
+        let _ = self.send(P::ping(), limit).await;
     }
 
     /// Classify one read, routing whatever it carries for the streams.
@@ -553,8 +598,9 @@ impl<P: Protocol> Actor<P> {
                 "closing {} connection",
                 P::NAME
             );
-            // Best effort: the connection is being discarded either way.
-            let _ = socket.websocket.close(None).await;
+            // Best effort: the connection is being discarded either way. Bounded, as a send is, so
+            // a socket whose writes no longer drain cannot hold the task in its close.
+            let _ = tokio::time::timeout(RELEASE_TIMEOUT, socket.websocket.close(None)).await;
         }
     }
 
@@ -565,11 +611,6 @@ impl<P: Protocol> Actor<P> {
     ) -> Attachment<P> {
         Attachment {
             frames,
-            attached: self
-                .registry
-                .get(id)
-                .map(|registration| registration.batch.attached())
-                .unwrap_or_default(),
             _detach: Detach {
                 id,
                 commands: self.detach.upgrade(),
@@ -630,7 +671,9 @@ mod tests {
     use crate::subscriber::shared::{Connections, Frame};
     use futures::FutureExt;
     use rustrade_instrument::exchange::ExchangeId;
-    use rustrade_integration::{protocol::websocket::connect, subscription::SubscriptionId};
+    use rustrade_integration::{
+        protocol::websocket::connect_with_timeout, subscription::SubscriptionId,
+    };
     use tokio::net::TcpListener;
     use tokio_tungstenite::WebSocketStream;
 
@@ -661,29 +704,64 @@ mod tests {
             kind: "public_trades",
             slots: vec!["AAPL", "MSFT"],
             timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
             batch: (),
         }
     }
 
-    /// A pinged provider whose subscribes need no answer.
+    /// A pinged provider whose subscribes need no answer. With `TEXT` it pings with its own text
+    /// message, [`TEXT_PING`], rather than a WebSocket ping frame. With `BULKY_PING` or
+    /// `BULKY_SUBSCRIBE` that frame is, or each subscribe sends, a frame of [`BULKY`] bytes; a
+    /// bulky subscribe's handshake never settles.
     #[derive(Debug)]
-    struct Pinged;
+    struct Pinged<
+        const TEXT: bool = false,
+        const BULKY_PING: bool = false,
+        const BULKY_SUBSCRIBE: bool = false,
+    >;
 
-    struct Settled;
+    /// A provider that counts only its own messages as a client being alive.
+    type TextPinged = Pinged<true>;
+
+    /// A provider whose ping cannot be written to a peer that does not read.
+    type BulkyPing = Pinged<false, true>;
+
+    /// A provider whose subscribe cannot be written to a peer that does not read.
+    type BulkySubscribe = Pinged<false, false, true>;
+
+    const TEXT_PING: &str = "ping";
+
+    /// More than the loopback socket buffers on both ends hold, so writing it to a peer that does
+    /// not read never completes.
+    const BULKY: usize = 64 << 20;
+
+    /// What [`Pinged`] sends to release `slots`.
+    fn release_text(slots: &[&'static str]) -> String {
+        format!("release {}", slots.join(","))
+    }
+
+    fn bulky() -> WsMessage {
+        WsMessage::binary(vec![0_u8; BULKY])
+    }
+
+    /// Settled from the start, or, with `false`, never: no answer settles it.
+    struct Settled(bool);
 
     impl Handshake<()> for Settled {
         fn is_settled(&self) -> bool {
-            true
+            self.0
         }
 
         fn observe(&mut self, (): ()) {}
 
         fn timed_out(&self, _: Duration) -> String {
-            String::new()
+            "timed out".to_owned()
         }
     }
 
-    impl Protocol for Pinged {
+    impl<const TEXT: bool, const BULKY_PING: bool, const BULKY_SUBSCRIBE: bool> Protocol
+        for Pinged<TEXT, BULKY_PING, BULKY_SUBSCRIBE>
+    {
         const NAME: &'static str = "Pinged";
         const CONNECTION_PER_ENDPOINT: bool = false;
         const REFUSAL_IS_ATOMIC: bool = false;
@@ -696,8 +774,15 @@ mod tests {
         type Answer = ();
         type Handshake = Settled;
 
-        async fn connect(_: &(), url: &Url) -> Result<(WebSocket, ()), SocketError> {
-            Ok((connect(url.clone()).await?, ()))
+        async fn connect(
+            _: &(),
+            url: &Url,
+            connect_timeout: Duration,
+        ) -> Result<(WebSocket, ()), SocketError> {
+            Ok((
+                connect_with_timeout(url.clone(), connect_timeout).await?,
+                (),
+            ))
         }
 
         fn subscribe(
@@ -705,16 +790,85 @@ mod tests {
             _: AttachId,
             _: &[&'static str],
         ) -> (Vec<WsMessage>, Settled) {
-            (Vec::new(), Settled)
+            let messages = if BULKY_SUBSCRIBE {
+                vec![bulky()]
+            } else {
+                Vec::new()
+            };
+            (messages, Settled(!BULKY_SUBSCRIBE))
         }
 
-        fn release(_: &[&'static str]) -> (Vec<WsMessage>, Option<Settled>) {
-            (Vec::new(), None)
+        fn release(slots: &[&'static str]) -> (Vec<WsMessage>, Option<Settled>) {
+            // No confirmation to wait for.
+            (vec![WsMessage::text(release_text(slots))], None)
         }
 
         fn read(_: &mut Registry<Self>, _: &WsMessage) -> Frame<()> {
             Frame::Answers(Vec::new())
         }
+
+        fn ping() -> WsMessage {
+            if BULKY_PING {
+                bulky()
+            } else if TEXT {
+                WsMessage::text(TEXT_PING)
+            } else {
+                WsMessage::Ping(Default::default())
+            }
+        }
+    }
+
+    /// A local endpoint that accepts TCP connections and never completes an upgrade, counting the
+    /// connections it accepted.
+    async fn stalling_endpoint() -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (url, accepted)
+    }
+
+    #[tokio::test]
+    async fn a_stalled_connect_times_out_and_an_attach_abandoned_meanwhile_is_skipped() {
+        use std::sync::atomic::Ordering;
+        const CONNECT: Duration = Duration::from_millis(300);
+        let (url, accepted) = stalling_endpoint().await;
+        let connections = Connections::<Pinged>::new(());
+        let stalled = AttachRequest {
+            connect_timeout: CONNECT,
+            ..request::<Pinged>(url.clone())
+        };
+        let abandoned = AttachRequest {
+            connect_timeout: CONNECT,
+            ..request::<Pinged>(url)
+        };
+
+        // The first attach holds the connection task in its connect; the second is queued behind
+        // it, and its caller gives up before the task reaches it.
+        let (stalled, abandoned) = futures::join!(connections.attach(stalled), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::timeout(Duration::from_millis(50), connections.attach(abandoned)).await
+        });
+
+        assert!(
+            matches!(stalled, Err(SocketError::ConnectTimeout { timeout }) if timeout == CONNECT),
+            "{stalled:?}"
+        );
+        assert!(abandoned.is_err(), "the abandoned attach completed");
+        // Had the task attached the abandoned request, it would have dialled a second time.
+        tokio::time::sleep(CONNECT * 2).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -729,6 +883,34 @@ mod tests {
         let connections = Connections::<Pinged>::new(());
         let mut attachment = connections.attach(request(url)).await.unwrap();
 
+        let ended = tokio::time::timeout(KEEPALIVE * 6, attachment.next()).await;
+        assert!(ended.is_err(), "the attachment ended: {ended:?}");
+    }
+
+    #[tokio::test]
+    async fn the_keepalive_sends_the_protocols_own_ping() {
+        let (seen, ping_seen) = tokio::sync::oneshot::channel();
+        let url = server(|mut websocket| async move {
+            let mut seen = Some(seen);
+            while let Some(Ok(message)) = websocket.next().await {
+                if message == WsMessage::text(TEXT_PING) {
+                    if let Some(seen) = seen.take() {
+                        let _ = seen.send(());
+                    }
+                    // Answered as such a provider answers it: with a message of its own.
+                    let _ = websocket.send(WsMessage::text("pong")).await;
+                }
+            }
+        })
+        .await;
+
+        let connections = Connections::<TextPinged>::new(());
+        let mut attachment = connections.attach(request(url)).await.unwrap();
+
+        tokio::time::timeout(KEEPALIVE * 4, ping_seen)
+            .await
+            .expect("the provider's own ping was not sent within the keepalive")
+            .unwrap();
         let ended = tokio::time::timeout(KEEPALIVE * 6, attachment.next()).await;
         assert!(ended.is_err(), "the attachment ended: {ended:?}");
     }
@@ -753,6 +935,135 @@ mod tests {
             ended.is_none(),
             "expected the attachment to end, got {ended:?}"
         );
+    }
+
+    /// Hold the accepted socket open for the test's length without reading from it, so nothing
+    /// written to it drains once the socket buffers fill.
+    async fn unread() -> Url {
+        server(|websocket| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(websocket);
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_ping_that_cannot_be_written_loses_the_socket() {
+        let connections = Connections::<BulkyPing>::new(());
+        let mut attachment = connections.attach(request(unread().await)).await.unwrap();
+
+        // The first ping goes out after one interval and is given one more to be written.
+        // Lost after about two intervals; the wait is wider so a loaded runner, which must also
+        // build the bulky frame, does not fail it.
+        let ended = tokio::time::timeout(KEEPALIVE * 20, attachment.next())
+            .await
+            .expect("a socket whose ping could not be written was not lost");
+        assert!(
+            ended.is_none(),
+            "expected the attachment to end, got {ended:?}"
+        );
+    }
+
+    /// Serve one socket, forwarding every text frame it reads to the returned receiver and
+    /// reporting a close frame as `"close"`.
+    async fn recording() -> (Url, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let url = server(move |mut websocket| async move {
+            while let Some(Ok(message)) = websocket.next().await {
+                let seen = match message {
+                    WsMessage::Text(text) => text.to_string(),
+                    WsMessage::Close(_) => "close".to_owned(),
+                    _ => continue,
+                };
+                let _ = tx.send(seen);
+            }
+        })
+        .await;
+        (url, rx)
+    }
+
+    #[tokio::test]
+    async fn a_detach_releases_what_only_it_held_and_the_last_closes_the_socket() {
+        let (url, mut seen) = recording().await;
+        let connections = Connections::<Pinged>::new(());
+        let first = connections.attach(request(url.clone())).await.unwrap();
+        let second = connections
+            .attach(AttachRequest {
+                slots: vec!["MSFT", "TSLA"],
+                ..request::<Pinged>(url)
+            })
+            .await
+            .unwrap();
+
+        drop(second);
+        let released = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        assert_eq!(released, Ok(Some(release_text(&["TSLA"]))));
+
+        drop(first);
+        let closed = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        assert_eq!(closed, Ok(Some("close".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_that_cannot_be_written_fails_within_its_timeout() {
+        const TIMEOUT: Duration = Duration::from_millis(300);
+        let connections = Connections::<BulkySubscribe>::new(());
+        let request = AttachRequest {
+            timeout: TIMEOUT,
+            ..request::<BulkySubscribe>(unread().await)
+        };
+
+        let error = tokio::time::timeout(TIMEOUT * 10, connections.attach(request))
+            .await
+            .expect("an attach whose subscribe could not be written did not return")
+            .expect_err("an attach whose subscribe could not be written attached");
+
+        assert!(
+            matches!(&error, SocketError::Subscribe(reason) if reason.contains(
+                "Pinged connection lost: a frame could not be sent within 300ms"
+            )),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subscribes_writes_and_its_handshake_share_one_deadline() {
+        use tokio::io::AsyncReadExt;
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        // Reads nothing for half the timeout, so the subscribe's write completes only then, and
+        // afterwards drains the socket's bytes unparsed: the frame exceeds what a WebSocket read
+        // accepts by default.
+        let url = server(|mut websocket| async move {
+            tokio::time::sleep(TIMEOUT / 2).await;
+            let mut buffer = vec![0_u8; 1 << 16];
+            while websocket
+                .get_mut()
+                .read(&mut buffer)
+                .await
+                .is_ok_and(|read| read > 0)
+            {}
+        })
+        .await;
+        let connections = Connections::<BulkySubscribe>::new(());
+        let request = AttachRequest {
+            timeout: TIMEOUT,
+            ..request::<BulkySubscribe>(url)
+        };
+
+        let started = Instant::now();
+        let error = connections
+            .attach(request)
+            .await
+            .expect_err("a subscribe whose handshake never settles attached");
+        let elapsed = started.elapsed();
+
+        // The handshake, not the write, ran out, and only with what the write left of the
+        // deadline: a deadline of its own would end it no sooner than one and a half timeouts.
+        assert!(
+            matches!(&error, SocketError::Subscribe(reason) if reason == "timed out"),
+            "{error:?}"
+        );
+        assert!(elapsed < TIMEOUT * 5 / 4, "the attach took {elapsed:?}");
     }
 
     /// A provider answering a subscribe with a frame of one character per slot: `y` a
@@ -809,8 +1120,15 @@ mod tests {
         type Answer = ();
         type Handshake = Counted;
 
-        async fn connect(_: &(), url: &Url) -> Result<(WebSocket, ()), SocketError> {
-            Ok((connect(url.clone()).await?, ()))
+        async fn connect(
+            _: &(),
+            url: &Url,
+            connect_timeout: Duration,
+        ) -> Result<(WebSocket, ()), SocketError> {
+            Ok((
+                connect_with_timeout(url.clone(), connect_timeout).await?,
+                (),
+            ))
         }
 
         fn subscribe(

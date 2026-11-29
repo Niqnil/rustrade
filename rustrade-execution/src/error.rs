@@ -11,8 +11,12 @@
 //! it over pattern matching on specific variants, as the internal taxonomy may
 //! evolve while `is_transient()` semantics remain stable.
 
-use crate::{margin::MarginEffect, order::id::ClientOrderId};
-use derive_more::Constructor;
+use crate::{
+    margin::MarginEffect,
+    order::{TimeInForce, id::ClientOrderId},
+};
+use chrono::{DateTime, NaiveDate, Utc};
+use derive_more::{Constructor, Display};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::{AssetIndex, name::AssetNameExchange},
@@ -401,6 +405,37 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// Not transient — the same request fails identically until the venue's lending changes.
     #[error("borrow rejected: {0}")]
     BorrowRejected(BorrowReject),
+
+    /// Order refused because part of it would open or increase a position, under a venue rule that
+    /// takes only orders that close one. An order that only closes is not refused this way.
+    ///
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that reducing the
+    /// position is still allowed, and from [`BalanceInsufficient`](Self::BalanceInsufficient):
+    /// the account could pay for the order. [`OpenRefusal`] says which rule refused it.
+    ///
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), under its
+    /// [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff). Other clients report such refusals as
+    /// [`OrderRejected`](Self::OrderRejected) until their venue's wording is confirmed, so a caller
+    /// trading live must handle that refusal there too.
+    ///
+    /// Not transient while the rule holds — the same order fails identically. An order that only
+    /// closes the position may be accepted.
+    #[error("open refused: {0}")]
+    OpenRefused(OpenRefusal),
+
+    /// An instruction about how a held option is exercised was refused: see
+    /// [`OptionExerciseClient`](crate::client::OptionExerciseClient). [`ExerciseRefusal`] says
+    /// why.
+    ///
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) and
+    /// [`RequestRejected`](Self::RequestRejected) because an exercise instruction is neither an
+    /// order nor a query, and its refusals have reasons a caller acts on differently: no position
+    /// to instruct, a quantity the venue cannot take, or a deadline passed.
+    ///
+    /// Not transient — the same instruction fails identically until the position, or the
+    /// instruction, changes.
+    #[error("exercise instruction refused: {0}")]
+    ExerciseRefused(ExerciseRefusal),
 }
 
 impl<AssetKey, InstrumentKey> ApiError<AssetKey, InstrumentKey> {
@@ -417,6 +452,73 @@ impl<AssetKey, InstrumentKey> ApiError<AssetKey, InstrumentKey> {
             _ => None,
         }
     }
+}
+
+/// Which rule refused an order that would open or increase a position, as carried by
+/// [`ApiError::OpenRefused`].
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error,
+)]
+pub enum OpenRefusal {
+    /// The order is on an option at or after the venue's cutoff on its expiry day, from which the
+    /// venue takes only orders that close a position in it: see
+    /// [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff).
+    #[error(
+        "the option's expiry-day cutoff at {cutoff} has passed, and only an order that closes a \
+         position is taken"
+    )]
+    ExpiryDayCutoff {
+        /// The instant from which the venue refuses the option's opening orders.
+        cutoff: DateTime<Utc>,
+    },
+}
+
+/// Why a venue refused an exercise instruction, as carried by [`ApiError::ExerciseRefused`].
+///
+/// Each implementation of [`OptionExerciseClient`](crate::client::OptionExerciseClient) says which
+/// of these its venue reports.
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
+pub enum ExerciseRefusal {
+    /// The account holds no position in the option.
+    #[error("the account holds no position in the option")]
+    NoPosition,
+    /// The account is short the option: only its holder, the long, instructs how it is exercised.
+    #[error("the account is short the option, and only a long position can be instructed")]
+    ShortPosition,
+    /// The instruction names a quantity of contracts, and the venue instructs only a whole
+    /// position. Send
+    /// [`ExerciseQuantity::WholePosition`](crate::exercise::ExerciseQuantity::WholePosition), or
+    /// sell what is not to be instructed first.
+    #[error("the venue takes an instruction for the whole position only, not a quantity")]
+    QuantityUnsupported,
+    /// The option has expired.
+    #[error("the option expired at {expiry}")]
+    Expired {
+        /// The option's expiry.
+        expiry: DateTime<Utc>,
+    },
+    /// The venue takes the instruction only on the option's expiry day, and this is not it: the
+    /// day has yet to come, or it has passed.
+    #[error("the venue takes the instruction only on the option's expiry day, {expiry_day}")]
+    NotExpiryDay {
+        /// The option's expiry day, as the venue dates it.
+        expiry_day: NaiveDate,
+    },
+    /// The venue's deadline for the instruction has passed.
+    #[error("the venue's deadline for the instruction, {deadline}, has passed")]
+    PastDeadline {
+        /// The instant from which the venue refuses the instruction.
+        deadline: DateTime<Utc>,
+    },
+    /// The venue refused the instruction for a reason none of the other variants names: its own
+    /// message, with its error code where it gave one.
+    ///
+    /// The text is the venue's, for a person to read, and may change without notice. A reason
+    /// that callers need to act on gets its own variant once a venue is seen to report it.
+    #[error("the venue refused the instruction: {0}")]
+    Other(String),
 }
 
 /// Formats a [`RateLimit`](ApiError::RateLimit)'s hint for its message: nothing when there is
@@ -573,7 +675,9 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     UnsupportedOrderType(String),
 
     /// A quantity or price in the request has more precision than the venue accepts, so the
-    /// client refused it without sending it.
+    /// client refused it without sending it, or a
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) given the instrument's
+    /// [`OrderRules`](crate::rules::OrderRules) refused it as the venue would.
     ///
     /// Non-transient — change the request. A client that refuses this way never rounds a value
     /// itself, because rounding would place a different order than the one requested; it
@@ -582,7 +686,9 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     InvalidPrecision(PrecisionViolation),
 
     /// A value in the request is outside the range the venue accepts for the instrument, so the
-    /// client refused it without sending it.
+    /// client refused it without sending it, or a
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) given the instrument's
+    /// [`OrderRules`](crate::rules::OrderRules) refused it as the venue would.
     ///
     /// Non-transient — change the request. Unlike [`InvalidPrecision`](Self::InvalidPrecision),
     /// which says a value is badly formed, this says a well-formed value is too small or too
@@ -604,6 +710,109 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// with account-level margin takes none.
     #[error("unsupported margin effect: {0:?}")]
     UnsupportedMarginEffect(MarginEffect),
+
+    /// The order's [`TimeInForce`] is one this client or venue does not take for it, so the order
+    /// was refused without being sent.
+    ///
+    /// Non-transient — place the order with a time in force that is taken. `reason` says which
+    /// ones are, or what honouring this one would need. A client refuses rather than sending a
+    /// nearer time in force in its place, which would leave the order working longer, or shorter,
+    /// than its sender asked. Built with
+    /// [`OrderError::unsupported_time_in_force`].
+    #[error("unsupported time in force {time_in_force}: {reason}")]
+    #[non_exhaustive]
+    UnsupportedTimeInForce {
+        time_in_force: TimeInForce,
+        reason: String,
+    },
+
+    /// An amend refused without being sent, or by the venue for a reason given in
+    /// [`AmendRefusal`]: the order is unchanged.
+    ///
+    /// Non-transient — change the amend, or cancel the order and place a new one.
+    #[error("amend refused: {0}")]
+    AmendRefused(AmendRefusal),
+}
+
+/// One field an amend can change: see [`AmendPatch`](crate::order::amend::AmendPatch).
+#[derive(
+    Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Display,
+)]
+pub enum AmendField {
+    #[display("price")]
+    Price,
+    #[display("quantity")]
+    Quantity,
+    #[display("trigger price")]
+    TriggerPrice,
+}
+
+/// Why an amend was refused, leaving the order unchanged.
+///
+/// Carried by [`OrderError::AmendRefused`], and by the engine's refusal of an amend it does not
+/// send.
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
+pub enum AmendRefusal {
+    /// The client cannot amend this field: see
+    /// [`AmendSupport`](crate::order::amend::AmendSupport).
+    #[error("the {field} cannot be amended")]
+    Unsupported { field: AmendField },
+
+    /// The client can only lower this field, and the amend raises it.
+    #[error("the {field} can only be lowered")]
+    Increase { field: AmendField },
+
+    /// The client amends one field at a time, and the amend changes more.
+    #[error("only one field can be amended at a time")]
+    MultipleFields,
+
+    /// The amend changes nothing.
+    #[error("the amend changes nothing")]
+    NoChange,
+
+    /// The order has no such field: a price on an order without a limit price, or a trigger on
+    /// a kind without an amendable trigger.
+    #[error("the order has no {field} to amend")]
+    NotOnKind { field: AmendField },
+
+    /// The new total quantity is not above the quantity already filled.
+    #[error("the quantity must be above the {filled} already filled")]
+    QuantityNotAboveFilled { filled: Decimal },
+
+    /// The client sends the whole order again to amend it, and the order's reduce-only flag is
+    /// not known: see [`AmendTarget::reduce_only`](crate::order::amend::AmendTarget::reduce_only).
+    #[error("the order's reduce-only flag is not known, and the amend would have to send it")]
+    ReduceOnlyUnknown,
+
+    /// The client sends the whole order again to amend it, and the order's time in force is not
+    /// known: see [`AmendTarget::known_time_in_force`](crate::order::amend::AmendTarget::known_time_in_force).
+    #[error("the order's time in force is not known, and the amend would have to send it")]
+    TimeInForceUnknown,
+
+    /// The order is not tracked as working: unknown, or ended.
+    #[error("the order is not tracked")]
+    Untracked,
+
+    /// The order is not resting with nothing in flight: its open, its cancel or another amend
+    /// has not been answered yet. One request at a time per order.
+    #[error("the order has a request in flight")]
+    RequestInFlight,
+
+    /// The amend's answer was lost, and the venue went on listing the order as it was before the
+    /// amend: the engine's `ExecutionManager` concluded it was not made.
+    #[error("the venue still lists the order as it was")]
+    NotApplied,
+
+    /// The order is post-only, and its new price would cross the market: amended, it would
+    /// take liquidity rather than rest.
+    #[error("the order is post-only, and its new price would take liquidity")]
+    WouldTakeLiquidity,
+
+    /// The venue refused the amend for the order's kind, time in force or instrument, for a
+    /// reason the client cannot declare in advance. The message is the venue's or the client's.
+    #[error("{0}")]
+    Venue(String),
 }
 
 /// How an order is known not to have been placed.
@@ -709,7 +918,9 @@ pub struct BoundsViolation {
     pub bound: Bound,
     /// The limit `value` broke.
     pub limit: Decimal,
-    /// The value as requested. For [`OrderField::Notional`] it is the price times the quantity.
+    /// The value as requested. For [`OrderField::Notional`] it is the price times the quantity:
+    /// for a market order, which has no price, the reference price it was measured at (see
+    /// [`OrderRules::check_market_notional`](crate::rules::OrderRules::check_market_notional)).
     pub value: Decimal,
 }
 
@@ -821,8 +1032,9 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     ///   refused borrow, etc.)
     /// - [`UnsupportedOrderType`](Self::UnsupportedOrderType),
     ///   [`InvalidPrecision`](Self::InvalidPrecision),
-    ///   [`OutOfBounds`](Self::OutOfBounds) and
-    ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect)
+    ///   [`OutOfBounds`](Self::OutOfBounds),
+    ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect) and
+    ///   [`AmendRefused`](Self::AmendRefused)
     ///
     /// [`NotPlaced`](Self::NotPlaced) is transient when the request was not sent for a connection
     /// failure, since a later send may get through. It is not when the venue does not know the
@@ -840,7 +1052,21 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             Self::UnsupportedOrderType(_)
             | Self::InvalidPrecision(_)
             | Self::OutOfBounds(_)
-            | Self::UnsupportedMarginEffect(_) => false,
+            | Self::UnsupportedMarginEffect(_)
+            | Self::UnsupportedTimeInForce { .. }
+            | Self::AmendRefused(_) => false,
+        }
+    }
+
+    /// [`UnsupportedTimeInForce`](Self::UnsupportedTimeInForce): `time_in_force` is not taken, for
+    /// the `reason` given.
+    pub fn unsupported_time_in_force(
+        time_in_force: TimeInForce,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::UnsupportedTimeInForce {
+            time_in_force,
+            reason: reason.into(),
         }
     }
 

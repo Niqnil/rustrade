@@ -19,8 +19,10 @@
 //! need it, and is re-exported here so Binance call sites keep a single import site.
 
 use super::server_time::{ServerTime, SigningClock};
+use crate::client::log_excerpt::{excerpt, frame_excerpt};
 use crate::{
     AccountEventKind, UnindexedAccountEvent,
+    client::listed_order::ListedOrder,
     error::{
         ApiError, BorrowReject, BorrowRejectReason, ConnectivityError, OrderError, OrderField,
         PrecisionLimit, PrecisionViolation, StreamTerminationReason, UnindexedClientError,
@@ -28,9 +30,10 @@ use crate::{
     },
     fill_recovery::{FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope},
     order::{
-        ConditionalFamily, Order, OrderKey, OrderKind, TimeInForce, TrailingOffsetType,
-        UnindexedInactiveOrder, UnindexedOrderKey,
+        ConditionalFamily, Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind,
+        TrailingOffsetType, UnindexedInactiveOrder, UnindexedOrderKey,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
+        report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::UnindexedOrderResponseCancel,
         state::{
             Cancelled, Expired, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState,
@@ -50,6 +53,7 @@ use crate::client::order_recovery::{
 use crate::client::reconnect_budget::ReconnectBudget;
 use crate::client::venue_clock::{HostMoment, VenueClock};
 use binance_sdk::common::{
+    config::HttpAgent,
     errors::{ConnectorError, WebsocketError},
     models::{
         Interval, ParamBuildError, RateLimitType, RestApiRateLimit, RestApiResponse,
@@ -573,6 +577,18 @@ pub(crate) fn drop_after<T: BinanceExecutionFields>(page: &mut Vec<T>, end_ms: i
     page.retain(|execution| execution.time().is_none_or(|time| time <= end_ms));
     page.len() < len
 }
+
+/// How long an order request sent over REST waits for its answer, in milliseconds: a margin
+/// order or cancel, or a spot cancel-replace. It matches the WS-API session's wait for an order's
+/// answer (the SDK's default for that session). Such a request is never sent again, so an answer
+/// later than this leaves the order's outcome unknown; the bound is generous so that a slow venue
+/// rarely does. The SDK sets a timeout per HTTP client, so the requests it bounds have a client,
+/// and a connection pool, of their own.
+///
+/// The rustdoc of `BinanceMargin::open_margin_order` and `cancel_order`, which cannot link a
+/// crate-private item, and the CHANGELOG state this value: update them with it.
+pub(crate) const ORDER_REST_TIMEOUT_MS: u64 = 5_000;
+
 /// Timeout for the initial WebSocket API TCP+TLS handshake.
 /// Without this, a network partition holds the write lock for up to 75–127 s
 /// (OS TCP timeout), stalling all concurrent open_order/cancel_order callers.
@@ -814,14 +830,6 @@ pub(crate) fn log_unhandled_event(
             count, event_type, "Binance WS: unhandled user-data event, ignoring it"
         );
     }
-}
-
-/// The first 200 characters of a frame, for a log line about it.
-pub(crate) fn frame_excerpt(frame: &str) -> &str {
-    frame
-        .char_indices()
-        .nth(200)
-        .map_or(frame, |(end, _)| &frame[..end])
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,6 +1315,60 @@ pub(crate) struct CooldownActive {
     pub(crate) remaining: Duration,
 }
 
+/// A REST answer with a redirect (an HTTP 3xx), which is not followed: see [`refusing_redirects`].
+///
+/// [`rest_call_with_retry`] returns it inside its `anyhow::Error`, and
+/// [`classify_rest_query_error`] and [`classify_rest_order_error`] report it as
+/// [`ApiError::RequestRejected`]: whatever answered with a redirect did not act on the request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Binance REST answered HTTP {status}, a redirect{}, which is not followed; the request was \
+     not acted on (check the configured base URL)",
+    location.as_deref().map(|to| format!(" to {to}")).unwrap_or_default()
+)]
+pub(crate) struct RedirectRefused {
+    /// The answer's HTTP status.
+    pub(crate) status: u16,
+    /// Where the answer redirected to, from its `Location` header, cut to its first
+    /// [`MAX_LOCATION_CHARS`](Self::MAX_LOCATION_CHARS) characters.
+    pub(crate) location: Option<String>,
+}
+
+impl RedirectRefused {
+    /// The most characters of the `Location` header kept, so whatever answered cannot put text of
+    /// any length into the error and the logs.
+    pub(crate) const MAX_LOCATION_CHARS: usize = 256;
+
+    /// The refusal of an answer with HTTP `status` and `headers` (named in lowercase, as the SDK
+    /// keys them), when `status` is a redirect.
+    pub(crate) fn of(status: u16, headers: &HashMap<String, String>) -> Option<Self> {
+        (300..400).contains(&status).then(|| Self {
+            status,
+            location: headers
+                .get("location")
+                .map(|to| to.chars().take(Self::MAX_LOCATION_CHARS).collect()),
+        })
+    }
+}
+
+/// The SDK REST client setting that refuses every redirect, for each REST configuration the
+/// Binance clients build.
+///
+/// binance-sdk builds its own reqwest client, which by default follows up to ten redirects. On a
+/// redirect to another host reqwest drops only the standard credential headers, not the SDK's
+/// `X-MBX-APIKEY`, so the API key would go to whatever host the redirect named; and a 301 or 302
+/// turns a `POST` into a `GET`. With redirects refused, the SDK hands back the 3xx answer itself,
+/// which [`rest_call_with_retry`] reports as [`RedirectRefused`].
+///
+/// The SDK returns that answer as an ordinary response, so every REST read must check it before
+/// decoding the body: through [`rest_call_with_retry`] (by [`RestAnswer::redirect`]), or with
+/// [`RedirectRefused::of`] where a read decodes the SDK's response itself.
+pub(crate) fn refusing_redirects() -> HttpAgent {
+    HttpAgent(Arc::new(|builder| {
+        builder.redirect(reqwest012::redirect::Policy::none())
+    }))
+}
+
 /// The wait Binance sent with a REST rate-limit refusal (`Retry-After`, in seconds), as
 /// `binance-sdk` reports it on a 429 or 418. `None` for any other error, or a refusal without the
 /// header. A zero wait is read as none, so the refusal still starts the default cooldown rather
@@ -1337,8 +1399,15 @@ fn wait_until_epoch_ms(until_ms: i64, now_ms: u128) -> Duration {
 /// -1015 (IP rate-limit ban), and a WAF 403 (`ConnectorError::ForbiddenError` without an auth
 /// code or wording). All warrant the same backoff response.
 pub(crate) fn is_rate_limit_error(e: &anyhow::Error) -> bool {
+    // A refused redirect is never a rate limit, whatever its `Location` says: reading the texts
+    // below in it would resend a request the venue did not act on. (anyhow's downcast also sees
+    // through added context.)
+    if e.is::<RedirectRefused>() {
+        return false;
+    }
     // A WAF 403 carries none of the texts below; recognise it by type so it is backed off too.
-    if let Some(ConnectorError::ForbiddenError { msg, code }) = e.downcast_ref::<ConnectorError>()
+    if let Some(ConnectorError::ForbiddenError { msg, code, .. }) =
+        e.downcast_ref::<ConnectorError>()
         && is_waf_block(&with_code(msg, *code))
     {
         return true;
@@ -1723,7 +1792,9 @@ pub(crate) fn resolve_snapshot_kind(
     let AccountEventKind::OrderSnapshot(snapshot) = &mut event.kind else {
         return None;
     };
-    let order = &mut snapshot.0;
+    // Only a kind the report left unresolved is replaced, and `OrderReport::new` never states
+    // an unresolved kind as the venue's, so the report's flags stay right.
+    let order = &mut snapshot.0.order;
     let (kind, note) = resolve_kind(exchange, &order.key.cid, order.kind, || {
         known(&order.key.cid)
     });
@@ -1739,36 +1810,32 @@ fn sampled(seen: &AtomicU64) -> (u64, bool) {
     (count, count == 1 || count.is_multiple_of(1000))
 }
 
-/// Whether orders of `kind` carry a limit price in Binance's `price` field, which reads zero on
-/// every other kind.
-fn kind_has_limit_price(kind: &OrderKind) -> bool {
-    match kind {
-        OrderKind::Limit
-        | OrderKind::StopLimit { .. }
-        | OrderKind::TakeProfitLimit { .. }
-        | OrderKind::TrailingStopLimit { .. }
-        | OrderKind::TrailingStopFixedLimit { .. } => true,
-        OrderKind::Market
-        | OrderKind::Stop { .. }
-        | OrderKind::TakeProfit { .. }
-        | OrderKind::TrailingStop { .. } => false,
-        OrderKind::ConditionalUnresolved { family, .. } => family.has_limit_price(),
+/// The [`TimeInForce`] of a Binance order of type `order_type` reported with `timeInForce` `tif`.
+///
+/// - A `LIMIT_MAKER` order is post-only, which Binance expresses as the order type, not as its
+///   time in force: it is read as [`TimeInForce::GoodUntilCancelled`] with `post_only` whatever
+///   `tif` says.
+/// - `GTD` is read as [`TimeInForce::Unreported`]: these reports carry no expiry to build a
+///   [`TimeInForce::GoodTillDate`] from.
+/// - An absent or unknown `tif` is [`TimeInForce::Unreported`] too, an unknown one with a
+///   warning, rather than a guess.
+pub(crate) fn parse_time_in_force(order_type: &str, tif: Option<&str>) -> TimeInForce {
+    if order_type == "LIMIT_MAKER" {
+        return TimeInForce::GoodUntilCancelled { post_only: true };
     }
-}
-
-pub(crate) fn parse_time_in_force(tif: &str) -> TimeInForce {
     match tif {
-        "GTC" => TimeInForce::GoodUntilCancelled { post_only: false },
-        "GTX" => TimeInForce::GoodUntilCancelled { post_only: true },
-        "IOC" => TimeInForce::ImmediateOrCancel,
-        "FOK" => TimeInForce::FillOrKill,
-        "GTD" => TimeInForce::GoodUntilEndOfDay,
-        _ => {
+        Some("GTC") => TimeInForce::GoodUntilCancelled { post_only: false },
+        Some("GTX") => TimeInForce::GoodUntilCancelled { post_only: true },
+        Some("IOC") => TimeInForce::ImmediateOrCancel,
+        Some("FOK") => TimeInForce::FillOrKill,
+        Some("GTD") => TimeInForce::Unreported,
+        None => TimeInForce::Unreported,
+        Some(tif) => {
             warn!(
                 time_in_force = tif,
-                "unknown Binance TimeInForce, defaulting to GTC"
+                "unknown Binance TimeInForce, reporting it as Unreported"
             );
-            TimeInForce::GoodUntilCancelled { post_only: false }
+            TimeInForce::Unreported
         }
     }
 }
@@ -1900,6 +1967,16 @@ pub(crate) fn convert_open_order<T: BinanceOrderFields>(
     instrument: &InstrumentNameExchange,
     known: KnownKinds<'_>,
 ) -> Option<Order<ExchangeId, InstrumentNameExchange, Open>> {
+    convert_listed_order(o, exchange, instrument, known).map(|listed| listed.order)
+}
+
+/// [`convert_open_order`], keeping the terms the row states.
+fn convert_listed_order<T: BinanceOrderFields>(
+    o: &T,
+    exchange: ExchangeId,
+    instrument: &InstrumentNameExchange,
+    known: KnownKinds<'_>,
+) -> Option<ListedOrder> {
     match o.status() {
         Some(status) if rest_order_is_open(status) => {}
         Some(status) => {
@@ -1912,7 +1989,8 @@ pub(crate) fn convert_open_order<T: BinanceOrderFields>(
         }
     }
     let row = convert_order_row(o, exchange, instrument, known)?;
-    Some(row.map_state(|row| {
+    let reported = row.state.reported;
+    let order = row.map_state(|row| {
         // A live order's fill only grows, so an unknown one reads as nothing filled until the
         // account stream reports more.
         Open::new(
@@ -1920,7 +1998,29 @@ pub(crate) fn convert_open_order<T: BinanceOrderFields>(
             row.time_exchange,
             row.filled_qty.unwrap_or(Decimal::ZERO),
         )
-    }))
+    });
+    Some(ListedOrder {
+        order,
+        reported,
+        replaces: None,
+    })
+}
+
+/// The order a REST order row such as `GET /api/v3/order`'s describes, live or ended, as a report
+/// under `key`: a live one as a listing reports it ([`ListedOrder::into_report`]), an ended one as
+/// [`convert_ended_order`] reads it. `None`, with a warning, for a row that cannot be converted.
+pub(crate) fn convert_order_report<T: BinanceOrderFields>(
+    o: &T,
+    exchange: ExchangeId,
+    key: &UnindexedOrderKey,
+) -> Option<UnindexedOrderReport> {
+    if o.status().is_some_and(rest_order_is_open) {
+        // Spot rows report trailingDelta, so every kind decodes without the one the client holds.
+        convert_listed_order(o, exchange, &key.instrument, &|_| None).map(ListedOrder::into_report)
+    } else {
+        convert_ended_order(o, exchange, key, None)
+            .map(|order| OrderReport::state_only(order.map_state(OrderState::Inactive)))
+    }
 }
 
 /// How an order that has ended did end, from a REST order row such as `GET /api/v3/order`'s or
@@ -2207,6 +2307,9 @@ struct OrderRow {
     time_exchange: DateTime<Utc>,
     /// `None` when Binance did not report it.
     filled_qty: Option<Decimal>,
+    /// Which of the row's terms are the venue's: see [`ReportedTerms::from_venue_read`]. The kind is not when it is
+    /// the one the client knew the order by, rather than the row's.
+    reported: ReportedTerms,
 }
 
 /// The kind the client knows an order by, from its client order id: from placing it, from an
@@ -2251,7 +2354,8 @@ fn convert_order_row<T: BinanceOrderFields>(
         }
     };
     let filled_qty = binance_filled_qty(exchange, &order_id, o.executed_qty());
-    let kind = match o.order_type() {
+    let order_type = o.order_type();
+    let (kind, kind_known) = match order_type {
         Some(t) => {
             // decode_order_kind already logs a warning on what it cannot describe
             let decoded = decode_order_kind(
@@ -2263,10 +2367,11 @@ fn convert_order_row<T: BinanceOrderFields>(
             )?;
             // Each lookup takes and releases its own lock, so the note logs with none held.
             let (kind, note) = resolve_kind(exchange, &cid, decoded, || known(&cid));
+            let kind_known = note.as_ref().is_some_and(|note| note.resolved);
             if let Some(note) = note {
                 note.log();
             }
-            kind
+            (kind, kind_known)
         }
         None => {
             warn!(%exchange, %instrument, order_id = %order_id_raw, "Binance order missing type");
@@ -2274,29 +2379,35 @@ fn convert_order_row<T: BinanceOrderFields>(
         }
     };
     // Binance reports a price of zero on kinds that carry no limit price.
-    let price = if kind_has_limit_price(&kind) {
+    let price = if kind.has_limit_price() {
         o.price().and_then(|s| Decimal::from_str(s).ok())
     } else {
         None
     };
-    let time_in_force = parse_time_in_force(o.time_in_force().unwrap_or("GTC"));
+    // The order type is present: an order without one returned above.
+    let time_in_force = parse_time_in_force(order_type.unwrap_or_default(), o.time_in_force());
     // `update_time` over `time`: `Open::time_exchange` orders an order's states, and the engine
     // discards a snapshot older than the state it already tracks. `time` is the creation stamp and
     // is identical across every snapshot of one order, so a snapshot carrying it is discarded the
     // moment a WebSocket fill has advanced the tracked order past creation -- which is exactly the
     // partially-filled order this fetch exists to reconcile. For an order that has ended it is
     // when it ended.
-    let time_exchange = match o
-        .update_time()
-        .or_else(|| o.time())
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
-    {
+    let venue_time = |ms: Option<i64>| ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+    let update_time = venue_time(o.update_time());
+    let time_exchange = match update_time.or_else(|| venue_time(o.time())) {
         Some(ts) => ts,
         None => {
             warn!(%exchange, %instrument, order_id = %order_id_raw, "Binance order missing/unparseable time, using now");
             Utc::now()
         }
     };
+    // Only `update_time` is the venue's time for the row's terms. `time` is when the order was
+    // created, before any amend changed them, and this host's clock is no venue time at all.
+    let reported = match update_time {
+        Some(_) => ReportedTerms::from_venue_read(TimeSource::Venue, &kind, price, quantity),
+        None => ReportedTerms::NONE,
+    };
+    let reported = reported.with_kind(reported.kind && !kind_known);
 
     Some(Order {
         key: OrderKey::new(
@@ -2316,6 +2427,7 @@ fn convert_order_row<T: BinanceOrderFields>(
             order_id,
             time_exchange,
             filled_qty,
+            reported,
         },
     })
 }
@@ -2323,7 +2435,7 @@ fn convert_order_row<T: BinanceOrderFields>(
 /// One symbol's `openOrders` rows after conversion.
 #[derive(Debug)]
 pub(crate) struct OpenOrderListing {
-    pub(crate) orders: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
+    pub(crate) orders: Vec<ListedOrder>,
     /// Whether `orders` shows every row the venue listed under the `clientOrderId` it was placed
     /// with. This is the `orders_complete` an account snapshot built from the listing may claim.
     pub(crate) complete: bool,
@@ -2347,7 +2459,7 @@ pub(crate) fn convert_open_order_listing<T: BinanceOrderFields>(
     let orders = rows
         .iter()
         .filter_map(|row| {
-            let order = convert_open_order(row, exchange, instrument, known);
+            let order = convert_listed_order(row, exchange, instrument, known);
             complete &= order.is_some() && row.client_order_id().is_some();
             order
         })
@@ -2710,7 +2822,8 @@ pub(crate) struct ExecutionReport {
     #[serde(rename = "c")]
     pub(crate) client_order_id: Option<String>,
     /// `C`: on a `CANCELED` report, the cancelled order's client order id; on a `REPLACED` one, the
-    /// id the amend replaced. An empty string on every other report.
+    /// id the amend replaced, or an empty string when the amend kept it (observed on spot testnet).
+    /// An empty string on every other report.
     #[serde(rename = "C")]
     pub(crate) orig_client_order_id: Option<String>,
     /// `T`: transaction time, in milliseconds.
@@ -2880,6 +2993,13 @@ fn trade_order_is_live(status: &str) -> bool {
     matches!(status, "PARTIALLY_FILLED" | "FILLED")
 }
 
+/// Whether an `executionReport`'s order status (`X`) says the order has nothing left to fill, on a
+/// report whose execution type does not end the order itself: self-trade prevention, or an amend
+/// down to the filled quantity.
+fn report_left_nothing_to_fill(status: &str) -> bool {
+    matches!(status, "EXPIRED_IN_MATCH" | "EXPIRED" | "FILLED")
+}
+
 /// When an `executionReport`'s execution happened, and whose clock says so: its transaction time
 /// `T`, else its event time `E`, else this host's clock, as [`TimeSource::Host`].
 ///
@@ -2951,7 +3071,7 @@ pub(crate) fn convert_execution_report(
                 symbol,
                 cid,
                 order_id,
-                time_exchange,
+                (time_exchange, time_source),
             ));
         }
         "TRADE" => {
@@ -3054,7 +3174,7 @@ pub(crate) fn convert_execution_report(
                     symbol,
                     cid,
                     order_id,
-                    time_exchange,
+                    (time_exchange, time_source),
                 ));
             } else {
                 trace!(
@@ -3081,8 +3201,7 @@ pub(crate) fn convert_execution_report(
             // the expire modes the order leaves the book (`EXPIRED_IN_MATCH`); in `DECREMENT` it
             // may stay live with less left to fill, which an order snapshot cannot express.
             match report.order_status.as_deref() {
-                // The statuses Binance gives an order once prevention leaves it nothing to fill.
-                Some("EXPIRED_IN_MATCH" | "EXPIRED" | "FILLED") => buf.push(cancelled_event(
+                Some(status) if report_left_nothing_to_fill(status) => buf.push(cancelled_event(
                     report,
                     exchange,
                     symbol,
@@ -3127,18 +3246,67 @@ pub(crate) fn convert_execution_report(
             ));
         }
         "REPLACED" => {
-            // An amend (Order Amend Keep Priority): the order stays live with a new quantity and,
-            // unless the amend chose one, a new client order id in `c`; `C` holds the old one.
-            // This library sends no amends, so one came from outside it, and the engine, which
-            // knows the order by its old id, cannot follow it. A cancel-replace is not this: it
-            // reports `CANCELED` for the original and `NEW` for the replacement.
-            warn!(
-                %exchange, %symbol, %order_id,
-                client_order_id = %cid,
-                previous_client_order_id = report.orig_client_order_id.as_deref().unwrap_or(""),
-                "Binance order amended outside this client - the engine still holds it under its \
-                 old id and quantity"
-            );
+            // An amend (Order Amend Keep Priority): the order stays live under the same `orderId`
+            // with a smaller total quantity (`q`). Spot alone offers the amend; margin has no
+            // amend request, but its stream sends the same report shape, so a margin report is
+            // read the same way. A cancel-replace is not this: it reports `CANCELED` for the
+            // original and `NEW` for the replacement.
+            //
+            // An amend that kept the client order id leaves `C` empty (or naming the same id). One
+            // that took a new client order id names it in `c` and the old one in `C`, and only
+            // this report links them: later reports name the new id alone, and Binance no longer
+            // finds the order by the old one. So the report is linked to the order it renames, by
+            // its own `orderId` and the old client order id, for a reader to follow it.
+            //
+            // An amend down to the filled quantity or below ends the order: Binance sends this one
+            // report with `X = EXPIRED` (expiry reason `EXHAUSTED`) and no `EXPIRED` report after
+            // it, so this report ends the order, as expired, with what filled. Any status that
+            // leaves the order nothing to fill is read so, as self-trade prevention's are; only
+            // `EXPIRED` has been seen on an amend, which trades nothing.
+            let renamed_from = report
+                .orig_client_order_id
+                .as_deref()
+                .filter(|previous| !previous.is_empty() && *previous != cid.0.as_str())
+                .map(ClientOrderId::new);
+            let ended = match report.order_status.as_deref() {
+                Some(status) if rest_order_is_open(status) => false,
+                Some(status) if report_left_nothing_to_fill(status) => true,
+                // Any other status, or none, could describe a live order or an ended one, so it
+                // is taken as neither. Not sampled: each one leaves the engine holding the order
+                // as it was before the amend.
+                status => {
+                    warn!(
+                        %exchange, %symbol, %order_id,
+                        client_order_id = %cid,
+                        previous_client_order_id = renamed_from.as_ref().map(|c| c.0.as_str()),
+                        status = status.unwrap_or("<missing>"),
+                        "Binance REPLACED report with an order status (X) that is neither live \
+                         nor an end, dropping - the engine still holds the order as it was \
+                         before the amend"
+                    );
+                    return;
+                }
+            };
+            let Some(mut amended) = build_order_report(
+                report,
+                exchange,
+                symbol,
+                cid,
+                order_id.clone(),
+                (time_exchange, time_source),
+                ended,
+            ) else {
+                return;
+            };
+            if let Some(previous) = renamed_from {
+                amended = amended.with_replaces(Replaces::new(order_id).with_cid(previous));
+            }
+            buf.push(UnindexedAccountEvent::new(
+                exchange,
+                AccountEventKind::OrderSnapshot(
+                    rustrade_integration::collection::snapshot::Snapshot::new(amended),
+                ),
+            ));
         }
         _ => {
             // PENDING_NEW and PENDING_CANCEL are transient; the terminal state
@@ -3186,8 +3354,31 @@ fn convert_order_snapshot(
     symbol: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    time_exchange: DateTime<Utc>,
+    times: (DateTime<Utc>, TimeSource),
 ) -> Option<UnindexedAccountEvent> {
+    let order = build_order_report(report, exchange, symbol, cid, order_id, times, false)?;
+    Some(UnindexedAccountEvent::new(
+        exchange,
+        AccountEventKind::OrderSnapshot(rustrade_integration::collection::snapshot::Snapshot::new(
+            order,
+        )),
+    ))
+}
+
+/// The order a report describes, stating the terms it carries: live, or, when `expired`, ended
+/// as expired with what filled (`z`), as an amend that leaves nothing to fill ends it.
+///
+/// Returns `None` when a field the report cannot be built without is missing or unparseable;
+/// each such case is warned about individually.
+fn build_order_report(
+    report: &ExecutionReport,
+    exchange: ExchangeId,
+    symbol: InstrumentNameExchange,
+    cid: ClientOrderId,
+    order_id: OrderId,
+    (time_exchange, time_source): (DateTime<Utc>, TimeSource),
+    expired: bool,
+) -> Option<UnindexedOrderReport> {
     // parse_side already logs a warning on unknown values.
     let Some(side) = report.side.as_deref().and_then(parse_side) else {
         warn!(%exchange, %symbol, "Binance order report missing/unknown side (S), dropping snapshot");
@@ -3231,7 +3422,7 @@ fn convert_order_snapshot(
     )?;
     // Binance sends "0" as the price of kinds that carry no limit price, so read it only on the
     // kinds that do.
-    let price = if kind_has_limit_price(&kind) {
+    let price = if kind.has_limit_price() {
         match report.price.as_deref() {
             Some(p) => match Decimal::from_str(p) {
                 Ok(v) if !v.is_zero() => Some(v),
@@ -3265,15 +3456,29 @@ fn convert_order_snapshot(
             return None;
         }
     };
-    let time_in_force = parse_time_in_force(report.time_in_force.as_deref().unwrap_or("GTC"));
-    // Field `z`: the order's cumulative filled quantity. Usually 0 on a NEW, but read it there
-    // too in case of an immediate partial fill on an aggressive order; on a TRADE it is the whole
-    // point of the snapshot.
-    let filled_qty = report
-        .cumulative_filled_quantity
-        .as_deref()
-        .and_then(|s| Decimal::from_str(s).ok())
-        .unwrap_or(Decimal::ZERO);
+    let time_in_force = parse_time_in_force(order_type, report.time_in_force.as_deref());
+    let state = if expired {
+        let filled_qty = binance_filled_qty(
+            exchange,
+            &order_id,
+            report.cumulative_filled_quantity.as_deref(),
+        );
+        OrderState::expired(Expired::new(order_id, time_exchange, filled_qty))
+    } else {
+        // Field `z`: the order's cumulative filled quantity. Usually 0 on a NEW, but read it
+        // there too in case of an immediate partial fill on an aggressive order; on a TRADE it is
+        // the whole point of the snapshot.
+        let filled_qty = report
+            .cumulative_filled_quantity
+            .as_deref()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        OrderState::active(Open::new(
+            VenueOrderId::Assigned(order_id),
+            time_exchange,
+            filled_qty,
+        ))
+    };
 
     let order = Order {
         key: OrderKey::new(
@@ -3287,19 +3492,14 @@ fn convert_order_snapshot(
         quantity,
         kind,
         time_in_force,
-        state: OrderState::active(Open::new(
-            VenueOrderId::Assigned(order_id),
-            time_exchange,
-            filled_qty,
-        )),
+        state,
     };
 
-    Some(UnindexedAccountEvent::new(
-        exchange,
-        AccountEventKind::OrderSnapshot(rustrade_integration::collection::snapshot::Snapshot::new(
-            order,
-        )),
-    ))
+    // Binance reports a zero quantity for an order sized in the quote asset (`quoteOrderQty`),
+    // which `from_venue_read` leaves unstated.
+    let reported =
+        ReportedTerms::from_venue_read(time_source, &order.kind, order.price, order.quantity);
+    Some(OrderReport::new(order, reported))
 }
 
 // ---------------------------------------------------------------------------
@@ -3520,14 +3720,15 @@ pub(crate) fn parse_binance_order_rejection(
 ///   afresh, and with server-time sync the client reads Binance's time again before returning
 ///   ([`RateLimitTracker::after_failure`]), so a retry can succeed. A clock that stays wrong
 ///   keeps failing, so callers should bound retries.
-/// - `-1121` → [`ApiError::InstrumentInvalid`] when the request named one instrument; otherwise
-///   there is no instrument to attach, so it falls through.
+/// - a refusal of the symbol ([`refuses_symbol`]) → [`ApiError::InstrumentInvalid`] when the
+///   request named one instrument; otherwise there is no instrument to attach, so it falls
+///   through.
 /// - anything else → [`ApiError::RequestRejected`], prefixed with the symbol when the request
 ///   named one instrument, as Binance's text often does not say which, such as `-11001 Isolated
 ///   margin account does not exist.`
 fn parse_binance_query_rejection(
     msg: String,
-    instrument: Option<&InstrumentNameExchange>,
+    instrument: Option<(&InstrumentNameExchange, CallerText)>,
 ) -> UnindexedClientError {
     let api = if is_auth_failure(&msg) {
         ApiError::Unauthenticated(msg)
@@ -3535,9 +3736,11 @@ fn parse_binance_query_rejection(
         ApiError::rate_limited(None)
     } else if has_venue_failure_code(&msg) || contains_error_code(&msg, "-1021") {
         return UnindexedClientError::Connectivity(ConnectivityError::Socket(msg));
-    } else if let Some(instrument) = instrument.filter(|_| contains_error_code(&msg, "-1121")) {
+    } else if let Some((instrument, _)) =
+        instrument.filter(|&(instrument, text)| refuses_symbol(&msg, instrument, text))
+    {
         ApiError::InstrumentInvalid(instrument.clone(), msg)
-    } else if let Some(instrument) = instrument {
+    } else if let Some((instrument, _)) = instrument {
         ApiError::RequestRejected(format!("{}: {msg}", instrument.name()))
     } else {
         ApiError::RequestRejected(msg)
@@ -3545,16 +3748,61 @@ fn parse_binance_query_rejection(
     UnindexedClientError::Api(api)
 }
 
+/// What text the caller put into a request that names one symbol, which decides whether
+/// Binance's refusal of a malformed parameter can be read as a refusal of the symbol (see
+/// [`refuses_symbol`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerText {
+    /// The symbol is the only text from the caller. Every other parameter is a number, a time,
+    /// a flag, or text Binance gave.
+    SymbolOnly,
+    /// The request also carries other text from the caller, such as a client order id.
+    SymbolAndOther,
+}
+
+/// Whether Binance's refusal `msg` (carrying its code) of a request naming `symbol` refuses the
+/// symbol itself, so that no order, trade or rate can exist under it:
+///
+/// - `-1121` ("Invalid symbol."): Binance does not list it.
+/// - `-1100` (illegal characters): it is not spelled as Binance spells symbols, which never
+///   holds a lower-case letter.
+/// - `-1105` (a parameter was empty): it is empty.
+/// - `-1102` (a mandatory parameter was not sent, was empty or malformed), when the text names
+///   `'symbol'`: margin `myTrades` answers an empty symbol this way.
+///
+/// Spot's texts for `-1100` and `-1105` name the parameter, as `parameter 'symbol'`; margin's do
+/// not. A text naming a parameter counts only when it names the symbol. A text naming none
+/// counts with [`CallerText::SymbolOnly`]. With [`CallerText::SymbolAndOther`] other text from
+/// the caller could have drawn it, so it counts only when the symbol shows the fault itself: a
+/// lower-case letter for `-1100`, or empty for `-1105`. `-1102` always needs the text to name
+/// the symbol, as on a request this client builds it otherwise means a parameter the client
+/// left out.
+fn refuses_symbol(msg: &str, symbol: &InstrumentNameExchange, text: CallerText) -> bool {
+    let names_symbol = contains_ignore_case(msg, "parameter 'symbol'");
+    let names_none = !contains_ignore_case(msg, "parameter '");
+    let symbol = symbol.name().as_str();
+    let symbols_fault =
+        |shown: bool| names_symbol || (names_none && (text == CallerText::SymbolOnly || shown));
+    contains_error_code(msg, "-1121")
+        || (contains_error_code(msg, "-1100")
+            && symbols_fault(symbol.bytes().any(|b| b.is_ascii_lowercase())))
+        || (contains_error_code(msg, "-1105") && symbols_fault(symbol.is_empty()))
+        || (contains_error_code(msg, "-1102") && names_symbol)
+}
+
 /// Classify an `anyhow::Error` from a REST *query* (a non-order request, sent through
 /// [`rest_call_with_retry`]) into an [`UnindexedClientError`], so that
 /// [`is_transient`](crate::error::ClientError::is_transient) is true only for failures a retry
 /// can cure.
 ///
-/// Pass `instrument` when the request named a single instrument, so a `-1121` invalid-symbol
-/// rejection can say which.
+/// Pass `instrument` when the request named a single instrument, so a refusal of its symbol
+/// ([`refuses_symbol`]) can say which. The symbol must be the only text from the caller in the
+/// request ([`CallerText::SymbolOnly`]); for a request that may carry other text, such as a
+/// client order id, use [`classify_rest_symbol_query_error`].
 ///
 /// - [`CooldownActive`] (held back unsent) → [`ApiError::RateLimit`], with the cooldown's time
 ///   left as the wait.
+/// - [`RedirectRefused`] → [`ApiError::RequestRejected`].
 /// - The SDK's [`ParamBuildError`] (a request builder missing a required field) is a bug in this
 ///   client → [`UnindexedClientError::Internal`].
 /// - A [`ConnectorError`] is classified by [`classify_connector_error`], and a venue rejection by
@@ -3571,8 +3819,28 @@ pub(crate) fn classify_rest_query_error(
     e: &anyhow::Error,
     instrument: Option<&InstrumentNameExchange>,
 ) -> UnindexedClientError {
+    classify_rest_query_error_naming(e, instrument.map(|i| (i, CallerText::SymbolOnly)))
+}
+
+/// [`classify_rest_query_error`] for a request naming `instrument`, with `text` saying what else
+/// from the caller it carried.
+pub(crate) fn classify_rest_symbol_query_error(
+    e: &anyhow::Error,
+    instrument: &InstrumentNameExchange,
+    text: CallerText,
+) -> UnindexedClientError {
+    classify_rest_query_error_naming(e, Some((instrument, text)))
+}
+
+fn classify_rest_query_error_naming(
+    e: &anyhow::Error,
+    instrument: Option<(&InstrumentNameExchange, CallerText)>,
+) -> UnindexedClientError {
     if let Some(cooldown) = e.downcast_ref::<CooldownActive>() {
         return UnindexedClientError::Api(ApiError::rate_limited(Some(cooldown.remaining)));
+    }
+    if let Some(redirect) = e.downcast_ref::<RedirectRefused>() {
+        return UnindexedClientError::Api(ApiError::RequestRejected(redirect.to_string()));
     }
     if let Some(build) = e.downcast_ref::<ParamBuildError>() {
         return UnindexedClientError::Internal(format!("building Binance request: {build}"));
@@ -3601,24 +3869,40 @@ pub(crate) fn classify_rest_query_error(
 }
 
 /// Whether a REST query for one order failed because Binance does not know the order under the
-/// symbol it named: `-2013` (the order does not exist) or `-1121` (the symbol does not). Either way
-/// the venue has answered, and its answer is that there is no such order.
-pub(crate) fn is_unknown_order(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<ConnectorError>(),
+/// symbol it named: `-2013` (the order does not exist), or a refusal of the symbol
+/// ([`refuses_symbol`]: Binance does not list it, or it is miscased or empty), under which no
+/// order can exist. Either way the venue has answered, and its answer is that there is no such
+/// order. `text` says what else from the caller the request naming `instrument` carried.
+pub(crate) fn is_unknown_order(
+    e: &anyhow::Error,
+    instrument: &InstrumentNameExchange,
+    text: CallerText,
+) -> bool {
+    match e.downcast_ref::<ConnectorError>() {
         Some(
             ConnectorError::BadRequestError {
-                code: Some(-2013 | -1121),
-                ..
-            } | ConnectorError::NotFoundError {
-                code: Some(-2013 | -1121),
-                ..
-            } | ConnectorError::ConnectorClientError {
-                code: Some(-2013 | -1121),
+                code: Some(code),
+                msg,
                 ..
             }
-        )
-    )
+            | ConnectorError::NotFoundError {
+                code: Some(code),
+                msg,
+                ..
+            }
+            | ConnectorError::ConflictError {
+                code: Some(code),
+                msg,
+                ..
+            }
+            | ConnectorError::ConnectorClientError {
+                code: Some(code),
+                msg,
+                ..
+            },
+        ) => *code == -2013 || refuses_symbol(&with_code(msg, Some(*code)), instrument, text),
+        _ => false,
+    }
 }
 
 /// Map a failed `RestApiResponse::data()` into [`UnindexedClientError::Internal`].
@@ -3667,8 +3951,9 @@ pub(crate) fn optional_decimal(
 ///
 /// # Errors
 ///
-/// The SDK's error from the last attempt, or [`CooldownActive`] when a cooldown too long to sleep
-/// through held the request back unsent. Map either with [`classify_rest_query_error`] or
+/// The SDK's error from the last attempt; [`CooldownActive`] when a cooldown too long to sleep
+/// through held the request back unsent; or [`RedirectRefused`] for an answer with a redirect,
+/// which is neither followed nor sent again. Map any of them with [`classify_rest_query_error`] or
 /// [`classify_rest_order_error`].
 ///
 /// Generic over the SDK `RestApi` type (`R`) so it serves both the spot
@@ -3695,13 +3980,19 @@ where
 
 /// A REST answer, as far as the weight tracker reads one ([`RateLimitTracker::observe_rest`]).
 ///
-/// The SDK's [`RestApiResponse`], and the raw answer of a request sent past the SDK, whose error
-/// bodies the SDK would not keep.
+/// The SDK's [`RestApiResponse`], and a cancel-replace's legs, read from a success or from the
+/// SDK's error alike.
 pub(crate) trait RestAnswer {
     /// The rate limits Binance reported in the answer's `x-mbx-*` headers.
     fn rate_limits(&self) -> &[RestApiRateLimit];
     /// The answer's headers, named in lowercase.
     fn headers(&self) -> &HashMap<String, String>;
+    /// The refusal of this answer when it is a redirect (an HTTP 3xx). `None` by default, for an
+    /// answer that carries no status of its own: an implementor keeping the default must refuse a
+    /// redirect itself before it builds the answer, as `LegsAnswer::read` does.
+    fn redirect(&self) -> Option<RedirectRefused> {
+        None
+    }
 }
 
 impl<D> RestAnswer for RestApiResponse<D> {
@@ -3711,6 +4002,11 @@ impl<D> RestAnswer for RestApiResponse<D> {
 
     fn headers(&self) -> &HashMap<String, String> {
         &self.headers
+    }
+
+    /// The SDK returns every 4xx and 5xx as an error, so a status here is a 2xx or a 3xx.
+    fn redirect(&self) -> Option<RedirectRefused> {
+        RedirectRefused::of(self.status, &self.headers)
     }
 }
 
@@ -3762,6 +4058,9 @@ where
         match make_call(Arc::clone(rest)).await {
             Ok(response) => {
                 rate_limiter.observe_rest(&response, sent_ms);
+                if let Some(redirect) = response.redirect() {
+                    return Err(redirect.into());
+                }
                 return Ok((response, sent));
             }
             Err(e) if is_rate_limit_error(&e) => {
@@ -3834,120 +4133,155 @@ pub(crate) enum BinanceTimeInForce {
     Fok,
 }
 
+/// The time in force the Binance spot and margin clients take. `PostOnly` only on a limit order,
+/// which goes out as `LIMIT_MAKER`, and `FillOrKill` only on a limit-priced order (limit,
+/// stop-limit, take-profit-limit or fixed-limit trailing stop).
+pub(crate) const BINANCE_TIME_IN_FORCE: &[TimeInForceKind] = &[
+    TimeInForceKind::GoodUntilCancelled,
+    TimeInForceKind::PostOnly,
+    TimeInForceKind::ImmediateOrCancel,
+    TimeInForceKind::FillOrKill,
+];
+
+/// Why the time in force is refused when it is not in [`BINANCE_TIME_IN_FORCE`].
+const TIME_IN_FORCE_NOT_TAKEN: &str = "Binance takes only GoodUntilCancelled, ImmediateOrCancel \
+     or FillOrKill, and post_only only on a limit order";
+
+/// Why `post_only` is refused on any kind but a limit order.
+const POST_ONLY_LIMIT_ONLY: &str = "Binance takes post_only only on a limit order (LIMIT_MAKER)";
+
+/// Why `FillOrKill` is refused on an order kind that carries no `timeInForce`.
+const FILL_OR_KILL_LIMIT_PRICED_ONLY: &str = "Binance takes FillOrKill only on a limit-priced \
+     order: a market, stop, take-profit or trailing order carries no timeInForce and can fill in \
+     part";
+
+/// Why [`classify_order_kind_tif`] cannot send an order to Binance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unclassified {
+    /// Binance does not take the order's time in force for its kind, for the reason given.
+    TimeInForce(&'static str),
+    /// Binance does not take the order kind.
+    OrderKind,
+}
+
+impl Unclassified {
+    /// The error `client` answers an order of `kind` and `time_in_force` with.
+    pub(crate) fn into_order_error(
+        self,
+        client: &str,
+        kind: OrderKind,
+        time_in_force: TimeInForce,
+    ) -> UnindexedOrderError {
+        match self {
+            Self::TimeInForce(reason) => {
+                OrderError::unsupported_time_in_force(time_in_force, reason)
+            }
+            Self::OrderKind => OrderError::UnsupportedOrderType(format!(
+                "{client} does not support OrderKind::{kind:?}"
+            )),
+        }
+    }
+}
+
 /// Map a rustrade [`OrderKind`] + [`TimeInForce`] to Binance order semantics.
 ///
-/// Returns `None` for combinations Binance does not support (so callers surface
-/// `UnsupportedOrderType`). `TrailingStop` classifies to [`BinanceOrderType::StopLoss`] and
-/// `TrailingStopFixedLimit` to [`BinanceOrderType::StopLossLimit`], to which the caller adds a
-/// `trailingDelta` from [`trailing_delta_basis_points`] and an activation price as `stopPrice`.
-/// `TrailingStopLimit` classifies to `None`: Binance's trailing `STOP_LOSS_LIMIT` keeps its limit
-/// price fixed while the stop trails, where `TrailingStopLimit`'s limit follows the stop.
-/// `ConditionalUnresolved`, which is only read back, classifies to `None` too.
+/// Refuses a time in force outside [`BINANCE_TIME_IN_FORCE`] whatever the kind, rather than
+/// dropping it. A market, stop, take-profit or trailing order goes out with no `timeInForce`,
+/// since Binance takes none for them: a market order works on arrival, and a stop or take-profit
+/// rests until triggered and then works as a market order, which fills what it can and expires
+/// the rest. That is what `GoodUntilCancelled` and `ImmediateOrCancel` allow, so they are taken.
+/// `post_only` and `FillOrKill` are not, since such an order could take liquidity or fill in part,
+/// so both are refused on those kinds: `post_only` is taken on a limit order alone, and
+/// `FillOrKill` on a limit-priced one.
+///
+/// `TrailingStop` classifies to [`BinanceOrderType::StopLoss`] and `TrailingStopFixedLimit` to
+/// [`BinanceOrderType::StopLossLimit`], to which the caller adds a `trailingDelta` from
+/// [`trailing_delta_basis_points`] and an activation price as `stopPrice`. `TrailingStopLimit` is
+/// refused: Binance's trailing `STOP_LOSS_LIMIT` keeps its limit price fixed while the stop
+/// trails, where `TrailingStopLimit`'s limit follows the stop. `ConditionalUnresolved`, which is
+/// only read back, is refused too.
 pub(crate) fn classify_order_kind_tif(
     kind: OrderKind,
     tif: TimeInForce,
-) -> Option<(BinanceOrderType, Option<BinanceTimeInForce>)> {
+) -> Result<(BinanceOrderType, Option<BinanceTimeInForce>), Unclassified> {
+    // A kind Binance never takes is refused as a kind before its time in force is looked at, so
+    // the refusal names what has to change. Each taken kind reads the time in force only in its
+    // own arm.
+    let with_tif = |order_type| {
+        wire_time_in_force(tif)?
+            .map(|wire_tif| (order_type, Some(wire_tif)))
+            .ok_or(Unclassified::TimeInForce(POST_ONLY_LIMIT_ONLY))
+    };
+    let without_tif = |order_type| match tif {
+        TimeInForce::FillOrKill => Err(Unclassified::TimeInForce(FILL_OR_KILL_LIMIT_PRICED_ONLY)),
+        _ => wire_time_in_force(tif)?
+            .map(|_| (order_type, None))
+            .ok_or(Unclassified::TimeInForce(POST_ONLY_LIMIT_ONLY)),
+    };
+
     match kind {
-        OrderKind::Market => Some((BinanceOrderType::Market, None)),
-        OrderKind::Limit => match tif {
-            TimeInForce::GoodUntilCancelled { post_only: false } => {
-                Some((BinanceOrderType::Limit, Some(BinanceTimeInForce::Gtc)))
-            }
-            TimeInForce::GoodUntilCancelled { post_only: true } => {
-                // LIMIT_MAKER is Binance's post-only order type (rejects if
-                // it would immediately match as taker)
-                Some((BinanceOrderType::LimitMaker, None))
-            }
-            TimeInForce::FillOrKill => {
-                Some((BinanceOrderType::Limit, Some(BinanceTimeInForce::Fok)))
-            }
-            TimeInForce::ImmediateOrCancel => {
-                Some((BinanceOrderType::Limit, Some(BinanceTimeInForce::Ioc)))
-            }
-            // Binance does not support GTD (good-til-end-of-day), GTC-until-date, MOO, or MOC.
-            // Surface as unsupported rather than silently coercing — these have venue-specific
-            // semantics (e.g. an end-of-day auto-cancel) that a GTC coercion would silently drop,
-            // risking an unintended resting/overnight order.
-            TimeInForce::GoodUntilEndOfDay
-            | TimeInForce::GoodTillDate { .. }
-            | TimeInForce::AtOpen
-            | TimeInForce::AtClose => {
-                warn!(time_in_force = ?tif, "Binance does not support this TimeInForce");
-                None
-            }
-        },
+        OrderKind::Limit => Ok(match wire_time_in_force(tif)? {
+            Some(wire_tif) => (BinanceOrderType::Limit, Some(wire_tif)),
+            // LIMIT_MAKER is Binance's post-only order type (rejects if it would immediately
+            // match as taker).
+            None => (BinanceOrderType::LimitMaker, None),
+        }),
+        OrderKind::Market => without_tif(BinanceOrderType::Market),
         // Conditional orders: stop_price/trailing_delta set separately by the caller.
-        OrderKind::Stop { .. } => Some((BinanceOrderType::StopLoss, None)),
+        OrderKind::Stop { .. } => without_tif(BinanceOrderType::StopLoss),
+        OrderKind::TakeProfit { .. } => without_tif(BinanceOrderType::TakeProfit),
         OrderKind::TrailingStopFixedLimit {
             offset_type: TrailingOffsetType::Absolute,
             ..
         } => {
             warn!("{ABSOLUTE_TRAILING_OFFSET_UNSUPPORTED}");
-            None
+            Err(Unclassified::OrderKind)
         }
         // A fixed-limit trailing stop is a STOP_LOSS_LIMIT with a trailingDelta, so it takes the
         // time in force a stop-limit order does.
-        OrderKind::StopLimit { .. } | OrderKind::TrailingStopFixedLimit { .. } => match tif {
-            // StopLimit requires TIF like regular Limit orders.
-            TimeInForce::GoodUntilCancelled { post_only: false } => Some((
-                BinanceOrderType::StopLossLimit,
-                Some(BinanceTimeInForce::Gtc),
-            )),
-            TimeInForce::FillOrKill => Some((
-                BinanceOrderType::StopLossLimit,
-                Some(BinanceTimeInForce::Fok),
-            )),
-            TimeInForce::ImmediateOrCancel => Some((
-                BinanceOrderType::StopLossLimit,
-                Some(BinanceTimeInForce::Ioc),
-            )),
-            _ => {
-                warn!(time_in_force = ?tif, "Binance StopLimit does not support this TimeInForce");
-                None
-            }
-        },
-        OrderKind::TakeProfit { .. } => Some((BinanceOrderType::TakeProfit, None)),
-        OrderKind::TakeProfitLimit { .. } => match tif {
-            // TakeProfitLimit requires TIF like regular Limit orders.
-            TimeInForce::GoodUntilCancelled { post_only: false } => Some((
-                BinanceOrderType::TakeProfitLimit,
-                Some(BinanceTimeInForce::Gtc),
-            )),
-            TimeInForce::FillOrKill => Some((
-                BinanceOrderType::TakeProfitLimit,
-                Some(BinanceTimeInForce::Fok),
-            )),
-            TimeInForce::ImmediateOrCancel => Some((
-                BinanceOrderType::TakeProfitLimit,
-                Some(BinanceTimeInForce::Ioc),
-            )),
-            _ => {
-                warn!(time_in_force = ?tif, "Binance TakeProfitLimit does not support this TimeInForce");
-                None
-            }
-        },
+        OrderKind::StopLimit { .. } | OrderKind::TrailingStopFixedLimit { .. } => {
+            with_tif(BinanceOrderType::StopLossLimit)
+        }
+        OrderKind::TakeProfitLimit { .. } => with_tif(BinanceOrderType::TakeProfitLimit),
         // TrailingStop: Binance uses STOP_LOSS with a trailingDelta parameter. Only
         // BasisPoints and Percentage are supported; Absolute requires manual conversion by
         // the caller: basis_points = (absolute / price) * 10000.
         OrderKind::TrailingStop { offset_type, .. } => match offset_type {
             TrailingOffsetType::BasisPoints | TrailingOffsetType::Percentage => {
-                Some((BinanceOrderType::StopLoss, None))
+                without_tif(BinanceOrderType::StopLoss)
             }
             TrailingOffsetType::Absolute => {
                 warn!("{ABSOLUTE_TRAILING_OFFSET_UNSUPPORTED}");
-                None
+                Err(Unclassified::OrderKind)
             }
         },
         // Binance's trailing STOP_LOSS_LIMIT has a fixed limit price, not one that follows the
         // stop as TrailingStopLimit's does: that is TrailingStopFixedLimit.
         OrderKind::TrailingStopLimit { .. } => {
             warn!("Binance does not support TrailingStopLimit orders");
-            None
+            Err(Unclassified::OrderKind)
         }
         OrderKind::ConditionalUnresolved { .. } => {
             warn!("an unresolved order kind is only read back from a venue, never placed");
-            None
+            Err(Unclassified::OrderKind)
         }
+    }
+}
+
+/// Binance's `timeInForce` for `tif`, for a kind that sends one; `None` for `post_only`, which
+/// only a limit order carries, as its order type. A time in force outside
+/// [`BINANCE_TIME_IN_FORCE`] is refused.
+fn wire_time_in_force(tif: TimeInForce) -> Result<Option<BinanceTimeInForce>, Unclassified> {
+    match tif {
+        TimeInForce::GoodUntilCancelled { post_only: false } => Ok(Some(BinanceTimeInForce::Gtc)),
+        TimeInForce::GoodUntilCancelled { post_only: true } => Ok(None),
+        TimeInForce::ImmediateOrCancel => Ok(Some(BinanceTimeInForce::Ioc)),
+        TimeInForce::FillOrKill => Ok(Some(BinanceTimeInForce::Fok)),
+        TimeInForce::GoodUntilEndOfDay
+        | TimeInForce::GoodTillDate { .. }
+        | TimeInForce::AtOpen
+        | TimeInForce::AtClose
+        | TimeInForce::Unreported => Err(Unclassified::TimeInForce(TIME_IN_FORCE_NOT_TAKEN)),
     }
 }
 
@@ -4144,11 +4478,8 @@ fn classify_forbidden(msg: String) -> RequestFailure {
         // `RateLimited` carries no message, so log the body it replaces. A CDN's 403 body is a
         // full HTML page: log only its start. A 403 carries no wait.
         const LOG_EXCERPT_CHARS: usize = 256;
-        let excerpt = msg
-            .char_indices()
-            .nth(LOG_EXCERPT_CHARS)
-            .map_or(msg.as_str(), |(end, _)| &msg[..end]);
-        warn!(body = %excerpt, "Binance answered 403 (WAF limit); reporting RateLimit");
+        let body = excerpt(&msg, LOG_EXCERPT_CHARS);
+        warn!(%body, "Binance answered 403 (WAF limit); reporting RateLimit");
         RequestFailure::RateLimited(None)
     } else {
         RequestFailure::Unauthenticated(msg)
@@ -4191,16 +4522,21 @@ fn classify_connector_error(ce: &ConnectorError) -> RequestFailure {
         }
         // Splice the code in so callers can tell auth-failure subtypes apart (e.g. -2014
         // invalid key vs -2015 IP/permission).
-        ConnectorError::UnauthorizedError { msg, code } => {
+        ConnectorError::UnauthorizedError { msg, code, .. } => {
             RequestFailure::Unauthenticated(with_code(msg, *code))
         }
-        ConnectorError::ForbiddenError { msg, code } => classify_forbidden(with_code(msg, *code)),
+        ConnectorError::ForbiddenError { msg, code, .. } => {
+            classify_forbidden(with_code(msg, *code))
+        }
         ConnectorError::ServerError { msg, .. } | ConnectorError::NetworkError(msg) => {
             RequestFailure::Transport(msg.clone())
         }
-        ConnectorError::BadRequestError { msg, code }
-        | ConnectorError::NotFoundError { msg, code }
-        | ConnectorError::ConnectorClientError { msg, code } => {
+        // A 409 is a refusal too. The cancel-replace, whose partial failure answers 409, reads
+        // its legs before it gets here.
+        ConnectorError::BadRequestError { msg, code, .. }
+        | ConnectorError::NotFoundError { msg, code, .. }
+        | ConnectorError::ConflictError { msg, code, .. }
+        | ConnectorError::ConnectorClientError { msg, code, .. } => {
             // A codeless `ConnectorClientError` from the SDK's `http_request` is a transport or
             // response-decode failure, not a venue decision (genuine Binance rejections carry a
             // numeric code). These prefixes are the SDK's codeless transport/decode sites: the
@@ -4226,6 +4562,9 @@ fn classify_connector_error(ce: &ConnectorError) -> RequestFailure {
                 RequestFailure::Rejected(with_code(msg, *code))
             }
         }
+        // A kind the SDK has added since: whether the venue acted on the request is unknown, so
+        // an order is looked up rather than taken as refused.
+        _ => RequestFailure::Transport(ce.to_string()),
     }
 }
 
@@ -4240,6 +4579,7 @@ fn classify_connector_error(ce: &ConnectorError) -> RequestFailure {
 ///
 /// - [`CooldownActive`] (held back unsent) → [`ApiError::RateLimit`], with the cooldown's time
 ///   left as the wait.
+/// - [`RedirectRefused`] → [`ApiError::RequestRejected`]: the order was not placed.
 /// - 401 → [`ApiError::Unauthenticated`]; 429/418 → [`ApiError::RateLimit`], with Binance's
 ///   `Retry-After` as the wait; 403 → `Unauthenticated` when it is an auth failure, else
 ///   `RateLimit` (Binance's WAF limit), with no wait.
@@ -4254,6 +4594,9 @@ pub(crate) fn classify_rest_order_error(
 ) -> OrderError<AssetNameExchange, InstrumentNameExchange> {
     if let Some(cooldown) = e.downcast_ref::<CooldownActive>() {
         return OrderError::Rejected(ApiError::rate_limited(Some(cooldown.remaining)));
+    }
+    if let Some(redirect) = e.downcast_ref::<RedirectRefused>() {
+        return OrderError::Rejected(ApiError::RequestRejected(redirect.to_string()));
     }
     let Some(ce) = e.downcast_ref::<ConnectorError>() else {
         // Not an SDK ConnectorError — treat as opaque transport failure.
@@ -4279,6 +4622,7 @@ pub(crate) fn is_timestamp_rejection(e: &anyhow::Error) -> bool {
                 | ConnectorError::UnauthorizedError { code, .. }
                 | ConnectorError::ForbiddenError { code, .. }
                 | ConnectorError::NotFoundError { code, .. }
+                | ConnectorError::ConflictError { code, .. }
                 | ConnectorError::ConnectorClientError { code, .. }
         ) if *code == Some(INVALID_TIMESTAMP)
     )
@@ -4352,8 +4696,313 @@ fn order_error_from(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use crate::client::reconnect_budget::BackoffLimits;
+    use crate::client::{binance::sdk_errors, reconnect_budget::BackoffLimits};
+    use binance_sdk::common::{config::ConfigurationRestApi, utils::send_request};
     use futures::FutureExt as _;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_redirect_is_any_3xx_and_names_where_it_led() {
+        let to = HashMap::from([("location".to_owned(), "https://elsewhere/x".to_owned())]);
+        assert_eq!(RedirectRefused::of(299, &to), None);
+        assert_eq!(RedirectRefused::of(400, &to), None);
+        let unnamed = RedirectRefused::of(300, &HashMap::new()).unwrap();
+        assert_eq!(unnamed.location, None);
+        assert!(
+            unnamed
+                .to_string()
+                .contains("HTTP 300, a redirect, which is not followed"),
+            "{unnamed}"
+        );
+        let named = RedirectRefused::of(399, &to).unwrap();
+        assert_eq!(named.status, 399);
+        assert!(
+            named
+                .to_string()
+                .contains("HTTP 399, a redirect to https://elsewhere/x, which"),
+            "{named}"
+        );
+    }
+
+    /// Whatever answered with a redirect cannot put text of any length into the error: the
+    /// `Location` is cut by characters, so a multi-byte one is not split mid-character.
+    #[test]
+    fn a_redirect_keeps_a_bounded_location() {
+        let max = RedirectRefused::MAX_LOCATION_CHARS;
+        let at_max = "é".repeat(max);
+        let to = HashMap::from([("location".to_owned(), format!("{at_max}x"))]);
+        assert_eq!(
+            RedirectRefused::of(302, &to).unwrap().location,
+            Some(at_max.clone())
+        );
+        let to = HashMap::from([("location".to_owned(), at_max.clone())]);
+        assert_eq!(
+            RedirectRefused::of(302, &to).unwrap().location,
+            Some(at_max)
+        );
+    }
+
+    /// A refused redirect is not read as a rate limit, even when its `Location` holds Binance's
+    /// throttle texts or codes, and even under added context: it would be retried otherwise.
+    #[test]
+    fn a_redirect_is_never_a_rate_limit() {
+        for to in [
+            "https://x/Too many requests",
+            "https://x/?code=-1003",
+            "https://x/-1015",
+        ] {
+            let to = HashMap::from([("location".to_owned(), to.to_owned())]);
+            let refused = RedirectRefused::of(307, &to).unwrap();
+            assert!(!is_rate_limit_error(&refused.clone().into()), "{refused}");
+            let wrapped = anyhow::Error::from(refused.clone()).context("cancel-replace");
+            assert!(!is_rate_limit_error(&wrapped), "{refused}");
+            // The same text outside a refused redirect is a rate limit, so the check above is what
+            // keeps the refusal out.
+            assert!(
+                is_rate_limit_error(&anyhow::anyhow!("{refused}")),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A REST answer with a redirect is not followed, so the API key goes to no other host. It is
+    /// refused after one request: `RequestRejected` for a query and for an order alike.
+    #[tokio::test]
+    async fn a_redirect_answer_is_refused_unfollowed_and_unretried() {
+        let (server, elsewhere) = sdk_errors::redirecting().await;
+        let config = Arc::new(
+            ConfigurationRestApi::builder()
+                .api_key("key")
+                .api_secret("secret")
+                .base_path(server.uri())
+                .agent(refusing_redirects())
+                .build()
+                .unwrap(),
+        );
+        let tracker = RateLimitTracker::new(WeightPool::Spot);
+
+        let error = rest_call_with_retry(&config, &tracker, RequestKind::Order, |config| {
+            Box::pin(async move {
+                send_request::<serde_json::Value>(
+                    &config,
+                    "/api/v3/order",
+                    reqwest::Method::POST,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    None,
+                    false,
+                )
+                .await
+            })
+        })
+        .await
+        .err()
+        .expect("a redirect is refused");
+
+        let refused = error.downcast_ref::<RedirectRefused>().unwrap();
+        assert_eq!(refused.status, 302);
+        let to = format!("{}/elsewhere", elsewhere.uri());
+        assert_eq!(refused.location.as_deref(), Some(to.as_str()));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let said = refused.to_string();
+        assert_eq!(
+            classify_rest_query_error(&error, None),
+            UnindexedClientError::Api(ApiError::RequestRejected(said.clone()))
+        );
+        assert_eq!(
+            classify_rest_order_error(&error, &InstrumentNameExchange::new("BTCUSDT")),
+            OrderError::Rejected(ApiError::RequestRejected(said))
+        );
+    }
+
+    /// Every time in force outside the set is refused whatever the kind, `post_only` on every kind
+    /// but a limit order, and the kinds that send no `timeInForce` take the rest of the set: none
+    /// is dropped on the way to Binance.
+    #[test]
+    fn a_time_in_force_is_taken_from_the_set_or_refused_whatever_the_kind() {
+        use rust_decimal_macros::dec;
+
+        let price = dec!(100);
+        let trailing = |offset_type| OrderKind::TrailingStop {
+            offset: dec!(25),
+            offset_type,
+            activation_price: None,
+        };
+        // Every kind Binance takes, and what each sends when its time in force is taken.
+        let kinds = [
+            (OrderKind::Market, BinanceOrderType::Market, false),
+            (OrderKind::Limit, BinanceOrderType::Limit, true),
+            (
+                OrderKind::Stop {
+                    trigger_price: price,
+                },
+                BinanceOrderType::StopLoss,
+                false,
+            ),
+            (
+                OrderKind::StopLimit {
+                    trigger_price: price,
+                },
+                BinanceOrderType::StopLossLimit,
+                true,
+            ),
+            (
+                OrderKind::TakeProfit {
+                    trigger_price: price,
+                },
+                BinanceOrderType::TakeProfit,
+                false,
+            ),
+            (
+                OrderKind::TakeProfitLimit {
+                    trigger_price: price,
+                },
+                BinanceOrderType::TakeProfitLimit,
+                true,
+            ),
+            (
+                trailing(TrailingOffsetType::BasisPoints),
+                BinanceOrderType::StopLoss,
+                false,
+            ),
+            (
+                trailing(TrailingOffsetType::Percentage),
+                BinanceOrderType::StopLoss,
+                false,
+            ),
+            (
+                OrderKind::TrailingStopFixedLimit {
+                    offset: dec!(25),
+                    offset_type: TrailingOffsetType::BasisPoints,
+                    activation_price: None,
+                },
+                BinanceOrderType::StopLossLimit,
+                true,
+            ),
+        ];
+        let taken = [
+            (
+                TimeInForce::GoodUntilCancelled { post_only: false },
+                BinanceTimeInForce::Gtc,
+            ),
+            (TimeInForce::ImmediateOrCancel, BinanceTimeInForce::Ioc),
+            (TimeInForce::FillOrKill, BinanceTimeInForce::Fok),
+        ];
+        let not_taken = [
+            TimeInForce::GoodUntilEndOfDay,
+            TimeInForce::GoodTillDate {
+                expiry: DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
+            },
+            TimeInForce::AtOpen,
+            TimeInForce::AtClose,
+            TimeInForce::Unreported,
+        ];
+        let post_only = TimeInForce::GoodUntilCancelled { post_only: true };
+
+        for (kind, order_type, sends_tif) in kinds {
+            for (tif, wire) in taken {
+                // A kind with no `timeInForce` works as a market order, which can fill in part.
+                let expected = if sends_tif {
+                    Ok((order_type, Some(wire)))
+                } else if tif == TimeInForce::FillOrKill {
+                    Err(Unclassified::TimeInForce(FILL_OR_KILL_LIMIT_PRICED_ONLY))
+                } else {
+                    Ok((order_type, None))
+                };
+                assert_eq!(
+                    classify_order_kind_tif(kind, tif),
+                    expected,
+                    "{kind:?} {tif:?}"
+                );
+            }
+            for tif in not_taken {
+                assert!(!BINANCE_TIME_IN_FORCE.contains(&tif.kind()), "{tif:?}");
+                assert_eq!(
+                    classify_order_kind_tif(kind, tif),
+                    Err(Unclassified::TimeInForce(TIME_IN_FORCE_NOT_TAKEN)),
+                    "{kind:?} {tif:?}"
+                );
+            }
+            let expected = if kind == OrderKind::Limit {
+                Ok((BinanceOrderType::LimitMaker, None))
+            } else {
+                Err(Unclassified::TimeInForce(POST_ONLY_LIMIT_ONLY))
+            };
+            assert_eq!(
+                classify_order_kind_tif(kind, post_only),
+                expected,
+                "{kind:?}"
+            );
+        }
+        // A kind Binance never takes is refused as a kind, whatever its time in force.
+        let refused_kinds = [
+            trailing(TrailingOffsetType::Absolute),
+            OrderKind::TrailingStopFixedLimit {
+                offset: dec!(25),
+                offset_type: TrailingOffsetType::Absolute,
+                activation_price: None,
+            },
+            OrderKind::TrailingStopLimit {
+                offset: dec!(25),
+                offset_type: TrailingOffsetType::BasisPoints,
+                stop_price: price,
+                limit_offset: dec!(1),
+            },
+            OrderKind::ConditionalUnresolved {
+                family: ConditionalFamily::StopLimit,
+                trigger_price: Some(price),
+            },
+        ];
+        let every_tif = taken
+            .map(|(tif, _)| tif)
+            .into_iter()
+            .chain(not_taken)
+            .chain([post_only]);
+        for kind in refused_kinds {
+            for tif in every_tif.clone() {
+                assert_eq!(
+                    classify_order_kind_tif(kind, tif),
+                    Err(Unclassified::OrderKind),
+                    "{kind:?} {tif:?}"
+                );
+            }
+        }
+        for (tif, _) in taken {
+            assert!(BINANCE_TIME_IN_FORCE.contains(&tif.kind()), "{tif:?}");
+        }
+        assert!(BINANCE_TIME_IN_FORCE.contains(&post_only.kind()));
+        assert_eq!(BINANCE_TIME_IN_FORCE.len(), 4);
+    }
+
+    /// A refused time in force becomes `UnsupportedTimeInForce` naming it, and a refused kind
+    /// `UnsupportedOrderType` naming the client and the kind.
+    #[test]
+    fn a_refusal_becomes_the_error_for_what_was_refused() {
+        let tif = TimeInForce::AtClose;
+        assert_eq!(
+            Unclassified::TimeInForce(TIME_IN_FORCE_NOT_TAKEN).into_order_error(
+                "Binance Spot",
+                OrderKind::Market,
+                tif
+            ),
+            OrderError::unsupported_time_in_force(tif, TIME_IN_FORCE_NOT_TAKEN)
+        );
+        let refused = Unclassified::OrderKind.into_order_error(
+            "BinanceMargin",
+            OrderKind::Stop {
+                trigger_price: Decimal::ONE,
+            },
+            tif,
+        );
+        assert!(
+            matches!(
+                &refused,
+                OrderError::UnsupportedOrderType(msg)
+                    if msg.starts_with("BinanceMargin does not support OrderKind::Stop")
+            ),
+            "{refused:?}"
+        );
+    }
 
     /// Both clients' rustdoc state the REST balance lag allowance as a number, since public docs
     /// cannot link the crate-private constant. Change it only together with those docs.
@@ -4400,18 +5049,17 @@ mod tests {
     #[test]
     fn a_timestamp_rejection_is_read_from_the_code_of_either_api() {
         let rest = |code| {
-            anyhow::Error::new(ConnectorError::BadRequestError {
-                msg: "Timestamp for this request is outside of the recvWindow.".to_owned(),
+            anyhow::Error::new(sdk_errors::rest_refusal(
+                400,
                 code,
-            })
+                "Timestamp for this request is outside of the recvWindow.",
+            ))
         };
         let ws = |code| {
-            anyhow::Error::new(WebsocketError::ResponseError {
+            anyhow::Error::new(sdk_errors::ws_refusal(
                 code,
-                message: "Timestamp for this request was 1000ms ahead of the server's time."
-                    .to_owned(),
-                retry_after: None,
-            })
+                "Timestamp for this request was 1000ms ahead of the server's time.",
+            ))
         };
 
         assert!(is_timestamp_rejection(&rest(Some(-1021))));
@@ -4423,6 +5071,17 @@ mod tests {
         ));
         assert!(!is_timestamp_rejection(&rest(Some(-1022))));
         assert!(!is_timestamp_rejection(&rest(None)));
+        // Whatever the status the SDK has a variant for.
+        for status in [401, 403, 404, 409, 422] {
+            assert!(
+                is_timestamp_rejection(&anyhow::Error::new(sdk_errors::rest_refusal(
+                    status,
+                    Some(-1021),
+                    "Timestamp for this request is outside of the recvWindow.",
+                ))),
+                "{status}"
+            );
+        }
         assert!(!is_timestamp_rejection(&ws(-1022)));
         assert!(!is_timestamp_rejection(&anyhow::Error::new(
             ConnectorError::NetworkError("-1021".to_owned())
@@ -5091,6 +5750,46 @@ mod tests {
         }
     }
 
+    /// A listed row states its terms when it carries `updateTime`, the venue's time for them, and
+    /// none when it carries only `time`, its creation, or no time at all. A limit row's zero
+    /// price is not the venue's limit, nor is a zero quantity the venue's quantity.
+    #[test]
+    fn a_listed_row_states_its_terms_only_on_the_venues_time() {
+        let btc = InstrumentNameExchange::new("BTCUSDT");
+        let stated = |row: serde_json::Value| {
+            let rows = [spot_row(row)];
+            let listing =
+                convert_open_order_listing(&rows, ExchangeId::BinanceSpot, &btc, &|_| None);
+            let [listed] = <[ListedOrder; 1]>::try_from(listing.orders).expect("one order");
+            listed.into_report().reported
+        };
+        let limit = |extra| order_row("LIMIT", "NEW", extra);
+        assert_eq!(
+            stated(limit(serde_json::json!({"price": "95"}))),
+            ReportedTerms::ALL
+        );
+        assert_eq!(
+            stated(limit(
+                serde_json::json!({"price": "95", "updateTime": null})
+            )),
+            ReportedTerms::NONE
+        );
+        assert_eq!(
+            stated(limit(
+                serde_json::json!({"price": "95", "updateTime": null, "time": null})
+            )),
+            ReportedTerms::NONE
+        );
+        assert_eq!(
+            stated(limit(serde_json::json!({}))),
+            ReportedTerms::ALL.with_price(false)
+        );
+        assert_eq!(
+            stated(limit(serde_json::json!({"price": "95", "origQty": "0"}))),
+            ReportedTerms::ALL.with_quantity(false)
+        );
+    }
+
     /// A trailing STOP_LOSS_LIMIT row lists as a fixed-limit trailing stop with its limit price;
     /// a zero stopPrice is no activation price.
     #[test]
@@ -5108,7 +5807,7 @@ mod tests {
             ))];
             let listing =
                 convert_open_order_listing(&rows, ExchangeId::BinanceSpot, &btc, &|_| None);
-            let [order] = listing.orders.as_slice() else {
+            let [ListedOrder { order, .. }] = listing.orders.as_slice() else {
                 panic!("one order: {:?}", listing.orders);
             };
             assert_eq!(
@@ -5224,7 +5923,7 @@ mod tests {
         let described: Vec<_> = listing
             .orders
             .iter()
-            .map(|order| (order.key.cid.0.as_str(), order.kind, order.price))
+            .map(|ListedOrder { order, .. }| (order.key.cid.0.as_str(), order.kind, order.price))
             .collect();
         assert_eq!(
             described,
@@ -5297,7 +5996,9 @@ mod tests {
             let kinds: Vec<_> = listing
                 .orders
                 .iter()
-                .map(|order| (order.key.cid.0.as_str(), order.kind, order.price))
+                .map(|ListedOrder { order, .. }| {
+                    (order.key.cid.0.as_str(), order.kind, order.price)
+                })
                 .collect();
             let limit = family.has_limit_price().then_some(dec!(95));
             assert_eq!(
@@ -5316,6 +6017,13 @@ mod tests {
                 ],
                 "{order_type}"
             );
+            // The row's own kind is the venue's; the one the client knew the order by is not.
+            let kinds_stated: Vec<_> = listing
+                .orders
+                .into_iter()
+                .map(|listed| listed.into_report().reported.kind)
+                .collect();
+            assert_eq!(kinds_stated, [true, false, false], "{order_type}");
         }
     }
 
@@ -5653,15 +6361,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn frame_excerpt_cuts_at_200_characters_on_a_char_boundary() {
-        assert_eq!(frame_excerpt("short"), "short");
-        let exact = "a".repeat(200);
-        assert_eq!(frame_excerpt(&exact), exact);
-        let long = "é".repeat(300);
-        assert_eq!(frame_excerpt(&long).chars().count(), 200);
-    }
-
     /// A `myTrades` execution reduced to the fields recovery's order totals read.
     #[derive(Debug, Clone, Copy)]
     struct Execution {
@@ -5904,54 +6603,61 @@ mod tests {
         );
     }
 
-    fn classify(
-        msg: &str,
-        code: Option<i64>,
-    ) -> OrderError<AssetNameExchange, InstrumentNameExchange> {
-        let err = anyhow::Error::new(ConnectorError::ConnectorClientError {
-            msg: msg.to_string(),
-            code,
-        });
-        classify_rest_order_error(&err, &InstrumentNameExchange::new("BTCUSDT"))
-    }
-
     #[test]
     fn codeless_transport_failures_map_to_connectivity() {
         // The SDK's codeless transport/decode wrappers (http_request error arm) must classify as
         // Connectivity — venue status unknown — never as a definitive rejection. Misreporting one
         // of these as Rejected risks a phantom position when the order actually reached the engine.
-        // This test also pins the brittle prefix list against silent SDK message-format drift.
-        for msg in [
-            "HTTP request failed: connection reset",
-            "Failed to get response bytes: error reading body",
-            "Failed to decompress gzip response",
-            "Failed to convert response to UTF-8: invalid utf-8 sequence",
+        // Each error is the SDK's own, so this also pins the brittle prefix list against silent
+        // SDK message-format drift.
+        for (ce, which) in [
+            (
+                sdk_errors::rest_transport_error(),
+                "connection closed unanswered",
+            ),
+            (sdk_errors::rest_truncated_error(), "body cut short"),
+            (
+                sdk_errors::rest_error(200, "not gzip", &[("content-encoding", "gzip")]),
+                "bad gzip",
+            ),
+            (sdk_errors::rest_error(200, [0xff, 0xfe], &[]), "bad UTF-8"),
         ] {
             assert!(
-                matches!(classify(msg, None), OrderError::Connectivity(_)),
-                "expected Connectivity for {msg:?}"
+                matches!(classify_err(ce), OrderError::Connectivity(_)),
+                "expected Connectivity for {which}"
             );
         }
     }
 
     #[test]
     fn coded_error_maps_to_rejection() {
-        // A genuine matching-engine rejection carries a Binance numeric code.
+        // A genuine matching-engine rejection carries a Binance numeric code, whatever the status
+        // the SDK has no variant of its own for.
         assert!(matches!(
-            classify("Account has insufficient balance.", Some(-2010)),
+            classify_err(sdk_errors::rest_refusal(
+                422,
+                Some(-2010),
+                "Account has insufficient balance."
+            )),
             OrderError::Rejected(_)
         ));
     }
 
     #[test]
     fn codeless_non_transport_status_error_maps_to_rejection() {
-        // An unusual HTTP error *status* with no Binance code (SDK's catch-all `_` arm) did reach
-        // the venue, so it must remain a rejection — not be swallowed as connectivity by an
-        // over-broad `code.is_none()` guard. This is the distinction the prefix match preserves.
-        assert!(matches!(
-            classify("Conflict", None),
-            OrderError::Rejected(_)
-        ));
+        // An unusual HTTP error *status* with no Binance code (SDK's catch-all `_` arm), or a 409
+        // (its own variant since binance-sdk 78), did reach the venue, so it must remain a
+        // rejection — not be swallowed as connectivity by an over-broad `code.is_none()` guard.
+        // This is the distinction the prefix match preserves.
+        for status in [409, 422] {
+            assert!(
+                matches!(
+                    classify_err(sdk_errors::rest_error(status, "Conflict", &[])),
+                    OrderError::Rejected(_)
+                ),
+                "{status}"
+            );
+        }
     }
 
     fn classify_err(ce: ConnectorError) -> OrderError<AssetNameExchange, InstrumentNameExchange> {
@@ -5965,16 +6671,8 @@ mod tests {
     fn rate_limit_variants_map_to_rejection_ratelimit() {
         // 429/418 surface as RateLimit so callers can back off; venue did respond.
         for ce in [
-            ConnectorError::TooManyRequestsError {
-                msg: "Too many requests.".to_string(),
-                code: Some(-1003),
-                retry_after: None,
-            },
-            ConnectorError::RateLimitBanError {
-                msg: "IP banned.".to_string(),
-                code: Some(-1003),
-                retry_after: None,
-            },
+            sdk_errors::rest_refusal(429, Some(-1003), "Too many requests."),
+            sdk_errors::rest_refusal(418, Some(-1003), "IP banned."),
         ] {
             assert!(matches!(
                 classify_err(ce),
@@ -5987,14 +6685,12 @@ mod tests {
     fn auth_variants_map_to_unauthenticated() {
         // A 401, or a 403 that is an auth failure, is a definitive auth rejection.
         for ce in [
-            ConnectorError::UnauthorizedError {
-                msg: "bad key".to_string(),
-                code: Some(-2014),
-            },
-            ConnectorError::ForbiddenError {
-                msg: "Invalid API-key, IP, or permissions for action.".to_string(),
-                code: Some(-2015),
-            },
+            sdk_errors::rest_refusal(401, Some(-2014), "bad key"),
+            sdk_errors::rest_refusal(
+                403,
+                Some(-2015),
+                "Invalid API-key, IP, or permissions for action.",
+            ),
         ] {
             assert!(matches!(
                 classify_err(ce),
@@ -6006,14 +6702,21 @@ mod tests {
     #[test]
     fn server_and_network_variants_map_to_connectivity() {
         // 5xx / transport failures leave the order's venue status unknown → Connectivity.
-        for ce in [
-            ConnectorError::ServerError {
-                msg: "internal error".to_string(),
-                status_code: Some(503),
-            },
-            ConnectorError::NetworkError("connection reset".to_string()),
+        // Each carries its own message, not the SDK's `Display` of the error.
+        for (ce, msg) in [
+            (
+                sdk_errors::rest_error(503, "internal error", &[]),
+                "Server error: 503",
+            ),
+            (
+                ConnectorError::NetworkError("connection reset".to_string()),
+                "connection reset",
+            ),
         ] {
-            assert!(matches!(classify_err(ce), OrderError::Connectivity(_)));
+            assert_eq!(
+                classify_err(ce),
+                OrderError::Connectivity(ConnectivityError::Socket(msg.to_string()))
+            );
         }
     }
 
@@ -6027,10 +6730,7 @@ mod tests {
     }
 
     fn bad_request(code: i64, msg: &str) -> ConnectorError {
-        ConnectorError::BadRequestError {
-            msg: msg.to_string(),
-            code: Some(code),
-        }
+        sdk_errors::rest_refusal(400, Some(code), msg)
     }
 
     #[test]
@@ -6067,6 +6767,109 @@ mod tests {
             panic!("expected RequestRejected, got {err:?}");
         };
         assert!(!msg.contains("BTCUSDT"), "{msg:?}");
+    }
+
+    /// Binance's answers to a miscased or empty symbol, as spot testnet and production cross
+    /// margin gave them for `openOrders` and `myTrades` (2026-11-24).
+    const SPOT_MISCASED: (i64, &str) = (
+        -1100,
+        "Illegal characters found in parameter 'symbol'; legal range is \
+         '^[\\w\\-._&&[^a-z]]{1,50}$'.",
+    );
+    const SPOT_EMPTY: (i64, &str) = (-1105, "Parameter 'symbol' was empty.");
+    const MARGIN_MISCASED: (i64, &str) = (-1100, "Illegal characters found in a parameter.");
+    const MARGIN_EMPTY: (i64, &str) = (-1105, "A parameter was empty.");
+    const MARGIN_TRADES_EMPTY: (i64, &str) = (
+        -1102,
+        "Mandatory parameter 'symbol' was not sent, was empty/null, or malformed.",
+    );
+
+    #[test]
+    fn a_query_refusing_the_symbols_spelling_is_an_invalid_instrument() {
+        use CallerText::{SymbolAndOther, SymbolOnly};
+        let classify = |name: &str, (code, msg): (i64, &str), text| {
+            classify_rest_symbol_query_error(
+                &anyhow::Error::new(bad_request(code, msg)),
+                &InstrumentNameExchange::new(name),
+                text,
+            )
+        };
+        let is_invalid = |name: &str, err: &UnindexedClientError| {
+            matches!(
+                err,
+                UnindexedClientError::Api(ApiError::InstrumentInvalid(i, msg))
+                    if i.name().as_str() == name && msg.starts_with('-')
+            )
+        };
+        let is_rejected = |name: &str, err: &UnindexedClientError| {
+            matches!(
+                err,
+                UnindexedClientError::Api(ApiError::RequestRejected(msg))
+                    if msg.starts_with(&format!("{name}: "))
+            )
+        };
+
+        // Texts that name the symbol count whatever else the caller sent.
+        for (name, refusal) in [
+            ("btcusdt", SPOT_MISCASED),
+            ("", SPOT_EMPTY),
+            ("", MARGIN_TRADES_EMPTY),
+        ] {
+            for text in [SymbolOnly, SymbolAndOther] {
+                let err = classify(name, refusal, text);
+                assert!(is_invalid(name, &err), "{refusal:?} {text:?}: got {err:?}");
+            }
+        }
+        // Margin's texts name no parameter. They count when the symbol is the caller's only
+        // text, or when the symbol shows the fault itself; otherwise a client order id could
+        // have drawn them.
+        for (name, refusal, shows_fault) in [
+            ("btcusdt", MARGIN_MISCASED, true),
+            ("BTC/USDT", MARGIN_MISCASED, false),
+            ("", MARGIN_MISCASED, false),
+            ("", MARGIN_EMPTY, true),
+            ("btcusdt", MARGIN_EMPTY, false),
+        ] {
+            let err = classify(name, refusal, SymbolOnly);
+            assert!(is_invalid(name, &err), "{name:?} {refusal:?}: got {err:?}");
+            let err = classify(name, refusal, SymbolAndOther);
+            if shows_fault {
+                assert!(is_invalid(name, &err), "{name:?} {refusal:?}: got {err:?}");
+            } else {
+                assert!(is_rejected(name, &err), "{name:?} {refusal:?}: got {err:?}");
+            }
+        }
+        // Another parameter refused is not the symbol, even a miscased one.
+        for text in [SymbolOnly, SymbolAndOther] {
+            let refusal = (
+                -1100,
+                "Illegal characters found in parameter 'origClientOrderId'.",
+            );
+            let err = classify("btcusdt", refusal, text);
+            assert!(is_rejected("btcusdt", &err), "{text:?}: got {err:?}");
+            let refusal = (-1105, "Parameter 'origClientOrderId' was empty.");
+            let err = classify("", refusal, text);
+            assert!(is_rejected("", &err), "{text:?}: got {err:?}");
+            // -1102 is a parameter this client left out unless it names the symbol.
+            let refusal = (-1102, "Mandatory parameter 'orderId' was not sent.");
+            let err = classify("", refusal, text);
+            assert!(is_rejected("", &err), "{text:?}: got {err:?}");
+        }
+
+        // `classify_rest_query_error` reads its instrument as the caller's only text.
+        let err = classify_rest_query_error(
+            &anyhow::Error::new(bad_request(MARGIN_MISCASED.0, MARGIN_MISCASED.1)),
+            Some(&InstrumentNameExchange::new("BTC/USDT")),
+        );
+        assert!(is_invalid("BTC/USDT", &err), "got {err:?}");
+        // With no single instrument in the request there is none to name.
+        for (code, msg) in [SPOT_MISCASED, SPOT_EMPTY, MARGIN_TRADES_EMPTY] {
+            let err = classify_rest_query_error(&anyhow::Error::new(bad_request(code, msg)), None);
+            assert!(
+                matches!(err, UnindexedClientError::Api(ApiError::RequestRejected(_))),
+                "{code}: got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -6142,14 +6945,8 @@ mod tests {
     #[test]
     fn query_transport_server_and_throttle_failures_classify_like_orders() {
         for ce in [
-            ConnectorError::ConnectorClientError {
-                msg: "HTTP request failed: connection reset".to_string(),
-                code: None,
-            },
-            ConnectorError::ServerError {
-                msg: "Server error: 503".to_string(),
-                status_code: Some(503),
-            },
+            sdk_errors::rest_transport_error(),
+            sdk_errors::rest_error(503, "", &[]),
             ConnectorError::NetworkError("connection reset".to_string()),
         ] {
             let err = classify_query(ce);
@@ -6160,20 +6957,21 @@ mod tests {
             assert!(err.is_transient());
         }
 
-        let err = classify_query(ConnectorError::TooManyRequestsError {
-            msg: "Too many requests.".to_string(),
-            code: Some(-1003),
-            retry_after: None,
-        });
+        let err = classify_query(sdk_errors::rest_refusal(
+            429,
+            Some(-1003),
+            "Too many requests.",
+        ));
         assert!(matches!(
             err,
             UnindexedClientError::Api(ApiError::RateLimit { .. })
         ));
 
-        let err = classify_query(ConnectorError::UnauthorizedError {
-            msg: "API-key format invalid.".to_string(),
-            code: Some(-2014),
-        });
+        let err = classify_query(sdk_errors::rest_refusal(
+            401,
+            Some(-2014),
+            "API-key format invalid.",
+        ));
         let UnindexedClientError::Api(ApiError::Unauthenticated(msg)) = &err else {
             panic!("expected Unauthenticated, got {err:?}");
         };
@@ -6197,10 +6995,7 @@ mod tests {
     fn a_response_body_that_does_not_decode_is_internal() {
         // What binance-sdk's `data()` returns when the body does not fit its model: the
         // `serde_json` error as a codeless `ConnectorClientError`.
-        let err = response_decode_error(ConnectorError::ConnectorClientError {
-            msg: "invalid type: map, expected a sequence at line 1 column 0".to_string(),
-            code: None,
-        });
+        let err = response_decode_error(sdk_errors::rest_decode_error());
         assert!(
             matches!(&err, UnindexedClientError::Internal(msg) if msg.contains("invalid type")),
             "got {err:?}"
@@ -6241,19 +7036,21 @@ mod tests {
     #[test]
     fn a_forbidden_query_is_an_auth_failure_only_when_it_says_so() {
         // Binance documents 403 as its WAF limit: back off and retry.
-        let err = classify_query(ConnectorError::ForbiddenError {
-            msg: "<html>403 Forbidden</html>".to_string(),
-            code: None,
-        });
+        let err = classify_query(sdk_errors::rest_error(
+            403,
+            "<html>403 Forbidden</html>",
+            &[],
+        ));
         assert!(
             matches!(err, UnindexedClientError::Api(ApiError::RateLimit { .. })),
             "got {err:?}"
         );
 
-        let err = classify_query(ConnectorError::ForbiddenError {
-            msg: "Invalid API-key, IP, or permissions for action.".to_string(),
-            code: Some(-2015),
-        });
+        let err = classify_query(sdk_errors::rest_refusal(
+            403,
+            Some(-2015),
+            "Invalid API-key, IP, or permissions for action.",
+        ));
         assert!(
             matches!(err, UnindexedClientError::Api(ApiError::Unauthenticated(_))),
             "got {err:?}"
@@ -6278,10 +7075,11 @@ mod tests {
     fn an_order_forbidden_by_the_waf_is_a_rate_limit() {
         // Refused at the edge: the order never reached the matching engine.
         assert!(matches!(
-            classify_err(ConnectorError::ForbiddenError {
-                msg: "<html>403 Forbidden</html>".to_string(),
-                code: None,
-            }),
+            classify_err(sdk_errors::rest_error(
+                403,
+                "<html>403 Forbidden</html>",
+                &[]
+            )),
             OrderError::Rejected(ApiError::RateLimit { .. })
         ));
     }
@@ -6290,10 +7088,11 @@ mod tests {
     fn an_order_the_venue_failed_has_an_unknown_status() {
         // Binance: the order may have executed. A definitive rejection would hide a fill.
         for code in [-1000, -1001, -1006, -1007, -1008] {
-            let err = classify_err(ConnectorError::BadRequestError {
-                msg: "Timeout waiting for response from backend server.".to_string(),
-                code: Some(code),
-            });
+            let err = classify_err(sdk_errors::rest_refusal(
+                400,
+                Some(code),
+                "Timeout waiting for response from backend server.",
+            ));
             assert!(
                 matches!(err, OrderError::Connectivity(_)),
                 "{code}: got {err:?}"
@@ -6317,10 +7116,7 @@ mod tests {
             (-1022, "Signature for this request is not valid."),
             (-2014, "API-key format invalid."),
         ] {
-            let err = classify_err(ConnectorError::BadRequestError {
-                msg: msg.to_string(),
-                code: Some(code),
-            });
+            let err = classify_err(sdk_errors::rest_refusal(400, Some(code), msg));
             assert!(
                 matches!(err, OrderError::Rejected(ApiError::Unauthenticated(_))),
                 "{code}: got {err:?}"
@@ -6330,10 +7126,11 @@ mod tests {
 
     #[test]
     fn a_definitive_order_rejection_is_still_a_rejection() {
-        let err = classify_err(ConnectorError::BadRequestError {
-            msg: "Account has insufficient balance for requested action.".to_string(),
-            code: Some(-2010),
-        });
+        let err = classify_err(sdk_errors::rest_refusal(
+            400,
+            Some(-2010),
+            "Account has insufficient balance for requested action.",
+        ));
         assert!(
             matches!(
                 err,
@@ -6374,10 +7171,7 @@ mod tests {
             ),
         ];
         for (msg, expected) in cases {
-            let rest = classify_err(ConnectorError::BadRequestError {
-                msg: msg.to_string(),
-                code: Some(-2010),
-            });
+            let rest = classify_err(sdk_errors::rest_refusal(400, Some(-2010), msg));
             assert!(expected(&rest), "REST {msg:?}: got {rest:?}");
 
             let ws = classify_ws(-2010, msg);
@@ -6420,10 +7214,7 @@ mod tests {
                 BorrowRejectReason::InventoryUnavailable,
             ),
         ] {
-            let rest = classify_err(ConnectorError::BadRequestError {
-                msg: msg.to_string(),
-                code: Some(code),
-            });
+            let rest = classify_err(sdk_errors::rest_refusal(400, Some(code), msg));
             let expected =
                 BorrowReject::new(reason, Some(code.to_string()), format!("{code} {msg}"));
             assert_eq!(
@@ -6452,10 +7243,7 @@ mod tests {
     #[test]
     fn a_trailing_stop_limit_only_refusal_is_an_unsupported_order_type() {
         let msg = "Trailing stop order only supports limit type.";
-        let rest = classify_err(ConnectorError::BadRequestError {
-            msg: msg.to_string(),
-            code: Some(-3111),
-        });
+        let rest = classify_err(sdk_errors::rest_refusal(400, Some(-3111), msg));
         assert_eq!(
             rest,
             OrderError::UnsupportedOrderType(format!("-3111 {msg}"))
@@ -6480,10 +7268,7 @@ mod tests {
     fn a_stop_without_a_limit_refusal_is_an_unsupported_order_type() {
         let msg = "STOP_LOSS and TAKE_PROFIT orders, whether placed standalone or as a leg of an \
                    order list, are not supported for this account.";
-        let rest = classify_err(ConnectorError::BadRequestError {
-            msg: msg.to_string(),
-            code: Some(-3116),
-        });
+        let rest = classify_err(sdk_errors::rest_refusal(400, Some(-3116), msg));
         assert_eq!(
             rest,
             OrderError::UnsupportedOrderType(format!("-3116 {msg}"))
@@ -6572,11 +7357,7 @@ mod tests {
 
     fn classify_ws(code: i64, message: &str) -> Option<UnindexedOrderError> {
         classify_ws_order_error(
-            &anyhow::Error::new(WebsocketError::ResponseError {
-                code,
-                message: message.to_string(),
-                retry_after: None,
-            }),
+            &anyhow::Error::new(sdk_errors::ws_refusal(code, message)),
             &InstrumentNameExchange::new("BTCUSDT"),
         )
     }
@@ -6676,12 +7457,8 @@ mod tests {
     async fn only_a_rate_limit_refusal_of_a_stream_connect_starts_a_cooldown() {
         let handshake = |msg: &str| anyhow::Error::new(WebsocketError::Handshake(msg.into()));
         let response = |code, retry_after| {
-            anyhow::Error::new(WebsocketError::ResponseError {
-                code,
-                message: "refused".to_string(),
-                retry_after,
-            })
-            .context("subscribing")
+            anyhow::Error::new(ws_refusal_until(code, "refused", retry_after))
+                .context("subscribing")
         };
         let about = |tracker: &RateLimitTracker, wait: Duration| {
             tracker
@@ -6791,11 +7568,10 @@ mod tests {
         );
 
         // A context layer must not hide the code.
-        let wrapped = anyhow::Error::new(WebsocketError::ResponseError {
-            code: -1007,
-            message: "Timeout waiting for response from backend server.".to_string(),
-            retry_after: None,
-        })
+        let wrapped = anyhow::Error::new(sdk_errors::ws_refusal(
+            -1007,
+            "Timeout waiting for response from backend server.",
+        ))
         .context("outer");
         let err = classify_ws_order_error(&wrapped, &InstrumentNameExchange::new("BTCUSDT"));
         assert!(
@@ -6811,16 +7587,18 @@ mod tests {
 
     #[test]
     fn a_waf_403_is_backed_off_as_a_rate_limit_but_an_auth_403_is_not() {
-        let waf = anyhow::Error::new(ConnectorError::ForbiddenError {
-            msg: "<html>403 Forbidden</html>".to_string(),
-            code: None,
-        });
+        let waf = anyhow::Error::new(sdk_errors::rest_error(
+            403,
+            "<html>403 Forbidden</html>",
+            &[],
+        ));
         assert!(is_rate_limit_error(&waf));
 
-        let auth = anyhow::Error::new(ConnectorError::ForbiddenError {
-            msg: "Invalid API-key, IP, or permissions for action.".to_string(),
-            code: Some(-2015),
-        });
+        let auth = anyhow::Error::new(sdk_errors::rest_refusal(
+            403,
+            Some(-2015),
+            "Invalid API-key, IP, or permissions for action.",
+        ));
         assert!(!is_rate_limit_error(&auth));
     }
 
@@ -7039,6 +7817,20 @@ mod tests {
         );
     }
 
+    /// The SDK's error for a WS-API refusal with `code`, `msg` and, when set, the `retryAfter`
+    /// epoch in its `data`. A non-negative `code` is sent as the status, with no code in the
+    /// error, which is when the SDK falls back to the status.
+    fn ws_refusal_until(code: i64, msg: &str, retry_after: Option<i64>) -> WebsocketError {
+        let mut error = match u16::try_from(code) {
+            Ok(_) => serde_json::json!({ "msg": msg }),
+            Err(_) => serde_json::json!({ "code": code, "msg": msg }),
+        };
+        if let Some(until) = retry_after {
+            error["data"] = serde_json::json!({ "retryAfter": until });
+        }
+        sdk_errors::ws_error(u16::try_from(code).unwrap_or(400), error)
+    }
+
     /// A WS-API ban epoch `ms` from now.
     fn epoch_in(ms: u64) -> i64 {
         i64::try_from(unix_ms()).unwrap() + i64::try_from(ms).unwrap()
@@ -7046,11 +7838,11 @@ mod tests {
 
     fn classify_ws_with_retry_after(code: i64, retry_after: Option<i64>) -> UnindexedOrderError {
         classify_ws_order_error(
-            &anyhow::Error::new(WebsocketError::ResponseError {
+            &anyhow::Error::new(ws_refusal_until(
                 code,
-                message: "Way too much request weight used; IP banned.".to_string(),
+                "Way too much request weight used; IP banned.",
                 retry_after,
-            }),
+            )),
             &InstrumentNameExchange::new("BTCUSDT"),
         )
         .expect("a ResponseError is a venue response")
@@ -7101,22 +7893,17 @@ mod tests {
     /// REST's `Retry-After`, in seconds, is the wait on a 429 and a 418, for orders and queries.
     #[test]
     fn a_rest_rate_limit_reports_its_retry_after() {
-        let refusal = |banned: bool, retry_after| {
-            let msg = "Too many requests.".to_string();
-            let code = Some(-1003);
-            if banned {
-                ConnectorError::RateLimitBanError {
-                    msg,
-                    code,
-                    retry_after,
-                }
-            } else {
-                ConnectorError::TooManyRequestsError {
-                    msg,
-                    code,
-                    retry_after,
-                }
-            }
+        let refusal = |banned: bool, retry_after: Option<u32>| {
+            let retry_after = retry_after.map(|secs| secs.to_string());
+            let headers: Vec<(&str, &str)> = retry_after
+                .iter()
+                .map(|secs| ("retry-after", secs.as_str()))
+                .collect();
+            sdk_errors::rest_error(
+                if banned { 418 } else { 429 },
+                r#"{"code":-1003,"msg":"Too many requests."}"#,
+                &headers,
+            )
         };
         // A zero wait names none.
         for (sent, expected) in [
@@ -7155,11 +7942,11 @@ mod tests {
             |_| {
                 calls += 1;
                 Box::pin(async {
-                    Err(anyhow::Error::new(ConnectorError::TooManyRequestsError {
-                        msg: "Too much request weight used.".to_string(),
-                        code: Some(-1003),
-                        retry_after: None,
-                    }))
+                    Err(anyhow::Error::new(sdk_errors::rest_refusal(
+                        429,
+                        Some(-1003),
+                        "Too much request weight used.",
+                    )))
                 })
             },
         )
