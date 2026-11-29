@@ -236,7 +236,7 @@ impl<P: Protocol> Actor<P> {
         let mut subscribed = Ok(());
         for message in messages {
             debug!(%exchange, payload = ?message, "sending {} subscription", P::NAME);
-            subscribed = self.send(message).await;
+            subscribed = self.send(message, timeout).await;
             if subscribed.is_err() {
                 break;
             }
@@ -413,7 +413,7 @@ impl<P: Protocol> Actor<P> {
         let (messages, handshake) = P::release(&slots);
         for message in messages {
             debug!(payload = ?message, "releasing {} subscriptions", P::NAME);
-            if self.send(message).await.is_err() {
+            if self.send(message, RELEASE_TIMEOUT).await.is_err() {
                 return;
             }
         }
@@ -447,19 +447,33 @@ impl<P: Protocol> Actor<P> {
         Ok(())
     }
 
-    /// Send one frame. A failed send loses the socket.
-    async fn send(&mut self, message: WsMessage) -> Result<(), Refusal> {
+    /// Send one frame, giving up after `within`. A failed send loses the socket, and so does one
+    /// that does not complete in time.
+    ///
+    /// The limit is what keeps a socket whose writes no longer drain (a peer that stopped reading,
+    /// a route that drops everything) from holding this task, and with it every stream sharing the
+    /// socket, inside the send.
+    async fn send(&mut self, message: WsMessage, within: Duration) -> Result<(), Refusal> {
         let Some(socket) = self.socket.as_mut() else {
             return Err(Refusal::Failed(not_open::<P>()));
         };
 
-        if let Err(error) = socket.websocket.send(message).await {
-            let cause = error.to_string();
-            self.lose(&cause);
-            return Err(Refusal::Failed(SocketError::WebSocket(Box::new(error))));
+        match tokio::time::timeout(within, socket.websocket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                let cause = error.to_string();
+                self.lose(&cause);
+                Err(Refusal::Failed(SocketError::WebSocket(Box::new(error))))
+            }
+            Err(_elapsed) => {
+                let cause = format!("a frame could not be sent to {} within {within:?}", P::NAME);
+                self.lose(&cause);
+                Err(Refusal::Failed(SocketError::Subscribe(format!(
+                    "{} connection lost: {cause}",
+                    P::NAME
+                ))))
+            }
         }
-
-        Ok(())
     }
 
     /// Ping the provider, or lose the socket if it delivered nothing since the last ping.
@@ -484,9 +498,12 @@ impl<P: Protocol> Actor<P> {
 
         keepalive.unanswered = true;
         keepalive.next = Instant::now() + keepalive.interval;
+        let interval = keepalive.interval;
 
-        // A failed send loses the socket, which is all there is to do about it.
-        let _ = self.send(P::ping()).await;
+        // A failed send loses the socket, which is all there is to do about it. Bounded by the
+        // interval, so a ping that cannot be written loses the socket by the time the next ping
+        // is due, as one that goes unanswered does.
+        let _ = self.send(P::ping(), interval).await;
     }
 
     /// Classify one read, routing whatever it carries for the streams.
@@ -564,8 +581,9 @@ impl<P: Protocol> Actor<P> {
                 "closing {} connection",
                 P::NAME
             );
-            // Best effort: the connection is being discarded either way.
-            let _ = socket.websocket.close(None).await;
+            // Best effort: the connection is being discarded either way. Bounded, as a send is, so
+            // a socket whose writes no longer drain cannot hold the task in its close.
+            let _ = tokio::time::timeout(RELEASE_TIMEOUT, socket.websocket.close(None)).await;
         }
     }
 
@@ -675,14 +693,38 @@ mod tests {
     }
 
     /// A pinged provider whose subscribes need no answer. With `TEXT` it pings with its own text
-    /// message, [`TEXT_PING`], rather than a WebSocket ping frame.
+    /// message, [`TEXT_PING`], rather than a WebSocket ping frame. With `BULKY_PING` or
+    /// `BULKY_SUBSCRIBE` that frame is, or each subscribe sends, a frame of [`BULKY`] bytes.
     #[derive(Debug)]
-    struct Pinged<const TEXT: bool = false>;
+    struct Pinged<
+        const TEXT: bool = false,
+        const BULKY_PING: bool = false,
+        const BULKY_SUBSCRIBE: bool = false,
+    >;
 
     /// A provider that counts only its own messages as a client being alive.
     type TextPinged = Pinged<true>;
 
+    /// A provider whose ping cannot be written to a peer that does not read.
+    type BulkyPing = Pinged<false, true>;
+
+    /// A provider whose subscribe cannot be written to a peer that does not read.
+    type BulkySubscribe = Pinged<false, false, true>;
+
     const TEXT_PING: &str = "ping";
+
+    /// More than the loopback socket buffers on both ends hold, so writing it to a peer that does
+    /// not read never completes.
+    const BULKY: usize = 64 << 20;
+
+    /// What [`Pinged`] sends to release `slots`.
+    fn release_text(slots: &[&'static str]) -> String {
+        format!("release {}", slots.join(","))
+    }
+
+    fn bulky() -> WsMessage {
+        WsMessage::binary(vec![0_u8; BULKY])
+    }
 
     struct Settled;
 
@@ -698,7 +740,9 @@ mod tests {
         }
     }
 
-    impl<const TEXT: bool> Protocol for Pinged<TEXT> {
+    impl<const TEXT: bool, const BULKY_PING: bool, const BULKY_SUBSCRIBE: bool> Protocol
+        for Pinged<TEXT, BULKY_PING, BULKY_SUBSCRIBE>
+    {
         const NAME: &'static str = "Pinged";
         const CONNECTION_PER_ENDPOINT: bool = false;
         const REFUSAL_IS_ATOMIC: bool = false;
@@ -727,11 +771,16 @@ mod tests {
             _: AttachId,
             _: &[&'static str],
         ) -> (Vec<WsMessage>, Settled) {
-            (Vec::new(), Settled)
+            let messages = if BULKY_SUBSCRIBE {
+                vec![bulky()]
+            } else {
+                Vec::new()
+            };
+            (messages, Settled)
         }
 
-        fn release(_: &[&'static str]) -> (Vec<WsMessage>, Option<Settled>) {
-            (Vec::new(), None)
+        fn release(slots: &[&'static str]) -> (Vec<WsMessage>, Option<Settled>) {
+            (vec![WsMessage::text(release_text(slots))], None)
         }
 
         fn read(_: &mut Registry<Self>, _: &WsMessage) -> Frame<()> {
@@ -739,7 +788,9 @@ mod tests {
         }
 
         fn ping() -> WsMessage {
-            if TEXT {
+            if BULKY_PING {
+                bulky()
+            } else if TEXT {
                 WsMessage::text(TEXT_PING)
             } else {
                 WsMessage::Ping(Default::default())
@@ -863,6 +914,93 @@ mod tests {
         assert!(
             ended.is_none(),
             "expected the attachment to end, got {ended:?}"
+        );
+    }
+
+    /// Hold the accepted socket open for the test's length without reading from it, so nothing
+    /// written to it drains once the socket buffers fill.
+    async fn unread() -> Url {
+        server(|websocket| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(websocket);
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_ping_that_cannot_be_written_loses_the_socket() {
+        let connections = Connections::<BulkyPing>::new(());
+        let mut attachment = connections.attach(request(unread().await)).await.unwrap();
+
+        // The first ping goes out after one interval and is given one more to be written.
+        let ended = tokio::time::timeout(KEEPALIVE * 4, attachment.next())
+            .await
+            .expect("a socket whose ping could not be written was not lost");
+        assert!(
+            ended.is_none(),
+            "expected the attachment to end, got {ended:?}"
+        );
+    }
+
+    /// Serve one socket, forwarding every text frame it reads to the returned receiver and
+    /// reporting a close frame as `"close"`.
+    async fn recording() -> (Url, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let url = server(move |mut websocket| async move {
+            while let Some(Ok(message)) = websocket.next().await {
+                let seen = match message {
+                    WsMessage::Text(text) => text.to_string(),
+                    WsMessage::Close(_) => "close".to_owned(),
+                    _ => continue,
+                };
+                let _ = tx.send(seen);
+            }
+        })
+        .await;
+        (url, rx)
+    }
+
+    #[tokio::test]
+    async fn a_detach_releases_what_only_it_held_and_the_last_closes_the_socket() {
+        let (url, mut seen) = recording().await;
+        let connections = Connections::<Pinged>::new(());
+        let first = connections.attach(request(url.clone())).await.unwrap();
+        let second = connections
+            .attach(AttachRequest {
+                slots: vec!["MSFT", "TSLA"],
+                ..request::<Pinged>(url)
+            })
+            .await
+            .unwrap();
+
+        drop(second);
+        let released = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        assert_eq!(released, Ok(Some(release_text(&["TSLA"]))));
+
+        drop(first);
+        let closed = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        assert_eq!(closed, Ok(Some("close".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_that_cannot_be_written_fails_within_its_timeout() {
+        const TIMEOUT: Duration = Duration::from_millis(300);
+        let connections = Connections::<BulkySubscribe>::new(());
+        let request = AttachRequest {
+            timeout: TIMEOUT,
+            ..request::<BulkySubscribe>(unread().await)
+        };
+
+        let error = tokio::time::timeout(TIMEOUT * 4, connections.attach(request))
+            .await
+            .expect("an attach whose subscribe could not be written did not return")
+            .expect_err("an attach whose subscribe could not be written attached");
+
+        assert!(
+            matches!(&error, SocketError::Subscribe(reason) if reason.contains(
+                "a frame could not be sent to Pinged within 300ms"
+            )),
+            "{error:?}"
         );
     }
 

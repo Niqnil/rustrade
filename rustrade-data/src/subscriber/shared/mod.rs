@@ -88,6 +88,8 @@ use url::Url;
 pub const REATTACH_GRACE: Duration = Duration::from_secs(30);
 
 /// How long a release waits for the provider to confirm an unsubscribe, where it confirms one.
+///
+/// Also bounds writing a release's unsubscribe frames and closing the socket.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Identifies one attach for the lifetime of the connection task. Never reused.
@@ -117,7 +119,8 @@ pub(crate) trait Protocol: Debug + Sized + Send + 'static {
     /// For a provider whose sockets can die without a close — a dropped route, a provider that
     /// stops answering — and whose streams can be quiet for longer than the consumer would wait to
     /// notice. A socket that delivers nothing, not even the pong, between one ping and the next is
-    /// lost, so a dead socket is noticed within twice the interval.
+    /// lost, and so is one whose ping cannot be written before the next is due, so a dead socket
+    /// is noticed within twice the interval.
     ///
     /// Each ping is [`ping`](Self::ping).
     const KEEPALIVE: Option<Duration> = None;
