@@ -259,9 +259,9 @@ checksum = "d86b93f97252c47b41663388e6d155714a9d0c398b99f1005cbc5f978b29f445"
 
 [[package]]
 name = "binance-sdk"
-version = "78.1.0"
+version = "78.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "066311c575748d6f07c8aa1ea15e46bdfd74fa9ebe5b540a93571af99966adaf"
+checksum = "fc3be03932408c75bde60cc57908e575ea4513ac5415efe290f4f930c12ba220"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5429,7 +5429,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
