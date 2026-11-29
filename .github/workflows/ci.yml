@@ -574,12 +574,15 @@ jobs:
 
       # Written to the job log as well as the step summary: a shard stopped early never prints
       # cargo-mutants' closing count line, so without this its log would not show how far it got.
+      # `pipefail`, because this step's shell is `bash -e` alone, and without it `tee`'s status
+      # would hide a command failing inside the block.
       - name: Summary
         if: ${{ !cancelled() }}
         env:
           OUTCOME: ${{ steps.mutants.outcome }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -o pipefail
           out="$RUNNER_TEMP/mutants.out"
           count() { if [ -f "$out/$1.txt" ]; then wc -l < "$out/$1.txt"; else echo 0; fi; }
           {
