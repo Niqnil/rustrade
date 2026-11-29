@@ -205,8 +205,8 @@ missed mutant, either:
 - **name the test in another crate that catches it**.
 
 The job does not run on a PR into `main`, which is the release PR (`develop` into `main`). Its diff
-is the whole release cycle, thousands of mutants, more than the shards can test in their time, and each of them was
-already tested on the PR into `develop` that brought it in.
+is the whole release cycle, thousands of mutants, more than the shards can test in their time, and
+each of them was already tested on the PR into `develop` that brought it in.
 
 To run the same check locally, on your committed changes:
 

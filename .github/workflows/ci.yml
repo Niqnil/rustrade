@@ -611,9 +611,11 @@ jobs:
               echo '```'
               if [ -f "$out/outcomes.json" ]; then
                 # Four backticks, so a code fence in a diff's context cannot close the block;
-                # at most 20 diffs, because the step summary is capped at 1 MiB.
-                jq -r '.outcomes[] | select(.summary == "MissedMutant") | .diff_path' \
-                  "$out/outcomes.json" | head -n 20 |
+                # at most 20 diffs, because the step summary is capped at 1 MiB. jq takes the 20
+                # itself: a `head` that exited early could kill jq with SIGPIPE, which `pipefail`
+                # would turn into a failed step.
+                jq -r '[.outcomes[] | select(.summary == "MissedMutant") | .diff_path][:20][]' \
+                  "$out/outcomes.json" |
                   while read -r diff; do
                     [ -f "$out/$diff" ] || continue
                     echo '````diff'
