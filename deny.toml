@@ -86,7 +86,10 @@ ignore = [
     # AVX-512 backend, which 4.x compiles only on a nightly compiler; rust-toolchain.toml pins a
     # stable release. binance-sdk only signs with Ed25519 (a fixed-basepoint multiplication, not
     # an attacker-chosen point); the advisory's worst case for ed25519-dalek is a valid signature
-    # failing to verify. Drop this entry when binance-sdk moves to a patched curve25519-dalek.
+    # failing to verify. Ignored by id, not by version, so it would also hide the advisory for an
+    # affected copy built on nightly or a 5.0.x copy entering the tree: re-check it on any
+    # curve25519-dalek or ed25519-dalek change, and drop it when binance-sdk moves to a patched
+    # curve25519-dalek.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend only (nightly-only in 4.x); transitive via binance-sdk -> ed25519-dalek, which only signs" },
 
     # hyperliquid_rust_sdk transitive dependencies (no direct control)
