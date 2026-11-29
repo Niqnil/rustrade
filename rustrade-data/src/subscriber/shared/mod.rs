@@ -87,7 +87,9 @@ use url::Url;
 /// bounded by what the provider sends within the window.
 pub const REATTACH_GRACE: Duration = Duration::from_secs(30);
 
-/// How long a release waits for the provider to confirm an unsubscribe, where it confirms one.
+/// How long a release may take: writing its unsubscribe frames, and waiting for the provider to
+/// confirm them where it confirms an unsubscribe. Closing the socket gets a limit of the same
+/// length of its own.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Identifies one attach for the lifetime of the connection task. Never reused.
@@ -117,7 +119,8 @@ pub(crate) trait Protocol: Debug + Sized + Send + 'static {
     /// For a provider whose sockets can die without a close — a dropped route, a provider that
     /// stops answering — and whose streams can be quiet for longer than the consumer would wait to
     /// notice. A socket that delivers nothing, not even the pong, between one ping and the next is
-    /// lost, so a dead socket is noticed within twice the interval.
+    /// lost, and so is one whose ping cannot be written before the next is due, so a dead socket
+    /// is noticed within twice the interval.
     ///
     /// Each ping is [`ping`](Self::ping).
     const KEEPALIVE: Option<Duration> = None;
@@ -251,7 +254,8 @@ pub(crate) struct AttachRequest<P: Protocol> {
     pub(crate) kind: &'static str,
     /// The distinct slots requested, in request order.
     pub(crate) slots: Vec<P::Slot>,
-    /// How long the subscription handshake may take.
+    /// How long subscribing may take, from building the subscribe frames until the handshake
+    /// settles: writing the frames and waiting for the answer share it.
     pub(crate) timeout: Duration,
     /// How long opening the socket may take, should this attach have to open it.
     pub(crate) connect_timeout: Duration,
