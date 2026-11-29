@@ -633,7 +633,7 @@ impl FeeComponent {
 ///
 /// # Example: Alpaca's US option fees
 /// Alpaca charges no commission on retail option trades, and passes regulatory and clearing fees
-/// through. This schedule follows its fee schedule of 2026-10-12, for equity options. The rates
+/// through. This schedule follows its fee schedule of 2026-11-17, for equity options. The rates
 /// change, so check the venue's current schedule before relying on them. Alpaca rounds each fee
 /// type's daily total up to the cent, which this does not model (see `# Rounding`). Index options
 /// pay more: see the next example.
