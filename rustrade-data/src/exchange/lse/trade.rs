@@ -6,6 +6,7 @@ use crate::{
     subscription::trade::PublicTrade,
 };
 use chrono::Utc;
+use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use smol_str::SmolStr;
 
@@ -31,13 +32,16 @@ use smol_str::SmolStr;
 /// - [`LseCrypto`](super::LseCrypto) and [`LseEquities`](super::LseEquities) carry a **real**
 ///   per-tick size. Summing it across three whole minutes of one crypto symbol reproduced the
 ///   provider's own one-minute candle volume to the last decimal, ratio `1.000`.
-/// - [`LseFx`](super::LseFx) and [`LseCfd`](super::LseCfd) carry a **hard-coded `1.0`** — measured
-///   on every tick of every FX and commodity symbol sampled, one distinct value across all of them.
-///   It is a placeholder, not a measurement. Because it is a plausible-looking positive number it
-///   will aggregate into a legitimate-looking total at any resolution, so volume-weighted prices,
-///   participation rates and size filters computed on these two venues are meaningless rather than
-///   merely imprecise. Note this also differs from the provider's REST vault, which *omits* FX
-///   volume entirely — the true absence; the WebSocket invents a value instead.
+/// - [`LseFx`](super::LseFx) and [`LseCfd`](super::LseCfd) carry no traded size: a **hard-coded
+///   `1.0`** on every FX and commodity tick sampled on the provider's previous API, and on its
+///   current one `0` on a major forex pair and `1` on gold. It is a placeholder, not a measurement.
+///   A plausible-looking positive number aggregates into a legitimate-looking total at any
+///   resolution, so volume-weighted prices, participation rates and size filters computed on these
+///   two venues are meaningless rather than merely imprecise.
+/// - [`LseEuEquities`](super::LseEuEquities) publishes no size at all: `volume` is `null` on every
+///   tick sampled, and `amount` is then **`0`**, the value this feed already sends where it has no
+///   size (a forex major, a UK equity's last price). A zero `amount` from this feed therefore means
+///   "no size published", never "a trade of nothing".
 ///
 /// # ⚠️ Identical consecutive ticks are REAL and are both emitted
 /// This decoder performs no de-duplication, deliberately. See
@@ -70,7 +74,9 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, LseMessage)>
                 // one.
                 id: SmolStr::default(),
                 price: tick.price,
-                amount: tick.volume,
+                // `PublicTrade::amount` is not optional; see "`amount` is genuine on some venues"
+                // above for why a missing size is `0`.
+                amount: tick.volume.unwrap_or(Decimal::ZERO),
                 // No aggressor side is published, and it is not inferable: the price is the bid on
                 // every sample taken, which would make every tick look like a sell.
                 side: None,
@@ -124,6 +130,22 @@ mod tests {
         assert_eq!(events[0].kind.side, None);
     }
 
+    /// European equities publish `"volume":null`. The frame must still decode — a decode failure
+    /// is filtered out of the stream, so the whole venue would fall silent — and the missing size
+    /// reads as `0`, never as anything that would aggregate into a fabricated total.
+    #[test]
+    fn a_tick_without_a_volume_decodes_to_a_trade_of_zero_amount() {
+        let events = decode(&tick_json(
+            "2026-11-27T16:29:59.000000001Z",
+            "700.1",
+            "null",
+        ));
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind.price, dec!(700.1));
+        assert_eq!(events[0].kind.amount, Decimal::ZERO);
+    }
+
     /// Two identical frames decode to two identical events, which is what makes the repeats
     /// indistinguishable downstream and therefore what a de-duplication filter would key on. The
     /// filter itself could only live in the transformer, which is stateful — see
@@ -164,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_control_frame_yields_no_trades() {
-        let events = decode(r#"{"type":"replay_complete","symbol":"BTC/USD","rows":41}"#);
+        let events = decode(r#"{"type":"pong","ts":1795869350}"#);
         assert!(events.is_empty());
     }
 }

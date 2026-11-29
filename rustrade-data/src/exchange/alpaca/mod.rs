@@ -503,10 +503,10 @@ impl Subscriber for AlpacaSubscriber {
     /// another stream already holds is not sent again, and needs no answer.
     ///
     /// # Errors
-    /// Returns [`SocketError::Subscribe`] if the batch is empty, authentication is refused — by
-    /// the credentials, or because another connection holds the feed — Alpaca refuses the
-    /// subscribe (the connection's pair cap among the reasons), or the subscription timeout passes
-    /// before every pair is confirmed.
+    /// Returns [`SocketError::ConnectionLimit`] if another connection holds the feed, and
+    /// [`SocketError::Subscribe`] if the batch is empty, the credentials are refused, Alpaca
+    /// refuses the subscribe (the connection's pair cap among the reasons), or the subscription
+    /// timeout passes before every pair is confirmed.
     async fn subscribe<Exchange, Instrument, Kind>(
         &self,
         subscriptions: &[Subscription<Exchange, Instrument, Kind>],

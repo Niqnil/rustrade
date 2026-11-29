@@ -22,10 +22,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # The provider permits ONE WebSocket connection per API key. A manual run started while another
-  # run holds the socket would fail its WebSocket canary on `TOO_MANY_CONNECTIONS`, which reads as
-  # provider drift rather than as two runs overlapping. A second run waits for the first rather
-  # than cancelling it: a canary cut off mid-download has still spent its rows.
+  # The provider permits ONE WebSocket connection per API key on each of its sockets. A manual run
+  # started while another run holds a socket would fail its WebSocket canary on
+  # `TOO_MANY_CONNECTIONS`, which reads as provider drift rather than as two runs overlapping. A
+  # second run waits for the first rather than cancelling it: a canary cut off mid-download has
+  # still spent its rows.
   group: lse-api-key
   cancel-in-progress: false
 
@@ -61,8 +62,8 @@ jobs:
     needs: secret-present
     runs-on: ubuntu-latest
     # The WebSocket canary adds up to six minutes on top of the build and the four REST canaries:
-    # its seven tests are serialised against the provider's one-connection-per-key cap, and their
-    # timeouts sum rather than overlap.
+    # its seven tests are serialised against the provider's one-connection-per-socket cap, and
+    # their timeouts sum rather than overlap.
     timeout-minutes: 30
     env:
       LSE_API_KEY: ${{ secrets.LSE_API_KEY }}
@@ -110,13 +111,13 @@ jobs:
         continue-on-error: true
         run: cargo test --locked --test lse_export_canary --features lse-parquet -- --ignored --nocapture
 
-      # Last because it is the slowest, and because it is the one step that holds a socket open.
-      # The provider permits ONE WebSocket connection per API key -- it answers a second with
+      # Last because it is the slowest, and because it is the one step that holds sockets open. The
+      # provider permits ONE WebSocket connection per API key per socket -- it answers a second with
       # `TOO_MANY_CONNECTIONS` -- so nothing else may connect while this runs. Steps inside a job
-      # are sequential, which is what makes that safe here; adding a parallel job that uses the
-      # same key would break it, and the failure would look like provider drift rather than like
-      # a scheduling mistake. The tests are `#[serial]` for the same cap within the binary.
-      - name: WebSocket canary (delivery, timestamps, tick rate, resume, option contracts, shared connection)
+      # are sequential, which is what makes that safe here; adding a parallel job that uses the same
+      # key would break it, and the failure would look like provider drift rather than like a
+      # scheduling mistake. The tests are `#[serial]` for the same cap within the binary.
+      - name: WebSocket canary (delivery, timestamps, rate, sockets, option contracts, shared connection)
         id: ws-canary
         continue-on-error: true
         run: cargo test --locked --test lse_ws_canary --features lse -- --ignored --nocapture

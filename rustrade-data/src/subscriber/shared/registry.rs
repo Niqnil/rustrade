@@ -146,12 +146,9 @@ impl<P: Protocol> Registry<P> {
         self.registrations.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, id: AttachId) -> Option<&Registration<P>> {
         self.registrations.get(&id)
-    }
-
-    pub(crate) fn get_mut(&mut self, id: AttachId) -> Option<&mut Registration<P>> {
-        self.registrations.get_mut(&id)
     }
 
     /// The registrations holding `slot`, if any does.
@@ -340,7 +337,6 @@ impl<P: Protocol> Registry<P> {
                 frames: Vec::new(),
                 until,
             };
-            registration.batch.reset();
             self.index.link(*id, &registration.slots);
         }
     }
@@ -443,15 +439,9 @@ mod tests {
     struct Tag(u8);
 
     impl Batch for Tag {
-        type Attached = ();
-
         fn is_same_stream(&self, other: &Self) -> bool {
             self == other
         }
-
-        fn attached(&self) {}
-
-        fn reset(&mut self) {}
     }
 
     struct Settled;

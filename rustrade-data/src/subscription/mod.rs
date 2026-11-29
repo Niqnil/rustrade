@@ -242,7 +242,8 @@ pub fn exchange_supports_instrument_kind(
         (
             AlpacaCrypto | AlpacaIex | AlpacaSip | BinanceSpot | Bitfinex | BybitSpot | Coinbase
             | GateioSpot | HyperliquidSpot | Kraken | LseFx | LseCrypto | LseEquities
-            | MassiveStocks | MassiveCrypto | MassiveForex | Okx,
+            | LseUkEquities | LseEuEquities | LseCaEquities | MassiveStocks | MassiveCrypto
+            | MassiveForex | Okx,
             Spot,
         ) => true,
         (_, Spot) => false,
@@ -373,7 +374,14 @@ pub fn exchange_supports_instrument_kind_sub_kind(
         // Support is declared regardless, and uniformly: the frame is identical across datasets, so
         // withholding the kind would hide the feed rather than the hazard. Saying so is the useful
         // answer. The full reasoning lives on the trade decoder in the `lse` module.
-        (LseFx | LseCrypto | LseEquities, Spot, PublicTrades | OrderBooksL1) => true,
+        (
+            LseFx | LseCrypto | LseEquities | LseUkEquities | LseCaEquities,
+            Spot,
+            PublicTrades | OrderBooksL1,
+        ) => true,
+        // European equities publish a bid and an ask the provider MODELS rather than quotes (every
+        // tick is stamped `spread_basis: "modeled"`), so no top of book is served from them.
+        (LseEuEquities, Spot, PublicTrades) => true,
         (LseCfd | LseFutures, Cfd, PublicTrades | OrderBooksL1) => true,
         // Option contracts tick on the same frame, subscribed per underlying, but with `bid` and
         // `ask` null on every one -- there is no quote to serve, so `PublicTrades` is the only
@@ -502,6 +510,9 @@ mod tests {
                 LseFx,
                 LseCrypto,
                 LseEquities,
+                LseUkEquities,
+                LseEuEquities,
+                LseCaEquities,
                 MassiveStocks,
                 MassiveCrypto,
                 MassiveForex,
@@ -541,10 +552,13 @@ mod tests {
 
         /// The London Strategic Edge datasets, paired with the single
         /// [`MarketDataInstrumentKind`] each one serves.
-        const LSE: [(ExchangeId, MarketDataInstrumentKind); 5] = [
+        const LSE: [(ExchangeId, MarketDataInstrumentKind); 8] = [
             (ExchangeId::LseFx, MarketDataInstrumentKind::Spot),
             (ExchangeId::LseCrypto, MarketDataInstrumentKind::Spot),
             (ExchangeId::LseEquities, MarketDataInstrumentKind::Spot),
+            (ExchangeId::LseUkEquities, MarketDataInstrumentKind::Spot),
+            (ExchangeId::LseEuEquities, MarketDataInstrumentKind::Spot),
+            (ExchangeId::LseCaEquities, MarketDataInstrumentKind::Spot),
             (ExchangeId::LseFutures, MarketDataInstrumentKind::Cfd),
             (ExchangeId::LseCfd, MarketDataInstrumentKind::Cfd),
         ];
@@ -683,9 +697,18 @@ mod tests {
         fn test_lse_supports_both_tick_derived_sub_kinds_for_its_own_kind_only() {
             // One tick frame carries price, bid, ask and size together, so every dataset serves
             // both kinds decoded from it -- and serves neither under an instrument kind it does
-            // not model.
+            // not model. European equities are the exception: their bid and ask are modelled.
             for (exchange, supported) in LSE {
                 for sub_kind in [SubKind::PublicTrades, SubKind::OrderBooksL1] {
+                    if exchange == ExchangeId::LseEuEquities && sub_kind == SubKind::OrderBooksL1 {
+                        assert!(
+                            !exchange_supports_instrument_kind_sub_kind(
+                                &exchange, &supported, sub_kind
+                            ),
+                            "a modelled spread is not a top of book"
+                        );
+                        continue;
+                    }
                     assert!(
                         exchange_supports_instrument_kind_sub_kind(&exchange, &supported, sub_kind),
                         "{exchange:?} should support ({supported:?}, {sub_kind})"

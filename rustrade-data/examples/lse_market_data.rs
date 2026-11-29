@@ -5,21 +5,22 @@
 //! # ⚠️ Licensing — the data is NOT redistributable
 //!
 //! This example's **code** is MIT-licensed like the rest of this repository. **The data it
-//! retrieves is not.** London Strategic Edge permits use for your own research, trading and model
-//! training — including commercially — but **prohibits redistributing, reselling, or otherwise
-//! making the data available to third parties**, in bulk or through any competing feed, download
-//! service or interface. Terms: <https://londonstrategicedge.com/terms>
+//! retrieves is not.** London Strategic Edge's licence allows an account's data for its holder's
+//! own personal use: their own research, trading and model training, and sharing charts and
+//! results they produce. Supplying, showing, publishing or otherwise making the data available to
+//! anyone else, in any form, or running a product or service on it, needs the provider's licence,
+//! and so does use by or for an organisation.
+//!
+//! - Licence: <https://londonstrategicedge.com/licence>
+//! - Terms: <https://londonstrategicedge.com/terms>
 //!
 //! In practice: do not commit what this prints to a public repository, do not publish it as
 //! fixtures or an example dataset, and do not re-serve it.
 //!
 //! # Running
 //!
-//! Requires a free API key (no account, no card) from <https://londonstrategicedge.com/data>, in
-//! `LSE_API_KEY`:
-//!
 //! ```bash
-//! export LSE_API_KEY=...
+//! export LSE_API_KEY=...   # a free key comes with a free account
 //! cargo run --example lse_market_data --features lse
 //! ```
 //!
@@ -27,44 +28,35 @@
 //! - **One frame serving two subscription kinds.** The provider publishes a single data frame
 //!   carrying a price, a bid, an ask and a size, so the same tick decodes as a `PublicTrade` or as
 //!   an `OrderBookL1` depending only on which kind was subscribed.
-//! - **Per-dataset provenance.** Each dataset family is its own connector, so `MarketEvent.exchange`
-//!   says which one an event came from — worth having, because two of the five fabricate `volume`.
-//! - **Opt-in resumption across a reconnect**, with one state shared across every stream.
-//! - **Three batches, two datasets and two kinds over the key's one connection.** Every stream opened
-//!   by one subscriber and its clones shares a single socket.
+//! - **Per-market provenance.** Each market family is its own connector, so `MarketEvent.exchange`
+//!   says which one an event came from — worth having, because FX `volume` is not a traded size.
+//! - **Two sockets, one connection each.** Crypto streams on the provider's London socket and FX on
+//!   its data socket; every stream one subscriber and its clones open on a socket shares that
+//!   socket's connection.
 //!
 //! # Properties worth knowing before you build on this
 //!
-//! - **The tick is a QUOTE, not a print.** Its `price` equals its `bid` on every sample taken —
-//!   3,966 of 3,966 ticks across every dataset family. A `PublicTrade` decoded from it is a
-//!   bid-side quote wearing a trade's shape, and its arrival is not evidence that a transaction
-//!   occurred.
-//! - **`volume` is real on two venues and fabricated on two others**, with no in-band signal
-//!   separating them. `LseCrypto` and `LseEquities` carry a genuine per-tick size that reconciles
-//!   exactly against the provider's own one-minute candles. **`LseFx` and `LseCfd` carry a
-//!   hard-coded `1.0`** — a placeholder that aggregates into a legitimate-looking total, so
-//!   volume-weighted prices and size filters there are meaningless rather than imprecise. Watch the
-//!   `EUR/USD` line below print `1` forever while `BTC/USD` varies.
-//! - **Identical consecutive ticks are genuine and are never de-duplicated.** Barely a third of a
-//!   sampled run was unique on `(ts, price, bid, ask, volume)`, yet removing the repeats destroyed
-//!   volume that otherwise reconciles exactly. Do not add a filter.
+//! - **The tick is a QUOTE, not a print.** Its `price` equals its `bid` on every sample taken. A
+//!   `PublicTrade` decoded from it is a bid-side quote wearing a trade's shape, and its arrival is
+//!   not evidence that a transaction occurred.
+//! - **`volume` is real on some venues and not a traded size on others**, with no in-band signal
+//!   separating them. `LseCrypto` and the equity connectors carry a genuine per-tick size;
+//!   `LseFx` and `LseCfd` do not, so volume-weighted prices and size filters there are meaningless.
+//! - **Identical consecutive ticks are genuine and are never de-duplicated.** Do not add a filter.
 //! - **Both book levels carry a zero size.** The feed publishes bid and ask *prices* only.
-//! - **A free key holds exactly one connection, and every stream shares it.** The provider's
-//!   handshake says so, and a second connection is refused with `TOO_MANY_CONNECTIONS`. Streams
-//!   opened by clones of one subscriber share one socket, so this example opens one however many
-//!   `subscribe` calls it makes — but a *separately built* subscriber for the same key, or another
-//!   process using it, would be refused.
-//! - **The connection holds 100 subscriptions, shared by every stream on it** (as last measured;
-//!   the handshake reports the live figure). A symbol two streams hold — `BTC/USD` below, as a
-//!   trade and as a top-of-book — costs one slot. A batch that would exceed the cap, or that names a
-//!   symbol the key cannot subscribe to, is rejected before anything reaches the wire — so a typo
-//!   costs no subscription slot and never presents as a symbol that is confirmed and then silently
-//!   never ticks.
+//! - **No replay.** A reconnect resumes live; what was sent while disconnected is not recovered.
+//!   Backfill from history through `LseClient`.
+//! - **A free key holds one connection per socket.** A *separately built* subscriber for the same
+//!   key, or another process using it, is refused with a connection-limit error.
+//! - **Each connection holds 16 subscriptions** (the handshake reports the live figure). A symbol
+//!   two streams hold — `BTC/USD` below, as a trade and as a top-of-book — costs one slot. A batch
+//!   that would exceed the cap, names a symbol the socket does not offer, or names a listing its
+//!   connector's socket does not stream is rejected before anything reaches the wire.
 
 use futures::StreamExt;
 use rustrade_data::{
     event::DataKind,
-    exchange::lse::{LseCrypto, LseFx, live::LseSubscriber, resume::LseResumeState},
+    exchange::lse::{LseCrypto, LseFx, live::LseSubscriber},
     streams::{
         Streams,
         consumer::MarketStreamResult,
@@ -75,7 +67,6 @@ use rustrade_data::{
 use rustrade_instrument::instrument::market_data::{
     MarketDataInstrument, kind::MarketDataInstrumentKind,
 };
-use std::sync::Arc;
 use tracing::{info, warn};
 
 #[tokio::main]
@@ -85,26 +76,15 @@ async fn main() {
     let subscriber = LseSubscriber::from_env()
         .expect("set LSE_API_KEY - get a free key at https://londonstrategicedge.com/data");
 
-    // Resumption is opt-in, and one state serves every stream below — including the top-of-book
-    // stream, which carries the *same* crypto symbols as the crypto trade stream. Watermarks are
-    // filed per subscription *and* kind, so those two advance independently and neither can set
-    // the other's resume point; nothing about sharing needs thinking about here.
-    //
-    // On a first connection there is nothing to resume from, so nothing replays here. The state
-    // matters after a drop: every stream ends with the connection, the first to re-attach
-    // reconnects for all of them, and each resumes from the last event it actually delivered
-    // instead of leaving a gap.
-    //
-    // Every `subscribe` below is handed a clone of one subscriber, which is what makes them share
-    // the key's one connection.
-    let resume = Arc::new(LseResumeState::new());
+    // Every `subscribe` below is handed a clone of one subscriber, which is what makes the streams
+    // on each socket share that socket's one connection.
 
     let streams: Streams<MarketStreamResult<MarketDataInstrument, DataKind>> =
         Streams::builder_multi()
             .add(
                 Streams::<PublicTrades>::builder()
                     .subscribe(
-                        subscriber.clone().with_resume(Arc::clone(&resume)),
+                        subscriber.clone(),
                         [
                             (
                                 LseCrypto::default(),
@@ -122,10 +102,10 @@ async fn main() {
                             ),
                         ],
                     )
-                    // A second dataset family, on the same connection: same frame, same decoder,
-                    // different `MarketEvent.exchange` — and a `volume` the provider invents.
+                    // A second market family, on another socket: same frame, same decoder,
+                    // different `MarketEvent.exchange` — and a `volume` that is not a traded size.
                     .subscribe(
-                        subscriber.clone().with_resume(Arc::clone(&resume)),
+                        subscriber.clone(),
                         [(
                             LseFx::default(),
                             "eur",
@@ -136,7 +116,7 @@ async fn main() {
                     ),
             )
             .add(Streams::<OrderBooksL1>::builder().subscribe(
-                subscriber.with_resume(resume),
+                subscriber,
                 [
                     (
                         LseCrypto::default(),
@@ -164,7 +144,7 @@ async fn main() {
 
     while let Some(event) = joined_stream.next().await {
         // A reconnect is reported rather than hidden, so a consumer can tell a quiet market from a
-        // dropped connection. What follows it is a fresh subscription, resumed from the watermark.
+        // dropped connection. What follows it is a fresh subscription; the gap is not replayed.
         let event = match event {
             Event::Reconnecting(exchange) => {
                 warn!(%exchange, "MarketStream reconnecting");
@@ -179,7 +159,7 @@ async fn main() {
                 instrument = %event.instrument,
                 time_exchange = %event.time_exchange,
                 price = %trade.price,
-                // Genuine on LseCrypto, a hard-coded 1.0 on LseFx. Same field, same type, no signal.
+                // Genuine on LseCrypto, not a traded size on LseFx: same field, same type.
                 amount = %trade.amount,
                 // Always empty, and always `None`: the feed publishes neither a trade identifier
                 // nor an aggressor side, and neither is inferable from a quote.

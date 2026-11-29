@@ -1,64 +1,61 @@
-//! One WebSocket per API key, shared by every stream a subscriber and its clones open.
+//! One WebSocket per socket per API key, shared by every stream a subscriber and its clones open
+//! on that socket.
 //!
 //! # Why the connection is shared
-//! The provider allows a key a single WebSocket — a second is refused with `TOO_MANY_CONNECTIONS`
-//! on the free `registered` tier — and that one socket serves every dataset, subscription kind and
-//! option underlying against one subscription cap. A socket per stream could therefore never run
-//! two streams on one key.
+//! The provider allows a key one connection per socket — a second is refused with
+//! `TOO_MANY_CONNECTIONS` and closed — and that one connection serves every market, subscription
+//! kind and option underlying on the socket against one subscription cap. A socket per stream could
+//! therefore never run two streams on one socket.
 //!
 //! # Shape
-//! An actor task owns the socket. Each stream a [`LseSubscriber`](super::live::LseSubscriber) opens
-//! *attaches* to it and is
+//! An actor task owns each connection, one per socket URL a subscriber's streams use. Each stream a
+//! [`LseSubscriber`](super::live::LseSubscriber) opens *attaches* to its socket's connection and is
 //! handed an [`LseAttachment`]: the raw frames for its own symbols, which it parses exactly as it
-//! would parse a socket of its own. The actor reads only what routing needs — a frame's `type`,
-//! `symbol` and `replay` stamp — and forwards the frame itself, a reference-counted clone, so each
-//! stream's decoder stays the only full parse.
+//! would parse a socket of its own. The actor reads only what routing needs — a frame's `type` and
+//! `symbol` — and forwards the frame itself, a reference-counted clone, so each stream's decoder
+//! stays the only full parse.
 //!
-//! - **Connect lazily, close when idle.** The socket opens on the first attach and closes once no
-//!   stream remains attached.
-//! - **Subscribe once per symbol.** A symbol or option underlying the socket already holds is not
-//!   sent again: the attach is confirmed at once, and its frames fan out to every stream holding
-//!   it. One symbol served by two datasets or two kinds costs one slot.
+//! - **Connect lazily, close when idle.** A connection opens on the first attach to its socket and
+//!   closes once no stream remains attached.
+//! - **Subscribe once per symbol.** A symbol or option underlying the connection already holds is
+//!   not sent again: the attach is confirmed at once, and its frames fan out to every stream
+//!   holding it. One symbol served to two connectors or two kinds costs one slot.
 //! - **Unsubscribe on the last detach.** Dropping an attachment frees every symbol and underlying
 //!   no other stream holds.
 //! - **One subscribe handshake at a time.** Attaches are serialised, so a rejection naming no
-//!   symbol (`LIMIT_REACHED`, `INVALID_START`) belongs to the attach in flight and fails it. One
-//!   arriving outside a handshake is logged once, by the connection. A detach waits for the
-//!   handshake in flight too, so a dropped stream's symbols stay subscribed until that handshake
-//!   ends; frames keep flowing to every attached stream meanwhile.
+//!   symbol (`LIMIT_REACHED`) belongs to the attach in flight and fails it. One arriving outside a
+//!   handshake is logged once, by the connection. A detach waits for the handshake in flight too,
+//!   so a dropped stream's symbols stay subscribed until that handshake ends; frames keep flowing
+//!   to every attached stream meanwhile.
 //! - **Every guard is per attach, and the cap is per connection.** The offered-symbol check runs
 //!   against each attach's own batch, before anything is sent; the subscription cap is checked
 //!   against everything the connection would then hold, because every stream sharing it draws on
-//!   the same slots.
+//!   the same slots. Each socket's connection has a cap of its own.
+//! - **Kept alive by the client's own message.** The connection sends `{"action":"ping"}` every
+//!   [`KEEPALIVE`]: the London socket closes a connection after ten minutes without a client
+//!   message however its own pings are answered. A connection that delivers nothing, not even the
+//!   `pong`, between one ping and the next is treated as lost.
 //!
 //! # Reconnect
-//! Every stream on the connection **ends together** when the socket is lost, and each is
-//! re-initialised by the usual reconnect wrapper. The first to re-attach reconnects and
-//! re-subscribes everything the lost socket held; the rest re-attach to that one reconnect.
+//! Every stream on the connection **ends together** when it is lost, and each is re-initialised by
+//! the usual reconnect wrapper. The first to re-attach reconnects and re-subscribes everything the
+//! lost connection held; the rest re-attach to that one reconnect. The provider replays nothing, so
+//! what was sent while disconnected is not recovered.
 //!
-//! - **A symbol has one replay window per connection.** The provider answers a repeated subscribe
-//!   carrying `start` with "Already subscribed" and replays nothing, so each resumed symbol's window
-//!   opens from the **earliest** watermark among the streams holding it. Each stream then drops,
-//!   silently, the ticks before its own watermark — ones it had already delivered — and skips the
-//!   delivered prefix at its watermark exactly as a stream of its own would. See
-//!   [`LseSubscriber::with_resume`](super::live::LseSubscriber::with_resume).
-//! - **Replayed frames reach only the streams that asked for them.** A stream that holds a resumed
-//!   symbol without a watermark of its own — it does not resume, or has delivered nothing for that
-//!   symbol yet — receives the live frames and none of the replay. This relies on the provider
-//!   stamping replayed ticks `replay: true`, as it does today.
-//! - **A stream keeps its place for [`REATTACH_GRACE`] after the socket is lost.** Frames for a
-//!   stream that has not re-attached yet are held until then, and discarded with a warning if it
-//!   has not; its symbols are then released. A stream dropped while the socket was down is
-//!   forgotten the same way, so no later reconnect re-subscribes its symbols. The grace runs from
-//!   the loss, and a reconnect that fails does not extend it.
+//! A stream keeps its place for [`REATTACH_GRACE`] after the connection is lost. Frames for a
+//! stream that has not re-attached yet are held until then, and discarded with a warning if it has
+//! not; its symbols are then released. A stream dropped while the connection was down is forgotten
+//! the same way, so no later reconnect re-subscribes its symbols. The grace runs from the loss, and
+//! a reconnect that fails does not extend it.
 //!
-//! A stream attaching to a symbol the socket already holds cannot be given a replay at all, for
-//! the same reason; if it has a watermark to resume from, that is reported rather than passed over.
+//! A close by the provider is reported with its code and reason, such as `1008 too many
+//! connections` or `1000 Idle timeout`.
 //!
 //! # Sharing is by clone, and only by clone
-//! Clones of one subscriber share one connection. Two subscribers built separately for one key open
-//! two sockets, and the provider refuses the second — visibly, with `TOO_MANY_CONNECTIONS`, which is
-//! left to surface rather than papered over by a process-wide registry.
+//! Clones of one subscriber share its connections. Two subscribers built separately for one key
+//! open two connections to a socket, and the provider refuses the second — visibly, as
+//! [`SocketError::ConnectionLimit`], which is left to surface rather than papered over by a
+//! process-wide registry.
 
 pub use crate::subscriber::shared::REATTACH_GRACE;
 
@@ -68,37 +65,36 @@ use super::{
         check_symbols_are_offered, subscribe_message, subscribe_options_message,
         unsubscribe_message, unsubscribe_options_message,
     },
-    mapper::subscription_id,
-    resume::{LseResumeKey, LseResumeState},
     subscription::LseSubResponse,
-    transformer::{LseResume, ResumeContext},
 };
 use crate::exchange::osi;
 use crate::subscriber::shared::{
-    self, AttachId, Attachment, Batch, Connections, Frame, Handshake, Protocol, Registration,
-    Registry,
+    self, AttachId, Attachment, Batch, Connections, Frame, Handshake, Protocol, Registry,
 };
 use crate::subscriber::shared_stream::{SharedTransport, sealed};
-use chrono::{DateTime, Utc};
-use fnv::{FnvHashMap, FnvHashSet};
 use futures::Stream;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Validator,
     error::SocketError,
     protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
-    subscription::SubscriptionId,
 };
 use serde::Deserialize;
+use serde_json::json;
 use smol_str::SmolStr;
 use std::{
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 use tracing::{debug, warn};
 use url::Url;
+
+/// How often each connection sends the provider `{"action":"ping"}`.
+///
+/// Well inside the London socket's ten-minute idle close, and short enough that a connection gone
+/// silent is noticed within two minutes.
+pub const KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// What one subscribe occupies on the socket: one slot of the connection's shared cap.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -108,9 +104,9 @@ pub(super) enum Slot {
 }
 
 impl Slot {
-    fn subscribe(&self, start: Option<DateTime<Utc>>) -> WsMessage {
+    fn subscribe(&self) -> WsMessage {
         match self {
-            Self::Symbol(symbol) => subscribe_message(symbol, start),
+            Self::Symbol(symbol) => subscribe_message(symbol),
             Self::Underlying(underlying) => subscribe_options_message(underlying),
         }
     }
@@ -127,7 +123,7 @@ impl Slot {
 #[derive(Debug)]
 pub(super) struct Lse;
 
-/// The handle an `LseSubscriber` and its clones share: the way into the connection task.
+/// The handle an `LseSubscriber` and its clones share: the way into each socket's connection task.
 #[derive(Debug)]
 pub(super) struct LseConnection(Connections<Lse>);
 
@@ -136,7 +132,8 @@ impl LseConnection {
         Self(Connections::new(credentials))
     }
 
-    /// Attach one stream's batch to the connection, connecting first if nothing is attached.
+    /// Attach one stream's batch to its socket's connection, connecting first if nothing is
+    /// attached.
     pub(super) async fn attach(
         &self,
         request: AttachRequest,
@@ -149,6 +146,7 @@ impl LseConnection {
 #[derive(Debug)]
 pub(super) struct AttachRequest {
     pub(super) exchange: ExchangeId,
+    /// The socket: the connector's own, or the one the subscriber put in its place.
     pub(super) url: Url,
     /// [`SubscriptionKind::as_str`](crate::subscription::SubscriptionKind::as_str) of the batch.
     pub(super) kind: &'static str,
@@ -158,7 +156,6 @@ pub(super) struct AttachRequest {
     pub(super) underlyings: Option<Vec<SmolStr>>,
     pub(super) timeout: Duration,
     pub(super) connect_timeout: Duration,
-    pub(super) resume: Option<Arc<LseResumeState>>,
 }
 
 impl From<AttachRequest> for shared::AttachRequest<Lse> {
@@ -171,7 +168,6 @@ impl From<AttachRequest> for shared::AttachRequest<Lse> {
             underlyings,
             timeout,
             connect_timeout,
-            resume,
         } = request;
 
         let per_underlying = underlyings.is_some();
@@ -188,12 +184,8 @@ impl From<AttachRequest> for shared::AttachRequest<Lse> {
             timeout,
             connect_timeout,
             batch: LseBatch {
-                kind,
                 markets,
                 per_underlying,
-                resume,
-                starts: FnvHashMap::default(),
-                replayed: FnvHashSet::default(),
             },
         }
     }
@@ -202,62 +194,16 @@ impl From<AttachRequest> for shared::AttachRequest<Lse> {
 /// What a London Strategic Edge registration keeps beyond its exchange, kind and slots.
 #[derive(Debug)]
 pub(super) struct LseBatch {
-    /// [`SubscriptionKind::as_str`](crate::subscription::SubscriptionKind::as_str) of the batch,
-    /// which the resume state is partitioned by.
-    kind: &'static str,
     /// The symbols requested, in request order: option contracts on the options dataset.
     markets: Vec<SmolStr>,
     /// Whether the batch subscribes per option underlying rather than per symbol.
     per_underlying: bool,
-    resume: Option<Arc<LseResumeState>>,
-
-    /// The replay windows opened on this registration's behalf on the current socket.
-    starts: FnvHashMap<SubscriptionId, DateTime<Utc>>,
-    /// The symbols among `starts`, spelled as the frames spell them, so a replayed frame can be
-    /// matched without rebuilding a subscription identifier per frame.
-    replayed: FnvHashSet<SmolStr>,
 }
 
 impl Batch for LseBatch {
-    type Attached = LseResume;
-
-    /// Equal markets, and the same resume state by identity: the replay windows opened for a
-    /// registration were chosen from its own state, so a clone resuming from a different one, or
-    /// not at all, is a different stream. The markets tell two option batches on the same
-    /// underlyings apart.
+    /// Equal markets. They tell two option batches on the same underlyings apart.
     fn is_same_stream(&self, other: &Self) -> bool {
-        let same_resume = match (&self.resume, &other.resume) {
-            (Some(held), Some(requested)) => Arc::ptr_eq(held, requested),
-            (None, None) => true,
-            _ => false,
-        };
-
-        self.markets == other.markets && same_resume
-    }
-
-    /// The resume state, the kind it is filed under, and the replay windows opened for the stream
-    /// on the current socket. A window may open earlier than the stream's own watermark, because a
-    /// symbol has one per connection, opened at the earliest watermark any stream holding it
-    /// needs.
-    ///
-    /// Nothing for option contracts, which never resume -- see `LseOptions`. Handed over, the
-    /// state would skip live prints at the watermark's instant as though a replay had re-sent
-    /// them, when no replay was asked for.
-    fn attached(&self) -> LseResume {
-        if self.per_underlying {
-            return LseResume::default();
-        }
-
-        LseResume(self.resume.as_ref().map(|state| ResumeContext {
-            state: Arc::clone(state),
-            kind: self.kind,
-            starts: self.starts.clone(),
-        }))
-    }
-
-    fn reset(&mut self) {
-        self.starts.clear();
-        self.replayed.clear();
+        self.markets == other.markets
     }
 }
 
@@ -299,14 +245,13 @@ impl Handshake<LseSubResponse> for Confirmations {
 
 impl Protocol for Lse {
     const NAME: &'static str = "London Strategic Edge";
-    // The provider allows a key one socket, whatever the endpoint.
-    const CONNECTION_PER_ENDPOINT: bool = false;
+    // The provider allows a key one connection per socket, and each socket streams its own markets.
+    const CONNECTION_PER_ENDPOINT: bool = true;
     // Each slot is its own subscribe, so a refusal says nothing of those sent before it.
     const REFUSAL_IS_ATOMIC: bool = false;
-    const DISCARDED_ON_LOSS: &'static str = ". A stream that resumes asks for them again from its \
-        watermark on the next reconnect; one that does not never receives them";
-    const DISCARDED_ON_EXPIRY: &'static str =
-        ", which gets no replay for a symbol another stream still holds";
+    const KEEPALIVE: Option<Duration> = Some(KEEPALIVE);
+    const DISCARDED_ON_LOSS: &'static str = ". The provider replays nothing, so the stream never \
+        receives them";
 
     type Credentials = LseCredentials;
     type Slot = Slot;
@@ -364,39 +309,12 @@ impl Protocol for Lse {
     }
 
     fn subscribe(
-        registry: &mut Registry<Self>,
-        id: AttachId,
+        _registry: &mut Registry<Self>,
+        _id: AttachId,
         sending: &[Slot],
     ) -> (Vec<WsMessage>, Confirmations) {
-        let starts = plan_starts(registry, sending);
-
-        let joined = joined_without_replay(registry, id, sending);
-        if !joined.is_empty()
-            && let Some(registration) = registry.get(id)
-        {
-            warn!(
-                exchange = %registration.exchange,
-                symbols = ?joined,
-                "London Strategic Edge symbols this stream resumes were already streaming on the \
-                 shared connection, and the provider replays nothing for a symbol it already \
-                 streams; they resume live, and what was missed since the last delivery is not \
-                 recovered",
-            );
-        }
-
-        let messages = sending
-            .iter()
-            .map(|slot| {
-                let start = match slot {
-                    Slot::Symbol(symbol) => starts.get(symbol.as_str()).copied(),
-                    Slot::Underlying(_) => None,
-                };
-                slot.subscribe(start)
-            })
-            .collect();
-
         (
-            messages,
+            sending.iter().map(Slot::subscribe).collect(),
             Confirmations {
                 expected: sending.len(),
                 confirmed: 0,
@@ -411,8 +329,8 @@ impl Protocol for Lse {
 
     fn read(registry: &mut Registry<Self>, message: &WsMessage) -> Frame<LseSubResponse> {
         match classify(message) {
-            Classified::Route { symbol, replay } => {
-                route(registry, symbol, replay, message);
+            Classified::Route(symbol) => {
+                route(registry, symbol, message);
                 Frame::Answers(Vec::new())
             }
             Classified::Answer(answer) => Frame::Answers(vec![answer]),
@@ -426,21 +344,27 @@ impl Protocol for Lse {
         match error {
             SocketError::Subscribe(message) => SocketError::Subscribe(format!(
                 "{message} (the connection and its subscription cap are shared by every stream \
-                 opened by this subscriber and its clones)"
+                 opened on this socket by this subscriber and its clones)"
             )),
             other => other,
         }
     }
+
+    /// The provider's own ping: the London socket counts only a client's messages, not its answers
+    /// to the socket's pings, as the client being there.
+    fn ping() -> WsMessage {
+        WsMessage::text(json!({ "action": "ping" }).to_string())
+    }
 }
 
-/// One stream's view of the shared London Strategic Edge connection.
+/// One stream's view of the shared London Strategic Edge connection to its socket.
 ///
 /// A stream of the raw frames addressed to the stream's own symbols, in the order the socket
 /// delivered them, so it is parsed exactly as a socket of the stream's own would be. It ends when
 /// the connection is lost, which is what drives the stream's reconnect.
 ///
 /// Dropping it detaches the stream: every symbol no other stream holds is unsubscribed, and the
-/// socket closes once nothing remains attached.
+/// connection closes once nothing remains attached.
 ///
 /// # Keep it drained
 /// The queue behind it is unbounded. The connection reads the one socket for every stream sharing
@@ -462,115 +386,25 @@ impl Stream for LseAttachment {
 
 impl sealed::Sealed for LseAttachment {}
 
-/// A stream is handed what it needs to resume, if it resumes.
-impl SharedTransport for LseAttachment {
-    type Attached = LseResume;
-
-    fn take_attached(&mut self) -> LseResume {
-        self.0.take_attached()
-    }
-}
-
-/// The instant `registration` last delivered `symbol` at, if it resumes and has.
-fn watermark(registration: &Registration<Lse>, symbol: &str) -> Option<DateTime<Utc>> {
-    let key = LseResumeKey::new(
-        registration.exchange,
-        subscription_id(symbol),
-        registration.kind,
-    );
-
-    registration
-        .batch
-        .resume
-        .as_ref()?
-        .watermark(&key)
-        .map(|watermark| watermark.time_exchange)
-}
-
-/// Open each resumed symbol in `sending` at the earliest watermark among the registrations holding
-/// it, record the window on each of them, and return the `start` to send per symbol.
-///
-/// A registration with no watermark for a symbol asks for no window, and does not hold the
-/// symbol's start back either.
-fn plan_starts(
-    registry: &mut Registry<Lse>,
-    sending: &[Slot],
-) -> FnvHashMap<SmolStr, DateTime<Utc>> {
-    let mut starts = FnvHashMap::default();
-
-    for slot in sending {
-        let Slot::Symbol(symbol) = slot else {
-            continue;
-        };
-        let Some(holders) = registry.holders(slot) else {
-            continue;
-        };
-
-        let marks = holders
-            .iter()
-            .filter_map(|id| Some((*id, watermark(registry.get(*id)?, symbol)?)))
-            .collect::<Vec<_>>();
-
-        let Some(start) = marks.iter().map(|(_, watermark)| *watermark).min() else {
-            continue;
-        };
-
-        starts.insert(symbol.clone(), start);
-
-        for (id, _) in marks {
-            if let Some(registration) = registry.get_mut(id) {
-                registration
-                    .batch
-                    .starts
-                    .insert(subscription_id(symbol), start);
-                registration.batch.replayed.insert(symbol.clone());
-            }
-        }
-    }
-
-    starts
-}
-
-/// The symbols `id` holds that were already on the socket, and that it has a watermark for: the
-/// ones it wanted a replay of and cannot be given one.
-fn joined_without_replay(registry: &Registry<Lse>, id: AttachId, sending: &[Slot]) -> Vec<SmolStr> {
-    let Some(registration) = registry.get(id) else {
-        return Vec::new();
-    };
-
-    registration
-        .slots
-        .iter()
-        .filter(|slot| !sending.contains(slot))
-        .filter_map(|slot| match slot {
-            Slot::Symbol(symbol) => watermark(registration, symbol)
-                .is_some()
-                .then(|| symbol.clone()),
-            Slot::Underlying(_) => None,
-        })
-        .collect()
-}
+impl SharedTransport for LseAttachment {}
 
 /// Deliver one frame to every registration holding `symbol`.
 ///
 /// An exact symbol reaches plain subscriptions; an option contract reaches the options
-/// subscriptions holding its underlying. A replayed frame reaches only the registrations a window
-/// was opened for.
-fn route(registry: &mut Registry<Lse>, symbol: SmolStr, replay: bool, frame: &WsMessage) {
+/// subscriptions holding its underlying.
+fn route(registry: &mut Registry<Lse>, symbol: SmolStr, frame: &WsMessage) {
     let slot = Slot::Symbol(symbol);
     let Slot::Symbol(symbol) = &slot else {
         return;
     };
-    let accepts =
-        |registration: &Registration<Lse>| !replay || registration.batch.replayed.contains(symbol);
 
-    if registry.route(&slot, accepts, frame) {
+    if registry.route(&slot, |_| true, frame) {
         return;
     }
 
     // An underlying is short enough to be held inline, so this allocates nothing.
     if let Some(underlying) = osi::root(symbol)
-        && registry.route(&Slot::Underlying(SmolStr::new(underlying)), accepts, frame)
+        && registry.route(&Slot::Underlying(SmolStr::new(underlying)), |_| true, frame)
     {
         return;
     }
@@ -592,18 +426,32 @@ struct Envelope {
     kind: Option<SmolStr>,
     #[serde(default)]
     symbol: Option<SmolStr>,
-    #[serde(default)]
-    replay: Option<bool>,
 }
 
 enum Classified {
-    Route { symbol: SmolStr, replay: bool },
+    Route(SmolStr),
     Answer(Result<LseSubResponse, SocketError>),
     Closed(String),
     Ignored,
 }
 
+/// Why the provider closed the connection, as its close frame gives it (`1008 too many
+/// connections`), or `None` if `message` is not a close.
+pub(super) fn close_cause(message: &WsMessage) -> Option<String> {
+    match message {
+        WsMessage::Close(Some(frame)) => {
+            Some(format!("{} {}", u16::from(frame.code), frame.reason))
+        }
+        WsMessage::Close(None) => Some("no close code".to_owned()),
+        _ => None,
+    }
+}
+
 fn classify(message: &WsMessage) -> Classified {
+    if let Some(cause) = close_cause(message) {
+        return Classified::Closed(format!("closed by the provider: {cause}"));
+    }
+
     let text = match message {
         WsMessage::Text(text) => text.as_str(),
         WsMessage::Binary(bytes) => match std::str::from_utf8(bytes) {
@@ -616,10 +464,7 @@ fn classify(message: &WsMessage) -> Classified {
                 return Classified::Ignored;
             }
         },
-        WsMessage::Close(frame) => {
-            return Classified::Closed(format!("closed by the provider: {frame:?}"));
-        }
-        // Pings are answered by the socket itself.
+        // Pings are answered by the socket itself, and a close is handled above.
         _ => return Classified::Ignored,
     };
 
@@ -652,15 +497,9 @@ fn classify(message: &WsMessage) -> Classified {
             );
             Classified::Ignored
         }
-        // A replay's boundaries belong to the replay: only a stream that asked for one reads them.
-        (Some("replay_started" | "replay_complete"), Some(symbol)) => Classified::Route {
-            symbol,
-            replay: true,
-        },
-        (_, Some(symbol)) => Classified::Route {
-            symbol,
-            replay: envelope.replay.unwrap_or(false),
-        },
+        (_, Some(symbol)) => Classified::Route(symbol),
+        // `pong`, `welcome` and anything else naming no symbol: reading it is all the keepalive
+        // needs.
         (kind, None) => {
             debug!(?kind, "London Strategic Edge control frame");
             Classified::Ignored
@@ -674,23 +513,15 @@ mod tests {
     use super::*;
     use crate::subscription::{SubscriptionKind, book::OrderBooksL1, trade::PublicTrades};
     use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
     const TRADES: &str = "public_trades";
-
-    fn at(spelling: &str) -> DateTime<Utc> {
-        spelling.parse::<DateTime<Utc>>().unwrap()
-    }
 
     fn text(value: serde_json::Value) -> WsMessage {
         WsMessage::text(value.to_string())
     }
 
-    fn request(
-        exchange: ExchangeId,
-        kind: &'static str,
-        markets: &[&str],
-        resume: Option<&Arc<LseResumeState>>,
-    ) -> AttachRequest {
+    fn request(exchange: ExchangeId, kind: &'static str, markets: &[&str]) -> AttachRequest {
         AttachRequest {
             exchange,
             url: Url::parse("ws://127.0.0.1:1").unwrap(),
@@ -699,14 +530,13 @@ mod tests {
             underlyings: None,
             timeout: Duration::from_secs(1),
             connect_timeout: Duration::from_secs(1),
-            resume: resume.cloned(),
         }
     }
 
     fn options_request(contracts: &[&str], underlyings: &[&str]) -> AttachRequest {
         AttachRequest {
             underlyings: Some(underlyings.iter().map(SmolStr::new).collect()),
-            ..request(ExchangeId::LseOptions, TRADES, contracts, None)
+            ..request(ExchangeId::LseOptions, TRADES, contracts)
         }
     }
 
@@ -716,19 +546,6 @@ mod tests {
     ) -> (AttachId, mpsc::UnboundedReceiver<WsMessage>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (registry.insert_live(request.into(), tx), rx)
-    }
-
-    fn record(
-        state: &LseResumeState,
-        exchange: ExchangeId,
-        symbol: &str,
-        kind: &'static str,
-        time: &str,
-    ) {
-        state.record(
-            &LseResumeKey::new(exchange, subscription_id(symbol), kind),
-            at(time),
-        );
     }
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<WsMessage>) -> Vec<WsMessage> {
@@ -748,16 +565,12 @@ mod tests {
         assert!(answers.is_empty(), "expected a routed frame, got answers");
     }
 
-    fn starts(registry: &Registry<Lse>, id: AttachId) -> FnvHashMap<SubscriptionId, DateTime<Utc>> {
-        registry.get(id).unwrap().batch.starts.clone()
-    }
-
     #[test]
     fn a_symbol_held_by_two_streams_is_one_slot_and_reaches_both() {
         let mut registry = Registry::default();
         let (_, mut trades) = live(
             &mut registry,
-            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD"], None),
+            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD"]),
         );
         let (_, mut books) = live(
             &mut registry,
@@ -765,7 +578,6 @@ mod tests {
                 ExchangeId::LseCrypto,
                 OrderBooksL1.as_str(),
                 &["BTC/USD", "ETH/USD"],
-                None,
             ),
         );
 
@@ -787,7 +599,7 @@ mod tests {
         );
         let (_, mut equities) = live(
             &mut registry,
-            request(ExchangeId::LseEquities, TRADES, &["SPY"], None),
+            request(ExchangeId::LseEquities, TRADES, &["SPY"]),
         );
 
         let contract = text(serde_json::json!({"symbol": "SPY260930C00701000"}));
@@ -811,227 +623,12 @@ mod tests {
     }
 
     #[test]
-    fn a_different_resume_state_is_a_different_stream() {
-        let state = Arc::new(LseResumeState::new());
-        let batch = |resume| -> shared::AttachRequest<Lse> {
-            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD"], resume).into()
-        };
-
-        assert!(
-            batch(Some(&state))
-                .batch
-                .is_same_stream(&batch(Some(&state)).batch)
-        );
-        assert!(!batch(Some(&state)).batch.is_same_stream(&batch(None).batch));
-        assert!(
-            !batch(Some(&state))
-                .batch
-                .is_same_stream(&batch(Some(&Arc::new(LseResumeState::new()))).batch)
-        );
-    }
-
-    /// The provider replays nothing for a repeated subscribe, so each symbol gets one window: the
-    /// earliest any holder needs. Every holder with a watermark is told the window it was given.
-    #[test]
-    fn a_shared_symbol_opens_one_window_at_the_earliest_watermark() {
-        let state = Arc::new(LseResumeState::new());
-        record(
-            &state,
-            ExchangeId::LseCrypto,
-            "BTC/USD",
-            TRADES,
-            "2026-08-14T10:00:02Z",
-        );
-        let books = OrderBooksL1.as_str();
-        record(
-            &state,
-            ExchangeId::LseCrypto,
-            "BTC/USD",
-            books,
-            "2026-08-14T10:00:01Z",
-        );
-
-        let mut registry = Registry::default();
-        let (trades, _rx1) = live(
-            &mut registry,
-            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD"], Some(&state)),
-        );
-        let (quotes, _rx2) = live(
-            &mut registry,
-            request(ExchangeId::LseCrypto, books, &["BTC/USD"], Some(&state)),
-        );
-
-        let planned = plan_starts(&mut registry, &[symbol("BTC/USD")]);
-
-        assert_eq!(planned.get("BTC/USD"), Some(&at("2026-08-14T10:00:01Z")));
-        for id in [trades, quotes] {
-            assert_eq!(
-                starts(&registry, id).get(&subscription_id("BTC/USD")),
-                Some(&at("2026-08-14T10:00:01Z")),
-            );
-        }
-    }
-
-    /// A stream is handed its subscriber's resume state, filed under its own kind, with the windows
-    /// opened for it; one that does not resume, and an option batch, which never does, nothing.
-    #[test]
-    fn a_stream_is_handed_what_it_resumes_from_and_an_option_batch_nothing() {
-        let state = Arc::new(LseResumeState::new());
-        record(
-            &state,
-            ExchangeId::LseCrypto,
-            "BTC/USD",
-            TRADES,
-            "2026-08-14T10:00:01Z",
-        );
-
-        let mut registry = Registry::default();
-        let (resumed, _rx1) = live(
-            &mut registry,
-            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD"], Some(&state)),
-        );
-        let (unresumed, _rx2) = live(
-            &mut registry,
-            request(ExchangeId::LseCrypto, TRADES, &["ETH/USD"], None),
-        );
-        let (options, _rx3) = live(
-            &mut registry,
-            AttachRequest {
-                resume: Some(Arc::clone(&state)),
-                ..options_request(&["SPY260930C00700000"], &["SPY"])
-            },
-        );
-        plan_starts(&mut registry, &[symbol("BTC/USD")]);
-
-        let attached = |id| registry.get(id).unwrap().batch.attached().0;
-
-        let context = attached(resumed).expect("a resuming stream was handed nothing");
-        assert!(Arc::ptr_eq(&context.state, &state));
-        assert_eq!(context.kind, TRADES);
-        assert_eq!(
-            context.starts.get(&subscription_id("BTC/USD")),
-            Some(&at("2026-08-14T10:00:01Z")),
-        );
-        assert!(attached(unresumed).is_none());
-        assert!(attached(options).is_none());
-    }
-
-    /// A window is asked for on the strength of what the holder itself delivered, per dataset and
-    /// per kind, never what another dataset or kind did.
-    #[test]
-    fn a_holder_with_no_watermark_of_its_own_asks_for_no_window() {
-        let state = Arc::new(LseResumeState::new());
-        record(
-            &state,
-            ExchangeId::LseEquities,
-            "AAPL",
-            TRADES,
-            "2026-08-14T10:00:00Z",
-        );
-
-        let mut registry = Registry::default();
-        let (futures, _rx1) = live(
-            &mut registry,
-            request(ExchangeId::LseFutures, TRADES, &["AAPL"], Some(&state)),
-        );
-        let (books, _rx2) = live(
-            &mut registry,
-            request(
-                ExchangeId::LseEquities,
-                OrderBooksL1.as_str(),
-                &["AAPL"],
-                Some(&state),
-            ),
-        );
-
-        assert!(plan_starts(&mut registry, &[symbol("AAPL")]).is_empty());
-        assert!(starts(&registry, futures).is_empty());
-        assert!(starts(&registry, books).is_empty());
-    }
-
-    #[test]
-    fn a_replayed_frame_reaches_only_the_holders_a_window_was_opened_for() {
-        let state = Arc::new(LseResumeState::new());
-        record(
-            &state,
-            ExchangeId::LseCrypto,
-            "BTC/USD",
-            TRADES,
-            "2026-08-14T10:00:00Z",
-        );
-
-        let mut registry = Registry::default();
-        let (_, mut resumed) = live(
-            &mut registry,
-            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD"], Some(&state)),
-        );
-        let (_, mut plain) = live(
-            &mut registry,
-            request(
-                ExchangeId::LseCrypto,
-                OrderBooksL1.as_str(),
-                &["BTC/USD"],
-                None,
-            ),
-        );
-        plan_starts(&mut registry, &[symbol("BTC/USD")]);
-
-        let replayed = text(serde_json::json!({"symbol": "BTC/USD", "replay": true}));
-        let current = text(serde_json::json!({"symbol": "BTC/USD"}));
-        deliver(&mut registry, &replayed);
-        deliver(&mut registry, &current);
-
-        assert_eq!(drain(&mut resumed), [replayed, current.clone()]);
-        assert_eq!(drain(&mut plain), [current]);
-    }
-
-    #[test]
-    fn a_resumed_symbol_already_on_the_socket_is_reported_as_joined_without_a_replay() {
-        let state = Arc::new(LseResumeState::new());
-        record(
-            &state,
-            ExchangeId::LseCrypto,
-            "BTC/USD",
-            TRADES,
-            "2026-08-14T10:00:00Z",
-        );
-
-        let mut registry = Registry::default();
-        let (id, _rx) = live(
-            &mut registry,
-            request(
-                ExchangeId::LseCrypto,
-                TRADES,
-                &["BTC/USD", "ETH/USD"],
-                Some(&state),
-            ),
-        );
-
-        assert_eq!(
-            joined_without_replay(&registry, id, &[symbol("ETH/USD")]),
-            ["BTC/USD"]
-        );
-        assert!(
-            joined_without_replay(&registry, id, &[symbol("BTC/USD"), symbol("ETH/USD")])
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn frames_are_classified_by_their_routing_key_alone() {
         let classify_json = |value: serde_json::Value| classify(&text(value));
 
         assert!(matches!(
             classify_json(serde_json::json!({"type": "tick", "symbol": "BTC/USD", "price": 1.0})),
-            Classified::Route { symbol, replay: false } if symbol == "BTC/USD"
-        ));
-        assert!(matches!(
-            classify_json(serde_json::json!({"type": "tick", "symbol": "BTC/USD", "replay": true})),
-            Classified::Route { replay: true, .. }
-        ));
-        assert!(matches!(
-            classify_json(serde_json::json!({"type": "replay_started", "symbol": "BTC/USD"})),
-            Classified::Route { replay: true, .. }
+            Classified::Route(symbol) if symbol == "BTC/USD"
         ));
         assert!(matches!(
             classify_json(
@@ -1057,9 +654,59 @@ mod tests {
             Classified::Ignored
         ));
         assert!(matches!(
-            classify(&WsMessage::Close(None)),
-            Classified::Closed(_)
+            classify_json(serde_json::json!({"type": "pong", "ts": 1_795_869_350})),
+            Classified::Ignored
         ));
+    }
+
+    /// A frame sent as binary is read as the UTF-8 text it carries, and one that is not UTF-8 is
+    /// dropped rather than misread.
+    #[test]
+    fn a_binary_frame_is_read_as_its_text() {
+        let tick = serde_json::json!({"type": "tick", "symbol": "BTC/USD", "price": 1.0});
+
+        assert!(matches!(
+            classify(&WsMessage::Binary(tick.to_string().into_bytes().into())),
+            Classified::Route(symbol) if symbol == "BTC/USD"
+        ));
+        assert!(matches!(
+            classify(&WsMessage::Binary(vec![0xff, 0xfe].into())),
+            Classified::Ignored
+        ));
+    }
+
+    /// The close code and reason are what tell a refused connection, a revoked key and an idle
+    /// timeout apart, so the cause carries both rather than a debug print of the frame.
+    #[test]
+    fn a_close_is_reported_with_its_code_and_reason() {
+        let close = |code: u16, reason: &str| {
+            classify(&WsMessage::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            })))
+        };
+
+        let refused = "closed by the provider: 1008 too many connections";
+        assert!(matches!(
+            close(1008, "too many connections"),
+            Classified::Closed(cause) if cause == refused
+        ));
+        assert!(matches!(
+            close(1000, "Idle timeout"),
+            Classified::Closed(cause) if cause == "closed by the provider: 1000 Idle timeout"
+        ));
+        assert!(matches!(
+            classify(&WsMessage::Close(None)),
+            Classified::Closed(cause) if cause.contains("no close code")
+        ));
+    }
+
+    /// The London socket counts only a client's own messages as it being there, so the keepalive
+    /// is the provider's `ping` action rather than a WebSocket ping frame.
+    #[test]
+    fn the_keepalive_is_the_providers_own_ping() {
+        assert_eq!(Lse::KEEPALIVE, Some(KEEPALIVE));
+        assert_eq!(Lse::ping(), text(serde_json::json!({"action": "ping"})));
     }
 
     #[test]
@@ -1067,7 +714,7 @@ mod tests {
         let mut registry = Registry::default();
         let (id, _rx) = live(
             &mut registry,
-            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD", "ETH/USD"], None),
+            request(ExchangeId::LseCrypto, TRADES, &["BTC/USD", "ETH/USD"]),
         );
         let sending = [symbol("BTC/USD"), symbol("ETH/USD")];
 

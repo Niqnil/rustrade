@@ -166,6 +166,16 @@ pub enum DataError {
     #[error("connection to the venue not established within {timeout:?}")]
     ConnectTimeout { timeout: Duration },
 
+    /// The venue refused the connection because the credentials, account or address already hold
+    /// as many connections as it allows: usually another subscriber built separately, or another
+    /// process, using the same key.
+    ///
+    /// `message` is the venue's own words with that context added. A retry succeeds only once the
+    /// other connection closes. Returned by a stream's first initialisation, and inside
+    /// [`ReinitFailed`](Self::ReinitFailed) when a re-initialisation is refused.
+    #[error("connection limit reached: {message}")]
+    ConnectionLimitReached { message: String },
+
     /// A stream initialisation attempt (connecting, subscribing and fetching any initial
     /// snapshots) did not complete within `timeout`, so it was abandoned.
     ///
@@ -287,6 +297,7 @@ impl From<SocketError> for DataError {
                 unacknowledged,
             },
             SocketError::ConnectTimeout { timeout } => Self::ConnectTimeout { timeout },
+            SocketError::ConnectionLimit(message) => Self::ConnectionLimitReached { message },
             other => Self::Socket(other.to_string()),
         }
     }
@@ -313,6 +324,18 @@ mod tests {
         let error = DataError::from(SocketError::ConnectTimeout { timeout });
 
         assert_eq!(error, DataError::ConnectTimeout { timeout });
+    }
+
+    #[test]
+    fn a_connection_limit_keeps_its_type_and_message_through_the_conversion() {
+        let error = DataError::from(SocketError::ConnectionLimit("one per key".to_owned()));
+
+        assert_eq!(
+            error,
+            DataError::ConnectionLimitReached {
+                message: "one per key".to_owned()
+            }
+        );
     }
 
     #[test]

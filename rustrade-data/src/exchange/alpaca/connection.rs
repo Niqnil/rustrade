@@ -349,20 +349,13 @@ impl Stream for AlpacaAttachment {
 
 impl sealed::Sealed for AlpacaAttachment {}
 
-/// Alpaca hands a stream nothing on attaching.
-impl SharedTransport for AlpacaAttachment {
-    type Attached = ();
+impl SharedTransport for AlpacaAttachment {}
 
-    fn take_attached(&mut self) {
-        self.0.take_attached()
-    }
-}
-
-/// Add to a refused authentication what usually causes it.
+/// Type a refused authentication that names the connection limit, adding what usually causes it.
 fn connection_limit_context(error: SocketError) -> SocketError {
     match error {
         SocketError::Subscribe(message) if message.contains("connection limit exceeded") => {
-            SocketError::Subscribe(format!(
+            SocketError::ConnectionLimit(format!(
                 "{message} (Alpaca allows one connection per feed: another subscriber built \
                  separately, or another process, holds it. Streams sharing a feed must be opened \
                  by clones of one subscriber)"
@@ -831,5 +824,26 @@ mod tests {
             json!({"action": "unsubscribe", "trades": ["AAPL"]}),
         );
         assert!(awaiting.is_some(), "an unsubscribe is awaited");
+    }
+
+    /// Only a refusal naming the connection limit is typed as one. Any other refused
+    /// authentication stays a `Subscribe` error, so bad credentials are never reported as a feed
+    /// another connection holds.
+    #[test]
+    fn only_a_refusal_naming_the_connection_limit_is_typed_as_one() {
+        let limit = connection_limit_context(SocketError::Subscribe(
+            "connection limit exceeded".to_owned(),
+        ));
+        assert!(
+            matches!(&limit, SocketError::ConnectionLimit(message)
+                if message.starts_with("connection limit exceeded")),
+            "{limit:?}"
+        );
+
+        let refused = connection_limit_context(SocketError::Subscribe("auth failed".to_owned()));
+        assert!(
+            matches!(&refused, SocketError::Subscribe(message) if message == "auth failed"),
+            "{refused:?}"
+        );
     }
 }

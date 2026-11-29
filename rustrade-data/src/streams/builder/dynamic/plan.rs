@@ -9,7 +9,8 @@ use super::DynamicSubscribers;
 use crate::exchange::hyperliquid::{Hyperliquid, HyperliquidSpot};
 #[cfg(feature = "lse")]
 use crate::exchange::lse::{
-    LseCfd, LseCrypto, LseEquities, LseFutures, LseFx, LseOptions, live::LseSubscriber,
+    LseCaEquities, LseCfd, LseCrypto, LseEquities, LseEuEquities, LseFutures, LseFx, LseOptions,
+    LseUkEquities, live::LseSubscriber,
 };
 #[cfg(feature = "massive")]
 use crate::exchange::massive::{
@@ -647,6 +648,53 @@ where
                 tx(&txs.l1s, exchange),
                 options,
             ),
+            #[cfg(feature = "lse")]
+            (ExchangeId::LseUkEquities, Trades) => group(
+                lse(subscribers, exchange)?,
+                LseUkEquities::default(),
+                PublicTrades,
+                subs,
+                tx(&txs.trades, exchange),
+                options,
+            ),
+            #[cfg(feature = "lse")]
+            (ExchangeId::LseUkEquities, L1) => group(
+                lse(subscribers, exchange)?,
+                LseUkEquities::default(),
+                OrderBooksL1,
+                subs,
+                tx(&txs.l1s, exchange),
+                options,
+            ),
+            // European bids and asks are modelled, not quoted, so there is no L1 arm; the support
+            // matrix refuses one.
+            #[cfg(feature = "lse")]
+            (ExchangeId::LseEuEquities, Trades) => group(
+                lse(subscribers, exchange)?,
+                LseEuEquities::default(),
+                PublicTrades,
+                subs,
+                tx(&txs.trades, exchange),
+                options,
+            ),
+            #[cfg(feature = "lse")]
+            (ExchangeId::LseCaEquities, Trades) => group(
+                lse(subscribers, exchange)?,
+                LseCaEquities::default(),
+                PublicTrades,
+                subs,
+                tx(&txs.trades, exchange),
+                options,
+            ),
+            #[cfg(feature = "lse")]
+            (ExchangeId::LseCaEquities, L1) => group(
+                lse(subscribers, exchange)?,
+                LseCaEquities::default(),
+                OrderBooksL1,
+                subs,
+                tx(&txs.l1s, exchange),
+                options,
+            ),
             // Options publish no quote, so there is no L1 arm; the support matrix refuses one.
             #[cfg(feature = "lse")]
             (ExchangeId::LseOptions, Trades) => group(
@@ -663,10 +711,12 @@ where
                 | ExchangeId::LseCrypto
                 | ExchangeId::LseEquities
                 | ExchangeId::LseFutures
-                | ExchangeId::LseCfd,
+                | ExchangeId::LseCfd
+                | ExchangeId::LseUkEquities
+                | ExchangeId::LseCaEquities,
                 Trades | L1,
             )
-            | (ExchangeId::LseOptions, Trades) => {
+            | (ExchangeId::LseOptions | ExchangeId::LseEuEquities, Trades) => {
                 return Err(feature_disabled(exchange, "lse"));
             }
 

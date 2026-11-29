@@ -99,6 +99,8 @@ impl LseCandleSource {
     /// - [`LseError::AmbiguousInstrument`] if more than one is.
     /// - [`LseError::QuoteAssetMismatch`] if one is, but prices it in a different asset than the
     ///   provider quotes that symbol in.
+    /// - [`LseError::UnknownQuoteAsset`] if no quote asset can be derived for `symbol` (a `.EU`
+    ///   listing).
     /// - [`LseError::InvalidInput`] if `symbol` is not in `market`'s websocket form.
     pub fn resolve(
         instruments: &IndexedInstruments,

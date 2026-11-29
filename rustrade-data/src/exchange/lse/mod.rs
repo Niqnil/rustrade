@@ -12,7 +12,8 @@
 //!   files in [`export`] (decoded by `parquet` behind the `lse-parquet` feature), economic
 //!   observations, bond yields and releases in [`macroeconomic`], and a candle replay for
 //!   backtests in [`backtest`].
-//! - **Live** ticks stream over the provider's websocket through the `Lse*` connectors below.
+//! - **Live** ticks stream over the provider's four websockets through the `Lse*` connectors
+//!   below, each of which names the socket its market streams on.
 //!
 //! # Licensing
 //! This integration's **code** is MIT-licensed like the rest of this repository. **The data it
@@ -59,21 +60,27 @@
 //!   candle close would fill at the bid. Check this on 3.0 data before relying on either reading.
 //! - *Pre-3.0*: **candle volume was not dependable**: a majority of sampled one-minute equity bars
 //!   reported `0` in minutes the tick tape showed trades, and a third-party report on the
-//!   provider's issue tracker found ETF volume three to four orders of magnitude too large from 2026-04-27.
-//!   Reconcile volume against a second source before sizing anything on it.
-//! - **The live tick is a QUOTE, not a print.** Its `price` equalled its `bid` on every sample
-//!   taken — 3,966 of 3,966 ticks across every dataset family. Both [`PublicTrades`] and
-//!   [`OrderBooksL1`] are served from it, but a trade decoded this way is a bid-side quote wearing
-//!   a trade's shape and is not evidence that a transaction occurred. See [`trade`].
-//! - **Live tick `volume` was real on two venues and FABRICATED on two others**, with no in-band
-//!   signal separating them. [`LseCrypto`] and [`LseEquities`] carried a genuine per-tick size;
-//!   **[`LseFx`] and [`LseCfd`] carried a hard-coded `1.0`** on every tick sampled, so
-//!   volume-weighted prices and size filters on those two are meaningless.
+//!   provider's issue tracker found ETF volume three to four orders of magnitude too large from
+//!   2026-04-27. Reconcile volume against a second source before sizing anything on it.
+//! - **The live tick is a QUOTE, not a print.** Its `price` equals its `bid` on every sample
+//!   taken, before and after the move to LSE Data 3.0. Both [`PublicTrades`] and [`OrderBooksL1`]
+//!   are served from it, but a trade decoded this way is a bid-side quote wearing a trade's shape
+//!   and is not evidence that a transaction occurred. See [`trade`].
+//! - **Live tick `volume` is real on some venues and not a traded size on others**, with no
+//!   in-band signal separating them. [`LseCrypto`] and the equity connectors carry a genuine
+//!   per-tick size; [`LseFx`] and [`LseCfd`] do not (a hard-coded `1.0` on every tick sampled
+//!   before 3.0; on 3.0 a forex major's tick has carried `0` and gold's `1`), so volume-weighted
+//!   prices and size filters on those two are meaningless.
+//! - **European equity quotes are modelled and carry no size**: every [`LseEuEquities`] tick is
+//!   stamped `spread_basis: "modeled"`, so that connector serves no top of book, and its `volume`
+//!   is `null`, so each trade's `amount` is `0`.
+//! - **The live feed has no replay and no gap marker.** Ticks missed across a reconnect, or dropped
+//!   by the provider for a slow reader, are not recovered or flagged. See [`Lse`].
 //! - **Identical consecutive live ticks are genuine and are never de-duplicated.** Removing the
 //!   repeats destroyed 3–10% of volume that otherwise reconciled exactly; a test pins that both are
 //!   emitted.
-//! - **London (`.L`) listings are quoted in PENCE** (GBX, an asset distinct from GBP); see
-//!   [`market::quote_asset`].
+//! - **London (`.L`) listings are quoted in PENCE** (GBX, an asset distinct from GBP), and no
+//!   currency is published for European (`.EU`) listings; see [`market::quote_asset`].
 //! - **Option Greeks follow trades**: a contract that does not trade is not marked. See
 //!   [`options`].
 
@@ -108,15 +115,13 @@ pub mod mapper;
 
 pub mod options;
 
-/// London Strategic Edge symbology: datasets, underlying assets, quote currencies and slugs.
+/// London Strategic Edge symbology: listings, underlying assets and quote currencies.
 pub mod market;
 
 #[cfg(feature = "lse-parquet")]
 pub mod parquet;
 
 pub mod quote;
-
-pub mod resume;
 
 pub mod stream;
 
@@ -157,24 +162,22 @@ use smol_str::SmolStr;
 use std::{fmt::Debug, marker::PhantomData};
 use url::Url;
 
-/// The WebSocket endpoint.
-///
-/// One host serves every dataset. The per-dataset connector split below is about provenance in
-/// `MarketEvent.exchange` and per-dataset support declarations, not about distinct endpoints.
-///
-/// # ⚠️ One connection per key, shared by every stream a subscriber and its clones open
-/// A free key — the `registered` tier, the only one measured — holds exactly one concurrent
-/// connection: its handshake reports `max_connections: 1`, and a second is refused with
-/// `TOO_MANY_CONNECTIONS`. That one connection serves every dataset, both subscription kinds and
-/// option underlyings, so every stream opened by one [`LseSubscriber`] and its clones shares it —
-/// across any number of `subscribe` calls. A subscriber built separately for the same key opens a
-/// connection of its own and is refused. See [`connection`] for how the connection is shared.
-///
-/// That one connection holds 100 subscriptions when last measured (the handshake reports the live
-/// figure), shared by every stream on it: a symbol per slot, or on [`LseOptions`] an underlying per
-/// slot. A symbol held by several streams — [`OrderBooksL1`] alongside [`PublicTrades`], say —
-/// costs one.
-pub const WEBSOCKET_URL: &str = "wss://data-ws.londonstrategicedge.com";
+/// The websocket of US stocks and ETFs, US option contracts, forex, commodities, indices, futures
+/// and US bond yields: the socket of [`LseEquities`], [`LseFx`], [`LseCfd`], [`LseFutures`] and
+/// [`LseOptions`].
+pub const WEBSOCKET_URL_DATA: &str = "wss://data-ws.londonstrategicedge.com";
+
+/// The websocket of futures and the major forex pairs, served closer to Chicago. No connector uses
+/// it by default; point [`LseFutures`] or [`LseFx`] at it with
+/// [`LseSubscriber::with_endpoint`](live::LseSubscriber::with_endpoint).
+pub const WEBSOCKET_URL_CHICAGO: &str = "wss://chicago-ws.londonstrategicedge.com";
+
+/// The websocket of UK and European stocks and crypto: the socket of [`LseUkEquities`],
+/// [`LseEuEquities`] and [`LseCrypto`].
+pub const WEBSOCKET_URL_LONDON: &str = "wss://london-ws.londonstrategicedge.com";
+
+/// The websocket of Canadian stocks: the socket of [`LseCaEquities`].
+pub const WEBSOCKET_URL_TSX: &str = "wss://tsx-ws.londonstrategicedge.com";
 
 /// Format of every naive timestamp the provider serves over REST.
 ///
@@ -185,10 +188,57 @@ pub(crate) const PROVIDER_TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
 
 /// The London Strategic Edge live market data connector.
 ///
-/// Use the per-dataset aliases — [`LseFx`], [`LseCrypto`], [`LseEquities`], [`LseFutures`],
-/// [`LseCfd`], [`LseOptions`] — rather than naming the server type directly.
+/// Use the per-market aliases — [`LseEquities`], [`LseUkEquities`], [`LseEuEquities`],
+/// [`LseCaEquities`], [`LseFx`], [`LseCrypto`], [`LseFutures`], [`LseCfd`], [`LseOptions`] —
+/// rather than naming the server type directly.
+///
+/// # One socket per market group, one connection per socket
+/// The provider serves its markets over four websockets that speak one protocol, and each
+/// connector names the one its market streams on (see `WEBSOCKET_URL_*`). A free key holds one
+/// connection per socket, and a second on the same socket is refused; every stream one
+/// [`LseSubscriber`] and its clones open on a socket shares that socket's one connection. See
+/// [`connection`].
+///
+/// Each connection holds 16 subscriptions on a free key, as its handshake reports: a symbol per
+/// slot, or on [`LseOptions`] an underlying per slot. The cap is per connection, so streams on two
+/// sockets draw on two caps. A symbol held by several streams on one connection —
+/// [`OrderBooksL1`] alongside [`PublicTrades`], say — costs one.
+///
+/// # ⚠️ A symbol sent to a socket that does not stream it is confirmed, and silent
+/// The provider confirms any subscription, takes a slot for it, and sends nothing for a symbol the
+/// socket does not stream. Every socket's catalogue also lists the same labelled symbols, so the
+/// catalogue cannot tell a misrouted symbol from a routed one. The subscriber therefore checks each
+/// symbol's listing against its connector before subscribing: `.L` on [`LseUkEquities`], `.EU` on
+/// [`LseEuEquities`], `.TO` on [`LseCaEquities`], `.F` on [`LseFutures`], a `BASE/QUOTE` pair on
+/// [`LseFx`], [`LseCrypto`] and [`LseCfd`], and on [`LseEquities`] none of those suffixes nor an
+/// Asian one (`.HK`, `.KS`, `.T`, `.NS`, `.AX`, `.TW`), which the provider catalogues and streams
+/// on no socket. A symbol two sockets both stream (`BTC/USD` on the data and London sockets, a
+/// future on the data and Chicago sockets) passes on either.
+///
+/// # ⚠️ No replay, and no gap marker
+/// A reconnect resumes live: the provider keeps no replay window, so ticks missed while
+/// disconnected are not recovered. The provider also drops a slow reader's oldest ticks without
+/// marking the gap. Backfill a gap from history through [`LseClient`](client::LseClient).
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct Lse<Server>(PhantomData<Server>);
+
+/// US stocks and ETFs: `AAPL`, `SPY`, `BRK.B`.
+pub type LseEquities = Lse<LseServerEquities>;
+
+/// UK stocks, quoted in pence: `VOD.L`, `BP.L`. See [`market::quote_asset`].
+pub type LseUkEquities = Lse<LseServerUkEquities>;
+
+/// European stocks: `ASML.EU`, `SAP.EU`.
+///
+/// Serves [`PublicTrades`] only. Every European tick is stamped `derived: true` and
+/// `spread_basis: "modeled"`: its bid and ask are the provider's model rather than a quote, so no
+/// top of book is built from them. Its `price` is a price update rather than a print, and it
+/// publishes no size (`"volume": null`), so every trade's `amount` is `0`. Its quote currency is
+/// not published, so [`market::quote_asset`] refuses to derive one.
+pub type LseEuEquities = Lse<LseServerEuEquities>;
+
+/// Canadian stocks: `RY.TO`, `SHOP.TO`.
+pub type LseCaEquities = Lse<LseServerCaEquities>;
 
 /// Spot FX: `EUR/USD`, `GBP/USD`, …
 pub type LseFx = Lse<LseServerFx>;
@@ -196,14 +246,10 @@ pub type LseFx = Lse<LseServerFx>;
 /// Aggregated spot crypto: `BTC/USD`, `ETH/USD`, …
 pub type LseCrypto = Lse<LseServerCrypto>;
 
-/// Equities and ETFs: `AAPL`, `SPY`, `BP.L`, …
-pub type LseEquities = Lse<LseServerEquities>;
-
-/// Continuous front-month futures proxies: `ES.F`, `FDAX`, …
+/// Continuous front-month futures proxies: `SP500.F`, `CRUDEOIL.F`, …
 pub type LseFutures = Lse<LseServerFutures>;
 
-/// Indices, commodities, interest rates, currency indices and volatility, all as CFDs:
-/// `SPX500/USD`, `XAU/USD`, `USB10Y/USD`, `DXY/USD`, `VIX/USD`.
+/// Indices and commodities, all as CFDs: `US500/USD`, `XAU/USD`.
 pub type LseCfd = Lse<LseServerCfd>;
 
 /// US equity and ETF option contracts, one [`Subscription`](crate::subscription::Subscription)
@@ -215,8 +261,8 @@ pub type LseCfd = Lse<LseServerCfd>;
 /// The provider streams options **per underlying**, not per contract: one subscribe covers an
 /// underlying's whole chain, thousands of contracts, on a single one of the connection's
 /// subscription slots. Contracts sharing an underlying therefore collapse into one subscribe, and
-/// the connection holds as many underlyings as it has slots — 100 when last measured — however
-/// many contracts are registered.
+/// the connection holds as many underlyings as it has slots, however many contracts are
+/// registered.
 ///
 /// # ⚠️ Only registered contracts are delivered; the rest of the chain is counted and dropped
 /// Every contract on a subscribed underlying ticks, whether registered or not. Prints for contracts
@@ -231,20 +277,29 @@ pub type LseCfd = Lse<LseServerCfd>;
 /// does not exist — a wrong expiry, a strike off the chain — is accepted and never ticks. An
 /// underlying with no options at all *is* rejected, by name.
 ///
-/// # One connection per key, shared
-/// Option chains stream over the same connection as every other London Strategic Edge dataset, and
-/// draw on its one subscription cap: each underlying takes a slot, as each plain symbol does. See
-/// [`WEBSOCKET_URL`].
-///
-/// # No resumption
-/// A reconnect does not replay the gap: the provider has no replay window on this channel. An
-/// options subscribe that names a `start` is confirmed as usual and draws no error, yet no replay
-/// opens and nothing older than the subscribe is served — measured in session, beside a plain
-/// subscribe on the same connection that did replay. None is therefore requested, and a subscriber configured with [`LseSubscriber::with_resume`] resumes its other
-/// datasets but not this one.
+/// # One connection per socket, shared
+/// Option chains stream over the data socket's connection, alongside US stocks, FX, CFDs and
+/// futures, and draw on its one subscription cap: each underlying takes a slot, as each plain
+/// symbol does.
 ///
 /// Expiry and strike conventions are those of [`LseSymbolShape::OptionContract`].
 pub type LseOptions = Lse<LseServerOptions>;
+
+/// US stocks and ETFs server.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub struct LseServerEquities;
+
+/// UK stocks server.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub struct LseServerUkEquities;
+
+/// European stocks server.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub struct LseServerEuEquities;
+
+/// Canadian stocks server.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub struct LseServerCaEquities;
 
 /// Spot FX server.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
@@ -254,15 +309,11 @@ pub struct LseServerFx;
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct LseServerCrypto;
 
-/// Equities and ETFs server.
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct LseServerEquities;
-
 /// Continuous futures-proxy server.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct LseServerFutures;
 
-/// CFD server — indices, commodities, interest rates, currency indices and volatility.
+/// CFD server — indices and commodities.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct LseServerCfd;
 
@@ -271,47 +322,95 @@ pub struct LseServerCfd;
 pub struct LseServerOptions;
 
 macro_rules! impl_lse_server {
-    ($server:ty, $id:expr, $shape:expr) => {
+    ($server:ty, $id:expr, $url:expr, $shape:expr) => {
         impl ExchangeServer for $server {
             const ID: ExchangeId = $id;
 
             fn websocket_url() -> &'static str {
-                WEBSOCKET_URL
+                $url
             }
         }
 
         impl LseServer for $server {
             const SYMBOL_SHAPE: LseSymbolShape = $shape;
         }
+
+        // The guards before a subscribe read the connector's listing rule and categories from
+        // `market::dataset`, and pass whatever has no entry there.
+        const _: () = assert!(
+            market::dataset($id).is_some(),
+            concat!(
+                stringify!($server),
+                "'s connector has no entry in `market::dataset`"
+            ),
+        );
     };
 }
 
 // The two traits are declared together per server because they answer one question each about the
-// same dataset -- which venue its events are stamped with, and how it spells a symbol -- and a
+// same market -- which venue and socket its events come from, and how it spells a symbol -- and a
 // server that implements one without the other is not usable.
-impl_lse_server!(LseServerFx, ExchangeId::LseFx, LseSymbolShape::Pair);
-impl_lse_server!(LseServerCrypto, ExchangeId::LseCrypto, LseSymbolShape::Pair);
 impl_lse_server!(
     LseServerEquities,
     ExchangeId::LseEquities,
+    WEBSOCKET_URL_DATA,
     LseSymbolShape::Bare
+);
+impl_lse_server!(
+    LseServerUkEquities,
+    ExchangeId::LseUkEquities,
+    WEBSOCKET_URL_LONDON,
+    LseSymbolShape::Bare
+);
+impl_lse_server!(
+    LseServerEuEquities,
+    ExchangeId::LseEuEquities,
+    WEBSOCKET_URL_LONDON,
+    LseSymbolShape::Bare
+);
+impl_lse_server!(
+    LseServerCaEquities,
+    ExchangeId::LseCaEquities,
+    WEBSOCKET_URL_TSX,
+    LseSymbolShape::Bare
+);
+impl_lse_server!(
+    LseServerFx,
+    ExchangeId::LseFx,
+    WEBSOCKET_URL_DATA,
+    LseSymbolShape::Pair
+);
+impl_lse_server!(
+    LseServerCrypto,
+    ExchangeId::LseCrypto,
+    WEBSOCKET_URL_LONDON,
+    LseSymbolShape::Pair
 );
 impl_lse_server!(
     LseServerFutures,
     ExchangeId::LseFutures,
+    WEBSOCKET_URL_DATA,
     LseSymbolShape::Bare
 );
-impl_lse_server!(LseServerCfd, ExchangeId::LseCfd, LseSymbolShape::Pair);
+impl_lse_server!(
+    LseServerCfd,
+    ExchangeId::LseCfd,
+    WEBSOCKET_URL_DATA,
+    LseSymbolShape::Pair
+);
 impl_lse_server!(
     LseServerOptions,
     ExchangeId::LseOptions,
+    WEBSOCKET_URL_DATA,
     LseSymbolShape::OptionContract
 );
 
-// Every server but options: the options channel publishes no quote. See `LseQuoteServer`.
+// Every server but options and European equities: neither publishes a quote. See `LseQuoteServer`.
+impl LseQuoteServer for LseServerEquities {}
+impl LseQuoteServer for LseServerUkEquities {}
+impl LseQuoteServer for LseServerCaEquities {}
 impl LseQuoteServer for LseServerFx {}
 impl LseQuoteServer for LseServerCrypto {}
-impl LseQuoteServer for LseServerEquities {}
 impl LseQuoteServer for LseServerFutures {}
 impl LseQuoteServer for LseServerCfd {}
 
@@ -333,9 +432,9 @@ where
     /// One payload per symbol — the provider accepts no batched subscribe.
     ///
     /// # ⚠️ Nothing sends what this builds
-    /// [`LseSubscriber`] does not call this: a subscription may carry a replay window and this
-    /// function cannot see one, so the subscriber builds its own payloads and the mapper's output
-    /// is discarded where it does so. This is required by the [`Connector`] contract and is
+    /// [`LseSubscriber`] does not call this: the connection a batch attaches to may already hold
+    /// some of its symbols, which this function cannot see, so the connection builds the payloads
+    /// and the mapper's output is discarded. This is required by the [`Connector`] contract and is
     /// implemented faithfully; it is not the route this integration subscribes over.
     ///
     /// It shares `subscribe_message` with the live route, so the two cannot disagree about a
@@ -350,7 +449,7 @@ where
         if !subscribes_per_underlying(Self::ID) {
             return exchange_subs
                 .iter()
-                .map(|exchange_sub| subscribe_message(exchange_sub.market.as_ref(), None))
+                .map(|exchange_sub| subscribe_message(exchange_sub.market.as_ref()))
                 .collect();
         }
 
@@ -536,9 +635,9 @@ mod tests {
         assert_eq!(LseServerOptions::ID, ExchangeId::LseOptions);
     }
 
-    /// Every dataset connector is a distinct type over one endpoint, so deserialising a config that
-    /// names a *different* dataset must fail rather than silently produce this one and subscribe
-    /// the wrong venue's symbology.
+    /// Every connector is a distinct type, so deserialising a config that names a *different*
+    /// connector must fail rather than silently produce this one and subscribe the wrong venue's
+    /// symbology.
     #[test]
     fn a_connector_rejects_another_datasets_identifier() {
         let error = serde_json::from_str::<LseCrypto>(r#""lse_fx""#).unwrap_err();
