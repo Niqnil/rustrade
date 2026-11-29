@@ -659,6 +659,22 @@ mod tests {
         ));
     }
 
+    /// A frame sent as binary is read as the UTF-8 text it carries, and one that is not UTF-8 is
+    /// dropped rather than misread.
+    #[test]
+    fn a_binary_frame_is_read_as_its_text() {
+        let tick = serde_json::json!({"type": "tick", "symbol": "BTC/USD", "price": 1.0});
+
+        assert!(matches!(
+            classify(&WsMessage::Binary(tick.to_string().into_bytes().into())),
+            Classified::Route(symbol) if symbol == "BTC/USD"
+        ));
+        assert!(matches!(
+            classify(&WsMessage::Binary(vec![0xff, 0xfe].into())),
+            Classified::Ignored
+        ));
+    }
+
     /// The close code and reason are what tell a refused connection, a revoked key and an idle
     /// timeout apart, so the cause carries both rather than a debug print of the frame.
     #[test]
