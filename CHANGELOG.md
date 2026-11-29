@@ -1669,10 +1669,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that dropped everything, could hold it inside a write once the socket buffers filled, which
   stalled every stream on the socket with no error and, for Massive and LSE, kept the keepalive
   from noticing. Each write now has a limit: a ping must be written before the next is due, so a
-  dead pinged socket is still noticed within two keepalive intervals; a subscribe within the
-  subscription timeout; an unsubscribe and the close within ten seconds. A write that misses its
-  limit loses the socket, so its streams end and reconnect, and an attach whose subscribe misses it
-  fails with `SocketError::Subscribe`.
+  dead pinged socket is still noticed within two keepalive intervals; a subscribe's frames within
+  the subscription timeout, which now also covers the wait for its answer; a release's frames and
+  the close within ten seconds. A write that misses its limit loses the socket, so its streams end
+  and reconnect, and an attach whose subscribe misses it fails with `SocketError::Subscribe`.
 - **`IbkrMarketStream` waits for a close it runs inline before reconnecting** (`rustrade-data`,
   `ibkr`, #1081). A dropped connection closes on a thread of its own, and the next connection
   waits for it before connecting with the same client ID. When the OS refused that thread, the

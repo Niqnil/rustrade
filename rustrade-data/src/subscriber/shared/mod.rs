@@ -87,9 +87,8 @@ use url::Url;
 /// bounded by what the provider sends within the window.
 pub const REATTACH_GRACE: Duration = Duration::from_secs(30);
 
-/// How long a release waits for the provider to confirm an unsubscribe, where it confirms one.
-///
-/// Also bounds writing a release's unsubscribe frames and closing the socket.
+/// How long a release may take: writing its unsubscribe frames, and waiting for the provider to
+/// confirm them where it confirms an unsubscribe. Also bounds closing the socket.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Identifies one attach for the lifetime of the connection task. Never reused.
@@ -254,7 +253,7 @@ pub(crate) struct AttachRequest<P: Protocol> {
     pub(crate) kind: &'static str,
     /// The distinct slots requested, in request order.
     pub(crate) slots: Vec<P::Slot>,
-    /// How long the subscription handshake may take.
+    /// How long subscribing may take: writing the subscribe frames and waiting for the handshake.
     pub(crate) timeout: Duration,
     /// How long opening the socket may take, should this attach have to open it.
     pub(crate) connect_timeout: Duration,

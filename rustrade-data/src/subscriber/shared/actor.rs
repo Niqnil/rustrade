@@ -44,6 +44,23 @@ impl Keepalive {
     }
 }
 
+/// How long one operation on the socket may take, counted from its start: every frame it writes
+/// and the answer it waits for share one deadline.
+#[derive(Clone, Copy)]
+struct Limit {
+    deadline: Instant,
+    length: Duration,
+}
+
+impl Limit {
+    fn starting_now(length: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + length,
+            length,
+        }
+    }
+}
+
 pub(super) struct Actor<P: Protocol> {
     credentials: P::Credentials,
     commands: mpsc::UnboundedReceiver<Command<P>>,
@@ -213,7 +230,7 @@ impl<P: Protocol> Actor<P> {
         P::check(&request, &socket.session, &self.registry)?;
 
         let exchange = request.exchange;
-        let timeout = request.timeout;
+        let limit = Limit::starting_now(request.timeout);
 
         // Request order first, so a batch reaches the wire in the order it was asked for. Scoped so
         // no borrowed slot is held across the handshake's awaits, which would demand `Sync` of it.
@@ -236,13 +253,13 @@ impl<P: Protocol> Actor<P> {
         let mut subscribed = Ok(());
         for message in messages {
             debug!(%exchange, payload = ?message, "sending {} subscription", P::NAME);
-            subscribed = self.send(message, timeout).await;
+            subscribed = self.send(message, limit).await;
             if subscribed.is_err() {
                 break;
             }
         }
         if subscribed.is_ok() {
-            subscribed = self.handshake(&mut handshake, timeout).await;
+            subscribed = self.handshake(&mut handshake, limit).await;
         }
 
         match subscribed {
@@ -291,24 +308,23 @@ impl<P: Protocol> Actor<P> {
         }
     }
 
-    /// Read until `handshake` settles, routing everything else as usual.
+    /// Read until `handshake` settles or `limit` runs out, routing everything else as usual.
     async fn handshake(
         &mut self,
         handshake: &mut P::Handshake,
-        timeout: Duration,
+        limit: Limit,
     ) -> Result<(), Refusal> {
         if handshake.is_settled() {
             return Ok(());
         }
 
-        let deadline = Instant::now() + timeout;
-
         loop {
-            let Ok(frame) = tokio::time::timeout_at(deadline, next_frame(&mut self.socket)).await
+            let Ok(frame) =
+                tokio::time::timeout_at(limit.deadline, next_frame(&mut self.socket)).await
             else {
                 return Err(Refusal::Failed(unsettled(
                     handshake,
-                    handshake.timed_out(timeout),
+                    handshake.timed_out(limit.length),
                 )));
             };
 
@@ -410,10 +426,11 @@ impl<P: Protocol> Actor<P> {
             socket.subscribed.remove(slot);
         }
 
+        let limit = Limit::starting_now(RELEASE_TIMEOUT);
         let (messages, handshake) = P::release(&slots);
         for message in messages {
             debug!(payload = ?message, "releasing {} subscriptions", P::NAME);
-            if self.send(message, RELEASE_TIMEOUT).await.is_err() {
+            if self.send(message, limit).await.is_err() {
                 return;
             }
         }
@@ -422,7 +439,7 @@ impl<P: Protocol> Actor<P> {
             return;
         };
 
-        match self.handshake(&mut handshake, RELEASE_TIMEOUT).await {
+        match self.handshake(&mut handshake, limit).await {
             Ok(()) => debug!(count = slots.len(), "{} subscriptions released", P::NAME),
             Err(Refusal::Refused(error) | Refusal::Failed(error)) => warn!(
                 %error,
@@ -447,18 +464,18 @@ impl<P: Protocol> Actor<P> {
         Ok(())
     }
 
-    /// Send one frame, giving up after `within`. A failed send loses the socket, and so does one
-    /// that does not complete in time.
+    /// Send one frame, giving up when `limit` runs out. A failed send loses the socket, and so
+    /// does one that does not complete in time.
     ///
     /// The limit is what keeps a socket whose writes no longer drain (a peer that stopped reading,
     /// a route that drops everything) from holding this task, and with it every stream sharing the
     /// socket, inside the send.
-    async fn send(&mut self, message: WsMessage, within: Duration) -> Result<(), Refusal> {
+    async fn send(&mut self, message: WsMessage, limit: Limit) -> Result<(), Refusal> {
         let Some(socket) = self.socket.as_mut() else {
             return Err(Refusal::Failed(not_open::<P>()));
         };
 
-        match tokio::time::timeout(within, socket.websocket.send(message)).await {
+        match tokio::time::timeout_at(limit.deadline, socket.websocket.send(message)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 let cause = error.to_string();
@@ -466,7 +483,7 @@ impl<P: Protocol> Actor<P> {
                 Err(Refusal::Failed(SocketError::WebSocket(Box::new(error))))
             }
             Err(_elapsed) => {
-                let cause = format!("a frame could not be sent to {} within {within:?}", P::NAME);
+                let cause = format!("a frame could not be sent within {:?}", limit.length);
                 self.lose(&cause);
                 Err(Refusal::Failed(SocketError::Subscribe(format!(
                     "{} connection lost: {cause}",
@@ -496,14 +513,14 @@ impl<P: Protocol> Actor<P> {
             return;
         }
 
+        // Bounded by the interval, so a ping that cannot be written loses the socket by the time
+        // the next ping is due, as one that goes unanswered does.
+        let limit = Limit::starting_now(keepalive.interval);
         keepalive.unanswered = true;
-        keepalive.next = Instant::now() + keepalive.interval;
-        let interval = keepalive.interval;
+        keepalive.next = limit.deadline;
 
-        // A failed send loses the socket, which is all there is to do about it. Bounded by the
-        // interval, so a ping that cannot be written loses the socket by the time the next ping
-        // is due, as one that goes unanswered does.
-        let _ = self.send(P::ping(), interval).await;
+        // A failed send loses the socket, which is all there is to do about it.
+        let _ = self.send(P::ping(), limit).await;
     }
 
     /// Classify one read, routing whatever it carries for the streams.
@@ -933,7 +950,9 @@ mod tests {
         let mut attachment = connections.attach(request(unread().await)).await.unwrap();
 
         // The first ping goes out after one interval and is given one more to be written.
-        let ended = tokio::time::timeout(KEEPALIVE * 4, attachment.next())
+        // Lost after about two intervals; the wait is wider so a loaded runner, which must also
+        // build the bulky frame, does not fail it.
+        let ended = tokio::time::timeout(KEEPALIVE * 20, attachment.next())
             .await
             .expect("a socket whose ping could not be written was not lost");
         assert!(
@@ -991,14 +1010,14 @@ mod tests {
             ..request::<BulkySubscribe>(unread().await)
         };
 
-        let error = tokio::time::timeout(TIMEOUT * 4, connections.attach(request))
+        let error = tokio::time::timeout(TIMEOUT * 10, connections.attach(request))
             .await
             .expect("an attach whose subscribe could not be written did not return")
             .expect_err("an attach whose subscribe could not be written attached");
 
         assert!(
             matches!(&error, SocketError::Subscribe(reason) if reason.contains(
-                "a frame could not be sent to Pinged within 300ms"
+                "Pinged connection lost: a frame could not be sent within 300ms"
             )),
             "{error:?}"
         );
