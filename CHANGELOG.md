@@ -1878,8 +1878,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`parquet` 60.2.0** (`rustrade-data`, feature `lse-parquet`). 60.1.0 carried
   RUSTSEC-2026-0595: writing an encrypted Parquet file with bloom filters left the filters in
   plaintext. Nothing here was exposed: the crate only decodes Parquet and does not enable
-  `parquet`'s `encryption` feature. The requirement is raised to 60.2.0, so a downstream lock file
-  that enables `lse-parquet` moves to it.
+  `parquet`'s `encryption` feature. The requirement is raised to 60.2.0, so a dependent that
+  enables `lse-parquet` resolves 60.2.0 or later.
 
 - **`url` 2.5.9, and the Massive client refuses a non-http(s) `next_url`** (`rustrade-data`,
   feature `massive`). `url` 2.5.8 carried RUSTSEC-2026-0592: `Url::origin()` recursed once per
