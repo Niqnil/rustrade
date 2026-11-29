@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`binance-sdk` 78.1.0 → 78.3.0** (`rustrade-execution`, `binance` feature, #1100). The SDK adds a
+  stock options module and a portfolio-margin endpoint, behind features the clients don't enable.
+  Its spot, margin and common modules are unchanged, so the requests the clients send are too.
+
 ## [0.23.0] - 2026-11-29
 
 ### Added

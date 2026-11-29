@@ -587,7 +587,7 @@ ibapi=5.7.0  # 2026-11-08 | Financial protocol, community-maintained, no officia
 #     TickType::ComboImpliedBid/Ask (TickType is not #[non_exhaustive]; our matches have wildcards),
 #     blocking `is_terminated()` on subscriptions, `HistoricalScheduleBuilder::trading_hours`.
 #   rustrade compiles unchanged: `cargo check --locked --workspace --all-targets --all-features` is warning-free.
-binance-sdk=78.1.0  # 2026-11-17 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=78.3.0  # 2026-11-30 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1170,6 +1170,30 @@ binance-sdk=78.1.0  # 2026-11-17 | Exchange SDK, signing/IO. PINNED: the clients
 # `quote_notional_limit`, asserted unset. The clients build params through the builder, so the field
 # defaults to None and the wire request is unchanged. Our own `ExecutionReport` reads only the keys it uses,
 # so the new `Qq`/`eV` keys pass through.
+#
+# Re-verified against the =78.3.0 crates.io source on 2026-11-30 (78.1.0 -> 78.3.0; 78.2.0 skipped, the
+# whole delta read). .crate sha256 fc3be03932408c75bde60cc57908e575ea4513ac5415efe290f4f930c12ba220 matches
+# the index and the PR's Cargo.lock; publisher unchanged (solutionsGH, 2026-11-18); published from git
+# 09b20720ea02fa81fbf4f19f8d79c361bef21098. No CHANGELOG ships in the crate.
+# EVERYTHING WE COMPILE IS BYTE-IDENTICAL to 78.1.0 except two added constants: `src/common/` (utils.rs md5
+# 789335de5bdf445e6d598411b730680b, websocket.rs b66fb659138af42f6bbb37663189dc3c, errors.rs, config.rs),
+# all of `src/spot/` and `src/margin_trading/`, and build.rs. So every internal in use, the REST error
+# mapping and the disconnected-connection property hold BY CONSTRUCTION (same line numbers as 78.1.0:
+# `WebsocketEventEmitter::subscribe` websocket.rs:138; `send_request` utils.rs:1014).
+# What changed: common/constants.rs adds `STOCK_OPTIONS_REST_API_PROD_URL` (https://api.binance.com) and
+# `STOCK_OPTIONS_WS_STREAMS_PROD_URL` (wss://nbstream.binance.com/equity), both values the `STOCKS_*`
+# constants already hold, so the set of URL literals in src/ is identical; lib.rs adds
+# `#[cfg(feature = "stock_options")] pub mod stock_options;` (a new 41-file generated module behind a new
+# empty `stock_options` feature, which only the aggregate `all` feature names; not compiled here); the
+# portfolio-margin modules gain a tiered-collateral-rates endpoint and reshape the `open_order_loss` stream
+# model (not compiled here).
+# Security: PASS. `unsafe` count in src/ 17 in both versions, the same lines; no new env, filesystem,
+# process, `include_*!` or encoded-blob sites in the delta. Both standing caveats carry forward unchanged.
+# Dependency surface: `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` identical (31 normal
+# deps); `[features]` adds `stock_options` (in `all`, not `default`). Our Cargo.lock delta is binance-sdk's
+# version + checksum, plus `tempfile`'s getrandom edge re-pointed 0.3.4 -> 0.4.2 (both already in the tree;
+# 0.3.4 stays for ahash, jobserver and rand_core): zero packages added or removed.
+# CONSUMER-SIDE API CHURN: NONE.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:
