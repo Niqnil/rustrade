@@ -1879,7 +1879,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RUSTSEC-2026-0595: writing an encrypted Parquet file with bloom filters left the filters in
   plaintext. Nothing here was exposed: the crate only decodes Parquet and does not enable
   `parquet`'s `encryption` feature. The requirement is raised to 60.2.0, so a downstream lock file
-  moves to it, and the advisory leaves the audit ignore lists.
+  that enables `lse-parquet` moves to it.
 
 - **`url` 2.5.9, and the Massive client refuses a non-http(s) `next_url`** (`rustrade-data`,
   feature `massive`). `url` 2.5.8 carried RUSTSEC-2026-0592: `Url::origin()` recursed once per
@@ -1957,11 +1957,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (it was the SDK's 1 s), as the spot cancel-replace does. A lost answer, cut short or later
   than 5 s, leaves the outcome unknown (`OrderError::Connectivity`), as any other transport
   failure does. Reads keep the retries and the 1 s bound.
-
-- **The audit ignore lists cover the `parquet` 60.1.0 encrypted-write advisory.** RUSTSEC-2026-0595
-  (bloom filters left in plaintext when writing an encrypted Parquet file) does not apply here:
-  `rustrade-data` only decodes Parquet, and does not enable parquet's `encryption` feature. It is
-  ignored in `deny.toml` and the CI audit job until the bump to the fixed `parquet` 60.2.0.
 
 ## [0.22.0] - 2026-11-09
 
