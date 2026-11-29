@@ -494,8 +494,8 @@ pub enum VenueRegime {
 /// see [`next_deadline`](Self::next_deadline)), or an offset before its expiry itself. The check
 /// is a boundary like the expiry and included in [`next_deadline`](Self::next_deadline), and first
 /// among the boundaries at its instant. A long in the money that the account cannot afford to
-/// exercise (the strike's cash for a call, free shares for a put), and that is not instructed to
-/// lapse, is sold, after the orders working on it are cancelled, as a market sell fills, less a
+/// exercise (the strike's cash for a call, free shares for a put), one instructed to lapse
+/// included, is sold, after the orders working on it are cancelled, as a market sell fills, less a
 /// haircut, reported as `[order.., balance.., trade]` with a [`TradeOrigin::Liquidation`] trade.
 /// What is not sold settles at expiry as above. See [`ExpirySellOut`] for what is affordable, how
 /// much is sold, and what is not modelled. A check at or before the instant the clock first moves
@@ -505,7 +505,9 @@ pub enum VenueRegime {
 /// [`instruct_exercise`](Self::instruct_exercise) takes a
 /// [`Lapse`](crate::exercise::ExerciseInstruction::Lapse) instruction for a long held in an option,
 /// as a broker takes a do-not-exercise instruction. The instructed long lapses at expiry, in the
-/// money or not, whatever [`LongOptionExpiry`] says, and is left unsold by an expiry sell-out.
+/// money or not, whatever [`LongOptionExpiry`] says. It does not spare the long from an expiry
+/// sell-out, which judges it as if it would be exercised, as brokers sell an unaffordable long
+/// whatever the holder instructed.
 /// The instruction holds for whatever long the position is at expiry and is dropped when the
 /// position goes flat or short. Configured with [`MockExecutionConfig::lapse_deadline`], the venue
 /// refuses an instruction from the instant its [`ExpiryAnchor`](crate::expiry::ExpiryAnchor)
