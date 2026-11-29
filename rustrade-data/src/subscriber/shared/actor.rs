@@ -711,7 +711,8 @@ mod tests {
 
     /// A pinged provider whose subscribes need no answer. With `TEXT` it pings with its own text
     /// message, [`TEXT_PING`], rather than a WebSocket ping frame. With `BULKY_PING` or
-    /// `BULKY_SUBSCRIBE` that frame is, or each subscribe sends, a frame of [`BULKY`] bytes.
+    /// `BULKY_SUBSCRIBE` that frame is, or each subscribe sends, a frame of [`BULKY`] bytes; a
+    /// bulky subscribe's handshake never settles.
     #[derive(Debug)]
     struct Pinged<
         const TEXT: bool = false,
@@ -743,17 +744,18 @@ mod tests {
         WsMessage::binary(vec![0_u8; BULKY])
     }
 
-    struct Settled;
+    /// Settled from the start, or, with `false`, never: no answer settles it.
+    struct Settled(bool);
 
     impl Handshake<()> for Settled {
         fn is_settled(&self) -> bool {
-            true
+            self.0
         }
 
         fn observe(&mut self, (): ()) {}
 
         fn timed_out(&self, _: Duration) -> String {
-            String::new()
+            "timed out".to_owned()
         }
     }
 
@@ -793,10 +795,11 @@ mod tests {
             } else {
                 Vec::new()
             };
-            (messages, Settled)
+            (messages, Settled(!BULKY_SUBSCRIBE))
         }
 
         fn release(slots: &[&'static str]) -> (Vec<WsMessage>, Option<Settled>) {
+            // No confirmation to wait for.
             (vec![WsMessage::text(release_text(slots))], None)
         }
 
@@ -1021,6 +1024,46 @@ mod tests {
             )),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_subscribes_writes_and_its_handshake_share_one_deadline() {
+        use tokio::io::AsyncReadExt;
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        // Reads nothing for half the timeout, so the subscribe's write completes only then, and
+        // afterwards drains the socket's bytes unparsed: the frame exceeds what a WebSocket read
+        // accepts by default.
+        let url = server(|mut websocket| async move {
+            tokio::time::sleep(TIMEOUT / 2).await;
+            let mut buffer = vec![0_u8; 1 << 16];
+            while websocket
+                .get_mut()
+                .read(&mut buffer)
+                .await
+                .is_ok_and(|read| read > 0)
+            {}
+        })
+        .await;
+        let connections = Connections::<BulkySubscribe>::new(());
+        let request = AttachRequest {
+            timeout: TIMEOUT,
+            ..request::<BulkySubscribe>(url)
+        };
+
+        let started = Instant::now();
+        let error = connections
+            .attach(request)
+            .await
+            .expect_err("a subscribe whose handshake never settles attached");
+        let elapsed = started.elapsed();
+
+        // The handshake, not the write, ran out, and only with what the write left of the
+        // deadline: a deadline of its own would end it no sooner than one and a half timeouts.
+        assert!(
+            matches!(&error, SocketError::Subscribe(reason) if reason == "timed out"),
+            "{error:?}"
+        );
+        assert!(elapsed < TIMEOUT * 5 / 4, "the attach took {elapsed:?}");
     }
 
     /// A provider answering a subscribe with a frame of one character per slot: `y` a
