@@ -385,7 +385,12 @@ jobs:
     # Fails closed like the other jobs: it skips only when `changes` succeeded and found no code.
     # A plan that fails (cargo-mutants will not install, or cannot list the diff) is a failed run,
     # red like a shard whose run fails, and the shards then skip.
-    if: ${{ github.event_name == 'pull_request' && !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.code == 'false') }}
+    #
+    # It also skips on a PR into `main`, the release PR, and the shards with it. That diff is the
+    # whole release cycle, thousands of mutants, so the shards would hit the cap below and test only
+    # a fraction of it while holding every runner for most of an hour. Each of those mutants was
+    # already tested on the PR into `develop` that introduced it, where its misses were handled.
+    if: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' && !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.code == 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # A shard tests one mutant at a time, after about 4 minutes of setup, and its run is cut off at
@@ -567,12 +572,17 @@ jobs:
             *) exit "$status" ;;
           esac
 
+      # Written to the job log as well as the step summary: a shard stopped early never prints
+      # cargo-mutants' closing count line, so without this its log would not show how far it got.
+      # `pipefail`, because this step's shell is `bash -e` alone, and without it `tee`'s status
+      # would hide a command failing inside the block.
       - name: Summary
         if: ${{ !cancelled() }}
         env:
           OUTCOME: ${{ steps.mutants.outcome }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -o pipefail
           out="$RUNNER_TEMP/mutants.out"
           count() { if [ -f "$out/$1.txt" ]; then wc -l < "$out/$1.txt"; else echo 0; fi; }
           {
@@ -601,9 +611,11 @@ jobs:
               echo '```'
               if [ -f "$out/outcomes.json" ]; then
                 # Four backticks, so a code fence in a diff's context cannot close the block;
-                # at most 20 diffs, because the step summary is capped at 1 MiB.
-                jq -r '.outcomes[] | select(.summary == "MissedMutant") | .diff_path' \
-                  "$out/outcomes.json" | head -n 20 |
+                # at most 20 diffs, because the step summary is capped at 1 MiB. jq takes the 20
+                # itself: a `head` that exited early could kill jq with SIGPIPE, which `pipefail`
+                # would turn into a failed step.
+                jq -r '[.outcomes[] | select(.summary == "MissedMutant") | .diff_path][:20][]' \
+                  "$out/outcomes.json" |
                   while read -r diff; do
                     [ -f "$out/$diff" ] || continue
                     echo '````diff'
@@ -612,7 +624,7 @@ jobs:
                   done
               fi
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   audit:
     name: cargo audit
