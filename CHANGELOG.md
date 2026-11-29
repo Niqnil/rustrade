@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-11-29
+
 ### Added
 
 - **London Strategic Edge: one client for LSE Data 3.0** (`rustrade-data`, `lse`). The provider
@@ -1993,6 +1995,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hyperliquid_rust_sdk`. The `zip` advisories (RUSTSEC-2026-0545, -0548) concern the same copy
   as the `zip` entries already ignored, which is never compiled. `cargo deny` and `cargo audit`
   pass again.
+
+- **The audit ignore lists drop `rkyv`'s RUSTSEC-2026-0235** (#1033, thanks @zyl71).
+  `rust_decimal` 1.43.0 no longer depends on `rkyv`, so the entry matched nothing in
+  `Cargo.lock`. It is gone from `deny.toml` and from the CI audit job's list.
 
 - **`IbkrHistoricalData`'s requests no longer wait forever** (`rustrade-data`, `ibkr` feature,
   #883). Its requests had no deadline: one IB never answered never returned, and a candle or

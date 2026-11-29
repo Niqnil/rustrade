@@ -37,8 +37,8 @@ can be used on its own.
 
 ```toml
 [dependencies]
-rustrade-pricing = "0.22"
-rustrade-instrument = "0.22" # OptionKind and OptionExercise
+rustrade-pricing = "0.23"
+rustrade-instrument = "0.23" # OptionKind and OptionExercise
 chrono = "0.4"               # only for year_fraction's timestamps
 ```
 

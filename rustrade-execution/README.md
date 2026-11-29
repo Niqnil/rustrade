@@ -8,7 +8,7 @@ Execution client library for streaming private account data and executing orders
 |:--------:|:-----------:|:---------------:|:--------:|
 | **BinanceSpot** | `BinanceSpot::new(BinanceSpotConfig)` | Spot | Orders, Balances, OrderRecovery, CancelReplace |
 | **BinanceMargin** | `BinanceMargin::new(BinanceMarginConfig)` | Spot (cross/isolated margin) | Orders, Balances, OrderRecovery, Shortability, BorrowCapacity |
-| **Alpaca** | `AlpacaClient::new(AlpacaConfig)` | Spot (Equities, Crypto), Option | Orders, Balances, Positions, BracketOrders, OrderRecovery, Shortability |
+| **Alpaca** | `AlpacaClient::new(AlpacaConfig)` | Spot (Equities, Crypto), Option | Orders, Balances, Positions, BracketOrders, OrderRecovery, Shortability, OptionExercise |
 | **Hyperliquid** | `HyperliquidClient::connect(HyperliquidConfig)` | Perpetual | Orders, Balances, Positions, OrderRecovery |
 | **HyperliquidSpot** | `HyperliquidSpotClient::connect(HyperliquidConfig)` | Spot | Orders, Balances, OrderRecovery |
 | **IBKR** | `IbkrClient::connect_sync(IbkrConfig)` | Spot, Future, Option | Orders, Balances, Positions, BracketOrders, OrderRecovery, Shortability |
@@ -54,11 +54,19 @@ implementation's rustdoc states what a query costs: IBKR's holds a market data l
 and on other clients, the group is sequenced: the open is sent once the cancel has been answered,
 leaving nothing resting for one round trip.
 
+**OptionExercise** means the client implements `OptionExerciseClient`, which sends the venue an
+instruction about how a held option is exercised: so far `ExerciseInstruction::Lapse`, which lets
+a long option expire unexercised (Alpaca's do-not-exercise, for a whole position). A refusal is
+`ApiError::ExerciseRefused` with a typed `ExerciseRefusal`.
+
 The `new` constructors are `ExecutionClient::new`. Each connector is behind a Cargo feature, and
 none is enabled by default: `alpaca`, `binance` (Spot and Margin), `hyperliquid` (perpetuals and
-spot), and `ibkr`. The mock client is always available. It implements `OrderStatusClient` and
-`BorrowCapacityClient`, which answers only when its venue lends (`MockExecutionConfig::spot_margin`).
-Its simulated venue also holds options, long or fully secured short, and settles them at expiry.
+spot), and `ibkr`. The mock client is always available. It implements `OrderStatusClient`,
+`OptionExerciseClient` and `BorrowCapacityClient`, which answers only when its venue lends
+(`MockExecutionConfig::spot_margin`). It is the only client that amends a working order in place
+(`ExecutionClient::amend_support`); the others refuse every amend. Its simulated venue also holds
+options, long or fully secured short, and settles them at expiry. Configured with an instrument's
+order rules, it refuses an order that breaks them, as a live venue would.
 
 - **Hyperliquid** perpetuals are named `{coin}-{collateral}-PERP` (`BTC-USDC-PERP`,
   `xyz:TSLA-USDC-PERP`). `HyperliquidClient::connect` reads the default DEX, plus each
@@ -67,6 +75,8 @@ Its simulated venue also holds options, long or fully secured short, and settles
   the pair's tokens, spelled as Hyperliquid spells them (`kPEPE-USDC-SPOT`, not
   `KPEPE-USDC-SPOT`); `HyperliquidSpotClient` refuses an order on a `{base}-{quote}-SPOT` name
   Hyperliquid does not list, a case variant included, unsent, with `ApiError::InstrumentInvalid`.
+  `HyperliquidClient` refuses a perpetual whose coin no DEX lists, or spelled otherwise, the same
+  way, and its reads refuse it too.
 - **IBKR** `connect_sync` fails if any contract in `IbkrConfig::contracts` cannot be built,
   resolved or registered, listing every one. `connect_sync_lenient` connects without them and
   returns them instead.

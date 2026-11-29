@@ -73,15 +73,19 @@ types each execution client accepts.
 |----------|---------------|-------|
 | **Massive** | Stocks, Crypto, Forex, Options, Futures | Historical + live streaming (Futures historical only) |
 | **Databento** | Equities, Futures, Options | Nanosecond precision, DBN format |
-| **London Strategic Edge** | FX, Crypto, Equities/ETFs, Options, Futures proxies, CFDs | Live ticks, historical candles, bulk export. ⚠️ Data is **not redistributable** |
+| **London Strategic Edge** | FX, Crypto, Equities/ETFs (US, UK, Europe, Canada), Options, Futures proxies, CFDs, Macroeconomic series | Live ticks, historical candles, option prints and Greeks, verified exports. ⚠️ Data is **not redistributable**; organisations need a licence |
 | **ThetaData** | US Options, Stocks, Indices, Interest rates | Historical quotes, bars, open interest and snapshots, through the local Theta Terminal. ⚠️ Data is **not redistributable** |
+| **Alpha Vantage** | Stocks | Earnings releases (coming and past), cash dividends with declaration dates, stock splits. ⚠️ Personal, non-commercial use only |
+| **SEC EDGAR** | US Stocks | Past earnings releases from company filings |
 
-> **⚠️ London Strategic Edge data is NOT redistributable.** This integration's *code* is MIT
-> like the rest of the repository; the *data* it retrieves is not. LSE permits use for your own
-> research, trading and model training — including commercially — but prohibits redistributing,
-> reselling, or otherwise making the data available to third parties, in bulk or through any
-> competing feed, download service or interface. Do not commit retrieved data, publish it as
-> fixtures or example datasets, or re-serve it. Terms: <https://londonstrategicedge.com/terms>
+> **⚠️ London Strategic Edge data is NOT redistributable, and organisations need a licence.**
+> This integration's *code* is MIT like the rest of the repository; the *data* it retrieves is
+> not. The provider's licence allows an account's data for its holder's own personal use: their
+> own research, their own trading and training their own models. Supplying, showing or publishing
+> the data to anyone else, in any form, or running a product or service on it, needs the
+> provider's licence, as does use by or for a company, fund or other organisation. Do not commit
+> retrieved data, publish it as fixtures or example datasets, or re-serve it.
+> Licence: <https://londonstrategicedge.com/licence>. Terms: <https://londonstrategicedge.com/terms>
 
 > **⚠️ ThetaData data is NOT redistributable.** ThetaData's individual plans license the data for
 > personal, non-commercial use only, and its terms forbid reproducing, distributing or publishing
@@ -94,9 +98,9 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustrade = "0.22"
-rustrade-data = { version = "0.22", features = ["hyperliquid"] }
-rustrade-execution = { version = "0.22", features = ["binance"] }
+rustrade = "0.23"
+rustrade-data = { version = "0.23", features = ["hyperliquid"] }
+rustrade-execution = { version = "0.23", features = ["binance"] }
 ```
 
 See the [examples](https://github.com/Niqnil/rustrade/tree/main/rustrade/examples) for complete working code.
