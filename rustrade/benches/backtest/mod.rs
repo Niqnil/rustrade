@@ -917,11 +917,15 @@ impl InFlightRequestRecorder for LoseMoneyInstrumentData {
     ) {
     }
 
+    /// The trade has now been sent as an order, so it must not be sent again. Without this, every
+    /// fill the order produces would be answered with another order on each instrument, which
+    /// grows the orders in flight without bound and is abandoned as a `SimFeedbackLoop`.
     fn record_in_flight_open(
         &mut self,
         _: &OrderRequestOpen<ExchangeIndex, InstrumentIndex>,
         _: DateTime<Utc>,
     ) {
+        self.last_trade = None;
     }
 
     fn record_in_flight_amend(

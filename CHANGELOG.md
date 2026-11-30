@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Timestamp decoding benchmark** (`rustrade-data`, benches only). The new `decode` benchmark
+  times reading each timestamp wire format the integrations accept, alone and inside a whole
+  trade frame: RFC 3339 with 0, 3, 6 and 9 fractional digits, integer epoch milliseconds, and
+  epoch milliseconds sent as strings, integer or decimal. It also times the public reader of
+  decimal epoch seconds sent as a string, which no built-in integration uses today, and writing
+  one timestamp as RFC 3339. The frames are synthetic, in the documented shapes of Binance, OKX,
+  Gate.io and Kraken trade messages.
+
 ### Changed
 
 - **A local time inside a daylight-saving gap now moves forward by the gap's length**
