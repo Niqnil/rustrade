@@ -152,7 +152,7 @@ mod tests {
         #[serde(deserialize_with = "de_str_f64_epoch_ms_as_datetime_utc")] DateTime<Utc>,
     );
     #[derive(serde::Deserialize)]
-    struct StrF64S(
+    struct StrDecimalS(
         #[serde(deserialize_with = "de_str_decimal_epoch_s_as_datetime_utc")] DateTime<Utc>,
     );
 
@@ -235,28 +235,28 @@ mod tests {
     fn fractional_seconds_in_a_string_read_exactly() {
         // Read as a decimal, not an `f64` (whose spacing near 1.66e9 is about 0.24 µs).
         assert_eq!(
-            read!(StrF64S, r#""1661978265.280067""#).unwrap(),
+            read!(StrDecimalS, r#""1661978265.280067""#).unwrap(),
             at("2022-08-31T20:37:45.280067Z")
         );
         assert_eq!(
-            read!(StrF64S, r#""1661978265.123456789""#).unwrap(),
+            read!(StrDecimalS, r#""1661978265.123456789""#).unwrap(),
             at("2022-08-31T20:37:45.123456789Z")
         );
         assert_eq!(
-            read!(StrF64S, r#""1661978265.5""#).unwrap(),
+            read!(StrDecimalS, r#""1661978265.5""#).unwrap(),
             at("2022-08-31T20:37:45.5Z")
         );
         assert_eq!(
-            read!(StrF64S, r#""1661978265.""#).unwrap(),
+            read!(StrDecimalS, r#""1661978265.""#).unwrap(),
             at("2022-08-31T20:37:45Z")
         );
         assert_eq!(
-            read!(StrF64S, r#""1661978265""#).unwrap(),
+            read!(StrDecimalS, r#""1661978265""#).unwrap(),
             at("2022-08-31T20:37:45Z")
         );
         // Digits past the nanosecond are dropped, not rounded.
         assert_eq!(
-            read!(StrF64S, r#""1661978265.1234567899""#).unwrap(),
+            read!(StrDecimalS, r#""1661978265.1234567899""#).unwrap(),
             at("2022-08-31T20:37:45.123456789Z")
         );
         for refused in [
@@ -272,7 +272,7 @@ mod tests {
             r#""1.-2""#,
             "1661978265.280067",
         ] {
-            assert!(read!(StrF64S, refused).is_err(), "{refused}");
+            assert!(read!(StrDecimalS, refused).is_err(), "{refused}");
         }
     }
 
@@ -307,7 +307,7 @@ mod tests {
 
         let last_s = last.timestamp();
         assert_eq!(
-            read!(StrF64S, &format!(r#""{last_s}.999999999""#)).unwrap(),
+            read!(StrDecimalS, &format!(r#""{last_s}.999999999""#)).unwrap(),
             last
         );
         for refused in [
@@ -317,7 +317,7 @@ mod tests {
             "9223372036854775808".to_string(), // i64::MAX + 1
         ] {
             assert!(
-                read!(StrF64S, &format!(r#""{refused}""#)).is_err(),
+                read!(StrDecimalS, &format!(r#""{refused}""#)).is_err(),
                 "{refused}"
             );
         }

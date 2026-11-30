@@ -47,8 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `de_str_u64_epoch_ms_as_datetime_utc`, `de_str_f64_epoch_ms_as_datetime_utc`,
   `de_str_f64_epoch_s_as_datetime_utc`, now `de_str_decimal_epoch_s_as_datetime_utc`) and the
   Bitfinex trade reader panicked on such a value (around year 262,143 or later), for example a
-  corrupt `u64` milliseconds field or `"1e30"` seconds, taking the stream down with them. Each now
-  returns an error for that message.
+  corrupt `u64` milliseconds field or `"1e30"` milliseconds in a string, taking the stream down
+  with them. Each now returns an error for that message.
 - **Decimal epoch seconds are read exactly** (`rustrade-integration`; **behaviour change**). The
   reader now named `de_str_decimal_epoch_s_as_datetime_utc` (see Changed) parsed the string as an
   `f64`, whose precision near today's timestamps is about a quarter of a microsecond, so
