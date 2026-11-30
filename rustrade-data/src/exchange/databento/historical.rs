@@ -244,14 +244,13 @@ impl DatabentoHistorical {
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedInterval`] if `params.interval` is not one
-    /// of Databento's native intervals (`1s`/`1m`/`1h`/`1d`); [`DataError::Databento`]
-    /// if a bound of `params.time_range` lies outside the years -9999 to 9999 (kind
-    /// `Api`, context `time_range`), the request fails, a record fails to decode, a
-    /// price field carries the `UNDEF_PRICE` sentinel, or a candle's `close_time`
-    /// overflows. A conversion
-    /// failure is **propagated**, never silently skipped (native OHLCV bars have no
-    /// skippable-malformed mode).
+    /// Returns [`DataError::UnsupportedInterval`] if `params.interval` is not one of Databento's
+    /// native intervals (`1s`/`1m`/`1h`/`1d`); [`DataError::Databento`] if a bound of
+    /// `params.time_range` lies outside the years -9999 to 9999 (kind `Api`, context
+    /// `time_range`), the request fails, a record fails to decode, a price field carries the
+    /// `UNDEF_PRICE` sentinel, or a candle's `close_time` overflows. A conversion failure is
+    /// **propagated**, never silently skipped (native OHLCV bars have no skippable-malformed
+    /// mode).
     pub async fn fetch_candles<K: Clone>(
         &mut self,
         params: &DatabentoOhlcvParams,
@@ -302,15 +301,14 @@ impl DatabentoHistorical {
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedInterval`] up front if `params.interval` is
-    /// unsupported, or [`DataError::Databento`] if a bound of `params.time_range`
-    /// lies outside the years -9999 to 9999 (kind `Api`, context `time_range`) or
-    /// the initial `get_range` request fails. Per-item errors are yielded as `Err` items: a DBN decode failure (the
-    /// decoder is then in an unspecified state — drop the stream), an rtype/schema
-    /// contract violation (`assert_ohlcv_rtype_matches`; the stream keeps polling
-    /// but every record is likely to fail the same way — drop the stream), or a
-    /// candle conversion failure (an `UNDEF_PRICE` sentinel or `close_time`
-    /// overflow — surfaced, never skipped).
+    /// Returns [`DataError::UnsupportedInterval`] up front if `params.interval` is unsupported, or
+    /// [`DataError::Databento`] if a bound of `params.time_range` lies outside the years -9999 to
+    /// 9999 (kind `Api`, context `time_range`) or the initial `get_range` request fails. Per-item
+    /// errors are yielded as `Err` items: a DBN decode failure (the decoder is then in an
+    /// unspecified state — drop the stream), an rtype/schema contract violation
+    /// (`assert_ohlcv_rtype_matches`; the stream keeps polling but every record is likely to fail
+    /// the same way — drop the stream), or a candle conversion failure (an `UNDEF_PRICE` sentinel
+    /// or `close_time` overflow — surfaced, never skipped).
     pub async fn fetch_candles_stream<K: Clone + Send + 'static>(
         &mut self,
         params: &DatabentoOhlcvParams,
@@ -861,6 +859,43 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// Both public entry points refuse an unrepresentable range before any request is made, so
+    /// this runs offline: the key only has to pass the client's format check.
+    #[tokio::test]
+    async fn fetch_candles_refuses_a_range_beyond_9999_before_sending() {
+        let mut client = DatabentoHistorical::new(&format!("db-{}", "x".repeat(29))).unwrap();
+        let params = DatabentoOhlcvParams {
+            dataset: "GLBX.MDP3".to_string(),
+            symbols: vec!["ESM5".to_string()],
+            time_range: (
+                "2024-01-01T00:00:00Z".parse().unwrap(),
+                DateTime::<Utc>::MAX_UTC,
+            ),
+            interval: CandleInterval::Min1,
+        };
+        let refused_range = |error: &DataError| {
+            matches!(
+                error,
+                DataError::Databento { kind: DatabentoErrorKind::Api, context, .. }
+                    if context == "time_range"
+            )
+        };
+
+        let error = client
+            .fetch_candles(&params, ExchangeId::DatabentoGlbx, "ES")
+            .await
+            .unwrap_err();
+        assert!(refused_range(&error), "{error:?}");
+
+        let Err(error) = client
+            .fetch_candles_stream(&params, ExchangeId::DatabentoGlbx, "ES")
+            .await
+        else {
+            panic!("the stream was opened");
+        };
+        assert!(refused_range(&error), "{error:?}");
     }
 
     #[test]
