@@ -75,7 +75,7 @@ where
 /// `"1661978265.5"`); a sign, an exponent or surrounding whitespace is refused. The decimal is
 /// read exactly, so every fractional digit down to the nanosecond is kept; digits past the ninth
 /// are dropped. A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
-pub fn de_str_f64_epoch_s_as_datetime_utc<'de, D>(
+pub fn de_str_decimal_epoch_s_as_datetime_utc<'de, D>(
     deserializer: D,
 ) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
 where
@@ -152,7 +152,9 @@ mod tests {
         #[serde(deserialize_with = "de_str_f64_epoch_ms_as_datetime_utc")] DateTime<Utc>,
     );
     #[derive(serde::Deserialize)]
-    struct StrF64S(#[serde(deserialize_with = "de_str_f64_epoch_s_as_datetime_utc")] DateTime<Utc>);
+    struct StrF64S(
+        #[serde(deserialize_with = "de_str_decimal_epoch_s_as_datetime_utc")] DateTime<Utc>,
+    );
 
     macro_rules! read {
         ($name:ident, $json:expr) => {
@@ -174,6 +176,21 @@ mod tests {
         assert_eq!(
             datetime_utc_from_epoch_duration(std::time::Duration::ZERO).unwrap(),
             DateTime::UNIX_EPOCH
+        );
+        // Past the latest instant a `DateTime<Utc>` can hold: `None`, not a panic.
+        let last = DateTime::<Utc>::MAX_UTC;
+        let last_s = u64::try_from(last.timestamp()).unwrap();
+        assert_eq!(
+            datetime_utc_from_epoch_duration(std::time::Duration::new(last_s, 999_999_999)),
+            Some(last)
+        );
+        assert_eq!(
+            datetime_utc_from_epoch_duration(std::time::Duration::new(last_s + 1, 0)),
+            None
+        );
+        assert_eq!(
+            datetime_utc_from_epoch_duration(std::time::Duration::MAX),
+            None
         );
     }
 
