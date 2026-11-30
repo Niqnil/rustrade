@@ -26,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.74.0, which fixes reading a record shorter than its type requires: the decoder returns an
   error where it could read past the record's end or panic. No change to this crate's API.
 
+### Fixed
+
+- **An Okx future or option expiring around New Year is named with the right year**
+  (`rustrade-data`). The market name took the expiry's year from its ISO 8601 week-based year, which
+  differs from the calendar year for a few days around New Year: a contract expiring 2024-12-30 was
+  named `BTC-USD-251230`, and one expiring 2027-01-01 `BTC-USD-260101`. The subscription then named
+  a contract that does not exist, or a different one. The name now uses the calendar year of the UTC
+  expiry date.
+
 ## [0.23.0] - 2026-11-29
 
 ### Added
