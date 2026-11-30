@@ -44,7 +44,7 @@ mod tests {
     }
 
     #[test]
-    fn an_expiry_that_is_not_whole_milliseconds_is_refused() {
+    fn an_expiry_must_be_an_integer_number_of_milliseconds() {
         let with_expiry = |expiry: serde_json::Value| {
             let mut json = serde_json::to_value(future("2026-12-25T08:00:00Z")).unwrap();
             json["expiry"] = expiry;
