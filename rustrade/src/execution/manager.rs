@@ -25,15 +25,19 @@ use rustrade_data::streams::{
 };
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
-    client::{ExecutionClient, OrderStatusClient, dedup::AccountEventDeduper},
+    client::{
+        ExecutionClient, OrderStatusClient,
+        dedup::AccountEventDeduper,
+        unknown_outcome::{CancelSettlement, settle_cancel},
+    },
     error::{
-        AccountReinitFailure, AccountStreamInitError, AmendRefusal, ConnectivityError,
-        NotPlacedReason, OrderError,
+        AccountReinitFailure, AccountStreamInitError, AmendRefusal, CancelRefusal,
+        ConnectivityError, NotPlacedReason, OrderError, UnindexedOrderError,
     },
     indexer::{AccountEventIndexer, AccountIndexError, PartitionedSnapshot},
     map::ExecutionInstrumentMap,
     order::{
-        Order, OrderEvent, OrderKey, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, UnindexedInactiveOrder, UnindexedOrderKey,
         amend::Amended,
         deadline::OrderDeadline,
         id::ClientOrderId,
@@ -43,7 +47,7 @@ use rustrade_execution::{
             OrderRequestCancel, OrderRequestOpen, OrderResponseAmend, OrderResponseCancel,
             UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
-        state::{OrderState, UnindexedOrderState},
+        state::{Cancelled, InactiveOrderState, Open, OrderState, UnindexedOrderState},
     },
 };
 use rustrade_instrument::{
@@ -87,8 +91,8 @@ pub struct AccountStreamOptions {
     /// that is the simulation's pace, while this clock keeps the read covering the simulated
     /// span.
     pub clock: Clock,
-    /// How an open request whose outcome is unknown is settled, by looking the order up at the
-    /// venue.
+    /// How a request whose outcome is unknown (an open, an amend, or a cancel) is settled, by
+    /// looking the order up at the venue.
     pub unknown_outcome: UnknownOutcomeLookup,
 }
 
@@ -719,6 +723,8 @@ where
         let mut in_flight_amends = FuturesUnordered::new();
         // Lookups of the orders whose amend came back with its outcome unknown.
         let mut in_flight_amend_lookups = FuturesUnordered::new();
+        // Lookups of the orders whose cancel came back leaving unknown whether they still work.
+        let mut in_flight_cancel_lookups = FuturesUnordered::new();
         // When each order sent with a `cancel_after` falls due.
         let mut deadlines = OrderDeadlines::default();
 
@@ -738,10 +744,12 @@ where
                 && in_flight_lookups.is_empty()
                 && in_flight_amends.is_empty()
                 && in_flight_amend_lookups.is_empty()
+                && in_flight_cancel_lookups.is_empty()
             {
-                // A group is held only while one of its cancels is in flight: its cancels are sent
-                // when it is held, and the answer to its last one releases it. So no in-flight
-                // cancel means no held group, and waiting on one here could only hang.
+                // A group is held only while one of its cancels is in flight or being looked up:
+                // its cancels are sent when it is held, and the settlement of its last one
+                // releases it. So no cancel in flight or looked up means no held group, and
+                // waiting on one here could only hang.
                 debug_assert!(
                     held_opens.held.is_empty(),
                     "a CancelThenOpen group is held with none of its cancels in flight: {held_opens:?}"
@@ -796,6 +804,12 @@ where
                 Either::Left(std::future::pending())
             } else {
                 Either::Right(in_flight_amend_lookups.select_next_some())
+            };
+
+            let next_cancel_lookup = if in_flight_cancel_lookups.is_empty() {
+                Either::Left(std::future::pending())
+            } else {
+                Either::Right(in_flight_cancel_lookups.select_next_some())
             };
 
             let next_deadline = match deadlines.next() {
@@ -907,10 +921,10 @@ where
                 },
 
                 // Process next ExecutionRequest::Cancel response
-                ((request, group), response) = next_cancel_response => {
-                    // Any error fails the cancel, a timeout included: see `OnCancelFailure`.
-                    let failed = !matches!(&response, Ok(response) if response.state.is_ok());
+                ((request, group, sent), response) = next_cancel_response => {
                     let cid = request.key.cid.clone();
+                    let answer = Self::cancel_answer(&response);
+                    let lookup = self.cancel_lookup(&request, group, sent, &answer);
                     let event = match response {
                         Ok(response) => self.process_cancel_response(request, response),
                         Err(_elapsed) => Self::process_cancel_timeout(request),
@@ -920,9 +934,17 @@ where
                         break;
                     }
 
+                    // A cancel left unknown answers its group once the lookup settles it.
+                    if let Some(lookup) = lookup {
+                        in_flight_cancel_lookups.push(lookup);
+                        continue;
+                    }
+
                     // The cancel's answer goes first, so the opens it released, or the reports of
-                    // the opens it dropped, follow it.
+                    // the opens it dropped, follow it. Any error fails the cancel: see
+                    // `OnCancelFailure`.
                     let Some(group) = group else { continue };
+                    let failed = answer.is_err();
                     let Some(opens) = self.release(held_opens.answer(group, cid, failed)) else {
                         break;
                     };
@@ -936,6 +958,13 @@ where
                 // Process the answer to a group sent as one venue request
                 ((cancel, open, sent), answer) = next_cancel_replace => {
                     let open_key = open.key.clone();
+                    // The venue sent the open itself, so a cancel left unknown answers no group.
+                    let cancel_lookup = self.cancel_lookup(
+                        &cancel,
+                        None,
+                        sent,
+                        &Self::cancel_replace_cancel_answer(&answer),
+                    );
                     let (cancel_event, open_answer) =
                         self.process_cancel_replace_answer(cancel, open, answer);
                     let (open_event, lookup) = match open_answer {
@@ -956,6 +985,7 @@ where
                         break;
                     }
                     in_flight_lookups.extend(lookup);
+                    in_flight_cancel_lookups.extend(cancel_lookup);
                 }
 
                 // Process next ExecutionRequest::Open response
@@ -999,6 +1029,25 @@ where
                     {
                         break;
                     }
+                }
+
+                // Process the settlement of a cancel left unknown, then answer its group with it
+                ((request, group), settlement) = next_cancel_lookup => {
+                    let cid = request.key.cid.clone();
+                    let (events, failed) = self.process_cancel_settlement(request, settlement);
+                    if events.into_iter().any(|event| self.response_tx.send(event).is_err()) {
+                        break;
+                    }
+
+                    let Some(group) = group else { continue };
+                    let Some(opens) = self.release(held_opens.answer(group, cid, failed)) else {
+                        break;
+                    };
+                    let sent = Instant::now();
+                    opens.iter().for_each(|open| deadlines.arm(open, sent));
+                    in_flight_opens.extend(opens.into_iter().map(|open| {
+                        Self::send_open(&self.client, &self.indexer, self.request_timeout, open)
+                    }));
                 }
 
                 // Report each order whose `cancel_after` ran out, for the engine to cancel
@@ -1098,10 +1147,12 @@ where
     }
 
     /// Send `request` to the client, bounded by `request_timeout`, tagged with the
-    /// `CancelThenOpen` group it belongs to, if any.
+    /// `CancelThenOpen` group it belongs to, if any, and the instant it was sent, for the lookup
+    /// an unknown outcome starts.
     ///
     /// # Panics
     /// See [`index_request`](Self::index_request).
+    #[allow(clippy::type_complexity)] // The tuple names what the answer arm needs; an alias would only hide it.
     fn send_cancel<'a>(
         client: &'a Client,
         indexer: &'a AccountEventIndexer,
@@ -1112,6 +1163,7 @@ where
         (
             OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
             Option<u64>,
+            Instant,
         ),
         impl Future<Output = UnindexedOrderResponseCancel> + 'a,
     > {
@@ -1119,7 +1171,7 @@ where
         RequestFuture::new(
             client.cancel_order(client_request),
             timeout,
-            (request, group),
+            (request, group, Instant::now()),
         )
     }
 
@@ -1343,6 +1395,229 @@ where
                 key,
                 state: Err(OrderError::Connectivity(ConnectivityError::Timeout)),
             }),
+        })
+    }
+
+    /// The client's answer to a cancel, as [`settle_cancel`] reads it: a timeout leaves the
+    /// outcome unknown, as a connectivity failure does.
+    fn cancel_answer(
+        response: &Result<UnindexedOrderResponseCancel, tokio::time::error::Elapsed>,
+    ) -> Result<Cancelled, UnindexedOrderError> {
+        match response {
+            Ok(response) => response.state.clone(),
+            Err(_elapsed) => Err(OrderError::Connectivity(ConnectivityError::Timeout)),
+        }
+    }
+
+    /// The cancel's answer within the answer to a group sent as one venue request, as
+    /// [`cancel_answer`](Self::cancel_answer) reads a cancel sent alone.
+    fn cancel_replace_cancel_answer(
+        answer: &Result<CancelReplaceAnswer, tokio::time::error::Elapsed>,
+    ) -> Result<Cancelled, UnindexedOrderError> {
+        match answer {
+            Ok(answer) => answer.cancel.state.clone(),
+            Err(_elapsed) => Err(OrderError::Connectivity(ConnectivityError::Timeout)),
+        }
+    }
+
+    /// The lookup to start for the cancel `request` of `group`, sent at `sent`, when its `answer`
+    /// leaves unknown whether the order still works
+    /// ([`OrderError::is_cancel_outcome_unknown`]); `None` when the answer settles the cancel, or
+    /// when the order cannot be looked up, in which case it stays in flight for the engine's
+    /// in-flight deadline to flag.
+    ///
+    /// The answer is forwarded as it is either way: the engine keeps the order in flight on such
+    /// an answer, and the lookup's settlement answers the cancel again.
+    #[allow(clippy::type_complexity)] // The tuple names what the settlement arm needs.
+    fn cancel_lookup(
+        &self,
+        request: &OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
+        group: Option<u64>,
+        sent: Instant,
+        answer: &Result<Cancelled, UnindexedOrderError>,
+    ) -> Option<
+        impl Future<
+            Output = (
+                (
+                    OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
+                    Option<u64>,
+                ),
+                CancelSettlement,
+            ),
+        > + use<RequestStream, Client>,
+    > {
+        let Err(error) = answer else { return None };
+        if !error.is_cancel_outcome_unknown() {
+            return None;
+        }
+        let key = self.lookup_key(request)?;
+        if self.unknown_outcome.attempts == 0 {
+            warn!(
+                exchange = %key.exchange,
+                instrument = %key.instrument,
+                cid = %key.cid,
+                ?error,
+                "ExecutionManager received a cancel leaving the order's state unknown - lookups are off, so it stays in flight"
+            );
+            return None;
+        }
+        warn!(
+            exchange = %key.exchange,
+            instrument = %key.instrument,
+            cid = %key.cid,
+            ?error,
+            "ExecutionManager received a cancel leaving the order's state unknown - looking the order up at the venue"
+        );
+        Some(Self::look_up_cancel(
+            Arc::clone(&self.client),
+            key,
+            (request.clone(), group),
+            sent,
+            answer.clone(),
+            self.unknown_outcome,
+            self.request_timeout,
+        ))
+    }
+
+    /// Settle the cancel `request` of an optional group, sent at `sent` and answered with
+    /// `answer`, by looking its order up under `key`.
+    ///
+    /// Owns what it uses, as [`look_up`](Self::look_up) does.
+    #[allow(clippy::type_complexity)] // The tuple names what the settlement arm needs.
+    async fn look_up_cancel(
+        client: Arc<Client>,
+        key: UnindexedOrderKey,
+        request: (
+            OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
+            Option<u64>,
+        ),
+        sent: Instant,
+        answer: Result<Cancelled, UnindexedOrderError>,
+        policy: UnknownOutcomeLookup,
+        lookup_timeout: std::time::Duration,
+    ) -> (
+        (
+            OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
+            Option<u64>,
+        ),
+        CancelSettlement,
+    ) {
+        let settlement =
+            settle_cancel(client.as_ref(), &key, sent, answer, policy, lookup_timeout).await;
+        (request, settlement)
+    }
+
+    /// The events that report how a lookup settled the cancel `request`, in order, and whether
+    /// the cancel failed, for its group (see [`OnCancelFailure`]):
+    /// - ended: the order's end, as an order snapshot. The cancel succeeded if the venue lists it
+    ///   cancelled, whoever cancelled it, and failed if it filled, expired or was rejected;
+    /// - still live: the order as the venue lists it, then the cancel refused as
+    ///   [`CancelRefusal::NotApplied`]. The cancel failed;
+    /// - unresolved: nothing, and the order stays in flight for the engine's in-flight deadline
+    ///   to flag. The cancel failed, since the order may be working.
+    fn process_cancel_settlement(
+        &self,
+        request: OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
+        settlement: CancelSettlement,
+    ) -> (Vec<AccountStreamEvent>, bool) {
+        let OrderRequestCancel { key, state: _ } = request;
+        let (instrument, cid) = (key.instrument, key.cid.clone());
+        let (events, failed) = match settlement {
+            CancelSettlement::Ended(order) => {
+                let cancelled = matches!(order.state, InactiveOrderState::Cancelled(_));
+                (vec![self.ended_snapshot(key, *order)], !cancelled)
+            }
+            CancelSettlement::StillLive(order) => {
+                let refused = AccountStreamEvent::Item(AccountEvent {
+                    exchange: key.exchange,
+                    kind: AccountEventKind::OrderCancelled(OrderResponseCancel {
+                        key: key.clone(),
+                        state: Err(OrderError::CancelRefused(CancelRefusal::NotApplied)),
+                    }),
+                });
+                (vec![Self::live_snapshot(key, *order), refused], true)
+            }
+            // Not reached: only a cancel left unknown is looked up, and its settlement is never
+            // its own answer, which was forwarded when it came.
+            CancelSettlement::Answered(answer) => (Vec::new(), answer.is_err()),
+            // `Unresolved`, and any settlement added later: nothing is known of the order.
+            _ => {
+                warn!(
+                    exchange = %self.indexer.map.exchange.value,
+                    instrument = ?key.instrument,
+                    cid = %key.cid,
+                    "ExecutionManager could not settle a cancel leaving the order's state unknown - it stays in flight"
+                );
+                return (Vec::new(), true);
+            }
+        };
+
+        info!(
+            exchange = %self.indexer.map.exchange.value,
+            instrument = ?instrument,
+            cid = %cid,
+            failed,
+            "ExecutionManager settled a cancel that left the order's state unknown"
+        );
+        (events, failed)
+    }
+
+    /// The order snapshot reporting `order`, live at the venue, under `key`.
+    fn live_snapshot(
+        key: OrderKey<ExchangeIndex, InstrumentIndex>,
+        order: Order<ExchangeId, InstrumentNameExchange, Open>,
+    ) -> AccountStreamEvent {
+        let Order {
+            side,
+            price,
+            quantity,
+            kind,
+            time_in_force,
+            state: open,
+            ..
+        } = order;
+        AccountStreamEvent::Item(AccountEvent {
+            exchange: key.exchange,
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
+                key,
+                side,
+                price,
+                quantity,
+                kind,
+                time_in_force,
+                state: OrderState::active(open),
+            }))),
+        })
+    }
+
+    /// The order snapshot reporting how `order` ended at the venue, under `key`.
+    fn ended_snapshot(
+        &self,
+        key: OrderKey<ExchangeIndex, InstrumentIndex>,
+        order: UnindexedInactiveOrder,
+    ) -> AccountStreamEvent {
+        let Order {
+            side,
+            price,
+            quantity,
+            kind,
+            time_in_force,
+            state: ended,
+            ..
+        } = order;
+        AccountStreamEvent::Item(AccountEvent {
+            exchange: key.exchange,
+            kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(Order {
+                key,
+                side,
+                price,
+                quantity,
+                kind,
+                time_in_force,
+                state: self
+                    .indexer
+                    .order_state(UnindexedOrderState::Inactive(ended)),
+            }))),
         })
     }
 
@@ -1747,33 +2022,7 @@ where
                     Ok(Amended::new(open, price, quantity, kind, previous_id)),
                 )
             }
-            AmendLookupOutcome::Ended(order) => {
-                let Order {
-                    side,
-                    price,
-                    quantity,
-                    kind,
-                    time_in_force,
-                    state: ended,
-                    ..
-                } = *order;
-                AccountStreamEvent::Item(AccountEvent {
-                    exchange: key.exchange,
-                    kind: AccountEventKind::OrderSnapshot(Snapshot(OrderReport::state_only(
-                        Order {
-                            key,
-                            side,
-                            price,
-                            quantity,
-                            kind,
-                            time_in_force,
-                            state: self
-                                .indexer
-                                .order_state(UnindexedOrderState::Inactive(ended)),
-                        },
-                    ))),
-                })
-            }
+            AmendLookupOutcome::Ended(order) => self.ended_snapshot(key, *order),
             AmendLookupOutcome::NotApplied => {
                 Self::amend_event(key, Err(OrderError::AmendRefused(AmendRefusal::NotApplied)))
             }
@@ -4373,8 +4622,20 @@ mod tests {
         enum Answer {
             Cancelled,
             AlreadyFilled,
+            /// The venue no longer holds the order live, and does not say why.
+            NotLive,
             /// Never answers, so the manager's timeout does.
             Hangs,
+        }
+
+        /// What a lookup of an order finds at the scripted venue.
+        #[derive(Debug, Clone, Copy)]
+        enum Found {
+            Live,
+            Cancelled,
+            Filled,
+            /// Listed neither live nor ended.
+            Nothing,
         }
 
         /// How the scripted client answers a group it sends as one venue request, a second after
@@ -4398,11 +4659,12 @@ mod tests {
         /// Answers each cancel as scripted by its client order id, and accepts every open. Logs
         /// each call as it starts and each cancel as it answers, in order. With a `native`
         /// script, it also sends every group of one cancel and one open as one venue request,
-        /// and finds every order it is asked to look up live.
+        /// and finds every order it is asked to look up live, unless `found` says otherwise.
         #[derive(Debug, Clone, Default)]
         struct ScriptedClient {
             script: Vec<(&'static str, u64, Answer)>,
             native: Option<Native>,
+            found: Vec<(&'static str, Found)>,
             log: Arc<Mutex<Vec<String>>>,
         }
 
@@ -4411,8 +4673,15 @@ mod tests {
                 Self {
                     script,
                     native: None,
+                    found: Vec::new(),
                     log: Arc::default(),
                 }
+            }
+
+            /// Finds the order `cid` as `found` when it is looked up.
+            fn finding(mut self, cid: &'static str, found: Found) -> Self {
+                self.found.push((cid, found));
+                self
             }
 
             fn native(native: Native) -> Self {
@@ -4478,6 +4747,9 @@ mod tests {
                     Answer::AlreadyFilled => {
                         Err(OrderError::Rejected(ApiError::OrderAlreadyFullyFilled))
                     }
+                    Answer::NotLive => Err(OrderError::Rejected(ApiError::OrderNotLive(
+                        "-2011 Unknown order sent.".to_string(),
+                    ))),
                     Answer::Hangs => std::future::pending().await,
                 };
                 self.log(format!("cancel {cid} answered"));
@@ -4585,15 +4857,45 @@ mod tests {
                 key: &UnindexedOrderKey,
             ) -> Result<VenueOrderStatus, UnindexedClientError> {
                 self.log(format!("lookup {}", key.cid));
-                Ok(VenueOrderStatus::Live(Box::new(Order {
-                    key: key.clone(),
-                    side: Side::Sell,
-                    price: None,
-                    quantity: dec!(1),
-                    kind: OrderKind::Market,
-                    time_in_force: TimeInForce::ImmediateOrCancel,
-                    state: resting(),
-                })))
+                let found = self
+                    .found
+                    .iter()
+                    .find(|(cid, _)| key.cid == ClientOrderId::new(*cid))
+                    .map_or(Found::Live, |(_, found)| *found);
+                let ended = |state| VenueOrderStatus::Ended(Box::new(venue_order(key, state)));
+                Ok(match found {
+                    Found::Live => VenueOrderStatus::Live(Box::new(venue_order(key, resting()))),
+                    Found::Cancelled => ended(InactiveOrderState::Cancelled(Cancelled::new(
+                        OrderId::new("venue-id"),
+                        DateTime::<Utc>::MIN_UTC,
+                        Some(dec!(0)),
+                    ))),
+                    Found::Filled => ended(InactiveOrderState::FullyFilled(
+                        rustrade_execution::order::state::Filled::new(
+                            OrderId::new("venue-id"),
+                            DateTime::<Utc>::MIN_UTC,
+                            dec!(1),
+                            None,
+                        ),
+                    )),
+                    Found::Nothing => VenueOrderStatus::Unknown,
+                })
+            }
+        }
+
+        /// The order under `key` as the scripted venue lists it, in `state`.
+        fn venue_order<State>(
+            key: &UnindexedOrderKey,
+            state: State,
+        ) -> Order<ExchangeId, InstrumentNameExchange, State> {
+            Order {
+                key: key.clone(),
+                side: Side::Sell,
+                price: None,
+                quantity: dec!(1),
+                kind: OrderKind::Market,
+                time_in_force: TimeInForce::ImmediateOrCancel,
+                state,
             }
         }
 
@@ -4714,6 +5016,26 @@ mod tests {
                 .await
         }
 
+        /// The event answering the cancel of `cid` as not applied.
+        fn not_applied(cid: &str) -> String {
+            format!(
+                "cancelled {cid} {:?}",
+                OrderError::<AssetIndex, InstrumentIndex>::CancelRefused(CancelRefusal::NotApplied)
+            )
+        }
+
+        /// The state a lookup reports for an order the scripted venue cancelled.
+        fn cancelled_state() -> String {
+            format!(
+                "{:?}",
+                InactiveOrderState::<AssetIndex, InstrumentIndex>::Cancelled(Cancelled::new(
+                    OrderId::new("venue-id"),
+                    DateTime::<Utc>::MIN_UTC,
+                    Some(dec!(0)),
+                ))
+            )
+        }
+
         fn dropped(cancel: &str) -> String {
             format!(
                 "{:?}",
@@ -4800,9 +5122,11 @@ mod tests {
             );
         }
 
-        /// A cancel the venue never answers times out, and the timeout fails the group.
+        /// A cancel the venue never answers times out and is looked up. The venue going on
+        /// listing the order live past the grace period settles it not applied, which fails the
+        /// group, and only then.
         #[tokio::test(start_paused = true)]
-        async fn a_timed_out_cancel_drops_the_opens() {
+        async fn a_timed_out_cancel_still_live_at_the_venue_drops_the_opens() {
             let client = ScriptedClient::new(vec![("stop", 0, Answer::Hangs)]);
             let events = run(
                 &client,
@@ -4813,7 +5137,10 @@ mod tests {
             )
             .await;
 
-            assert_eq!(client.logged(), ["cancel stop"]);
+            assert_eq!(
+                client.logged(),
+                ["cancel stop", "lookup stop", "lookup stop", "lookup stop"]
+            );
             assert_eq!(
                 events,
                 [
@@ -4823,9 +5150,167 @@ mod tests {
                             ConnectivityError::Timeout
                         )
                     ),
+                    "snapshot stop active".to_string(),
+                    not_applied("stop"),
                     format!("snapshot exit {}", dropped("stop")),
                 ]
             );
+        }
+
+        /// A cancel left unknown that the lookup finds cancelled succeeded, so the group's opens
+        /// are sent, after the order's end is reported.
+        #[tokio::test(start_paused = true)]
+        async fn a_timed_out_cancel_found_cancelled_sends_the_opens() {
+            let client = ScriptedClient::new(vec![("stop", 0, Answer::Hangs)])
+                .finding("stop", Found::Cancelled);
+            let events = run(
+                &client,
+                vec![ExecutionRequest::CancelThenOpen(group(
+                    &["stop"],
+                    &["exit"],
+                ))],
+            )
+            .await;
+
+            assert_eq!(client.logged(), ["cancel stop", "lookup stop", "open exit"]);
+            assert_eq!(events[1], format!("snapshot stop {}", cancelled_state()));
+            assert_eq!(events[2], "snapshot exit active");
+            assert_eq!(events.len(), 3, "{events:?}");
+        }
+
+        /// A cancel answered "not live" is looked up as a lost one is: found filled, it failed,
+        /// and the group's opens are dropped after the fill is reported.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_answered_not_live_and_found_filled_drops_the_opens() {
+            let client = ScriptedClient::new(vec![("stop", 1, Answer::NotLive)])
+                .finding("stop", Found::Filled);
+            let events = run(
+                &client,
+                vec![ExecutionRequest::CancelThenOpen(group(
+                    &["stop"],
+                    &["exit"],
+                ))],
+            )
+            .await;
+
+            assert_eq!(
+                client.logged(),
+                ["cancel stop", "cancel stop answered", "lookup stop"]
+            );
+            assert!(
+                events[0].starts_with("cancelled stop Rejected(OrderNotLive("),
+                "{events:?}"
+            );
+            assert!(
+                events[1].starts_with("snapshot stop FullyFilled("),
+                "{events:?}"
+            );
+            assert_eq!(events[2], format!("snapshot exit {}", dropped("stop")));
+            assert_eq!(events.len(), 3, "{events:?}");
+        }
+
+        /// A cancel the lookups cannot settle fails the group once they run out, and reports
+        /// nothing more: the order stays in flight.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_the_lookups_cannot_settle_drops_the_opens_when_they_run_out() {
+            let client = ScriptedClient::new(vec![("stop", 1, Answer::NotLive)])
+                .finding("stop", Found::Nothing);
+            let events = run(
+                &client,
+                vec![ExecutionRequest::CancelThenOpen(group(
+                    &["stop"],
+                    &["exit"],
+                ))],
+            )
+            .await;
+
+            let lookups = client
+                .logged()
+                .iter()
+                .filter(|e| *e == "lookup stop")
+                .count();
+            assert_eq!(lookups, 5, "every lookup the default policy makes");
+            assert!(
+                events[0].starts_with("cancelled stop Rejected(OrderNotLive("),
+                "{events:?}"
+            );
+            assert_eq!(events[1], format!("snapshot exit {}", dropped("stop")));
+            assert_eq!(events.len(), 2, "{events:?}");
+        }
+
+        /// A cancel answered with how the order ended is not looked up: the answer settles it.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_proving_the_order_ended_is_not_looked_up() {
+            let client = ScriptedClient::new(vec![("stop", 1, Answer::AlreadyFilled)]);
+            let events = run(
+                &client,
+                vec![ExecutionRequest::CancelThenOpen(group(
+                    &["stop"],
+                    &["exit"],
+                ))],
+            )
+            .await;
+
+            assert_eq!(client.logged(), ["cancel stop", "cancel stop answered"]);
+            assert_eq!(events.len(), 2, "{events:?}");
+        }
+
+        /// `settle_cancel` returns an answer that settles the cancel without looking the order
+        /// up, and leaves one it cannot settle unresolved when the policy makes no lookups.
+        #[tokio::test(start_paused = true)]
+        async fn settle_cancel_looks_up_only_a_cancel_left_unknown() {
+            let client = ScriptedClient::default();
+            let key = UnindexedOrderKey {
+                exchange: EXCHANGE,
+                instrument: InstrumentNameExchange::new("btc_usdt"),
+                strategy: StrategyId::new("test"),
+                cid: ClientOrderId::new("stop"),
+            };
+            let policy = UnknownOutcomeLookup::default();
+            let timeout = std::time::Duration::from_secs(1);
+            for answer in [
+                Ok(Cancelled::new(
+                    OrderId::new("venue-id"),
+                    DateTime::<Utc>::MIN_UTC,
+                    None,
+                )),
+                Err(OrderError::Rejected(ApiError::OrderAlreadyFullyFilled)),
+                Err(OrderError::Rejected(ApiError::OrderRejected(
+                    "no".to_string(),
+                ))),
+            ] {
+                assert_eq!(
+                    settle_cancel(
+                        &client,
+                        &key,
+                        Instant::now(),
+                        answer.clone(),
+                        policy,
+                        timeout
+                    )
+                    .await,
+                    CancelSettlement::Answered(answer)
+                );
+            }
+            assert!(client.logged().is_empty(), "nothing looked up");
+
+            let lost = Err(OrderError::Connectivity(ConnectivityError::Timeout));
+            assert_eq!(
+                settle_cancel(
+                    &client,
+                    &key,
+                    Instant::now(),
+                    lost.clone(),
+                    policy.with_attempts(0),
+                    timeout
+                )
+                .await,
+                CancelSettlement::Unresolved
+            );
+            assert!(matches!(
+                settle_cancel(&client, &key, Instant::now(), lost, policy, timeout).await,
+                CancelSettlement::StillLive(_)
+            ));
         }
 
         /// `SendOpens` sends the opens once every cancel has answered, failed or not.
@@ -5057,9 +5542,21 @@ mod tests {
             )
             .await;
 
+            // The cancel's outcome is unknown too, so it is looked up: the venue lists the order
+            // live within the grace period first, which does not count.
+            let mut logged = client.logged();
+            assert_eq!(logged.remove(0), "cancel-replace stop exit DropOpens");
+            logged.sort();
             assert_eq!(
-                client.logged(),
-                ["cancel-replace stop exit DropOpens", "lookup exit"]
+                logged,
+                [
+                    "lookup exit",
+                    "lookup stop",
+                    "lookup stop",
+                    "lookup stop",
+                    "lookup stop",
+                    "lookup stop"
+                ]
             );
             let socket = || ConnectivityError::Socket("dropped".to_string());
             assert_eq!(
@@ -5071,6 +5568,8 @@ mod tests {
                     ),
                     unknown("exit", socket()),
                     "snapshot exit active".to_string(),
+                    "snapshot stop active".to_string(),
+                    not_applied("stop"),
                 ]
             );
         }
@@ -5089,9 +5588,12 @@ mod tests {
             )
             .await;
 
+            let mut logged = client.logged();
+            assert_eq!(logged.remove(0), "cancel-replace stop exit DropOpens");
+            logged.sort();
             assert_eq!(
-                client.logged(),
-                ["cancel-replace stop exit DropOpens", "lookup exit"]
+                logged,
+                ["lookup exit", "lookup stop", "lookup stop", "lookup stop"]
             );
             assert_eq!(
                 events,
@@ -5104,6 +5606,8 @@ mod tests {
                     ),
                     unknown("exit", ConnectivityError::Timeout),
                     "snapshot exit active".to_string(),
+                    "snapshot stop active".to_string(),
+                    not_applied("stop"),
                 ]
             );
         }

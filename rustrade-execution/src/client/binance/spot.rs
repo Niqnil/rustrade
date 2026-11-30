@@ -4029,20 +4029,20 @@ mod tests {
             parse_binance_api_error("Error -1003: too many requests".into(), &instrument),
             ApiError::rate_limited(None)
         );
-        // -2011 maps to OrderAlreadyCancelled
+        // -2011 maps to OrderNotLive, carrying the venue's message
         assert_eq!(
             parse_binance_api_error("Error code -2011".into(), &instrument),
-            ApiError::OrderAlreadyCancelled
+            ApiError::OrderNotLive("Error code -2011".into())
         );
-        // -2013 maps to OrderAlreadyCancelled (benign race condition on cancel)
+        // -2013 maps to OrderNotLive: the order may have filled rather than been cancelled
         assert!(matches!(
             parse_binance_api_error("Unknown order sent -2013".into(), &instrument),
-            ApiError::OrderAlreadyCancelled
+            ApiError::OrderNotLive(_)
         ));
         // -2013 without "unknown order" text still matches via code
         assert!(matches!(
             parse_binance_api_error("Order does not exist -2013".into(), &instrument),
-            ApiError::OrderAlreadyCancelled
+            ApiError::OrderNotLive(_)
         ));
         // "Unknown order" text without a code falls through to text heuristic
         assert!(matches!(

@@ -3614,14 +3614,10 @@ pub(crate) fn parse_binance_api_error(
     if has_rate_limit_error_code(&error_msg) {
         return ApiError::rate_limited(None);
     }
-    if contains_error_code(&error_msg, "-2011") {
-        // -2011: "Unknown order sent" — typically means already cancelled/filled
-        return ApiError::OrderAlreadyCancelled;
-    }
-    if contains_error_code(&error_msg, "-2013") {
-        // -2013: "Order does not exist" — on cancel attempts this almost always means
-        // the order was already filled or cancelled (a normal race condition).
-        return ApiError::OrderAlreadyCancelled;
+    if contains_error_code(&error_msg, "-2011") || contains_error_code(&error_msg, "-2013") {
+        // -2011 "Unknown order sent." and -2013 "Order does not exist.": the order is not live,
+        // but Binance does not say whether it was cancelled, filled or expired, or never placed.
+        return ApiError::OrderNotLive(error_msg);
     }
     if contains_error_code(&error_msg, "-1121") {
         return ApiError::InstrumentInvalid(instrument.clone(), error_msg);
@@ -3659,7 +3655,7 @@ pub(crate) fn parse_binance_api_error(
     } else if contains_ignore_case(&error_msg, "rate limit") {
         ApiError::rate_limited(None)
     } else if contains_ignore_case(&error_msg, "unknown order") {
-        // -2011/-2013 map to OrderAlreadyCancelled via numeric code above.
+        // -2011/-2013 map to OrderNotLive via numeric code above.
         // The text-only fallback here (no code present) maps "unknown order" to
         // OrderRejected — intentionally asymmetric. If the SDK strips error codes,
         // the same semantic maps to a different variant. Acceptable: numeric codes
@@ -6897,7 +6893,7 @@ mod tests {
 
     #[test]
     fn order_codes_do_not_leak_into_query_classification() {
-        // On an order path -2011/-2013 mean "already cancelled"; a query has no order to cancel.
+        // On an order path -2011/-2013 mean "not live"; a query has no order to cancel.
         for code in [-2011, -2013] {
             let err = classify_query(bad_request(code, "Unknown order sent."));
             assert!(
@@ -7319,12 +7315,15 @@ mod tests {
     fn order_rejections_keep_their_order_meaning() {
         let instrument = InstrumentNameExchange::new("BTCUSDT");
         for (msg, expected) in [
-            // Cancel races stay "already cancelled".
+            // A cancel that finds the order gone does not say how it ended: it may have filled.
             (
                 "-2013 Order does not exist.",
-                ApiError::OrderAlreadyCancelled,
+                ApiError::OrderNotLive("-2013 Order does not exist.".to_string()),
             ),
-            ("-2011 Unknown order sent.", ApiError::OrderAlreadyCancelled),
+            (
+                "-2011 Unknown order sent.",
+                ApiError::OrderNotLive("-2011 Unknown order sent.".to_string()),
+            ),
             // A stale timestamp on an order is a definitive refusal: it did not execute.
             (
                 "-1021 Timestamp for this request is outside of the recvWindow.",

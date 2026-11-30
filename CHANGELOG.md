@@ -17,6 +17,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one timestamp as RFC 3339. The frames are synthetic, in the documented shapes of Binance, OKX,
   Gate.io and Kraken trade messages.
 
+- **`settle_cancel`: settle a cancel whose outcome is unknown by looking the order up**
+  (`rustrade-execution`, `client::unknown_outcome`). For a caller that sends cancels itself,
+  outside an `ExecutionManager`. It takes the cancel's answer; one that leaves unknown whether the
+  order still works (a lost answer, or the new `ApiError::OrderNotLive`) is settled by looking the
+  order up by its client order id, under an `UnknownOutcomeLookup`, and every other answer is
+  returned as it is. The verdict, `CancelSettlement`, is the order's end with its fills, the order
+  still live (the cancel not made), the answer itself, or unresolved; an order the lookups cannot
+  settle is never taken as cancelled. `look_up_order`, the lookup loop it is built on, is public
+  too, for settling other requests. New `OrderError::is_cancel_outcome_unknown` and
+  `OrderError::proves_order_ended` classify a cancel's answer.
+- **`ApiError::OrderNotLive` and `OrderError::CancelRefused(CancelRefusal::NotApplied)`**
+  (`rustrade-execution`; **breaking** for exhaustive matches, both enums are `#[non_exhaustive]`).
+  `OrderNotLive` is a cancel answered "the order is not live" without saying whether it was
+  cancelled, filled or expired, or never placed. `CancelRefused(NotApplied)` is a cancel a lookup
+  concluded was not made: the venue went on listing the order live.
+
 ### Changed
 
 - **A local time inside a daylight-saving gap now moves forward by the gap's length**
@@ -29,6 +45,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that happens twice is still taken the first time. A 16:00 New York close never falls in a gap;
   only a configured time inside one moves. On a day a zone skips whole (Samoa, 2011-12-30), that
   day's time lands on the next day's, and each caller passes that instant once.
+- **A cancel whose outcome is unknown keeps the order in flight and is settled by a lookup**
+  (`rustrade`; **behaviour change**). The engine used to put an order back to `Open` on any failed
+  cancel. Now a cancel whose answer was lost, or timed out, or said only that the order is not live
+  keeps the order `CancelInFlight`. The `ExecutionManager` looks the order up by its client order id
+  under its `UnknownOutcomeLookup`, as it does for opens and amends, and answers the cancel again:
+  the order's end, fills included, retires it; the venue still listing it live past the grace
+  period refuses the cancel (`CancelRefused(NotApplied)`) and puts it back to `Open`; lookups that
+  run out leave it in flight for the in-flight deadline to flag (`InFlightOverdue`). A caller that
+  re-cancelled on seeing `Open` should watch `InFlightOverdue` instead. A cancel answered with how
+  the order ended (`OrderAlreadyCancelled`, `OrderAlreadyFullyFilled`, `OrderAlreadyExpired`) now
+  retires the order instead of restoring it; its fills still arrive as trades and are booked to its
+  position. A definite refusal still restores `Open`. A `CancelThenOpen` group, and a native
+  cancel-replace, wait for the settlement of a cancel left unknown before deciding their opens,
+  and a cancel the lookup finds cancelled counts as made, so `InFlightDeadlines::deadline_for` now
+  counts the lookups twice, as it counts `request_timeout`. The simulated venue always says how an
+  order ended, so backtests never start such a lookup.
+- **Binance `-2011` and `-2013`, and Hyperliquid's "Order was never placed, already canceled, or
+  filled.", map to `ApiError::OrderNotLive`** (`rustrade-execution`, `binance` and `hyperliquid`
+  features; **breaking**). Binance mapped them to `OrderAlreadyCancelled`, though the order may have
+  filled; Hyperliquid's was a plain `OrderRejected`. Code matching `-2011` as
+  `OrderAlreadyCancelled` should match `OrderNotLive` and look the order up (`settle_cancel`).
+- **`UnknownOutcomeLookup` moves to `rustrade-execution`** (`client::unknown_outcome`), so a caller
+  holding only a client can use it. It is re-exported at `rustrade::execution::unknown_outcome`, so
+  existing imports still work.
 - **`binance-sdk` 78.1.0 → 78.3.0** (`rustrade-execution`, `binance` feature, #1100). The SDK adds a
   stock options module and a portfolio-margin endpoint, behind features the clients don't enable.
   Its spot, margin and common modules are unchanged, so the requests the clients send are too.

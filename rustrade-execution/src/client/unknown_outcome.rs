@@ -1,0 +1,396 @@
+//! Settling a request whose outcome is unknown by looking its order up at the venue.
+//!
+//! A request whose answer is lost, or whose answer does not say what became of the order, leaves
+//! the order's state unknown. Guessing either way is wrong: an open taken as failed may be live, a
+//! cancel taken as refused may have cancelled the order, and a cancel answered "not live" may have
+//! met an order that filled. The venue knows, so the order is looked up by its client order id
+//! with [`OrderStatusClient::fetch_order_status`], as an [`UnknownOutcomeLookup`] says.
+//!
+//! [`settle_cancel`] does this for a cancel, for a caller that sends cancels itself, outside an
+//! execution manager. [`look_up_order`] is the loop it is built on, for other requests.
+
+use crate::{
+    client::{OrderStatusClient, VenueOrderStatus},
+    error::{ConnectivityError, UnindexedClientError, UnindexedOrderError},
+    order::{Order, UnindexedInactiveOrder, UnindexedOrderKey, state::Cancelled, state::Open},
+};
+use rustrade_instrument::{exchange::ExchangeId, instrument::name::InstrumentNameExchange};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::Instant;
+use tracing::{debug, warn};
+
+/// How a request whose outcome is unknown is settled by looking its order up at the venue.
+/// [`Default`] is the policy the engine's execution manager uses unless told otherwise.
+///
+/// # Why a lookup
+/// A request that times out, or fails with a connectivity error, may still have reached the
+/// venue (see
+/// [`OrderError::is_outcome_unknown`](crate::error::OrderError::is_outcome_unknown) for an open
+/// and [`OrderError::is_cancel_outcome_unknown`](crate::error::OrderError::is_cancel_outcome_unknown)
+/// for a cancel). Rather than guess, the order is looked up by its client order id with
+/// [`OrderStatusClient::fetch_order_status`], waiting [`first_delay`](Self::first_delay) before the
+/// first lookup and twice as long before each later one. The first answer that settles the request
+/// ends the lookups.
+///
+/// # Concluding from what the venue does not show
+/// A venue may take a moment to show what it has just done: to list an order it has just
+/// accepted, or to stop listing one it has just cancelled. So one answer that shows nothing of the
+/// request proves nothing. The lookups conclude from such answers (an open never placed, an amend
+/// or a cancel not made) only after [`unknowns_to_conclude`](Self::unknowns_to_conclude) of them in
+/// a row, each received at least [`grace`](Self::grace) after the request was handed to the client.
+/// A failed lookup is not an answer: it never counts, and it breaks the run. Such an answer within
+/// the grace period neither counts nor breaks the run.
+///
+/// So the conclusion is reachable only when the lookups that end after the grace period number at
+/// least `unknowns_to_conclude`. A policy with fewer, as with `unknowns_to_conclude` above
+/// `attempts`, never concludes it.
+///
+/// # When the lookups run out
+/// After [`attempts`](Self::attempts) lookups with no conclusion, the request stays unsettled.
+/// The engine's execution manager logs a warning and leaves the order in flight, for the engine's
+/// in-flight deadline to flag; [`settle_cancel`] returns [`CancelSettlement::Unresolved`]. What to
+/// do then is the caller's decision. `attempts` of zero turns the lookups off.
+///
+/// # What the lookups cost
+/// Each lookup is one [`fetch_order_status`](OrderStatusClient::fetch_order_status), which by
+/// default is two reads at the venue: its ended orders, then its open orders on the instrument.
+/// They count against the venue's rate limit like any other request, and each order whose outcome
+/// is unknown has its own lookups, so an outage that leaves many opens or cancels unanswered
+/// multiplies them. A lookup the rate limit holds back past its timeout counts as failed. Where
+/// that cost matters, lower `attempts`, or have the client override `fetch_order_status` with a
+/// cheaper read.
+///
+/// Built from [`Default`] and the `with_*` methods, so fields can be added without a breaking
+/// change. Venues differ in how late an order they accepted can show up, so the policy is set per
+/// venue. Each [`Duration`] is serialised as `secs` and `nanos`; a missing field takes its default.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UnknownOutcomeLookup {
+    /// How many lookups to make at most.
+    pub attempts: u32,
+    /// The wait before the first lookup. Each later wait doubles the one before it.
+    pub first_delay: Duration,
+    /// How many answers in a row that show nothing of the request conclude it was not made. Zero
+    /// is treated as one. Above [`attempts`](Self::attempts), the conclusion is never reached.
+    pub unknowns_to_conclude: u32,
+    /// How long after the request was handed to the client an answer that shows nothing of it
+    /// starts to count. One longer than the lookups last leaves the conclusion out of reach.
+    pub grace: Duration,
+}
+
+impl Default for UnknownOutcomeLookup {
+    /// Five lookups, 1, 2, 4, 8 and 16 seconds apart, the first one second after the outcome
+    /// came back unknown; three answers in a row that show nothing of the request, from five
+    /// seconds after it was handed to the client, conclude it was not made.
+    fn default() -> Self {
+        Self {
+            attempts: 5,
+            first_delay: Duration::from_secs(1),
+            unknowns_to_conclude: 3,
+            grace: Duration::from_secs(5),
+        }
+    }
+}
+
+impl UnknownOutcomeLookup {
+    /// Sets [`attempts`](Self::attempts).
+    #[must_use]
+    pub const fn with_attempts(self, attempts: u32) -> Self {
+        Self { attempts, ..self }
+    }
+
+    /// Sets [`first_delay`](Self::first_delay).
+    #[must_use]
+    pub const fn with_first_delay(self, first_delay: Duration) -> Self {
+        Self {
+            first_delay,
+            ..self
+        }
+    }
+
+    /// Sets [`unknowns_to_conclude`](Self::unknowns_to_conclude).
+    #[must_use]
+    pub const fn with_unknowns_to_conclude(self, unknowns_to_conclude: u32) -> Self {
+        Self {
+            unknowns_to_conclude,
+            ..self
+        }
+    }
+
+    /// Sets [`grace`](Self::grace).
+    #[must_use]
+    pub const fn with_grace(self, grace: Duration) -> Self {
+        Self { grace, ..self }
+    }
+
+    /// The longest the lookups can take in all, from the moment the outcome came back unknown,
+    /// when each lookup is given up after `lookup_timeout`: the waits before each lookup, plus
+    /// `lookup_timeout` for each.
+    ///
+    /// The engine's execution manager gives each lookup its `request_timeout`.
+    pub fn longest(&self, lookup_timeout: Duration) -> Duration {
+        // From lookup `u32::BITS` on, the wait stops doubling, so those lookups are summed at once
+        // and a large `attempts` costs no more than a small one.
+        let doubling = self.attempts.min(u32::BITS);
+        let doubled = (0..doubling)
+            .map(|attempt| self.delay(attempt).saturating_add(lookup_timeout))
+            .fold(Duration::ZERO, Duration::saturating_add);
+        let level = self
+            .delay(u32::BITS)
+            .saturating_add(lookup_timeout)
+            .saturating_mul(self.attempts - doubling);
+        doubled.saturating_add(level)
+    }
+
+    /// The wait before lookup number `attempt`, counting from zero: `first_delay` doubled
+    /// `attempt` times, the factor capped at `u32::MAX`.
+    fn delay(&self, attempt: u32) -> Duration {
+        let factor = 2_u32.checked_pow(attempt).unwrap_or(u32::MAX);
+        self.first_delay.saturating_mul(factor)
+    }
+}
+
+/// What one lookup's answer means to [`look_up_order`], as the caller's reading of it says.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum LookupStep<T, U = ()> {
+    /// The request is settled: the lookups end with this.
+    Found(T),
+    /// The answer shows nothing of the request yet: it counts towards the conclusion that the
+    /// request was not made, once past the grace period. The last one counted is what
+    /// [`LookupEnd::Concluded`] carries.
+    Unknown(U),
+    /// The answer says nothing either way: it neither counts nor breaks the run of `Unknown`s.
+    Retry,
+}
+
+/// What [`look_up_order`] found.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum LookupEnd<T, U = ()> {
+    /// A lookup settled the request.
+    Found(T),
+    /// As many `Unknown` answers in a row after the grace period as the policy asks: the request
+    /// was not made. Carries the last of them.
+    Concluded(U),
+    /// The lookups ran out without settling the request.
+    Exhausted,
+}
+
+/// Look the order under `key` up at the venue as `policy` says, reading each answer with `read`,
+/// until one settles the request handed to the client at `sent`, or as many
+/// [`Unknown`](LookupStep::Unknown) answers in a row after the grace period as the policy asks
+/// conclude it was not made, or the lookups run out.
+///
+/// Each lookup is one [`OrderStatusClient::fetch_order_status`], given up after
+/// `lookup_timeout`. A failed or timed-out lookup never counts as an answer, and breaks the run
+/// of `Unknown`s. `request` names the request in the logs ("open", "cancel").
+///
+/// Needs a Tokio runtime with its timer. Holds nothing across its waits but its own count, so
+/// dropping the future part way loses nothing but the lookups not yet made.
+pub async fn look_up_order<Client, T, U>(
+    client: &Client,
+    key: &UnindexedOrderKey,
+    sent: Instant,
+    policy: UnknownOutcomeLookup,
+    lookup_timeout: Duration,
+    request: &'static str,
+    read: impl Fn(VenueOrderStatus) -> LookupStep<T, U>,
+) -> LookupEnd<T, U>
+where
+    Client: OrderStatusClient + Sync,
+{
+    let unknowns_to_conclude = policy.unknowns_to_conclude.max(1);
+    let mut unknowns = 0;
+    for attempt in 0..policy.attempts {
+        tokio::time::sleep(policy.delay(attempt)).await;
+        let status = tokio::time::timeout(lookup_timeout, client.fetch_order_status(key))
+            .await
+            .unwrap_or(Err(UnindexedClientError::Connectivity(
+                ConnectivityError::Timeout,
+            )));
+        match status.map(&read) {
+            Ok(LookupStep::Found(found)) => return LookupEnd::Found(found),
+            Ok(LookupStep::Unknown(last)) if sent.elapsed() >= policy.grace => {
+                unknowns += 1;
+                debug!(
+                    instrument = %key.instrument,
+                    cid = %key.cid,
+                    request,
+                    unknowns,
+                    "looked up an order whose request's outcome is unknown: no sign of the request yet"
+                );
+                if unknowns >= unknowns_to_conclude {
+                    return LookupEnd::Concluded(last);
+                }
+            }
+            // Too soon after the send to count: the venue may not yet show what it just did.
+            Ok(LookupStep::Unknown(_) | LookupStep::Retry) => {}
+            Err(error) => {
+                warn!(
+                    instrument = %key.instrument,
+                    cid = %key.cid,
+                    request,
+                    ?error,
+                    "could not look up an order whose request's outcome is unknown"
+                );
+                unknowns = 0;
+            }
+        }
+    }
+    LookupEnd::Exhausted
+}
+
+/// How a cancel was settled: by its own answer, or by looking the order up. See
+/// [`settle_cancel`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum CancelSettlement {
+    /// The cancel's own answer settles it, and no lookup was made: the order cancelled, the
+    /// cancel refused, or an answer that proves how the order ended
+    /// ([`OrderError::proves_order_ended`](crate::error::OrderError::proves_order_ended)). Such an
+    /// answer carries no fills: they arrive as trades on the account stream, or by
+    /// [`OrderStatusClient::fetch_ended_orders`].
+    Answered(Result<Cancelled, UnindexedOrderError>),
+    /// A lookup found the order ended, as this says, with what filled before it ended: cancelled
+    /// (by this cancel or otherwise), filled, expired or rejected.
+    Ended(Box<UnindexedInactiveOrder>),
+    /// The venue went on listing the order as live, in this state, past the grace period: the
+    /// cancel was not made, and the order is working.
+    StillLive(Box<Order<ExchangeId, InstrumentNameExchange, Open>>),
+    /// The lookups ran out without settling the cancel, or the policy makes none. The venue
+    /// either never answered or never listed the order, so it may be working or may have ended.
+    Unresolved,
+}
+
+/// Settle the cancel of the order under `key`, handed to the client at `sent` and answered with
+/// `answer`.
+///
+/// An answer that settles the cancel by itself is returned as
+/// [`Answered`](CancelSettlement::Answered), with no lookup: a cancel made, one refused, or an
+/// answer that proves how the order ended. One that leaves unknown whether the order still works
+/// ([`OrderError::is_cancel_outcome_unknown`](crate::error::OrderError::is_cancel_outcome_unknown):
+/// a lost answer, or a venue answer that the order is not live without saying why) is settled by
+/// looking the order up as `policy` says, each lookup given up after `lookup_timeout`:
+/// - found ended: [`Ended`](CancelSettlement::Ended), with its fills, whoever ended it;
+/// - listed live [`unknowns_to_conclude`](UnknownOutcomeLookup::unknowns_to_conclude) times in a
+///   row after the [`grace`](UnknownOutcomeLookup::grace) period:
+///   [`StillLive`](CancelSettlement::StillLive), with the order as last listed. Listed live
+///   sooner, it is asked about again, since the venue may not have applied the cancel yet;
+/// - not listed at all: asked about again, never concluded, since the order was live before the
+///   cancel and a venue that drops an order from both its listings does not say how it ended;
+/// - the lookups run out: [`Unresolved`](CancelSettlement::Unresolved). Never taken as cancelled.
+///
+/// This is the settlement the engine's execution manager applies to the cancels it sends, for a
+/// caller that sends cancels itself.
+///
+/// # Caller obligations
+/// - `sent` is the instant just before the cancel was handed to the client, so the grace period
+///   is measured from the send.
+/// - Each lookup is one [`OrderStatusClient::fetch_order_status`], by default two reads against
+///   the venue's rate limit.
+/// - Needs a Tokio runtime with its timer. Dropping the future part way loses nothing but the
+///   lookups not yet made.
+/// - On [`Unresolved`](CancelSettlement::Unresolved), what to do next is the caller's: the order
+///   may still be working.
+pub async fn settle_cancel<Client>(
+    client: &Client,
+    key: &UnindexedOrderKey,
+    sent: Instant,
+    answer: Result<Cancelled, UnindexedOrderError>,
+    policy: UnknownOutcomeLookup,
+    lookup_timeout: Duration,
+) -> CancelSettlement
+where
+    Client: OrderStatusClient + Sync,
+{
+    match &answer {
+        Err(error) if error.is_cancel_outcome_unknown() => {}
+        _ => return CancelSettlement::Answered(answer),
+    }
+    let found = look_up_order(
+        client,
+        key,
+        sent,
+        policy,
+        lookup_timeout,
+        "cancel",
+        |status| match status {
+            VenueOrderStatus::Ended(order) => LookupStep::Found(order),
+            VenueOrderStatus::Live(order) => LookupStep::Unknown(order),
+            VenueOrderStatus::Unknown => LookupStep::Retry,
+        },
+    )
+    .await;
+    match found {
+        LookupEnd::Found(order) => CancelSettlement::Ended(order),
+        LookupEnd::Concluded(order) => CancelSettlement::StillLive(order),
+        LookupEnd::Exhausted => CancelSettlement::Unresolved,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panicking on a bad fixture is acceptable
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_setter_sets_its_field_alone() {
+        let set = UnknownOutcomeLookup::default()
+            .with_attempts(7)
+            .with_first_delay(Duration::from_millis(250))
+            .with_unknowns_to_conclude(4)
+            .with_grace(Duration::from_secs(9));
+        assert_eq!(
+            set,
+            UnknownOutcomeLookup {
+                attempts: 7,
+                first_delay: Duration::from_millis(250),
+                unknowns_to_conclude: 4,
+                grace: Duration::from_secs(9),
+            }
+        );
+    }
+
+    #[test]
+    fn longest_sums_the_doubling_waits_and_a_timeout_per_lookup() {
+        let policy = UnknownOutcomeLookup::default()
+            .with_attempts(3)
+            .with_first_delay(Duration::from_millis(500));
+        // Waits of 0.5, 1 and 2 s, each lookup given 3 s.
+        assert_eq!(
+            policy.longest(Duration::from_secs(3)),
+            Duration::from_millis(500 + 1_000 + 2_000 + 3 * 3_000)
+        );
+        assert_eq!(
+            policy.with_attempts(0).longest(Duration::from_secs(3)),
+            Duration::ZERO
+        );
+    }
+
+    /// Past the doubling, `longest` still sums every lookup, and does so without counting them
+    /// one by one.
+    #[test]
+    fn longest_sums_the_lookups_past_the_doubling() {
+        let policy = UnknownOutcomeLookup::default().with_first_delay(Duration::from_nanos(1));
+        let timeout = Duration::from_nanos(7);
+        for attempts in [31, 32, 33, 40] {
+            let one_by_one = (0..attempts)
+                .map(|attempt| policy.delay(attempt) + timeout)
+                .sum::<Duration>();
+            assert_eq!(
+                policy.with_attempts(attempts).longest(timeout),
+                one_by_one,
+                "{attempts} attempts"
+            );
+        }
+        assert_eq!(
+            UnknownOutcomeLookup::default()
+                .with_attempts(u32::MAX)
+                .with_first_delay(Duration::from_secs(2))
+                .longest(Duration::from_secs(1)),
+            Duration::MAX,
+            "saturates rather than overflowing"
+        );
+    }
+}

@@ -102,6 +102,11 @@ pub(crate) mod order_recovery;
 // execution manager's fill recovery uses it whatever the client.
 pub mod venue_clock;
 
+// Settling a request whose outcome is unknown by looking its order up. Always compiled: the
+// execution manager settles opens, amends and cancels with it whatever the client, and a caller
+// that sends cancels itself settles them with `settle_cancel`.
+pub mod unknown_outcome;
+
 // The account streams' reconnect budget. Gated on the clients that use it.
 #[cfg(any(feature = "alpaca", feature = "binance"))]
 pub(crate) mod reconnect_budget;

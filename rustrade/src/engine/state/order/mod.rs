@@ -830,7 +830,35 @@ where
                 );
             }
             (ActiveOrderState::CancelInFlight(in_flight_cancel), Err(error)) => {
-                // Expected, keep move to Open
+                // The venue may have cancelled the order, or it may have filled: the order stays
+                // in flight until the ExecutionManager's lookup answers the cancel again with the
+                // venue's verdict, or the in-flight deadline flags it.
+                if error.is_cancel_outcome_unknown() {
+                    debug!(
+                        exchange = ?response.key.exchange,
+                        instrument = ?response.key.instrument,
+                        strategy = %response.key.strategy,
+                        cid = %response.key.cid,
+                        ?error,
+                        "OrderManager received Err(Cancelled) leaving the order's state unknown - keeping CancelInFlight"
+                    );
+                    return;
+                }
+                // The answer says how the order ended. Its fills arrive as trades, which are
+                // routed to the order's position after it retires.
+                if error.proves_order_ended() {
+                    debug!(
+                        exchange = ?response.key.exchange,
+                        instrument = ?response.key.instrument,
+                        strategy = %response.key.strategy,
+                        cid = %response.key.cid,
+                        ?error,
+                        "OrderManager received Err(Cancelled) proving the order ended - removing"
+                    );
+                    self.1.insert(order.remove().order.key.cid);
+                    return;
+                }
+                // Refused: the order is still working, so back to Open
                 if let Some(open) = &in_flight_cancel.order {
                     // Terms adopted behind the cancel may have left the order nothing to fill,
                     // which the cancel's answer was to settle. Refused, the order has ended.
@@ -2185,7 +2213,7 @@ mod tests {
     use crate::{engine::state::order::Orders, test_utils::time_plus_secs};
     use rust_decimal_macros::dec;
     use rustrade_execution::{
-        error::{ConnectivityError, NotPlacedReason, OrderError},
+        error::{ApiError, CancelRefusal, ConnectivityError, NotPlacedReason, OrderError},
         order::{
             Order, OrderKey, OrderKind, TimeInForce,
             id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
@@ -2527,7 +2555,18 @@ mod tests {
         }
     }
 
+    /// A cancel refused: the order is still working.
     fn response_cancel_err(cid: ClientOrderId) -> OrderResponseCancel<ExchangeId, u64, u64> {
+        response_cancel_with(
+            cid,
+            OrderError::Rejected(ApiError::OrderRejected("refused".to_owned())),
+        )
+    }
+
+    fn response_cancel_with(
+        cid: ClientOrderId,
+        error: OrderError<u64, u64>,
+    ) -> OrderResponseCancel<ExchangeId, u64, u64> {
         OrderResponseCancel {
             key: OrderKey {
                 exchange: ExchangeId::Simulated,
@@ -2535,7 +2574,7 @@ mod tests {
                 strategy: StrategyId::unknown(),
                 cid,
             },
-            state: Err(OrderError::Connectivity(ConnectivityError::Timeout)),
+            state: Err(error),
         }
     }
 
@@ -4928,6 +4967,86 @@ mod tests {
             orders.update_from_cancel_response(&response_cancel_err(cid()));
             assert!(orders.0.is_empty());
             assert!(orders.1.contains(&cid()));
+        }
+
+        /// A cancel answer that leaves unknown whether the order still works keeps it in flight,
+        /// whether or not its open was answered: only the lookup's settlement ends the cancel.
+        #[test]
+        fn a_cancel_left_unknown_keeps_the_order_in_flight() {
+            for error in [
+                OrderError::Connectivity(ConnectivityError::Timeout),
+                OrderError::Rejected(ApiError::OrderNotLive(
+                    "-2011 Unknown order sent.".to_owned(),
+                )),
+            ] {
+                for open in [Some(open_at(0, dec!(0))), None] {
+                    let in_flight = ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        open.clone(),
+                        TIME_SENT,
+                    ));
+                    let mut orders = tracked(in_flight.clone(), dec!(1));
+                    orders.update_from_cancel_response(&response_cancel_with(cid(), error.clone()));
+                    assert_eq!(
+                        tracked_order(&orders).state,
+                        in_flight,
+                        "{error:?}, open {open:?}"
+                    );
+                    assert!(!orders.1.contains(&cid()), "{error:?}: not retired");
+                }
+            }
+        }
+
+        /// A cancel answer proving how the order ended retires it, whether or not its open was
+        /// answered, so neither a late open report nor a second cancel revives it.
+        #[test]
+        fn a_cancel_proving_the_order_ended_retires_it() {
+            for error in [
+                ApiError::OrderAlreadyCancelled,
+                ApiError::OrderAlreadyFullyFilled,
+                ApiError::OrderAlreadyExpired,
+            ] {
+                for open in [Some(open_at(0, dec!(0))), None] {
+                    let mut orders = tracked(
+                        ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                            open.clone(),
+                            TIME_SENT,
+                        )),
+                        dec!(1),
+                    );
+                    orders.update_from_cancel_response(&response_cancel_with(
+                        cid(),
+                        OrderError::Rejected(error.clone()),
+                    ));
+                    assert!(orders.0.is_empty(), "{error:?}, open {open:?}: removed");
+                    assert!(
+                        orders.1.contains(&cid()),
+                        "{error:?}, open {open:?}: retired"
+                    );
+                }
+            }
+        }
+
+        /// The lookup's settlement of a cancel left unknown, the venue still listing the order live,
+        /// restores it as working, as a refusal does.
+        #[test]
+        fn a_cancel_settled_not_applied_restores_the_order() {
+            let open = open_at(0, dec!(0));
+            let mut orders = tracked(
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open.clone()),
+                    TIME_SENT,
+                )),
+                dec!(1),
+            );
+            orders.update_from_cancel_response(&response_cancel_with(
+                cid(),
+                OrderError::Connectivity(ConnectivityError::Timeout),
+            ));
+            orders.update_from_cancel_response(&response_cancel_with(
+                cid(),
+                OrderError::CancelRefused(CancelRefusal::NotApplied),
+            ));
+            assert_eq!(tracked_order(&orders).state, ActiveOrderState::Open(open));
         }
 
         /// While an amend is in flight nothing is adopted: a report of the order before or after

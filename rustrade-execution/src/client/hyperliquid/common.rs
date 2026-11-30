@@ -7,7 +7,7 @@
 
 use crate::client::hyperliquid::carried::{CarriedFills, carry_into_report};
 use crate::client::hyperliquid::error::{map_sdk_error, order_outcome_unknown, order_rejection};
-use crate::error::{OrderError, UnindexedClientError, UnindexedOrderError};
+use crate::error::{ApiError, OrderError, UnindexedClientError, UnindexedOrderError};
 use crate::order::{
     Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind,
     id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
@@ -1320,9 +1320,7 @@ pub(super) fn placement_state(
 /// status, or another kind of status, is not taken as one either: the order may still be working.
 /// A cancel names one order, so only the first status is read.
 ///
-/// The reason is not classified. Hyperliquid's message says the order was never placed, already
-/// cancelled, or filled, without saying which, so naming it already cancelled or already filled
-/// would be a guess. A caller learns how the order ended from the account stream or a lookup.
+/// The reason is classified by [`cancel_refusal`].
 pub(super) fn cancel_outcome(response: ExchangeResponseStatus) -> Result<(), String> {
     let response = match response {
         ExchangeResponseStatus::Ok(response) => response,
@@ -1336,6 +1334,24 @@ pub(super) fn cancel_outcome(response: ExchangeResponseStatus) -> Result<(), Str
         Some(ExchangeDataStatus::Error(reason)) => Err(reason),
         Some(status) => Err(format!("cancel answered with status {status:?}")),
         None => Err("cancel answered without a status for the order".to_owned()),
+    }
+}
+
+/// The error for a cancel Hyperliquid did not apply, from the reason [`cancel_outcome`] gives.
+///
+/// Hyperliquid's "Order was never placed, already canceled, or filled." says the order is not live
+/// without saying which of the three, so naming it already cancelled or already filled would be a
+/// guess: it is [`ApiError::OrderNotLive`], and a caller learns how the order ended from the
+/// account stream or a lookup. Only that exact message is: any other reason is a refusal of the
+/// cancel, [`ApiError::OrderRejected`].
+pub(super) fn cancel_refusal(
+    reason: String,
+) -> ApiError<AssetNameExchange, InstrumentNameExchange> {
+    const NOT_LIVE: &str = "Order was never placed, already canceled, or filled.";
+    if reason == NOT_LIVE {
+        ApiError::OrderNotLive(reason)
+    } else {
+        ApiError::OrderRejected(reason)
     }
 }
 
@@ -1965,6 +1981,28 @@ pub(super) mod info_tests {
             "status": "ok",
             "response": {"type": "cancel", "data": {"statuses": statuses}},
         })
+    }
+
+    /// Only Hyperliquid's exact three-way message says the order is not live; any other reason,
+    /// one that merely resembles it included, is a refusal of the cancel.
+    #[test]
+    fn only_the_exact_not_live_message_is_a_cancel_of_an_order_not_live() {
+        assert_eq!(
+            cancel_refusal(CANCEL_NOT_APPLIED.to_owned()),
+            ApiError::OrderNotLive(CANCEL_NOT_APPLIED.to_owned())
+        );
+        for reason in [
+            "Order was never placed, already canceled, or filled",
+            "order was never placed, already canceled, or filled.",
+            "Rate limited",
+            "",
+        ] {
+            assert_eq!(
+                cancel_refusal(reason.to_owned()),
+                ApiError::OrderRejected(reason.to_owned()),
+                "{reason:?}"
+            );
+        }
     }
 
     /// The documentation's example of a cancel Hyperliquid did not apply, under a top-level `ok`.
