@@ -8,7 +8,8 @@
 //!
 //! - `timestamp/<format>`: one timestamp alone, read from a JSON value with the same reader the
 //!   integrations use. RFC 3339 strings go through the type's own `Deserialize`, epoch values
-//!   through the readers in `rustrade_integration::serde::de`.
+//!   through the readers in `rustrade_integration::serde::de`. `str_decimal_epoch_s` times the one
+//!   public reader there that no built-in integration uses today.
 //! - `timestamp/write_rfc3339`: one timestamp written as JSON, as when events are recorded.
 //! - `frame/<venue>`: one whole trade frame, as the venue's stream sends it, decoded into the
 //!   integration's message type. The timestamp is a share of this, not all of it.
@@ -30,14 +31,13 @@ fn benchmark_decode() {
     let mut c = Criterion::default().configure_from_args();
     bench_timestamp(&mut c);
     bench_frame(&mut c);
-    c.final_summary();
 }
 
 /// A timestamp read as an integer number of milliseconds (Binance, Bybit).
 #[derive(Deserialize)]
 struct EpochMs(
     #[serde(deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc")]
-    #[allow(dead_code)] // Read only through black_box
+    #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
 );
 
@@ -47,7 +47,7 @@ struct StrEpochMs(
     #[serde(
         deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_datetime_utc"
     )]
-    #[allow(dead_code)] // Read only through black_box
+    #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
 );
 
@@ -57,17 +57,18 @@ struct StrDecimalEpochMs(
     #[serde(
         deserialize_with = "rustrade_integration::serde::de::de_str_f64_epoch_ms_as_datetime_utc"
     )]
-    #[allow(dead_code)] // Read only through black_box
+    #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
 );
 
-/// A timestamp read as a string holding a decimal number of seconds.
+/// A timestamp read as a string holding a decimal number of seconds. A public reader no built-in
+/// integration uses today.
 #[derive(Deserialize)]
 struct StrDecimalEpochS(
     #[serde(
         deserialize_with = "rustrade_integration::serde::de::de_str_decimal_epoch_s_as_datetime_utc"
     )]
-    #[allow(dead_code)] // Read only through black_box
+    #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
 );
 

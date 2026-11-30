@@ -87,7 +87,7 @@ hex = { workspace = true }  # Encodes that digest as the provider does
 # `wiremock` cannot serve this: the flow is a stateful conversation on a long-lived connection, not
 # a request/response exchange. Already in the tree via `rustrade-integration`'s `protocol` feature.
 tokio-tungstenite = { workspace = true }
-criterion = { workspace = true }
+criterion = { workspace = true }  # Times timestamp decoding per wire format (benches/decode)
 
 [dependencies]
 # Rustrade Ecosystem
