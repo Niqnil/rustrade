@@ -94,6 +94,11 @@ pub(crate) mod pacer;
 #[cfg(any(feature = "lse", feature = "massive"))]
 pub(crate) mod osi;
 
+/// Conversions between the `time` crate's `OffsetDateTime`, which the IBKR and Databento client
+/// libraries use, and this crate's timestamps.
+#[cfg(any(feature = "ibkr", feature = "databento"))]
+pub(crate) mod offset_date_time;
+
 /// Defines the generic [`ExchangeSub`] containing a market and channel combination used by an
 /// exchange [`Connector`] to build [`WsMessage`] subscription payloads.
 pub mod subscription;

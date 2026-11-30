@@ -21,7 +21,7 @@ default = []
 ibkr = ["dep:ibapi", "dep:time", "dep:quick-xml", "rustrade-instrument/ibkr"]
 hyperliquid = ["dep:hyperliquid_rust_sdk", "rustrade-instrument/hyperliquid"]
 alpaca = ["serde_json/raw_value"]
-databento = ["dep:databento"]
+databento = ["dep:databento", "dep:time"]
 # London Strategic Edge. No extra dependencies today; the feature exists so the integration is
 # opt-in from the start, matching every other provider in this crate.
 #
@@ -174,10 +174,9 @@ hyperliquid_rust_sdk = { version = "0.6", optional = true }
 
 # Databento (optional, behind "databento" feature)
 # Note: databento re-exports dbn, so we don't need a separate dbn dependency.
-# `chrono` enables `DateTimeRange: From<(DateTime<Utc>, DateTime<Utc>)>`, so the
-# candle historical path can build `GetRangeParams` from a chrono range without a
-# manual chrono->time conversion (chrono is already a core dependency).
-databento = { version = "0.65", optional = true, features = ["chrono"] }
+# Its `chrono` feature is left off: its conversion panics outside 1677-2262, so the
+# candle path converts its range to `time::OffsetDateTime` itself (`exchange::offset_date_time`).
+databento = { version = "0.65", optional = true }
 
 # Massive (optional, behind "massive" feature)
 urlencoding = { version = "2.1", optional = true }

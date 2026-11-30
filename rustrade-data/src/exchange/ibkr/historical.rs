@@ -61,6 +61,7 @@ use super::options::{OptionChainEntry, OptionGreeks};
 use crate::{
     books::Level,
     error::DataError,
+    exchange::offset_date_time::utc_from_offset,
     subscription::{
         book::OrderBookL1,
         candle::{Candle, IntervalStep, close_time_from_open},
@@ -1446,11 +1447,10 @@ fn tick_last_to_public_trade(tick: &TickLast, seq: usize) -> Option<PublicTrade>
 /// Callers should drop the tick rather than substitute a fabricated time
 /// (which would corrupt chronological ordering).
 fn parse_tick_timestamp(timestamp: OffsetDateTime) -> Option<DateTime<Utc>> {
-    let unix_secs = timestamp.unix_timestamp();
-    let dt = DateTime::from_timestamp(unix_secs, timestamp.nanosecond());
+    let dt = utc_from_offset(timestamp);
     if dt.is_none() {
         warn!(
-            unix_timestamp = unix_secs,
+            unix_timestamp = timestamp.unix_timestamp(),
             "Invalid tick timestamp from IB, skipping tick"
         );
     }
@@ -1575,12 +1575,12 @@ pub(super) fn bar_open_time(
 ) -> Result<DateTime<Utc>, DataError> {
     use ibapi::market_data::historical::BarTimestamp;
 
-    let (secs, nanos) = match bar.date {
-        BarTimestamp::DateTime(dt) => (dt.unix_timestamp(), dt.nanosecond()),
-        BarTimestamp::Date(d) => (d.midnight().assume_utc().unix_timestamp(), 0),
+    let open = match bar.date {
+        BarTimestamp::DateTime(dt) => dt,
+        BarTimestamp::Date(d) => d.midnight().assume_utc(),
     };
-    DateTime::from_timestamp(secs, nanos)
-        .ok_or_else(|| DataError::Socket(format!("IB timestamp {secs} out of DateTime<Utc> range")))
+    utc_from_offset(open)
+        .ok_or_else(|| DataError::Socket(format!("IB timestamp {open} out of DateTime<Utc> range")))
 }
 
 /// Convert an ibapi `Bar` to a rustrade [`Candle`].
