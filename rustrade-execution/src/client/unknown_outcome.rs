@@ -7,7 +7,8 @@
 //! with [`OrderStatusClient::fetch_order_status`], as an [`UnknownOutcomeLookup`] says.
 //!
 //! [`settle_cancel`] does this for a cancel, for a caller that sends cancels itself, outside an
-//! execution manager. [`look_up_order`] is the loop it is built on, for other requests.
+//! execution manager; [`look_up_cancel`] is its lookup alone. [`look_up_order`] is the loop both
+//! are built on, for other requests.
 
 use crate::{
     client::{OrderStatusClient, VenueOrderStatus},
@@ -153,6 +154,7 @@ impl UnknownOutcomeLookup {
 }
 
 /// What one lookup's answer means to [`look_up_order`], as the caller's reading of it says.
+#[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum LookupStep<T, U = ()> {
     /// The request is settled: the lookups end with this.
@@ -166,6 +168,7 @@ pub enum LookupStep<T, U = ()> {
 }
 
 /// What [`look_up_order`] found.
+#[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum LookupEnd<T, U = ()> {
     /// A lookup settled the request.
@@ -242,19 +245,12 @@ where
     LookupEnd::Exhausted
 }
 
-/// How a cancel was settled: by its own answer, or by looking the order up. See
-/// [`settle_cancel`].
+/// What looking up the order of a cancel left unknown found. See [`look_up_cancel`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub enum CancelSettlement {
-    /// The cancel's own answer settles it, and no lookup was made: the order cancelled, the
-    /// cancel refused, or an answer that proves how the order ended
-    /// ([`OrderError::proves_order_ended`](crate::error::OrderError::proves_order_ended)). Such an
-    /// answer carries no fills: they arrive as trades on the account stream, or by
-    /// [`OrderStatusClient::fetch_ended_orders`].
-    Answered(Result<Cancelled, UnindexedOrderError>),
-    /// A lookup found the order ended, as this says, with what filled before it ended: cancelled
-    /// (by this cancel or otherwise), filled, expired or rejected.
+pub enum CancelLookup {
+    /// The order has ended, as this says, with what filled before it ended: cancelled (by this
+    /// cancel or otherwise), filled, expired or rejected.
     Ended(Box<UnindexedInactiveOrder>),
     /// The venue went on listing the order as live, in this state, past the grace period: the
     /// cancel was not made, and the order is working.
@@ -264,51 +260,43 @@ pub enum CancelSettlement {
     Unresolved,
 }
 
-/// Settle the cancel of the order under `key`, handed to the client at `sent` and answered with
-/// `answer`.
-///
-/// An answer that settles the cancel by itself is returned as
-/// [`Answered`](CancelSettlement::Answered), with no lookup: a cancel made, one refused, or an
-/// answer that proves how the order ended. One that leaves unknown whether the order still works
+/// Look up the order under `key`, whose cancel was handed to the client at `sent` and answered
+/// in a way that leaves unknown whether the order still works
 /// ([`OrderError::is_cancel_outcome_unknown`](crate::error::OrderError::is_cancel_outcome_unknown):
-/// a lost answer, or a venue answer that the order is not live without saying why) is settled by
-/// looking the order up as `policy` says, each lookup given up after `lookup_timeout`:
-/// - found ended: [`Ended`](CancelSettlement::Ended), with its fills, whoever ended it;
+/// a lost answer, or a venue answer that the order is not live without saying why), as `policy`
+/// says, each lookup given up after `lookup_timeout`:
+/// - found ended: [`Ended`](CancelLookup::Ended), with its fills, whoever ended it;
 /// - listed live [`unknowns_to_conclude`](UnknownOutcomeLookup::unknowns_to_conclude) times in a
 ///   row after the [`grace`](UnknownOutcomeLookup::grace) period:
-///   [`StillLive`](CancelSettlement::StillLive), with the order as last listed. Listed live
-///   sooner, it is asked about again, since the venue may not have applied the cancel yet;
+///   [`StillLive`](CancelLookup::StillLive), with the order as last listed. Listed live sooner,
+///   it is asked about again, since the venue may not have applied the cancel yet;
 /// - not listed at all: asked about again, never concluded, since the order was live before the
 ///   cancel and a venue that drops an order from both its listings does not say how it ended;
-/// - the lookups run out: [`Unresolved`](CancelSettlement::Unresolved). Never taken as cancelled.
+/// - the lookups run out: [`Unresolved`](CancelLookup::Unresolved). Never taken as cancelled.
 ///
-/// This is the settlement the engine's execution manager applies to the cancels it sends, for a
-/// caller that sends cancels itself.
+/// [`settle_cancel`] calls this for such an answer and returns every other answer as it is.
 ///
 /// # Caller obligations
+/// - Call it only for a cancel whose answer leaves the order's state unknown: it looks the order
+///   up whatever the answer was.
 /// - `sent` is the instant just before the cancel was handed to the client, so the grace period
 ///   is measured from the send.
 /// - Each lookup is one [`OrderStatusClient::fetch_order_status`], by default two reads against
 ///   the venue's rate limit.
 /// - Needs a Tokio runtime with its timer. Dropping the future part way loses nothing but the
 ///   lookups not yet made.
-/// - On [`Unresolved`](CancelSettlement::Unresolved), what to do next is the caller's: the order
-///   may still be working.
-pub async fn settle_cancel<Client>(
+/// - On [`Unresolved`](CancelLookup::Unresolved), what to do next is the caller's: the order may
+///   still be working.
+pub async fn look_up_cancel<Client>(
     client: &Client,
     key: &UnindexedOrderKey,
     sent: Instant,
-    answer: Result<Cancelled, UnindexedOrderError>,
     policy: UnknownOutcomeLookup,
     lookup_timeout: Duration,
-) -> CancelSettlement
+) -> CancelLookup
 where
     Client: OrderStatusClient + Sync,
 {
-    match &answer {
-        Err(error) if error.is_cancel_outcome_unknown() => {}
-        _ => return CancelSettlement::Answered(answer),
-    }
     let found = look_up_order(
         client,
         key,
@@ -324,9 +312,82 @@ where
     )
     .await;
     match found {
-        LookupEnd::Found(order) => CancelSettlement::Ended(order),
-        LookupEnd::Concluded(order) => CancelSettlement::StillLive(order),
-        LookupEnd::Exhausted => CancelSettlement::Unresolved,
+        LookupEnd::Found(order) => CancelLookup::Ended(order),
+        LookupEnd::Concluded(order) => CancelLookup::StillLive(order),
+        LookupEnd::Exhausted => CancelLookup::Unresolved,
+    }
+}
+
+/// How a cancel was settled: by its own answer, or by looking the order up. See
+/// [`settle_cancel`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum CancelSettlement {
+    /// The venue cancelled the order, as the cancel's answer says.
+    Cancelled(Cancelled),
+    /// The cancel's answer proves the order had already ended, and says how
+    /// ([`OrderError::proves_order_ended`](crate::error::OrderError::proves_order_ended):
+    /// cancelled, filled or expired). It carries no fills: they arrive as trades on the account
+    /// stream, or by [`OrderStatusClient::fetch_ended_orders`].
+    EndProven(UnindexedOrderError),
+    /// The venue refused the cancel, and the order is working as it was.
+    Refused(UnindexedOrderError),
+    /// The answer left the order's state unknown, and a lookup found the order ended. See
+    /// [`CancelLookup::Ended`].
+    Ended(Box<UnindexedInactiveOrder>),
+    /// The answer left the order's state unknown, and the venue went on listing the order live:
+    /// the cancel was not made. See [`CancelLookup::StillLive`].
+    StillLive(Box<Order<ExchangeId, InstrumentNameExchange, Open>>),
+    /// The answer left the order's state unknown, and the lookups did not settle it. See
+    /// [`CancelLookup::Unresolved`].
+    Unresolved,
+}
+
+impl From<CancelLookup> for CancelSettlement {
+    fn from(lookup: CancelLookup) -> Self {
+        match lookup {
+            CancelLookup::Ended(order) => Self::Ended(order),
+            CancelLookup::StillLive(order) => Self::StillLive(order),
+            CancelLookup::Unresolved => Self::Unresolved,
+        }
+    }
+}
+
+/// Settle the cancel of the order under `key`, handed to the client at `sent` and answered with
+/// `answer`.
+///
+/// An answer that settles the cancel by itself is returned with no lookup: a cancel made
+/// ([`Cancelled`](CancelSettlement::Cancelled)), an answer that proves how the order ended
+/// ([`EndProven`](CancelSettlement::EndProven)), or a refusal
+/// ([`Refused`](CancelSettlement::Refused)). One that leaves unknown whether the order still
+/// works is settled by [`look_up_cancel`], as `policy` says, each lookup given up after
+/// `lookup_timeout`.
+///
+/// This is the settlement the engine's execution manager applies to the cancels it sends, for a
+/// caller that sends cancels itself.
+///
+/// # Caller obligations
+/// See [`look_up_cancel`], for an answer that is looked up.
+pub async fn settle_cancel<Client>(
+    client: &Client,
+    key: &UnindexedOrderKey,
+    sent: Instant,
+    answer: Result<Cancelled, UnindexedOrderError>,
+    policy: UnknownOutcomeLookup,
+    lookup_timeout: Duration,
+) -> CancelSettlement
+where
+    Client: OrderStatusClient + Sync,
+{
+    match answer {
+        Ok(cancelled) => CancelSettlement::Cancelled(cancelled),
+        Err(error) if error.proves_order_ended() => CancelSettlement::EndProven(error),
+        Err(error) if error.is_cancel_outcome_unknown() => {
+            look_up_cancel(client, key, sent, policy, lookup_timeout)
+                .await
+                .into()
+        }
+        Err(error) => CancelSettlement::Refused(error),
     }
 }
 
@@ -446,28 +507,28 @@ mod tests {
         let policy = UnknownOutcomeLookup::default();
         // Lists nothing: an answer looked up by mistake would come back `Unresolved`.
         let empty = ListingClient::default();
-        for answer in [
-            Ok(Cancelled::new(
-                OrderId::new("venue-id"),
-                DateTime::<Utc>::MIN_UTC,
-                None,
-            )),
-            Err(OrderError::Rejected(ApiError::OrderAlreadyFullyFilled)),
-            Err(OrderError::Rejected(ApiError::OrderRejected(
-                "no".to_string(),
-            ))),
+        let cancelled = Cancelled::new(OrderId::new("venue-id"), DateTime::<Utc>::MIN_UTC, None);
+        let filled = OrderError::Rejected(ApiError::OrderAlreadyFullyFilled);
+        let refused = OrderError::Rejected(ApiError::OrderRejected("no".to_string()));
+        for (answer, settled) in [
+            (
+                Ok(cancelled.clone()),
+                CancelSettlement::Cancelled(cancelled),
+            ),
+            (Err(filled.clone()), CancelSettlement::EndProven(filled)),
+            (Err(refused.clone()), CancelSettlement::Refused(refused)),
         ] {
             assert_eq!(
                 settle_cancel(
                     &empty,
                     &key(),
                     Instant::now(),
-                    answer.clone(),
+                    answer,
                     policy,
                     LOOKUP_TIMEOUT
                 )
                 .await,
-                CancelSettlement::Answered(answer)
+                settled
             );
         }
 

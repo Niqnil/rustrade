@@ -19,13 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`settle_cancel`: settle a cancel whose outcome is unknown by looking the order up**
   (`rustrade-execution`, `client::unknown_outcome`). For a caller that sends cancels itself,
-  outside an `ExecutionManager`. It takes the cancel's answer; one that leaves unknown whether the
-  order still works (a lost answer, or the new `ApiError::OrderNotLive`) is settled by looking the
-  order up by its client order id, under an `UnknownOutcomeLookup`, and every other answer is
-  returned as it is. The verdict, `CancelSettlement`, is the order's end with its fills, the order
-  still live (the cancel not made), the answer itself, or unresolved; an order the lookups cannot
-  settle is never taken as cancelled. `look_up_order`, the lookup loop it is built on, is public
-  too, for settling other requests. New `OrderError::is_cancel_outcome_unknown` and
+  outside an `ExecutionManager`. It takes the cancel's answer and returns a `CancelSettlement`:
+  `Cancelled`, `EndProven` (the answer says how the order ended), or `Refused` for an answer that
+  settles the cancel by itself; for one that leaves unknown whether the order still works (a lost
+  answer, or the new `ApiError::OrderNotLive`), the order is looked up by its client order id
+  under an `UnknownOutcomeLookup`, giving `Ended` (with its fills), `StillLive` (the cancel not
+  made) or `Unresolved`. An order the lookups cannot settle is never taken as cancelled.
+  `look_up_cancel` is the lookup alone, returning a `CancelLookup`, and `look_up_order` the loop
+  both are built on, public for settling other requests (its `LookupStep` and `LookupEnd` are
+  `#[non_exhaustive]`). New `OrderError::is_cancel_outcome_unknown` and
   `OrderError::proves_order_ended` classify a cancel's answer.
 - **`ApiError::OrderNotLive` and `OrderError::CancelRefused(CancelRefusal::NotApplied)`**
   (`rustrade-execution`; **breaking** for exhaustive matches, both enums are `#[non_exhaustive]`).

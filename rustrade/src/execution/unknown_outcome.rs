@@ -1,6 +1,6 @@
 //! The engine's settlement of an open or an amend whose outcome is unknown, on the lookup loop
 //! in [`rustrade_execution::client::unknown_outcome`]. A cancel is settled with
-//! [`settle_cancel`](rustrade_execution::client::unknown_outcome::settle_cancel) itself.
+//! [`look_up_cancel`](rustrade_execution::client::unknown_outcome::look_up_cancel) itself.
 
 use rustrade_execution::{
     client::{
@@ -65,7 +65,8 @@ where
     match found {
         LookupEnd::Found(outcome) => outcome,
         LookupEnd::Concluded(()) => LookupOutcome::NeverPlaced,
-        LookupEnd::Exhausted => LookupOutcome::Exhausted,
+        // `Exhausted`, and any end added later: the lookups concluded nothing.
+        _ => LookupOutcome::Exhausted,
     }
 }
 
@@ -127,6 +128,7 @@ where
     match found {
         LookupEnd::Found(outcome) => outcome,
         LookupEnd::Concluded(()) => AmendLookupOutcome::NotApplied,
-        LookupEnd::Exhausted => AmendLookupOutcome::Exhausted,
+        // `Exhausted`, and any end added later: the lookups concluded nothing.
+        _ => AmendLookupOutcome::Exhausted,
     }
 }
