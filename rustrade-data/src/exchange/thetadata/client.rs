@@ -20,7 +20,8 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:25503/v3";
 pub(crate) const MAX_DAYS_INTRADAY: u32 = 28;
 
 /// The longest span of days one request covers for daily data (end-of-day reports, interest
-/// rates): ThetaData refuses a request whose end date is more than 365 days after its start.
+/// rates). ThetaData was observed to refuse an option end-of-day request whose end date is more
+/// than 365 days after its start.
 pub(crate) const MAX_DAYS_DAILY: u32 = 365;
 
 /// The longest partial line the client buffers. A row is a few hundred bytes; a body that runs

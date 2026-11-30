@@ -288,8 +288,8 @@ impl ThetaDataClient {
     /// day (value plan). See [`OptionOpenInterest`] for which day a figure describes.
     ///
     /// A selection of every expiration is fetched one day per request: ThetaData serves a whole
-    /// chain's open interest for one date at a time. A single expiration takes up to 28 days per
-    /// request.
+    /// chain's open interest for one date at a time. A single expiration is fetched up to 28 days
+    /// per request; whether ThetaData accepts a longer span for it has not been verified.
     pub fn option_open_interest_history(
         &self,
         selection: &OptionSelection,
