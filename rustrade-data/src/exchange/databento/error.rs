@@ -23,7 +23,9 @@ pub enum DatabentoErrorKind {
     Network,
     /// Failed to decode DBN record or response.
     Decode,
-    /// Other API error (check message for details).
+    /// Other API error (check message for details). Also covers a request refused before it is
+    /// sent because a parameter cannot be expressed in the API's format; the error's context names
+    /// the parameter.
     Api,
 }
 

@@ -8,7 +8,7 @@
 //! The `side` field is set to `None`. For side inference, consumers can compare
 //! the trade price to concurrent bid/ask quotes.
 
-use crate::subscription::trade::PublicTrade;
+use crate::{exchange::offset_date_time::utc_from_offset, subscription::trade::PublicTrade};
 use chrono::{DateTime, Utc};
 use ibapi::market_data::realtime::Trade;
 use rust_decimal::Decimal;
@@ -94,10 +94,9 @@ pub fn from_ib_trade(trade: &Trade) -> Option<PublicTrade> {
 /// `chrono::DateTime<Utc>` has range year ±262143 — any valid IB timestamp
 /// converts successfully. The fallback exists for defensive safety.
 pub fn parse_trade_time(trade: &Trade, now: DateTime<Utc>) -> DateTime<Utc> {
-    let unix_ts = trade.time.unix_timestamp();
-    DateTime::from_timestamp(unix_ts, 0).unwrap_or_else(|| {
+    utc_from_offset(trade.time).unwrap_or_else(|| {
         warn!(
-            unix_timestamp = unix_ts,
+            unix_timestamp = trade.time.unix_timestamp(),
             "Invalid trade timestamp from IB, using current time"
         );
         now

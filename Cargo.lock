@@ -1136,7 +1136,6 @@ checksum = "b37d28459a1678c29db122f1175590605b92e346b2ddbdb05a1c317c97886458"
 dependencies = [
  "async-compression",
  "bon",
- "chrono",
  "dbn",
  "futures",
  "hex",

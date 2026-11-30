@@ -45,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Databento candle range ending after 2262 or starting before 1677 no longer panics**
+  (`rustrade-data`, `databento` feature). `DatabentoHistorical::fetch_candles` and
+  `fetch_candles_stream` handed `DatabentoOhlcvParams::time_range` to the Databento client's own
+  conversion from `DateTime<Utc>`, which panics outside the nanosecond range of an `i64`. The range
+  is now converted here, to the nanosecond, and is sent to Databento whatever its years; a bound
+  outside the years -9999 to 9999, which the client cannot hold, returns `DataError::Databento` of
+  kind `Api` with context `time_range` (a range ending at `DateTime::<Utc>::MAX_UTC` panicked
+  before, and returns this error now). The Databento client's `chrono` feature is no longer enabled:
+  a project that uses its `DateTimeRange` conversions from `chrono` types directly must enable it
+  itself.
 - **`SimFeedbackLoop` names the cause it can actually have** (`rustrade`). Its message said
   simulated time was not advancing and advised a non-zero `latency_ms`. But the run is abandoned
   whenever `limit` account events fall between two source events, so it also fires at a non-zero

@@ -114,6 +114,7 @@ pub use flex::{
 use crate::{
     error::DataError,
     event::{DataKind, MarketEvent},
+    exchange::offset_date_time::utc_from_offset,
     streams::{
         consumer::{
             MarketStreamOptions, MarketStreamResult, StreamKey, market_stream_events,
@@ -1410,8 +1411,7 @@ struct CandleJob {
 /// IB's server time to the millisecond, as a sample for the [`IbClock`].
 fn server_time(client: &Client) -> Result<DateTime<Utc>, String> {
     let time = client.server_time_millis().map_err(|e| e.to_string())?;
-    DateTime::from_timestamp(time.unix_timestamp(), time.nanosecond())
-        .ok_or_else(|| format!("IB server time {time} out of range"))
+    utc_from_offset(time).ok_or_else(|| format!("IB server time {time} out of range"))
 }
 
 impl<K> Worker<K>
