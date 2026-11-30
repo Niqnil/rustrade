@@ -1464,10 +1464,11 @@ mod tests {
     }
 
     /// Answers `fetch_ended_orders` and `fetch_open_orders` with fixed lists, whatever is asked.
+    /// Shared with the lookup tests in `unknown_outcome`.
     #[derive(Debug, Clone, Default)]
-    struct ListingClient {
-        ended: Vec<UnindexedInactiveOrder>,
-        open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
+    pub(super) struct ListingClient {
+        pub(super) ended: Vec<UnindexedInactiveOrder>,
+        pub(super) open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
     }
 
     impl ExecutionClient for ListingClient {
@@ -1546,7 +1547,7 @@ mod tests {
     }
 
     /// An order under `cid` on `instrument`, as a venue lists it: with no strategy.
-    fn listed<State>(
+    pub(super) fn listed<State>(
         instrument: &str,
         cid: &str,
         quantity: rust_decimal::Decimal,
@@ -1568,7 +1569,7 @@ mod tests {
         }
     }
 
-    fn open_state() -> Open {
+    pub(super) fn open_state() -> Open {
         Open::new(
             crate::order::id::VenueOrderId::Assigned(crate::order::id::OrderId::new("v")),
             DateTime::<Utc>::MIN_UTC,
@@ -1576,7 +1577,7 @@ mod tests {
         )
     }
 
-    fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
+    pub(super) fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
         crate::order::state::InactiveOrderState::Cancelled(crate::order::state::Cancelled::new(
             crate::order::id::OrderId::new("v"),
             DateTime::<Utc>::MIN_UTC,

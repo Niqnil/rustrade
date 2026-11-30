@@ -1559,6 +1559,34 @@ mod tests {
         assert!(!state.is_outcome_unknown());
     }
 
+    /// As a cancel's answer, a lost answer and "not live" leave the order's state unknown; an
+    /// answer naming how the order ended proves it ended; a refusal does neither.
+    #[test]
+    fn a_cancel_answer_is_unknown_proves_an_end_or_neither() {
+        let rejected = |error: UnindexedApiError| UnindexedOrderError::Rejected(error);
+        let cases: [(UnindexedOrderError, bool, bool); 7] = [
+            (
+                OrderError::Connectivity(ConnectivityError::Timeout),
+                true,
+                false,
+            ),
+            (rejected(ApiError::OrderNotLive("gone".into())), true, false),
+            (rejected(ApiError::OrderAlreadyCancelled), false, true),
+            (rejected(ApiError::OrderAlreadyFullyFilled), false, true),
+            (rejected(ApiError::OrderAlreadyExpired), false, true),
+            (rejected(ApiError::OrderRejected("no".into())), false, false),
+            (
+                OrderError::CancelRefused(CancelRefusal::NotApplied),
+                false,
+                false,
+            ),
+        ];
+        for (error, unknown, ended) in cases {
+            assert_eq!(error.is_cancel_outcome_unknown(), unknown, "{error:?}");
+            assert_eq!(error.proves_order_ended(), ended, "{error:?}");
+        }
+    }
+
     #[test]
     fn test_order_error_is_transient_rate_limit() {
         let err: UnindexedOrderError = OrderError::Rejected(ApiError::rate_limited(None));

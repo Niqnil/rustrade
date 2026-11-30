@@ -5255,64 +5255,6 @@ mod tests {
             assert_eq!(events.len(), 2, "{events:?}");
         }
 
-        /// `settle_cancel` returns an answer that settles the cancel without looking the order
-        /// up, and leaves one it cannot settle unresolved when the policy makes no lookups.
-        #[tokio::test(start_paused = true)]
-        async fn settle_cancel_looks_up_only_a_cancel_left_unknown() {
-            let client = ScriptedClient::default();
-            let key = UnindexedOrderKey {
-                exchange: EXCHANGE,
-                instrument: InstrumentNameExchange::new("btc_usdt"),
-                strategy: StrategyId::new("test"),
-                cid: ClientOrderId::new("stop"),
-            };
-            let policy = UnknownOutcomeLookup::default();
-            let timeout = std::time::Duration::from_secs(1);
-            for answer in [
-                Ok(Cancelled::new(
-                    OrderId::new("venue-id"),
-                    DateTime::<Utc>::MIN_UTC,
-                    None,
-                )),
-                Err(OrderError::Rejected(ApiError::OrderAlreadyFullyFilled)),
-                Err(OrderError::Rejected(ApiError::OrderRejected(
-                    "no".to_string(),
-                ))),
-            ] {
-                assert_eq!(
-                    settle_cancel(
-                        &client,
-                        &key,
-                        Instant::now(),
-                        answer.clone(),
-                        policy,
-                        timeout
-                    )
-                    .await,
-                    CancelSettlement::Answered(answer)
-                );
-            }
-            assert!(client.logged().is_empty(), "nothing looked up");
-
-            let lost = Err(OrderError::Connectivity(ConnectivityError::Timeout));
-            assert_eq!(
-                settle_cancel(
-                    &client,
-                    &key,
-                    Instant::now(),
-                    lost.clone(),
-                    policy.with_attempts(0),
-                    timeout
-                )
-                .await,
-                CancelSettlement::Unresolved
-            );
-            assert!(matches!(
-                settle_cancel(&client, &key, Instant::now(), lost, policy, timeout).await,
-                CancelSettlement::StillLive(_)
-            ));
-        }
-
         /// `SendOpens` sends the opens once every cancel has answered, failed or not.
         #[tokio::test(start_paused = true)]
         async fn send_opens_sends_the_opens_after_a_failed_cancel() {

@@ -333,6 +333,174 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panicking on a bad fixture is acceptable
 mod tests {
     use super::*;
+    use crate::{
+        client::tests::{ListingClient, cancelled_state, listed, open_state},
+        error::{ApiError, OrderError},
+        order::id::{ClientOrderId, OrderId, StrategyId},
+    };
+    use chrono::{DateTime, Utc};
+    use rust_decimal::Decimal;
+    use std::cell::Cell;
+
+    fn key() -> UnindexedOrderKey {
+        UnindexedOrderKey {
+            exchange: ExchangeId::Simulated,
+            instrument: InstrumentNameExchange::new("btc_usdt"),
+            strategy: StrategyId::new("test"),
+            cid: ClientOrderId::new("stop"),
+        }
+    }
+
+    const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Looks the order up with `policy`, the client listing nothing, and reads the lookups'
+    /// answers as `steps` gives them in turn (`Retry` once they run out). Returns how the lookups
+    /// ended and how many were made.
+    async fn look_up_scripted(
+        policy: UnknownOutcomeLookup,
+        steps: Vec<LookupStep<u32, u32>>,
+    ) -> (LookupEnd<u32, u32>, u32) {
+        let made = Cell::new(0);
+        let end = look_up_order(
+            &ListingClient::default(),
+            &key(),
+            Instant::now(),
+            policy,
+            LOOKUP_TIMEOUT,
+            "test",
+            |status| {
+                assert_eq!(status, VenueOrderStatus::Unknown);
+                let attempt = made.get();
+                made.set(attempt + 1);
+                steps
+                    .get(attempt as usize)
+                    .cloned()
+                    .unwrap_or(LookupStep::Retry)
+            },
+        )
+        .await;
+        (end, made.get())
+    }
+
+    /// An `Unknown` counts only once the grace period has passed since the send, and as many in
+    /// a row as the policy asks conclude the lookups with the last of them.
+    #[tokio::test(start_paused = true)]
+    async fn look_up_order_concludes_on_a_run_of_unknowns_after_the_grace_period() {
+        // Lookups at 0.1, 0.3, 0.7, 1.5 and 3.1 s after the send: the first three fall within
+        // the grace period, so the fourth and fifth make the run.
+        let policy = UnknownOutcomeLookup::default()
+            .with_attempts(8)
+            .with_first_delay(Duration::from_millis(100))
+            .with_grace(Duration::from_secs(1))
+            .with_unknowns_to_conclude(2);
+        let steps = (0..8).map(LookupStep::Unknown).collect();
+
+        assert_eq!(
+            look_up_scripted(policy, steps).await,
+            (LookupEnd::Concluded(4), 5)
+        );
+    }
+
+    /// A `Retry` neither counts towards the run nor breaks it; a `Found` ends the lookups at
+    /// once; lookups that settle nothing run out.
+    #[tokio::test(start_paused = true)]
+    async fn look_up_order_skips_retries_ends_on_found_and_runs_out() {
+        let policy = UnknownOutcomeLookup::default()
+            .with_attempts(6)
+            .with_first_delay(Duration::from_millis(100))
+            .with_grace(Duration::ZERO)
+            .with_unknowns_to_conclude(2);
+
+        let steps = vec![
+            LookupStep::Unknown(0),
+            LookupStep::Retry,
+            LookupStep::Unknown(2),
+        ];
+        assert_eq!(
+            look_up_scripted(policy, steps).await,
+            (LookupEnd::Concluded(2), 3)
+        );
+
+        let steps = vec![LookupStep::Retry, LookupStep::Found(1), LookupStep::Found(2)];
+        assert_eq!(
+            look_up_scripted(policy, steps).await,
+            (LookupEnd::Found(1), 2)
+        );
+
+        assert_eq!(
+            look_up_scripted(policy, Vec::new()).await,
+            (LookupEnd::Exhausted, 6)
+        );
+    }
+
+    /// `settle_cancel` returns an answer that settles the cancel without looking the order up.
+    /// One left unknown is looked up: found ended, listed live past the grace period, or
+    /// unresolved when the policy makes no lookups.
+    #[tokio::test(start_paused = true)]
+    async fn settle_cancel_looks_up_only_a_cancel_left_unknown() {
+        let policy = UnknownOutcomeLookup::default();
+        // Lists nothing: an answer looked up by mistake would come back `Unresolved`.
+        let empty = ListingClient::default();
+        for answer in [
+            Ok(Cancelled::new(
+                OrderId::new("venue-id"),
+                DateTime::<Utc>::MIN_UTC,
+                None,
+            )),
+            Err(OrderError::Rejected(ApiError::OrderAlreadyFullyFilled)),
+            Err(OrderError::Rejected(ApiError::OrderRejected(
+                "no".to_string(),
+            ))),
+        ] {
+            assert_eq!(
+                settle_cancel(
+                    &empty,
+                    &key(),
+                    Instant::now(),
+                    answer.clone(),
+                    policy,
+                    LOOKUP_TIMEOUT
+                )
+                .await,
+                CancelSettlement::Answered(answer)
+            );
+        }
+
+        let lost = Err(OrderError::Connectivity(ConnectivityError::Timeout));
+        let not_live = Err(OrderError::Rejected(ApiError::OrderNotLive("gone".into())));
+        let live = ListingClient {
+            ended: Vec::new(),
+            open: vec![listed("btc_usdt", "stop", Decimal::ONE, open_state())],
+        };
+        assert_eq!(
+            settle_cancel(
+                &live,
+                &key(),
+                Instant::now(),
+                lost.clone(),
+                policy.with_attempts(0),
+                LOOKUP_TIMEOUT
+            )
+            .await,
+            CancelSettlement::Unresolved
+        );
+        for answer in [lost.clone(), not_live] {
+            assert!(matches!(
+                settle_cancel(&live, &key(), Instant::now(), answer, policy, LOOKUP_TIMEOUT)
+                    .await,
+                CancelSettlement::StillLive(order) if order.key == key()
+            ));
+        }
+
+        let ended = ListingClient {
+            ended: vec![listed("btc_usdt", "stop", Decimal::ONE, cancelled_state())],
+            open: Vec::new(),
+        };
+        assert!(matches!(
+            settle_cancel(&ended, &key(), Instant::now(), lost, policy, LOOKUP_TIMEOUT).await,
+            CancelSettlement::Ended(order) if order.key == key()
+        ));
+    }
 
     #[test]
     fn each_setter_sets_its_field_alone() {
