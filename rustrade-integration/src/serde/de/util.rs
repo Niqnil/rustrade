@@ -101,9 +101,10 @@ fn epoch_ms_as_datetime_utc<E: serde::de::Error>(
 fn parse_decimal_epoch_s(epoch_s: &str) -> Option<(u64, u32)> {
     let (whole, fraction) = epoch_s.split_once('.').unwrap_or((epoch_s, ""));
     let all_digits = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit());
-    if whole.is_empty() || !all_digits(whole) || !all_digits(fraction) {
+    if !all_digits(whole) || !all_digits(fraction) {
         return None;
     }
+    // An empty whole part (".5", "") fails here.
     let secs = whole.parse().ok()?;
     let nanos = fraction
         .bytes()
