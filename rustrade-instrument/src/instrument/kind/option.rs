@@ -150,6 +150,22 @@ mod tests {
     }
 
     #[test]
+    fn the_expiry_is_written_as_whole_milliseconds_since_the_epoch() {
+        let mut contract = contract(OptionSettlement::Physical);
+        contract.expiry = "2026-11-20T21:00:00.123456789Z".parse().unwrap();
+
+        let json = serde_json::to_value(&contract).unwrap();
+        assert_eq!(json["expiry"], serde_json::json!(1_795_208_400_123_i64));
+
+        // Below a millisecond is dropped, so the expiry reads back to the millisecond.
+        let back: OptionContract<String> = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            back.expiry,
+            "2026-11-20T21:00:00.123Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
     fn settlement_round_trips_in_lowercase() {
         for settlement in [OptionSettlement::Physical, OptionSettlement::Cash] {
             let json = serde_json::to_string(&contract(settlement)).unwrap();
