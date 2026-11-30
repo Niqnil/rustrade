@@ -706,11 +706,14 @@ where
     /// deadline before the run is abandoned as a feedback cycle. Defaults to
     /// [`DEFAULT_FEEDBACK_LIMIT`].
     ///
-    /// A cycle paced by a venue's own deadlines is not reported, because each deadline starts the
-    /// budget afresh: a strategy that re-places an order with a short deadline each time one
-    /// expires advances through those deadlines until the next source event, or until the source
-    /// is exhausted. A cycle driven by fills is counted whatever the latency, so one that runs
-    /// ahead of the source is reported even though its simulated time advances.
+    /// A cycle paced by a venue's own deadlines is not reported, because each wake-up starts the
+    /// budget afresh: a strategy that re-places a
+    /// [`GoodTillDate`](rustrade_execution::order::TimeInForce::GoodTillDate) order each time the
+    /// venue expires one advances through those expiries until the next source event, or until the
+    /// source is exhausted. An order's `cancel_after` deadline is different: it is emitted to the
+    /// `Engine` as an account event and counted (see `# An order's cancel_after`). A cycle driven
+    /// by fills is counted whatever the latency, so one that runs ahead of the source is reported
+    /// even though its simulated time advances.
     ///
     /// Raise it for a strategy that legitimately opens more than a few thousand orders against a
     /// single market event, or for a book deep enough that one tick fills that many resting orders
@@ -2976,8 +2979,9 @@ mod tests {
     /// its own fills through a long gap in the data.
     #[tokio::test]
     async fn the_feedback_limit_also_stops_a_cycle_whose_time_advances() {
-        let mut harness = Harness::new(100, vec![market(10, dec!(100)), market(1_000, dec!(100))]);
-        harness.runner = harness.runner.with_feedback_limit(4);
+        // 100 ms is two legs of 50: the opens sent at 10 act at 60 and their fills land at 110.
+        let mut harness = Harness::new(100, vec![market(10, dec!(100)), market(1_000, dec!(100))])
+            .with_feedback_limit(4);
 
         assert_eq!(harness.next().await, Some("snapshot"));
         assert_eq!(harness.next().await, Some("market"));
@@ -2991,14 +2995,14 @@ mod tests {
             vec!["balance", "balance", "trade", "order"],
             "exactly `limit` account events are emitted before the source event at 1000"
         );
-        let Some(&RustradeError::SimFeedbackLoop { time, limit, .. }) = harness.runner.error()
-        else {
-            panic!("expected SimFeedbackLoop, got {:?}", harness.runner.error());
-        };
-        assert_eq!(limit, 4);
-        assert!(
-            time > at(10),
-            "simulated time had advanced past the requests at 10 when the run stopped: {time}"
+        assert_eq!(
+            harness.runner.error(),
+            Some(&RustradeError::SimFeedbackLoop {
+                exchange: EXCHANGE,
+                time: at(110),
+                limit: 4,
+            }),
+            "the run stops at 110, one round trip after the requests at 10, not at their instant"
         );
     }
 
@@ -3657,7 +3661,7 @@ mod tests {
     }
 
     /// A venue woken at its own deadline moves simulated time forward, so what it produces does
-    /// not count towards the zero-delay feedback budget: a quiet stretch of the source with many
+    /// not count towards the feedback budget: a quiet stretch of the source with many
     /// deadlines in it is not a feedback cycle.
     #[tokio::test]
     async fn deadlines_between_source_events_do_not_spend_the_feedback_budget() {

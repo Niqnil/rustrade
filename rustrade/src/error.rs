@@ -106,9 +106,10 @@ pub enum RustradeError {
     /// [`SimRunner::with_feedback_limit`]: crate::execution::sim::SimRunner::with_feedback_limit
     #[error(
         "simulated feedback loop on {exchange} at {time}: {limit} account events were delivered \
-         with no source event or venue deadline in between, so the strategy is trading on its own \
-         fills faster than the source supplies events. Stop generating orders from its own \
-         account events; a venue latency_ms below 2 is a zero round trip, which no limit ends"
+         with no source event or venue deadline in between. Usually the strategy is trading on its \
+         own fills faster than the source supplies events: stop generating orders from its own \
+         account events (a venue latency_ms below 2 is a zero round trip, which no limit ends). \
+         If one tick genuinely filled that many resting orders, raise the limit"
     )]
     SimFeedbackLoop {
         exchange: ExchangeId,
