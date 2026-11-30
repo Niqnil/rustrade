@@ -870,9 +870,10 @@ mod tests {
         );
     }
 
-    /// 02:30 does not exist in New York on 2026-03-08; the cutoff falls when the clock resumes.
+    /// 02:30 does not exist in New York on 2026-03-08; the cutoff is 02:30 read in EST, the offset
+    /// before the gap, so a day after the previous one.
     #[test]
-    fn a_cutoff_in_a_daylight_saving_gap_falls_after_the_gap() {
+    fn a_cutoff_in_a_daylight_saving_gap_moves_forward_by_the_gap() {
         let accrual = DailyAccrual::new(
             NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
             chrono_tz::America::New_York,
@@ -880,10 +881,37 @@ mod tests {
             DayCount::Act360,
         );
 
-        // 03:00 EDT, the first local time after the gap.
+        // 07:30 UTC, shown as 03:30 EDT.
         assert_eq!(
             accrual.next_boundary(utc("2026-03-08T00:00:00Z")),
-            utc("2026-03-08T07:00:00Z")
+            utc("2026-03-08T07:30:00Z")
+        );
+    }
+
+    /// Samoa skipped 2011-12-30 whole, so that day's cutoff is the 31st's: the cutoffs a holder
+    /// passes are the 29th's, one on the 31st, then the 1st's, and nothing is charged twice.
+    #[test]
+    fn a_skipped_day_and_the_next_are_charged_once() {
+        let accrual = DailyAccrual::new(
+            cutoff(16),
+            chrono_tz::Pacific::Apia,
+            AccrualDays::Calendar,
+            DayCount::Act360,
+        );
+
+        let mut boundary = utc("2011-12-29T12:00:00Z");
+        let mut passed = Vec::new();
+        for _ in 0..3 {
+            boundary = accrual.next_boundary(boundary);
+            passed.push(boundary);
+        }
+        assert_eq!(
+            passed,
+            [
+                utc("2011-12-30T02:00:00Z"), // 16:00 -10:00 on the 29th
+                utc("2011-12-31T02:00:00Z"), // 16:00 +14:00 on the 31st
+                utc("2012-01-01T02:00:00Z"),
+            ]
         );
     }
 
