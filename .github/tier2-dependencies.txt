@@ -1391,6 +1391,32 @@ databento  # 2026-09-13 | Direct dep (historical + live market data). Meets the 
 #   socket2 0.6.3 (from 0.5.10), adding no code. The API breaks
 #   (`TsSymbolMap::insert` arguments, header-generic records, `Metadata::layout`) needed no
 #   change in rustrade-data; CI built it with all features.
+#   Re-verified @ 0.65.0 on 2026-11-30 (#1102; databento 0.64.0 -> 0.65.0, dbn + dbn-macros
+#   0.73.0 -> 0.74.0), against the crates.io sources (sha256 of all three match the index), read only.
+#   databento: the whole src/ delta is two import lines in live/client.rs (`ErrorRec`, `SystemRec`,
+#   the new dbn record traits). Still zero `unsafe`, no build.rs, the same 16 direct deps (only the
+#   dbn requirement moves 0.73 -> 0.74), the same hosts and env read.
+#   dbn: per-record traits (`TradeRec`, `InstrumentDefRec`, ...) now hold the field-converting
+#   methods, replacing `compat::*Rec`; DBN v4 symbology intervals, record-group framing records
+#   (src/v4/framing.rs), v4 field offsets and layout merging. `unsafe` 128 -> 133 lines over src/
+#   excluding python/ (same over-counting grep). Of the 7 added lines, 4 are in tests; two are new
+#   `RecordMut` impls for the v4 header with the existing `header()` pattern; one is production code,
+#   `v4::RecordHeader::record_size()` reading a framing record's header as `FramingHeader`
+#   (`#[repr(C)]`, 8 bytes, align 4) through a `&RecordHeader` (`#[repr(C)]` with a u64, so align 8
+#   and 16+ bytes): in bounds and aligned. Its trailer length (u32, from the stream) is added to the
+#   record size; the decoders check it separately (`frame_len()`, a multiple of 8). Soundness fix
+#   CONFIRMED in source: `TryFrom<RecordRef>` for the record enum now uses `try_get()` (has + size
+#   check) instead of `get_unchecked()` for the ten fixed-size records, so `as_enum()` on a record
+#   shorter than its rtype returns an error instead of a reference past its end; short records no
+#   longer panic the decoders. dbn-macros: one generated type renamed (`Symbol` -> `CStr`), no I/O.
+#   No build.rs in either; no env, process, filesystem or network code in the delta. Features
+#   unchanged (`async` + `serde`); pyo3, arrow and parquet still absent from Cargo.lock.
+#   Cargo.lock adds and removes zero packages: the three version + checksum moves, and tempfile's
+#   getrandom edge re-pointed 0.3.4 -> 0.4.2 (both already locked). The API breaks need no change
+#   in rustrade-data: it reads public record fields, `RecordRef::get`, `decode_record`,
+#   `PitSymbolMap` and `DynDecoder`, none of which moved; `is_heartbeat()`'s new text check only
+#   picks databento's log level. The default upgrade policy is still `UpgradeToV3`, so the live and
+#   historical clients still decode version 3 records.
 
 # Net-new lockfile entries NOT attributable to a tier-2 crate above, recorded so the
 # "measured by diffing Cargo.lock" claim in the parquet entry stays true of the whole file:
