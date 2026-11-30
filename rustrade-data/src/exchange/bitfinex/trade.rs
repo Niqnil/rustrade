@@ -5,7 +5,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
-use rustrade_integration::serde::de::{datetime_utc_from_epoch_duration, extract_next};
+use rustrade_integration::serde::de::{timestamp_from_epoch_duration, extract_next};
 use serde::Serialize;
 use smol_str::format_smolstr;
 
@@ -100,7 +100,7 @@ impl<'de> serde::Deserialize<'de> for BitfinexTrade {
 
                 Ok(BitfinexTrade {
                     id,
-                    time: datetime_utc_from_epoch_duration(std::time::Duration::from_millis(
+                    time: timestamp_from_epoch_duration(std::time::Duration::from_millis(
                         time_millis,
                     ))
                     .ok_or_else(|| {

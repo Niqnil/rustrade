@@ -313,12 +313,12 @@ pub struct BinanceFuturesOrderBookL2Update {
     pub subscription_id: SubscriptionId,
     #[serde(
         alias = "E",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
     pub time_exchange: DateTime<Utc>,
     #[serde(
         alias = "T",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
     pub time_engine: DateTime<Utc>,
     #[serde(alias = "U")]

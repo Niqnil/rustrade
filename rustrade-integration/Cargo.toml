@@ -20,7 +20,7 @@ all-features = true
 default = ["collection", "error", "protocol", "serde", "subscription", "socket", "stream", "corporate-action"]
 full = ["collection", "channel", "error", "metric", "protocol", "serde", "subscription", "socket", "stream", "corporate-action"]
 collection = ["dep:indexmap", "dep:fnv", "dep:itertools", "dep:derive_more"]
-# PULL corporate-action sourcing trait + filter. Needs `stream` (chrono + futures), `subscription`
+# PULL corporate-action sourcing trait + filter. Needs `stream` (jiff + futures), `subscription`
 # (smol_str symbol key), `rustrade-instrument` (descriptor), and `derive_more` for the `Constructor`
 # derive on `CorporateActionFilter`. Both are listed explicitly so this module's requirement is
 # self-described and survives a `stream` refactor.
@@ -30,13 +30,13 @@ channel = ["dep:tokio", "dep:tokio-stream", "dep:futures", "dep:derive_more", "d
 # `SubscriptionId`.
 error = ["subscription", "dep:url", "dep:serde_qs", "dep:serde_urlencoded", "dep:thiserror", "dep:serde_json", "dep:prost", "dep:reqwest", "dep:tokio-tungstenite"]
 metric = []
-protocol = ["error", "metric", "serde", "subscription", "dep:futures", "dep:tokio-tungstenite", "dep:reqwest", "dep:hmac", "dep:hex", "dep:base64", "dep:tokio", "dep:chrono", "dep:bytes", "dep:tracing"]
-serde = ["dep:serde_json", "dep:prost", "dep:bytes", "dep:thiserror", "dep:tracing", "dep:chrono"]
+protocol = ["error", "metric", "serde", "subscription", "dep:futures", "dep:tokio-tungstenite", "dep:reqwest", "dep:hmac", "dep:hex", "dep:base64", "dep:tokio", "dep:jiff", "dep:bytes", "dep:tracing"]
+serde = ["dep:serde_json", "dep:prost", "dep:bytes", "dep:thiserror", "dep:tracing", "dep:jiff"]
 subscription = ["dep:smol_str"]
 socket = ["dep:tokio", "dep:pin-project", "dep:futures"]
 # `stream::ExchangeStream` parses protocol messages, so it requires both `stream` and `protocol`.
 # The rest of the module (extensions, merge, data) needs only `stream`.
-stream = ["dep:tokio-stream", "dep:pin-project", "dep:futures", "dep:chrono"]
+stream = ["dep:tokio-stream", "dep:pin-project", "dep:futures", "dep:jiff"]
 
 [dev-dependencies]
 tokio-test = { workspace = true }
@@ -93,7 +93,7 @@ hex = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 
 # Misc
-chrono = { workspace = true, optional = true, features = ["serde"] }
+jiff = { workspace = true, optional = true }
 itertools = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 derive_more = { workspace = true, optional = true, features = ["display", "constructor"] }

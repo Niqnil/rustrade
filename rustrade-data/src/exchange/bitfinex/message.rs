@@ -135,7 +135,7 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use rustrade_instrument::Side;
-    use rustrade_integration::{error::SocketError, serde::de::datetime_utc_from_epoch_duration};
+    use rustrade_integration::{error::SocketError, serde::de::timestamp_from_epoch_duration};
     use std::time::Duration;
 
     #[test]
@@ -170,7 +170,7 @@ mod tests {
                     channel_id: 420191,
                     payload: BitfinexPayload::Trade(BitfinexTrade {
                         id: 1225484398,
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1665452200022,
                         ))
                         .unwrap(),
@@ -187,7 +187,7 @@ mod tests {
                     channel_id: 420191,
                     payload: BitfinexPayload::Trade(BitfinexTrade {
                         id: 1225484398,
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1665452200022,
                         ))
                         .unwrap(),

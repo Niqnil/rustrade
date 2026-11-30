@@ -63,7 +63,7 @@ use smol_str::SmolStr;
 pub struct BinanceKlineData {
     #[serde(
         alias = "t",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
     pub open_time: DateTime<Utc>,
     #[serde(alias = "i")]

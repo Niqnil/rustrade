@@ -30,7 +30,7 @@ pub type BybitTrade = BybitPayload<Vec<BybitTradeInner>>;
 pub struct BybitTradeInner {
     #[serde(
         alias = "T",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
     pub time: DateTime<Utc>,
 
@@ -94,7 +94,7 @@ mod tests {
         use super::*;
         use rust_decimal_macros::dec;
         use rustrade_integration::{
-            error::SocketError, serde::de::datetime_utc_from_epoch_duration,
+            error::SocketError, serde::de::timestamp_from_epoch_duration,
             subscription::SubscriptionId,
         };
         use smol_str::ToSmolStr;
@@ -123,7 +123,7 @@ mod tests {
                         }
                     "#,
                     expected: Ok(BybitTradeInner {
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1672304486865,
                         ))
                         .unwrap(),
@@ -149,7 +149,7 @@ mod tests {
                         }
                     "#,
                     expected: Ok(BybitTradeInner {
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1672304486865,
                         ))
                         .unwrap(),
@@ -242,13 +242,13 @@ mod tests {
                     expected: Ok(BybitTrade {
                         subscription_id: SubscriptionId("publicTrade|BTCUSDT".to_smolstr()),
                         kind: BybitPayloadKind::Snapshot,
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1672304486868,
                         ))
                         .unwrap(),
                         data: vec![
                             BybitTradeInner {
-                                time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                                time: timestamp_from_epoch_duration(Duration::from_millis(
                                     1672304486865,
                                 ))
                                 .unwrap(),
@@ -259,7 +259,7 @@ mod tests {
                                 id: "20f43950-d8dd-5b31-9112-a178eb6023af".to_string(),
                             },
                             BybitTradeInner {
-                                time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                                time: timestamp_from_epoch_duration(Duration::from_millis(
                                     1672304486865,
                                 ))
                                 .unwrap(),

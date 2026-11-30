@@ -62,7 +62,7 @@ pub struct BinanceTrade {
     pub subscription_id: SubscriptionId,
     #[serde(
         alias = "T",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
     pub time: DateTime<Utc>,
     #[serde(alias = "t")]
@@ -145,7 +145,7 @@ mod tests {
         use super::*;
         use rust_decimal_macros::dec;
         use rustrade_integration::{
-            error::SocketError, serde::de::datetime_utc_from_epoch_duration,
+            error::SocketError, serde::de::timestamp_from_epoch_duration,
         };
         use serde::de::Error;
 
@@ -168,7 +168,7 @@ mod tests {
                     "#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1749354825200,
                         ))
                         .unwrap(),
@@ -200,7 +200,7 @@ mod tests {
                     "#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1749354825200,
                         ))
                         .unwrap(),
@@ -220,7 +220,7 @@ mod tests {
                     "#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1749354825200,
                         ))
                         .unwrap(),
@@ -238,7 +238,7 @@ mod tests {
                     }"#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
+                        time: timestamp_from_epoch_duration(Duration::from_millis(
                             1749354825200,
                         ))
                         .unwrap(),

@@ -94,7 +94,7 @@ pub struct OkxTrade {
     pub side: Side,
     #[serde(
         rename = "ts",
-        deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_timestamp"
     )]
     pub time: DateTime<Utc>,
 }
@@ -151,7 +151,7 @@ mod tests {
         use super::*;
         use rust_decimal_macros::dec;
         use rustrade_integration::{
-            error::SocketError, serde::de::datetime_utc_from_epoch_duration,
+            error::SocketError, serde::de::timestamp_from_epoch_duration,
         };
         use std::time::Duration;
 
@@ -184,7 +184,7 @@ mod tests {
                     price: dec!(42219.9),
                     amount: dec!(0.12060306),
                     side: Side::Buy,
-                    time: datetime_utc_from_epoch_duration(Duration::from_millis(1630048897897))
+                    time: timestamp_from_epoch_duration(Duration::from_millis(1630048897897))
                         .unwrap(),
                 }],
             });

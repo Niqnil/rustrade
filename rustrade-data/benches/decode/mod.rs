@@ -36,7 +36,7 @@ fn benchmark_decode() {
 /// A timestamp read as an integer number of milliseconds (Binance, Bybit).
 #[derive(Deserialize)]
 struct EpochMs(
-    #[serde(deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc")]
+    #[serde(deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp")]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
 );
@@ -45,7 +45,7 @@ struct EpochMs(
 #[derive(Deserialize)]
 struct StrEpochMs(
     #[serde(
-        deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_timestamp"
     )]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
@@ -55,7 +55,7 @@ struct StrEpochMs(
 #[derive(Deserialize)]
 struct StrDecimalEpochMs(
     #[serde(
-        deserialize_with = "rustrade_integration::serde::de::de_str_f64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_str_f64_epoch_ms_as_timestamp"
     )]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,
@@ -66,7 +66,7 @@ struct StrDecimalEpochMs(
 #[derive(Deserialize)]
 struct StrDecimalEpochS(
     #[serde(
-        deserialize_with = "rustrade_integration::serde::de::de_str_decimal_epoch_s_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_str_decimal_epoch_s_as_timestamp"
     )]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
     DateTime<Utc>,

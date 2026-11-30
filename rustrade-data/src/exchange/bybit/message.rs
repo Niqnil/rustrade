@@ -40,7 +40,7 @@ pub struct BybitPayload<T> {
 
     #[serde(
         alias = "ts",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
     pub time: DateTime<Utc>,
 

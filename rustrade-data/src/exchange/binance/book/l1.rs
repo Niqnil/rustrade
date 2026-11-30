@@ -67,7 +67,7 @@ pub struct BinanceOrderBookL1 {
     /// in permanently, which is worth knowing before replaying one against venue-stamped data.
     #[serde(
         alias = "T",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc",
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp",
         default = "Utc::now"
     )]
     pub time: DateTime<Utc>,

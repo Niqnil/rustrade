@@ -1,13 +1,13 @@
-/// Determine the `DateTime<Utc>` from the provided `Duration` since the epoch.
+/// The [`Timestamp`](jiff::Timestamp) `duration` after the Unix epoch.
 ///
-/// Returns `None` when the instant is past the latest one `DateTime<Utc>` can hold.
-pub fn datetime_utc_from_epoch_duration(
-    duration: std::time::Duration,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::from_timestamp(
+/// Returns `None` when the instant is past the latest one a `Timestamp` can hold (the end of the
+/// year 9999).
+pub fn timestamp_from_epoch_duration(duration: std::time::Duration) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::new(
         i64::try_from(duration.as_secs()).ok()?,
-        duration.subsec_nanos(),
+        i32::try_from(duration.subsec_nanos()).ok()?,
     )
+    .ok()
 }
 
 /// Deserialise a `String` as the desired type.
@@ -21,41 +21,41 @@ where
     data.parse::<T>().map_err(serde::de::Error::custom)
 }
 
-/// Deserialise a `u64` milliseconds value as `DateTime<Utc>`.
+/// Deserialise a `u64` milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
-/// A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
-pub fn de_u64_epoch_ms_as_datetime_utc<'de, D>(
+/// A value past the latest instant a `Timestamp` can hold is refused with an error.
+pub fn de_u64_epoch_ms_as_timestamp<'de, D>(
     deserializer: D,
-) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+) -> Result<jiff::Timestamp, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
-    serde::de::Deserialize::deserialize(deserializer).and_then(epoch_ms_as_datetime_utc)
+    serde::de::Deserialize::deserialize(deserializer).and_then(epoch_ms_as_timestamp)
 }
 
-/// Deserialise a &str "u64" milliseconds value as `DateTime<Utc>`.
+/// Deserialise a &str "u64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
-/// A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
-pub fn de_str_u64_epoch_ms_as_datetime_utc<'de, D>(
+/// A value past the latest instant a `Timestamp` can hold is refused with an error.
+pub fn de_str_u64_epoch_ms_as_timestamp<'de, D>(
     deserializer: D,
-) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+) -> Result<jiff::Timestamp, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
-    de_str(deserializer).and_then(epoch_ms_as_datetime_utc)
+    de_str(deserializer).and_then(epoch_ms_as_timestamp)
 }
 
-/// Deserialise a &str "f64" milliseconds value as `DateTime<Utc>`.
+/// Deserialise a &str "f64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
 /// The fraction of a millisecond is dropped. A negative, non-finite or out-of-range value is
 /// refused with an error.
 // cast_sign_loss: guard below ensures epoch_ms >= 0.0
 // cast_possible_truncation: f64 as u64 saturates per Rust 1.45+, and a saturated value is past the
-// range of DateTime<Utc>, so it is refused below; sub-ms precision discarded intentionally
+// range of a Timestamp, so it is refused below; sub-ms precision discarded intentionally
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn de_str_f64_epoch_ms_as_datetime_utc<'de, D>(
+pub fn de_str_f64_epoch_ms_as_timestamp<'de, D>(
     deserializer: D,
-) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+) -> Result<jiff::Timestamp, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
@@ -65,34 +65,34 @@ where
                 "invalid epoch_ms: {epoch_ms}"
             )));
         }
-        epoch_ms_as_datetime_utc(epoch_ms as u64)
+        epoch_ms_as_timestamp(epoch_ms as u64)
     })
 }
 
-/// Deserialise a &str decimal seconds value, such as `"1661978265.280067"`, as `DateTime<Utc>`.
+/// Deserialise a &str decimal seconds value, such as `"1661978265.280067"`, as a [`Timestamp`](jiff::Timestamp).
 ///
 /// The string must be ASCII digits with an optional fractional part (`"1661978265"`,
 /// `"1661978265.5"`); a sign, an exponent or surrounding whitespace is refused. The decimal is
 /// read exactly, so every fractional digit down to the nanosecond is kept; digits past the ninth
-/// are dropped. A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
-pub fn de_str_decimal_epoch_s_as_datetime_utc<'de, D>(
+/// are dropped. A value past the latest instant a `Timestamp` can hold is refused with an error.
+pub fn de_str_decimal_epoch_s_as_timestamp<'de, D>(
     deserializer: D,
-) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+) -> Result<jiff::Timestamp, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
     let epoch_s: &str = serde::de::Deserialize::deserialize(deserializer)?;
     let (secs, nanos) = parse_decimal_epoch_s(epoch_s)
         .ok_or_else(|| serde::de::Error::custom(format!("invalid epoch_s: {epoch_s:?}")))?;
-    datetime_utc_from_epoch_duration(std::time::Duration::new(secs, nanos))
+    timestamp_from_epoch_duration(std::time::Duration::new(secs, nanos))
         .ok_or_else(|| serde::de::Error::custom(format!("epoch_s out of range: {epoch_s}")))
 }
 
-/// The instant `epoch_ms` milliseconds after the epoch, or an error past `DateTime<Utc>`'s range.
-fn epoch_ms_as_datetime_utc<E: serde::de::Error>(
+/// The instant `epoch_ms` milliseconds after the epoch, or an error past a `Timestamp`'s range.
+fn epoch_ms_as_timestamp<E: serde::de::Error>(
     epoch_ms: u64,
-) -> Result<chrono::DateTime<chrono::Utc>, E> {
-    datetime_utc_from_epoch_duration(std::time::Duration::from_millis(epoch_ms))
+) -> Result<jiff::Timestamp, E> {
+    timestamp_from_epoch_duration(std::time::Duration::from_millis(epoch_ms))
         .ok_or_else(|| E::custom(format!("epoch_ms out of range: {epoch_ms}")))
 }
 
@@ -138,22 +138,22 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
 
     // One wrapper per deserialiser, used through `deserialize_with` as the venue types do.
     #[derive(serde::Deserialize)]
-    struct U64Ms(#[serde(deserialize_with = "de_u64_epoch_ms_as_datetime_utc")] DateTime<Utc>);
+    struct U64Ms(#[serde(deserialize_with = "de_u64_epoch_ms_as_timestamp")] Timestamp);
     #[derive(serde::Deserialize)]
     struct StrU64Ms(
-        #[serde(deserialize_with = "de_str_u64_epoch_ms_as_datetime_utc")] DateTime<Utc>,
+        #[serde(deserialize_with = "de_str_u64_epoch_ms_as_timestamp")] Timestamp,
     );
     #[derive(serde::Deserialize)]
     struct StrF64Ms(
-        #[serde(deserialize_with = "de_str_f64_epoch_ms_as_datetime_utc")] DateTime<Utc>,
+        #[serde(deserialize_with = "de_str_f64_epoch_ms_as_timestamp")] Timestamp,
     );
     #[derive(serde::Deserialize)]
     struct StrDecimalS(
-        #[serde(deserialize_with = "de_str_decimal_epoch_s_as_datetime_utc")] DateTime<Utc>,
+        #[serde(deserialize_with = "de_str_decimal_epoch_s_as_timestamp")] Timestamp,
     );
 
     macro_rules! read {
@@ -162,34 +162,34 @@ mod tests {
         };
     }
 
-    fn at(rfc_3339: &str) -> DateTime<Utc> {
+    fn at(rfc_3339: &str) -> Timestamp {
         rfc_3339.parse().unwrap()
     }
 
     #[test]
     fn a_duration_since_the_epoch_is_that_instant_in_utc() {
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::new(1_661_978_265, 280_067_001))
+            timestamp_from_epoch_duration(std::time::Duration::new(1_661_978_265, 280_067_001))
                 .unwrap(),
             at("2022-08-31T20:37:45.280067001Z")
         );
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::ZERO).unwrap(),
-            DateTime::UNIX_EPOCH
+            timestamp_from_epoch_duration(std::time::Duration::ZERO).unwrap(),
+            Timestamp::UNIX_EPOCH
         );
-        // Past the latest instant a `DateTime<Utc>` can hold: `None`, not a panic.
-        let last = DateTime::<Utc>::MAX_UTC;
-        let last_s = u64::try_from(last.timestamp()).unwrap();
+        // Past the latest instant a `Timestamp` can hold: `None`, not a panic.
+        let last = Timestamp::MAX;
+        let last_s = u64::try_from(last.as_second()).unwrap();
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::new(last_s, 999_999_999)),
+            timestamp_from_epoch_duration(std::time::Duration::new(last_s, 999_999_999)),
             Some(last)
         );
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::new(last_s + 1, 0)),
+            timestamp_from_epoch_duration(std::time::Duration::new(last_s + 1, 0)),
             None
         );
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::MAX),
+            timestamp_from_epoch_duration(std::time::Duration::MAX),
             None
         );
     }
@@ -277,10 +277,11 @@ mod tests {
     }
 
     #[test]
-    fn an_instant_past_the_latest_datetime_is_refused_rather_than_a_panic() {
-        let last = DateTime::<Utc>::MAX_UTC;
-        let last_ms = last.timestamp_millis();
-        let last_ms_time = DateTime::from_timestamp_millis(last_ms).unwrap();
+    fn an_instant_past_the_latest_timestamp_is_refused_rather_than_a_panic() {
+        let last = Timestamp::MAX;
+        let last_ms = last.as_millisecond();
+        // `Timestamp::MAX` ends in .999999999, so its millisecond starts at .999.
+        let last_ms_time = Timestamp::new(last.as_second(), 999_000_000).unwrap();
         let past_ms = last_ms + 1;
 
         assert_eq!(read!(U64Ms, &last_ms.to_string()).unwrap(), last_ms_time);
@@ -305,7 +306,7 @@ mod tests {
             );
         }
 
-        let last_s = last.timestamp();
+        let last_s = last.as_second();
         assert_eq!(
             read!(StrDecimalS, &format!(r#""{last_s}.999999999""#)).unwrap(),
             last
