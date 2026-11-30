@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A local time inside a daylight-saving gap now moves forward by the gap's length**
+  (`rustrade-instrument`, `rustrade-execution`; **behaviour change**). `calendar::instant_at_local`,
+  which places `DailyClose` closes, `DailyAccrual` cutoffs and `ExpiryAnchor::AtLocalTime` expiries,
+  reads a local time that never happens with the UTC offset in force before the gap, the rule
+  calendars commonly use for a single time. 02:30 on a day New York goes from 02:00 EST to 03:00 EDT
+  is now 03:30 EDT, where it was 03:00 EDT, the first local time after the gap. A time at the very
+  start of a gap (a skipped midnight) and every time outside a gap are placed as before, and a time
+  that happens twice is still taken the first time. A 16:00 New York close never falls in a gap;
+  only a configured time inside one moves. On a day a zone skips whole (Samoa, 2011-12-30), that
+  day's time lands on the next day's, and each caller passes that instant once.
 - **`binance-sdk` 78.1.0 → 78.3.0** (`rustrade-execution`, `binance` feature, #1100). The SDK adds a
   stock options module and a portfolio-margin endpoint, behind features the clients don't enable.
   Its spot, margin and common modules are unchanged, so the requests the clients send are too.

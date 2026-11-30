@@ -4,7 +4,10 @@
 //! both from a fixed rule: one close time in a time zone, every weekday, except the market
 //! holidays and early closes listed in its [`SessionDates`].
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Offset, TimeDelta, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone, Utc,
+    Weekday,
+};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeSet, fmt::Debug};
 use thiserror::Error;
@@ -498,24 +501,51 @@ fn is_weekend(date: NaiveDate) -> bool {
 
 /// The instant at local `time` on local `date` in `zone`.
 ///
-/// A local time that falls in a gap (a daylight-saving change, or a zone skipping a day) does
-/// not exist, so it is taken at the first local time after the gap, to the minute. One that falls
-/// in an overlap exists twice, so it is taken the first time. `None` only if the instant is out
-/// of range.
+/// Most local times name exactly one instant. Around a change of UTC offset, some name two or
+/// none, and those are resolved by the rule calendars commonly use for a single time:
+/// - **Overlap** (clocks go back, so the local time happens twice): the earlier instant.
+/// - **Gap** (clocks go forward, or a zone skips a whole day, so the local time never happens):
+///   the local time read with the offset in force *before* the gap. The result lands after the
+///   gap, moved forward by the gap's length: 02:30 on a day New York goes from 02:00 EST to
+///   03:00 EDT is 03:30 EDT.
+///
+/// So a daily time keeps its distance from the instants on either side, and a time at the very
+/// start of a gap (a skipped midnight) becomes the first instant after it. The mapping is neither
+/// one to one nor in order across a gap: 02:30 and 03:30 that day name the same instant, and
+/// 02:59 comes out after 03:00. A gap that runs past local midnight moves the time onto the next
+/// local date, and when a zone skips a whole day two dates map to the same instant: Samoa skipped
+/// 2011-12-30, so 16:00 that day is 16:00 on the 31st. A caller that steps through dates and asks
+/// for the next instant strictly after the last one sees it once.
+///
+/// `None` only if the instant is out of range.
 pub fn instant_at_local<Z: TimeZone>(
     zone: &Z,
     date: NaiveDate,
     time: NaiveTime,
 ) -> Option<DateTime<Utc>> {
     let local = date.and_time(time);
+    match zone.from_local_datetime(&local).earliest() {
+        Some(instant) => Some(instant.with_timezone(&Utc)),
+        None => instant_in_gap(zone, local),
+    }
+}
 
+/// The instant of `local`, which falls in a gap in `zone`, read with the offset in force before
+/// the gap.
+fn instant_in_gap<Z: TimeZone>(zone: &Z, local: NaiveDateTime) -> Option<DateTime<Utc>> {
     // A gap is at most a day wide (a daylight-saving change is an hour or so; a zone that moved
-    // across the date line skipped a whole day); step past it a minute at a time.
-    (0..=24 * 60).find_map(|minutes| {
+    // across the date line skipped a whole day). Find where the clock resumes, to the minute.
+    let resumed = (1..=24 * 60).find_map(|minutes| {
         zone.from_local_datetime(&local.checked_add_signed(TimeDelta::minutes(minutes))?)
             .earliest()
-            .map(|instant| instant.with_timezone(&Utc))
-    })
+    })?;
+    // `resumed` is at the change of offset or less than a minute after it, so a minute before it
+    // the old offset still held.
+    let before = resumed
+        .naive_utc()
+        .checked_sub_signed(TimeDelta::minutes(1))?;
+    let offset = zone.offset_from_utc_datetime(&before).fix();
+    local.checked_sub_offset(offset).map(|utc| utc.and_utc())
 }
 
 #[cfg(test)]
@@ -618,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn a_close_in_a_gap_is_taken_after_it_and_one_in_an_overlap_the_first_time() {
+    fn a_close_in_a_gap_moves_forward_by_the_gap_and_one_in_an_overlap_is_the_first() {
         // London springs forward on Sunday 2027-03-28 at 01:00 GMT to 02:00 BST, so 01:30 does
         // not exist that day; it falls back on Sunday 2026-10-25 at 02:00 BST to 01:00 GMT, so
         // 01:30 happens twice. A weekday rule never lands on those Sundays, so the helper is
@@ -626,8 +656,13 @@ mod tests {
         let gap = NaiveDate::from_ymd_opt(2027, 3, 28).unwrap();
         assert_eq!(
             instant_at_local(&London, gap, at(1, 30)),
+            Some(utc(2027, 3, 28, 1, 30, 0)),
+            "01:30 read in GMT, the offset before the gap: 02:30 BST"
+        );
+        assert_eq!(
+            instant_at_local(&London, gap, at(1, 0)),
             Some(utc(2027, 3, 28, 1, 0, 0)),
-            "02:00 BST, the first local time after the gap"
+            "the gap's first minute is the first instant after it: 02:00 BST"
         );
         let overlap = NaiveDate::from_ymd_opt(2026, 10, 25).unwrap();
         assert_eq!(
@@ -648,6 +683,148 @@ mod tests {
             instant_at_local(&chrono_tz::Pacific::Apia, skipped, at(0, 0)),
             Some(utc(2011, 12, 30, 10, 0, 0)),
             "a gap a whole day wide is still stepped past"
+        );
+    }
+
+    /// Every local time of a spring-forward day, a second apart around the gap: one in the gap
+    /// lands an hour later on the clock, so on the same instant as the time an hour after it,
+    /// and every other is placed exactly.
+    #[test]
+    fn every_local_time_on_a_spring_forward_day_is_placed_by_the_rule() {
+        for (zone, date, gap_start) in [
+            (
+                New_York,
+                NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+                at(2, 0),
+            ),
+            (
+                London,
+                NaiveDate::from_ymd_opt(2027, 3, 28).unwrap(),
+                at(1, 0),
+            ),
+        ] {
+            let gap_end = gap_start + TimeDelta::hours(1);
+            let mut time = gap_start - TimeDelta::minutes(5);
+            while time < gap_end + TimeDelta::minutes(5) {
+                let instant = instant_at_local(&zone, date, time).unwrap();
+                let shown = instant.with_timezone(&zone).naive_local();
+                let expected = if (gap_start..gap_end).contains(&time) {
+                    date.and_time(time) + TimeDelta::hours(1)
+                } else {
+                    date.and_time(time)
+                };
+                assert_eq!(shown, expected, "{zone} {date} {time}");
+                if (gap_start..gap_end).contains(&time) {
+                    assert_eq!(
+                        Some(instant),
+                        instant_at_local(&zone, date, time + TimeDelta::hours(1)),
+                        "{zone} {date} {time}"
+                    );
+                }
+                time += TimeDelta::seconds(1);
+            }
+        }
+    }
+
+    /// Every local time of a fall-back day, a second apart around the overlap: one in the
+    /// overlap is taken the first time, in the offset before the change, and every other is
+    /// placed exactly.
+    #[test]
+    fn every_local_time_on_a_fall_back_day_is_placed_by_the_rule() {
+        for (zone, date, overlap_start) in [
+            (
+                New_York,
+                NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                at(1, 0),
+            ),
+            (
+                London,
+                NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
+                at(1, 0),
+            ),
+        ] {
+            let overlap_end = overlap_start + TimeDelta::hours(1);
+            let mut time = overlap_start - TimeDelta::minutes(5);
+            while time < overlap_end + TimeDelta::minutes(5) {
+                let instant = instant_at_local(&zone, date, time).unwrap();
+                let local = instant.with_timezone(&zone);
+                assert_eq!(
+                    local.naive_local(),
+                    date.and_time(time),
+                    "{zone} {date} {time}"
+                );
+                if (overlap_start..overlap_end).contains(&time) {
+                    // The second occurrence is an hour later, so the first is the earlier one.
+                    let second = instant + TimeDelta::hours(1);
+                    assert_eq!(
+                        second.with_timezone(&zone).naive_local(),
+                        date.and_time(time),
+                        "{zone} {date} {time}"
+                    );
+                }
+                time += TimeDelta::seconds(1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_with_seconds_in_a_gap_keeps_them() {
+        // 02:59:59.5 EST on 2026-03-08 is 07:59:59.5 UTC, 03:59:59.5 EDT.
+        let date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let time = NaiveTime::from_hms_milli_opt(2, 59, 59, 500).unwrap();
+        assert_eq!(
+            instant_at_local(&New_York, date, time),
+            Some(utc(2026, 3, 8, 7, 59, 59) + TimeDelta::milliseconds(500))
+        );
+    }
+
+    /// Samoa skipped Friday 2011-12-30, so that day's 16:00 is 16:00 on Saturday the 31st. The
+    /// weekday close of the skipped Friday still happens once, at that instant, between
+    /// Thursday's and Monday's.
+    #[test]
+    fn a_skipped_weekday_closes_once_after_the_skip() {
+        let apia = chrono_tz::Pacific::Apia;
+        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).unwrap();
+        let saturday = NaiveDate::from_ymd_opt(2011, 12, 31).unwrap();
+        assert_eq!(
+            instant_at_local(&apia, skipped, at(16, 0)),
+            instant_at_local(&apia, saturday, at(16, 0))
+        );
+
+        let close = DailyClose::new(at(16, 0), apia);
+        let thursday = utc(2011, 12, 30, 2, 0, 0); // 16:00 -10:00 on the 29th
+        let friday = utc(2011, 12, 31, 2, 0, 0); // 16:00 +14:00 on the 31st
+        let monday = utc(2012, 1, 2, 2, 0, 0);
+        assert_eq!(
+            close.next_close_after(thursday - TimeDelta::hours(1)),
+            Ok(thursday)
+        );
+        assert_eq!(close.next_close_after(thursday), Ok(friday));
+        assert_eq!(close.next_close_after(friday), Ok(monday));
+    }
+
+    /// A London close at 16:30 is 15:30 UTC in summer and 16:30 UTC in winter, moving on the UK's
+    /// dates (the last Sundays of March and October), not the US's.
+    #[test]
+    fn a_london_close_moves_with_the_uk_clock_change() {
+        let close = DailyClose::new(at(16, 30), London);
+        // Friday 2026-10-23 (BST), then Monday 2026-10-26 (GMT, after Sunday's change).
+        assert_eq!(
+            close.next_close_after(utc(2026, 10, 23, 12, 0, 0)),
+            Ok(utc(2026, 10, 23, 15, 30, 0))
+        );
+        assert_eq!(
+            close.next_close_after(utc(2026, 10, 23, 15, 30, 0)),
+            Ok(utc(2026, 10, 26, 16, 30, 0))
+        );
+        // Friday 2027-03-26 (GMT), then Monday 2027-03-29 (BST).
+        assert_eq!(
+            close.next_close_after(utc(2027, 3, 26, 12, 0, 0)),
+            Ok(utc(2027, 3, 26, 16, 30, 0))
+        );
+        assert_eq!(
+            close.next_close_after(utc(2027, 3, 26, 16, 30, 0)),
+            Ok(utc(2027, 3, 29, 15, 30, 0))
         );
     }
 
