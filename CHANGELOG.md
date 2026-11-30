@@ -53,14 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the order's end, fills included, retires it; the venue still listing it live past the grace
   period refuses the cancel (`CancelRefused(NotApplied)`) and puts it back to `Open`; lookups that
   run out leave it in flight for the in-flight deadline to flag (`InFlightOverdue`). A caller that
-  re-cancelled on seeing `Open` should watch `InFlightOverdue` instead. A cancel answered with how
-  the order ended (`OrderAlreadyCancelled`, `OrderAlreadyFullyFilled`, `OrderAlreadyExpired`) now
-  retires the order instead of restoring it; its fills still arrive as trades and are booked to its
-  position. A definite refusal still restores `Open`. A `CancelThenOpen` group, and a native
-  cancel-replace, wait for the settlement of a cancel left unknown before deciding their opens,
-  and a cancel the lookup finds cancelled counts as made, so `InFlightDeadlines::deadline_for` now
-  counts the lookups twice, as it counts `request_timeout`. The simulated venue always says how an
-  order ended, so backtests never start such a lookup.
+  re-cancelled on seeing `Open` should watch `InFlightOverdue` instead: a second cancel of an order
+  in flight is ignored, and an order left in flight stays `CancelInFlight` until the account stream
+  reports how it ended (a live listing only refreshes it). With lookups off
+  (`UnknownOutcomeLookup::with_attempts(0)`) every such cancel stays in flight that way. A cancel
+  answered with how the order ended (`OrderAlreadyCancelled`, `OrderAlreadyFullyFilled`,
+  `OrderAlreadyExpired`) now retires the order instead of restoring it; its fills still arrive as
+  trades and are booked to its position. A definite refusal still restores `Open`. A
+  `CancelThenOpen` group waits for the settlement of a cancel left unknown before deciding its
+  opens, and a cancel the lookup finds cancelled counts as made. A native cancel-replace looks its
+  cancel up too, while its open is answered by the venue's own answer, since the venue placed or
+  dropped it with the cancel. `InFlightDeadlines::deadline_for` now counts the lookups twice, as it
+  counts `request_timeout`, to cover a group's open waiting on its cancel's lookups; for every
+  other request the deadline is that much looser than it needs to be. The simulated venue always
+  says how an order ended, so backtests never start such a lookup.
 - **Binance `-2011` and `-2013`, and Hyperliquid's "Order was never placed, already canceled, or
   filled.", map to `ApiError::OrderNotLive`** (`rustrade-execution`, `binance` and `hyperliquid`
   features; **breaking**). Binance mapped them to `OrderAlreadyCancelled`, though the order may have

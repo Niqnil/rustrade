@@ -364,6 +364,10 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// [`settle_cancel`](crate::client::unknown_outcome::settle_cancel)) before treating it as
     /// cancelled. The `String` carries the venue's message.
     ///
+    /// A venue may answer another request on an existing order the same way (Binance does, for an
+    /// amend or the cancel leg of a cancel-replace). There it means the request was not applied
+    /// because the order is not live, and how it ended is equally unknown.
+    ///
     /// Not transient — do not retry the cancel.
     #[error("order not live at the venue: {0}")]
     OrderNotLive(String),

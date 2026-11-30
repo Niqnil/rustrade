@@ -85,7 +85,11 @@ impl InFlightDeadlines {
     /// Twice, because an open of a
     /// [`CancelThenOpen`](rustrade_execution::order::request::CancelThenOpen) group waits for its
     /// cancels to be settled before it is sent, up to one `request_timeout` and the lookups of a
-    /// cancel left unknown, and then for its own answer and lookups.
+    /// cancel left unknown, and then for its own answer and lookups. The deadline is one value per
+    /// exchange, so it covers that longest case: every other request (an open sent alone, an amend,
+    /// a cancel) is flagged one `request_timeout` and one run of lookups later than its own bound.
+    /// Set a tighter deadline with [`Self::with`] if that matters more than flagging a group's open
+    /// too early.
     pub fn deadline_for(
         request_timeout: Duration,
         unknown_outcome: &UnknownOutcomeLookup,

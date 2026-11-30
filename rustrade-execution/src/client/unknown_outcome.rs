@@ -231,6 +231,7 @@ where
                     instrument = %key.instrument,
                     cid = %key.cid,
                     request,
+                    attempt,
                     ?error,
                     "could not look up an order whose request's outcome is unknown"
                 );

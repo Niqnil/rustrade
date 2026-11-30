@@ -5049,6 +5049,39 @@ mod tests {
             assert_eq!(tracked_order(&orders).state, ActiveOrderState::Open(open));
         }
 
+        /// A cancel sent before its open was answered: the settlement's live listing records the
+        /// order first, so the `NotApplied` that follows restores it rather than dropping it.
+        #[test]
+        fn a_cancel_settled_not_applied_restores_an_order_whose_open_was_never_answered() {
+            let mut orders = tracked(
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT)),
+                dec!(1),
+            );
+            orders.update_from_cancel_response(&response_cancel_with(
+                cid(),
+                OrderError::Connectivity(ConnectivityError::Timeout),
+            ));
+
+            let open = open_at(0, dec!(0));
+            apply(
+                &mut orders,
+                &report(open.clone(), dec!(1), dec!(1), ReportedTerms::NONE),
+            );
+            assert_eq!(
+                tracked_order(&orders).state,
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open.clone()),
+                    TIME_SENT
+                ))
+            );
+
+            orders.update_from_cancel_response(&response_cancel_with(
+                cid(),
+                OrderError::CancelRefused(CancelRefusal::NotApplied),
+            ));
+            assert_eq!(tracked_order(&orders).state, ActiveOrderState::Open(open));
+        }
+
         /// While an amend is in flight nothing is adopted: a report of the order before or after
         /// the amend is expected, and one of neither is reported. The order is retired only once
         /// nothing is left of the greater of the two quantities.

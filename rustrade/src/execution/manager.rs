@@ -175,22 +175,31 @@ impl Debug for Clock {
 /// Processes indexed Engine [`ExecutionRequest`]s by:
 /// - Transforming the requests to use the associated exchange's asset and instrument names.
 /// - Issues the request via it's associated exchange [`ExecutionClient`],
-/// - Answers every request exactly once, keyed by the request: with the client's response, or with
-///   a timeout once `request_timeout` elapses. Only [`ExecutionRequest::Shutdown`] abandons
-///   requests in flight.
+/// - Answers every request, keyed by the request: with the client's response, or with a timeout
+///   once `request_timeout` elapses. A request whose answer leaves its outcome unknown is answered
+///   again once a lookup settles it (below). Only [`ExecutionRequest::Shutdown`] abandons requests
+///   in flight.
 /// - Sequences each [`ExecutionRequest::CancelThenOpen`] group: sends its cancels, holds its opens
-///   until every cancel has been answered, then sends them, or answers each as dropped when a
-///   cancel failed and the group says so. A group of one cancel and one open goes instead as one
-///   venue request when the client offers one for it ([`ExecutionClient::cancel_replace`]), and
-///   each leg is answered from it. Every other request is sent as it arrives, concurrently.
-/// - Settles an open whose answer leaves its outcome unknown (a timeout, or a connectivity error:
-///   see [`OrderError::is_outcome_unknown`]) by looking the order up at the venue with
-///   [`OrderStatusClient::fetch_order_status`], as its
-///   [`UnknownOutcomeLookup`] says, and forwards
-///   what it finds as one more order snapshot under the request's key: the order live, how it
-///   ended, or [`NotPlacedReason::UnknownToVenue`]. Lookups that run out forward nothing more.
+///   until every cancel is settled (answered, or, when its answer leaves its outcome unknown,
+///   looked up), then sends them, or answers each as dropped when a cancel failed and the group
+///   says so. A group of one cancel and one open goes instead as one venue request when the client
+///   offers one for it ([`ExecutionClient::cancel_replace`]), and each leg is answered from it.
+///   Every other request is sent as it arrives, concurrently.
+/// - Settles a request whose answer leaves its outcome unknown by looking the order up at the
+///   venue with [`OrderStatusClient::fetch_order_status`], as its [`UnknownOutcomeLookup`] says,
+///   and forwards what it finds under the request's key. Lookups that run out forward nothing
+///   more, and the order stays in flight:
+///   - an open lost to a timeout or a connectivity error ([`OrderError::is_outcome_unknown`]):
+///     one more order snapshot, the order live, how it ended, or
+///     [`NotPlacedReason::UnknownToVenue`];
+///   - an amend lost the same way: the order as the venue lists it, as the amend's answer; how it
+///     ended, as an order snapshot; or [`AmendRefusal::NotApplied`];
+///   - a cancel lost the same way, or answered that the order is not live without saying why
+///     ([`OrderError::is_cancel_outcome_unknown`]): how the order ended, as an order snapshot, or
+///     the order as still listed live and then [`CancelRefusal::NotApplied`]. Such a cancel is
+///     answered first with its own answer, then with the settlement.
 ///
-/// The client must implement [`OrderStatusClient`] for that lookup.
+/// The client must implement [`OrderStatusClient`] for these lookups.
 #[derive(Constructor)]
 pub struct ExecutionManager<RequestStream, Client> {
     /// `Stream` of incoming Engine [`ExecutionRequest`]s.
@@ -199,7 +208,7 @@ pub struct ExecutionManager<RequestStream, Client> {
     /// Maximum `Duration` to wait for execution request responses from the [`ExecutionClient`].
     pub request_timeout: std::time::Duration,
 
-    /// How an open request whose outcome is unknown is settled.
+    /// How a request whose outcome is unknown (an open, an amend or a cancel) is settled.
     pub unknown_outcome: UnknownOutcomeLookup,
 
     /// Transmitter for sending execution request responses back to the Engine.
