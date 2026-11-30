@@ -30,10 +30,11 @@ use tracing::error;
 ///
 /// A backtest's drain is bounded by the `request_timeout` each `ExecutionManager` applies to its
 /// in-flight requests, plus the account events already queued behind them, so it completes far
-/// inside this. A simulated venue answers every open, so no open comes back with its outcome
-/// unknown and no lookup of one adds to the drain.
+/// inside this. A simulated venue answers every open and cancel, and says how an order it no
+/// longer holds ended, so no request comes back with its outcome unknown and no lookup adds to the
+/// drain.
 ///
-/// If the venue itself has stopped with an open unanswered, every lookup of that order fails and
+/// If the venue itself has stopped with a request unanswered, every lookup of that order fails and
 /// the drain waits for the lookups to run out. That takes at most
 /// [`UnknownOutcomeLookup::longest`]. A stopped simulated venue fails each lookup at once, so with
 /// the default policy the drain waits out its 31 seconds of real time between lookups, inside

@@ -91,9 +91,9 @@
 use super::carried::{CarriedFills, carry_into_open};
 use super::common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter, OpenOrder,
-    OpenOrderListing, UserFill, cancel_outcome, cid_to_cloid, classify_order, cloid_to_cid,
-    instrument_to_spot_coin, millis_to_datetime, open_order_to_order, open_orders, parse_decimal,
-    parse_side, placement_state, span_millis, spot_balances, spot_base_quote,
+    OpenOrderListing, UserFill, cancel_outcome, cancel_refusal, cid_to_cloid, classify_order,
+    cloid_to_cid, instrument_to_spot_coin, millis_to_datetime, open_order_to_order, open_orders,
+    parse_decimal, parse_side, placement_state, span_millis, spot_balances, spot_base_quote,
     spot_pair_to_instrument, user_fills_by_time,
 };
 use super::config::HyperliquidConfig;
@@ -931,9 +931,7 @@ impl ExecutionClient for HyperliquidSpotClient {
                         strategy: request.key.strategy.clone(),
                         cid: request.key.cid.clone(),
                     },
-                    state: Err(UnindexedOrderError::Rejected(
-                        crate::error::ApiError::OrderRejected(reason),
-                    )),
+                    state: Err(UnindexedOrderError::Rejected(cancel_refusal(reason))),
                 }
             }
         }
@@ -2789,17 +2787,22 @@ mod tests {
         }
 
         /// An order that filled before the cancel arrived is answered this way, so it must not be
-        /// reported cancelled, and stays held live until the account stream or a lookup ends it.
+        /// reported cancelled, nor refused: it is not live, which only a lookup settles. It stays
+        /// held live until the account stream or a lookup ends it.
         #[tokio::test]
-        async fn an_error_status_is_a_rejected_spot_cancel_and_the_order_stays_live() {
+        async fn an_error_status_saying_the_order_is_not_live_is_not_a_spot_cancel_and_the_order_stays_live()
+         {
             let (response, live) = cancel_answered(cancel_answer(serde_json::json!([
                 {"error": CANCEL_NOT_APPLIED}
             ])))
             .await;
-            let Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(reason))) =
+            let Err(UnindexedOrderError::Rejected(ApiError::OrderNotLive(reason))) =
                 &response.state
             else {
-                panic!("expected a rejected cancel, got {:?}", response.state);
+                panic!(
+                    "expected a cancel of an order not live, got {:?}",
+                    response.state
+                );
             };
             assert_eq!(reason, CANCEL_NOT_APPLIED);
             assert!(live, "the order is still held live");

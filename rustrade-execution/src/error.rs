@@ -319,10 +319,13 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     #[error("order rejected: {0}")]
     OrderRejected(String),
 
-    /// Cancel request failed because the order was already cancelled.
+    /// Cancel request failed because the order was already cancelled, as the venue's answer
+    /// itself says.
     ///
     /// This is a state conflict, not an error per se — the desired end state
-    /// (order cancelled) has already been achieved.
+    /// (order cancelled) has already been achieved. A venue answer that says only that the order
+    /// is not live, without saying whether it was cancelled or filled, is
+    /// [`OrderNotLive`](Self::OrderNotLive) instead.
     ///
     /// Not transient — do not retry. The order is already in the cancelled state.
     #[error("order already cancelled")]
@@ -348,6 +351,26 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// Not transient — do not retry. The order no longer exists to cancel.
     #[error("order already expired")]
     OrderAlreadyExpired,
+
+    /// Cancel request failed because the venue no longer holds the order live, and its answer
+    /// does not say why: the order may have been cancelled, filled or expired, or never placed.
+    ///
+    /// Binance answers `-2011` "Unknown order sent." and `-2013` "Order does not exist." this way,
+    /// and Hyperliquid "Order was never placed, already canceled, or filled." Unlike
+    /// [`OrderAlreadyCancelled`](Self::OrderAlreadyCancelled) and
+    /// [`OrderAlreadyFullyFilled`](Self::OrderAlreadyFullyFilled), it does not say how the order
+    /// ended, so it may have filled: look the order up
+    /// ([`OrderStatusClient`](crate::client::OrderStatusClient), or
+    /// [`settle_cancel`](crate::client::unknown_outcome::settle_cancel)) before treating it as
+    /// cancelled. The `String` carries the venue's message.
+    ///
+    /// A venue may answer another request on an existing order the same way (Binance does, for an
+    /// amend or the cancel leg of a cancel-replace). There it means the request was not applied
+    /// because the order is not live, and how it ended is equally unknown.
+    ///
+    /// Not transient — do not retry the cancel.
+    #[error("order not live at the venue: {0}")]
+    OrderNotLive(String),
 
     /// Open request refused because its [`ClientOrderId`] is already in use at the venue.
     ///
@@ -732,6 +755,13 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// Non-transient — change the amend, or cancel the order and place a new one.
     #[error("amend refused: {0}")]
     AmendRefused(AmendRefusal),
+
+    /// A cancel concluded not made, for a reason given in [`CancelRefusal`]: the order is still
+    /// working.
+    ///
+    /// Non-transient as an answer: the order is live, so a new cancel may be sent.
+    #[error("cancel refused: {0}")]
+    CancelRefused(CancelRefusal),
 }
 
 /// One field an amend can change: see [`AmendPatch`](crate::order::amend::AmendPatch).
@@ -813,6 +843,19 @@ pub enum AmendRefusal {
     /// reason the client cannot declare in advance. The message is the venue's or the client's.
     #[error("{0}")]
     Venue(String),
+}
+
+/// Why a cancel is known not to have been made, leaving the order working.
+///
+/// Carried by [`OrderError::CancelRefused`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
+pub enum CancelRefusal {
+    /// The cancel's answer was lost, or did not say whether the order was still live, and the
+    /// venue went on listing the order as live: a lookup concluded the cancel was not made. See
+    /// [`settle_cancel`](crate::client::unknown_outcome::settle_cancel).
+    #[error("the venue still lists the order as live")]
+    NotApplied,
 }
 
 /// How an order is known not to have been placed.
@@ -1033,8 +1076,8 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     /// - [`UnsupportedOrderType`](Self::UnsupportedOrderType),
     ///   [`InvalidPrecision`](Self::InvalidPrecision),
     ///   [`OutOfBounds`](Self::OutOfBounds),
-    ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect) and
-    ///   [`AmendRefused`](Self::AmendRefused)
+    ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect),
+    ///   [`AmendRefused`](Self::AmendRefused) and [`CancelRefused`](Self::CancelRefused)
     ///
     /// [`NotPlaced`](Self::NotPlaced) is transient when the request was not sent for a connection
     /// failure, since a later send may get through. It is not when the venue does not know the
@@ -1054,7 +1097,8 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             | Self::OutOfBounds(_)
             | Self::UnsupportedMarginEffect(_)
             | Self::UnsupportedTimeInForce { .. }
-            | Self::AmendRefused(_) => false,
+            | Self::AmendRefused(_)
+            | Self::CancelRefused(_) => false,
         }
     }
 
@@ -1077,6 +1121,37 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     /// placed.
     pub fn is_outcome_unknown(&self) -> bool {
         matches!(self, Self::Connectivity(_))
+    }
+
+    /// Returns `true` if, as the answer to a cancel request, this error leaves unknown whether
+    /// the order is still working, so only a lookup of the order settles it.
+    ///
+    /// [`Connectivity`](Self::Connectivity) does: the venue may have cancelled the order. So does
+    /// [`ApiError::OrderNotLive`]: the order is not live, but may have filled rather than been
+    /// cancelled. A refusal, and an answer that proves how the order ended
+    /// ([`proves_order_ended`](Self::proves_order_ended)), do not.
+    pub fn is_cancel_outcome_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::Connectivity(_) | Self::Rejected(ApiError::OrderNotLive(_))
+        )
+    }
+
+    /// Returns `true` if, as the answer to a cancel request, this error proves the order has
+    /// ended, and says how: [`ApiError::OrderAlreadyCancelled`],
+    /// [`ApiError::OrderAlreadyFullyFilled`] or [`ApiError::OrderAlreadyExpired`].
+    ///
+    /// Such an answer carries no fills: the order's fills still arrive as trades on the account
+    /// stream.
+    pub fn proves_order_ended(&self) -> bool {
+        matches!(
+            self,
+            Self::Rejected(
+                ApiError::OrderAlreadyCancelled
+                    | ApiError::OrderAlreadyFullyFilled
+                    | ApiError::OrderAlreadyExpired
+            )
+        )
     }
 }
 
@@ -1486,6 +1561,34 @@ mod tests {
         assert!(state.is_failed());
         let state: UnindexedOrderState = OrderState::inactive(rejected);
         assert!(!state.is_outcome_unknown());
+    }
+
+    /// As a cancel's answer, a lost answer and "not live" leave the order's state unknown; an
+    /// answer naming how the order ended proves it ended; a refusal does neither.
+    #[test]
+    fn a_cancel_answer_is_unknown_proves_an_end_or_neither() {
+        let rejected = |error: UnindexedApiError| UnindexedOrderError::Rejected(error);
+        let cases: [(UnindexedOrderError, bool, bool); 7] = [
+            (
+                OrderError::Connectivity(ConnectivityError::Timeout),
+                true,
+                false,
+            ),
+            (rejected(ApiError::OrderNotLive("gone".into())), true, false),
+            (rejected(ApiError::OrderAlreadyCancelled), false, true),
+            (rejected(ApiError::OrderAlreadyFullyFilled), false, true),
+            (rejected(ApiError::OrderAlreadyExpired), false, true),
+            (rejected(ApiError::OrderRejected("no".into())), false, false),
+            (
+                OrderError::CancelRefused(CancelRefusal::NotApplied),
+                false,
+                false,
+            ),
+        ];
+        for (error, unknown, ended) in cases {
+            assert_eq!(error.is_cancel_outcome_unknown(), unknown, "{error:?}");
+            assert_eq!(error.proves_order_ended(), ended, "{error:?}");
+        }
     }
 
     #[test]

@@ -102,6 +102,11 @@ pub(crate) mod order_recovery;
 // execution manager's fill recovery uses it whatever the client.
 pub mod venue_clock;
 
+// Settling a request whose outcome is unknown by looking its order up. Always compiled: the
+// execution manager settles opens, amends and cancels with it whatever the client, and a caller
+// that sends cancels itself settles them with `settle_cancel`.
+pub mod unknown_outcome;
+
 // The account streams' reconnect budget. Gated on the clients that use it.
 #[cfg(any(feature = "alpaca", feature = "binance"))]
 pub(crate) mod reconnect_budget;
@@ -1459,10 +1464,11 @@ mod tests {
     }
 
     /// Answers `fetch_ended_orders` and `fetch_open_orders` with fixed lists, whatever is asked.
+    /// Shared with the lookup tests in `unknown_outcome`.
     #[derive(Debug, Clone, Default)]
-    struct ListingClient {
-        ended: Vec<UnindexedInactiveOrder>,
-        open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
+    pub(super) struct ListingClient {
+        pub(super) ended: Vec<UnindexedInactiveOrder>,
+        pub(super) open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
     }
 
     impl ExecutionClient for ListingClient {
@@ -1541,7 +1547,7 @@ mod tests {
     }
 
     /// An order under `cid` on `instrument`, as a venue lists it: with no strategy.
-    fn listed<State>(
+    pub(super) fn listed<State>(
         instrument: &str,
         cid: &str,
         quantity: rust_decimal::Decimal,
@@ -1563,7 +1569,7 @@ mod tests {
         }
     }
 
-    fn open_state() -> Open {
+    pub(super) fn open_state() -> Open {
         Open::new(
             crate::order::id::VenueOrderId::Assigned(crate::order::id::OrderId::new("v")),
             DateTime::<Utc>::MIN_UTC,
@@ -1571,7 +1577,7 @@ mod tests {
         )
     }
 
-    fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
+    pub(super) fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
         crate::order::state::InactiveOrderState::Cancelled(crate::order::state::Cancelled::new(
             crate::order::id::OrderId::new("v"),
             DateTime::<Utc>::MIN_UTC,

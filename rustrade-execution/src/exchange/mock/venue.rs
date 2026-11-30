@@ -5521,6 +5521,14 @@ impl SimulatedVenue {
     /// rather than retry. An order cancelled twice gets [`ApiError::OrderAlreadyCancelled`], and
     /// only an id this venue has never booked is rejected as unknown.
     ///
+    /// So this venue always says how an order it no longer holds ended. It never answers as
+    /// Binance's `-2011` and Hyperliquid's "never placed, already canceled, or filled" do, with
+    /// [`ApiError::OrderNotLive`], which says the order is not live without saying why. The lookup
+    /// that settles such a cancel in live trading is therefore not exercised in simulation: a known
+    /// gap, since that lookup would run on the wall clock rather than the simulated one. For the
+    /// same reason this venue never loses a cancel's answer, which live trading settles with the
+    /// same lookup.
+    ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after the
     /// instant it was asked from, when the venue next looks for one after a loan is repaid.

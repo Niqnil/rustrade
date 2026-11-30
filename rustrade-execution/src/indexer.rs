@@ -715,6 +715,7 @@ impl AccountEventIndexer {
             UnindexedApiError::OrderAlreadyCancelled => ApiError::OrderAlreadyCancelled,
             UnindexedApiError::OrderAlreadyFullyFilled => ApiError::OrderAlreadyFullyFilled,
             UnindexedApiError::OrderAlreadyExpired => ApiError::OrderAlreadyExpired,
+            UnindexedApiError::OrderNotLive(message) => ApiError::OrderNotLive(message),
             UnindexedApiError::DuplicateClientOrderId(message) => {
                 ApiError::DuplicateClientOrderId(message)
             }
@@ -812,6 +813,7 @@ impl AccountEventIndexer {
                 reason,
             },
             UnindexedOrderError::AmendRefused(refusal) => OrderError::AmendRefused(refusal),
+            UnindexedOrderError::CancelRefused(refusal) => OrderError::CancelRefused(refusal),
         }
     }
 

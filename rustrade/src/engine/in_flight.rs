@@ -77,22 +77,26 @@ impl InFlightDeadlines {
     pub const REQUEST_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 
     /// The deadline for an exchange whose `ExecutionManager` has this `request_timeout` and
-    /// looks up an open whose outcome is unknown as `unknown_outcome` says: twice
-    /// `request_timeout`, plus the longest those lookups can take
+    /// looks up a request whose outcome is unknown as `unknown_outcome` says: twice
+    /// `request_timeout` plus the longest those lookups can take
     /// ([`UnknownOutcomeLookup::longest`] of `request_timeout`, the manager's timeout for each
     /// lookup), plus [`Self::REQUEST_TIMEOUT_MARGIN`].
     ///
     /// Twice, because an open of a
-    /// [`CancelThenOpen`](rustrade_execution::order::request::CancelThenOpen) group waits up to one
-    /// `request_timeout` for its cancels' answers before it is sent, and then up to another for its
-    /// own.
+    /// [`CancelThenOpen`](rustrade_execution::order::request::CancelThenOpen) group waits for its
+    /// cancels to be settled before it is sent, up to one `request_timeout` and the lookups of a
+    /// cancel left unknown, and then for its own answer and lookups. The deadline is one value per
+    /// exchange, so it covers that longest case: every other request (an open sent alone, an amend,
+    /// a cancel) is flagged one `request_timeout` and one run of lookups later than its own bound.
+    /// Set a tighter deadline with [`Self::with`] if that matters more than flagging a group's open
+    /// too early.
     pub fn deadline_for(
         request_timeout: Duration,
         unknown_outcome: &UnknownOutcomeLookup,
     ) -> Duration {
         request_timeout
-            .saturating_mul(2)
             .saturating_add(unknown_outcome.longest(request_timeout))
+            .saturating_mul(2)
             .saturating_add(Self::REQUEST_TIMEOUT_MARGIN)
     }
 
@@ -602,11 +606,11 @@ mod tests {
         let lookups = UnknownOutcomeLookup::default()
             .with_attempts(2)
             .with_first_delay(Duration::from_secs(1));
-        // The 10 s request timeout twice (a held open waits on its cancels' answers first), then
-        // waits of 1 s and 2 s, each lookup given the request timeout.
+        // The 10 s request timeout and lookups waiting 1 s and 2 s, each given the request
+        // timeout; twice, since a held open waits on its cancels' settlement first.
         assert_eq!(
             InFlightDeadlines::deadline_for(Duration::from_secs(10), &lookups),
-            Duration::from_secs(10 + 10 + (1 + 10) + (2 + 10))
+            Duration::from_secs(2 * (10 + (1 + 10) + (2 + 10)))
                 + InFlightDeadlines::REQUEST_TIMEOUT_MARGIN
         );
         assert_eq!(
