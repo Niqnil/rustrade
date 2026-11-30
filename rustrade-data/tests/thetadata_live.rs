@@ -138,14 +138,14 @@ async fn end_of_day_history_longer_than_one_request_is_split() {
         "one report per day, in order"
     );
 
-    // Option: one contract over more than 28 days, so more than one span of option daily data.
+    // Option: one contract over more than a year, so more than one span of option daily data.
     let contract = OptionSelection::new("SPY", Expiration::On(date(2025, 12, 19)))
         .with_strike(Strike::At(dec!(600)))
         .with_kind(OptionKind::Call);
     let option =
-        collect(client.option_end_of_day_history(&contract, date(2025, 10, 1), date(2025, 11, 14)))
+        collect(client.option_end_of_day_history(&contract, date(2024, 10, 1), date(2025, 11, 14)))
             .await;
-    assert!(option.len() > 28, "{} reports", option.len());
+    assert!(option.len() > 260, "{} reports", option.len());
     assert!(
         option.windows(2).all(|w| {
             w[0].end_of_day.created.date_naive() < w[1].end_of_day.created.date_naive()

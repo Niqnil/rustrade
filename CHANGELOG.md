@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **ThetaData option end-of-day history covers up to 365 days per request** (`rustrade-data`,
+  `thetadata` feature). `option_end_of_day_history` sent up to 28 days per request; it now sends up
+  to 365, for one expiration and for a whole chain alike, so a long range takes fewer requests. The
+  Terminal was observed to accept up to 365 days between the start and end dates and to refuse
+  more.
+
 - **A local time inside a daylight-saving gap now moves forward by the gap's length**
   (`rustrade-instrument`, `rustrade-execution`; **behaviour change**). `calendar::instant_at_local`,
   which places `DailyClose` closes, `DailyAccrual` cutoffs and `ExpiryAnchor::AtLocalTime` expiries,
@@ -93,6 +99,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A ThetaData whole chain's open interest history is fetched one day per request**
+  (`rustrade-data`, `thetadata` feature). `option_open_interest_history` with `Expiration::All`
+  sent up to 28 days per request, but ThetaData serves a whole chain's open interest for one date
+  per request. It now sends one request per day. A single expiration still takes 28 days per
+  request.
 - **A Databento candle range ending after 2262 or starting before 1677 no longer panics**
   (`rustrade-data`, `databento` feature). `DatabentoHistorical::fetch_candles` and
   `fetch_candles_stream` handed `DatabentoOhlcvParams::time_range` to the Databento client's own

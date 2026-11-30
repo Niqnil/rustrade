@@ -22,7 +22,7 @@ use rustrade_data::{
 use rustrade_instrument::instrument::kind::option::OptionKind;
 use std::{num::NonZeroUsize, time::Duration};
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockGuard, MockServer, ResponseTemplate,
     matchers::{method, path, query_param, query_param_is_missing},
 };
 
@@ -488,10 +488,8 @@ async fn option_daily_history_decodes_open_interest_and_end_of_day() {
     Mock::given(path("/v3/option/history/open_interest"))
         .and(query_param("expiration", "*"))
         .and(query_param("max_dte", "30"))
-        // A whole chain's daily history goes in one request over several days; only quote history
-        // needs an expiration for that.
         .and(query_param("start_date", "20240304"))
-        .and(query_param("end_date", "20240315"))
+        .and(query_param("end_date", "20240304"))
         .respond_with(ndjson(&[&format!(
             r#"{{{CONTRACT},"timestamp":"2024-03-04T06:30:02","open_interest":1234}}"#
         )]))
@@ -514,7 +512,7 @@ async fn option_daily_history_decodes_open_interest_and_end_of_day() {
     let open_interest = collect(client.option_open_interest_history(
         &selection,
         date(2024, 3, 4),
-        date(2024, 3, 15),
+        date(2024, 3, 4),
     ))
     .await;
     assert_eq!(open_interest[0].contract, xyz_call());
@@ -538,6 +536,68 @@ async fn option_daily_history_decodes_open_interest_and_end_of_day() {
         eod.last_trade,
         Utc.with_ymd_and_hms(2024, 3, 4, 20, 59, 58).unwrap()
     );
+}
+
+#[tokio::test]
+async fn option_daily_history_spans_follow_thetadatas_limits() {
+    /// Expects exactly one request for `expiration` over `start..=end`, checked when dropped.
+    async fn respond(
+        server: &MockServer,
+        endpoint: &str,
+        expiration: &str,
+        start: &str,
+        end: &str,
+    ) -> MockGuard {
+        Mock::given(path(format!("/v3/option/history/{endpoint}")))
+            .and(query_param("expiration", expiration))
+            .and(query_param("start_date", start))
+            .and(query_param("end_date", end))
+            .respond_with(ndjson(&[]))
+            .expect(1)
+            .mount_as_scoped(server)
+            .await
+    }
+    let server = MockServer::start().await;
+    let client = client(&server).await;
+    let chain = OptionSelection::new("XYZ", Expiration::All);
+    let single = OptionSelection::new("XYZ", Expiration::On(date(2024, 12, 20)));
+
+    // A whole chain's open interest: one date per request.
+    let _guards = (
+        respond(&server, "open_interest", "*", "20240304", "20240304").await,
+        respond(&server, "open_interest", "*", "20240305", "20240305").await,
+    );
+    let rows =
+        collect(client.option_open_interest_history(&chain, date(2024, 3, 4), date(2024, 3, 5)))
+            .await;
+    assert!(rows.is_empty());
+    drop(_guards);
+
+    // One expiration's open interest: 28 days per request.
+    let _guards = (
+        respond(&server, "open_interest", "20241220", "20240301", "20240328").await,
+        respond(&server, "open_interest", "20241220", "20240329", "20240329").await,
+    );
+    let rows =
+        collect(client.option_open_interest_history(&single, date(2024, 3, 1), date(2024, 3, 29)))
+            .await;
+    assert!(rows.is_empty());
+    drop(_guards);
+
+    // End-of-day reports: 365 days per request, for a whole chain and one expiration alike.
+    for (selection, expiration) in [(&chain, "*"), (&single, "20241220")] {
+        let _guards = (
+            respond(&server, "eod", expiration, "20240101", "20241230").await,
+            respond(&server, "eod", expiration, "20241231", "20241231").await,
+        );
+        let rows = collect(client.option_end_of_day_history(
+            selection,
+            date(2024, 1, 1),
+            date(2024, 12, 31),
+        ))
+        .await;
+        assert!(rows.is_empty());
+    }
 }
 
 #[tokio::test]

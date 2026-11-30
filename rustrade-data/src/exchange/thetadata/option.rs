@@ -1,7 +1,9 @@
 //! Option lists, history and snapshots.
 
 use super::{
-    client::{MAX_DAYS_INTRADAY, ThetaDataClient, TimeWindow, interval_params, max_days},
+    client::{
+        MAX_DAYS_DAILY, MAX_DAYS_INTRADAY, ThetaDataClient, TimeWindow, interval_params, max_days,
+    },
     error::ThetaDataError,
     model::{Bar, EndOfDay, Expiration, Interval, Nbbo, OptionContract, OptionSelection, Row},
     time,
@@ -284,22 +286,31 @@ impl ThetaDataClient {
 
     /// Open interest for the selected contracts over `start..=end`, one report per contract and
     /// day (value plan). See [`OptionOpenInterest`] for which day a figure describes.
+    ///
+    /// A selection of every expiration is fetched one day per request: ThetaData serves a whole
+    /// chain's open interest for one date at a time. A single expiration is fetched up to 28 days
+    /// per request; whether ThetaData accepts a longer span for it has not been verified.
     pub fn option_open_interest_history(
         &self,
         selection: &OptionSelection,
         start: NaiveDate,
         end: NaiveDate,
     ) -> impl Stream<Item = Result<OptionOpenInterest, ThetaDataError>> + Send + use<> {
+        let days = match selection.expiration {
+            Expiration::All => 1,
+            Expiration::On(_) => MAX_DAYS_INTRADAY,
+        };
         self.ranged_rows(
             "option/history/open_interest".into(),
             selection.params(),
             (start, end),
-            MAX_DAYS_INTRADAY,
+            days,
             decode_open_interest,
         )
     }
 
-    /// End-of-day reports for the selected contracts over `start..=end` (free plan).
+    /// End-of-day reports for the selected contracts over `start..=end` (free plan), up to a year
+    /// per request for a single expiration and for every expiration alike.
     pub fn option_end_of_day_history(
         &self,
         selection: &OptionSelection,
@@ -310,7 +321,7 @@ impl ThetaDataClient {
             "option/history/eod".into(),
             selection.params(),
             (start, end),
-            MAX_DAYS_INTRADAY,
+            MAX_DAYS_DAILY,
             decode_end_of_day,
         )
     }
