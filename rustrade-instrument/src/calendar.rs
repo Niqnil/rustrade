@@ -512,10 +512,10 @@ fn is_weekend(date: NaiveDate) -> bool {
 /// So a daily time keeps its distance from the instants on either side, and a time at the very
 /// start of a gap (a skipped midnight) becomes the first instant after it. The mapping is neither
 /// one to one nor in order across a gap: 02:30 and 03:30 that day name the same instant, and
-/// 02:59 comes out after 03:00. Two dates can map to
-/// the same instant when a zone skips a whole day: Samoa skipped 2011-12-30, so 16:00 that day is
-/// 16:00 on the 31st. A caller that steps through dates and asks for the next instant strictly
-/// after the last one sees it once.
+/// 02:59 comes out after 03:00. A gap that runs past local midnight moves the time onto the next
+/// local date, and when a zone skips a whole day two dates map to the same instant: Samoa skipped
+/// 2011-12-30, so 16:00 that day is 16:00 on the 31st. A caller that steps through dates and asks
+/// for the next instant strictly after the last one sees it once.
 ///
 /// `None` only if the instant is out of range.
 pub fn instant_at_local<Z: TimeZone>(
@@ -539,8 +539,8 @@ fn instant_in_gap<Z: TimeZone>(zone: &Z, local: NaiveDateTime) -> Option<DateTim
         zone.from_local_datetime(&local.checked_add_signed(TimeDelta::minutes(minutes))?)
             .earliest()
     })?;
-    // `resumed` is less than a minute after the change of offset, so a minute before it the old
-    // offset still held.
+    // `resumed` is at the change of offset or less than a minute after it, so a minute before it
+    // the old offset still held.
     let before = resumed
         .naive_utc()
         .checked_sub_signed(TimeDelta::minutes(1))?;
@@ -718,6 +718,47 @@ mod tests {
                     assert_eq!(
                         Some(instant),
                         instant_at_local(&zone, date, time + TimeDelta::hours(1)),
+                        "{zone} {date} {time}"
+                    );
+                }
+                time += TimeDelta::seconds(1);
+            }
+        }
+    }
+
+    /// Every local time of a fall-back day, a second apart around the overlap: one in the
+    /// overlap is taken the first time, in the offset before the change, and every other is
+    /// placed exactly.
+    #[test]
+    fn every_local_time_on_a_fall_back_day_is_placed_by_the_rule() {
+        for (zone, date, overlap_start) in [
+            (
+                New_York,
+                NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                at(1, 0),
+            ),
+            (
+                London,
+                NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
+                at(1, 0),
+            ),
+        ] {
+            let overlap_end = overlap_start + TimeDelta::hours(1);
+            let mut time = overlap_start - TimeDelta::minutes(5);
+            while time < overlap_end + TimeDelta::minutes(5) {
+                let instant = instant_at_local(&zone, date, time).unwrap();
+                let local = instant.with_timezone(&zone);
+                assert_eq!(
+                    local.naive_local(),
+                    date.and_time(time),
+                    "{zone} {date} {time}"
+                );
+                if (overlap_start..overlap_end).contains(&time) {
+                    // The second occurrence is an hour later, so the first is the earlier one.
+                    let second = instant + TimeDelta::hours(1);
+                    assert_eq!(
+                        second.with_timezone(&zone).naive_local(),
+                        date.and_time(time),
                         "{zone} {date} {time}"
                     );
                 }
