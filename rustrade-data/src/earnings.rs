@@ -340,6 +340,12 @@ mod tests {
             (day(2026, 2, 28), day(2026, 2, 28)),
             (day(2024, 2, 29), day(2024, 2, 29)),
             (day(2024, 3, 2), day(2024, 2, 29)),
+            (day(2024, 2, 26), day(2024, 2, 29)),
+            // February's length moves its midpoint: 15 days after 31 January is nearer 29
+            // February (14 days on), and 14 days after it ties with 28 February.
+            (day(2024, 2, 15), day(2024, 2, 29)),
+            (day(2024, 2, 14), day(2024, 1, 31)),
+            (day(2023, 2, 14), day(2023, 2, 28)),
             (day(2026, 3, 1), day(2026, 2, 28)),
             // The middle of a month: 14 days after the previous end, 16 before its own.
             (day(2026, 4, 14), day(2026, 3, 31)),

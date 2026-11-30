@@ -959,6 +959,30 @@ mod tests {
     }
 
     #[test]
+    fn monthly_windows_end_on_29_february_in_a_leap_year() {
+        let windows = windows(
+            CandleInterval::Month1,
+            t("2024-02-10 00:00:00"),
+            t("2024-03-10 00:00:00"),
+            1,
+        );
+
+        assert_eq!(
+            windows,
+            [
+                LseWindow::Dates {
+                    from: d("2024-01-01"),
+                    to: d("2024-01-31")
+                },
+                LseWindow::Dates {
+                    from: d("2024-02-01"),
+                    to: d("2024-02-29")
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn a_degenerate_range_still_covers_the_bar_closing_on_it() {
         let instant = t("2026-11-20 15:00:00");
         let windows = windows(CandleInterval::Min1, instant, instant, 50_000);

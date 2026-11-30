@@ -146,6 +146,44 @@ mod tests {
     }
 
     #[test]
+    fn months_steps_around_29_february_clamp_to_the_end_of_a_shorter_month() {
+        // A yearly step from a leap day lands on 28 February, keeping the time of day.
+        assert_eq!(
+            close_time_from_open(dt("2024-02-29T13:30:00Z"), IntervalStep::Months(12)),
+            Some(dt("2025-02-28T13:30:00Z"))
+        );
+        // Four years on is the next leap day.
+        assert_eq!(
+            close_time_from_open(dt("2024-02-29T00:00:00Z"), IntervalStep::Months(48)),
+            Some(dt("2028-02-29T00:00:00Z"))
+        );
+        // A month on from a leap day keeps the 29th.
+        assert_eq!(
+            close_time_from_open(dt("2024-02-29T00:00:00Z"), IntervalStep::Months(1)),
+            Some(dt("2024-03-29T00:00:00Z"))
+        );
+        // Back a month from 31 March is the last day of February, in a leap year and not.
+        assert_eq!(
+            open_time_from_close(dt("2024-03-31T00:00:00Z"), IntervalStep::Months(1)),
+            Some(dt("2024-02-29T00:00:00Z"))
+        );
+        assert_eq!(
+            open_time_from_close(dt("2023-03-31T00:00:00Z"), IntervalStep::Months(1)),
+            Some(dt("2023-02-28T00:00:00Z"))
+        );
+        // Back a year from a leap day is 28 February, and back a year from that 28 February is
+        // the 28th again, not the leap day: the clamp does not undo itself.
+        assert_eq!(
+            open_time_from_close(dt("2024-02-29T00:00:00Z"), IntervalStep::Months(12)),
+            Some(dt("2023-02-28T00:00:00Z"))
+        );
+        assert_eq!(
+            open_time_from_close(dt("2025-02-28T00:00:00Z"), IntervalStep::Months(12)),
+            Some(dt("2024-02-28T00:00:00Z"))
+        );
+    }
+
+    #[test]
     fn overflow_returns_none_not_panic() {
         let max = DateTime::<Utc>::MAX_UTC;
         assert_eq!(close_time_from_open(max, IntervalStep::Months(1)), None);
