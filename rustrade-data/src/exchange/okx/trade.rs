@@ -143,6 +143,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
 
@@ -183,7 +184,8 @@ mod tests {
                     price: dec!(42219.9),
                     amount: dec!(0.12060306),
                     side: Side::Buy,
-                    time: datetime_utc_from_epoch_duration(Duration::from_millis(1630048897897)),
+                    time: datetime_utc_from_epoch_duration(Duration::from_millis(1630048897897))
+                        .unwrap(),
                 }],
             });
 

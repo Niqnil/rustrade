@@ -84,6 +84,7 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, BybitTrade)>
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
 
@@ -124,7 +125,8 @@ mod tests {
                     expected: Ok(BybitTradeInner {
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1672304486865,
-                        )),
+                        ))
+                        .unwrap(),
                         market: "BTCUSDT".to_string(),
                         side: Side::Buy,
                         amount: dec!(0.001),
@@ -149,7 +151,8 @@ mod tests {
                     expected: Ok(BybitTradeInner {
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1672304486865,
-                        )),
+                        ))
+                        .unwrap(),
                         market: "BTCUSDT".to_string(),
                         side: Side::Sell,
                         amount: dec!(0.001),
@@ -241,12 +244,14 @@ mod tests {
                         kind: BybitPayloadKind::Snapshot,
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1672304486868,
-                        )),
+                        ))
+                        .unwrap(),
                         data: vec![
                             BybitTradeInner {
                                 time: datetime_utc_from_epoch_duration(Duration::from_millis(
                                     1672304486865,
-                                )),
+                                ))
+                                .unwrap(),
                                 market: "BTCUSDT".to_string(),
                                 side: Side::Buy,
                                 amount: dec!(0.001),
@@ -256,7 +261,8 @@ mod tests {
                             BybitTradeInner {
                                 time: datetime_utc_from_epoch_duration(Duration::from_millis(
                                     1672304486865,
-                                )),
+                                ))
+                                .unwrap(),
                                 market: "BTCUSDT".to_string(),
                                 side: Side::Sell,
                                 amount: dec!(0.001),

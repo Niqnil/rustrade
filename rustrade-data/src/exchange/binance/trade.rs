@@ -135,6 +135,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
 
@@ -169,7 +170,8 @@ mod tests {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1749354825200,
-                        )),
+                        ))
+                        .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),
@@ -200,7 +202,8 @@ mod tests {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1749354825200,
-                        )),
+                        ))
+                        .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),
@@ -219,7 +222,8 @@ mod tests {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1749354825200,
-                        )),
+                        ))
+                        .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),
@@ -236,7 +240,8 @@ mod tests {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1749354825200,
-                        )),
+                        ))
+                        .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),

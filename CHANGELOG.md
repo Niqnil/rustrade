@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`databento` 0.64.0 → 0.65.0** (`rustrade-data`, `databento` feature, #1102). It moves to DBN
   0.74.0, which fixes reading a record shorter than its type requires: the decoder returns an
   error where it could read past the record's end or panic. No change to this crate's API.
+- **`datetime_utc_from_epoch_duration` returns `Option<DateTime<Utc>>`** (`rustrade-integration`;
+  **breaking**). It panicked when the instant was past the latest one a `DateTime<Utc>` can hold; it
+  now returns `None`. Callers that pass a known-good duration can `unwrap` it; callers reading venue
+  input should map `None` to an error.
 
 ### Fixed
 
@@ -34,6 +38,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named `BTC-USD-251230`, and one expiring 2027-01-01 `BTC-USD-260101`. The subscription then named
   a contract that does not exist, or a different one. The name now uses the calendar year of the UTC
   expiry date.
+- **An epoch timestamp past the latest instant a `DateTime<Utc>` can hold is a deserialisation error,
+  not a panic** (`rustrade-integration`, `rustrade-data`). The epoch readers in
+  `rustrade_integration::serde::de` (`de_u64_epoch_ms_as_datetime_utc`,
+  `de_str_u64_epoch_ms_as_datetime_utc`, `de_str_f64_epoch_ms_as_datetime_utc`,
+  `de_str_f64_epoch_s_as_datetime_utc`) and the Bitfinex trade reader panicked on such a value
+  (around year 262,143 or later), for example a corrupt `u64` milliseconds field or `"1e30"`
+  seconds, taking the stream down with them. Each now returns an error for that message.
+- **`de_str_f64_epoch_s_as_datetime_utc` reads a decimal seconds string exactly**
+  (`rustrade-integration`). It parsed the string as an `f64`, whose precision near today's
+  timestamps is about a quarter of a microsecond, so `"1661978265.280067"` read as `.280066`. It now
+  reads the digits directly, keeping every fractional digit to the nanosecond and dropping any past
+  the ninth. A sign, an exponent or whitespace, which the `f64` parse accepted, is now refused.
 
 ## [0.23.0] - 2026-11-29
 

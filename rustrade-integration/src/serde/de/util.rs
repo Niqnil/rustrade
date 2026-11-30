@@ -1,8 +1,13 @@
 /// Determine the `DateTime<Utc>` from the provided `Duration` since the epoch.
+///
+/// Returns `None` when the instant is past the latest one `DateTime<Utc>` can hold.
 pub fn datetime_utc_from_epoch_duration(
     duration: std::time::Duration,
-) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::<chrono::Utc>::from(std::time::UNIX_EPOCH + duration)
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(
+        i64::try_from(duration.as_secs()).ok()?,
+        duration.subsec_nanos(),
+    )
 }
 
 /// Deserialise a `String` as the desired type.
@@ -79,7 +84,7 @@ where
     let epoch_s: &str = serde::de::Deserialize::deserialize(deserializer)?;
     let (secs, nanos) = parse_decimal_epoch_s(epoch_s)
         .ok_or_else(|| serde::de::Error::custom(format!("invalid epoch_s: {epoch_s:?}")))?;
-    epoch_as_datetime_utc(secs, nanos)
+    datetime_utc_from_epoch_duration(std::time::Duration::new(secs, nanos))
         .ok_or_else(|| serde::de::Error::custom(format!("epoch_s out of range: {epoch_s}")))
 }
 
@@ -87,19 +92,12 @@ where
 fn epoch_ms_as_datetime_utc<E: serde::de::Error>(
     epoch_ms: u64,
 ) -> Result<chrono::DateTime<chrono::Utc>, E> {
-    let duration = std::time::Duration::from_millis(epoch_ms);
-    epoch_as_datetime_utc(duration.as_secs(), duration.subsec_nanos())
+    datetime_utc_from_epoch_duration(std::time::Duration::from_millis(epoch_ms))
         .ok_or_else(|| E::custom(format!("epoch_ms out of range: {epoch_ms}")))
 }
 
-/// The instant `secs` seconds and `nanos` nanoseconds after the epoch, if `DateTime<Utc>` can hold
-/// it.
-fn epoch_as_datetime_utc(secs: u64, nanos: u32) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
-}
-
-/// Split a decimal seconds string into whole seconds and nanoseconds, without going through a
-/// float. `None` unless it is ASCII digits with an optional `.` and fractional digits.
+/// Split a decimal seconds string into whole seconds and nanoseconds (below 10^9), without going
+/// through a float. `None` unless it is ASCII digits with an optional `.` and fractional digits.
 fn parse_decimal_epoch_s(epoch_s: &str) -> Option<(u64, u32)> {
     let (whole, fraction) = epoch_s.split_once('.').unwrap_or((epoch_s, ""));
     let all_digits = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit());
@@ -168,11 +166,12 @@ mod tests {
     #[test]
     fn a_duration_since_the_epoch_is_that_instant_in_utc() {
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::new(1_661_978_265, 280_067_001)),
+            datetime_utc_from_epoch_duration(std::time::Duration::new(1_661_978_265, 280_067_001))
+                .unwrap(),
             at("2022-08-31T20:37:45.280067001Z")
         );
         assert_eq!(
-            datetime_utc_from_epoch_duration(std::time::Duration::ZERO),
+            datetime_utc_from_epoch_duration(std::time::Duration::ZERO).unwrap(),
             DateTime::UNIX_EPOCH
         );
     }
