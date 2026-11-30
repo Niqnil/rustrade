@@ -421,7 +421,11 @@ mod tests {
             (LookupEnd::Concluded(2), 3)
         );
 
-        let steps = vec![LookupStep::Retry, LookupStep::Found(1), LookupStep::Found(2)];
+        let steps = vec![
+            LookupStep::Retry,
+            LookupStep::Found(1),
+            LookupStep::Found(2),
+        ];
         assert_eq!(
             look_up_scripted(policy, steps).await,
             (LookupEnd::Found(1), 2)
