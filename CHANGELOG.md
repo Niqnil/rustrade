@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SimFeedbackLoop` names the cause it can actually have** (`rustrade`). Its message said
+  simulated time was not advancing and advised a non-zero `latency_ms`. But the run is abandoned
+  whenever `limit` account events fall between two source events, so it also fires at a non-zero
+  latency: when a strategy answers each fill with several orders, or trades on its own fills through
+  a long gap in the data. Raising the latency does not help there. The message and rustdoc now say
+  that the strategy is trading on its own fills faster than the source supplies events, and that a
+  `latency_ms` below 2 is a zero round trip, since each leg is `latency_ms / 2` in whole
+  milliseconds. Behaviour is unchanged; a new test pins the non-zero-latency case.
 - **An Okx future or option expiring around New Year is named with the right year**
   (`rustrade-data`). The market name took the expiry's year from its ISO 8601 week-based year, which
   differs from the calendar year for a few days around New Year: a contract expiring 2024-12-30 was

@@ -253,10 +253,12 @@ where
 /// legitimate simulated outcome — and a strategy that sends no requests is unaffected. Per-instrument
 /// counts and the first reason are on each `TearSheet`.
 ///
-/// Returns [`RustradeError::SimFeedbackLoop`] when the strategy trades on its own fills against a
-/// venue whose simulated round trip is zero. That is a zero-delay cycle rather than a slow run — no
-/// scheduling can order a response both after its cause and before the next input — so it is
-/// reported instead of being run. See [`SimRunner`].
+/// Returns [`RustradeError::SimFeedbackLoop`] when the strategy trades on its own fills faster than
+/// the market data supplies events. Against a venue whose simulated round trip is zero that is a
+/// zero-delay cycle rather than a slow run — no scheduling can order a response both after its
+/// cause and before the next input — and at any latency a strategy that answers each fill with
+/// several orders runs ahead of the data, so it is reported instead of being run. See
+/// [`SimRunner`].
 ///
 /// This path drives the engine through [`async_run`], which generates no audit stream, so the
 /// per-event `EngineOutput` audit is not observable here; the split *economics per event* are

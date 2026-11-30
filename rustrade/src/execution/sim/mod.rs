@@ -283,7 +283,8 @@ impl Ord for ScheduledEvent {
 }
 
 /// Default [`SimRunner::with_feedback_limit`]: account deliverables emitted with no intervening
-/// source event or venue deadline before a run is abandoned as a zero-delay feedback cycle.
+/// source event or venue deadline before a run is abandoned as a feedback cycle (see
+/// [`RustradeError::SimFeedbackLoop`]).
 ///
 /// Generous enough that no realistic strategy reaches it — it allows roughly three thousand orders
 /// opened simultaneously against one market event — and small enough that a runaway is reported in
@@ -582,14 +583,16 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 /// thing this runner could do is emit a market event of its own, and that would be a fabricated
 /// observation in a stream whose whole contract is that every market event came from the source.
 ///
-/// # Zero-delay feedback cycles are reported, not spun on
+/// # Feedback cycles are reported, not spun on
 /// A strategy that opens an order in response to its own fill, against a venue whose simulated
 /// round trip is zero, schedules that fill at the instant of the request that provoked it. The
 /// account event then outranks every later source event forever: simulated time never advances and
 /// the source is never drawn again. At most [`with_feedback_limit`](Self::with_feedback_limit)
 /// account deliverables are therefore emitted with no intervening source event or venue deadline,
 /// after which the run is abandoned with [`RustradeError::SimFeedbackLoop`], readable via
-/// [`error`](Self::error).
+/// [`error`](Self::error). The same budget also stops a cycle whose simulated time does advance,
+/// once that many deliverables fall before the next source event: a strategy answering each fill
+/// with several orders, or trading on its own fills through a long gap in the data.
 ///
 /// # Panics
 /// Panics if a venue reports an account event or response whose exchange, asset or instrument is
@@ -700,12 +703,17 @@ where
     }
 
     /// Set how many account deliverables may be emitted with no intervening source event or venue
-    /// deadline before the run is abandoned as a zero-delay feedback cycle. Defaults to
+    /// deadline before the run is abandoned as a feedback cycle. Defaults to
     /// [`DEFAULT_FEEDBACK_LIMIT`].
     ///
-    /// A cycle that moves simulated time forward is not zero-delay and is not reported: a strategy
-    /// that re-places an order with a short deadline each time one expires advances through those
-    /// deadlines until the next source event, or until the source is exhausted.
+    /// A cycle paced by a venue's own deadlines is not reported, because each wake-up starts the
+    /// budget afresh: a strategy that re-places a
+    /// [`GoodTillDate`](rustrade_execution::order::TimeInForce::GoodTillDate) order each time the
+    /// venue expires one advances through those expiries until the next source event, or until the
+    /// source is exhausted. An order's `cancel_after` deadline is different: it is emitted to the
+    /// `Engine` as an account event and counted (see `# An order's cancel_after`). A cycle driven
+    /// by fills is counted whatever the latency, so one that runs ahead of the source is reported
+    /// even though its simulated time advances.
     ///
     /// Raise it for a strategy that legitimately opens more than a few thousand orders against a
     /// single market event, or for a book deep enough that one tick fills that many resting orders
@@ -2964,6 +2972,40 @@ mod tests {
         );
     }
 
+    /// The budget counts account events between source events, not account events at one instant.
+    /// With a non-zero latency, simulated time does advance from fill to fill, yet the run is still
+    /// abandoned when more than `limit` account events fall before the next source event: the case
+    /// of a strategy answering its own fills with more orders than it was filled on, or trading on
+    /// its own fills through a long gap in the data.
+    #[tokio::test]
+    async fn the_feedback_limit_also_stops_a_cycle_whose_time_advances() {
+        // 100 ms is two legs of 50: the opens sent at 10 act at 60 and their fills land at 110.
+        let mut harness = Harness::new(100, vec![market(10, dec!(100)), market(1_000, dec!(100))])
+            .with_feedback_limit(4);
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        harness.send_open(dec!(100));
+        harness.send_open(dec!(100));
+
+        assert_eq!(
+            harness.rest().await,
+            vec!["balance", "balance", "trade", "order"],
+            "exactly `limit` account events are emitted before the source event at 1000"
+        );
+        assert_eq!(
+            harness.runner.error(),
+            Some(&RustradeError::SimFeedbackLoop {
+                exchange: EXCHANGE,
+                time: at(110),
+                limit: 4,
+            }),
+            "the run stops at 110, one round trip after the requests at 10, not at their instant"
+        );
+    }
+
     /// A source event resets the budget, so a strategy that trades steadily is not mistaken for a
     /// runaway however long the run is.
     #[tokio::test]
@@ -3619,7 +3661,7 @@ mod tests {
     }
 
     /// A venue woken at its own deadline moves simulated time forward, so what it produces does
-    /// not count towards the zero-delay feedback budget: a quiet stretch of the source with many
+    /// not count towards the feedback budget: a quiet stretch of the source with many
     /// deadlines in it is not a feedback cycle.
     #[tokio::test]
     async fn deadlines_between_source_events_do_not_spend_the_feedback_budget() {

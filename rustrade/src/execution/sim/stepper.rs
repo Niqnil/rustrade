@@ -379,8 +379,8 @@ where
     /// - [`SimStepError::WrongEngine`] if `engine` was not built with this stepper's clock, and
     ///   [`SimStepError::StartMismatch`] if its positions on the venues' instruments differ from
     ///   the venues' [`SimStart`](super::SimStart). Both are checked on the first call only.
-    /// - [`RustradeError::SimFeedbackLoop`] if the `Engine` keeps trading on its own fills with no
-    ///   simulated time passing — see [`with_feedback_limit`](Self::with_feedback_limit).
+    /// - [`RustradeError::SimFeedbackLoop`] if the `Engine` keeps trading on its own fills faster
+    ///   than the source supplies events — see [`with_feedback_limit`](Self::with_feedback_limit).
     /// - [`SimStepError::EngineStopped`] if the `Engine` reports a terminal audit.
     /// - [`SimStepError::Misconfigured`] if a venue produces an event its index cannot translate,
     ///   or a simulated instant overflows.
