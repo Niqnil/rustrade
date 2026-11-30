@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`binance-sdk` 78.1.0 → 78.3.0** (`rustrade-execution`, `binance` feature, #1100). The SDK adds a
+  stock options module and a portfolio-margin endpoint, behind features the clients don't enable.
+  Its spot, margin and common modules are unchanged, so the requests the clients send are too.
 - **`databento` 0.64.0 → 0.65.0** (`rustrade-data`, `databento` feature, #1102). It moves to DBN
   0.74.0, which fixes reading a record shorter than its type requires: the decoder returns an
   error where it could read past the record's end or panic. No change to this crate's API.
