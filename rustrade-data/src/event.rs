@@ -423,4 +423,74 @@ mod tests {
 
         assert_eq!(names, ["option_greeks", "trading_status", "price_band"]);
     }
+
+    #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+    fn at(rfc_3339: &str) -> DateTime<Utc> {
+        rfc_3339.parse().unwrap()
+    }
+
+    fn timed(time_exchange: DateTime<Utc>) -> MarketEvent<u8, ()> {
+        MarketEvent {
+            time_exchange,
+            time_received: at("2026-11-30T14:30:00Z"),
+            exchange: ExchangeId::Ibkr,
+            instrument: 7,
+            kind: (),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+    fn an_event_writes_its_times_in_utc_with_0_3_6_or_9_fraction_digits() {
+        for (time, written) in [
+            ("2026-11-30T14:30:00Z", "2026-11-30T14:30:00Z"),
+            ("2026-11-30T14:30:00.1Z", "2026-11-30T14:30:00.100Z"),
+            ("2026-11-30T14:30:00.123Z", "2026-11-30T14:30:00.123Z"),
+            ("2026-11-30T14:30:00.1234Z", "2026-11-30T14:30:00.123400Z"),
+            ("2026-11-30T14:30:00.000001Z", "2026-11-30T14:30:00.000001Z"),
+            (
+                "2026-11-30T14:30:00.0000001Z",
+                "2026-11-30T14:30:00.000000100Z",
+            ),
+            (
+                "2026-11-30T14:30:00.123456789Z",
+                "2026-11-30T14:30:00.123456789Z",
+            ),
+            ("2026-11-30T22:30:00+08:00", "2026-11-30T14:30:00Z"),
+        ] {
+            let json = serde_json::to_value(timed(at(time))).unwrap();
+            assert_eq!(json["time_exchange"], written, "{time}");
+            assert_eq!(json["time_received"], "2026-11-30T14:30:00Z");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+    fn an_event_reads_back_times_written_with_any_offset_and_fraction() {
+        let read = |time: &str| {
+            let json = format!(
+                r#"{{"time_exchange":"{time}","time_received":"2026-11-30T14:30:00Z","exchange":"ibkr","instrument":7,"kind":null}}"#
+            );
+            serde_json::from_str::<MarketEvent<u8, ()>>(&json).map(|event| event.time_exchange)
+        };
+
+        for (time, instant) in [
+            ("2026-11-30T14:30:00Z", "2026-11-30T14:30:00Z"),
+            ("2026-11-30T14:30:00.100Z", "2026-11-30T14:30:00.1Z"),
+            ("2026-11-30T14:30:00.12Z", "2026-11-30T14:30:00.12Z"),
+            (
+                "2026-11-30T14:30:00.123456789Z",
+                "2026-11-30T14:30:00.123456789Z",
+            ),
+            ("2026-11-30T14:30:00+00:00", "2026-11-30T14:30:00Z"),
+            ("2026-11-30T22:30:00.5+08:00", "2026-11-30T14:30:00.5Z"),
+            ("2026-11-30T09:30:00-05:00", "2026-11-30T14:30:00Z"),
+        ] {
+            assert_eq!(read(time).unwrap(), at(instant), "{time}");
+        }
+
+        // A time without an offset names no instant.
+        assert!(read("2026-11-30T14:30:00").is_err());
+        assert!(read("2026-11-30").is_err());
+    }
 }

@@ -19,3 +19,37 @@ pub struct FutureContract<AssetKey> {
     #[serde(with = "chrono::serde::ts_milliseconds")]
     pub expiry: DateTime<Utc>,
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn future(expiry: &str) -> FutureContract<String> {
+        FutureContract {
+            contract_size: dec!(1),
+            settlement_asset: "usd".to_string(),
+            expiry: expiry.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_expiry_is_written_as_whole_milliseconds_since_the_epoch() {
+        let json = serde_json::to_value(future("2026-12-25T08:00:00.999999Z")).unwrap();
+        assert_eq!(json["expiry"], serde_json::json!(1_798_185_600_999_i64));
+
+        let back: FutureContract<String> = serde_json::from_value(json).unwrap();
+        assert_eq!(back, future("2026-12-25T08:00:00.999Z"));
+    }
+
+    #[test]
+    fn an_expiry_before_the_epoch_rounds_down_to_the_millisecond() {
+        // Half a millisecond before the epoch is written as -1, the millisecond that holds it.
+        let json = serde_json::to_value(future("1969-12-31T23:59:59.9995Z")).unwrap();
+        assert_eq!(json["expiry"], serde_json::json!(-1));
+
+        let back: FutureContract<String> = serde_json::from_value(json).unwrap();
+        assert_eq!(back, future("1969-12-31T23:59:59.999Z"));
+    }
+}

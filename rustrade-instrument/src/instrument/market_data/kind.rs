@@ -65,3 +65,52 @@ pub struct MarketDataOptionContract {
     pub expiry: DateTime<Utc>,
     pub strike: Decimal,
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn expiry() -> DateTime<Utc> {
+        "2026-11-20T21:00:00.5Z".parse().unwrap()
+    }
+
+    fn option() -> MarketDataInstrumentKind {
+        MarketDataInstrumentKind::Option(MarketDataOptionContract {
+            kind: OptionKind::Put,
+            exercise: OptionExercise::American,
+            expiry: expiry(),
+            strike: dec!(700.5),
+        })
+    }
+
+    fn future() -> MarketDataInstrumentKind {
+        MarketDataInstrumentKind::Future(MarketDataFutureContract { expiry: expiry() })
+    }
+
+    #[test]
+    fn a_dated_kind_is_named_by_its_utc_expiry_date() {
+        assert_eq!(future().to_string(), "future_2026-11-20-UTC");
+        assert_eq!(
+            option().to_string(),
+            "option_put_american_2026-11-20-UTC_700.5"
+        );
+    }
+
+    #[test]
+    fn a_dated_kind_writes_its_expiry_as_whole_milliseconds_since_the_epoch() {
+        for kind in [future(), option()] {
+            let json = serde_json::to_value(&kind).unwrap();
+            let contract = json.as_object().unwrap().values().next().unwrap();
+            assert_eq!(
+                contract["expiry"],
+                serde_json::json!(1_795_208_400_500_i64),
+                "{json}"
+            );
+
+            let back: MarketDataInstrumentKind = serde_json::from_value(json).unwrap();
+            assert_eq!(back, kind);
+        }
+    }
+}
