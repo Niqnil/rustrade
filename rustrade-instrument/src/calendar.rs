@@ -4,17 +4,19 @@
 //! both from a fixed rule: one close time in a time zone, every weekday, except the market
 //! holidays and early closes listed in its [`SessionDates`].
 
-use chrono::{
-    DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone, Utc,
-    Weekday,
+use jiff::{
+    Timestamp,
+    civil::{Date, Time, Weekday},
+    tz::TimeZone,
 };
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::BTreeSet, fmt::Debug};
+use std::{
+    cmp::Ordering,
+    collections::BTreeSet,
+    fmt::Debug,
+    hash::{Hash, Hasher},
+};
 use thiserror::Error;
-
-/// The IANA time zone a [`DailyClose`] is in, re-exported so a caller needs no `chrono-tz`
-/// dependency of its own: `"America/New_York".parse::<Tz>()`.
-pub use chrono_tz::Tz;
 
 /// When a market's trading sessions close.
 ///
@@ -37,7 +39,7 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say: for example, `after` is past the last
     /// session it knows of.
-    fn next_close_after(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>, CalendarError>;
+    fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError>;
 
     /// The close of the session on the date `instant` falls on, in the calendar's own time zone,
     /// or `None` if that date has no session (a weekend or a holiday).
@@ -49,10 +51,7 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say: for example, the date is outside the
     /// sessions it knows of.
-    fn session_close_on(
-        &self,
-        instant: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, CalendarError>;
+    fn session_close_on(&self, instant: Timestamp) -> Result<Option<Timestamp>, CalendarError>;
 
     /// Whether the session on the date `instant` falls on, in the calendar's own time zone, closes
     /// early: `false` for a regular session and for a date with no session.
@@ -63,11 +62,11 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say, as for
     /// [`session_close_on`](Self::session_close_on).
-    fn closes_early_on(&self, instant: DateTime<Utc>) -> Result<bool, CalendarError>;
+    fn closes_early_on(&self, instant: Timestamp) -> Result<bool, CalendarError>;
 
     /// The time zone the calendar dates its sessions in: the zone whose local date
     /// [`session_close_on`](Self::session_close_on) reads an instant on.
-    fn zone(&self) -> Tz;
+    fn zone(&self) -> TimeZone;
 }
 
 /// Why a [`SessionCalendar`] could not answer.
@@ -79,7 +78,7 @@ pub enum CalendarError {
     #[non_exhaustive]
     OutOfRange {
         /// The instant the calendar was asked from.
-        after: DateTime<Utc>,
+        after: Timestamp,
     },
     /// The calendar could not be consulted, for example because the source it reads from
     /// failed.
@@ -93,7 +92,7 @@ pub enum CalendarError {
 
 impl CalendarError {
     /// [`CalendarError::OutOfRange`].
-    pub fn out_of_range(after: DateTime<Utc>) -> Self {
+    pub fn out_of_range(after: Timestamp) -> Self {
         Self::OutOfRange { after }
     }
 
@@ -117,10 +116,10 @@ impl CalendarError {
 /// year or so ahead and may add one at short notice.
 ///
 /// ```
-/// use chrono::NaiveDate;
+/// use jiff::civil::date;
 /// use rustrade_instrument::calendar::SessionDates;
 ///
-/// let date = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+/// let date = |m, d| date(2026, m, d);
 /// // Thanksgiving, then the half day after it and Christmas Eve.
 /// let dates = SessionDates::new([date(11, 26)], [date(11, 27), date(12, 24)]).unwrap();
 /// assert!(dates.holidays().contains(&date(11, 26)));
@@ -128,8 +127,8 @@ impl CalendarError {
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(try_from = "SessionDatesRepr", into = "SessionDatesRepr")]
 pub struct SessionDates {
-    holidays: BTreeSet<NaiveDate>,
-    early_closes: BTreeSet<NaiveDate>,
+    holidays: BTreeSet<Date>,
+    early_closes: BTreeSet<Date>,
 }
 
 impl SessionDates {
@@ -140,8 +139,8 @@ impl SessionDates {
     ///   to close or close early.
     /// - [`SessionDatesError::HolidayAndEarlyClose`] for a date in both lists.
     pub fn new(
-        holidays: impl IntoIterator<Item = NaiveDate>,
-        early_closes: impl IntoIterator<Item = NaiveDate>,
+        holidays: impl IntoIterator<Item = Date>,
+        early_closes: impl IntoIterator<Item = Date>,
     ) -> Result<Self, SessionDatesError> {
         let holidays = holidays.into_iter().collect::<BTreeSet<_>>();
         let early_closes = early_closes.into_iter().collect::<BTreeSet<_>>();
@@ -162,12 +161,12 @@ impl SessionDates {
     }
 
     /// The days the market does not open.
-    pub fn holidays(&self) -> &BTreeSet<NaiveDate> {
+    pub fn holidays(&self) -> &BTreeSet<Date> {
         &self.holidays
     }
 
     /// The days the market closes early.
-    pub fn early_closes(&self) -> &BTreeSet<NaiveDate> {
+    pub fn early_closes(&self) -> &BTreeSet<Date> {
         &self.early_closes
     }
 }
@@ -177,9 +176,9 @@ impl SessionDates {
 #[serde(deny_unknown_fields)]
 struct SessionDatesRepr {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    holidays: BTreeSet<NaiveDate>,
+    holidays: BTreeSet<Date>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    early_closes: BTreeSet<NaiveDate>,
+    early_closes: BTreeSet<Date>,
 }
 
 impl TryFrom<SessionDatesRepr> for SessionDates {
@@ -211,13 +210,13 @@ pub enum SessionDatesError {
     #[error("{date} is a weekend day, which has no session")]
     Weekend {
         /// The date.
-        date: NaiveDate,
+        date: Date,
     },
     /// `date` is listed as both a holiday and an early close.
     #[error("{date} is listed as both a holiday and an early close")]
     HolidayAndEarlyClose {
         /// The date.
-        date: NaiveDate,
+        date: Date,
     },
 }
 
@@ -233,49 +232,48 @@ pub enum SessionDatesError {
 /// is 20:00 UTC in summer and 21:00 UTC in winter. A close falling in a daylight-saving gap or
 /// overlap is placed as [`instant_at_local`] places it.
 ///
-/// ```
-/// use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
-/// use rustrade_instrument::calendar::{DailyClose, SessionCalendar, SessionDates};
+/// Two rules are equal when their times, dates and zone names are: zones are compared by their
+/// IANA name (an alias by its primary name, so `US/Eastern` equals `America/New_York`), and a
+/// fixed offset by its offset. A zone with neither, such as a POSIX rule, equals any other such
+/// zone here; such a rule also cannot be serialised, which writes the zone's IANA name.
 ///
-/// let close = DailyClose::new(
-///     NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-///     chrono_tz::America::New_York,
-/// );
+/// ```
+/// ```
+/// use jiff::civil::{date, time};
+/// use rustrade_instrument::{
+///     calendar::{DailyClose, SessionCalendar, SessionDates},
+///     zone,
+/// };
+///
+/// let utc = |d, h| date(2026, 11, d).at(h, 0, 0, 0).in_tz("UTC").unwrap().timestamp();
+/// let close = DailyClose::new(time(16, 0, 0, 0), zone::new_york());
 /// // Friday 2026-11-13 after the close: the next close is Monday's.
-/// let after = Utc.with_ymd_and_hms(2026, 11, 13, 22, 0, 0).unwrap();
-/// assert_eq!(
-///     close.next_close_after(after),
-///     Ok(Utc.with_ymd_and_hms(2026, 11, 16, 21, 0, 0).unwrap())
-/// );
+/// assert_eq!(close.next_close_after(utc(13, 22)), Ok(utc(16, 21)));
 ///
 /// // Thanksgiving is a holiday and the day after it closes at 13:00.
-/// let date = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+/// let date = |d| date(2026, 11, d);
 /// let close = close
 ///     .with_dates(
 ///         SessionDates::new([date(26)], [date(27)]).unwrap(),
-///         NaiveTime::from_hms_opt(13, 0, 0),
+///         Some(time(13, 0, 0, 0)),
 ///     )
 ///     .unwrap();
 /// // After Wednesday's close, the next close is Friday's early one, 13:00 EST.
-/// let wednesday = Utc.with_ymd_and_hms(2026, 11, 25, 22, 0, 0).unwrap();
-/// assert_eq!(
-///     close.next_close_after(wednesday),
-///     Ok(Utc.with_ymd_and_hms(2026, 11, 27, 18, 0, 0).unwrap())
-/// );
+/// assert_eq!(close.next_close_after(utc(25, 22)), Ok(utc(27, 18)));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "DailyCloseRepr", into = "DailyCloseRepr")]
 pub struct DailyClose {
-    close: NaiveTime,
-    zone: Tz,
-    early_close: Option<NaiveTime>,
+    close: Time,
+    zone: TimeZone,
+    early_close: Option<Time>,
     dates: SessionDates,
 }
 
 impl DailyClose {
     /// A close at local time `close` in `zone`, every weekday, with no holidays and no early
     /// closes.
-    pub fn new(close: NaiveTime, zone: Tz) -> Self {
+    pub fn new(close: Time, zone: TimeZone) -> Self {
         Self {
             close,
             zone,
@@ -299,7 +297,7 @@ impl DailyClose {
     pub fn with_dates(
         self,
         dates: SessionDates,
-        early_close: Option<NaiveTime>,
+        early_close: Option<Time>,
     ) -> Result<Self, DailyCloseError> {
         match early_close {
             None if !dates.early_closes.is_empty() => Err(DailyCloseError::EarlyCloseMissing),
@@ -318,17 +316,17 @@ impl DailyClose {
     }
 
     /// The local time of day of the regular close.
-    pub fn close(&self) -> NaiveTime {
+    pub fn close(&self) -> Time {
         self.close
     }
 
     /// The zone the close is in.
-    pub fn zone(&self) -> Tz {
-        self.zone
+    pub fn zone(&self) -> &TimeZone {
+        &self.zone
     }
 
     /// The local time of day of the close on an early-close day, if one is set.
-    pub fn early_close(&self) -> Option<NaiveTime> {
+    pub fn early_close(&self) -> Option<Time> {
         self.early_close
     }
 
@@ -339,7 +337,7 @@ impl DailyClose {
 
     /// The local time of day of the session's close on local `date`, or `None` if `date` has no
     /// session.
-    fn close_time_on(&self, date: NaiveDate) -> Option<NaiveTime> {
+    fn close_time_on(&self, date: Date) -> Option<Time> {
         if is_weekend(date) || self.dates.holidays.contains(&date) {
             None
         } else if self.dates.early_closes.contains(&date) {
@@ -353,13 +351,38 @@ impl DailyClose {
     }
 }
 
-/// Ordered by close time, then by zone name, then by early close and dates: [`Tz`] has no order
-/// of its own.
+/// What a [`DailyClose`] compares and hashes its zone by: the zone's IANA name, then its offset
+/// if it is fixed. [`TimeZone`] has no order or hash of its own.
+fn zone_key(zone: &TimeZone) -> (Option<&str>, Option<i32>) {
+    (
+        crate::zone::name(zone),
+        zone.to_fixed_offset().ok().map(|offset| offset.seconds()),
+    )
+}
+
+impl PartialEq for DailyClose {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for DailyClose {}
+
+impl Hash for DailyClose {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.close.hash(state);
+        zone_key(&self.zone).hash(state);
+        self.early_close.hash(state);
+        self.dates.hash(state);
+    }
+}
+
+/// Ordered by close time, then by zone name, then by early close and dates.
 impl Ord for DailyClose {
     fn cmp(&self, other: &Self) -> Ordering {
         self.close
             .cmp(&other.close)
-            .then_with(|| self.zone.name().cmp(other.zone.name()))
+            .then_with(|| zone_key(&self.zone).cmp(&zone_key(&other.zone)))
             .then_with(|| self.early_close.cmp(&other.early_close))
             .then_with(|| self.dates.cmp(&other.dates))
     }
@@ -372,12 +395,12 @@ impl PartialOrd for DailyClose {
 }
 
 impl SessionCalendar for DailyClose {
-    fn next_close_after(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>, CalendarError> {
+    fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
         // A session lies within `holidays + 1` weeks of `after`'s local date: past that date, whose
         // close may already have passed, those weeks hold at least `5 * weeks - 1` weekdays, more
         // than the holidays can take.
         let dates = 7 * (self.dates.holidays.len() + 1);
-        let mut date = local_date(&self.zone, after).ok_or(CalendarError::out_of_range(after))?;
+        let mut date = local_date(&self.zone, after);
         for _ in 0..dates {
             if let Some(time) = self.close_time_on(date)
                 && let Some(close) = instant_at_local(&self.zone, date, time)
@@ -385,16 +408,15 @@ impl SessionCalendar for DailyClose {
             {
                 return Ok(close);
             }
-            date = date.succ_opt().ok_or(CalendarError::out_of_range(after))?;
+            date = date
+                .tomorrow()
+                .map_err(|_| CalendarError::out_of_range(after))?;
         }
         Err(CalendarError::out_of_range(after))
     }
 
-    fn session_close_on(
-        &self,
-        instant: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, CalendarError> {
-        let date = local_date(&self.zone, instant).ok_or(CalendarError::out_of_range(instant))?;
+    fn session_close_on(&self, instant: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
+        let date = local_date(&self.zone, instant);
         self.close_time_on(date)
             .map(|time| {
                 instant_at_local(&self.zone, date, time).ok_or(CalendarError::out_of_range(instant))
@@ -402,14 +424,14 @@ impl SessionCalendar for DailyClose {
             .transpose()
     }
 
-    fn closes_early_on(&self, instant: DateTime<Utc>) -> Result<bool, CalendarError> {
-        let date = local_date(&self.zone, instant).ok_or(CalendarError::out_of_range(instant))?;
+    fn closes_early_on(&self, instant: Timestamp) -> Result<bool, CalendarError> {
+        let date = local_date(&self.zone, instant);
         // `SessionDates` refuses a weekend or holiday early close, so a listed date has a session.
         Ok(self.dates.early_closes.contains(&date))
     }
 
-    fn zone(&self) -> Tz {
-        self.zone
+    fn zone(&self) -> TimeZone {
+        self.zone.clone()
     }
 }
 
@@ -417,14 +439,15 @@ impl SessionCalendar for DailyClose {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DailyCloseRepr {
-    close: NaiveTime,
-    zone: Tz,
+    close: Time,
+    #[serde(with = "crate::zone::serde_name")]
+    zone: TimeZone,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    early_close: Option<NaiveTime>,
+    early_close: Option<Time>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    holidays: BTreeSet<NaiveDate>,
+    holidays: BTreeSet<Date>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    early_closes: BTreeSet<NaiveDate>,
+    early_closes: BTreeSet<Date>,
 }
 
 impl TryFrom<DailyCloseRepr> for DailyClose {
@@ -476,27 +499,24 @@ pub enum DailyCloseError {
     #[error("the early close {early_close} is not before the regular close {close}")]
     EarlyCloseNotBeforeClose {
         /// The early-close time.
-        early_close: NaiveTime,
+        early_close: Time,
         /// The regular close time.
-        close: NaiveTime,
+        close: Time,
     },
     /// The dates were refused.
     #[error(transparent)]
     Dates(#[from] SessionDatesError),
 }
 
-/// The local date of `instant` in `zone`, or `None` if it is past the last representable date.
-fn local_date(zone: &Tz, instant: DateTime<Utc>) -> Option<NaiveDate> {
-    let offset = zone.offset_from_utc_datetime(&instant.naive_utc()).fix();
-    instant
-        .naive_utc()
-        .checked_add_offset(offset)
-        .map(|local| local.date())
+/// The local date of `instant` in `zone`. Every [`Timestamp`] has one: its range leaves room for
+/// any offset.
+fn local_date(zone: &TimeZone, instant: Timestamp) -> Date {
+    zone.to_datetime(instant).date()
 }
 
 /// Whether `date` is a Saturday or a Sunday.
-fn is_weekend(date: NaiveDate) -> bool {
-    matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
+fn is_weekend(date: Date) -> bool {
+    matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
 }
 
 /// The instant at local `time` on local `date` in `zone`.
@@ -517,53 +537,51 @@ fn is_weekend(date: NaiveDate) -> bool {
 /// 2011-12-30, so 16:00 that day is 16:00 on the 31st. A caller that steps through dates and asks
 /// for the next instant strictly after the last one sees it once.
 ///
-/// `None` only if the instant is out of range.
-pub fn instant_at_local<Z: TimeZone>(
-    zone: &Z,
-    date: NaiveDate,
-    time: NaiveTime,
-) -> Option<DateTime<Utc>> {
-    let local = date.and_time(time);
-    match zone.from_local_datetime(&local).earliest() {
-        Some(instant) => Some(instant.with_timezone(&Utc)),
-        None => instant_in_gap(zone, local),
-    }
-}
-
-/// The instant of `local`, which falls in a gap in `zone`, read with the offset in force before
-/// the gap.
-fn instant_in_gap<Z: TimeZone>(zone: &Z, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-    // A gap is at most a day wide (a daylight-saving change is an hour or so; a zone that moved
-    // across the date line skipped a whole day). Find where the clock resumes, to the minute.
-    let resumed = (1..=24 * 60).find_map(|minutes| {
-        zone.from_local_datetime(&local.checked_add_signed(TimeDelta::minutes(minutes))?)
-            .earliest()
-    })?;
-    // `resumed` is at the change of offset or less than a minute after it, so a minute before it
-    // the old offset still held.
-    let before = resumed
-        .naive_utc()
-        .checked_sub_signed(TimeDelta::minutes(1))?;
-    let offset = zone.offset_from_utc_datetime(&before).fix();
-    local.checked_sub_offset(offset).map(|utc| utc.and_utc())
+/// This is the rule RFC 5545 (iCalendar) calls compatible.
+///
+/// `None` only if the instant is outside [`Timestamp`]'s range.
+pub fn instant_at_local(zone: &TimeZone, date: Date, time: Time) -> Option<Timestamp> {
+    zone.to_ambiguous_timestamp(date.to_datetime(time))
+        .compatible()
+        .ok()
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono_tz::{America::New_York, Europe::London};
+    use crate::zone;
+    use jiff::{SignedDuration, ToSpan, civil};
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
+        TimeZone::UTC
+            .to_timestamp(civil::date(y, m, d).at(h, min, s, 0))
+            .unwrap()
     }
 
-    fn at(h: u32, m: u32) -> NaiveTime {
-        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    fn at(h: i8, m: i8) -> Time {
+        civil::time(h, m, 0, 0)
+    }
+
+    fn new_york() -> TimeZone {
+        zone::new_york()
+    }
+
+    fn london() -> TimeZone {
+        zone::get("Europe/London").unwrap()
+    }
+
+    fn apia() -> TimeZone {
+        zone::get("Pacific/Apia").unwrap()
+    }
+
+    /// 14 hours ahead of UTC, the furthest any zone is.
+    fn gmt_minus_14() -> TimeZone {
+        zone::get("Etc/GMT-14").unwrap()
     }
 
     fn new_york_close() -> DailyClose {
-        DailyClose::new(at(16, 0), New_York)
+        DailyClose::new(at(16, 0), new_york())
     }
 
     #[test]
@@ -577,7 +595,7 @@ mod tests {
             Ok(tuesday)
         );
         assert_eq!(
-            close.next_close_after(tuesday - TimeDelta::nanoseconds(1)),
+            close.next_close_after(tuesday - SignedDuration::from_nanos(1)),
             Ok(tuesday)
         );
         // Strictly after: at exactly the close, the next day's.
@@ -616,7 +634,7 @@ mod tests {
             Ok(utc(2026, 11, 16, 21, 0, 0))
         );
         // Friday 23:00 UTC in Tokyo is already Saturday 08:00 there: the next close is Monday.
-        let tokyo = DailyClose::new(at(15, 0), chrono_tz::Asia::Tokyo);
+        let tokyo = DailyClose::new(at(15, 0), zone::get("Asia/Tokyo").unwrap());
         assert_eq!(
             tokyo.next_close_after(utc(2026, 11, 13, 23, 0, 0)),
             Ok(utc(2026, 11, 16, 6, 0, 0))
@@ -653,34 +671,34 @@ mod tests {
         // not exist that day; it falls back on Sunday 2026-10-25 at 02:00 BST to 01:00 GMT, so
         // 01:30 happens twice. A weekday rule never lands on those Sundays, so the helper is
         // checked directly.
-        let gap = NaiveDate::from_ymd_opt(2027, 3, 28).unwrap();
+        let gap = civil::date(2027, 3, 28);
         assert_eq!(
-            instant_at_local(&London, gap, at(1, 30)),
+            instant_at_local(&london(), gap, at(1, 30)),
             Some(utc(2027, 3, 28, 1, 30, 0)),
             "01:30 read in GMT, the offset before the gap: 02:30 BST"
         );
         assert_eq!(
-            instant_at_local(&London, gap, at(1, 0)),
+            instant_at_local(&london(), gap, at(1, 0)),
             Some(utc(2027, 3, 28, 1, 0, 0)),
             "the gap's first minute is the first instant after it: 02:00 BST"
         );
-        let overlap = NaiveDate::from_ymd_opt(2026, 10, 25).unwrap();
+        let overlap = civil::date(2026, 10, 25);
         assert_eq!(
-            instant_at_local(&London, overlap, at(1, 30)),
+            instant_at_local(&london(), overlap, at(1, 30)),
             Some(utc(2026, 10, 25, 0, 30, 0)),
             "01:30 BST, the first of the two"
         );
         // An ordinary local time is placed exactly.
         assert_eq!(
-            instant_at_local(&London, overlap, at(16, 30)),
+            instant_at_local(&london(), overlap, at(16, 30)),
             Some(utc(2026, 10, 25, 16, 30, 0))
         );
         // Samoa moved across the date line by skipping Friday 2011-12-30 whole: from midnight
         // that day, the first local time that exists is a full day later, 00:00 +14:00 on the
         // 31st.
-        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).unwrap();
+        let skipped = civil::date(2011, 12, 30);
         assert_eq!(
-            instant_at_local(&chrono_tz::Pacific::Apia, skipped, at(0, 0)),
+            instant_at_local(&apia(), skipped, at(0, 0)),
             Some(utc(2011, 12, 30, 10, 0, 0)),
             "a gap a whole day wide is still stepped past"
         );
@@ -693,35 +711,35 @@ mod tests {
     fn every_local_time_on_a_spring_forward_day_is_placed_by_the_rule() {
         for (zone, date, gap_start) in [
             (
-                New_York,
-                NaiveDate::from_ymd_opt(2026, 3, 8).unwrap(),
+                new_york(),
+                civil::date(2026, 3, 8),
                 at(2, 0),
             ),
             (
-                London,
-                NaiveDate::from_ymd_opt(2027, 3, 28).unwrap(),
+                london(),
+                civil::date(2027, 3, 28),
                 at(1, 0),
             ),
         ] {
-            let gap_end = gap_start + TimeDelta::hours(1);
-            let mut time = gap_start - TimeDelta::minutes(5);
-            while time < gap_end + TimeDelta::minutes(5) {
+            let gap_end = gap_start + SignedDuration::from_hours(1);
+            let mut time = gap_start - SignedDuration::from_mins(5);
+            while time < gap_end + SignedDuration::from_mins(5) {
                 let instant = instant_at_local(&zone, date, time).unwrap();
-                let shown = instant.with_timezone(&zone).naive_local();
+                let shown = zone.to_datetime(instant);
                 let expected = if (gap_start..gap_end).contains(&time) {
-                    date.and_time(time) + TimeDelta::hours(1)
+                    date.to_datetime(time) + SignedDuration::from_hours(1)
                 } else {
-                    date.and_time(time)
+                    date.to_datetime(time)
                 };
-                assert_eq!(shown, expected, "{zone} {date} {time}");
+                assert_eq!(shown, expected, "{zone:?} {date} {time}");
                 if (gap_start..gap_end).contains(&time) {
                     assert_eq!(
                         Some(instant),
-                        instant_at_local(&zone, date, time + TimeDelta::hours(1)),
-                        "{zone} {date} {time}"
+                        instant_at_local(&zone, date, time + SignedDuration::from_hours(1)),
+                        "{zone:?} {date} {time}"
                     );
                 }
-                time += TimeDelta::seconds(1);
+                time += SignedDuration::from_secs(1);
             }
         }
     }
@@ -733,36 +751,35 @@ mod tests {
     fn every_local_time_on_a_fall_back_day_is_placed_by_the_rule() {
         for (zone, date, overlap_start) in [
             (
-                New_York,
-                NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                new_york(),
+                civil::date(2026, 11, 1),
                 at(1, 0),
             ),
             (
-                London,
-                NaiveDate::from_ymd_opt(2026, 10, 25).unwrap(),
+                london(),
+                civil::date(2026, 10, 25),
                 at(1, 0),
             ),
         ] {
-            let overlap_end = overlap_start + TimeDelta::hours(1);
-            let mut time = overlap_start - TimeDelta::minutes(5);
-            while time < overlap_end + TimeDelta::minutes(5) {
+            let overlap_end = overlap_start + SignedDuration::from_hours(1);
+            let mut time = overlap_start - SignedDuration::from_mins(5);
+            while time < overlap_end + SignedDuration::from_mins(5) {
                 let instant = instant_at_local(&zone, date, time).unwrap();
-                let local = instant.with_timezone(&zone);
                 assert_eq!(
-                    local.naive_local(),
-                    date.and_time(time),
-                    "{zone} {date} {time}"
+                    zone.to_datetime(instant),
+                    date.to_datetime(time),
+                    "{zone:?} {date} {time}"
                 );
                 if (overlap_start..overlap_end).contains(&time) {
                     // The second occurrence is an hour later, so the first is the earlier one.
-                    let second = instant + TimeDelta::hours(1);
+                    let second = instant + SignedDuration::from_hours(1);
                     assert_eq!(
-                        second.with_timezone(&zone).naive_local(),
-                        date.and_time(time),
-                        "{zone} {date} {time}"
+                        zone.to_datetime(second),
+                        date.to_datetime(time),
+                        "{zone:?} {date} {time}"
                     );
                 }
-                time += TimeDelta::seconds(1);
+                time += SignedDuration::from_secs(1);
             }
         }
     }
@@ -770,11 +787,11 @@ mod tests {
     #[test]
     fn a_time_with_seconds_in_a_gap_keeps_them() {
         // 02:59:59.5 EST on 2026-03-08 is 07:59:59.5 UTC, 03:59:59.5 EDT.
-        let date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
-        let time = NaiveTime::from_hms_milli_opt(2, 59, 59, 500).unwrap();
+        let date = civil::date(2026, 3, 8);
+        let time = civil::time(2, 59, 59, 500_000_000);
         assert_eq!(
-            instant_at_local(&New_York, date, time),
-            Some(utc(2026, 3, 8, 7, 59, 59) + TimeDelta::milliseconds(500))
+            instant_at_local(&new_york(), date, time),
+            Some(utc(2026, 3, 8, 7, 59, 59) + SignedDuration::from_millis(500))
         );
     }
 
@@ -783,20 +800,20 @@ mod tests {
     /// Thursday's and Monday's.
     #[test]
     fn a_skipped_weekday_closes_once_after_the_skip() {
-        let apia = chrono_tz::Pacific::Apia;
-        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).unwrap();
-        let saturday = NaiveDate::from_ymd_opt(2011, 12, 31).unwrap();
+        let apia = apia();
+        let skipped = civil::date(2011, 12, 30);
+        let saturday = civil::date(2011, 12, 31);
         assert_eq!(
             instant_at_local(&apia, skipped, at(16, 0)),
             instant_at_local(&apia, saturday, at(16, 0))
         );
 
-        let close = DailyClose::new(at(16, 0), apia);
+        let close = DailyClose::new(at(16, 0), apia.clone());
         let thursday = utc(2011, 12, 30, 2, 0, 0); // 16:00 -10:00 on the 29th
         let friday = utc(2011, 12, 31, 2, 0, 0); // 16:00 +14:00 on the 31st
         let monday = utc(2012, 1, 2, 2, 0, 0);
         assert_eq!(
-            close.next_close_after(thursday - TimeDelta::hours(1)),
+            close.next_close_after(thursday - SignedDuration::from_hours(1)),
             Ok(thursday)
         );
         assert_eq!(close.next_close_after(thursday), Ok(friday));
@@ -807,7 +824,7 @@ mod tests {
     /// dates (the last Sundays of March and October), not the US's.
     #[test]
     fn a_london_close_moves_with_the_uk_clock_change() {
-        let close = DailyClose::new(at(16, 30), London);
+        let close = DailyClose::new(at(16, 30), london());
         // Friday 2026-10-23 (BST), then Monday 2026-10-26 (GMT, after Sunday's change).
         assert_eq!(
             close.next_close_after(utc(2026, 10, 23, 12, 0, 0)),
@@ -835,34 +852,34 @@ mod tests {
         let end = utc(2027, 3, 31, 0, 0, 0);
         while after < end {
             let answer = close.next_close_after(after).unwrap();
-            let local = answer.with_timezone(&New_York);
+            let local = new_york().to_datetime(answer);
             assert!(answer > after, "{after} -> {answer}");
             assert_eq!(local.time(), at(16, 0), "{after} -> {answer}");
             assert!(
-                !matches!(local.weekday(), Weekday::Sat | Weekday::Sun),
+                !matches!(local.weekday(), Weekday::Saturday | Weekday::Sunday),
                 "{after} -> {answer}"
             );
             // No weekday close lies strictly between: the answer's own local date's previous
             // weekday close is not after `after`.
-            let mut previous = local.date_naive().pred_opt().unwrap();
-            while matches!(previous.weekday(), Weekday::Sat | Weekday::Sun) {
-                previous = previous.pred_opt().unwrap();
+            let mut previous = local.date().yesterday().unwrap();
+            while matches!(previous.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                previous = previous.yesterday().unwrap();
             }
-            let previous_close = instant_at_local(&New_York, previous, at(16, 0)).unwrap();
+            let previous_close = instant_at_local(&new_york(), previous, at(16, 0)).unwrap();
             assert!(
                 previous_close <= after,
                 "{after} -> {answer} skips {previous_close}"
             );
-            after += TimeDelta::minutes(97);
+            after += SignedDuration::from_mins(97);
         }
     }
 
     #[test]
     fn the_last_representable_date_is_out_of_range_not_a_panic() {
-        let close = DailyClose::new(at(16, 0), chrono_tz::UTC);
+        let close = DailyClose::new(at(16, 0), TimeZone::UTC);
         assert_eq!(
-            close.next_close_after(DateTime::<Utc>::MAX_UTC),
-            Err(CalendarError::out_of_range(DateTime::<Utc>::MAX_UTC))
+            close.next_close_after(Timestamp::MAX),
+            Err(CalendarError::out_of_range(Timestamp::MAX))
         );
     }
 
@@ -873,15 +890,15 @@ mod tests {
         assert_eq!(json, r#"{"close":"16:00:00","zone":"America/New_York"}"#);
         assert_eq!(serde_json::from_str::<DailyClose>(&json).unwrap(), close);
 
-        let london = DailyClose::new(at(16, 0), London);
+        let london = DailyClose::new(at(16, 0), london());
         assert!(london > close, "Europe/London sorts after America/New_York");
-        assert!(DailyClose::new(at(15, 0), London) < close);
+        assert!(DailyClose::new(at(15, 0), self::london()) < close);
         assert_eq!(close.cmp(&close), Ordering::Equal);
-        assert_eq!((london.close(), london.zone()), (at(16, 0), London));
+        assert_eq!((london.close(), london.zone()), (at(16, 0), &self::london()));
     }
 
-    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn date(y: i16, m: i8, d: i8) -> Date {
+        civil::date(y, m, d)
     }
 
     /// New York at 16:00, with Thanksgiving 2026 (Thursday 11-26) a holiday and the day after it
@@ -925,8 +942,8 @@ mod tests {
     fn a_closure_longer_than_a_week_still_answers() {
         // Every weekday for three weeks from Monday 2026-11-02 is a holiday.
         let holidays = (0..21)
-            .map(|days| date(2026, 11, 2) + TimeDelta::days(days))
-            .filter(|date| !matches!(date.weekday(), Weekday::Sat | Weekday::Sun));
+            .map(|days: i64| date(2026, 11, 2) + days.days())
+            .filter(|date| !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday));
         let close = new_york_close()
             .with_dates(SessionDates::new(holidays, []).unwrap(), None)
             .unwrap();
@@ -957,13 +974,10 @@ mod tests {
         // Friday 03:00 UTC is still Thanksgiving.
         assert_eq!(close.closes_early_on(utc(2026, 11, 28, 3, 0, 0)), Ok(true));
         assert_eq!(close.closes_early_on(utc(2026, 11, 27, 3, 0, 0)), Ok(false));
-        // Out of range is an error, not a panic.
-        let ahead = DailyClose::new(at(16, 0), chrono_tz::Etc::GMTMinus14);
-        let last = DateTime::<Utc>::MAX_UTC;
-        assert_eq!(
-            ahead.closes_early_on(last),
-            Err(CalendarError::out_of_range(last))
-        );
+        // The last instant still has a local date, even 14 hours ahead of UTC: `Timestamp`'s range
+        // leaves room for any offset.
+        let ahead = DailyClose::new(at(16, 0), gmt_minus_14());
+        assert_eq!(ahead.closes_early_on(Timestamp::MAX), Ok(false));
     }
 
     #[test]
@@ -993,10 +1007,10 @@ mod tests {
             close.session_close_on(utc(2026, 11, 24, 3, 0, 0)),
             Ok(Some(utc(2026, 11, 23, 21, 0, 0)))
         );
-        // Out of range is an error, not a panic, even where the local date is past the last one
-        // (`Etc/GMT-14` is 14 hours ahead of UTC).
-        let ahead = DailyClose::new(at(16, 0), chrono_tz::Etc::GMTMinus14);
-        let last = DateTime::<Utc>::MAX_UTC;
+        // A close past the last instant is an error, not a panic (`Etc/GMT-14` is 14 hours ahead
+        // of UTC, so the last instant's local date is 9999-12-31, whose close is out of range).
+        let ahead = DailyClose::new(at(16, 0), gmt_minus_14());
+        let last = Timestamp::MAX;
         assert_eq!(
             ahead.session_close_on(last),
             Err(CalendarError::out_of_range(last))
@@ -1156,9 +1170,6 @@ mod tests {
 
     #[test]
     fn the_calendar_gives_its_zone() {
-        assert_eq!(
-            SessionCalendar::zone(&new_york_close()),
-            chrono_tz::America::New_York
-        );
+        assert_eq!(SessionCalendar::zone(&new_york_close()), new_york());
     }
 }

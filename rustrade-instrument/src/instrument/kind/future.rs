@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 pub struct FutureContract<AssetKey> {
     pub contract_size: Decimal,
     pub settlement_asset: AssetKey,
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub expiry: DateTime<Utc>,
+    #[serde(with = "crate::epoch_millis")]
+    pub expiry: Timestamp,
 }
 
 #[cfg(test)]

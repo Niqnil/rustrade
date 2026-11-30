@@ -58,6 +58,12 @@ pub mod index;
 // from the crate root.
 pub mod calendar;
 
+// Documented in the module itself, as `calendar` is.
+pub mod zone;
+
+// Documented in the module itself, as `calendar` is.
+pub mod epoch_millis;
+
 /// Corporate-action market facts (e.g. stock splits) and date-resolution helpers.
 ///
 /// eg/ `CorporateActionKind`, `split_effective_instant`, etc.

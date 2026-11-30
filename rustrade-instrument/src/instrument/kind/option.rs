@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -29,8 +29,8 @@ pub struct OptionContract<AssetKey> {
     pub exercise: OptionExercise,
     #[serde(default)]
     pub settlement: OptionSettlement,
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub expiry: DateTime<Utc>,
+    #[serde(with = "crate::epoch_millis")]
+    pub expiry: Timestamp,
     pub strike: Decimal,
 }
 /// [`OptionContract`] kind - Put or Call.
@@ -161,7 +161,7 @@ mod tests {
         let back: OptionContract<String> = serde_json::from_value(json).unwrap();
         assert_eq!(
             back.expiry,
-            "2026-11-20T21:00:00.123Z".parse::<DateTime<Utc>>().unwrap()
+            "2026-11-20T21:00:00.123Z".parse::<Timestamp>().unwrap()
         );
     }
 

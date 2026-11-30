@@ -43,9 +43,10 @@ smol_str = { workspace = true, features = ["serde"]}
 rust_decimal = { workspace = true }
 
 # Misc
-chrono = { workspace = true, features = ["serde"] }
-# IANA time zones for a session calendar's close, which moves with daylight saving.
-chrono-tz = { workspace = true, features = ["serde"] }
+# Dates, times and IANA zones (a session close moves with daylight saving). The zone database
+# is compiled in (`tzdb-bundle-always`, set in the workspace manifest); `jiff-tzdb` gives its version.
+jiff = { workspace = true }
+jiff-tzdb = { workspace = true }
 derive_more = { workspace = true, features = ["display"] }
 thiserror = { workspace = true }
 

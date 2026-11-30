@@ -1,5 +1,5 @@
 use crate::instrument::kind::option::{OptionExercise, OptionKind};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -38,12 +38,12 @@ impl Display for MarketDataInstrumentKind {
                 MarketDataInstrumentKind::Perpetual => "perpetual".to_string(),
                 MarketDataInstrumentKind::Cfd => "cfd".to_string(),
                 MarketDataInstrumentKind::Future(contract) =>
-                    format!("future_{}-UTC", contract.expiry.date_naive()),
+                    format!("future_{}-UTC", jiff::tz::Offset::UTC.to_datetime(contract.expiry).date()),
                 MarketDataInstrumentKind::Option(contract) => format!(
                     "option_{}_{}_{}-UTC_{}",
                     contract.kind,
                     contract.exercise,
-                    contract.expiry.date_naive(),
+                    jiff::tz::Offset::UTC.to_datetime(contract.expiry).date(),
                     contract.strike,
                 ),
             }
@@ -53,16 +53,16 @@ impl Display for MarketDataInstrumentKind {
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Deserialize, Serialize)]
 pub struct MarketDataFutureContract {
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub expiry: DateTime<Utc>,
+    #[serde(with = "crate::epoch_millis")]
+    pub expiry: Timestamp,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Deserialize, Serialize)]
 pub struct MarketDataOptionContract {
     pub kind: OptionKind,
     pub exercise: OptionExercise,
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub expiry: DateTime<Utc>,
+    #[serde(with = "crate::epoch_millis")]
+    pub expiry: Timestamp,
     pub strike: Decimal,
 }
 
@@ -72,7 +72,7 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
-    fn expiry() -> DateTime<Utc> {
+    fn expiry() -> Timestamp {
         "2026-11-20T21:00:00.5Z".parse().unwrap()
     }
 

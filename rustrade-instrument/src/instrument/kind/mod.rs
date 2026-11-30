@@ -7,7 +7,7 @@ use crate::instrument::{
         MarketDataFutureContract, MarketDataInstrumentKind, MarketDataOptionContract,
     },
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -103,7 +103,7 @@ impl<AssetKey> InstrumentKind<AssetKey> {
 
     /// Returns the contract expiry instant for expiring kinds (`Future` & `Option`), and `None`
     /// for the non-expiring `Spot`, `Perpetual` & `Cfd` kinds.
-    pub fn expiry(&self) -> Option<DateTime<Utc>> {
+    pub fn expiry(&self) -> Option<Timestamp> {
         match self {
             InstrumentKind::Spot | InstrumentKind::Perpetual(_) | InstrumentKind::Cfd(_) => None,
             InstrumentKind::Future(kind) => Some(kind.expiry),
@@ -243,11 +243,13 @@ impl<AssetKey> From<&InstrumentKind<AssetKey>> for MarketDataInstrumentKind {
 mod tests {
     use super::*;
     use crate::instrument::kind::option::{OptionExercise, OptionKind, OptionSettlement};
-    use chrono::TimeZone;
 
-    fn expiry(day: u32) -> DateTime<Utc> {
+    fn expiry(day: i8) -> Timestamp {
         #[allow(clippy::unwrap_used)] // Test code: a hardcoded valid date cannot fail.
-        Utc.with_ymd_and_hms(2026, 7, day, 0, 0, 0).unwrap()
+        jiff::civil::date(2026, 7, day)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
     }
 
     fn spot() -> InstrumentKind<&'static str> {
@@ -268,7 +270,7 @@ mod tests {
         })
     }
 
-    fn future(day: u32) -> InstrumentKind<&'static str> {
+    fn future(day: i8) -> InstrumentKind<&'static str> {
         InstrumentKind::Future(FutureContract {
             contract_size: Decimal::ONE,
             settlement_asset: "usdt",
@@ -276,7 +278,7 @@ mod tests {
         })
     }
 
-    fn option(day: u32, strike: Decimal) -> InstrumentKind<&'static str> {
+    fn option(day: i8, strike: Decimal) -> InstrumentKind<&'static str> {
         InstrumentKind::Option(OptionContract {
             contract_size: Decimal::ONE,
             settlement_asset: "usdt",

@@ -64,7 +64,6 @@ mod tests {
             kind::{MarketDataFutureContract, MarketDataInstrumentKind, MarketDataOptionContract},
         },
     };
-    use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
 
     #[test]
@@ -95,7 +94,7 @@ mod tests {
                     "btc",
                     "usd",
                     MarketDataInstrumentKind::Future(MarketDataFutureContract {
-                        expiry: Utc.timestamp_millis_opt(1703980800000).unwrap(),
+                        expiry: jiff::Timestamp::from_millisecond(1703980800000).unwrap(),
                     }),
                 )),
             },
@@ -128,7 +127,7 @@ mod tests {
                     MarketDataInstrumentKind::Option(MarketDataOptionContract {
                         kind: OptionKind::Call,
                         exercise: OptionExercise::American,
-                        expiry: Utc.timestamp_millis_opt(1703980800000).unwrap(),
+                        expiry: jiff::Timestamp::from_millisecond(1703980800000).unwrap(),
                         strike: dec!(50000),
                     }),
                 ))),
@@ -153,7 +152,7 @@ mod tests {
                     MarketDataInstrumentKind::Option(MarketDataOptionContract {
                         kind: OptionKind::Put,
                         exercise: OptionExercise::Bermudan,
-                        expiry: Utc.timestamp_millis_opt(1703980800000).unwrap(),
+                        expiry: jiff::Timestamp::from_millisecond(1703980800000).unwrap(),
                         strike: dec!(50000.0),
                     }),
                 ))),

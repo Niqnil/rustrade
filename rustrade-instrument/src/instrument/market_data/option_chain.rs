@@ -16,7 +16,7 @@
 //! # Example
 //!
 //! ```
-//! use chrono::NaiveDate;
+//! use jiff::civil::date;
 //! use rust_decimal_macros::dec;
 //! use rustrade_instrument::{
 //!     exchange::ExchangeId,
@@ -30,8 +30,8 @@
 //!     ExchangeId::Ibkr,
 //!     dec!(100),
 //!     vec![
-//!         NaiveDate::from_ymd_opt(2024, 1, 19).unwrap(),
-//!         NaiveDate::from_ymd_opt(2024, 2, 16).unwrap(),
+//!         date(2024, 1, 19),
+//!         date(2024, 2, 16),
 //!     ],
 //!     vec![dec!(145), dec!(150), dec!(155)],
 //!     None, // IBKR doesn't provide exercise style
@@ -53,7 +53,10 @@ use crate::{
         market_data::kind::MarketDataOptionContract,
     },
 };
-use chrono::{NaiveDate, NaiveTime};
+use jiff::{
+    civil::{Date, Time},
+    tz::Offset,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -69,6 +72,14 @@ pub enum OptionChainError {
     /// `exercise` parameter is passed to `to_contracts()`.
     #[error("exercise style required: descriptor has no exercise field and none provided")]
     ExerciseRequired,
+
+    /// An expiration's midnight UTC, the instant a contract's expiry is set to, is outside the
+    /// range of instants (it is 9999-12-31, or before -9999-01-02).
+    #[error("expiration {expiration} is outside the range of instants")]
+    ExpirationOutOfRange {
+        /// The expiration.
+        expiration: Date,
+    },
 }
 
 /// Option chain descriptor for cross-exchange option discovery.
@@ -99,7 +110,7 @@ pub struct OptionChainDescriptor {
     pub multiplier: Decimal,
 
     /// Available expiration dates, sorted ascending.
-    pub expirations: Vec<NaiveDate>,
+    pub expirations: Vec<Date>,
 
     /// Available strike prices, sorted ascending.
     pub strikes: Vec<Decimal>,
@@ -124,7 +135,7 @@ impl OptionChainDescriptor {
     pub fn new(
         exchange: ExchangeId,
         multiplier: Decimal,
-        expirations: Vec<NaiveDate>,
+        expirations: Vec<Date>,
         strikes: Vec<Decimal>,
         exercise: Option<OptionExercise>,
     ) -> Self {
@@ -165,7 +176,11 @@ impl OptionChainDescriptor {
         let mut contracts = Vec::with_capacity(self.contract_count());
 
         for expiration in &self.expirations {
-            let expiry = expiration.and_time(NaiveTime::MIN).and_utc();
+            let expiry = Offset::UTC
+                .to_timestamp(expiration.to_datetime(Time::midnight()))
+                .map_err(|_| OptionChainError::ExpirationOutOfRange {
+                    expiration: *expiration,
+                })?;
 
             for &strike in &self.strikes {
                 contracts.push(MarketDataOptionContract {
@@ -215,7 +230,6 @@ impl fmt::Display for OptionChainDescriptor {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::Timelike;
     use rust_decimal_macros::dec;
 
     fn sample_descriptor() -> OptionChainDescriptor {
@@ -223,8 +237,8 @@ mod tests {
             ExchangeId::Ibkr,
             dec!(100),
             vec![
-                NaiveDate::from_ymd_opt(2024, 1, 19).unwrap(),
-                NaiveDate::from_ymd_opt(2024, 2, 16).unwrap(),
+                jiff::civil::date(2024, 1, 19),
+                jiff::civil::date(2024, 2, 16),
             ],
             vec![dec!(145), dec!(150), dec!(155)],
             None,
@@ -291,13 +305,9 @@ mod tests {
             .to_contracts(Some(OptionExercise::American))
             .unwrap();
 
-        let expiry = contracts[0].expiry;
-        assert_eq!(expiry.hour(), 0);
-        assert_eq!(expiry.minute(), 0);
-        assert_eq!(expiry.second(), 0);
         assert_eq!(
-            expiry.date_naive(),
-            NaiveDate::from_ymd_opt(2024, 1, 19).unwrap()
+            contracts[0].expiry,
+            "2024-01-19T00:00:00Z".parse::<jiff::Timestamp>().unwrap()
         );
     }
 
