@@ -102,7 +102,10 @@ impl<'de> serde::Deserialize<'de> for BitfinexTrade {
                     id,
                     time: datetime_utc_from_epoch_duration(std::time::Duration::from_millis(
                         time_millis,
-                    )),
+                    ))
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(format!("time out of range: {time_millis} ms"))
+                    })?,
                     price,
                     amount: amount.abs(),
                     side,

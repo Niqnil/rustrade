@@ -165,7 +165,8 @@ mod tests {
                         quantity: dec!(0.009),
                         time: datetime_utc_from_epoch_duration(Duration::from_millis(
                             1665523974217,
-                        )),
+                        ))
+                        .unwrap(),
                     },
                 }
             );
