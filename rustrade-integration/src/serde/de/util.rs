@@ -17,32 +17,36 @@ where
 }
 
 /// Deserialise a `u64` milliseconds value as `DateTime<Utc>`.
+///
+/// A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
 pub fn de_u64_epoch_ms_as_datetime_utc<'de, D>(
     deserializer: D,
 ) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
-    serde::de::Deserialize::deserialize(deserializer).map(|epoch_ms| {
-        datetime_utc_from_epoch_duration(std::time::Duration::from_millis(epoch_ms))
-    })
+    serde::de::Deserialize::deserialize(deserializer).and_then(epoch_ms_as_datetime_utc)
 }
 
 /// Deserialise a &str "u64" milliseconds value as `DateTime<Utc>`.
+///
+/// A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
 pub fn de_str_u64_epoch_ms_as_datetime_utc<'de, D>(
     deserializer: D,
 ) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
-    de_str(deserializer).map(|epoch_ms| {
-        datetime_utc_from_epoch_duration(std::time::Duration::from_millis(epoch_ms))
-    })
+    de_str(deserializer).and_then(epoch_ms_as_datetime_utc)
 }
 
 /// Deserialise a &str "f64" milliseconds value as `DateTime<Utc>`.
+///
+/// The fraction of a millisecond is dropped. A negative, non-finite or out-of-range value is
+/// refused with an error.
 // cast_sign_loss: guard below ensures epoch_ms >= 0.0
-// cast_possible_truncation: f64 as u64 saturates per Rust 1.45+; sub-ms precision discarded intentionally
+// cast_possible_truncation: f64 as u64 saturates per Rust 1.45+, and a saturated value is past the
+// range of DateTime<Utc>, so it is refused below; sub-ms precision discarded intentionally
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn de_str_f64_epoch_ms_as_datetime_utc<'de, D>(
     deserializer: D,
@@ -56,29 +60,59 @@ where
                 "invalid epoch_ms: {epoch_ms}"
             )));
         }
-        Ok(datetime_utc_from_epoch_duration(
-            std::time::Duration::from_millis(epoch_ms as u64),
-        ))
+        epoch_ms_as_datetime_utc(epoch_ms as u64)
     })
 }
 
-/// Deserialise a &str "f64" seconds value as `DateTime<Utc>`.
+/// Deserialise a &str decimal seconds value, such as `"1661978265.280067"`, as `DateTime<Utc>`.
+///
+/// The string must be ASCII digits with an optional fractional part (`"1661978265"`,
+/// `"1661978265.5"`); a sign, an exponent or surrounding whitespace is refused. The decimal is
+/// read exactly, so every fractional digit down to the nanosecond is kept; digits past the ninth
+/// are dropped. A value past the latest instant `DateTime<Utc>` can hold is refused with an error.
 pub fn de_str_f64_epoch_s_as_datetime_utc<'de, D>(
     deserializer: D,
 ) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
-    de_str(deserializer).and_then(|epoch_s: f64| {
-        if !epoch_s.is_finite() || epoch_s < 0.0 {
-            return Err(serde::de::Error::custom(format!(
-                "invalid epoch_s: {epoch_s}"
-            )));
-        }
-        Ok(datetime_utc_from_epoch_duration(
-            std::time::Duration::from_secs_f64(epoch_s),
-        ))
-    })
+    let epoch_s: &str = serde::de::Deserialize::deserialize(deserializer)?;
+    let (secs, nanos) = parse_decimal_epoch_s(epoch_s)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid epoch_s: {epoch_s:?}")))?;
+    epoch_as_datetime_utc(secs, nanos)
+        .ok_or_else(|| serde::de::Error::custom(format!("epoch_s out of range: {epoch_s}")))
+}
+
+/// The instant `epoch_ms` milliseconds after the epoch, or an error past `DateTime<Utc>`'s range.
+fn epoch_ms_as_datetime_utc<E: serde::de::Error>(
+    epoch_ms: u64,
+) -> Result<chrono::DateTime<chrono::Utc>, E> {
+    let duration = std::time::Duration::from_millis(epoch_ms);
+    epoch_as_datetime_utc(duration.as_secs(), duration.subsec_nanos())
+        .ok_or_else(|| E::custom(format!("epoch_ms out of range: {epoch_ms}")))
+}
+
+/// The instant `secs` seconds and `nanos` nanoseconds after the epoch, if `DateTime<Utc>` can hold
+/// it.
+fn epoch_as_datetime_utc(secs: u64, nanos: u32) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+}
+
+/// Split a decimal seconds string into whole seconds and nanoseconds, without going through a
+/// float. `None` unless it is ASCII digits with an optional `.` and fractional digits.
+fn parse_decimal_epoch_s(epoch_s: &str) -> Option<(u64, u32)> {
+    let (whole, fraction) = epoch_s.split_once('.').unwrap_or((epoch_s, ""));
+    let all_digits = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit());
+    if whole.is_empty() || !all_digits(whole) || !all_digits(fraction) {
+        return None;
+    }
+    let secs = whole.parse().ok()?;
+    let nanos = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(9)
+        .fold(0_u32, |nanos, digit| nanos * 10 + u32::from(digit - b'0'));
+    Some((secs, nanos))
 }
 
 /// Assists deserialisation of sequences by attempting to extract & parse the next element in the
@@ -181,20 +215,94 @@ mod tests {
     }
 
     #[test]
-    fn fractional_seconds_in_a_string_read_to_within_a_microsecond() {
-        // The string is read as an `f64`, whose spacing near 1.66e9 is about 0.24 µs, so the last
-        // microsecond digit may not survive: this reads as ...280066 µs.
-        let time = read!(StrF64S, r#""1661978265.280067""#).unwrap();
-        let error = (time - at("2022-08-31T20:37:45.280067Z"))
-            .num_nanoseconds()
-            .unwrap();
-        assert!(error.abs() < 1_000, "{time}");
+    fn fractional_seconds_in_a_string_read_exactly() {
+        // Read as a decimal, not an `f64` (whose spacing near 1.66e9 is about 0.24 µs).
+        assert_eq!(
+            read!(StrF64S, r#""1661978265.280067""#).unwrap(),
+            at("2022-08-31T20:37:45.280067Z")
+        );
+        assert_eq!(
+            read!(StrF64S, r#""1661978265.123456789""#).unwrap(),
+            at("2022-08-31T20:37:45.123456789Z")
+        );
+        assert_eq!(
+            read!(StrF64S, r#""1661978265.5""#).unwrap(),
+            at("2022-08-31T20:37:45.5Z")
+        );
+        assert_eq!(
+            read!(StrF64S, r#""1661978265.""#).unwrap(),
+            at("2022-08-31T20:37:45Z")
+        );
         assert_eq!(
             read!(StrF64S, r#""1661978265""#).unwrap(),
             at("2022-08-31T20:37:45Z")
         );
-        for refused in [r#""-1""#, r#""NaN""#, r#""inf""#, "1661978265.280067"] {
+        // Digits past the nanosecond are dropped, not rounded.
+        assert_eq!(
+            read!(StrF64S, r#""1661978265.1234567899""#).unwrap(),
+            at("2022-08-31T20:37:45.123456789Z")
+        );
+        for refused in [
+            r#""-1""#,
+            r#""+1""#,
+            r#""NaN""#,
+            r#""inf""#,
+            r#""1.6e9""#,
+            r#"".5""#,
+            r#""""#,
+            r#"" 1""#,
+            r#""1.2.3""#,
+            r#""1.-2""#,
+            "1661978265.280067",
+        ] {
             assert!(read!(StrF64S, refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_instant_past_the_latest_datetime_is_refused_rather_than_a_panic() {
+        let last = DateTime::<Utc>::MAX_UTC;
+        let last_ms = last.timestamp_millis();
+        let last_ms_time = DateTime::from_timestamp_millis(last_ms).unwrap();
+        let past_ms = last_ms + 1;
+
+        assert_eq!(read!(U64Ms, &last_ms.to_string()).unwrap(), last_ms_time);
+        assert!(read!(U64Ms, &past_ms.to_string()).is_err());
+        assert!(read!(U64Ms, &u64::MAX.to_string()).is_err());
+
+        assert_eq!(
+            read!(StrU64Ms, &format!(r#""{last_ms}""#)).unwrap(),
+            last_ms_time
+        );
+        assert!(read!(StrU64Ms, &format!(r#""{past_ms}""#)).is_err());
+        assert!(read!(StrU64Ms, &format!(r#""{}""#, u64::MAX)).is_err());
+
+        assert_eq!(
+            read!(StrF64Ms, &format!(r#""{last_ms}""#)).unwrap(),
+            last_ms_time
+        );
+        for refused in ["1e30", "1e300", &format!("{past_ms}.0")] {
+            assert!(
+                read!(StrF64Ms, &format!(r#""{refused}""#)).is_err(),
+                "{refused}"
+            );
+        }
+
+        let last_s = last.timestamp();
+        assert_eq!(
+            read!(StrF64S, &format!(r#""{last_s}.999999999""#)).unwrap(),
+            last
+        );
+        for refused in [
+            format!("{}", last_s + 1),
+            u64::MAX.to_string(),
+            format!("{}0", u64::MAX),
+            "9223372036854775808".to_string(), // i64::MAX + 1
+        ] {
+            assert!(
+                read!(StrF64S, &format!(r#""{refused}""#)).is_err(),
+                "{refused}"
+            );
         }
     }
 }
