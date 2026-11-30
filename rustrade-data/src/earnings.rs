@@ -341,8 +341,9 @@ mod tests {
             (day(2024, 2, 29), day(2024, 2, 29)),
             (day(2024, 3, 2), day(2024, 2, 29)),
             (day(2024, 2, 26), day(2024, 2, 29)),
-            // February's length moves its midpoint: 15 days after 31 January is nearer 29
-            // February (14 days on), and 14 days after it ties with 28 February.
+            // February's length moves its midpoint. 15 Feb 2024 is 15 days after 31 Jan and 14
+            // before 29 Feb, so it rounds to 29 Feb; 14 Feb is 14 and 15, so it rounds back to
+            // 31 Jan. In 2023, 14 Feb is 14 from each end, a tie that goes to its own month.
             (day(2024, 2, 15), day(2024, 2, 29)),
             (day(2024, 2, 14), day(2024, 1, 31)),
             (day(2023, 2, 14), day(2023, 2, 28)),

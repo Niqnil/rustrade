@@ -44,6 +44,25 @@ mod tests {
     }
 
     #[test]
+    fn an_expiry_that_is_not_whole_milliseconds_is_refused() {
+        let with_expiry = |expiry: serde_json::Value| {
+            let mut json = serde_json::to_value(future("2026-12-25T08:00:00Z")).unwrap();
+            json["expiry"] = expiry;
+            serde_json::from_value::<FutureContract<String>>(json)
+        };
+        // The integer form reads back, so the refusals below are about the expiry alone.
+        assert!(with_expiry(serde_json::json!(1_798_185_600_000_i64)).is_ok());
+
+        for expiry in [
+            serde_json::json!("2026-12-25T08:00:00Z"),
+            serde_json::json!(1.5e12),
+            serde_json::json!("1798185600000"),
+        ] {
+            assert!(with_expiry(expiry.clone()).is_err(), "{expiry}");
+        }
+    }
+
+    #[test]
     fn an_expiry_before_the_epoch_rounds_down_to_the_millisecond() {
         // Half a millisecond before the epoch is written as -1, the millisecond that holds it.
         let json = serde_json::to_value(future("1969-12-31T23:59:59.9995Z")).unwrap();
