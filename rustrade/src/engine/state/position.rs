@@ -565,6 +565,9 @@ impl<AssetKey: Debug + Clone, InstrumentKey> PositionManager<AssetKey, Instrumen
 ///   default, kept apart from realised PnL as for any position.
 /// - Zero unrealised PnL until the first market price for the instrument arrives.
 /// - `quantity_abs_max` equal to `quantity_abs`, and no [`TradeId`]s.
+/// - The orders from [`PositionSeed::with_orders_enter`] as its
+///   [`orders_enter`](Position::orders_enter), none by default, so a charge on a loan one of them
+///   took is applied to it.
 ///
 /// No [`Trade`] is generated, so nothing reaches the audit stream or the trading summary until the
 /// position changes. When it closes, its realised PnL is measured from the seeded
@@ -616,6 +619,11 @@ pub struct PositionSeed {
     /// deserialised seed.
     #[serde(default)]
     pub carry_base: Decimal,
+    /// The venue's ids of the orders that opened or added to the position, each once. Empty by
+    /// default, including when absent from a deserialised seed. See
+    /// [`PositionSeed::with_orders_enter`].
+    #[serde(default)]
+    pub orders_enter: Vec<OrderId>,
 }
 
 impl PositionSeed {
@@ -638,6 +646,7 @@ impl PositionSeed {
             fees_enter: Decimal::ZERO,
             carry: Decimal::ZERO,
             carry_base: Decimal::ZERO,
+            orders_enter: Vec::new(),
         }
     }
 
@@ -670,6 +679,9 @@ impl PositionSeed {
     /// when the carry was read, not with an earlier true entry time. A venue position seeded by
     /// [`Self::from_venue_position`] does this, with the time the client read it; a client clock
     /// behind the venue's would let a replayed flow already in the carry be added again.
+    ///
+    /// One exception: a charge on a loan taken by an order given to
+    /// [`Self::with_orders_enter`] is added whenever it is stamped, so the carry must leave it out.
     pub fn with_carry(self, carry: Decimal) -> Self {
         Self { carry, ..self }
     }
@@ -682,6 +694,34 @@ impl PositionSeed {
     /// There is no seed for carry in any other asset: [`AssetCarry::other`] starts empty.
     pub fn with_carry_base(self, carry_base: Decimal) -> Self {
         Self { carry_base, ..self }
+    }
+
+    /// Set the venue's ids of the orders that opened or added to the position, so a charge on a
+    /// loan one of them took is applied to it, as for a position built from those orders' fills.
+    /// Each id is kept once, in the order given; an id given again is ignored. Without this the
+    /// seed names no order, and such a charge is
+    /// [`LoanOfOtherOrder`](CarryUpdate::LoanOfOtherOrder) and not applied.
+    ///
+    /// The charge names its loan
+    /// ([`CashFlow::loan`](rustrade_execution::cash_flow::CashFlow::loan)), which links it to the
+    /// order whenever it is stamped. A venue can stamp it before the seed's `time_enter`, as
+    /// Binance stamps an `ON_BORROW` charge at the start of the hour the loan was taken in, and it
+    /// is still applied. So, unlike other flows (see [`Self::with_carry`]), the seeded carry must
+    /// leave out the charges on these orders' loans, or they are counted twice.
+    ///
+    /// An order is not checked against the other seeds: the same order in two positions on one
+    /// instrument makes a charge on its loan [`SeveralOpen`](CarryUpdate::SeveralOpen).
+    pub fn with_orders_enter(self, orders: impl IntoIterator<Item = OrderId>) -> Self {
+        let mut orders_enter: Vec<OrderId> = Vec::new();
+        for order in orders {
+            if !orders_enter.contains(&order) {
+                orders_enter.push(order);
+            }
+        }
+        Self {
+            orders_enter,
+            ..self
+        }
     }
 
     /// Validate this seed against `manager` and insert it as an open [`Position`].
@@ -745,7 +785,7 @@ impl PositionSeed {
             time_enter: self.time_enter,
             time_exchange_update: self.time_enter,
             trades: Vec::new(),
-            orders_enter: Vec::new(),
+            orders_enter: self.orders_enter,
             contract_size,
         };
         manager.positions.insert(position_id, position);
@@ -1050,7 +1090,8 @@ pub struct Position<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
 
     /// The venue's [`OrderId`]s of the orders whose [`Trade`]s opened or added to this
     /// [`Position`], each once, in the order their first such trade arrived. An order whose trades
-    /// only reduced it is not here, and neither is one behind a [`PositionSeed`].
+    /// only reduced it is not here. A seeded position starts with the orders given to
+    /// [`PositionSeed::with_orders_enter`], none by default.
     ///
     /// Read by `InstrumentState::update_from_cash_flow`: a charge on a new loan that names the
     /// order which took the loan ([`CashFlow::loan`](rustrade_execution::cash_flow::CashFlow::loan))

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`PositionSeed::with_orders_enter`: name the orders behind a seeded position** (`rustrade`).
+  A seeded position named no order, so a charge on a loan its opening order took (`CashFlow::loan`,
+  such as a Binance `ON_BORROW` charge linked after `BinanceMargin::recall_loans`) was
+  `CarryUpdate::LoanOfOtherOrder` and never reached its carry. The orders given here become the
+  position's `orders_enter`, each once, so such a charge is applied whenever it is stamped, as
+  for a position built from those orders' fills. Because it is applied even when stamped before
+  the seed's `time_enter`, carry seeded with `with_carry` must leave those charges out. The new
+  `orders_enter` field is `#[serde(default)]`, so a seed saved before it still loads, and
+  `from_venue_position` leaves it empty.
+
 - **Timestamp decoding benchmark** (`rustrade-data`, benches only). The new `decode` benchmark
   times reading each timestamp wire format the integrations accept, alone and inside a whole
   trade frame: RFC 3339 with 0, 3, 6 and 9 fractional digits, integer epoch milliseconds, and

@@ -1895,8 +1895,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   traded yet, as one resting on the book, or traded only into an earlier position, or only
     ///   reduced this one. Logged at WARN when the flow is no older than the session start, and
     ///   at DEBUG when it is older, as for [`NoOpenPosition`](CarryUpdate::NoOpenPosition). A
-    ///   position seeded with [`PositionSeed`](super::position::PositionSeed) names no order, so a
-    ///   charge on a loan taken before the seed is not applied to it.
+    ///   position seeded with [`PositionSeed`](super::position::PositionSeed) names only the
+    ///   orders given to
+    ///   [`PositionSeed::with_orders_enter`](super::position::PositionSeed::with_orders_enter).
     /// - [`SeveralOpen`](CarryUpdate::SeveralOpen) for a flow that names no loan under
     ///   [`OmsMode::Hedging`]: the venue charges the instrument, not a slot, so which position the
     ///   flow belongs to is unknown. WARN.
@@ -5552,7 +5553,7 @@ mod tests {
         assert_eq!(netting_carry(&state), dec!(-0.25));
     }
 
-    /// A seeded position names no order, so a charge on a loan is not given to it.
+    /// A seeded position given no orders names none, so a charge on a loan is not given to it.
     #[test]
     fn a_charge_on_a_loan_is_not_given_to_a_seeded_position() {
         let mut state = instrument_state(OmsMode::Netting);
@@ -5575,6 +5576,86 @@ mod tests {
 
         assert_eq!(update, CarryUpdate::LoanOfOtherOrder);
         assert_eq!(netting_carry(&state), Decimal::ZERO);
+    }
+
+    /// A charge on the loan of an order given to `PositionSeed::with_orders_enter` is the seeded
+    /// position's whenever it is stamped, even before the seed's `time_enter`, as for a position
+    /// built from that order's fill; it adds to the seeded carry. A charge on another order's
+    /// loan is still left out.
+    #[test]
+    fn a_charge_on_the_loan_of_a_seeded_order_is_applied_whenever_stamped() {
+        let mut state = instrument_state(OmsMode::Netting);
+        let quote = state.instrument.underlying.quote;
+        crate::engine::state::position::PositionSeed::new(
+            "btc_usdt",
+            Side::Sell,
+            dec!(1),
+            dec!(100),
+            after(1800),
+        )
+        .with_carry(dec!(-1))
+        .with_orders_enter([OrderId::new("opened"), OrderId::new("added")])
+        .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
+        .unwrap();
+
+        for (case, order, flow) in [
+            (
+                "the opening order's charge, stamped at the start of its hour, before the seed",
+                "opened",
+                interest(quote, InterestTiming::OnBorrow, after(0), hour_from(0)),
+            ),
+            (
+                "an adding order's charge, stamped after the seed",
+                "added",
+                interest(quote, InterestTiming::OnBorrow, after(3600), None),
+            ),
+        ] {
+            let (update, warnings) =
+                count_warnings(|| state.update_from_cash_flow(&lent_by(flow, order, 0)));
+            assert_eq!(update, CarryUpdate::Applied, "{case}");
+            assert_eq!(warnings, 0, "{case}");
+        }
+        assert_eq!(netting_carry(&state), dec!(-1.5));
+
+        let update = state.update_from_cash_flow(&lent_by(
+            interest(quote, InterestTiming::OnBorrow, after(0), hour_from(0)),
+            "another",
+            0,
+        ));
+        assert_eq!(update, CarryUpdate::LoanOfOtherOrder);
+        assert_eq!(netting_carry(&state), dec!(-1.5));
+    }
+
+    /// The same order given to two hedging seeds on one instrument is not refused, as the
+    /// builder's rustdoc says, and a charge on its loan is then left out as `SeveralOpen`.
+    #[test]
+    fn a_charge_on_the_loan_of_an_order_given_to_two_hedging_seeds_is_left_out() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let quote = state.instrument.underlying.quote;
+        for slot in ["a", "b"] {
+            crate::engine::state::position::PositionSeed::new(
+                "btc_usdt",
+                Side::Sell,
+                dec!(1),
+                dec!(100),
+                after(1800),
+            )
+            .with_position_id(PositionId::new(slot))
+            .with_orders_enter([OrderId::new("both")])
+            .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
+            .unwrap();
+        }
+
+        let (update, warnings) = count_warnings(|| {
+            state.update_from_cash_flow(&lent_by(
+                interest(quote, InterestTiming::OnBorrow, after(3600), None),
+                "both",
+                0,
+            ))
+        });
+
+        assert_eq!(update, CarryUpdate::SeveralOpen);
+        assert_eq!(warnings, 1);
     }
 
     #[test]
