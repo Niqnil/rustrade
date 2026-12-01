@@ -37,6 +37,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **All crates move from `chrono` and `chrono-tz` to `jiff`** (every crate; **breaking**). Instants
+  are `jiff::Timestamp`, intervals and windows `jiff::SignedDuration`, calendar fields
+  `jiff::civil::{Date, Time}`, and zones `jiff::tz::TimeZone`. No workspace crate depends on
+  `chrono` or `chrono-tz` any more; a caller that used `chrono` through our types depends on `jiff`
+  (the same major version as ours) instead. Migration:
+
+  | chrono | jiff |
+  |---|---|
+  | `DateTime<Utc>` | `Timestamp` |
+  | `TimeDelta` | `SignedDuration` |
+  | `NaiveDate`, `NaiveTime` | `civil::Date`, `civil::Time` |
+  | `chrono_tz::Tz` | `TimeZone` (a value, not `Copy`) |
+  | `DateTime::MIN_UTC`, `MAX_UTC` | `Timestamp::MIN`, `Timestamp::MAX` |
+  | `Utc::now()` | `Timestamp::now()` |
+  | `to_rfc3339()` | `to_string()` |
+
+  - **Range.** jiff's years run from -9999 to 9999, where chrono's ran to ±262,143. A conversion that
+    could leave the range now returns `None` or an error instead of a value:
+    `split_effective_instant` returns an `Option`, `OptionChainError::ExpirationOutOfRange` is new,
+    ThetaData's and Massive's `to_market_data_contract` return an `Option`, and the Databento
+    request builder is infallible (an instant always fits, so the old year-9999 refusal is gone).
+    A saved snapshot holding chrono's minimum instant (`-262143-01-01T00:00:00Z`) no longer loads:
+    jiff reads years from -9999 only, and our "never stated" sentinel is `Timestamp::MIN`.
+  - **Serialised and printed times.** An instant is written as RFC 3339 with the shortest
+    fraction (`.1Z`, not `.100Z`; `Z`, not `+00:00`), and strings written before still read.
+    `Display` and `Debug` of an instant are RFC 3339 and of a duration ISO 8601 (`PT2H`), which
+    changes log lines and error messages. `Timestamp` writes epoch milliseconds truncating toward
+    zero where chrono floored; the two differ only before 1970. Instrument expiries keep flooring
+    (`epoch_millis`).
+  - **Time zones come from the bundled database.** Zone names resolve through `jiff`'s compiled-in
+    tz database (`rustrade_instrument::zone`: `get`, `new_york`, `name`, `serde_name`,
+    `TZDB_VERSION`), never the host's, so a backtest gives the same result on every machine.
+    Record `zone::TZDB_VERSION` with your results; `cargo update -p jiff-tzdb` takes a newer one.
+    To use other rules, pass your own `TimeZone`. `DailyClose` compares, hashes and orders by its
+    zone's IANA name.
+  - **Breaking signatures.** `DailyAccrual`, `BorrowFeeModel` and `FinancingModel` take a
+    `TimeZone` value instead of a generic zone; `DividendStore::new` and `EarningsStore::new` take
+    a `TimeZone`, and `zone()` returns `&TimeZone`; `IbkrClient::session_zone` returns
+    `Option<&TimeZone>`; `PeriodicMarginInterest::new` and `FundingModel::new` take a
+    `SignedDuration`; `SettlementCalendar::is_business_day` and `HolidayCalendar::new` take
+    `civil::Date`, `ExpiryAnchor::AtLocalTime` a `civil::Time`; `year_fraction` takes `Timestamp`;
+    the IBKR historical request bounds are `Option<Timestamp>`; `aggregate_candles`' base interval
+    and the interval fields of its errors are `SignedDuration`; a borrow price window above
+    `i64::MAX` milliseconds is refused; Hyperliquid's `HistoricalRequest::hourly` and `daily`
+    panic when `days` reaches past `Timestamp::MIN` (documented).
+  - **Renamed.** The `*_as_datetime_utc` deserialisers in `rustrade-integration` are
+    `*_as_timestamp`, and `millis_to_datetime` is `millis_to_timestamp`.
+  - **A local time inside a daylight-saving gap or fold** follows jiff's `compatible` rule, which
+    is the rule the earlier gap entry in this section describes.
+  - **Engine clock.** The seqlock clock keeps its protocol; its raw instant stores seconds rounded
+    down and nanoseconds in `0..1e9`, so a pre-1970 instant orders correctly.
+  - **Behaviour that stays.** LSE `from` and `to` bounds keep their 0/3/6/9-digit spelling.
+
 - **ThetaData option end-of-day history covers up to 365 days per request** (`rustrade-data`,
   `thetadata` feature). `option_end_of_day_history` sent up to 28 days per request; it now sends up
   to 365, for one expiration and for a whole chain alike, so a long range takes fewer requests. The
