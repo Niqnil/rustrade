@@ -10,9 +10,12 @@ use crate::{
     error::{ApiError, ExerciseRefusal, UnindexedClientError},
     exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity},
 };
-use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone as _, Timelike as _, Utc};
-use chrono_tz::America::New_York;
-use rustrade_instrument::instrument::name::InstrumentNameExchange;
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+    fmt::strtime::BrokenDownTime,
+};
+use rustrade_instrument::{instrument::name::InstrumentNameExchange, zone};
 
 /// Alpaca's code for a do-not-exercise refused because the account is short the contract.
 const SHORT_POSITION: i64 = 40_310_001;
@@ -200,7 +203,7 @@ impl OptionExerciseClient for AlpacaClient {
 /// [`AlpacaClient::instruct_exercise`](OptionExerciseClient::instruct_exercise)'s `# Errors`.
 fn exercise_error(
     instrument: &InstrumentNameExchange,
-    expiry_day: NaiveDate,
+    expiry_day: Date,
     status: reqwest::StatusCode,
     answer: &AlpacaApiError,
 ) -> UnindexedClientError {
@@ -230,7 +233,7 @@ fn exercise_error(
 
 /// What a 403 with Alpaca's generic code [`REFUSED`] refuses, read from its `message`, for an
 /// option expiring on `expiry_day`.
-fn generic_refusal(expiry_day: NaiveDate, code: Option<i64>, message: &str) -> ExerciseRefusal {
+fn generic_refusal(expiry_day: Date, code: Option<i64>, message: &str) -> ExerciseRefusal {
     let lower = message.to_ascii_lowercase();
     if lower.contains(EXPIRY_DAY_ONLY) {
         ExerciseRefusal::NotExpiryDay { expiry_day }
@@ -252,21 +255,29 @@ fn generic_refusal(expiry_day: NaiveDate, code: Option<i64>, message: &str) -> E
 /// from 13:00, where no hour can be misread. A time that has the form of a 12-hour one is judged
 /// on that form alone, so "5:15pm" followed by a digit is not read as 05:15; nor is "5:15" with
 /// neither `am` nor `pm`.
-fn stated_deadline(lower: &str, expiry_day: NaiveDate) -> Option<DateTime<Utc>> {
+fn stated_deadline(lower: &str, expiry_day: Date) -> Option<Timestamp> {
     let (_, after) = lower.split_once(NOT_ACCEPTED_AFTER)?;
     let stated: String = after.chars().filter(|c| !c.is_whitespace()).collect();
     let ends_well = |rest: &str| !rest.starts_with(|c: char| c.is_ascii_digit());
-    let time = match NaiveTime::parse_and_remainder(&stated, "%I:%M%p") {
-        Ok((time, rest)) => ends_well(rest).then_some(time)?,
-        Err(_) => match NaiveTime::parse_and_remainder(&stated, "%H:%M") {
-            Ok((time, rest)) if time.hour() >= 13 && ends_well(rest) => time,
+    let time = match time_prefix("%I:%M%p", &stated) {
+        Some((time, rest)) => ends_well(rest).then_some(time)?,
+        None => match time_prefix("%H:%M", &stated) {
+            Some((time, rest)) if time.hour() >= 13 && ends_well(rest) => time,
             _ => return None,
         },
     };
-    New_York
-        .from_local_datetime(&expiry_day.and_time(time))
-        .single()
-        .map(|deadline| deadline.with_timezone(&Utc))
+    // A local time that is skipped or repeated in New York names no single instant, so is refused.
+    zone::new_york()
+        .to_ambiguous_timestamp(expiry_day.to_datetime(time))
+        .unambiguous()
+        .ok()
+}
+
+/// The time of day that `format` reads from the start of `text`, and the text after it, or
+/// `None` if `text` does not begin with one.
+fn time_prefix<'a>(format: &str, text: &'a str) -> Option<(Time, &'a str)> {
+    let (parsed, read) = BrokenDownTime::parse_prefix(format, text).ok()?;
+    Some((parsed.to_time().ok()?, text.get(read..)?))
 }
 
 #[cfg(test)]
@@ -461,15 +472,15 @@ mod tests {
         assert_eq!(
             api_error(result),
             ApiError::ExerciseRefused(ExerciseRefusal::NotExpiryDay {
-                expiry_day: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()
+                expiry_day: Date::new(2026, 12, 18).unwrap()
             })
         );
     }
 
     #[test]
     fn a_stated_deadline_is_that_time_on_the_expiry_day_in_new_york() {
-        let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
-        let utc = |text: &str| text.parse::<DateTime<Utc>>().ok();
+        let day = |m, d| Date::new(2026, m, d).unwrap();
+        let utc = |text: &str| text.parse::<Timestamp>().ok();
 
         assert_eq!(
             stated_deadline("dne requests are not accepted after 5:15pm", day(11, 27)),
@@ -708,7 +719,7 @@ mod tests {
         let map = |status: u16, code: Option<i64>, message: &str| {
             exercise_error(
                 &instrument,
-                NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+                Date::new(2026, 12, 18).unwrap(),
                 StatusCode::from_u16(status).unwrap(),
                 &AlpacaApiError {
                     code,
@@ -778,7 +789,7 @@ mod tests {
         let map = |status: u16, code: Option<i64>, message: &str| {
             exercise_error(
                 &instrument,
-                NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+                Date::new(2026, 12, 18).unwrap(),
                 StatusCode::from_u16(status).unwrap(),
                 &AlpacaApiError {
                     code,
@@ -827,7 +838,7 @@ mod tests {
                 "dne requests are only accepted on the expiration day of the option contract"
             ),
             refused(ExerciseRefusal::NotExpiryDay {
-                expiry_day: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()
+                expiry_day: Date::new(2026, 12, 18).unwrap()
             }),
             "dated from the contract"
         );

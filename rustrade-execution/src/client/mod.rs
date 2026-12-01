@@ -74,8 +74,8 @@ use crate::{
     shortability::Shortability,
     trade::TradesRead,
 };
-use chrono::{DateTime, Utc};
 use futures::{Stream, stream::BoxStream};
+use jiff::Timestamp;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
@@ -265,7 +265,7 @@ impl<'a> ClientInstrument<'a> {
 ///   settlement fill is handled as [`InstrumentState::update_from_trade`] describes.
 ///
 /// ```
-/// use chrono::{DateTime, Utc};
+/// use jiff::Timestamp;
 /// use futures::{Stream, StreamExt, stream::BoxStream};
 /// use rustrade_execution::{
 ///     AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
@@ -360,8 +360,8 @@ impl<'a> ClientInstrument<'a> {
 ///
 ///     async fn fetch_trades(
 ///         &self,
-///         start: DateTime<Utc>,
-///         end: DateTime<Utc>,
+///         start: Timestamp,
+///         end: Timestamp,
 ///         instruments: &[InstrumentNameExchange],
 ///     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
 ///         let mut read = self.inner.fetch_trades(start, end, instruments).await?;
@@ -975,8 +975,8 @@ where
     /// Use `fees.fees_quote` for quote-equivalent value when available.
     fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> impl Future<
         Output = Result<
@@ -1361,7 +1361,7 @@ mod tests {
         let (request_tx, _request_rx) = tokio::sync::mpsc::unbounded_channel();
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -1389,7 +1389,7 @@ mod tests {
         // no faithful projection onto it. Kept in step with the projection in
         // `generate_mock_exchange_instruments`, which panics on a kind it cannot project.
         assert_eq!(
-            <MockExecution<fn() -> DateTime<Utc>> as ExecutionClient>::SUPPORTED_KINDS,
+            <MockExecution<fn() -> Timestamp> as ExecutionClient>::SUPPORTED_KINDS,
             &[
                 InstrumentKindDiscriminant::Spot,
                 InstrumentKindDiscriminant::Cfd,
@@ -1528,8 +1528,8 @@ mod tests {
 
         async fn fetch_trades(
             &self,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: &[InstrumentNameExchange],
         ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
         {
@@ -1572,7 +1572,7 @@ mod tests {
     pub(super) fn open_state() -> Open {
         Open::new(
             crate::order::id::VenueOrderId::Assigned(crate::order::id::OrderId::new("v")),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             rust_decimal::Decimal::ZERO,
         )
     }
@@ -1580,7 +1580,7 @@ mod tests {
     pub(super) fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
         crate::order::state::InactiveOrderState::Cancelled(crate::order::state::Cancelled::new(
             crate::order::id::OrderId::new("v"),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             None,
         ))
     }

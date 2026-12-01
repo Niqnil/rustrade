@@ -34,6 +34,7 @@ use binance_sdk::{
     },
 };
 use futures::{FutureExt, StreamExt};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -158,7 +159,7 @@ async fn an_amend_that_keeps_the_client_order_id_is_reported_on_its_new_terms() 
         .try_init();
     let client = client();
     let instrument = InstrumentNameExchange::new("BTCUSDT");
-    let cid = ClientOrderId::new(format!("terms-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("terms-{}", Timestamp::now().as_millisecond()));
     // Below the market, inside PERCENT_PRICE_BY_SIDE's bid floor, so it rests.
     let price = (average_price(&instrument).await * dec!(0.7)).round_dp(2);
     let mut stream = client
@@ -259,7 +260,7 @@ async fn an_amend_under_a_new_client_order_id_is_linked_to_the_order_it_renames(
         .try_init();
     let client = client();
     let instrument = InstrumentNameExchange::new("BTCUSDT");
-    let stamp = chrono::Utc::now().timestamp_millis();
+    let stamp = Timestamp::now().as_millisecond();
     let cid = ClientOrderId::new(format!("rename-{stamp}"));
     let renamed = ClientOrderId::new(format!("renamed-{stamp}"));
     // Below the market, inside PERCENT_PRICE_BY_SIDE's bid floor, so it rests.
@@ -402,7 +403,7 @@ async fn amend_down_to_the_fill(rename: bool) {
         bid < price && price < ask,
         "no room inside the spread ({bid}, {ask}) for this test's own orders"
     );
-    let stamp = chrono::Utc::now().timestamp_millis();
+    let stamp = Timestamp::now().as_millisecond();
     let sell = ClientOrderId::new(format!("exhaust-s-{stamp}"));
     let buy = ClientOrderId::new(format!("exhaust-b-{stamp}"));
     let renamed = ClientOrderId::new(format!("exhaust-r-{stamp}"));

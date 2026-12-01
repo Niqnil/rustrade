@@ -342,7 +342,7 @@ mod tests {
         id::{StrategyId, VenueOrderId},
         state::{ActiveOrderState, Open},
     };
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::Side;
 
@@ -388,7 +388,7 @@ mod tests {
             time_in_force,
             state: OrderState::Active(ActiveOrderState::Open(Open::new(
                 VenueOrderId::Assigned(OrderId::new("venue-id")),
-                DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+                Timestamp::new(1_700_000_000, 0).unwrap(),
                 dec!(0.5),
             ))),
         };
@@ -538,7 +538,7 @@ mod tests {
             time_in_force: TimeInForce::ImmediateOrCancel,
             state: OrderState::inactive(Cancelled::new(
                 OrderId::new("venue-id"),
-                DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+                Timestamp::new(1_700_000_000, 0).unwrap(),
                 Some(dec!(1)),
             )),
         };

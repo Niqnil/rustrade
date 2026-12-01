@@ -61,7 +61,7 @@ use binance_sdk::common::{
     },
     websocket::Subscription,
 };
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side, asset::name::AssetNameExchange, exchange::ExchangeId,
@@ -283,7 +283,7 @@ impl Drop for UnsubscribeOnDrop {
 
 /// If no WS activity (messages, ping, pong) for this duration, force reconnect.
 pub(crate) const HEARTBEAT_TIMEOUT_SECS: u64 = 30;
-// Compile-time guard: reconnect sites cast this to i64 (`chrono::Duration::seconds`), and spot's
+// Compile-time guard: reconnect sites cast this to i64 (`SignedDuration::seconds`), and spot's
 // disconnect lookback doubles it; ensure neither overflows.
 const _: () = assert!(
     HEARTBEAT_TIMEOUT_SECS <= (i64::MAX / 2) as u64,
@@ -360,15 +360,15 @@ impl UnrecoveredFills {
     pub(crate) fn open(
         &mut self,
         instruments: &[InstrumentNameExchange],
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) {
-        let start_ms = start.timestamp_millis();
+        let start_ms = start.as_millisecond();
         // Saturating: `end` follows the venue's stamps, which this host does not bound.
         let end_ms = end
-            .checked_add_signed(chrono::Duration::seconds(GAP_END_SLACK_SECS))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
-            .timestamp_millis();
+            .checked_add(SignedDuration::from_secs(GAP_END_SLACK_SECS))
+            .unwrap_or(Timestamp::MAX)
+            .as_millisecond();
         let due = tokio::time::Instant::now();
         for instrument in instruments {
             let kept = self.0.get(instrument).map_or(&[][..], Vec::as_slice);
@@ -478,7 +478,7 @@ impl UnrecoveredFills {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Disconnect {
     /// The first moment of the gap.
-    pub(crate) start: DateTime<Utc>,
+    pub(crate) start: Timestamp,
     /// When the disconnect was seen.
     seen: HostMoment,
 }
@@ -490,12 +490,10 @@ impl Disconnect {
     /// Signed requests are then stamped with this host's clock too, and one more than about a
     /// second ahead of Binance's fails every signed request, the gap's reads included, so that is
     /// seen too.
-    pub(crate) fn seen(venue: &VenueClock, seen: HostMoment, lookback: TimeDelta) -> Self {
+    pub(crate) fn seen(venue: &VenueClock, seen: HostMoment, lookback: SignedDuration) -> Self {
         let at = venue.span_start(seen).unwrap_or(seen.time);
         Self {
-            start: at
-                .checked_sub_signed(lookback)
-                .unwrap_or(DateTime::<Utc>::MIN_UTC),
+            start: at.checked_sub(lookback).unwrap_or(Timestamp::MIN),
             seen,
         }
     }
@@ -503,14 +501,14 @@ impl Disconnect {
     /// Where a recovery of the gap that starts at `now` has to read to: the later of this host's
     /// and Binance's time at `now`, or the moment it was seen counted on to `now` on tokio's clock
     /// ([`VenueClock::span_end`]). [`UnrecoveredFills::open`] adds [`GAP_END_SLACK_SECS`].
-    pub(crate) fn end(&self, venue: &VenueClock, now: HostMoment) -> DateTime<Utc> {
+    pub(crate) fn end(&self, venue: &VenueClock, now: HostMoment) -> Timestamp {
         venue.span_end(self.seen, now)
     }
 }
 
 /// A gap boundary in epoch milliseconds, as a time for a log line.
-pub(crate) fn gap_time(ms: i64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(ms).single().unwrap_or_default()
+pub(crate) fn gap_time(ms: i64) -> Timestamp {
+    Timestamp::from_millisecond(ms).ok().unwrap_or_default()
 }
 
 /// Record that fill recovery on `venue` did not read `gap` of `instrument`, because of `reason`,
@@ -593,7 +591,7 @@ pub(crate) const ORDER_REST_TIMEOUT_MS: u64 = 5_000;
 /// Without this, a network partition holds the write lock for up to 75–127 s
 /// (OS TCP timeout), stalling all concurrent open_order/cancel_order callers.
 pub(crate) const CONNECT_TIMEOUT_SECS: u64 = 15;
-// Compile-time guard: fill-recovery sites cast this to i64 (`chrono::Duration::seconds`); ensure it
+// Compile-time guard: fill-recovery sites cast this to i64 (`SignedDuration::seconds`); ensure it
 // never overflows.
 const _: () = assert!(
     CONNECT_TIMEOUT_SECS <= i64::MAX as u64,
@@ -645,7 +643,7 @@ pub(crate) enum UserDataFrame<'a> {
         /// The inner event, unparsed, for the matched branch's one typed pass.
         event: &'a str,
         /// The inner event's time `E`: when Binance sent it, by Binance's clock.
-        event_time: Option<DateTime<Utc>>,
+        event_time: Option<Timestamp>,
     },
     /// A frame shape this client does not know: neither of the above, or an event whose `e` tag
     /// is missing or not a plain string. Its caller logs it through [`log_unrecognised_frame`],
@@ -728,8 +726,8 @@ where
 }
 
 /// A user-data event's time `E`, in epoch milliseconds, as a time, or `None` out of range.
-pub(crate) fn event_time_from_ms(ms: i64) -> Option<DateTime<Utc>> {
-    Utc.timestamp_millis_opt(ms).single()
+pub(crate) fn event_time_from_ms(ms: i64) -> Option<Timestamp> {
+    Timestamp::from_millisecond(ms).ok()
 }
 
 /// Log an [`UserDataFrame::Unrecognised`] frame: at `warn` for the first, and for every 1000th
@@ -949,7 +947,7 @@ impl RateLimitTracker {
 
     /// The time a REST balance read whose request was sent at `sent` is stamped with:
     /// [`balance_read_time`] on [`venue_clock`](Self::venue_clock).
-    pub(crate) fn balance_read_time(&self, sent: HostMoment) -> DateTime<Utc> {
+    pub(crate) fn balance_read_time(&self, sent: HostMoment) -> Timestamp {
         balance_read_time(sent, &self.venue_clock())
     }
 
@@ -967,7 +965,7 @@ impl RateLimitTracker {
 
     /// The most this host's clock leads Binance's, from the server-time reads so far; negative
     /// when it trails. `None` without server-time sync, or before a read has succeeded.
-    pub(crate) fn host_clock_lead(&self) -> Option<TimeDelta> {
+    pub(crate) fn host_clock_lead(&self) -> Option<SignedDuration> {
         self.server_time.as_ref().and_then(ServerTime::host_lead)
     }
 
@@ -1527,10 +1525,10 @@ pub(crate) async fn retry_or_end(
 /// timeout at the end of the first window without one. A read that finds proof of life says only
 /// that the connection was alive at some point in the window before it, so a connection that died
 /// just after one read is declared dead almost two windows later.
-pub(crate) fn disconnect_lookback(heartbeat_timed_out: bool) -> chrono::Duration {
-    let signal = chrono::Duration::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS);
+pub(crate) fn disconnect_lookback(heartbeat_timed_out: bool) -> SignedDuration {
+    let signal = SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS);
     if heartbeat_timed_out {
-        chrono::Duration::seconds(2 * HEARTBEAT_TIMEOUT_SECS as i64) + signal
+        SignedDuration::from_secs(2 * HEARTBEAT_TIMEOUT_SECS as i64) + signal
     } else {
         signal
     }
@@ -2091,7 +2089,7 @@ pub(crate) fn convert_ended_order<T: BinanceOrderFields>(
 pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
     status: &str,
     order_id: OrderId,
-    time_exchange: DateTime<Utc>,
+    time_exchange: Timestamp,
     quantity: Decimal,
     filled_qty: Option<Decimal>,
     avg_price: impl FnOnce(Decimal) -> Option<Decimal>,
@@ -2143,12 +2141,12 @@ pub(crate) fn answer_time(
     instrument: &InstrumentNameExchange,
     request: &'static str,
     transact_time: Option<i64>,
-) -> DateTime<Utc> {
-    match transact_time.and_then(|ms| Utc.timestamp_millis_opt(ms).single()) {
+) -> Timestamp {
+    match transact_time.and_then(|ms| Timestamp::from_millisecond(ms).ok()) {
         Some(time) => time,
         None => {
             warn!(%exchange, %instrument, request, ?transact_time, "Binance answer missing/unparseable transactTime, using now");
-            Utc::now()
+            Timestamp::now()
         }
     }
 }
@@ -2169,8 +2167,8 @@ pub(crate) fn account_position_time(
     exchange: ExchangeId,
     last_update: Option<i64>,
     event_time: Option<i64>,
-) -> Option<DateTime<Utc>> {
-    let read = |ms: Option<i64>| ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+) -> Option<Timestamp> {
+    let read = |ms: Option<i64>| ms.and_then(|ms| Timestamp::from_millisecond(ms).ok());
     if let Some(time) = read(last_update) {
         return Some(time);
     }
@@ -2188,7 +2186,7 @@ pub(crate) struct PlacementResponse<'a> {
     /// `status`; absent from an `ACK` response.
     pub(crate) status: Option<&'a str>,
     pub(crate) order_id: OrderId,
-    pub(crate) time_exchange: DateTime<Utc>,
+    pub(crate) time_exchange: Timestamp,
     /// `executedQty`; absent from an `ACK` response.
     pub(crate) executed_qty: Option<&'a str>,
     /// `cummulativeQuoteQty`.
@@ -2304,7 +2302,7 @@ pub(crate) fn binance_avg_price(
 struct OrderRow {
     order_id: OrderId,
     /// When the order last changed state.
-    time_exchange: DateTime<Utc>,
+    time_exchange: Timestamp,
     /// `None` when Binance did not report it.
     filled_qty: Option<Decimal>,
     /// Which of the row's terms are the venue's: see [`ReportedTerms::from_venue_read`]. The kind is not when it is
@@ -2392,13 +2390,13 @@ fn convert_order_row<T: BinanceOrderFields>(
     // moment a WebSocket fill has advanced the tracked order past creation -- which is exactly the
     // partially-filled order this fetch exists to reconcile. For an order that has ended it is
     // when it ended.
-    let venue_time = |ms: Option<i64>| ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+    let venue_time = |ms: Option<i64>| ms.and_then(|ms| Timestamp::from_millisecond(ms).ok());
     let update_time = venue_time(o.update_time());
     let time_exchange = match update_time.or_else(|| venue_time(o.time())) {
         Some(ts) => ts,
         None => {
             warn!(%exchange, %instrument, order_id = %order_id_raw, "Binance order missing/unparseable time, using now");
-            Utc::now()
+            Timestamp::now()
         }
     };
     // Only `update_time` is the venue's time for the row's terms. `time` is when the order was
@@ -3009,8 +3007,8 @@ fn execution_report_time(
     report: &ExecutionReport,
     exchange: ExchangeId,
     symbol: &InstrumentNameExchange,
-) -> (DateTime<Utc>, TimeSource) {
-    let read = |ms: Option<i64>| ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+) -> (Timestamp, TimeSource) {
+    let read = |ms: Option<i64>| ms.and_then(|ms| Timestamp::from_millisecond(ms).ok());
     if let Some(time) = read(report.transaction_time) {
         return (time, TimeSource::Venue);
     }
@@ -3019,7 +3017,7 @@ fn execution_report_time(
         return (time, TimeSource::Venue);
     }
     warn!(%exchange, %symbol, transaction_time = ?report.transaction_time, event_time = ?report.event_time, "Binance executionReport missing/unparseable transaction time (T) and event time (E), using now");
-    (Utc::now(), TimeSource::Host)
+    (Timestamp::now(), TimeSource::Host)
 }
 
 /// Convert a Binance `executionReport` into rustrade account events, appended to `buf`.
@@ -3326,7 +3324,7 @@ fn cancelled_event(
     symbol: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    time_exchange: DateTime<Utc>,
+    time_exchange: Timestamp,
 ) -> UnindexedAccountEvent {
     let filled_qty = binance_filled_qty(
         exchange,
@@ -3354,7 +3352,7 @@ fn convert_order_snapshot(
     symbol: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    times: (DateTime<Utc>, TimeSource),
+    times: (Timestamp, TimeSource),
 ) -> Option<UnindexedAccountEvent> {
     let order = build_order_report(report, exchange, symbol, cid, order_id, times, false)?;
     Some(UnindexedAccountEvent::new(
@@ -3376,7 +3374,7 @@ fn build_order_report(
     symbol: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    (time_exchange, time_source): (DateTime<Utc>, TimeSource),
+    (time_exchange, time_source): (Timestamp, TimeSource),
     expired: bool,
 ) -> Option<UnindexedOrderReport> {
     // parse_side already logs a warning on unknown values.
@@ -4011,7 +4009,7 @@ impl<D> RestAnswer for RestApiResponse<D> {
 ///
 /// A cross-margin account read straight after a fill has returned the pre-trade balances, and
 /// was current about 2 s later.
-pub(crate) const REST_BALANCE_LAG: TimeDelta = TimeDelta::seconds(5);
+pub(crate) const REST_BALANCE_LAG: SignedDuration = SignedDuration::from_secs(5);
 
 /// The time a REST balance read whose request was sent at `sent` is stamped with: the earlier of
 /// this host's time then and the earliest `venue`, an estimate of Binance's clock, can read then
@@ -4021,7 +4019,7 @@ pub(crate) const REST_BALANCE_LAG: TimeDelta = TimeDelta::seconds(5);
 /// So the stamp is no later than the state the read can return, even one that trails the
 /// account stream, and a host clock ahead of Binance's does not carry into it. A later stream
 /// event then still applies over it.
-pub(crate) fn balance_read_time(sent: HostMoment, venue: &VenueClock) -> DateTime<Utc> {
+pub(crate) fn balance_read_time(sent: HostMoment, venue: &VenueClock) -> Timestamp {
     venue.span_start(sent).unwrap_or(sent.time) - REST_BALANCE_LAG
 }
 
@@ -4050,7 +4048,7 @@ where
         rate_limiter.wait_if_blocked(kind).await?;
         // One reading: the weight tracker's send time and the read's time are the same instant.
         let sent = HostMoment::now();
-        let sent_ms = u128::try_from(sent.time.timestamp_millis()).unwrap_or_default();
+        let sent_ms = u128::try_from(sent.time.as_millisecond()).unwrap_or_default();
         match make_call(Arc::clone(rest)).await {
             Ok(response) => {
                 rate_limiter.observe_rest(&response, sent_ms);
@@ -4887,7 +4885,7 @@ mod tests {
         let not_taken = [
             TimeInForce::GoodUntilEndOfDay,
             TimeInForce::GoodTillDate {
-                expiry: DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
+                expiry: Timestamp::new(1_800_000_000, 0).unwrap(),
             },
             TimeInForce::AtOpen,
             TimeInForce::AtClose,
@@ -5004,7 +5002,7 @@ mod tests {
     /// cannot link the crate-private constant. Change it only together with those docs.
     #[test]
     fn the_rest_balance_lag_is_as_documented() {
-        assert_eq!(REST_BALANCE_LAG, TimeDelta::seconds(5));
+        assert_eq!(REST_BALANCE_LAG, SignedDuration::from_secs(5));
     }
 
     /// A balance read is stamped the REST lag before the earlier of this host's time at the send
@@ -5012,7 +5010,7 @@ mod tests {
     /// estimate of Binance's clock.
     #[test]
     fn a_balance_read_is_stamped_the_lag_before_the_earlier_of_the_two_clocks() {
-        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        let at = |secs: i64| Timestamp::new(1_800_000_000 + secs, 0).unwrap();
         let sampled = tokio::time::Instant::now();
         let mut venue = VenueClock::new();
         let sent = |secs| HostMoment::new(at(secs), sampled);
@@ -5094,7 +5092,7 @@ mod tests {
                 "open_order",
                 Some(1_700_000_000_000)
             ),
-            Utc.timestamp_millis_opt(1_700_000_000_000).unwrap()
+            Timestamp::from_millisecond(1_700_000_000_000).unwrap()
         );
     }
 
@@ -5103,7 +5101,7 @@ mod tests {
     fn an_answer_without_a_readable_transact_time_is_at_the_local_time() {
         let instrument = InstrumentNameExchange::new("BTCUSDT");
         for transact_time in [None, Some(i64::MAX)] {
-            let before = Utc::now();
+            let before = Timestamp::now();
             let time = answer_time(
                 ExchangeId::BinanceMargin,
                 &instrument,
@@ -5111,7 +5109,7 @@ mod tests {
                 transact_time,
             );
             assert!(
-                (before..=Utc::now()).contains(&time),
+                (before..=Timestamp::now()).contains(&time),
                 "{transact_time:?} gave {time}"
             );
         }
@@ -5120,7 +5118,7 @@ mod tests {
     /// An account position is at its update time `u`, else its event time `E`, else it has none.
     #[test]
     fn an_account_positions_time_is_its_update_time_then_its_event_time_then_none() {
-        let at = |ms| Some(Utc.timestamp_millis_opt(ms).unwrap());
+        let at = |ms| Some(Timestamp::from_millisecond(ms).unwrap());
         let time = |u, e| account_position_time(ExchangeId::BinanceSpot, u, e);
 
         assert_eq!(time(Some(2_000), Some(3_000)), at(2_000));
@@ -6114,8 +6112,8 @@ mod tests {
         tokio::time::pause();
         let btc = InstrumentNameExchange::new("BTCUSDT");
         let eth = InstrumentNameExchange::new("ETHUSDT");
-        let disconnect = Utc.timestamp_millis_opt(1_000_000).unwrap();
-        let reconnect = Utc.timestamp_millis_opt(2_000_000).unwrap();
+        let disconnect = Timestamp::from_millisecond(1_000_000).unwrap();
+        let reconnect = Timestamp::from_millisecond(2_000_000).unwrap();
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(&[btc.clone(), eth.clone()], disconnect, reconnect);
 
@@ -6162,8 +6160,8 @@ mod tests {
     async fn a_given_up_fill_gap_is_reported_on_the_stream() {
         tokio::time::pause();
         let btc = InstrumentNameExchange::new("BTCUSDT");
-        let disconnect = Utc.timestamp_millis_opt(1_000_000).unwrap();
-        let reconnect = Utc.timestamp_millis_opt(2_000_000).unwrap();
+        let disconnect = Timestamp::from_millisecond(1_000_000).unwrap();
+        let reconnect = Timestamp::from_millisecond(2_000_000).unwrap();
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(std::slice::from_ref(&btc), disconnect, reconnect);
         let Some((_, gap)) = unrecovered.due(tokio::time::Instant::now()).pop() else {
@@ -6204,7 +6202,7 @@ mod tests {
             AccountEventKind::FillRecoveryGaveUp(FillRecoveryGap::new(
                 FillRecoveryScope::Instruments(vec![btc]),
                 disconnect,
-                reconnect + chrono::Duration::seconds(GAP_END_SLACK_SECS),
+                reconnect + SignedDuration::from_secs(GAP_END_SLACK_SECS),
                 MAX_GAP_RETRIES + 1,
                 FillRecoveryFailure::TimedOut { timeout_secs: 30 },
             ))
@@ -6218,14 +6216,14 @@ mod tests {
     /// stamped during the outage.
     #[test]
     fn a_disconnect_seen_by_a_host_clock_ahead_starts_its_gap_at_binances_time() {
-        let at = |secs: i64| Utc.timestamp_millis_opt(secs * 1_000).unwrap();
+        let at = |secs: i64| Timestamp::from_millisecond(secs * 1_000).unwrap();
         let base = tokio::time::Instant::now();
         let mut venue = VenueClock::new();
         // Binance stamped an event at 1 000 s as it arrived; the host reads 60 s ahead.
         venue.observe(at(1_000), base);
         let seen = HostMoment::new(at(1_060), base);
 
-        let disconnect = Disconnect::seen(&venue, seen, TimeDelta::seconds(1));
+        let disconnect = Disconnect::seen(&venue, seen, SignedDuration::from_secs(1));
 
         assert_eq!(disconnect.start, at(999));
     }
@@ -6233,10 +6231,10 @@ mod tests {
     /// Before the stream has seen a time Binance stamped, the gap starts from this host's time.
     #[test]
     fn a_disconnect_with_no_sample_starts_its_gap_from_the_hosts_time() {
-        let at = |secs: i64| Utc.timestamp_millis_opt(secs * 1_000).unwrap();
+        let at = |secs: i64| Timestamp::from_millisecond(secs * 1_000).unwrap();
         let seen = HostMoment::new(at(1_060), tokio::time::Instant::now());
 
-        let disconnect = Disconnect::seen(&VenueClock::new(), seen, TimeDelta::seconds(1));
+        let disconnect = Disconnect::seen(&VenueClock::new(), seen, SignedDuration::from_secs(1));
 
         assert_eq!(disconnect.start, at(1_059));
     }
@@ -6245,10 +6243,10 @@ mod tests {
     /// before the outage does: the moment the disconnect was seen counts on on tokio's clock.
     #[test]
     fn a_host_clock_stepped_back_before_the_reconnect_still_ends_the_gap_past_the_outage() {
-        let at = |secs: i64| Utc.timestamp_millis_opt(secs * 1_000).unwrap();
+        let at = |secs: i64| Timestamp::from_millisecond(secs * 1_000).unwrap();
         let base = tokio::time::Instant::now();
         let seen = HostMoment::new(at(1_000), base);
-        let disconnect = Disconnect::seen(&VenueClock::new(), seen, TimeDelta::zero());
+        let disconnect = Disconnect::seen(&VenueClock::new(), seen, SignedDuration::ZERO);
 
         // 120 s later by tokio's clock, but the host clock reads an hour back.
         let now = HostMoment::new(at(1_120 - 3_600), base + Duration::from_secs(120));
@@ -6262,7 +6260,7 @@ mod tests {
     async fn an_overlapping_fill_gap_starts_after_the_kept_one() {
         tokio::time::pause();
         let btc = InstrumentNameExchange::new("BTCUSDT");
-        let at = |secs: i64| Utc.timestamp_millis_opt(secs * 1_000).unwrap();
+        let at = |secs: i64| Timestamp::from_millisecond(secs * 1_000).unwrap();
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(std::slice::from_ref(&btc), at(1_000), at(1_100));
         let (_, first) = unrecovered.due(tokio::time::Instant::now())[0].clone();
@@ -6319,7 +6317,7 @@ mod tests {
                 subscription_id: Some(4),
                 event_type: "outboundAccountPosition",
                 event: r#"{"e":"outboundAccountPosition","E":1}"#,
-                event_time: Some(DateTime::<Utc>::from_timestamp_millis(1).unwrap()),
+                event_time: Some(Timestamp::from_millisecond(1).unwrap()),
             }
         );
         // A malformed `E` costs only the event's time, not the event.
@@ -7375,12 +7373,12 @@ mod tests {
     /// the timeout is declared.
     #[test]
     fn a_disconnect_looks_back_further_after_a_heartbeat_timeout() {
-        let signal = chrono::Duration::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS);
-        assert!(signal > chrono::Duration::zero());
+        let signal = SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS);
+        assert!(signal > SignedDuration::ZERO);
         assert_eq!(disconnect_lookback(false), signal);
         assert_eq!(
             disconnect_lookback(true),
-            chrono::Duration::seconds(60) + signal
+            SignedDuration::from_secs(60) + signal
         );
     }
 
@@ -8086,7 +8084,7 @@ mod tests {
         use rust_decimal_macros::dec;
 
         let btc = InstrumentNameExchange::new("BTCUSDT");
-        let time = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+        let time = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
         let placed = |status: Option<&str>, filled: Option<&str>, quote: Option<&str>| {
             placed_order_state(
                 ExchangeId::BinanceSpot,
@@ -8183,7 +8181,7 @@ mod tests {
         use rust_decimal_macros::dec;
 
         let btc = InstrumentNameExchange::new("BTCUSDT");
-        let time = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+        let time = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
         let placed = |status: Option<&str>, filled: Option<&str>| {
             placed_order_state(
                 ExchangeId::BinanceSpot,

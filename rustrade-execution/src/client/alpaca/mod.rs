@@ -91,11 +91,15 @@ use crate::{
     shortability::Shortability,
     trade::{AssetFees, TimeSource, Trade, TradeAmendmentKind, TradeId, TradeOrigin, TradesRead},
 };
-use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, TimeDelta, Utc};
 use fnv::FnvHashMap;
 use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use indexmap::IndexMap;
 use itertools::Itertools as _;
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, Time},
+    tz::Offset,
+};
 use lru::LruCache;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -130,7 +134,7 @@ const SIGNAL_RECOVERY_LOOKBACK_MS: i64 = 1_500;
 /// How much further back fill recovery starts before the stream has seen a time Alpaca stamped,
 /// when Alpaca's clock is unknown: the difference between this host's clock and Alpaca's that is
 /// allowed for then. Alpaca's requests are not signed with a timestamp, so nothing else bounds it.
-const UNSAMPLED_CLOCK_SKEW: TimeDelta = TimeDelta::seconds(30);
+const UNSAMPLED_CLOCK_SKEW: SignedDuration = SignedDuration::from_secs(30);
 /// Alpaca's activity page size limit.
 const ALPACA_MAX_ACTIVITIES: usize = 100;
 /// Cooldown when rate-limited without a readable wait, and the longest wait read from Alpaca's
@@ -1367,7 +1371,7 @@ impl AlpacaClient {
     async fn check_listed(
         &self,
         instruments: &[InstrumentNameExchange],
-        expired_before: Option<NaiveDate>,
+        expired_before: Option<Date>,
     ) -> Result<(), UnindexedClientError> {
         let unknown: Vec<(InstrumentNameExchange, SmolStr)> = {
             let listed = self.listed.lock();
@@ -1902,7 +1906,7 @@ impl ExecutionClient for AlpacaClient {
         let account_url = format!("{base}/v2/account");
         let positions_url = format!("{base}/v2/positions");
         // The balances' time: the reads describe the account no earlier than this.
-        let sent = Utc::now();
+        let sent = Timestamp::now();
         let (account, positions): (Option<AlpacaAccount>, Vec<AlpacaPosition>) = tokio::try_join!(
             async {
                 if wants_usd {
@@ -1925,7 +1929,7 @@ impl ExecutionClient for AlpacaClient {
 
         // Converted before the open orders are fetched, so a position that cannot be converted
         // fails the call without a wasted request.
-        let converted_positions = convert_positions(&positions, Utc::now())?;
+        let converted_positions = convert_positions(&positions, Timestamp::now())?;
         let open_orders = fetch_raw_open_orders(&http, rl, base, instruments).await?;
 
         // Group open orders and positions by instrument symbol.
@@ -2273,7 +2277,7 @@ impl ExecutionClient for AlpacaClient {
                 // here; the account stream's `canceled` update reports it.
                 crate::order::request::OrderResponseCancel {
                     key,
-                    state: Ok(Cancelled::new(exchange_order_id, Utc::now(), None)),
+                    state: Ok(Cancelled::new(exchange_order_id, Timestamp::now(), None)),
                 }
             }
             Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
@@ -2350,7 +2354,7 @@ impl ExecutionClient for AlpacaClient {
         if wants_usd {
             // Pre-allocate URL to avoid re-allocation on each retry attempt.
             let account_url = format!("{base}/v2/account");
-            let sent = Utc::now();
+            let sent = Timestamp::now();
             let account: AlpacaAccount =
                 rest_with_retry(&self.rate_limiter, || http.get(&account_url)).await?;
             result.extend(convert_account_to_balances(&account, assets, sent));
@@ -2361,7 +2365,7 @@ impl ExecutionClient for AlpacaClient {
         if wants_non_usd {
             // Pre-allocate URL to avoid re-allocation on each retry attempt.
             let positions_url = format!("{base}/v2/positions");
-            let sent = Utc::now();
+            let sent = Timestamp::now();
             let positions: Vec<AlpacaPosition> =
                 rest_with_retry(&self.rate_limiter, || http.get(&positions_url)).await?;
             result.extend(convert_positions_to_balances(&positions, assets, sent));
@@ -2428,14 +2432,14 @@ impl ExecutionClient for AlpacaClient {
     /// reads as having none (see [`AlpacaClient`], "Instrument lookups").
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
-        self.check_listed(instruments, Some(Utc::now().date_naive()))
+        self.check_listed(instruments, Some(utc_date(Timestamp::now())))
             .await?;
         // An empty span, or one ending before the epoch, holds nothing Alpaca has.
-        if start > end || end < DateTime::UNIX_EPOCH {
+        if start > end || end < Timestamp::UNIX_EPOCH {
             return Ok(TradesRead::complete(Vec::new()));
         }
         let page = paginate_activities::<AlpacaActivity>(
@@ -2535,12 +2539,12 @@ impl AlpacaClient {
     /// advance.
     pub async fn fetch_cash_flows(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<CashFlowsRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
     {
         // An empty span, or one ending before the epoch, holds nothing Alpaca has.
-        if start > end || end < DateTime::UNIX_EPOCH {
+        if start > end || end < Timestamp::UNIX_EPOCH {
             return Ok(CashFlowsRead::complete(Vec::new()));
         }
         let page = paginate_activities::<AlpacaNonTradeActivity>(
@@ -2645,16 +2649,21 @@ impl AlpacaClient {
     /// That includes a day whose activities before `start` alone fill the call.
     pub async fn fetch_option_events(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         // An empty span, or one ending before the epoch, holds nothing Alpaca has.
-        if start > end || end < DateTime::UNIX_EPOCH {
+        if start > end || end < Timestamp::UNIX_EPOCH {
             return Ok(TradesRead::complete(Vec::new()));
         }
         // Whole UTC days, so the legs of one exercise or assignment are read together.
-        let read_start = start.date_naive().and_time(NaiveTime::MIN).and_utc();
-        let read_end = end.date_naive().and_time(LAST_MILLISECOND).and_utc();
+        // A day at either end of what a `Timestamp` holds is read from, or to, that end.
+        let read_start = Offset::UTC
+            .to_timestamp(utc_date(start).to_datetime(Time::midnight()))
+            .unwrap_or(Timestamp::MIN);
+        let read_end = Offset::UTC
+            .to_timestamp(utc_date(end).to_datetime(LAST_MILLISECOND))
+            .unwrap_or(Timestamp::MAX);
         let page = paginate_activities::<AlpacaNonTradeActivity>(
             &self.http,
             &self.rate_limiter,
@@ -3196,7 +3205,7 @@ trait PagedActivity: DeserializeOwned {
     fn id(&self) -> &str;
     /// The time Alpaca orders activities by and applies `after` and `until` to, or `None` when it
     /// does not parse.
-    fn time(&self) -> Option<DateTime<Utc>>;
+    fn time(&self) -> Option<Timestamp>;
 }
 
 impl PagedActivity for AlpacaActivity {
@@ -3204,7 +3213,7 @@ impl PagedActivity for AlpacaActivity {
         &self.id
     }
 
-    fn time(&self) -> Option<DateTime<Utc>> {
+    fn time(&self) -> Option<Timestamp> {
         parse_timestamp(&self.transaction_time)
     }
 }
@@ -3214,7 +3223,7 @@ impl PagedActivity for AlpacaNonTradeActivity {
         &self.id
     }
 
-    fn time(&self) -> Option<DateTime<Utc>> {
+    fn time(&self) -> Option<Timestamp> {
         self.created_at.as_deref().and_then(parse_timestamp)
     }
 }
@@ -3229,10 +3238,18 @@ const CASH_FLOW_ACTIVITIES: &str = "INT,FEE,PTC,PTR";
 const OPTION_EVENT_ACTIVITIES: &str = "OPASN,OPEXC,OPEXP,OPTRD";
 
 /// The last millisecond of a day, where [`AlpacaClient::fetch_option_events`] ends its read.
-const LAST_MILLISECOND: NaiveTime = match NaiveTime::from_hms_milli_opt(23, 59, 59, 999) {
-    Some(time) => time,
-    None => panic!("23:59:59.999 is a time of day"),
-};
+const LAST_MILLISECOND: Time = jiff::civil::time(23, 59, 59, 999_000_000);
+
+/// The UTC date `time` falls on.
+fn utc_date(time: Timestamp) -> Date {
+    Offset::UTC.to_datetime(time).date()
+}
+
+/// `time` as RFC 3339 in UTC, to the millisecond (`2026-10-05T14:30:00.123Z`), the form Alpaca's
+/// `after` and `until` take. Truncates below the millisecond.
+fn rfc3339_millis(time: Timestamp) -> String {
+    time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
 
 /// Where a bounded read of `start..=end` that stopped at `resume` should read on from: `None` when
 /// it read the whole span, or `Err(())` when a read from `resume` would stop where this one did.
@@ -3241,10 +3258,10 @@ const LAST_MILLISECOND: NaiveTime = match NaiveTime::from_hms_milli_opt(23, 59, 
 /// past `end`. Activities are ascending by millisecond, so a resume past `end` means every
 /// activity in the span was read.
 fn span_resume(
-    resume: Option<DateTime<Utc>>,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>, ()> {
+    resume: Option<Timestamp>,
+    start: Timestamp,
+    end: Timestamp,
+) -> Result<Option<Timestamp>, ()> {
     let resume = resume.filter(|resume| *resume <= end);
     if resume.is_some_and(|resume| resume <= floor_millis(start)) {
         return Err(());
@@ -3258,12 +3275,14 @@ struct ActivityPage<A> {
     activities: Vec<A>,
     /// Set when the read stopped at [`MAX_ACTIVITY_PAGES`]: every activity before this time was
     /// read, and some from it on may not have been.
-    resume: Option<DateTime<Utc>>,
+    resume: Option<Timestamp>,
 }
 
 /// `time` rounded down to the millisecond.
-fn floor_millis(time: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(time.timestamp_millis()).unwrap_or(time)
+fn floor_millis(time: Timestamp) -> Timestamp {
+    const NANOS_PER_MILLI: i128 = 1_000_000;
+    let floored = time.as_nanosecond().div_euclid(NANOS_PER_MILLI) * NANOS_PER_MILLI;
+    Timestamp::from_nanosecond(floored).unwrap_or(time)
 }
 
 /// Fetch the activities of the `activity_types` named in `types` (comma-separated) from `start`,
@@ -3305,17 +3324,15 @@ async fn paginate_activities<A: PagedActivity>(
     rate_limiter: &RateLimitTracker,
     base: &str,
     types: &str,
-    start: DateTime<Utc>,
-    end: Option<DateTime<Utc>>,
+    start: Timestamp,
+    end: Option<Timestamp>,
 ) -> Result<ActivityPage<A>, UnindexedClientError> {
     // Clamped to the epoch so a far-past `start` still formats as RFC 3339; Alpaca holds nothing
     // older. An `end` not yet reached sends no `until`, so a far-future one cannot overflow.
-    let after =
-        floor_millis(start.max(DateTime::UNIX_EPOCH)).to_rfc3339_opts(SecondsFormat::Millis, true);
-    let until = end.filter(|end| *end < Utc::now()).map(|end| {
-        (floor_millis(end) + TimeDelta::milliseconds(1))
-            .to_rfc3339_opts(SecondsFormat::Millis, true)
-    });
+    let after = rfc3339_millis(floor_millis(start.max(Timestamp::UNIX_EPOCH)));
+    let until = end
+        .filter(|end| *end < Timestamp::now())
+        .map(|end| rfc3339_millis(floor_millis(end) + SignedDuration::from_millis(1)));
     let mut all = Vec::with_capacity(ALPACA_MAX_ACTIVITIES);
     let mut page_token: Option<String> = None;
     let mut pages = 0usize;
@@ -3537,7 +3554,7 @@ async fn connection_manager(
                 heartbeat
                     .as_mut()
                     .reset(now + Duration::from_secs(HEARTBEAT_TIMEOUT_SECS));
-                last_message = HostMoment::new(Utc::now(), now);
+                last_message = HostMoment::new(Timestamp::now(), now);
                 if now >= stable_from {
                     budget.reset();
                 }
@@ -4246,7 +4263,7 @@ fn activity_execution_id_part(activity_id: &str) -> Option<&str> {
 /// Fills a recovery read did not deliver: those from `start` until the recovery began.
 #[derive(Debug, PartialEq)]
 struct UnreadFills {
-    start: DateTime<Utc>,
+    start: Timestamp,
     reason: FillRecoveryFailure,
 }
 
@@ -4257,15 +4274,13 @@ struct UnreadFills {
 ///
 /// So a host clock ahead of Alpaca's does not start the read after fills Alpaca stamped during the
 /// outage, once the stream has seen an event.
-fn fill_recovery_start(clock: &VenueClock, last: HostMoment) -> DateTime<Utc> {
-    let earlier = |time: DateTime<Utc>, by: TimeDelta| {
-        time.checked_sub_signed(by)
-            .unwrap_or(DateTime::<Utc>::MIN_UTC)
-    };
+fn fill_recovery_start(clock: &VenueClock, last: HostMoment) -> Timestamp {
+    let earlier =
+        |time: Timestamp, by: SignedDuration| time.checked_sub(by).unwrap_or(Timestamp::MIN);
     let at = clock
         .span_start(last)
         .unwrap_or_else(|| earlier(last.time, UNSAMPLED_CLOCK_SKEW));
-    earlier(at, TimeDelta::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS))
+    earlier(at, SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS))
 }
 
 /// Recover the fills missed from `start` to `end` ([`recover_fills`]) within `timeout`, and send an
@@ -4279,8 +4294,8 @@ async fn recover_fills_or_report(
     rate_limiter: &RateLimitTracker,
     instruments: &[InstrumentNameExchange],
     base: &str,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     timeout: Duration,
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
     dedup: &SharedDedupCache,
@@ -4343,7 +4358,7 @@ async fn recover_fills_or_report(
 fn fill_recovery_gave_up(
     instruments: &[InstrumentNameExchange],
     unread: UnreadFills,
-    end: DateTime<Utc>,
+    end: Timestamp,
 ) -> UnindexedAccountEvent {
     let UnreadFills { start, reason } = unread;
     // One account-wide read serves every instrument, so one event covers them all.
@@ -4377,7 +4392,7 @@ async fn recover_fills(
     rate_limiter: &RateLimitTracker,
     instruments: &[InstrumentNameExchange],
     base: &str,
-    after: DateTime<Utc>,
+    after: Timestamp,
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
     dedup: &SharedDedupCache,
     known: &SharedKnownLiveOrders,
@@ -4888,7 +4903,7 @@ fn order_status_is_live(status: &str) -> bool {
 fn ended_order_state<AssetKey, InstrumentKey>(
     status: &str,
     order_id: OrderId,
-    time_exchange: DateTime<Utc>,
+    time_exchange: Timestamp,
     quantity: Decimal,
     filled_qty: Option<Decimal>,
     filled_avg_price: Option<&str>,
@@ -5005,7 +5020,7 @@ fn is_usd(asset: &AssetNameExchange) -> bool {
 fn convert_account_to_balances(
     account: &AlpacaAccount,
     assets: &[AssetNameExchange],
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
     let usd = AssetNameExchange::new(USD);
     if !is_requested(assets, &usd) {
@@ -5036,7 +5051,7 @@ fn convert_account_to_balances(
 fn convert_positions_to_balances(
     positions: &[AlpacaPosition],
     assets: &[AssetNameExchange],
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
     positions
         .iter()
@@ -5117,7 +5132,7 @@ fn is_crypto_position(position: &AlpacaPosition) -> bool {
 /// out would read as flat.
 fn convert_positions(
     positions: &[AlpacaPosition],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Vec<(&str, Position)>, UnindexedClientError> {
     positions
         .iter()
@@ -5405,7 +5420,7 @@ fn convert_activity_to_trade(
         Some(time) => (time, TimeSource::Venue),
         None => {
             warn!(id = %a.id, "Alpaca activity: unparseable transaction_time, using now");
-            (Utc::now(), TimeSource::Host)
+            (Timestamp::now(), TimeSource::Host)
         }
     };
 
@@ -5455,7 +5470,7 @@ fn ws_order_snapshot(
     instrument: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    (time_exchange, time_source): (DateTime<Utc>, TimeSource),
+    (time_exchange, time_source): (Timestamp, TimeSource),
 ) -> Option<UnindexedAccountEvent> {
     let side = parse_side(&order.side)?;
     let quantity = Decimal::from_str(order.qty.unwrap_or("0")).unwrap_or(Decimal::ZERO);
@@ -5523,7 +5538,7 @@ fn ws_ended_snapshot(
     instrument: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    time_exchange: DateTime<Utc>,
+    time_exchange: Timestamp,
 ) -> Option<UnindexedAccountEvent> {
     let side = parse_side(&order.side)?;
     let kind = parse_order_kind(
@@ -5569,7 +5584,7 @@ fn ws_cancelled_event(
     instrument: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
-    time_exchange: DateTime<Utc>,
+    time_exchange: Timestamp,
 ) -> UnindexedAccountEvent {
     let filled_qty = alpaca_filled_qty(&order.id, order.filled_qty);
     let response = crate::order::request::OrderResponseCancel {
@@ -5615,7 +5630,7 @@ fn trade_amendment_event(
     update: &AlpacaTradeUpdate<'_>,
     instrument: InstrumentNameExchange,
     order_id: OrderId,
-    (time_exchange, time_source): (DateTime<Utc>, TimeSource),
+    (time_exchange, time_source): (Timestamp, TimeSource),
 ) -> UnindexedAccountEvent {
     let order = &update.order;
     let original = update
@@ -5686,7 +5701,7 @@ fn trade_amendment_event(
 /// whether or not the frame then delivers an event. `updated_at` is
 /// when the order last changed as of the event, which for a fill is the fill. Either is a time on
 /// Alpaca's clock no later than when it sent the event, as [`VenueClock::observe`] needs.
-fn trade_update_time(update: &AlpacaTradeUpdate<'_>) -> (DateTime<Utc>, TimeSource) {
+fn trade_update_time(update: &AlpacaTradeUpdate<'_>) -> (Timestamp, TimeSource) {
     if let Some(time) = update.timestamp.and_then(parse_timestamp) {
         return (time, TimeSource::Venue);
     }
@@ -5696,7 +5711,7 @@ fn trade_update_time(update: &AlpacaTradeUpdate<'_>) -> (DateTime<Utc>, TimeSour
         return (time, TimeSource::Venue);
     }
     warn!(order_id = %order.id, event = %update.event, timestamp = ?update.timestamp, updated_at = ?order.updated_at, "Alpaca WS: event missing/unparseable timestamp and order updated_at, using now");
-    (Utc::now(), TimeSource::Host)
+    (Timestamp::now(), TimeSource::Host)
 }
 
 /// [`convert_trade_update_at`], reading the event's time itself.
@@ -5719,7 +5734,7 @@ fn convert_trade_update(update: AlpacaTradeUpdate<'_>) -> [Option<UnindexedAccou
 /// The events are stamped with the event's time and its source, read by [`trade_update_time`].
 fn convert_trade_update_at(
     update: AlpacaTradeUpdate<'_>,
-    (time_exchange, time_source): (DateTime<Utc>, TimeSource),
+    (time_exchange, time_source): (Timestamp, TimeSource),
 ) -> [Option<UnindexedAccountEvent>; 2] {
     // Early exit for unrecognised event types before incurring allocations for
     // instrument/order_id/cid — those are wasted for unknown events.
@@ -6042,7 +6057,7 @@ fn parse_time_in_force(s: &str) -> TimeInForce {
 ///
 /// Falls back to `created_at` when the venue omits `updated_at`, and to this host's clock, as
 /// [`TimeSource::Host`], when neither parses.
-fn order_state_time(order: &AlpacaOrderResponse) -> (DateTime<Utc>, TimeSource) {
+fn order_state_time(order: &AlpacaOrderResponse) -> (Timestamp, TimeSource) {
     match order
         .updated_at
         .as_deref()
@@ -6050,7 +6065,7 @@ fn order_state_time(order: &AlpacaOrderResponse) -> (DateTime<Utc>, TimeSource) 
         .or_else(|| parse_timestamp(&order.created_at))
     {
         Some(time) => (time, TimeSource::Venue),
-        None => (Utc::now(), TimeSource::Host),
+        None => (Timestamp::now(), TimeSource::Host),
     }
 }
 
@@ -6147,8 +6162,8 @@ struct OptionLeg<'a> {
     quantity: Decimal,
     /// The strike, on the share leg only.
     price: Option<Decimal>,
-    date: Option<NaiveDate>,
-    time: DateTime<Utc>,
+    date: Option<Date>,
+    time: Timestamp,
     /// Whether `time` is Alpaca's `created_at`, not the start of `date`.
     created: bool,
     /// `None` for the share leg (`OPTRD`), whose origin is its pair's.
@@ -6160,11 +6175,11 @@ struct OptionLeg<'a> {
 impl OptionLeg<'_> {
     /// Whether the leg is in `start..=end`: by its creation time, or, when Alpaca gave none, by
     /// its `date`, so that a read up to now still returns a leg dated today.
-    fn is_within(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    fn is_within(&self, start: Timestamp, end: Timestamp) -> bool {
         if self.created {
             (start..=end).contains(&self.time)
         } else {
-            (start.date_naive()..=end.date_naive()).contains(&self.time.date_naive())
+            (utc_date(start)..=utc_date(end)).contains(&utc_date(self.time))
         }
     }
 }
@@ -6197,9 +6212,12 @@ fn option_leg(activity: &AlpacaNonTradeActivity) -> Option<OptionLeg<'_>> {
     let date = activity
         .date
         .as_deref()
-        .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+        .and_then(|date| Date::strptime("%Y-%m-%d", date).ok());
     let created_at = activity.created_at.as_deref().and_then(parse_timestamp);
-    let time = created_at.or_else(|| date.map(|date| date.and_time(NaiveTime::MIN).and_utc()));
+    let time = created_at.or_else(|| {
+        let midnight = date?.to_datetime(Time::midnight());
+        Offset::UTC.to_timestamp(midnight).ok()
+    });
     let symbol = activity
         .symbol
         .as_deref()
@@ -6270,16 +6288,15 @@ fn occ_contract(symbol: &str) -> Option<(&str, bool, Decimal)> {
 
 /// The expiry of a contract from its OCC symbol (see [`occ_contract`]): `YYMMDD` read as a date in
 /// 2000–2099, or `None` when the symbol is not an OCC symbol or the date does not exist.
-fn occ_expiry(symbol: &str) -> Option<NaiveDate> {
+fn occ_expiry(symbol: &str) -> Option<Date> {
     occ_contract(symbol)?;
     let yymmdd = symbol.get(symbol.len() - 15..symbol.len() - 9)?;
-    let field = |range: std::ops::Range<usize>| yymmdd.get(range)?.parse::<u32>().ok();
-    let year = i32::try_from(2000 + field(0..2)?).ok()?;
-    NaiveDate::from_ymd_opt(year, field(2..4)?, field(4..6)?)
+    let field = |range: std::ops::Range<usize>| yymmdd.get(range)?.parse::<i8>().ok();
+    Date::new(2000 + i16::from(field(0..2)?), field(2..4)?, field(4..6)?).ok()
 }
 
 /// Whether `symbol` is an OCC symbol whose contract expired before `day`.
-fn expires_before(symbol: &str, day: NaiveDate) -> bool {
+fn expires_before(symbol: &str, day: Date) -> bool {
     occ_expiry(symbol).is_some_and(|expiry| expiry < day)
 }
 
@@ -6307,8 +6324,8 @@ fn is_share_leg_of(shares: &OptionLeg<'_>, contract: &OptionLeg<'_>) -> bool {
 /// [`AlpacaClient::fetch_option_events`].
 fn convert_option_events(
     activities: &[AlpacaNonTradeActivity],
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> Vec<Trade<AssetNameExchange, InstrumentNameExchange>> {
     let legs: Vec<_> = activities.iter().filter_map(option_leg).collect();
     let mut paired = vec![false; legs.len()];
@@ -6387,10 +6404,8 @@ fn with_reported_cid<AssetKey, InstrumentKey>(
     }
 }
 
-fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_timestamp(s: &str) -> Option<Timestamp> {
+    s.parse().ok()
 }
 
 fn map_side(side: Side) -> &'static str {
@@ -6840,7 +6855,7 @@ impl AlpacaClient {
     /// options a close of their own, by kind and underlying in its `session_close_overrides`:
     ///
     /// ```no_run
-    /// use chrono::NaiveTime;
+    /// use jiff::civil::time;
     /// use rustrade_execution::client::{
     ///     ExecutionClient as _,
     ///     alpaca::{AlpacaClient, AlpacaConfig},
@@ -6849,16 +6864,17 @@ impl AlpacaClient {
     /// use rustrade_instrument::{
     ///     Underlying,
     ///     asset::name::AssetNameExchange,
-    ///     calendar::{DailyClose, Tz},
+    ///     calendar::DailyClose,
     ///     instrument::kind::InstrumentKindDiscriminant,
+    ///     zone,
     /// };
     ///
     /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
     /// let client = AlpacaClient::new(AlpacaConfig::from_env()?);
     /// // Give it the market's holidays and early closes with `DailyClose::with_dates`.
     /// let late_close = SessionCalendarConfig::Daily(DailyClose::new(
-    ///     NaiveTime::from_hms_opt(16, 15, 0).unwrap(),
-    ///     "America/New_York".parse::<Tz>()?,
+    ///     time(16, 15, 0, 0),
+    ///     zone::new_york(),
     /// ));
     /// // The underlyings your option instruments use, spelled as they spell them.
     /// let traded = [AssetNameExchange::new("SPY"), AssetNameExchange::new("AAPL")];
@@ -7004,6 +7020,30 @@ impl BracketOrderClient for AlpacaClient {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    /// A time before the epoch is rounded down to its millisecond, not toward the epoch.
+    #[test]
+    fn a_time_is_rounded_down_to_its_millisecond_on_either_side_of_the_epoch() {
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
+
+        assert_eq!(
+            floor_millis(at("2026-10-05T14:30:00.1239999Z")),
+            at("2026-10-05T14:30:00.123Z")
+        );
+        assert_eq!(
+            floor_millis(at("1969-12-31T23:59:59.9995Z")),
+            at("1969-12-31T23:59:59.999Z")
+        );
+        assert_eq!(
+            rfc3339_millis(at("2026-10-05T14:30:00.1239999Z")),
+            "2026-10-05T14:30:00.123Z"
+        );
+        assert_eq!(
+            rfc3339_millis(at("2026-10-05T14:30:00Z")),
+            "2026-10-05T14:30:00.000Z",
+            "always three digits"
+        );
+    }
 
     #[test]
     fn test_alpaca_config_new_uses_paper_trading_by_default() {
@@ -7394,7 +7434,7 @@ mod tests {
             TimeInForce::AtClose,
             TimeInForce::GoodUntilCancelled { post_only: true },
             TimeInForce::GoodTillDate {
-                expiry: DateTime::<Utc>::MIN_UTC,
+                expiry: Timestamp::MIN,
             },
         ] {
             let reason = map_time_in_force(refused, OrderAssetClass::Option).unwrap_err();
@@ -7422,7 +7462,7 @@ mod tests {
             TimeInForce::AtClose,
             TimeInForce::GoodUntilCancelled { post_only: true },
             TimeInForce::GoodTillDate {
-                expiry: DateTime::<Utc>::MIN_UTC,
+                expiry: Timestamp::MIN,
             },
         ] {
             let reason = map_time_in_force(refused, OrderAssetClass::Crypto).unwrap_err();
@@ -7776,7 +7816,7 @@ mod tests {
             "non_marginable_buying_power": "8500.25",
         }))
         .unwrap();
-        let balances = convert_account_to_balances(&account, &[], Utc::now());
+        let balances = convert_account_to_balances(&account, &[], Timestamp::now());
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].asset, AssetNameExchange::new("USD"));
         assert_eq!(balances[0].balance.total, dec!(9000.50), "total is cash");
@@ -7799,7 +7839,7 @@ mod tests {
             "non_marginable_buying_power": "75000",
         }))
         .unwrap();
-        let balances = convert_account_to_balances(&account, &[], Utc::now());
+        let balances = convert_account_to_balances(&account, &[], Timestamp::now());
         assert_eq!(balances[0].balance.total, dec!(50000));
         assert_eq!(balances[0].balance.free, dec!(50000));
     }
@@ -7815,7 +7855,7 @@ mod tests {
             "non_marginable_buying_power": "9900",
         }))
         .unwrap();
-        let balances = convert_account_to_balances(&account, &[], Utc::now());
+        let balances = convert_account_to_balances(&account, &[], Timestamp::now());
         assert_eq!(balances[0].balance.total, dec!(10200));
         assert_eq!(balances[0].balance.free, dec!(9900));
     }
@@ -7829,7 +7869,7 @@ mod tests {
             "non_marginable_buying_power": "1250.00",
         }))
         .unwrap();
-        let balances = convert_account_to_balances(&account, &[], Utc::now());
+        let balances = convert_account_to_balances(&account, &[], Timestamp::now());
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].balance.total, dec!(-2500.75));
         assert_eq!(
@@ -7855,12 +7895,12 @@ mod tests {
             non_marginable_buying_power: dec!(10000.00),
         };
         let usd = vec![AssetNameExchange::new("USD")];
-        let balances = convert_account_to_balances(&account, &usd, Utc::now());
+        let balances = convert_account_to_balances(&account, &usd, Timestamp::now());
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].asset, AssetNameExchange::new("USD"));
 
         let non_usd = vec![AssetNameExchange::new("BTC")];
-        let balances = convert_account_to_balances(&account, &non_usd, Utc::now());
+        let balances = convert_account_to_balances(&account, &non_usd, Timestamp::now());
         assert!(balances.is_empty());
     }
 
@@ -7872,8 +7912,11 @@ mod tests {
             cash: dec!(12000.00),
             non_marginable_buying_power: dec!(10000.00),
         };
-        let balances =
-            convert_account_to_balances(&account, &[AssetNameExchange::new("usd")], Utc::now());
+        let balances = convert_account_to_balances(
+            &account,
+            &[AssetNameExchange::new("usd")],
+            Timestamp::now(),
+        );
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].asset, AssetNameExchange::new("USD"));
     }
@@ -8047,10 +8090,10 @@ mod tests {
                 "{timestamp:?}"
             );
         }
-        let before = Utc::now();
+        let before = Timestamp::now();
         let (time, source) = fill(None, None);
         assert_eq!(source, TimeSource::Host);
-        assert!((before..=Utc::now()).contains(&time));
+        assert!((before..=Timestamp::now()).contains(&time));
     }
 
     #[test]
@@ -8397,10 +8440,10 @@ mod tests {
                 TimeSource::Venue
             )
         );
-        let before = Utc::now();
+        let before = Timestamp::now();
         let trade = convert_activity_to_trade(&activity("not a time")).unwrap();
         assert_eq!(trade.time_source, TimeSource::Host);
-        assert!((before..=Utc::now()).contains(&trade.time_exchange));
+        assert!((before..=Timestamp::now()).contains(&trade.time_exchange));
     }
 
     #[test]
@@ -8436,7 +8479,7 @@ mod tests {
         ];
 
         // All crypto assets
-        let balances = convert_positions_to_balances(&positions, &[], Utc::now());
+        let balances = convert_positions_to_balances(&positions, &[], Timestamp::now());
         assert_eq!(balances.len(), 2, "only crypto positions returned");
         assert_eq!(balances[0].asset.name().as_str(), "BTC");
         assert_eq!(balances[1].asset.name().as_str(), "ETH");
@@ -8446,7 +8489,7 @@ mod tests {
 
         // Filter to BTC only: matches the `BTCUSD` position
         let btc_only = vec![AssetNameExchange::new("btc")];
-        let balances = convert_positions_to_balances(&positions, &btc_only, Utc::now());
+        let balances = convert_positions_to_balances(&positions, &btc_only, Timestamp::now());
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].asset.name().as_str(), "BTC");
     }
@@ -8511,7 +8554,7 @@ mod tests {
 
     #[test]
     fn test_convert_positions_sign_comes_from_side_not_qty() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let positions = vec![
             alpaca_position("AAPL", "us_equity", AlpacaPositionSide::Long, dec!(10)),
             alpaca_position("TSLA", "us_equity", AlpacaPositionSide::Short, dec!(-3)),
@@ -8536,7 +8579,7 @@ mod tests {
             alpaca_position("SPY", "us_equity", AlpacaPositionSide::Long, dec!(1)),
         ];
 
-        let converted = convert_positions(&positions, Utc::now()).unwrap();
+        let converted = convert_positions(&positions, Timestamp::now()).unwrap();
         let symbols: Vec<_> = converted.iter().map(|(s, _)| *s).collect();
         assert_eq!(symbols, vec!["SPY"]);
     }
@@ -8577,7 +8620,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let converted = convert_positions(&positions, Utc::now()).unwrap();
+        let converted = convert_positions(&positions, Timestamp::now()).unwrap();
         let [
             (short_sym, short),
             (option_sym, option),
@@ -8631,11 +8674,11 @@ mod tests {
         assert_eq!(positions[0].side, AlpacaPositionSide::Unknown);
         assert_eq!(positions[1].side, AlpacaPositionSide::Unknown);
 
-        let balances = convert_positions_to_balances(&positions, &[], Utc::now());
+        let balances = convert_positions_to_balances(&positions, &[], Timestamp::now());
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0].balance.total, dec!(0.5));
 
-        let result = convert_positions(&positions, Utc::now());
+        let result = convert_positions(&positions, Timestamp::now());
         assert!(
             matches!(&result, Err(UnindexedClientError::Internal(msg)) if msg.contains("XYZ")),
             "an unknown side must not guess a direction: {result:?}"
@@ -8682,7 +8725,7 @@ mod tests {
 
         // With neither, the state is stamped with this host's clock, and says so.
         resp.created_at = "not-a-timestamp".to_string();
-        let before = Utc::now();
+        let before = Timestamp::now();
         let (time, source) = order_state_time(&resp);
         assert_eq!(source, TimeSource::Host);
         assert!(time >= before);
@@ -8973,7 +9016,7 @@ mod tests {
             None,
             None,
             None,
-            Utc::now(),
+            Timestamp::now(),
         )
     }
 
@@ -9070,8 +9113,8 @@ mod tests {
         assert!(snapshots.iter().all(|s| s.orders_complete));
     }
 
-    fn epoch(secs: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    fn epoch(secs: i64) -> Timestamp {
+        Timestamp::new(1_800_000_000 + secs, 0).unwrap()
     }
 
     /// Fill recovery is placed on Alpaca's clock once the stream has seen a time it stamped, so a
@@ -9087,7 +9130,7 @@ mod tests {
 
         assert_eq!(
             fill_recovery_start(&clock, last),
-            epoch(0) - TimeDelta::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS)
+            epoch(0) - SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS)
         );
     }
 
@@ -9099,9 +9142,9 @@ mod tests {
 
         assert_eq!(
             fill_recovery_start(&VenueClock::new(), last),
-            epoch(30) - TimeDelta::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS)
+            epoch(30) - SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS)
         );
-        assert_eq!(UNSAMPLED_CLOCK_SKEW, TimeDelta::seconds(30));
+        assert_eq!(UNSAMPLED_CLOCK_SKEW, SignedDuration::from_secs(30));
     }
 
     /// Any `trade_updates` event samples the stream's clock with the time Alpaca stamped on it:
@@ -9133,7 +9176,7 @@ mod tests {
             );
             clock.earliest_at(before)
         };
-        let utc = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let utc = |s: &str| s.parse::<Timestamp>().unwrap();
 
         let by_timestamp = stamped(&frame(r#""timestamp":"2027-01-15T08:00:00Z","#)).unwrap();
         assert!(
@@ -10439,11 +10482,11 @@ mod tests {
             mount_account_and_positions_answering_after(&server, ANSWER_DELAY).await;
             let client = client_for(&server);
 
-            let before = Utc::now();
+            let before = Timestamp::now();
             let fetched = client.fetch_balances(&[]).await.unwrap();
-            let between = Utc::now();
+            let between = Timestamp::now();
             let snapshot = client.account_snapshot(&[], &[]).await.unwrap();
-            let after = Utc::now();
+            let after = Timestamp::now();
 
             assert_eq!((fetched.len(), snapshot.balances.len()), (2, 2));
             // `fetch_balances` reads the account, then the positions: the account's balance was
@@ -11748,7 +11791,7 @@ mod tests {
         // A key that is correct in isolation is worth nothing if the function does not produce it.
 
         /// The disconnect anchor the recovery tests read from.
-        fn recovery_after() -> DateTime<Utc> {
+        fn recovery_after() -> Timestamp {
             "2025-01-01T00:00:00Z".parse().expect("valid time")
         }
 
@@ -11951,10 +11994,10 @@ mod tests {
             use tokio_tungstenite::tungstenite::Message;
 
             // Alpaca's clock reads two minutes behind this host's.
-            let stamped = Utc::now() - TimeDelta::seconds(120);
+            let stamped = Timestamp::now() - SignedDuration::from_secs(120);
             let update = format!(
                 r#"{{"stream":"trade_updates","data":{{"event":"new","timestamp":"{}","order":{{"id":"id-a","client_order_id":"a","symbol":"SPY","qty":"2","filled_qty":"0","side":"buy","type":"limit","time_in_force":"gtc","limit_price":"100","status":"new"}}}}}}"#,
-                stamped.to_rfc3339_opts(SecondsFormat::Millis, true)
+                rfc3339_millis(stamped)
             );
 
             // A WS server that authorises and acknowledges the listen, sends the first
@@ -12031,18 +12074,16 @@ mod tests {
             })
             .await
             .expect("the reconnect reads the missed fills");
-            let after = DateTime::parse_from_rfc3339(&after)
-                .unwrap()
-                .with_timezone(&Utc);
+            let after = after.parse::<Timestamp>().unwrap();
 
             // Alpaca's time at the last message, less the lookback, and not this host's.
-            let lookback = TimeDelta::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS);
+            let lookback = SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS);
             assert!(
-                after <= stamped + TimeDelta::seconds(1) - lookback,
+                after <= stamped + SignedDuration::from_secs(1) - lookback,
                 "{after}"
             );
             assert!(
-                after >= stamped - TimeDelta::seconds(1) - lookback,
+                after >= stamped - SignedDuration::from_secs(1) - lookback,
                 "{after}"
             );
 
@@ -12151,7 +12192,7 @@ mod tests {
         /// does not parse falls back to the latest that does, and none parsing to the disconnect.
         #[tokio::test]
         async fn a_truncated_recovery_read_delivers_what_it_read_and_leaves_the_rest_unread() {
-            let time = |s: &str| s.parse::<DateTime<Utc>>().expect("valid time");
+            let time = |s: &str| s.parse::<Timestamp>().expect("valid time");
             // The page's other activities are at 14:30:00.
             let cases = [
                 (
@@ -12207,7 +12248,7 @@ mod tests {
         #[test]
         fn a_fill_recovery_give_up_covers_every_instrument_the_stream_does() {
             let start = recovery_after();
-            let end = start + chrono::Duration::minutes(5);
+            let end = start + SignedDuration::from_mins(5);
             let spy = InstrumentNameExchange::new("SPY");
             let qqq = InstrumentNameExchange::new("QQQ");
             let cases = [
@@ -12241,7 +12282,7 @@ mod tests {
         #[test]
         fn a_read_that_reached_past_the_recovery_start_still_reports() {
             let end = recovery_after();
-            let start = end + chrono::Duration::seconds(1);
+            let start = end + SignedDuration::from_secs(1);
             let unread = UnreadFills {
                 start,
                 reason: FillRecoveryFailure::Truncated { fills_read: 5_000 },
@@ -12267,7 +12308,7 @@ mod tests {
                 instruments,
                 &server.uri(),
                 recovery_after(),
-                Utc::now(),
+                Timestamp::now(),
                 timeout,
                 &tx,
                 &new_dedup_cache(),
@@ -12412,7 +12453,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let Ok(fetched) = client_for(&server)
-                .fetch_trades(recovery_after(), Utc::now(), &[])
+                .fetch_trades(recovery_after(), Timestamp::now(), &[])
                 .await
             else {
                 panic!("fetch_trades reads the activity");
@@ -12430,7 +12471,7 @@ mod tests {
         // fetch_trades — bounded reads of a span, resumed by the caller
         // -----------------------------------------------------------------------
 
-        fn time(s: &str) -> DateTime<Utc> {
+        fn time(s: &str) -> Timestamp {
             s.parse().expect("valid time")
         }
 
@@ -12471,7 +12512,7 @@ mod tests {
         }
 
         /// A FILL activity on `symbol` with id `id` at `transaction_time`.
-        fn fill_at(id: &str, symbol: &str, transaction_time: DateTime<Utc>) -> serde_json::Value {
+        fn fill_at(id: &str, symbol: &str, transaction_time: Timestamp) -> serde_json::Value {
             serde_json::json!({
                 "id": id,
                 "order_id": format!("ord-{id}"),
@@ -12480,7 +12521,7 @@ mod tests {
                 "price": "100.00",
                 "qty": "1",
                 "cum_qty": "1",
-                "transaction_time": transaction_time.to_rfc3339_opts(SecondsFormat::Micros, true),
+                "transaction_time": transaction_time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
             })
         }
 
@@ -12678,8 +12719,9 @@ mod tests {
             let base = time("2025-04-18T05:00:00Z");
             let activities: Vec<_> = (0..6_000_i64)
                 .map(|n| {
-                    let created =
-                        (base + TimeDelta::seconds(n)).to_rfc3339_opts(SecondsFormat::Micros, true);
+                    let created = (base + SignedDuration::from_secs(n))
+                        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                        .to_string();
                     non_trade(&format!("{n:017}::fee"), "FEE", None, "-0.01", &created)
                 })
                 .collect();
@@ -12716,12 +12758,12 @@ mod tests {
             let client = client_for(&server);
 
             let read = client
-                .fetch_cash_flows(base, base + TimeDelta::days(1))
+                .fetch_cash_flows(base, base + SignedDuration::from_hours(24))
                 .await
                 .unwrap();
 
             assert_eq!(read.flows.len(), 5_000);
-            assert_eq!(read.resume, Some(base + TimeDelta::seconds(4_999)));
+            assert_eq!(read.resume, Some(base + SignedDuration::from_secs(4_999)));
         }
 
         /// A read whose every page holds activities of the span's first millisecond cannot
@@ -12810,7 +12852,7 @@ mod tests {
 
         #[test]
         fn occ_expiry_reads_the_date_after_the_root() {
-            let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d);
+            let date = |y, m, d| Date::new(y, m, d).ok();
             assert_eq!(occ_expiry("AAPL210115C00150000"), date(2021, 1, 15));
             assert_eq!(occ_expiry("QS991231P00006500"), date(2099, 12, 31));
             // An OCC root padded to six characters, as the OCC's own symbology spells it.
@@ -12823,7 +12865,7 @@ mod tests {
         #[test]
         fn a_contract_expires_before_a_day_only_if_its_expiry_is_earlier() {
             let day = |d| {
-                let Some(day) = NaiveDate::from_ymd_opt(2021, 1, d) else {
+                let Ok(day) = Date::new(2021, 1, d) else {
                     panic!("2021-01-{d} exists");
                 };
                 day
@@ -13100,8 +13142,8 @@ mod tests {
         /// read and how many calls it took.
         async fn read_span(
             client: &AlpacaClient,
-            start: DateTime<Utc>,
-            end: DateTime<Utc>,
+            start: Timestamp,
+            end: Timestamp,
             instruments: &[InstrumentNameExchange],
         ) -> (std::collections::HashSet<String>, usize) {
             use crate::client::ExecutionClient;
@@ -13134,7 +13176,9 @@ mod tests {
             for ms in 0..4_000_i64 {
                 let symbol = if ms % 2 == 0 { "SPY" } else { "QQQ" };
                 for (k, micros) in [("a", 900), ("b", 500), ("c", 100)] {
-                    let at = base + TimeDelta::milliseconds(ms) + TimeDelta::microseconds(micros);
+                    let at = base
+                        + SignedDuration::from_millis(ms)
+                        + SignedDuration::from_micros(micros);
                     activities.push(fill_at(&format!("{ms:017}::{ms}-{k}"), symbol, at));
                 }
             }
@@ -13184,7 +13228,7 @@ mod tests {
 
             let qqq = [InstrumentNameExchange::new("QQQ")];
             let Ok(read) = client_for(&server)
-                .fetch_trades(recovery_after(), Utc::now(), &qqq)
+                .fetch_trades(recovery_after(), Timestamp::now(), &qqq)
                 .await
             else {
                 panic!("the read succeeds");
@@ -13214,7 +13258,7 @@ mod tests {
                 let instruments = instruments.to_vec();
                 async move {
                     let Ok(read) = client
-                        .fetch_trades(recovery_after(), Utc::now(), &instruments)
+                        .fetch_trades(recovery_after(), Timestamp::now(), &instruments)
                         .await
                     else {
                         panic!("the read succeeds");
@@ -13358,13 +13402,13 @@ mod tests {
                 refused(client.fetch_open_orders(&requested).await),
                 refused(
                     client
-                        .fetch_trades(recovery_after(), Utc::now(), &requested)
+                        .fetch_trades(recovery_after(), Timestamp::now(), &requested)
                         .await,
                 ),
                 // Even a span holding nothing is refused, as nothing was said about the name.
                 refused(
                     client
-                        .fetch_trades(Utc::now(), recovery_after(), &requested)
+                        .fetch_trades(Timestamp::now(), recovery_after(), &requested)
                         .await,
                 ),
             ];
@@ -13424,7 +13468,7 @@ mod tests {
             let Ok(read) = client_for(&server)
                 .fetch_trades(
                     recovery_after(),
-                    Utc::now(),
+                    Timestamp::now(),
                     &[InstrumentNameExchange::new("aapl210115c00150000")],
                 )
                 .await
@@ -13453,7 +13497,7 @@ mod tests {
                 client_for(&server)
                     .fetch_trades(
                         recovery_after(),
-                        Utc::now(),
+                        Timestamp::now(),
                         &[InstrumentNameExchange::new("zzz991231c00100000")],
                     )
                     .await,
@@ -13480,7 +13524,7 @@ mod tests {
             let requested = [InstrumentNameExchange::new("AAPL210115C00150000")];
             assert!(
                 client
-                    .fetch_trades(recovery_after(), Utc::now(), &requested)
+                    .fetch_trades(recovery_after(), Timestamp::now(), &requested)
                     .await
                     .is_ok()
             );
@@ -13720,7 +13764,7 @@ mod tests {
                 .await;
 
             let result = client_for(&server)
-                .fetch_trades(time("2025-04-18T14:30:00.000500Z"), Utc::now(), &[])
+                .fetch_trades(time("2025-04-18T14:30:00.000500Z"), Timestamp::now(), &[])
                 .await;
             assert!(
                 matches!(
@@ -13739,7 +13783,7 @@ mod tests {
                 time("2025-04-18T14:30:00.123456Z"),
                 time("2025-04-18T14:30:05.678901Z"),
             );
-            let micro = TimeDelta::microseconds(1);
+            let micro = SignedDuration::from_micros(1);
             let server = serve_activities(vec![
                 fill_at("1::before", "SPY", start - micro),
                 fill_at("2::start", "SPY", start),
@@ -13795,7 +13839,7 @@ mod tests {
             )])
             .await;
             let Ok(read) = client_for(&server)
-                .fetch_trades(DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC, &[])
+                .fetch_trades(Timestamp::MIN, Timestamp::MAX, &[])
                 .await
             else {
                 panic!("the read succeeds");
@@ -13818,9 +13862,9 @@ mod tests {
             assert!(!query.contains_key("until"), "{query:?}");
 
             // A span ending before the epoch holds nothing, and is not requested.
-            let before_epoch = DateTime::UNIX_EPOCH - TimeDelta::days(1);
+            let before_epoch = Timestamp::UNIX_EPOCH - SignedDuration::from_hours(24);
             let Ok(read) = client_for(&server)
-                .fetch_trades(DateTime::<Utc>::MIN_UTC, before_epoch, &[])
+                .fetch_trades(Timestamp::MIN, before_epoch, &[])
                 .await
             else {
                 panic!("the read succeeds");
@@ -13837,7 +13881,7 @@ mod tests {
             let server = MockServer::start().await;
             let start = recovery_after();
             let Ok(read) = client_for(&server)
-                .fetch_trades(start, start - TimeDelta::seconds(1), &[])
+                .fetch_trades(start, start - SignedDuration::from_secs(1), &[])
                 .await
             else {
                 panic!("an empty span reads");
@@ -14148,7 +14192,7 @@ mod tests {
         fn hold(known: &SharedKnownLiveOrders, key: &UnindexedOrderKey) {
             let open = Open::new(
                 VenueOrderId::Assigned(OrderId::new(format!("id-{}", key.cid))),
-                Utc::now(),
+                Timestamp::now(),
                 Decimal::ZERO,
             );
             known
@@ -15284,7 +15328,7 @@ mod tests {
                 OrderKind::Limit,
                 &Open::new(
                     VenueOrderId::Assigned(OrderId::new("ord-1")),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 ),
             );

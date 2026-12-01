@@ -18,6 +18,7 @@ use crate::{
         request::OrderRequestAmend,
     },
 };
+use jiff::tz::{Offset, TimeZone};
 use rustrade_instrument::{
     calendar::DailyClose,
     instrument::kind::{
@@ -28,7 +29,7 @@ use rustrade_instrument::{
 use std::time::Duration;
 
 /// Ten seconds before [`expiry`]: when [`cutoff`] starts refusing.
-fn cutoff_at() -> DateTime<Utc> {
+fn cutoff_at() -> Timestamp {
     time(90)
 }
 
@@ -65,13 +66,13 @@ fn cutting_off_calls(usd_balance: &str, spy_balance: &str) -> SimulatedVenue {
 }
 
 /// Moves `venue`'s clock to `at` with the market unchanged.
-fn reach(venue: &mut SimulatedVenue, at: DateTime<Utc>) {
+fn reach(venue: &mut SimulatedVenue, at: Timestamp) {
     feed(venue, "100", "1.5", at);
 }
 
 /// Asserts `outcome` is the refusal of an order opening a position after the cutoff at
 /// `cutoff`, having moved nothing.
-fn assert_cut_off(outcome: &OpenOutcome, cutoff: DateTime<Utc>) {
+fn assert_cut_off(outcome: &OpenOutcome, cutoff: Timestamp) {
     assert!(
         matches!(
             &outcome.response.state,
@@ -232,7 +233,10 @@ fn after_the_cutoff_an_amend_raising_a_closing_sale_is_refused() {
 
 /// A close every day at [`time`]`(seconds)`'s time of day, in UTC. [`expiry`] falls on that date.
 fn closing_at(seconds: i64) -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(time(seconds).time(), chrono_tz::UTC))
+    SessionCalendarConfig::Daily(DailyClose::new(
+        Offset::UTC.to_datetime(time(seconds)).time(),
+        TimeZone::UTC,
+    ))
 }
 
 /// Opening orders refused from ten seconds before the close of the option's expiry day.

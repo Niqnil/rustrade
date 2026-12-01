@@ -25,9 +25,6 @@ alpaca = [
     "dep:serde_json",
     "serde_json/raw_value", # RawValue borrow for zero-copy WS data field parsing
     "dep:indexmap",
-    # To place Alpaca's expiry-day deadline, which it states in New York time, as an instant. No
-    # new crate enters the graph: rustrade-instrument depends on chrono-tz already.
-    "dep:chrono-tz",
 ]
 binance = [
     "dep:binance-sdk",
@@ -45,7 +42,6 @@ binance = [
 ]
 ibkr = [
     "dep:ibapi",
-    "dep:chrono-tz",
     "dep:time-tz",
     "rustrade-instrument/ibkr",
 ]
@@ -93,7 +89,7 @@ serde = { workspace = true, features = ["derive"] }
 
 # Misc
 rand = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true }
 itertools = { workspace = true }
 derive_more = { workspace = true, features = [
     "constructor",
@@ -123,7 +119,6 @@ parking_lot = { workspace = true } # Lighter mutex for dedup cache (no poisoning
 ibapi = { version = "=5.7.0", optional = true, default-features = false, features = [
     "sync",
 ] }
-chrono-tz = { workspace = true, optional = true }
 # Only for `TimeZone::name` on the gateway's zone (`ibapi`'s `Client::time_zone`), a `time-tz`
 # type. Already in the graph through `ibapi`, at the same version: the caret requirement keeps it
 # one copy, which the trait needs.
@@ -153,8 +148,6 @@ serde_json = { workspace = true }
 temp-env = { workspace = true }
 # Serial test execution for integration tests that share exchange state
 serial_test = { workspace = true }
-# Daylight-saving zones for the holding-cost cutoff tests (already an optional dependency)
-chrono-tz = { workspace = true }
 
 # Integration tests whose contents are entirely feature-gated. Without `required-features`, the
 # target still builds with the feature off and libtest reports "0 passed" -- a green run that

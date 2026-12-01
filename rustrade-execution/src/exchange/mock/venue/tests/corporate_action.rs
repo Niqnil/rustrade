@@ -815,7 +815,7 @@ fn owing_btc(held: &str, owed: &str, interest: &str) -> MockExecutionConfig {
             AssetBalance::new(
                 base(),
                 Balance::new_margin(d(held), d(held), d(owed), d(interest)),
-                Utc::now(),
+                Timestamp::now(),
             ),
             funded(quote(), d("100000")),
         ],
@@ -964,7 +964,7 @@ fn a_split_restates_the_borrow_price_window() {
     let config = spot_config("10", "1000000", FeeModelConfig::default()).with_spot_margin(
         SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow)
             .unwrap()
-            .with_borrow_price_window(TimeDelta::hours(1))
+            .with_borrow_price_window(SignedDuration::from_hours(1))
             .unwrap(),
     );
     let mut venue = venue_with(&config, spot_instruments());
@@ -1542,7 +1542,7 @@ mod options_on_the_equity {
             &mut venue,
             "split-1",
             "2",
-            super::super::options::expiry().timestamp(),
+            super::super::options::expiry().as_second(),
         );
 
         assert_eq!(outcome.response, CorporateActionResponse::Applied);

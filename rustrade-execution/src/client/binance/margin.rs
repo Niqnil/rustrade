@@ -142,10 +142,10 @@ use binance_sdk::{
         },
     },
 };
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use fnv::FnvHashSet;
 use futures::stream::BoxStream;
 use itertools::Itertools as _;
+use jiff::{SignedDuration, Timestamp};
 use loans::{MAX_LOANS, SharedLoans};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -781,7 +781,7 @@ impl BinanceMargin {
     ///
     /// An upper bound: the true lead, plus the time the kept read's answer took to arrive and the
     /// drift allowed for since. A read logs at `warn` when it finds the clocks 1 s or more apart.
-    pub fn host_clock_lead(&self) -> Option<TimeDelta> {
+    pub fn host_clock_lead(&self) -> Option<SignedDuration> {
         self.rate_limiter.host_clock_lead()
     }
 
@@ -1718,8 +1718,8 @@ impl ExecutionClient for BinanceMargin {
     /// on to `end`.
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         use futures::StreamExt as _;
@@ -1745,8 +1745,8 @@ impl ExecutionClient for BinanceMargin {
         }
         // Binance stamps trades in whole milliseconds; the exact span is applied after the read.
         let span = MyTradesFrom::Span {
-            start: start.timestamp_millis(),
-            end: end.timestamp_millis(),
+            start: start.as_millisecond(),
+            end: end.as_millisecond(),
         };
         let is_isolated = self.config.is_isolated;
         let mut all_trades = Vec::new();
@@ -2121,7 +2121,8 @@ impl ShortabilityClient for BinanceMargin {
         // Any flag false is enough to forbid the short; all must be known true to allow it. The
         // schedule lists everything due to be delisted, so a pair absent from it is known not to
         // be, and this flag is never unknown.
-        let not_delisted = Some(delisting_at.is_none_or(|delisting_at| delisting_at > Utc::now()));
+        let not_delisted =
+            Some(delisting_at.is_none_or(|delisting_at| delisting_at > Timestamp::now()));
         let flags = [
             pair.is_margin_trade,
             pair.is_sell_allowed,
@@ -2328,7 +2329,7 @@ impl BinanceMargin {
         &self,
         instrument: &InstrumentNameExchange,
         pair: &MarginPair,
-    ) -> Result<Option<DateTime<Utc>>, UnindexedClientError> {
+    ) -> Result<Option<Timestamp>, UnindexedClientError> {
         let response =
             rest_call_with_retry(&self.rest, &self.rate_limiter, RequestKind::Query, |rest| {
                 Box::pin(async move {
@@ -2342,7 +2343,7 @@ impl BinanceMargin {
 
         let symbol = instrument.name().as_str();
         let (base, quote) = (pair.base.name().as_str(), pair.quote.name().as_str());
-        let mut earliest: Option<DateTime<Utc>> = None;
+        let mut earliest: Option<Timestamp> = None;
         for entry in schedule {
             let scheduled = if self.config.is_isolated {
                 entry
@@ -2363,7 +2364,7 @@ impl BinanceMargin {
             // Milliseconds, as Binance confirmed for every margin endpoint carrying `delistTime`.
             let delisting_at = entry
                 .delist_time
-                .and_then(DateTime::from_timestamp_millis)
+                .and_then(|millis| Timestamp::from_millisecond(millis).ok())
                 .ok_or_else(|| {
                     UnindexedClientError::Internal(format!(
                         "decoding Binance response: delist-schedule lists {symbol} with delistTime \
@@ -2597,8 +2598,8 @@ fn open_reconnect_recovery(
     unchecked: &mut UncheckedOrders,
     known: &SharedKnownLiveOrders,
     instruments: &[InstrumentNameExchange],
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) {
     unrecovered.open(instruments, start, end);
     let held = known.lock().instruments_among(instruments);
@@ -2621,7 +2622,7 @@ async fn read_margin_restatement(
     pairs: &[InstrumentNameExchange],
     assets: &[AssetNameExchange],
     clock: &SharedStreamClock,
-    floor: Option<DateTime<Utc>>,
+    floor: Option<Timestamp>,
 ) -> Result<Vec<UnindexedAccountEvent>, UnindexedClientError> {
     let event = |kind| UnindexedAccountEvent::new(ExchangeId::BinanceMargin, kind);
     if is_isolated {
@@ -3057,11 +3058,11 @@ async fn paginate_margin_my_trades(
     // reconnect, to the stream), unless the walk is already paging by id.
     let now_ms = match from {
         MyTradesFrom::Span { end, .. } => end.min(
-            Utc::now()
-                .timestamp_millis()
+            Timestamp::now()
+                .as_millisecond()
                 .saturating_add(MARGIN_MY_TRADES_WINDOW_MS),
         ),
-        MyTradesFrom::Order(_) => Utc::now().timestamp_millis(),
+        MyTradesFrom::Order(_) => Timestamp::now().as_millisecond(),
     };
     let mut all_pages = Vec::new();
     let mut requests = 0u32;
@@ -3132,7 +3133,7 @@ async fn paginate_margin_my_trades(
 /// [`Balance::new`]. Returns `None` (with a warning) if a required field is missing/unparseable.
 fn convert_margin_balance_entry(
     b: QueryCrossMarginAccountDetailsResponseUserAssetsInner,
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> Option<AssetBalance<AssetNameExchange>> {
     let asset_name = AssetNameExchange::new(b.asset.as_deref()?);
     let free = match b.free.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
@@ -3176,7 +3177,7 @@ fn convert_margin_balance_entry(
 fn filter_and_convert_margin_balances(
     user_assets: Vec<QueryCrossMarginAccountDetailsResponseUserAssetsInner>,
     assets: &[AssetNameExchange],
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
     user_assets
         .into_iter()
@@ -3204,7 +3205,7 @@ fn convert_isolated_asset_balance(
     locked: Option<&str>,
     borrowed: Option<&str>,
     interest: Option<&str>,
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> Option<AssetBalance<AssetNameExchange>> {
     let asset_name = AssetNameExchange::new(asset?);
     let free = match free.and_then(|s| Decimal::from_str(s).ok()) {
@@ -3244,7 +3245,7 @@ fn convert_isolated_asset_balance(
 /// stamped `time`: the entries came from one REST response.
 fn convert_isolated_margin_assets(
     assets: Vec<QueryIsolatedMarginAccountInfoResponseAssetsInner>,
-    time: DateTime<Utc>,
+    time: Timestamp,
 ) -> HashMap<InstrumentNameExchange, IsolatedInstrumentState<AssetNameExchange>> {
     let mut map = HashMap::with_capacity(assets.len());
     for entry in assets {
@@ -3427,12 +3428,12 @@ fn convert_margin_trade(
     // clock and marked so.
     let (time_exchange, time_source) = match t
         .time
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
     {
         Some(ts) => (ts, TimeSource::Venue),
         None => {
             warn!(%instrument, trade_id = %trade_id_raw, "BinanceMargin trade missing/unparseable time, using now");
-            (Utc::now(), TimeSource::Host)
+            (Timestamp::now(), TimeSource::Host)
         }
     };
 
@@ -3835,7 +3836,7 @@ mod tests {
             filter_and_convert_margin_balances(
                 vec![entry("BTC"), entry("USDT"), entry("ETH")],
                 assets,
-                Utc::now(),
+                Timestamp::now(),
             )
             .into_iter()
             .map(|balance| balance.asset.name().to_string())
@@ -4578,9 +4579,11 @@ mod tests {
     fn margin_balance_entry_maps_debt() {
         // free=10, locked=2 → total=12; borrowed=3, interest=0.5 → net_asset = 8.5, which is
         // Binance's own `netAsset` for the same row.
-        let ab =
-            convert_margin_balance_entry(user_asset("USDT", "10", "2", "3", "0.5"), Utc::now())
-                .expect("convert");
+        let ab = convert_margin_balance_entry(
+            user_asset("USDT", "10", "2", "3", "0.5"),
+            Timestamp::now(),
+        )
+        .expect("convert");
         assert_eq!(ab.asset.name().as_str(), "USDT");
         assert_eq!(ab.balance.total, Decimal::from(12));
         assert_eq!(ab.balance.free, Decimal::from(10));
@@ -4594,8 +4597,9 @@ mod tests {
     #[test]
     fn margin_balance_short_is_negative_net() {
         // A short borrows more base than it holds: total=1, borrowed=5 → net_asset = -4.
-        let ab = convert_margin_balance_entry(user_asset("BTC", "1", "0", "5", "0"), Utc::now())
-            .expect("convert");
+        let ab =
+            convert_margin_balance_entry(user_asset("BTC", "1", "0", "5", "0"), Timestamp::now())
+                .expect("convert");
         assert_eq!(ab.balance.net_asset(), Decimal::from(-4));
     }
 
@@ -4607,7 +4611,7 @@ mod tests {
         a.asset = Some("ETH".to_string());
         a.free = Some("4".to_string());
         a.locked = Some("0".to_string());
-        let ab = convert_margin_balance_entry(a, Utc::now()).expect("convert");
+        let ab = convert_margin_balance_entry(a, Timestamp::now()).expect("convert");
         assert!(ab.balance.margin.is_some());
         assert_eq!(ab.balance.net_asset(), Decimal::from(4));
     }
@@ -4618,7 +4622,7 @@ mod tests {
         let mut a = QueryCrossMarginAccountDetailsResponseUserAssetsInner::new();
         a.asset = Some("USDT".to_string());
         a.locked = Some("0".to_string());
-        assert!(convert_margin_balance_entry(a, Utc::now()).is_none());
+        assert!(convert_margin_balance_entry(a, Timestamp::now()).is_none());
     }
 
     #[test]
@@ -4630,14 +4634,14 @@ mod tests {
         ];
         // Empty filter → all assets.
         assert_eq!(
-            filter_and_convert_margin_balances(assets.clone(), &[], Utc::now()).len(),
+            filter_and_convert_margin_balances(assets.clone(), &[], Timestamp::now()).len(),
             3
         );
         // Subset filter → only requested assets.
         let filtered = filter_and_convert_margin_balances(
             assets,
             &[AssetNameExchange::new("BTC"), AssetNameExchange::new("ETH")],
-            Utc::now(),
+            Timestamp::now(),
         );
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().all(|b| b.asset.name().as_str() != "USDT"));
@@ -4662,7 +4666,7 @@ mod tests {
             "must exceed the linear-scan threshold"
         );
 
-        let filtered = filter_and_convert_margin_balances(assets, &requested, Utc::now());
+        let filtered = filter_and_convert_margin_balances(assets, &requested, Timestamp::now());
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().all(|b| b.asset.name().as_str() != "DOGE"));
     }
@@ -4757,7 +4761,7 @@ mod tests {
             Some("0.12"),
             Some("48000"),
         );
-        let map = convert_isolated_margin_assets(vec![entry], Utc::now());
+        let map = convert_isolated_margin_assets(vec![entry], Timestamp::now());
         let state = map
             .get(&InstrumentNameExchange::new("BTCUSDT"))
             .expect("entry present");
@@ -4787,7 +4791,7 @@ mod tests {
             None,
             None,
         );
-        let map = convert_isolated_margin_assets(vec![entry], Utc::now());
+        let map = convert_isolated_margin_assets(vec![entry], Timestamp::now());
         let state = map.get(&InstrumentNameExchange::new("BTCUSDT")).unwrap();
         assert_eq!(state.base.balance.net_asset(), d("-1.501"));
     }
@@ -4807,7 +4811,7 @@ mod tests {
 
         let map = convert_isolated_margin_assets(
             vec![iso_entry("BTCUSDT", base, quote, None, None, None)],
-            Utc::now(),
+            Timestamp::now(),
         );
         let state = map.get(&InstrumentNameExchange::new("BTCUSDT")).unwrap();
         assert!(state.base.balance.margin.is_some());
@@ -4826,7 +4830,7 @@ mod tests {
             None,
             None,
         );
-        let map = convert_isolated_margin_assets(vec![entry], Utc::now());
+        let map = convert_isolated_margin_assets(vec![entry], Timestamp::now());
         let state = map.get(&InstrumentNameExchange::new("BTCUSDT")).unwrap();
         assert_eq!(state.risk.margin_level, None);
     }
@@ -4845,7 +4849,7 @@ mod tests {
             None,
             None,
         );
-        assert!(convert_isolated_margin_assets(vec![entry], Utc::now()).is_empty());
+        assert!(convert_isolated_margin_assets(vec![entry], Timestamp::now()).is_empty());
     }
 
     #[test]
@@ -4854,7 +4858,7 @@ mod tests {
         e.base_asset = Some(Box::new(iso_base("BTC", "1", "0", "0", "0")));
         e.quote_asset = Some(Box::new(iso_quote("USDT", "1", "0", "0", "0")));
         // no symbol set
-        assert!(convert_isolated_margin_assets(vec![e], Utc::now()).is_empty());
+        assert!(convert_isolated_margin_assets(vec![e], Timestamp::now()).is_empty());
     }
 
     #[test]
@@ -5050,9 +5054,7 @@ mod tests {
             .expect("convert");
         assert_eq!(
             order.state.time_exchange,
-            Utc.timestamp_millis_opt(1_700_000_005_000)
-                .single()
-                .unwrap(),
+            Timestamp::from_millisecond(1_700_000_005_000).ok().unwrap(),
             "update_time must win over time"
         );
     }
@@ -5069,9 +5071,7 @@ mod tests {
             .expect("convert");
         assert_eq!(
             order.state.time_exchange,
-            Utc.timestamp_millis_opt(1_700_000_000_000)
-                .single()
-                .unwrap(),
+            Timestamp::from_millisecond(1_700_000_000_000).ok().unwrap(),
             "absent update_time falls back to time"
         );
     }
@@ -5134,16 +5134,16 @@ mod tests {
         assert_eq!(
             (tr.time_exchange, tr.time_source),
             (
-                Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+                Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
                 TimeSource::Venue
             )
         );
-        let before = Utc::now();
+        let before = Timestamp::now();
         let mut untimed = trade(Some(11), Some(false));
         untimed.time = None;
         let tr = convert_margin_trade(&untimed, &inst).unwrap();
         assert_eq!(tr.time_source, TimeSource::Host);
-        assert!((before..=Utc::now()).contains(&tr.time_exchange));
+        assert!((before..=Timestamp::now()).contains(&tr.time_exchange));
     }
 
     #[test]
@@ -5258,7 +5258,7 @@ mod tests {
     fn since(start: i64) -> MyTradesFrom {
         MyTradesFrom::Span {
             start,
-            end: Utc::now().timestamp_millis(),
+            end: Timestamp::now().as_millisecond(),
         }
     }
 
@@ -5313,9 +5313,9 @@ mod tests {
     }
 
     async fn recovered_margin_fills_carry_client_order_ids(is_isolated: bool) {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
-        let reconnect = Utc::now() - chrono::Duration::minutes(5);
-        let fill_time = (disconnect + chrono::Duration::minutes(1)).timestamp_millis();
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
+        let reconnect = Timestamp::now() - SignedDuration::from_mins(5);
+        let fill_time = (disconnect + SignedDuration::from_mins(1)).as_millisecond();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
@@ -5421,7 +5421,7 @@ mod tests {
     /// first 24 hours, finds nothing and stops; the windows must reach day 3.
     #[tokio::test]
     async fn margin_trades_read_a_lone_fill_beyond_the_first_day() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let (ids, _) = read_margin_trades(
             venue(vec![(7, now - 72 * HOUR_MS)]),
             since(now - 120 * HOUR_MS),
@@ -5435,7 +5435,7 @@ mod tests {
     /// that holds one: every fill is read once, in order.
     #[tokio::test]
     async fn margin_trades_read_fills_across_several_windows_once_each() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let trades = vec![
             (1, now - 119 * HOUR_MS),
             (2, now - 72 * HOUR_MS),
@@ -5451,7 +5451,7 @@ mod tests {
     #[tokio::test]
     async fn margin_trades_read_a_trade_on_a_window_boundary_once() {
         for end_exclusive in [false, true] {
-            let now = Utc::now().timestamp_millis();
+            let now = Timestamp::now().as_millisecond();
             let from = now - 48 * HOUR_MS;
             let venue = MarginMyTradesVenue {
                 end_exclusive,
@@ -5466,7 +5466,7 @@ mod tests {
     /// A window holding more than one page of fills pages on by `fromId`.
     #[tokio::test]
     async fn margin_trades_page_on_by_id_past_a_full_window() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let count = i64::try_from(BINANCE_MAX_TRADES).unwrap() + 1;
         let trades = (1..=count)
             .map(|id| (id, now - 48 * HOUR_MS + id))
@@ -5480,7 +5480,7 @@ mod tests {
     /// after the final window applies only to a short page.
     #[tokio::test]
     async fn margin_trades_page_on_past_a_full_final_window() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let count = i64::try_from(BINANCE_MAX_TRADES).unwrap() + 1;
         let trades = (1..=count).map(|id| (id, now - HOUR_MS + id)).collect();
         let (ids, requests) = read_margin_trades(venue(trades), since(now - 2 * HOUR_MS)).await;
@@ -5493,7 +5493,7 @@ mod tests {
     /// (the venue rejects a span of 24 hours or more, which would fail the read).
     #[tokio::test]
     async fn margin_trades_quiet_lookback_sends_one_request_per_window() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let (ids, requests) =
             read_margin_trades(venue(Vec::new()), since(now - 72 * HOUR_MS)).await;
 
@@ -5506,7 +5506,7 @@ mod tests {
     /// call's start and reads short, so there is nothing to page on to.
     #[tokio::test]
     async fn margin_trades_read_a_short_gap_in_one_request() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let (ids, requests) =
             read_margin_trades(venue(vec![(9, now - HOUR_MS)]), since(now - 2 * HOUR_MS)).await;
 
@@ -5518,7 +5518,7 @@ mod tests {
     /// reads a fill the venue stamped after the local clock's present.
     #[tokio::test]
     async fn margin_trades_read_past_the_local_clock_to_the_spans_end() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let span = MyTradesFrom::Span {
             start: now - HOUR_MS,
             end: now + HOUR_MS,
@@ -5533,7 +5533,7 @@ mod tests {
     /// the windows up to there and stops, rather than on toward the end.
     #[tokio::test]
     async fn margin_trades_to_a_far_end_stop_one_window_past_the_local_clock() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let span = MyTradesFrom::Span {
             start: now - HOUR_MS,
             end: i64::MAX,
@@ -5555,7 +5555,7 @@ mod tests {
     /// A walk from a time after the call's start has nothing to read and sends nothing.
     #[tokio::test]
     async fn margin_trades_from_the_future_send_no_request() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let (ids, requests) = read_margin_trades(venue(Vec::new()), since(now + HOUR_MS)).await;
 
         assert!(ids.is_empty());
@@ -5566,7 +5566,7 @@ mod tests {
     /// other order's.
     #[tokio::test]
     async fn margin_trades_by_order_page_by_id_without_time_bounds() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let count = i64::try_from(BINANCE_MAX_TRADES).unwrap() + 1;
         // Order 42's executions, interleaved with another order's.
         let trades = (1..=2 * count)
@@ -5617,7 +5617,7 @@ mod tests {
             &rest,
             &Arc::new(RateLimitTracker::new(WeightPool::Sapi)),
             &InstrumentNameExchange::new("BTCUSDT"),
-            since(Utc::now().timestamp_millis() - HOUR_MS),
+            since(Timestamp::now().as_millisecond() - HOUR_MS),
             true,
             RequestKind::Query,
         )
@@ -5724,7 +5724,7 @@ mod tests {
                     "qty": "1",
                     "commission": "0",
                     "commissionAsset": "USDT",
-                    "time": Utc::now().timestamp_millis(),
+                    "time": Timestamp::now().as_millisecond(),
                     "isBuyer": true,
                     "isMaker": false,
                 }])),
@@ -5746,8 +5746,8 @@ mod tests {
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(
             &[InstrumentNameExchange::new("BTCUSDT")],
-            Utc::now() - chrono::Duration::minutes(1),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(1),
+            Timestamp::now(),
         );
 
         // Far under the 60 s pause set above, and ample for two local round trips.
@@ -5771,7 +5771,7 @@ mod tests {
     /// reaches past its end.
     #[tokio::test]
     async fn margin_trades_read_over_a_span_stop_at_its_end() {
-        let now = Utc::now().timestamp_millis();
+        let now = Timestamp::now().as_millisecond();
         let trades = vec![
             (1, now - 50 * HOUR_MS),
             (2, now - 49 * HOUR_MS),
@@ -5793,8 +5793,8 @@ mod tests {
     /// error.
     #[tokio::test]
     async fn a_margin_gap_whose_every_read_fails_is_reported_when_given_up() {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
-        let reconnect = Utc::now() - chrono::Duration::minutes(5);
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
+        let reconnect = Timestamp::now() - SignedDuration::from_mins(5);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
@@ -5846,10 +5846,7 @@ mod tests {
             gave_up.scope,
             crate::FillRecoveryScope::Instruments(vec![btc])
         );
-        assert_eq!(
-            gave_up.start.timestamp_millis(),
-            disconnect.timestamp_millis()
-        );
+        assert_eq!(gave_up.start.as_millisecond(), disconnect.as_millisecond());
         assert_eq!(
             gave_up.attempts,
             crate::client::order_recovery::MAX_GAP_RETRIES + 1
@@ -5865,8 +5862,8 @@ mod tests {
     /// that span, forwards only the fill inside it, and clears it.
     #[tokio::test]
     async fn a_failed_margin_recovery_keeps_its_closed_gap_for_the_retry() {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
-        let reconnect = Utc::now() - chrono::Duration::minutes(5);
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
+        let reconnect = Timestamp::now() - SignedDuration::from_mins(5);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
@@ -5883,11 +5880,11 @@ mod tests {
             .respond_with(venue(vec![
                 (
                     1,
-                    (disconnect + chrono::Duration::minutes(1)).timestamp_millis(),
+                    (disconnect + SignedDuration::from_mins(1)).as_millisecond(),
                 ),
                 (
                     2,
-                    (Utc::now() - chrono::Duration::minutes(1)).timestamp_millis(),
+                    (Timestamp::now() - SignedDuration::from_mins(1)).as_millisecond(),
                 ),
             ]))
             .mount(&server)
@@ -5973,8 +5970,8 @@ mod tests {
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(
             &instruments,
-            Utc::now() - chrono::Duration::minutes(10),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(10),
+            Timestamp::now(),
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         // Paused: once every read is waiting, the clock jumps to the recovery timeout.
@@ -6077,7 +6074,7 @@ mod tests {
         assert!(client.spot_rate_limiter.signing_clock().is_none());
         assert_eq!(client.host_clock_lead(), None);
 
-        let host_ms = Utc::now().timestamp_millis();
+        let host_ms = Timestamp::now().as_millisecond();
         let read: crate::client::binance::server_time::ReadServerTime =
             Arc::new(move || Box::pin(async move { Ok(host_ms - 2_000) }));
         client.rate_limiter = Arc::new(
@@ -6092,7 +6089,7 @@ mod tests {
 
         let lead = client.host_clock_lead().unwrap();
         assert!(
-            lead >= TimeDelta::seconds(2) && lead < TimeDelta::seconds(3),
+            lead >= SignedDuration::from_secs(2) && lead < SignedDuration::from_secs(3),
             "{lead}"
         );
     }
@@ -6227,7 +6224,7 @@ mod tests {
     async fn a_cross_balance_read_is_stamped_on_binances_clock_when_the_host_clock_leads() {
         margin_balance_reads_are_stamped_the_rest_lag_before_their_requests(
             false,
-            Some(TimeDelta::seconds(60)),
+            Some(SignedDuration::from_secs(60)),
         )
         .await;
     }
@@ -6237,7 +6234,7 @@ mod tests {
     async fn an_isolated_balance_read_is_stamped_on_binances_clock_when_the_host_clock_leads() {
         margin_balance_reads_are_stamped_the_rest_lag_before_their_requests(
             true,
-            Some(TimeDelta::seconds(60)),
+            Some(SignedDuration::from_secs(60)),
         )
         .await;
     }
@@ -6247,7 +6244,7 @@ mod tests {
     /// a server time read that far behind it.
     async fn margin_balance_reads_are_stamped_the_rest_lag_before_their_requests(
         is_isolated: bool,
-        lead: Option<TimeDelta>,
+        lead: Option<SignedDuration>,
     ) {
         use crate::client::binance::shared::REST_BALANCE_LAG;
         const ANSWER_DELAY: Duration = Duration::from_millis(200);
@@ -6296,21 +6293,21 @@ mod tests {
         // before it was sent. On this host's clock, only 1 ms is allowed.
         let behind = match lead {
             Some(_) => ServerTime::TRAILING_HOST_BEHIND,
-            None => TimeDelta::milliseconds(1),
+            None => SignedDuration::from_millis(1),
         };
         let lead = lead.unwrap_or_default();
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         let fetched = client.fetch_balances(&[]).await.unwrap();
-        let between = Utc::now();
+        let between = Timestamp::now();
         let snapshot = client
             .account_snapshot(&[], &[InstrumentNameExchange::new("BTCUSDT")])
             .await
             .unwrap();
-        let after = Utc::now();
+        let after = Timestamp::now();
 
         // Each read's balances, and the span of host time its request was sent in.
-        let reads: Vec<(Vec<DateTime<Utc>>, _, _)> = if is_isolated {
+        let reads: Vec<(Vec<Timestamp>, _, _)> = if is_isolated {
             // Isolated balances are the pair's, on its instrument snapshot.
             assert!(fetched.is_empty());
             let pair = snapshot.instruments[0].isolated.as_ref().unwrap();
@@ -6457,9 +6454,9 @@ mod tests {
             let read = if endpoint.ends_with("openOrders") {
                 client.fetch_open_orders(instruments).await.map(drop)
             } else {
-                let end = Utc::now();
+                let end = Timestamp::now();
                 client
-                    .fetch_trades(end - chrono::Duration::hours(1), end, instruments)
+                    .fetch_trades(end - SignedDuration::from_hours(1), end, instruments)
                     .await
                     .map(drop)
             };
@@ -6482,8 +6479,8 @@ mod tests {
                 InstrumentNameExchange::new("BTCUSDT"),
                 InstrumentNameExchange::new(name),
             ];
-            let end = Utc::now();
-            let start = end - chrono::Duration::hours(1);
+            let end = Timestamp::now();
+            let start = end - SignedDuration::from_hours(1);
             let reads = [
                 (
                     "account_snapshot",
@@ -6526,7 +6523,7 @@ mod tests {
     #[tokio::test]
     async fn a_repeated_instrument_name_is_read_once() {
         async fn read(is_isolated: bool, instruments: &[InstrumentNameExchange]) -> [usize; 4] {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let asset = |name: &str| {
                 serde_json::json!({
                     "asset": name, "free": "1", "locked": "0", "borrowed": "0", "interest": "0",
@@ -6564,7 +6561,7 @@ mod tests {
                 .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
                 .respond_with(venue(vec![(
                     1,
-                    (now - chrono::Duration::minutes(5)).timestamp_millis(),
+                    (now - SignedDuration::from_mins(5)).as_millisecond(),
                 )]))
                 .mount(&server)
                 .await;
@@ -6572,7 +6569,7 @@ mod tests {
 
             let orders = client.fetch_open_orders(instruments).await.unwrap();
             let trades = client
-                .fetch_trades(now - chrono::Duration::minutes(10), now, instruments)
+                .fetch_trades(now - SignedDuration::from_mins(10), now, instruments)
                 .await
                 .unwrap();
             let snapshot = client.account_snapshot(&[], instruments).await.unwrap();
@@ -6601,7 +6598,7 @@ mod tests {
     #[tokio::test]
     async fn margin_fetch_trades_reads_a_one_millisecond_span() {
         let server = wiremock::MockServer::start().await;
-        let at = Utc::now().timestamp_millis() - 10 * 60 * 1000;
+        let at = Timestamp::now().as_millisecond() - 10 * 60 * 1000;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
             .respond_with(venue(vec![(1, at)]))
@@ -6609,11 +6606,11 @@ mod tests {
             .await;
         let client = margin_client_at(&server, false);
         let instruments = [InstrumentNameExchange::new("BTCUSDT")];
-        let instant = DateTime::from_timestamp_millis(at).unwrap();
+        let instant = Timestamp::from_millisecond(at).unwrap();
 
         let inverted = client
             .fetch_trades(
-                instant + chrono::Duration::milliseconds(1),
+                instant + SignedDuration::from_millis(1),
                 instant,
                 &instruments,
             )
@@ -6761,7 +6758,7 @@ mod tests {
                 OrderKind::Limit,
                 &Open::new(
                     VenueOrderId::Assigned(OrderId::new(n.to_string())),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 ),
             );
@@ -6874,7 +6871,7 @@ mod tests {
                 trailing_stop,
                 &Open::new(
                     VenueOrderId::Assigned(OrderId::new("7")),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 ),
             );
@@ -7428,7 +7425,7 @@ mod tests {
             (
                 OrderKind::Limit,
                 TimeInForce::GoodTillDate {
-                    expiry: chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
+                    expiry: Timestamp::new(1_800_000_000, 0).unwrap(),
                 },
             ),
             (OrderKind::Market, TimeInForce::AtOpen),
@@ -7826,7 +7823,7 @@ mod tests {
             btcusdt.clone(),
             MarginBorrow::new(AssetNameExchange::new("BTC"), dec!(0.00004321)),
             crate::cash_flow::CashFlowLoan::new(
-                Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+                Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
                 OrderId::new("7"),
                 ClientOrderId::new("borrow"),
             ),
@@ -7857,8 +7854,8 @@ mod tests {
             }
 
             let hour = crate::cash_flow::CashFlowPeriod::new(
-                loan.loan.time - TimeDelta::minutes(1),
-                loan.loan.time + TimeDelta::minutes(59),
+                loan.loan.time - SignedDuration::from_mins(1),
+                loan.loan.time + SignedDuration::from_mins(59),
             )
             .unwrap();
             let held = client.loans.lock();
@@ -7884,7 +7881,7 @@ mod tests {
                 InstrumentNameExchange::new("BTCUSDT"),
                 MarginBorrow::new(AssetNameExchange::new("USDT"), amount),
                 crate::cash_flow::CashFlowLoan::new(
-                    Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+                    Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
                     OrderId::new(order),
                     ClientOrderId::new(order),
                 ),
@@ -7897,8 +7894,8 @@ mod tests {
         let held = client.loans.lock();
         assert_eq!(held.len(), 2);
         let hour = crate::cash_flow::CashFlowPeriod::new(
-            Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
-            Utc.timestamp_millis_opt(1_700_003_600_000).unwrap(),
+            Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
+            Timestamp::from_millisecond(1_700_003_600_000).unwrap(),
         )
         .unwrap();
         let usdt = AssetNameExchange::new("USDT");
@@ -7917,13 +7914,13 @@ mod tests {
             BinanceMarginConfig::cross_margin("key".into(), "secret".into())
                 .with_server_time_sync(false),
         );
-        let start = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+        let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
         let loan = |order: usize, seconds: i64| {
             OrderLoan::new(
                 InstrumentNameExchange::new("BTCUSDT"),
                 MarginBorrow::new(AssetNameExchange::new("USDT"), dec!(6)),
                 crate::cash_flow::CashFlowLoan::new(
-                    start + TimeDelta::seconds(seconds),
+                    start + SignedDuration::from_secs(seconds),
                     OrderId::new(format_smolstr!("{order}")),
                     ClientOrderId::new(format_smolstr!("{order}")),
                 ),
@@ -8174,7 +8171,7 @@ mod tests {
             }
             answer
         };
-        let sent_at = Utc.timestamp_millis_opt(1_700_000_000_123).unwrap();
+        let sent_at = Timestamp::from_millisecond(1_700_000_000_123).unwrap();
 
         for order_id in [serde_json::json!("7"), serde_json::json!(7)] {
             let cancelled = cancel(answer(order_id, Some(1_700_000_000_123))).await;
@@ -8183,10 +8180,10 @@ mod tests {
             assert_eq!(cancelled.filled_quantity, Some(dec!(0.5)));
         }
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         let cancelled = cancel(answer(serde_json::json!("7"), None)).await;
         assert!(
-            cancelled.time_exchange >= before && cancelled.time_exchange <= Utc::now(),
+            cancelled.time_exchange >= before && cancelled.time_exchange <= Timestamp::now(),
             "{cancelled:?}"
         );
     }
@@ -8389,7 +8386,7 @@ mod tests {
                 OrderKind::Limit,
                 &Open::new(
                     VenueOrderId::Assigned(OrderId::new(cid)),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 ),
             );
@@ -8402,8 +8399,8 @@ mod tests {
             &mut unchecked,
             &known,
             &[btc.clone(), eth.clone()],
-            Utc::now() - chrono::Duration::minutes(1),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(1),
+            Timestamp::now(),
         );
 
         assert!(unrecovered.covers(&btc) && unrecovered.covers(&eth));
@@ -8417,18 +8414,18 @@ mod tests {
     /// only part-fills, so a later check does not report the completed one again.
     #[tokio::test]
     async fn a_recovered_margin_fill_that_completes_a_held_order_ends_it() {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/sapi/v1/margin/myTrades"))
             .respond_with(venue(vec![
                 (
                     1,
-                    (disconnect + chrono::Duration::minutes(1)).timestamp_millis(),
+                    (disconnect + SignedDuration::from_mins(1)).as_millisecond(),
                 ),
                 (
                     2,
-                    (disconnect + chrono::Duration::minutes(2)).timestamp_millis(),
+                    (disconnect + SignedDuration::from_mins(2)).as_millisecond(),
                 ),
             ]))
             .mount(&server)
@@ -8443,7 +8440,7 @@ mod tests {
                 OrderKind::Limit,
                 &Open::new(
                     VenueOrderId::Assigned(OrderId::new(order_id)),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 ),
             );
@@ -8452,7 +8449,7 @@ mod tests {
         unrecovered.open(
             &[InstrumentNameExchange::new("BTCUSDT")],
             disconnect,
-            Utc::now(),
+            Timestamp::now(),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
 
@@ -8510,7 +8507,7 @@ mod tests {
             assert_eq!(expired.filled_quantity, Decimal::from_str(filled).ok());
             let late = Open::new(
                 VenueOrderId::Assigned(OrderId::new("7")),
-                Utc::now(),
+                Timestamp::now(),
                 Decimal::ZERO,
             );
             let mut known = client.known_live.lock();
@@ -8695,17 +8692,17 @@ mod tests {
     #[tokio::test]
     async fn margin_shortability_reads_the_delisting_schedule_for_this_margin() {
         use crate::client::ShortabilityClient;
-        let past = Utc::now() - chrono::Duration::hours(1);
-        let soon = Utc::now() + chrono::Duration::days(3);
-        let later = soon + chrono::Duration::days(7);
-        let entry = |time: DateTime<Utc>, assets: &[&str], symbols: &[&str]| {
+        let past = Timestamp::now() - SignedDuration::from_hours(1);
+        let soon = Timestamp::now() + SignedDuration::from_hours(72);
+        let later = soon + SignedDuration::from_hours(168);
+        let entry = |time: Timestamp, assets: &[&str], symbols: &[&str]| {
             serde_json::json!({
-                "delistTime": time.timestamp_millis(),
+                "delistTime": time.as_millisecond(),
                 "crossMarginAssets": assets,
                 "isolatedMarginSymbols": symbols,
             })
         };
-        let millis = |time: DateTime<Utc>| DateTime::from_timestamp_millis(time.timestamp_millis());
+        let millis = |time: Timestamp| Timestamp::from_millisecond(time.as_millisecond()).ok();
         let cases = [
             // Cross: the base asset, the quote asset, the earliest of two, none matching.
             (

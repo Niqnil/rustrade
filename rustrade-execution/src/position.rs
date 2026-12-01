@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ pub struct Position {
     pub carry: Option<Decimal>,
 
     /// Exchange timestamp when this position state was reported.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 }
 
 impl Position {
@@ -151,7 +151,7 @@ mod tests {
             None,
             None,
             None,
-            Utc::now(),
+            Timestamp::now(),
         );
         for (position, expected) in [
             (PositionReport::Unreported, None),
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn position_report_from_position_reports_zero_as_flat() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let open = Position::new(dec!(-2), None, None, None, None, None, None, now);
         assert_eq!(
             PositionReport::from_position(open.clone()),
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn test_position_side_detection() {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let long = Position::new(dec!(1.5), None, None, None, None, None, None, now);
         assert!(long.is_long());
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn test_abs_quantity() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let short = Position::new(dec!(-2.5), None, None, None, None, None, None, now);
         assert_eq!(short.abs_quantity(), dec!(2.5));
     }

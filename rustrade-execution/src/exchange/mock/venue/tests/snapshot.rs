@@ -13,7 +13,7 @@ use crate::{
 fn margin_window_config() -> MockExecutionConfig {
     let spot_margin = SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow)
         .unwrap()
-        .with_borrow_price_window(TimeDelta::hours(1))
+        .with_borrow_price_window(SignedDuration::from_hours(1))
         .unwrap();
     spot_config("1", "100000", FeeModelConfig::default())
         .with_spot_margin(spot_margin)
@@ -283,7 +283,7 @@ fn a_snapshot_with_a_lagging_request_clock_restores_it_at_the_instant_reached() 
     let original = venue_mid_run();
     let reached = original.accrued_through.expect("the venue has moved");
     let mut json = serde_json::to_value(original.snapshot()).unwrap();
-    json["time_exchange"] = serde_json::to_value(reached - TimeDelta::seconds(30)).unwrap();
+    json["time_exchange"] = serde_json::to_value(reached - SignedDuration::from_secs(30)).unwrap();
 
     let restored = SimulatedVenue::from_snapshot(
         &margin_window_config(),
@@ -377,10 +377,7 @@ fn an_older_snapshot_without_a_later_field_restores_with_its_default() {
         stored(json).unwrap(),
     )
     .unwrap();
-    let trades = restored
-        .account
-        .trades(DateTime::<Utc>::MIN_UTC)
-        .collect::<Vec<_>>();
+    let trades = restored.account.trades(Timestamp::MIN).collect::<Vec<_>>();
     assert!(!trades.is_empty());
     assert!(
         trades

@@ -26,8 +26,12 @@
 //! a boundary when its driver next moves its clock past it. `MockExchange` charges none.
 
 use crate::cash_flow::CashFlowKind;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc, Weekday};
 use fnv::FnvHashMap;
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, Time, Weekday},
+    tz::TimeZone,
+};
 use rust_decimal::Decimal;
 use rustrade_instrument::{calendar::instant_at_local, instrument::name::InstrumentNameExchange};
 use serde::{Deserialize, Serialize};
@@ -62,12 +66,11 @@ pub trait HoldingCostModel: Debug + Send + Sync {
     fn next_boundary(
         &self,
         instrument: &InstrumentNameExchange,
-        after: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>>;
+        after: Timestamp,
+    ) -> Option<Timestamp>;
 
     /// What `position`, held across `boundary`, is charged there, or `None` for nothing.
-    fn charge(&self, position: &HeldPosition<'_>, boundary: DateTime<Utc>)
-    -> Option<HoldingCharge>;
+    fn charge(&self, position: &HeldPosition<'_>, boundary: Timestamp) -> Option<HoldingCharge>;
 }
 
 /// A position as a [`HoldingCostModel`] sees it at one boundary.
@@ -148,22 +151,22 @@ impl HoldingCharge {
 /// loaded from a file is refused out of order exactly as one built in code is.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(
-    try_from = "Vec<(DateTime<Utc>, Decimal)>",
-    into = "Vec<(DateTime<Utc>, Decimal)>"
+    try_from = "Vec<(Timestamp, Decimal)>",
+    into = "Vec<(Timestamp, Decimal)>"
 )]
 pub struct RateSeries {
-    points: Vec<(DateTime<Utc>, Decimal)>,
+    points: Vec<(Timestamp, Decimal)>,
 }
 
-impl TryFrom<Vec<(DateTime<Utc>, Decimal)>> for RateSeries {
+impl TryFrom<Vec<(Timestamp, Decimal)>> for RateSeries {
     type Error = RateSeriesUnsorted;
 
-    fn try_from(points: Vec<(DateTime<Utc>, Decimal)>) -> Result<Self, Self::Error> {
+    fn try_from(points: Vec<(Timestamp, Decimal)>) -> Result<Self, Self::Error> {
         Self::new(points)
     }
 }
 
-impl From<RateSeries> for Vec<(DateTime<Utc>, Decimal)> {
+impl From<RateSeries> for Vec<(Timestamp, Decimal)> {
     fn from(series: RateSeries) -> Self {
         series.points
     }
@@ -176,7 +179,7 @@ impl RateSeries {
     /// [`RateSeriesUnsorted`] if the instants are not strictly ascending. A replayed history out
     /// of order would apply each rate over the wrong interval, so it is refused rather than
     /// sorted: sorting would hide a fault in the data that produced it.
-    pub fn new(points: Vec<(DateTime<Utc>, Decimal)>) -> Result<Self, RateSeriesUnsorted> {
+    pub fn new(points: Vec<(Timestamp, Decimal)>) -> Result<Self, RateSeriesUnsorted> {
         if let Some(index) = points.windows(2).position(|pair| pair[1].0 <= pair[0].0) {
             return Err(RateSeriesUnsorted {
                 index: index + 1,
@@ -191,13 +194,13 @@ impl RateSeries {
     /// A series with one rate at every instant.
     pub fn constant(rate: Decimal) -> Self {
         Self {
-            points: vec![(DateTime::<Utc>::MIN_UTC, rate)],
+            points: vec![(Timestamp::MIN, rate)],
         }
     }
 
     /// The rate in effect at `time`: that of the latest point at or before it, or `None` before
     /// the first point.
-    pub fn at(&self, time: DateTime<Utc>) -> Option<Decimal> {
+    pub fn at(&self, time: Timestamp) -> Option<Decimal> {
         let after = self.points.partition_point(|(start, _)| *start <= time);
         after.checked_sub(1).map(|index| self.points[index].1)
     }
@@ -217,9 +220,9 @@ pub struct RateSeriesUnsorted {
     /// The index of the first point that does not follow its predecessor.
     pub index: usize,
     /// Its predecessor's instant.
-    pub previous: DateTime<Utc>,
+    pub previous: Timestamp,
     /// Its own instant.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
 }
 
 /// The year basis an annualised rate is divided by: the number of days a full year's rate is
@@ -250,9 +253,9 @@ impl DayCount {
     /// an hour's margin interest.
     ///
     /// Divided last, as [`accrue`](Self::accrue) is. A negative `span` accrues a negative amount.
-    pub fn accrue_span(self, annual: Decimal, span: TimeDelta) -> Decimal {
+    pub fn accrue_span(self, annual: Decimal, span: SignedDuration) -> Decimal {
         let seconds =
-            Decimal::from(span.num_seconds()) + Decimal::new(i64::from(span.subsec_nanos()), 9);
+            Decimal::from(span.as_secs()) + Decimal::new(i64::from(span.subsec_nanos()), 9);
         annual * seconds / (self.basis() * Decimal::from(SECONDS_PER_DAY))
     }
 
@@ -272,7 +275,7 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// `Send + Sync` because an [`AccrualDays`] shares one across the models it is cloned into.
 pub trait SettlementCalendar: Debug + Send + Sync {
     /// Whether the market settles on `date`.
-    fn is_business_day(&self, date: NaiveDate) -> bool;
+    fn is_business_day(&self, date: Date) -> bool;
 }
 
 /// A calendar whose business days are Monday to Friday, with no holidays.
@@ -282,8 +285,8 @@ pub trait SettlementCalendar: Debug + Send + Sync {
 pub struct WeekendsOnly;
 
 impl SettlementCalendar for WeekendsOnly {
-    fn is_business_day(&self, date: NaiveDate) -> bool {
-        !matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
+    fn is_business_day(&self, date: Date) -> bool {
+        !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
     }
 }
 
@@ -293,12 +296,12 @@ impl SettlementCalendar for WeekendsOnly {
 /// goes stale with every year a venue publishes.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct HolidayCalendar {
-    holidays: BTreeSet<NaiveDate>,
+    holidays: BTreeSet<Date>,
 }
 
 impl HolidayCalendar {
     /// A calendar closed on weekends and on each of `holidays`.
-    pub fn new(holidays: impl IntoIterator<Item = NaiveDate>) -> Self {
+    pub fn new(holidays: impl IntoIterator<Item = Date>) -> Self {
         Self {
             holidays: holidays.into_iter().collect(),
         }
@@ -306,7 +309,7 @@ impl HolidayCalendar {
 }
 
 impl SettlementCalendar for HolidayCalendar {
-    fn is_business_day(&self, date: NaiveDate) -> bool {
+    fn is_business_day(&self, date: Date) -> bool {
         WeekendsOnly.is_business_day(date) && !self.holidays.contains(&date)
     }
 }
@@ -339,21 +342,22 @@ const CUTOFF_SEARCH_DAYS: u32 = 3660;
 
 /// When a daily charge falls and what fraction of a year it covers.
 ///
-/// A cutoff is a local time of day in `zone` (`Utc`, a `chrono::FixedOffset`, or a
-/// `chrono_tz::Tz` such as `America/New_York`, which moves with daylight saving). A cutoff
-/// is placed as [`instant_at_local`] places one in a daylight-saving gap or overlap.
+/// A cutoff is a local time of day in `zone`: [`TimeZone::UTC`], a fixed offset, or a named zone
+/// such as `America/New_York` (from [`rustrade_instrument::zone`]), which moves with daylight
+/// saving. A cutoff is placed as [`instant_at_local`] places one in a daylight-saving gap or
+/// overlap.
 #[derive(Debug, Clone)]
-pub struct DailyAccrual<Tz: TimeZone = Utc> {
-    cutoff: NaiveTime,
-    zone: Tz,
+pub struct DailyAccrual {
+    cutoff: Time,
+    zone: TimeZone,
     days: AccrualDays,
     day_count: DayCount,
 }
 
-impl<Tz: TimeZone> DailyAccrual<Tz> {
+impl DailyAccrual {
     /// Cutoffs at local time `cutoff` in `zone`, on the dates `days` names, each charging its days
     /// on the `day_count` basis.
-    pub fn new(cutoff: NaiveTime, zone: Tz, days: AccrualDays, day_count: DayCount) -> Self {
+    pub fn new(cutoff: Time, zone: TimeZone, days: AccrualDays, day_count: DayCount) -> Self {
         Self {
             cutoff,
             zone,
@@ -366,9 +370,10 @@ impl<Tz: TimeZone> DailyAccrual<Tz> {
     ///
     /// # Panics
     /// If an [`AccrualDays::Settlement`] calendar has no business day within ten years of
-    /// `after`: a calendar that never settles is a mis-specified fixture.
-    pub fn next_boundary(&self, after: DateTime<Utc>) -> DateTime<Utc> {
-        let mut date = after.with_timezone(&self.zone).date_naive();
+    /// `after`: a calendar that never settles is a mis-specified fixture. And if the cutoff falls
+    /// beyond the last instant a [`Timestamp`] holds, in the year 9999.
+    pub fn next_boundary(&self, after: Timestamp) -> Timestamp {
+        let mut date = self.zone.to_datetime(after).date();
 
         for _ in 0..CUTOFF_SEARCH_DAYS {
             if self.has_cutoff(date) {
@@ -388,16 +393,16 @@ impl<Tz: TimeZone> DailyAccrual<Tz> {
 
     /// What the charge at `boundary` comes to when a whole year's is `annual`: its
     /// [`days`](Self::days) on the [`DayCount`] basis.
-    pub fn accrue(&self, annual: Decimal, boundary: DateTime<Utc>) -> Decimal {
+    pub fn accrue(&self, annual: Decimal, boundary: Timestamp) -> Decimal {
         self.day_count.accrue(annual, self.days(boundary))
     }
 
     /// How many days the charge at `boundary`, one of this accrual's cutoffs, covers.
-    pub fn days(&self, boundary: DateTime<Utc>) -> u32 {
+    pub fn days(&self, boundary: Timestamp) -> u32 {
         match &self.days {
             AccrualDays::Calendar => 1,
             AccrualDays::Settlement { calendar, lag } => {
-                let date = boundary.with_timezone(&self.zone).date_naive();
+                let date = self.zone.to_datetime(boundary).date();
                 let settles = add_business_days(calendar.as_ref(), date, *lag);
                 let next_settles = add_business_days(
                     calendar.as_ref(),
@@ -405,12 +410,12 @@ impl<Tz: TimeZone> DailyAccrual<Tz> {
                     *lag,
                 );
                 // Ascending by construction, and bounded by the search limit, so this fits.
-                u32::try_from((next_settles - settles).num_days()).unwrap_or(u32::MAX)
+                u32::try_from((next_settles - settles).get_days()).unwrap_or(u32::MAX)
             }
         }
     }
 
-    fn has_cutoff(&self, date: NaiveDate) -> bool {
+    fn has_cutoff(&self, date: Date) -> bool {
         match &self.days {
             AccrualDays::Calendar => true,
             AccrualDays::Settlement { calendar, .. } => calendar.is_business_day(date),
@@ -418,7 +423,7 @@ impl<Tz: TimeZone> DailyAccrual<Tz> {
     }
 
     /// The instant of the cutoff on local `date`.
-    fn cutoff_on(&self, date: NaiveDate) -> DateTime<Utc> {
+    fn cutoff_on(&self, date: Date) -> Timestamp {
         instant_at_local(&self.zone, date, self.cutoff)
             .unwrap_or_else(|| panic!("DailyAccrual cannot place a cutoff on {date} in its zone"))
     }
@@ -426,24 +431,20 @@ impl<Tz: TimeZone> DailyAccrual<Tz> {
 
 /// The first whole multiple of `interval` since the Unix epoch strictly after `after`, or `None`
 /// if it is out of range. `after` on a boundary steps to the next one.
-pub(crate) fn next_whole_interval(
-    interval: TimeDelta,
-    after: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    let since_epoch = after - DateTime::UNIX_EPOCH;
-    let interval_ns = interval.num_nanoseconds()?;
-    let elapsed_ns = since_epoch.num_nanoseconds()?;
+pub(crate) fn next_whole_interval(interval: SignedDuration, after: Timestamp) -> Option<Timestamp> {
+    let interval_ns = interval.as_nanos();
+    let elapsed_ns = after.as_nanosecond();
     let next = elapsed_ns.div_euclid(interval_ns).checked_add(1)?;
-    DateTime::UNIX_EPOCH.checked_add_signed(TimeDelta::nanoseconds(next.checked_mul(interval_ns)?))
+    Timestamp::from_nanosecond(next.checked_mul(interval_ns)?).ok()
 }
 
-fn next_date(date: NaiveDate) -> NaiveDate {
-    date.succ_opt()
-        .unwrap_or_else(|| panic!("DailyAccrual ran past the last representable date"))
+fn next_date(date: Date) -> Date {
+    date.tomorrow()
+        .unwrap_or_else(|_| panic!("DailyAccrual ran past the last representable date"))
 }
 
 /// The first business day strictly after `date`.
-fn next_business_day(calendar: &dyn SettlementCalendar, date: NaiveDate) -> NaiveDate {
+fn next_business_day(calendar: &dyn SettlementCalendar, date: Date) -> Date {
     let mut next = next_date(date);
     for _ in 0..CUTOFF_SEARCH_DAYS {
         if calendar.is_business_day(next) {
@@ -455,7 +456,7 @@ fn next_business_day(calendar: &dyn SettlementCalendar, date: NaiveDate) -> Naiv
 }
 
 /// The date `days` business days after `date`, or `date` itself for zero.
-fn add_business_days(calendar: &dyn SettlementCalendar, date: NaiveDate, days: u32) -> NaiveDate {
+fn add_business_days(calendar: &dyn SettlementCalendar, date: Date, days: u32) -> Date {
     (0..days).fold(date, |date, _| next_business_day(calendar, date))
 }
 
@@ -471,7 +472,7 @@ fn add_business_days(calendar: &dyn SettlementCalendar, date: NaiveDate, days: u
 /// Charged as [`CashFlowKind::Funding`], with the rate and the signed position in contracts.
 #[derive(Debug, Clone)]
 pub struct FundingModel {
-    interval: TimeDelta,
+    interval: SignedDuration,
     rates: FnvHashMap<InstrumentNameExchange, RateSeries>,
 }
 
@@ -480,9 +481,9 @@ impl FundingModel {
     ///
     /// # Panics
     /// If `interval` is not positive.
-    pub fn new(interval: TimeDelta) -> Self {
+    pub fn new(interval: SignedDuration) -> Self {
         assert!(
-            interval > TimeDelta::zero(),
+            interval > SignedDuration::ZERO,
             "FundingModel interval must be positive, got {interval}"
         );
         Self {
@@ -503,19 +504,15 @@ impl HoldingCostModel for FundingModel {
     fn next_boundary(
         &self,
         instrument: &InstrumentNameExchange,
-        after: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
+        after: Timestamp,
+    ) -> Option<Timestamp> {
         if !self.rates.contains_key(instrument) {
             return None;
         }
         next_whole_interval(self.interval, after)
     }
 
-    fn charge(
-        &self,
-        position: &HeldPosition<'_>,
-        boundary: DateTime<Utc>,
-    ) -> Option<HoldingCharge> {
+    fn charge(&self, position: &HeldPosition<'_>, boundary: Timestamp) -> Option<HoldingCharge> {
         let rate = self.rates.get(position.instrument)?.at(boundary)?;
         let amount = -(position.quantity * position.contract_size * position.price * rate);
 
@@ -542,14 +539,14 @@ impl HoldingCostModel for FundingModel {
 /// Its boundaries do not depend on the position's side, so a long in an instrument it has rates
 /// for is still woken for at each cutoff, and charged nothing there.
 #[derive(Debug, Clone)]
-pub struct BorrowFeeModel<Tz: TimeZone = Utc> {
-    accrual: DailyAccrual<Tz>,
+pub struct BorrowFeeModel {
+    accrual: DailyAccrual,
     rates: FnvHashMap<InstrumentNameExchange, RateSeries>,
 }
 
-impl<Tz: TimeZone> BorrowFeeModel<Tz> {
+impl BorrowFeeModel {
     /// A model charging at `accrual`'s cutoffs, with no instrument's rates yet.
-    pub fn new(accrual: DailyAccrual<Tz>) -> Self {
+    pub fn new(accrual: DailyAccrual) -> Self {
         Self {
             accrual,
             rates: FnvHashMap::default(),
@@ -564,25 +561,18 @@ impl<Tz: TimeZone> BorrowFeeModel<Tz> {
     }
 }
 
-impl<Tz> HoldingCostModel for BorrowFeeModel<Tz>
-where
-    Tz: TimeZone + Debug + Send + Sync,
-{
+impl HoldingCostModel for BorrowFeeModel {
     fn next_boundary(
         &self,
         instrument: &InstrumentNameExchange,
-        after: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
+        after: Timestamp,
+    ) -> Option<Timestamp> {
         self.rates
             .contains_key(instrument)
             .then(|| self.accrual.next_boundary(after))
     }
 
-    fn charge(
-        &self,
-        position: &HeldPosition<'_>,
-        boundary: DateTime<Utc>,
-    ) -> Option<HoldingCharge> {
+    fn charge(&self, position: &HeldPosition<'_>, boundary: Timestamp) -> Option<HoldingCharge> {
         if !position.is_short() {
             return None;
         }
@@ -631,14 +621,14 @@ impl FinancingRates {
 ///
 /// Charged as [`CashFlowKind::Financing`], with the rate for the position's side and its notional.
 #[derive(Debug, Clone)]
-pub struct FinancingModel<Tz: TimeZone = Utc> {
-    accrual: DailyAccrual<Tz>,
+pub struct FinancingModel {
+    accrual: DailyAccrual,
     rates: FnvHashMap<InstrumentNameExchange, FinancingRates>,
 }
 
-impl<Tz: TimeZone> FinancingModel<Tz> {
+impl FinancingModel {
     /// A model charging at `accrual`'s cutoffs, with no instrument's rates yet.
-    pub fn new(accrual: DailyAccrual<Tz>) -> Self {
+    pub fn new(accrual: DailyAccrual) -> Self {
         Self {
             accrual,
             rates: FnvHashMap::default(),
@@ -653,25 +643,18 @@ impl<Tz: TimeZone> FinancingModel<Tz> {
     }
 }
 
-impl<Tz> HoldingCostModel for FinancingModel<Tz>
-where
-    Tz: TimeZone + Debug + Send + Sync,
-{
+impl HoldingCostModel for FinancingModel {
     fn next_boundary(
         &self,
         instrument: &InstrumentNameExchange,
-        after: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
+        after: Timestamp,
+    ) -> Option<Timestamp> {
         self.rates
             .contains_key(instrument)
             .then(|| self.accrual.next_boundary(after))
     }
 
-    fn charge(
-        &self,
-        position: &HeldPosition<'_>,
-        boundary: DateTime<Utc>,
-    ) -> Option<HoldingCharge> {
+    fn charge(&self, position: &HeldPosition<'_>, boundary: Timestamp) -> Option<HoldingCharge> {
         let rates = self.rates.get(position.instrument)?;
         let series = match position.is_short() {
             true => &rates.short,
@@ -696,13 +679,14 @@ where
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use rustrade_instrument::zone;
 
-    fn utc(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    fn utc(text: &str) -> Timestamp {
+        text.parse().unwrap()
     }
 
-    fn date(text: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    fn date(text: &str) -> Date {
+        text.parse().unwrap()
     }
 
     fn name() -> InstrumentNameExchange {
@@ -713,8 +697,8 @@ mod tests {
         HeldPosition::new(instrument, quantity, Decimal::ONE, dec!(90), dec!(100))
     }
 
-    fn cutoff(hour: u32) -> NaiveTime {
-        NaiveTime::from_hms_opt(hour, 0, 0).unwrap()
+    fn cutoff(hour: i8) -> Time {
+        Time::new(hour, 0, 0, 0).unwrap()
     }
 
     fn settlement(lag: u32, holidays: &[&str]) -> AccrualDays {
@@ -738,7 +722,7 @@ mod tests {
         assert_eq!(series.at(utc("2026-01-03T00:00:00Z")), Some(dec!(0.02)));
         assert_eq!(series.at(utc("2030-01-01T00:00:00Z")), Some(dec!(0.02)));
         assert_eq!(
-            RateSeries::constant(dec!(0.05)).at(DateTime::<Utc>::MIN_UTC),
+            RateSeries::constant(dec!(0.05)).at(Timestamp::MIN),
             Some(dec!(0.05))
         );
     }
@@ -781,24 +765,41 @@ mod tests {
         );
     }
 
+    /// A constant series starts at the earliest instant there is, which must survive being written
+    /// and read back.
+    #[test]
+    fn a_constant_rate_series_round_trips_through_serde() {
+        let constant = RateSeries::constant(dec!(0.05));
+        let json = serde_json::to_string(&constant).unwrap();
+        let read = serde_json::from_str::<RateSeries>(&json).unwrap();
+
+        assert_eq!(read, constant, "{json}");
+        assert_eq!(read.at(Timestamp::MIN), Some(dec!(0.05)));
+    }
+
     #[test]
     fn a_span_accrues_its_fraction_of_a_year_to_the_nanosecond() {
         // A year's amount of one per second on Act360, so a span accrues its length in seconds.
         let annual = Decimal::from(360 * SECONDS_PER_DAY);
 
         assert_eq!(
-            DayCount::Act360.accrue_span(annual, TimeDelta::milliseconds(1500)),
+            DayCount::Act360.accrue_span(annual, SignedDuration::from_millis(1500)),
             dec!(1.5)
         );
         assert_eq!(
-            DayCount::Act365.accrue_span(dec!(365), TimeDelta::hours(36)),
+            DayCount::Act365.accrue_span(dec!(365), SignedDuration::from_hours(36)),
             dec!(1.5)
         );
     }
 
     #[test]
     fn a_calendar_cutoff_falls_every_day_and_charges_one_day() {
-        let accrual = DailyAccrual::new(cutoff(21), Utc, AccrualDays::Calendar, DayCount::Act360);
+        let accrual = DailyAccrual::new(
+            cutoff(21),
+            TimeZone::UTC,
+            AccrualDays::Calendar,
+            DayCount::Act360,
+        );
 
         // Friday 2026-10-09, then Saturday and Sunday each get their own cutoff.
         let friday = accrual.next_boundary(utc("2026-10-09T12:00:00Z"));
@@ -812,7 +813,12 @@ mod tests {
 
     #[test]
     fn a_settlement_cutoff_skips_non_business_days() {
-        let accrual = DailyAccrual::new(cutoff(21), Utc, settlement(1, &[]), DayCount::Act360);
+        let accrual = DailyAccrual::new(
+            cutoff(21),
+            TimeZone::UTC,
+            settlement(1, &[]),
+            DayCount::Act360,
+        );
 
         let friday = utc("2026-10-09T21:00:00Z");
         assert_eq!(accrual.next_boundary(friday), utc("2026-10-12T21:00:00Z"));
@@ -822,7 +828,12 @@ mod tests {
     /// settles Monday, so Thursday's charge covers three days and Friday's one.
     #[test]
     fn a_t_plus_1_short_held_over_thursday_pays_three_days() {
-        let accrual = DailyAccrual::new(cutoff(21), Utc, settlement(1, &[]), DayCount::Act360);
+        let accrual = DailyAccrual::new(
+            cutoff(21),
+            TimeZone::UTC,
+            settlement(1, &[]),
+            DayCount::Act360,
+        );
 
         assert_eq!(accrual.days(utc("2026-10-07T21:00:00Z")), 1, "Wednesday");
         assert_eq!(accrual.days(utc("2026-10-08T21:00:00Z")), 3, "Thursday");
@@ -833,7 +844,7 @@ mod tests {
     fn a_t_plus_1_short_held_over_thursday_before_a_monday_holiday_pays_four_days() {
         let accrual = DailyAccrual::new(
             cutoff(21),
-            Utc,
+            TimeZone::UTC,
             settlement(1, &["2026-10-12"]),
             DayCount::Act360,
         );
@@ -844,7 +855,12 @@ mod tests {
 
     #[test]
     fn with_no_settlement_lag_friday_pays_the_weekend() {
-        let accrual = DailyAccrual::new(cutoff(21), Utc, settlement(0, &[]), DayCount::Act360);
+        let accrual = DailyAccrual::new(
+            cutoff(21),
+            TimeZone::UTC,
+            settlement(0, &[]),
+            DayCount::Act360,
+        );
 
         assert_eq!(accrual.days(utc("2026-10-08T21:00:00Z")), 1, "Thursday");
         assert_eq!(accrual.days(utc("2026-10-09T21:00:00Z")), 3, "Friday");
@@ -855,7 +871,7 @@ mod tests {
     fn a_cutoff_in_a_zone_with_daylight_saving_follows_local_time() {
         let accrual = DailyAccrual::new(
             cutoff(17),
-            chrono_tz::America::New_York,
+            zone::new_york(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );
@@ -875,8 +891,8 @@ mod tests {
     #[test]
     fn a_cutoff_in_a_daylight_saving_gap_moves_forward_by_the_gap() {
         let accrual = DailyAccrual::new(
-            NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
-            chrono_tz::America::New_York,
+            Time::new(2, 30, 0, 0).unwrap(),
+            zone::new_york(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );
@@ -894,7 +910,7 @@ mod tests {
     fn a_skipped_day_and_the_next_are_charged_once() {
         let accrual = DailyAccrual::new(
             cutoff(16),
-            chrono_tz::Pacific::Apia,
+            zone::get("Pacific/Apia").unwrap(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );
@@ -919,8 +935,8 @@ mod tests {
     #[test]
     fn a_cutoff_that_falls_twice_is_taken_the_first_time() {
         let accrual = DailyAccrual::new(
-            NaiveTime::from_hms_opt(1, 30, 0).unwrap(),
-            chrono_tz::America::New_York,
+            Time::new(1, 30, 0, 0).unwrap(),
+            zone::new_york(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );
@@ -938,7 +954,7 @@ mod tests {
         #[derive(Debug)]
         struct Never;
         impl SettlementCalendar for Never {
-            fn is_business_day(&self, _: NaiveDate) -> bool {
+            fn is_business_day(&self, _: Date) -> bool {
                 false
             }
         }
@@ -947,14 +963,14 @@ mod tests {
             calendar: Arc::new(Never),
             lag: 0,
         };
-        let accrual = DailyAccrual::new(cutoff(21), Utc, days, DayCount::Act360);
+        let accrual = DailyAccrual::new(cutoff(21), TimeZone::UTC, days, DayCount::Act360);
         let _ = accrual.next_boundary(utc("2026-10-09T12:00:00Z"));
     }
 
     #[test]
     fn funding_falls_on_whole_intervals_since_the_epoch() {
         let instrument = name();
-        let model = FundingModel::new(TimeDelta::hours(8))
+        let model = FundingModel::new(SignedDuration::from_hours(8))
             .with_rates(instrument.clone(), RateSeries::constant(dec!(0.0001)));
 
         assert_eq!(
@@ -979,7 +995,7 @@ mod tests {
     #[test]
     fn funding_is_paid_by_a_long_and_received_by_a_short_at_a_positive_rate() {
         let instrument = name();
-        let model = FundingModel::new(TimeDelta::hours(1))
+        let model = FundingModel::new(SignedDuration::from_hours(1))
             .with_rates(instrument.clone(), RateSeries::constant(dec!(0.0001)));
         let boundary = utc("2026-10-09T08:00:00Z");
 
@@ -1004,7 +1020,12 @@ mod tests {
     #[test]
     fn a_borrow_fee_charges_a_short_only() {
         let instrument = name();
-        let accrual = DailyAccrual::new(cutoff(21), Utc, AccrualDays::Calendar, DayCount::Act360);
+        let accrual = DailyAccrual::new(
+            cutoff(21),
+            TimeZone::UTC,
+            AccrualDays::Calendar,
+            DayCount::Act360,
+        );
         let model = BorrowFeeModel::new(accrual)
             .with_rates(instrument.clone(), RateSeries::constant(dec!(0.36)));
         let boundary = utc("2026-10-09T21:00:00Z");
@@ -1028,7 +1049,12 @@ mod tests {
     #[test]
     fn a_borrow_fee_before_its_rates_begin_is_not_charged() {
         let instrument = name();
-        let accrual = DailyAccrual::new(cutoff(21), Utc, AccrualDays::Calendar, DayCount::Act360);
+        let accrual = DailyAccrual::new(
+            cutoff(21),
+            TimeZone::UTC,
+            AccrualDays::Calendar,
+            DayCount::Act360,
+        );
         let rates = RateSeries::new(vec![(utc("2026-10-10T00:00:00Z"), dec!(0.36))]).unwrap();
         let model = BorrowFeeModel::new(accrual).with_rates(instrument.clone(), rates);
 
@@ -1039,7 +1065,12 @@ mod tests {
     #[test]
     fn financing_charges_each_side_at_its_own_rate_and_pays_a_negative_one() {
         let instrument = name();
-        let accrual = DailyAccrual::new(cutoff(22), Utc, AccrualDays::Calendar, DayCount::Act365);
+        let accrual = DailyAccrual::new(
+            cutoff(22),
+            TimeZone::UTC,
+            AccrualDays::Calendar,
+            DayCount::Act365,
+        );
         let rates = FinancingRates::new(
             RateSeries::constant(dec!(0.073)),
             RateSeries::constant(dec!(-0.0365)),

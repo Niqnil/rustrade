@@ -35,6 +35,7 @@
 #![cfg(feature = "hyperliquid")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -259,11 +260,11 @@ async fn test_spot_fetch_trades() {
         .await
         .expect("Failed to connect");
 
-    let since = chrono::Utc::now() - chrono::Duration::days(7);
+    let since = Timestamp::now() - SignedDuration::from_hours(168);
     let instruments: Vec<InstrumentNameExchange> = vec![];
 
     let result = client
-        .fetch_trades(since, chrono::Utc::now(), &instruments)
+        .fetch_trades(since, Timestamp::now(), &instruments)
         .await;
 
     assert!(result.is_ok(), "fetch_trades failed: {:?}", result.err());
@@ -275,7 +276,7 @@ async fn test_spot_fetch_trades() {
     for trade in trades.iter().take(10) {
         println!(
             "  {} {:?} {} {} @ {} (fee: {})",
-            trade.time_exchange.format("%Y-%m-%d %H:%M:%S"),
+            trade.time_exchange.strftime("%Y-%m-%d %H:%M:%S"),
             trade.side,
             trade.quantity,
             trade.instrument,

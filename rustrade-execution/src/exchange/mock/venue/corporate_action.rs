@@ -20,8 +20,8 @@ use crate::{
         state::{Open, OrderState},
     },
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashSet;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -211,7 +211,7 @@ impl SimulatedVenue {
         instrument: &InstrumentNameExchange,
         kind: &CorporateActionKind,
         policy: SplitRoundingPolicy,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> CorporateActionOutcome {
         let mut events = self.advance_time(time_exchange);
         let time_exchange = self.time_exchange();
@@ -588,7 +588,7 @@ impl SimulatedVenue {
         &mut self,
         instrument: &InstrumentNameExchange,
         plan: SplitPlan,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let SplitPlan {
@@ -679,7 +679,7 @@ impl SimulatedVenue {
     fn commit_option_restatement(
         &mut self,
         restatement: OptionRestatement,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) {
         let OptionRestatement {
             option,
@@ -716,7 +716,7 @@ impl SimulatedVenue {
     fn adjust_for_split(
         &mut self,
         adjustment: SplitAdjustment,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let SplitAdjustment {

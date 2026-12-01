@@ -97,6 +97,7 @@ use ibapi::{
     market_data::{MarketDataType, realtime::generic_tick},
     subscriptions::SubscriptionItem,
 };
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal_macros::dec;
 use rustrade_execution::{
     AccountEventKind,
@@ -405,9 +406,9 @@ async fn test_fetch_balances() {
     let client = connect_client(config).await.expect("connection failed");
 
     let assets: Vec<AssetNameExchange> = vec![];
-    let before = chrono::Utc::now();
+    let before = Timestamp::now();
     let result = client.fetch_balances(&assets).await;
-    let after = chrono::Utc::now();
+    let after = Timestamp::now();
 
     assert!(result.is_ok(), "fetch_balances failed: {:?}", result.err());
 
@@ -610,10 +611,10 @@ async fn test_filtered_reads_refuse_an_instrument_they_cannot_match() {
             client.fetch_open_orders(&instruments).await.map(drop),
             "fetch_open_orders",
         );
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         refused(
             client
-                .fetch_trades(now - chrono::Duration::hours(1), now, &instruments)
+                .fetch_trades(now - SignedDuration::from_hours(1), now, &instruments)
                 .await
                 .map(drop),
             "fetch_trades",
@@ -637,10 +638,7 @@ async fn test_place_and_cancel_limit_order() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!(
-        "test-order-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("test-order-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -771,11 +769,11 @@ async fn test_fetch_trades() {
     let config = resolved_aapl_config(7);
     let client = connect_client(config).await.expect("connection failed");
 
-    let since = chrono::Utc::now() - chrono::Duration::hours(24);
+    let since = Timestamp::now() - SignedDuration::from_hours(24);
     let instruments: Vec<InstrumentNameExchange> = vec![];
 
     let result = client
-        .fetch_trades(since, chrono::Utc::now(), &instruments)
+        .fetch_trades(since, Timestamp::now(), &instruments)
         .await;
 
     assert!(result.is_ok(), "fetch_trades failed: {:?}", result.err());
@@ -788,7 +786,7 @@ async fn test_fetch_trades() {
     for trade in trades.iter().take(5) {
         println!(
             "  {} {} {} @ {} (fees: {:?})",
-            trade.time_exchange.format("%Y-%m-%d %H:%M:%S"),
+            trade.time_exchange.strftime("%Y-%m-%d %H:%M:%S"),
             trade.side,
             trade.quantity,
             trade.price,
@@ -797,17 +795,22 @@ async fn test_fetch_trades() {
     }
 
     // A span older than the read covers reports where the cover starts.
-    let before = chrono::Utc::now();
+    let before = Timestamp::now();
     let read = client
-        .fetch_trades(before - chrono::Duration::days(8), before, &instruments)
+        .fetch_trades(
+            before - SignedDuration::from_hours(192),
+            before,
+            &instruments,
+        )
         .await
         .expect("fetch_trades over 8 days failed");
     let held_since = read
         .held_since
         .expect("an 8-day span reaches past the read");
-    let cover_start = before - chrono::Duration::days(5);
+    let cover_start = before - SignedDuration::from_hours(120);
     assert!(
-        held_since >= cover_start && held_since <= chrono::Utc::now() - chrono::Duration::days(5),
+        held_since >= cover_start
+            && held_since <= Timestamp::now() - SignedDuration::from_hours(120),
         "held_since {held_since} is not 5 days before the read"
     );
 }
@@ -945,10 +948,8 @@ async fn test_cancel_produces_cancelled_not_expired() {
 
     // Place a DAY order at $1 (won't fill)
     let strategy = StrategyId::new("test-cancel-vs-expire");
-    let order_cid = ClientOrderId::new(format!(
-        "cancel-test-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid =
+        ClientOrderId::new(format!("cancel-test-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -1066,10 +1067,7 @@ async fn test_place_and_cancel_stop_order() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-stop-order");
-    let order_cid = ClientOrderId::new(format!(
-        "stop-order-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("stop-order-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -1157,10 +1155,7 @@ async fn test_place_and_cancel_stop_limit_order() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-stop-limit-order");
-    let order_cid = ClientOrderId::new(format!(
-        "stop-limit-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("stop-limit-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -1251,7 +1246,7 @@ async fn test_place_and_cancel_trailing_stop_percentage() {
     let strategy = StrategyId::new("test-trailing-stop-pct");
     let order_cid = ClientOrderId::new(format!(
         "trail-stop-pct-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
 
     let order_key = OrderKey {
@@ -1348,7 +1343,7 @@ async fn place_and_cancel_trailing_stop_limit(
     let strategy = StrategyId::new("test-trailing-stop-limit");
     let order_cid = ClientOrderId::new(format!(
         "trail-stop-limit-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
 
     let order_key = OrderKey {
@@ -1464,8 +1459,7 @@ async fn test_place_and_cancel_bracket_order() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-bracket-order");
-    let parent_cid =
-        ClientOrderId::new(format!("bracket-{}", chrono::Utc::now().timestamp_millis()));
+    let parent_cid = ClientOrderId::new(format!("bracket-{}", Timestamp::now().as_millisecond()));
 
     let request = BracketOrderRequest {
         instrument: aapl_name.clone(),
@@ -1580,10 +1574,8 @@ async fn test_bracket_order_oca_group_linkage() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-bracket-oca");
-    let parent_cid = ClientOrderId::new(format!(
-        "bracket-oca-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let parent_cid =
+        ClientOrderId::new(format!("bracket-oca-{}", Timestamp::now().as_millisecond()));
 
     let request = BracketOrderRequest {
         instrument: aapl_name.clone(),
@@ -1679,10 +1671,7 @@ async fn test_place_and_cancel_gtd_order() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-gtd-order");
-    let order_cid = ClientOrderId::new(format!(
-        "gtd-order-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("gtd-order-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -1692,7 +1681,7 @@ async fn test_place_and_cancel_gtd_order() {
     };
 
     // GTD order expiring tomorrow at 23:59:59 UTC
-    let expiry = chrono::Utc::now() + chrono::Duration::days(1);
+    let expiry = Timestamp::now() + SignedDuration::from_hours(24);
     let request_open = RequestOpen::new(
         Side::Buy,
         Some(dec!(1.00)),
@@ -1708,7 +1697,7 @@ async fn test_place_and_cancel_gtd_order() {
 
     println!(
         "Placing GTD limit order: BUY 1 AAPL @ $1.00, expires {}",
-        expiry.format("%Y-%m-%d %H:%M:%S UTC")
+        expiry.strftime("%Y-%m-%d %H:%M:%S UTC")
     );
 
     let response = client.open_order(open_request).await;
@@ -1796,15 +1785,15 @@ async fn test_gtd_expiry_reads_back_after_a_restart() {
         .expect("connection failed");
 
     // Whole seconds: IB's good-till-date carries no finer precision.
-    let expiry = chrono::DateTime::from_timestamp(
-        (chrono::Utc::now() + chrono::Duration::days(5)).timestamp(),
+    let expiry = Timestamp::new(
+        (Timestamp::now() + SignedDuration::from_hours(120)).as_second(),
         0,
     )
     .unwrap();
     let time_in_force = TimeInForce::GoodTillDate { expiry };
     let cid = ClientOrderId::new(format!(
         "gtd-read-back-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     let key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -1922,7 +1911,7 @@ async fn test_a_modify_made_away_is_reported_after_a_restart() {
         .expect("connection failed");
     let cid = ClientOrderId::new(format!(
         "modify-read-back-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     let key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -2081,10 +2070,7 @@ async fn test_place_moo_order_premarket() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-moo-order");
-    let order_cid = ClientOrderId::new(format!(
-        "moo-order-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("moo-order-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -2170,10 +2156,7 @@ async fn test_place_loo_order_premarket() {
     let aapl_name = aapl_instrument();
 
     let strategy = StrategyId::new("test-loo-order");
-    let order_cid = ClientOrderId::new(format!(
-        "loo-order-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("loo-order-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::Ibkr,
@@ -2304,7 +2287,7 @@ async fn test_orders_found_by_client_order_id_across_a_restart() {
         "{refused:?}"
     );
 
-    let cid = ClientOrderId::new(format!("restart-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("restart-{}", Timestamp::now().as_millisecond()));
     let placed = client
         .open_order(rustrade_execution::order::OrderEvent {
             key: OrderKey {
@@ -2351,7 +2334,7 @@ async fn test_orders_found_by_client_order_id_across_a_restart() {
     // a read that covers its whole life.
     let placed_here = ClientOrderId::new(format!(
         "restart-here-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     let order = client
         .open_order(rustrade_execution::order::OrderEvent {
@@ -2605,11 +2588,11 @@ async fn test_account_reads_while_the_connection_is_down() {
         "fetch_open_orders",
         client.fetch_open_orders(instruments).await,
     );
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     assert_dropped(
         "fetch_trades",
         client
-            .fetch_trades(now - chrono::Duration::hours(1), now, instruments)
+            .fetch_trades(now - SignedDuration::from_hours(1), now, instruments)
             .await,
     );
     let never_placed = OrderKey {

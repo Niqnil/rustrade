@@ -7,8 +7,8 @@
 //! [`SimulatedVenue::with_shortability`](crate::exchange::mock::SimulatedVenue::with_shortability).
 //! [`ShortabilityTable`] is a provider built from per-instrument histories.
 
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::instrument::name::InstrumentNameExchange;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ pub struct Shortability {
     /// [`ShortabilityClient`](crate::client::ShortabilityClient) that reports one must also report
     /// `shortable` as `Some(false)`, and the simulated venue refuses a short from this time on,
     /// whatever `shortable` says.
-    pub delisting_at: Option<DateTime<Utc>>,
+    pub delisting_at: Option<Timestamp>,
 }
 
 impl Shortability {
@@ -88,7 +88,7 @@ impl Shortability {
 
     /// With when the venue will stop lending the instrument or trading it on margin.
     #[must_use]
-    pub fn with_delisting_at(mut self, delisting_at: DateTime<Utc>) -> Self {
+    pub fn with_delisting_at(mut self, delisting_at: Timestamp) -> Self {
         self.delisting_at = Some(delisting_at);
         self
     }
@@ -103,11 +103,7 @@ impl Shortability {
 /// history it carries, can be shared by every run of a backtest sweep without being copied.
 pub trait ShortabilityProvider: Debug + Send + Sync {
     /// What the venue says about lending `instrument` at `time`.
-    fn shortability(
-        &self,
-        instrument: &InstrumentNameExchange,
-        time: DateTime<Utc>,
-    ) -> Shortability;
+    fn shortability(&self, instrument: &InstrumentNameExchange, time: Timestamp) -> Shortability;
 
     /// Whether a short-sale restriction is in effect on `instrument` at `time`, such as the SEC's
     /// Rule 201 circuit breaker after a 10% fall, under which a short sale may not be priced at or
@@ -118,7 +114,7 @@ pub trait ShortabilityProvider: Debug + Send + Sync {
     fn short_sale_restricted(
         &self,
         _instrument: &InstrumentNameExchange,
-        _time: DateTime<Utc>,
+        _time: Timestamp,
     ) -> bool {
         false
     }
@@ -132,8 +128,8 @@ pub trait ShortabilityProvider: Debug + Send + Sync {
 /// windows.
 #[derive(Debug, Clone, Default)]
 pub struct ShortabilityTable {
-    shortability: FnvHashMap<InstrumentNameExchange, BTreeMap<DateTime<Utc>, Shortability>>,
-    restrictions: FnvHashMap<InstrumentNameExchange, Vec<(DateTime<Utc>, DateTime<Utc>)>>,
+    shortability: FnvHashMap<InstrumentNameExchange, BTreeMap<Timestamp, Shortability>>,
+    restrictions: FnvHashMap<InstrumentNameExchange, Vec<(Timestamp, Timestamp)>>,
 }
 
 impl ShortabilityTable {
@@ -148,7 +144,7 @@ impl ShortabilityTable {
     pub fn with_shortability(
         mut self,
         instrument: InstrumentNameExchange,
-        from: DateTime<Utc>,
+        from: Timestamp,
         shortability: Shortability,
     ) -> Self {
         self.shortability
@@ -168,8 +164,8 @@ impl ShortabilityTable {
     pub fn with_short_sale_restriction(
         mut self,
         instrument: InstrumentNameExchange,
-        from: DateTime<Utc>,
-        until: DateTime<Utc>,
+        from: Timestamp,
+        until: Timestamp,
     ) -> Self {
         assert!(
             from < until,
@@ -184,11 +180,7 @@ impl ShortabilityTable {
 }
 
 impl ShortabilityProvider for ShortabilityTable {
-    fn shortability(
-        &self,
-        instrument: &InstrumentNameExchange,
-        time: DateTime<Utc>,
-    ) -> Shortability {
+    fn shortability(&self, instrument: &InstrumentNameExchange, time: Timestamp) -> Shortability {
         self.shortability
             .get(instrument)
             .and_then(|series| series.range(..=time).next_back())
@@ -196,11 +188,7 @@ impl ShortabilityProvider for ShortabilityTable {
             .unwrap_or_default()
     }
 
-    fn short_sale_restricted(
-        &self,
-        instrument: &InstrumentNameExchange,
-        time: DateTime<Utc>,
-    ) -> bool {
+    fn short_sale_restricted(&self, instrument: &InstrumentNameExchange, time: Timestamp) -> bool {
         self.restrictions.get(instrument).is_some_and(|windows| {
             windows
                 .iter()
@@ -215,8 +203,8 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
-    fn utc(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    fn utc(text: &str) -> Timestamp {
+        text.parse::<Timestamp>().unwrap()
     }
 
     fn name() -> InstrumentNameExchange {
@@ -338,7 +326,7 @@ mod tests {
         #[derive(Debug)]
         struct Constant;
         impl ShortabilityProvider for Constant {
-            fn shortability(&self, _: &InstrumentNameExchange, _: DateTime<Utc>) -> Shortability {
+            fn shortability(&self, _: &InstrumentNameExchange, _: Timestamp) -> Shortability {
                 Shortability::new()
             }
         }

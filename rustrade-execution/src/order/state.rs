@@ -5,8 +5,8 @@ use crate::{
         id::{OrderId, VenueOrderId},
     },
 };
-use chrono::{DateTime, Utc};
 use derive_more::{Constructor, From};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::{AssetIndex, name::AssetNameExchange},
@@ -52,7 +52,7 @@ impl<AssetKey, InstrumentKey> OrderState<AssetKey, InstrumentKey> {
         Self::Inactive(InactiveOrderState::Expired(expired))
     }
 
-    pub fn time_exchange(&self) -> Option<DateTime<Utc>> {
+    pub fn time_exchange(&self) -> Option<Timestamp> {
         match self {
             Self::Active(active) => match active {
                 ActiveOrderState::OpenInFlight(_) => None,
@@ -126,7 +126,7 @@ impl ActiveOrderState {
     /// When the request this order awaits an answer to was sent: `Some` for
     /// [`OpenInFlight`](Self::OpenInFlight), [`CancelInFlight`](Self::CancelInFlight) and
     /// [`AmendInFlight`](Self::AmendInFlight), `None` for [`Open`](Self::Open).
-    pub fn time_sent(&self) -> Option<DateTime<Utc>> {
+    pub fn time_sent(&self) -> Option<Timestamp> {
         match self {
             Self::OpenInFlight(open) => Some(open.time_sent),
             Self::Open(_) => None,
@@ -162,7 +162,7 @@ impl ActiveOrderState {
 pub struct OpenInFlight {
     /// When the request was sent, by the sender's clock: the engine's `EngineClock`, so a
     /// backtest stamps the simulated time.
-    pub time_sent: DateTime<Utc>,
+    pub time_sent: Timestamp,
 }
 
 /// An order the exchange reports as working, in the state the exchange last reported it.
@@ -193,7 +193,7 @@ pub struct Open {
     /// ordered against the states that followed it and is discarded as stale by any consumer
     /// applying the rule above -- silently, and precisely for the partially-filled orders a
     /// reconciliation fetch exists to repair.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// Cumulative quantity filled across every execution against this order, as the exchange
     /// reports it -- not the size of the most recent execution.
     pub filled_quantity: Decimal,
@@ -222,7 +222,7 @@ impl Open {
     ///
     /// - Refusing a lower cumulative is what orders a venue whose stamps are *locally* applied.
     ///   IBKR's `orderStatus` callback carries no timestamp field at all, so its client stamps
-    ///   `Utc::now()` on receipt; those rise in arrival order, which makes the stamp admit every
+    ///   `Timestamp::now()` on receipt; those rise in arrival order, which makes the stamp admit every
     ///   snapshot and degrades ordering to last-writer-wins. The fill invariant still rejects a
     ///   snapshot that overtook a newer one in flight.
     /// - Admitting a higher cumulative is what rescues a venue whose stamps are *too old* -- a
@@ -271,7 +271,7 @@ impl Open {
 )]
 pub struct Filled {
     pub id: OrderId,
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     pub filled_quantity: Decimal,
     /// Volume-weighted average execution price across all fills.
     ///
@@ -288,7 +288,7 @@ pub struct CancelInFlight {
     /// The order as last reported working, if it was before the cancel was sent.
     pub order: Option<Open>,
     /// When the cancel was sent, by the sender's clock, as [`OpenInFlight::time_sent`].
-    pub time_sent: DateTime<Utc>,
+    pub time_sent: Timestamp,
 }
 
 /// An amend sent to the exchange that it has not yet answered.
@@ -304,7 +304,7 @@ pub struct AmendInFlight {
     /// What the amend changes.
     pub patch: AmendPatch,
     /// When the amend was sent, by the sender's clock, as [`OpenInFlight::time_sent`].
-    pub time_sent: DateTime<Utc>,
+    pub time_sent: Timestamp,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, From)]
@@ -330,7 +330,7 @@ pub struct Cancelled {
     /// timestamp, the client falls back to the local receive time, which can differ from the true
     /// venue cancel time by network latency. Consumers building fill ledgers or P&L should not
     /// assume sub-second venue accuracy.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// Quantity filled before the order was cancelled, or `None` when the venue did not report
     /// it.
     ///
@@ -355,7 +355,7 @@ pub struct Cancelled {
 )]
 pub struct Expired {
     pub id: OrderId,
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// Quantity filled before the order expired, or `None` when the venue did not report it.
     ///
     /// `None` is not zero: see [`Cancelled::filled_quantity`].
@@ -365,14 +365,14 @@ pub struct Expired {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
 
     /// An `Open` for one venue order, `secs` after an arbitrary epoch, reporting `filled`.
     fn open(secs: i64, filled: Decimal) -> Open {
         Open {
             id: VenueOrderId::Assigned(OrderId::new("1")),
-            time_exchange: DateTime::<Utc>::MIN_UTC + TimeDelta::seconds(secs),
+            time_exchange: Timestamp::MIN + SignedDuration::from_secs(secs),
             filled_quantity: filled,
         }
     }
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn an_amend_in_flight_keeps_the_order_as_last_reported() {
         let order = open(5, dec!(1));
-        let sent = DateTime::<Utc>::MIN_UTC + TimeDelta::seconds(7);
+        let sent = Timestamp::MIN + SignedDuration::from_secs(7);
         let mut state = ActiveOrderState::AmendInFlight(AmendInFlight::new(
             order.clone(),
             AmendPatch::default().with_price(dec!(1)),

@@ -21,7 +21,7 @@ use crate::{
     error::UnindexedClientError,
     trade::TimeSource,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
 use tracing::{info, warn};
@@ -51,7 +51,7 @@ pub(crate) struct StreamClock {
     /// keeps one: a bound on the venue's clock before the stream's first event, and between them.
     server: Option<SigningClock>,
     /// The latest `time_exchange` of a balance or debt event the stream delivered.
-    last_balance: Option<DateTime<Utc>>,
+    last_balance: Option<Timestamp>,
 }
 
 impl StreamClock {
@@ -79,7 +79,7 @@ impl StreamClock {
     /// must see its balance time.
     pub(crate) fn observe_frame(
         clock: &SharedStreamClock,
-        sent: Option<DateTime<Utc>>,
+        sent: Option<Timestamp>,
         events: &[UnindexedAccountEvent],
         arrived: Instant,
     ) {
@@ -108,7 +108,7 @@ impl StreamClock {
 
     /// The venue's time `event` carries, and whether it is a balance or debt time, or `None` for
     /// an event the clock does not learn from.
-    fn sample_of(event: &UnindexedAccountEvent) -> Option<(DateTime<Utc>, bool)> {
+    fn sample_of(event: &UnindexedAccountEvent) -> Option<(Timestamp, bool)> {
         match &event.kind {
             AccountEventKind::Trade(trade) if trade.time_source == TimeSource::Venue => {
                 Some((trade.time_exchange, false))
@@ -133,7 +133,7 @@ impl StreamClock {
     }
 
     /// Record the venue's `time`, seen at `arrived`, which is a balance or debt time if `balance`.
-    fn sample(&mut self, time: DateTime<Utc>, balance: bool, arrived: Instant) {
+    fn sample(&mut self, time: Timestamp, balance: bool, arrived: Instant) {
         self.venue.observe(time, arrived);
         if balance {
             // `None` orders before any time.
@@ -161,7 +161,7 @@ impl StreamClock {
             .venue()
             .earliest_at(now)
             .map_or(Duration::ZERO, |earliest| {
-                (target - earliest).to_std().unwrap_or(Duration::ZERO)
+                Duration::try_from(target - earliest).unwrap_or(Duration::ZERO)
             });
         if short.is_zero() {
             ReadStart::Now { floor: Some(last) }
@@ -178,7 +178,7 @@ impl StreamClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadStart {
     /// Now, with the latest balance time delivered, if any, to raise its stamp to.
-    Now { floor: Option<DateTime<Utc>> },
+    Now { floor: Option<Timestamp> },
     /// Not before this instant.
     At(Instant),
 }
@@ -194,8 +194,8 @@ pub(crate) enum ReadStart {
 pub(crate) fn restatement_time(
     clock: &StreamClock,
     sent: HostMoment,
-    floor: Option<DateTime<Utc>>,
-) -> DateTime<Utc> {
+    floor: Option<Timestamp>,
+) -> Timestamp {
     let time = balance_read_time(sent, &clock.venue());
     floor.map_or(time, |floor| time.max(floor))
 }
@@ -215,7 +215,7 @@ pub(crate) async fn restate<Read>(
     clock: &SharedStreamClock,
     restatement: &mut BalanceRestatement,
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
-    read: impl FnOnce(Option<DateTime<Utc>>) -> Read,
+    read: impl FnOnce(Option<Timestamp>) -> Read,
 ) where
     Read: Future<Output = Result<Vec<UnindexedAccountEvent>, UnindexedClientError>>,
 {
@@ -336,16 +336,15 @@ mod tests {
         error::ConnectivityError,
         margin_debt::{MarginDebtKind, MarginDebtUpdate},
     };
-    use chrono::TimeZone;
     use rust_decimal::Decimal;
     use rustrade_instrument::{asset::name::AssetNameExchange, exchange::ExchangeId};
     use rustrade_integration::collection::snapshot::Snapshot;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::new(1_700_000_000 + secs, 0).unwrap()
     }
 
-    fn balance_update(time: DateTime<Utc>) -> UnindexedAccountEvent {
+    fn balance_update(time: Timestamp) -> UnindexedAccountEvent {
         UnindexedAccountEvent::new(
             ExchangeId::BinanceMargin,
             AccountEventKind::BalanceStreamUpdate(Snapshot(AssetBalanceUpdate::new(
@@ -415,7 +414,7 @@ mod tests {
             panic!("a read 2 s after the balance must wait");
         };
         assert!(
-            start >= arrived + REST_BALANCE_LAG.to_std().unwrap(),
+            start >= arrived + Duration::try_from(REST_BALANCE_LAG).unwrap(),
             "{start:?}"
         );
         assert!(start <= arrived + Duration::from_secs(5) + Duration::from_millis(2));
@@ -615,7 +614,7 @@ mod tests {
     }
 
     /// What a fake restatement read returns: one balance, stamped at its floor.
-    fn restated_btc(floor: Option<DateTime<Utc>>) -> Vec<UnindexedAccountEvent> {
+    fn restated_btc(floor: Option<Timestamp>) -> Vec<UnindexedAccountEvent> {
         vec![balance_update(floor.unwrap_or(at(0)))]
     }
 
@@ -635,7 +634,10 @@ mod tests {
 
         restatement.open();
         StreamClock::observe(&clock, &balance_update(at(100)), Instant::now());
-        tokio::time::advance(REST_BALANCE_LAG.to_std().unwrap() + Duration::from_secs(1)).await;
+        tokio::time::advance(
+            Duration::try_from(REST_BALANCE_LAG).unwrap() + Duration::from_secs(1),
+        )
+        .await;
         restate("test", &clock, &mut restatement, &tx, |floor| async move {
             assert_eq!(floor, Some(at(100)));
             Ok(restated_btc(floor))

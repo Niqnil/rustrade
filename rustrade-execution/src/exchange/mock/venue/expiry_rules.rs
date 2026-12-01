@@ -15,9 +15,9 @@ use crate::{
     error::{ApiError, OpenRefusal, UnindexedApiError},
     expiry::{ExpiryAnchor, ExpiryAnchorError},
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rustrade_instrument::instrument::{
     kind::{InstrumentKind, option::OptionSettlement},
     name::InstrumentNameExchange,
@@ -33,9 +33,9 @@ struct Placement {
 
 /// One option a rule's anchor placed: the instant, and the option's name and expiry.
 struct Placed {
-    at: DateTime<Utc>,
+    at: Timestamp,
     name: InstrumentNameExchange,
-    expiry: DateTime<Utc>,
+    expiry: Timestamp,
 }
 
 impl SimulatedVenue {
@@ -238,7 +238,7 @@ impl SimulatedVenue {
     pub(super) fn check_expiry_day_cutoff(
         &self,
         instrument: &InstrumentNameExchange,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), UnindexedApiError> {
         match self.cutoffs.get(instrument) {
             Some(&cutoff) if now >= cutoff => {

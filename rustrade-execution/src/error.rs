@@ -15,8 +15,8 @@ use crate::{
     margin::MarginEffect,
     order::{TimeInForce, id::ClientOrderId},
 };
-use chrono::{DateTime, NaiveDate, Utc};
 use derive_more::{Constructor, Display};
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::{AssetIndex, name::AssetNameExchange},
@@ -493,7 +493,7 @@ pub enum OpenRefusal {
     )]
     ExpiryDayCutoff {
         /// The instant from which the venue refuses the option's opening orders.
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
     },
 }
 
@@ -520,20 +520,20 @@ pub enum ExerciseRefusal {
     #[error("the option expired at {expiry}")]
     Expired {
         /// The option's expiry.
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
     },
     /// The venue takes the instruction only on the option's expiry day, and this is not it: the
     /// day has yet to come, or it has passed.
     #[error("the venue takes the instruction only on the option's expiry day, {expiry_day}")]
     NotExpiryDay {
         /// The option's expiry day, as the venue dates it.
-        expiry_day: NaiveDate,
+        expiry_day: Date,
     },
     /// The venue's deadline for the instruction has passed.
     #[error("the venue's deadline for the instruction, {deadline}, has passed")]
     PastDeadline {
         /// The instant from which the venue refuses the instruction.
-        deadline: DateTime<Utc>,
+        deadline: Timestamp,
     },
     /// The venue refused the instruction for a reason none of the other variants names: its own
     /// message, with its error code where it gave one.

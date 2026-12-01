@@ -23,13 +23,12 @@ use crate::{
         state::{Cancelled, Expired, Filled, InactiveOrderState},
     },
 };
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
 use fnv::FnvHashMap;
 use ibapi::{
     client::blocking::Client,
     orders::{Executions, OrderData, OrderStatusKind, Orders},
 };
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -40,7 +39,7 @@ use tracing::{debug, warn};
 
 /// How far IB's clock, which stamps an order's completion to the second, and this host's may be
 /// apart, when a completion is compared with when this client began tracking the order.
-const COMPLETION_CLOCK_SLACK: chrono::Duration = chrono::Duration::seconds(5);
+const COMPLETION_CLOCK_SLACK: SignedDuration = SignedDuration::from_secs(5);
 
 /// How many earlier orders' completions [`EarlierCompletions`] remembers warning about.
 const EARLIER_COMPLETIONS_REMEMBERED: usize = 1_024;
@@ -55,7 +54,7 @@ const EARLIER_COMPLETIONS_REMEMBERED: usize = 1_024;
 ///
 /// Shared by every clone of the client, like the order id map.
 #[derive(Debug, Clone)]
-pub(super) struct EarlierCompletions(Arc<Mutex<LruCache<(ClientOrderId, DateTime<Utc>), ()>>>);
+pub(super) struct EarlierCompletions(Arc<Mutex<LruCache<(ClientOrderId, Timestamp), ()>>>);
 
 impl EarlierCompletions {
     pub(super) fn new() -> Self {
@@ -68,7 +67,7 @@ impl EarlierCompletions {
     }
 
     /// Note the completion at `completed_at` under `cid`, answering whether it is new.
-    fn first_meeting(&self, cid: &ClientOrderId, completed_at: DateTime<Utc>) -> bool {
+    fn first_meeting(&self, cid: &ClientOrderId, completed_at: Timestamp) -> bool {
         self.0.lock().put((cid.clone(), completed_at), ()).is_none()
     }
 }
@@ -82,9 +81,9 @@ const REJECTED_PREFIX: &str = "Rejected";
 pub(super) struct CompletedOrder {
     data: OrderData,
     /// When IB says it completed, or `None` when that does not parse.
-    time: Option<DateTime<Utc>>,
+    time: Option<Timestamp>,
     /// The gateway's zone, in which a time the order's listing gives without one is read.
-    session_zone: Option<Tz>,
+    session_zone: Option<TimeZone>,
 }
 
 /// The account's completed orders that may be this API client's, by the client order id their
@@ -109,7 +108,12 @@ impl CompletedOrders {
 
     /// Take in one item of the listing, as IB sends it. A completion time or good-till-date that
     /// names no zone is read in `session_zone`, the gateway's.
-    pub(super) fn push(&mut self, item: Orders, api_client_id: i32, session_zone: Option<Tz>) {
+    pub(super) fn push(
+        &mut self,
+        item: Orders,
+        api_client_id: i32,
+        session_zone: Option<&TimeZone>,
+    ) {
         let Orders::OrderData(data) = item else {
             return;
         };
@@ -120,7 +124,7 @@ impl CompletedOrders {
         let order = CompletedOrder {
             time: execution::parse_ib_timestamp(&data.order_state.completed_time, session_zone),
             data,
-            session_zone,
+            session_zone: session_zone.cloned(),
         };
         match self.0.get(order.data.order.order_ref.as_str()) {
             // Listed in completion order, so a later one with no time is taken as later.
@@ -272,8 +276,8 @@ pub(super) fn ended_order<E>(
     // A completion from before this client tracked the order under its id is an earlier
     // order's, whose id has since been reused: the order asked about has not ended as it says.
     if let (Some(tracked), Some(completed_at)) = (tracked, completed.time)
-        && let Ok(age) = chrono::Duration::from_std(tracked.registration.age)
-        && completed_at + COMPLETION_CLOCK_SLACK < Utc::now() - age
+        && let Ok(age) = SignedDuration::try_from(tracked.registration.age)
+        && completed_at + COMPLETION_CLOCK_SLACK < Timestamp::now() - age
     {
         // A warning, since IB's clock lagging this host's by more than the slack would hold a
         // genuinely ended order here at every check. Once per completion, since a client order
@@ -282,7 +286,7 @@ pub(super) fn ended_order<E>(
             warn!(
                 cid = %key.cid,
                 %completed_at,
-                tracked_for_secs = age.num_seconds(),
+                tracked_for_secs = age.as_secs(),
                 "Completed IBKR order predates the order now under its client order id; taking \
                  it as an earlier order's, as when a client order id is reused after its order \
                  ended. If it is this order's, IB's clock lags this host's. Not repeated for this \
@@ -300,7 +304,7 @@ pub(super) fn ended_order<E>(
     }
     let context = match tracked {
         Some(tracked) => tracked.context.clone(),
-        None => match order::order_shape_from_ib(&data.order, completed.session_zone) {
+        None => match order::order_shape_from_ib(&data.order, completed.session_zone.as_ref()) {
             Ok(shape) => {
                 // IB lists a filled order with a total quantity of zero.
                 let quantity = if data.order.total_quantity > 0.0 {
@@ -403,7 +407,7 @@ pub(super) struct EndedOrderReader<'a> {
     earlier: &'a EarlierCompletions,
     clock: &'a OrderClock,
     /// The gateway's zone, in which a completed order's time that names none is read.
-    session_zone: Option<Tz>,
+    session_zone: Option<TimeZone>,
     completed: OnceCell<CompletedOrders>,
     executed: OnceCell<ExecutedQuantities>,
 }
@@ -417,7 +421,7 @@ impl<'a> EndedOrderReader<'a> {
         pending_cancels: &'a PendingCancels,
         earlier: &'a EarlierCompletions,
         clock: &'a OrderClock,
-        session_zone: Option<Tz>,
+        session_zone: Option<TimeZone>,
     ) -> Self {
         Self {
             client,
@@ -452,7 +456,7 @@ impl<'a> EndedOrderReader<'a> {
                 let api_client_id = self.client.client_id();
                 let mut completed = CompletedOrders::default();
                 self.listings.completed_orders(self.client, |item| {
-                    completed.push(item, api_client_id, self.session_zone)
+                    completed.push(item, api_client_id, self.session_zone.as_ref())
                 })?;
                 self.completed.get_or_init(|| completed)
             }
@@ -533,6 +537,7 @@ mod tests {
     use crate::order::{OrderKind, TimeInForce, id::StrategyId};
     use ibapi::orders::{Execution, ExecutionData, OrderState as IbOrderState};
     use rust_decimal_macros::dec;
+    use rustrade_instrument::zone;
     use rustrade_instrument::{
         Side, exchange::ExchangeId, instrument::name::InstrumentNameExchange,
     };
@@ -724,7 +729,7 @@ mod tests {
         assert_eq!(filled.filled_quantity, dec!(4));
         assert_eq!(
             filled.time_exchange,
-            "2026-10-07T07:57:32Z".parse::<DateTime<Utc>>().unwrap()
+            "2026-10-07T07:57:32Z".parse::<Timestamp>().unwrap()
         );
     }
 
@@ -801,7 +806,6 @@ mod tests {
     /// in the session's zone, as its completion time is.
     #[test]
     fn an_untracked_orders_good_till_date_without_a_zone_is_read_in_the_sessions() {
-        use chrono::TimeZone as _;
         let Orders::OrderData(mut data) = completed(
             API_CLIENT,
             "a",
@@ -817,7 +821,7 @@ mod tests {
         orders.push(
             Orders::OrderData(data),
             API_CLIENT,
-            Some(chrono_tz::Asia::Singapore),
+            Some(&zone::get("Asia/Singapore").unwrap()),
         );
         let order = orders.0.into_values().next().unwrap();
 
@@ -835,7 +839,7 @@ mod tests {
         assert_eq!(
             found.time_in_force,
             TimeInForce::GoodTillDate {
-                expiry: Utc.with_ymd_and_hms(2026, 10, 9, 8, 0, 0).unwrap()
+                expiry: "2026-10-09T08:00:00Z".parse::<Timestamp>().unwrap()
             }
         );
     }
@@ -874,13 +878,13 @@ mod tests {
     /// so the tracked one has not ended; one from after it has.
     #[test]
     fn a_completion_older_than_the_tracked_order_is_an_earlier_orders() {
-        let at = |ago: chrono::Duration| {
-            let time = Utc::now() - ago;
+        let at = |ago: SignedDuration| {
+            let time = Timestamp::now() - ago;
             one(completed(
                 API_CLIENT,
                 "a",
                 OrderStatusKind::Cancelled,
-                &time.format("%Y%m%d %H:%M:%S UTC").to_string(),
+                &time.strftime("%Y%m%d %H:%M:%S UTC").to_string(),
                 "",
             ))
         };
@@ -893,7 +897,7 @@ mod tests {
         };
 
         let noted = EarlierCompletions::new();
-        let earlier = at(chrono::Duration::hours(2));
+        let earlier = at(SignedDuration::from_hours(2));
         assert!(matches!(
             ended_order(
                 &key("a"),
@@ -910,7 +914,7 @@ mod tests {
             !noted.first_meeting(&ClientOrderId::new("a"), earlier.time.unwrap()),
             "the earlier order's completion is noted, so it is not warned about again"
         );
-        let later = at(chrono::Duration::minutes(30));
+        let later = at(SignedDuration::from_mins(30));
         assert!(matches!(
             ended_order(
                 &key("a"),
@@ -931,7 +935,7 @@ mod tests {
     fn an_order_listed_without_a_completion_time_takes_the_clients_stamp() {
         let order = one(completed(API_CLIENT, "a", OrderStatusKind::Filled, "", ""));
         assert_eq!(order.time, None);
-        let given = Utc::now() + chrono::Duration::hours(1);
+        let given = Timestamp::now() + SignedDuration::from_hours(1);
 
         let found = ended(
             ended_order(
@@ -957,12 +961,12 @@ mod tests {
     #[test]
     fn an_earlier_orders_completion_is_new_only_at_its_first_meeting() {
         let noted = EarlierCompletions::new();
-        let at = Utc::now() - chrono::Duration::hours(2);
+        let at = Timestamp::now() - SignedDuration::from_hours(2);
         let a = ClientOrderId::new("a");
 
         assert!(noted.first_meeting(&a, at));
         assert!(!noted.first_meeting(&a, at));
-        assert!(noted.first_meeting(&a, at - chrono::Duration::seconds(1)));
+        assert!(noted.first_meeting(&a, at - SignedDuration::from_secs(1)));
         assert!(noted.first_meeting(&ClientOrderId::new("b"), at));
     }
 
@@ -970,7 +974,7 @@ mod tests {
     #[test]
     fn a_forgotten_earlier_completion_is_new_again() {
         let noted = EarlierCompletions::with_capacity(1);
-        let at = Utc::now();
+        let at = Timestamp::now();
         let (a, b) = (ClientOrderId::new("a"), ClientOrderId::new("b"));
 
         assert!(noted.first_meeting(&a, at));

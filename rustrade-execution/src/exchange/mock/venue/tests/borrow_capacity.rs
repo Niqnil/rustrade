@@ -45,7 +45,7 @@ fn owing_btc_config(btc_owed: &str, btc_interest: &str) -> MockExecutionConfig {
             AssetBalance::new(
                 base(),
                 Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d(btc_owed), d(btc_interest)),
-                Utc::now(),
+                Timestamp::now(),
             ),
             funded(quote(), d("100000")),
         ],

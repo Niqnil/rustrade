@@ -14,9 +14,9 @@ use crate::order::{
     Order,
     state::{ActiveOrderState, InactiveOrderState, OrderState, UnindexedOrderState},
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use derive_more::Constructor;
 use fnv::FnvHashMap;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange, exchange::ExchangeId, instrument::name::InstrumentNameExchange,
@@ -636,12 +636,14 @@ impl SpotMarginConfig {
     /// number of milliseconds, the unit it is serialised in.
     pub fn with_borrow_price_window(
         mut self,
-        window: TimeDelta,
+        window: SignedDuration,
     ) -> Result<Self, SpotMarginConfigError> {
-        let millis = window.num_milliseconds();
-        if window <= TimeDelta::zero() || TimeDelta::milliseconds(millis) != window {
+        let whole_millis = i64::try_from(window.as_millis())
+            .ok()
+            .filter(|millis| SignedDuration::from_millis(*millis) == window);
+        let Some(millis) = whole_millis.filter(|_| window > SignedDuration::ZERO) else {
             return Err(SpotMarginConfigError::BorrowPriceWindowInvalid(window));
-        }
+        };
         self.0.borrow_price_window_ms = Some(millis);
         Self::try_from(self.0)
     }
@@ -649,9 +651,10 @@ impl SpotMarginConfig {
     /// How far back the venue looks at each asset's price when it decides how much it lends, or
     /// `None` if it values each at its current price. See
     /// [`with_borrow_price_window`](Self::with_borrow_price_window).
-    pub fn borrow_price_window(&self) -> Option<TimeDelta> {
-        // Validated positive, so within what a `TimeDelta` holds.
-        self.0.borrow_price_window_ms.map(TimeDelta::milliseconds)
+    pub fn borrow_price_window(&self) -> Option<SignedDuration> {
+        self.0
+            .borrow_price_window_ms
+            .map(SignedDuration::from_millis)
     }
 
     /// This configuration, liquidating the account as `liquidation` says. Replaces any
@@ -734,9 +737,7 @@ impl TryFrom<SpotMarginRepr> for SpotMarginConfig {
             });
         }
         if let Some(millis) = repr.borrow_price_window_ms.filter(|millis| *millis <= 0) {
-            // Only `i64::MIN` milliseconds is beyond a `TimeDelta`, whose range is symmetric; it
-            // is reported as the most negative one there is.
-            let window = TimeDelta::try_milliseconds(millis).unwrap_or(TimeDelta::MIN);
+            let window = SignedDuration::from_millis(millis);
             return Err(SpotMarginConfigError::BorrowPriceWindowInvalid(window));
         }
         if let Some(liquidation) = &repr.liquidation {
@@ -821,7 +822,7 @@ pub enum SpotMarginConfigError {
     /// A borrow price window that is not a positive whole number of milliseconds, the unit it is
     /// serialised in.
     #[error("spot margin borrow price window {0} is not a positive whole number of milliseconds")]
-    BorrowPriceWindowInvalid(TimeDelta),
+    BorrowPriceWindowInvalid(SignedDuration),
     /// A liquidation level below one, at which an account would already owe more than it holds.
     #[error("spot margin liquidation level {0} is below 1")]
     LiquidationLevelBelowOne(Decimal),
@@ -1063,11 +1064,7 @@ impl From<SpotMarginLiquidation> for SpotMarginLiquidationRepr {
 pub trait MarginInterestModel: Debug + Send + Sync {
     /// The first boundary strictly after `after` at which this model charges a loan of `asset`,
     /// or `None` if it never does.
-    fn next_boundary(
-        &self,
-        asset: &AssetNameExchange,
-        after: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>>;
+    fn next_boundary(&self, asset: &AssetNameExchange, after: Timestamp) -> Option<Timestamp>;
 
     /// What a loan of `principal` of `asset` is charged when `due`, or `None` for nothing.
     fn charge(
@@ -1083,14 +1080,14 @@ pub trait MarginInterestModel: Debug + Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InterestDue {
     /// The loan was taken at this instant, and the principal is the amount just lent.
-    Borrow(DateTime<Utc>),
+    Borrow(Timestamp),
     /// A boundary the model named, and the principal is what the account owed when it fell.
-    Boundary(DateTime<Utc>),
+    Boundary(Timestamp),
 }
 
 impl InterestDue {
     /// The instant the charge is due.
-    pub fn time(self) -> DateTime<Utc> {
+    pub fn time(self) -> Timestamp {
         match self {
             Self::Borrow(time) | Self::Boundary(time) => time,
         }
@@ -1151,7 +1148,7 @@ pub enum InterestSchedule {
 /// [`DayCount::Act365`].
 #[derive(Debug, Clone)]
 pub struct PeriodicMarginInterest {
-    period: TimeDelta,
+    period: SignedDuration,
     day_count: DayCount,
     schedule: InterestSchedule,
     rates: FnvHashMap<AssetNameExchange, RateSeries>,
@@ -1168,9 +1165,9 @@ impl PeriodicMarginInterest {
     ///
     /// # Panics
     /// If `period` is not positive.
-    pub fn new(period: TimeDelta, day_count: DayCount) -> Self {
+    pub fn new(period: SignedDuration, day_count: DayCount) -> Self {
         assert!(
-            period > TimeDelta::zero(),
+            period > SignedDuration::ZERO,
             "PeriodicMarginInterest period must be positive, got {period}"
         );
         Self {
@@ -1219,11 +1216,7 @@ impl PeriodicMarginInterest {
 }
 
 impl MarginInterestModel for PeriodicMarginInterest {
-    fn next_boundary(
-        &self,
-        asset: &AssetNameExchange,
-        after: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
+    fn next_boundary(&self, asset: &AssetNameExchange, after: Timestamp) -> Option<Timestamp> {
         match self.schedule {
             InterestSchedule::AtBorrowOnly => None,
             InterestSchedule::AtBorrowAndEachBoundary if !self.rates.contains_key(asset) => None,
@@ -1270,10 +1263,9 @@ mod tests {
                 state::{Cancelled, Expired, Filled, Open, OpenInFlight},
             },
         };
-        use chrono::TimeZone;
         use rustrade_instrument::Side;
 
-        let time = Utc.with_ymd_and_hms(2026, 11, 2, 10, 5, 0).unwrap();
+        let time = "2026-11-02T10:05:00Z".parse::<Timestamp>().unwrap();
         let id = OrderId::new("7");
         let borrowed = MarginBorrow::new(AssetNameExchange::new("USDT"), dec!(6.23292076));
         let placement =
@@ -1738,25 +1730,27 @@ mod tests {
         assert_eq!(usdt_margin().borrow_price_window(), None);
 
         let config = usdt_margin()
-            .with_borrow_price_window(TimeDelta::hours(2))
+            .with_borrow_price_window(SignedDuration::from_hours(2))
             .unwrap()
-            .with_borrow_price_window(TimeDelta::milliseconds(1))
+            .with_borrow_price_window(SignedDuration::from_millis(1))
             .unwrap();
 
         assert_eq!(
             config.borrow_price_window(),
-            Some(TimeDelta::milliseconds(1))
+            Some(SignedDuration::from_millis(1))
         );
     }
 
     #[test]
     fn a_borrow_price_window_not_a_positive_whole_number_of_milliseconds_is_refused() {
         for window in [
-            TimeDelta::zero(),
-            TimeDelta::milliseconds(-1),
-            TimeDelta::microseconds(1),
-            TimeDelta::microseconds(1_500),
-            TimeDelta::MIN,
+            SignedDuration::ZERO,
+            SignedDuration::from_millis(-1),
+            SignedDuration::from_micros(1),
+            SignedDuration::from_micros(1_500),
+            SignedDuration::MIN,
+            // Whole milliseconds, but more than the `i64` milliseconds the window is stored in.
+            SignedDuration::MAX,
         ] {
             assert_eq!(
                 usdt_margin().with_borrow_price_window(window),
@@ -1766,7 +1760,7 @@ mod tests {
         }
         assert!(
             usdt_margin()
-                .with_borrow_price_window(TimeDelta::MAX)
+                .with_borrow_price_window(SignedDuration::from_millis(i64::MAX))
                 .is_ok()
         );
 
@@ -1776,10 +1770,9 @@ mod tests {
             )
         };
         for (millis, window) in [
-            ("0", TimeDelta::zero()),
-            ("-5", TimeDelta::milliseconds(-5)),
-            // One past the most negative `TimeDelta`, reported as that.
-            (&i64::MIN.to_string(), TimeDelta::MIN),
+            ("0", SignedDuration::ZERO),
+            ("-5", SignedDuration::from_millis(-5)),
+            (&i64::MIN.to_string(), SignedDuration::from_millis(i64::MIN)),
         ] {
             let refused = serde_json::from_str::<SpotMarginConfig>(&json(millis))
                 .unwrap_err()
@@ -1792,7 +1785,7 @@ mod tests {
     #[test]
     fn a_borrow_price_window_round_trips_as_whole_milliseconds_left_out_when_off() {
         let config = usdt_margin()
-            .with_borrow_price_window(TimeDelta::hours(1))
+            .with_borrow_price_window(SignedDuration::from_hours(1))
             .unwrap();
 
         let json = serde_json::to_string(&config).unwrap();
@@ -1919,13 +1912,13 @@ mod tests {
         AssetNameExchange::new("usdt")
     }
 
-    fn utc(text: &str) -> DateTime<Utc> {
+    fn utc(text: &str) -> Timestamp {
         text.parse().unwrap()
     }
 
     /// Hourly interest on BTC at `annual`, on the Act365 basis.
     fn hourly_btc(annual: Decimal) -> PeriodicMarginInterest {
-        PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
+        PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
             .with_rates(btc(), RateSeries::constant(annual))
     }
 
@@ -1964,7 +1957,7 @@ mod tests {
 
     #[test]
     fn a_charge_is_rounded_up_to_the_asset_s_own_unit() {
-        let model = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
+        let model = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
             .with_rates(usdt(), RateSeries::constant(dec!(0.0876)))
             .with_unit(usdt(), dec!(0.01));
         let at = InterestDue::Borrow(utc("2026-10-15T01:00:00Z"));
@@ -2005,9 +1998,9 @@ mod tests {
     #[test]
     fn an_asset_without_rates_or_before_its_rates_begin_is_charged_nothing() {
         let start = utc("2026-10-15T00:00:00Z");
-        let model = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
+        let model = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
             .with_rates(btc(), RateSeries::new(vec![(start, dec!(0.01))]).unwrap());
-        let before = InterestDue::Borrow(start - TimeDelta::seconds(1));
+        let before = InterestDue::Borrow(start - SignedDuration::from_secs(1));
 
         assert_eq!(model.next_boundary(&usdt(), start), None);
         assert_eq!(
@@ -2025,7 +2018,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "period must be positive")]
     fn a_period_that_is_not_positive_panics() {
-        let _ = PeriodicMarginInterest::new(TimeDelta::zero(), DayCount::Act365);
+        let _ = PeriodicMarginInterest::new(SignedDuration::ZERO, DayCount::Act365);
     }
 
     #[test]
@@ -2042,7 +2035,7 @@ mod tests {
             (utc("2026-10-02T00:00:00Z"), dec!(-0.01)),
         ])
         .unwrap();
-        let _ = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
+        let _ = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
             .with_rates(btc(), rates);
     }
 

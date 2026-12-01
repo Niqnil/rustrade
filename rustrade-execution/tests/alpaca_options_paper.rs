@@ -46,8 +46,8 @@
 // Test code: unwrap/expect panics are the correct failure mode for test assertions
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::{FutureExt, StreamExt};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil::Date, tz::Offset};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -115,19 +115,18 @@ async fn get_json(path: &str) -> Value {
 }
 
 /// The RFC 3339 time in `value[field]`, panicking if it is missing or malformed.
-fn json_time(value: &Value, field: &str) -> DateTime<Utc> {
+fn json_time(value: &Value, field: &str) -> Timestamp {
     let text = value[field]
         .as_str()
         .unwrap_or_else(|| panic!("{field} missing: {value}"));
-    DateTime::parse_from_rfc3339(text)
+    text.parse()
         .unwrap_or_else(|error| panic!("{field} {text}: {error}"))
-        .with_timezone(&Utc)
 }
 
 /// Panics unless the US market is open and stays open for ten more minutes, since an option order
 /// fills only then, and a position bought just before the close could not be sold until the next
 /// day. Returns Alpaca's own time, so that the fills are read back free of any local clock skew.
-async fn require_market_open() -> DateTime<Utc> {
+async fn require_market_open() -> Timestamp {
     let clock = get_json("/v2/clock").await;
     assert_eq!(
         clock["is_open"],
@@ -137,7 +136,7 @@ async fn require_market_open() -> DateTime<Utc> {
     );
     let now = json_time(&clock, "timestamp");
     assert!(
-        json_time(&clock, "next_close") - now >= TimeDelta::minutes(10),
+        json_time(&clock, "next_close") - now >= SignedDuration::from_mins(10),
         "the US market closes at {}: too soon to open and close a position before it",
         clock["next_close"]
     );
@@ -286,13 +285,13 @@ async fn option_contract() -> (InstrumentNameExchange, Option<Decimal>) {
     if let Ok(symbol) = std::env::var("ALPACA_TEST_OPTION") {
         return (symbol.as_str().into(), None);
     }
-    let today = Utc::now().date_naive();
-    spy_call(today + TimeDelta::days(1), today + TimeDelta::days(10)).await
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+    spy_call(today + 1.day(), today + 10.days()).await
 }
 
 /// A tradable SPY call with the nearest expiry from `from` to `to`, a last close between $0.50
 /// and $3.00, and the most open interest of those, with its last close.
-async fn spy_call(from: NaiveDate, to: NaiveDate) -> (InstrumentNameExchange, Option<Decimal>) {
+async fn spy_call(from: Date, to: Date) -> (InstrumentNameExchange, Option<Decimal>) {
     let listed = get_json(&format!(
         "/v2/options/contracts?underlying_symbols=SPY&status=active&type=call\
          &expiration_date_gte={from}&expiration_date_lte={to}&limit=10000"
@@ -337,7 +336,7 @@ async fn spy_call(from: NaiveDate, to: NaiveDate) -> (InstrumentNameExchange, Op
 }
 
 fn cid(prefix: &str) -> ClientOrderId {
-    ClientOrderId::new(format!("{prefix}-{}", Utc::now().timestamp_millis()))
+    ClientOrderId::new(format!("{prefix}-{}", Timestamp::now().as_millisecond()))
 }
 
 async fn open(
@@ -422,7 +421,7 @@ async fn await_fills(
     client: &AlpacaClient,
     instrument: &InstrumentNameExchange,
     id: &OrderId,
-    since: DateTime<Utc>,
+    since: Timestamp,
 ) -> (
     Vec<Trade<AssetNameExchange, InstrumentNameExchange>>,
     Instant,
@@ -433,7 +432,7 @@ async fn await_fills(
             // Alpaca stamps the fills by its own clock, so the end is generous to absorb skew.
             .fetch_trades(
                 since,
-                Utc::now() + TimeDelta::minutes(5),
+                Timestamp::now() + SignedDuration::from_mins(5),
                 std::slice::from_ref(instrument),
             )
             .await
@@ -508,7 +507,7 @@ struct FillLatency {
     placed: Duration,
     /// Alpaca's own time from accepting the order to filling it (`submitted_at` to `filled_at`),
     /// read from one clock.
-    venue: TimeDelta,
+    venue: SignedDuration,
     /// From sending the order to the return of the first `fetch_trades` call listing its fill. An
     /// upper bound: the fill may have been listed up to one poll interval and one request sooner.
     fetch_trades: Duration,
@@ -525,7 +524,7 @@ async fn place_and_time(
     order: &'static str,
     cid: ClientOrderId,
     request: RequestOpen,
-    since: DateTime<Utc>,
+    since: Timestamp,
 ) -> (
     Vec<Trade<AssetNameExchange, InstrumentNameExchange>>,
     FillLatency,
@@ -554,7 +553,7 @@ fn report_fill_latency(contract: &InstrumentNameExchange, readings: &[FillLatenc
         "### Alpaca option fill latency\n\n{contract}, {}\n\n\
          | Market `day` order | Order placed | Alpaca: submitted to filled | Fill listed by \
          `fetch_trades` | Fill on the account stream |\n|---|---:|---:|---:|---:|\n",
-        Utc::now().format("%Y-%m-%d %H:%M UTC")
+        Timestamp::now().strftime("%Y-%m-%d %H:%M UTC")
     );
     for reading in readings {
         writeln!(
@@ -562,7 +561,7 @@ fn report_fill_latency(contract: &InstrumentNameExchange, readings: &[FillLatenc
             "| {} | {} ms | {} ms | {} ms | {} ms |",
             reading.order,
             reading.placed.as_millis(),
-            reading.venue.num_milliseconds(),
+            reading.venue.as_millis(),
             reading.fetch_trades.as_millis(),
             reading.stream.as_millis(),
         )
@@ -593,7 +592,7 @@ async fn option_market_day_buy_to_open_then_sell_to_close() {
     let client = client();
     let (contract, _) = option_contract().await;
     require_no_position(&contract).await;
-    let since = now - TimeDelta::minutes(1);
+    let since = now - SignedDuration::from_mins(1);
     let mut stream = StampedAccountStream::open(&client, &contract).await;
 
     let latency = flattened_on_failure(&contract, async {
@@ -730,9 +729,9 @@ async fn option_day_limit_rests_then_cancels() {
 async fn option_lapse_instruction_on_a_long_expiring_today() {
     require_market_open().await;
     let client = client();
-    let today = Utc::now()
-        .with_timezone(&chrono_tz::America::New_York)
-        .date_naive();
+    let today = rustrade_instrument::zone::new_york()
+        .to_datetime(Timestamp::now())
+        .date();
     let (contract, _) = spy_call(today, today).await;
     require_no_position(&contract).await;
     let lapse = ExerciseInstruction::Lapse {

@@ -7,8 +7,8 @@ use crate::order::{
     id::ClientOrderId,
     state::{ActiveOrderState, Open},
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side, asset::name::AssetNameExchange, exchange::ExchangeId,
@@ -102,7 +102,7 @@ pub struct RestingOrder {
     /// [`TimeInForce::GoodTillDate`] order's deadline is its `expiry`, read off its time in force:
     /// see [`expires_at`](Self::expires_at).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline: Option<DateTime<Utc>>,
+    pub deadline: Option<Timestamp>,
     /// When the order joined its price's queue, where that is not its [`Open::time_exchange`].
     ///
     /// An amend that keeps the order's place still stamps [`Open::time_exchange`] with when the
@@ -113,7 +113,7 @@ pub struct RestingOrder {
     /// [`OpenOrders::from_entries`] rank a queued order by it as given, and ignore it for a held
     /// order or one with no price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kept_place_since: Option<DateTime<Utc>>,
+    pub kept_place_since: Option<Timestamp>,
 }
 
 impl RestingOrder {
@@ -129,21 +129,21 @@ impl RestingOrder {
 
     /// This order with `deadline` as its own: see [`deadline`](Self::deadline).
     #[must_use]
-    pub fn with_deadline(self, deadline: Option<DateTime<Utc>>) -> Self {
+    pub fn with_deadline(self, deadline: Option<Timestamp>) -> Self {
         Self { deadline, ..self }
     }
 
     /// When the order joined its price's queue, which ranks it behind the orders at its price that
     /// joined before it: [`kept_place_since`](Self::kept_place_since), else its
     /// [`Open::time_exchange`].
-    pub fn queued_at(&self) -> DateTime<Utc> {
+    pub fn queued_at(&self) -> Timestamp {
         self.kept_place_since
             .unwrap_or(self.order.state.time_exchange)
     }
 
     /// The instant the order retires at of its own accord, or `None` if it works until cancelled:
     /// its [`deadline`](Self::deadline), else a [`TimeInForce::GoodTillDate`]'s `expiry`.
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(&self) -> Option<Timestamp> {
         self.deadline.or(match self.order.time_in_force {
             TimeInForce::GoodTillDate { expiry } => Some(expiry),
             _ => None,
@@ -188,7 +188,7 @@ struct QueuePosition {
     price_rank: Decimal,
     /// When the order joined the queue ([`RestingOrder::queued_at`]). Earlier is matched first,
     /// at equal price.
-    queued_at: DateTime<Utc>,
+    queued_at: Timestamp,
     /// Insertion sequence, which breaks the tie between two orders accepted at the same instant.
     ///
     /// Without it two such orders compare equal and a `BTreeMap` keeps only one of them.
@@ -196,7 +196,7 @@ struct QueuePosition {
 }
 
 impl QueuePosition {
-    fn new(side: Side, price: Decimal, queued_at: DateTime<Utc>, seq: u64) -> Self {
+    fn new(side: Side, price: Decimal, queued_at: Timestamp, seq: u64) -> Self {
         Self {
             price_rank: match side {
                 Side::Buy => -price,
@@ -277,7 +277,7 @@ pub struct OpenOrders {
     /// one instant. No further tie-break is needed: a [`ClientOrderId`] is unique across open
     /// orders, since [`by_id`](Self::by_id) is keyed by it, so the pair is already total — and
     /// therefore a sweep's order is reproducible between runs.
-    expiries: BTreeSet<(DateTime<Utc>, ClientOrderId)>,
+    expiries: BTreeSet<(Timestamp, ClientOrderId)>,
     /// Orders held on each instrument, earliest arrival first — see the type's note on held
     /// orders. Values are keys into [`by_id`](Self::by_id).
     held: FnvHashMap<InstrumentNameExchange, Vec<ClientOrderId>>,
@@ -560,7 +560,7 @@ impl OpenOrders {
     /// Returned rather than iterated because the caller retires each one, which borrows `self`
     /// mutably. The walk stops at the first order still working, so it costs a single comparison
     /// when nothing is due, whatever the size of the book.
-    pub fn expired_as_of(&self, now: DateTime<Utc>) -> Vec<ClientOrderId> {
+    pub fn expired_as_of(&self, now: Timestamp) -> Vec<ClientOrderId> {
         self.expiries
             .iter()
             .take_while(|(expiry, _)| *expiry <= now)
@@ -578,7 +578,7 @@ impl OpenOrders {
     /// were given.
     pub fn resolve_deadlines<E>(
         &mut self,
-        mut deadline_for: impl FnMut(&OpenOrder) -> Result<Option<DateTime<Utc>>, E>,
+        mut deadline_for: impl FnMut(&OpenOrder) -> Result<Option<Timestamp>, E>,
     ) -> Result<(), E> {
         let mut unresolved = self
             .by_id
@@ -601,7 +601,7 @@ impl OpenOrders {
     }
 
     /// The earliest deadline of any open order, or `None` if none has one.
-    pub fn next_expiry(&self) -> Option<DateTime<Utc>> {
+    pub fn next_expiry(&self) -> Option<Timestamp> {
         self.expiries.first().map(|(expiry, _)| *expiry)
     }
 
@@ -868,8 +868,8 @@ mod tests {
     };
     use rust_decimal_macros::dec;
 
-    fn at(millis: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(millis).unwrap()
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_millisecond(millis).unwrap()
     }
 
     fn instrument() -> InstrumentNameExchange {

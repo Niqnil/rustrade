@@ -7,8 +7,8 @@
 //! [`Balance::margin`](crate::balance::Balance::margin), so debt stays current between REST
 //! account snapshots.
 use crate::balance::MarginDetails;
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::fmt::{Display, Formatter};
@@ -59,7 +59,7 @@ pub struct MarginDebtUpdate<AssetKey, InstrumentKey> {
     /// The venue's own name for the change, verbatim, such as Binance's `BORROW`.
     pub venue_kind: SmolStr,
     /// When the venue made the change.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 }
 
 /// What changed a [`MarginDebtUpdate`]'s debt, independent of venue.
@@ -95,7 +95,6 @@ impl Display for MarginDebtKind {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -109,7 +108,7 @@ mod tests {
             },
             MarginDebtKind::Interest,
             SmolStr::new("INTEREST"),
-            Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+            Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
         );
         let json = serde_json::to_string(&update).unwrap();
         assert_eq!(

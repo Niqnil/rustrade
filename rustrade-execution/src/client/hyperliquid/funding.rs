@@ -3,7 +3,7 @@
 //! See the [client docs](super#funding) for what is sent and how repeats are suppressed.
 
 use super::{
-    common::{millis_to_datetime, parse_decimal},
+    common::{millis_to_timestamp, parse_decimal},
     perp_dexes::PerpDexes,
 };
 use crate::{
@@ -33,7 +33,7 @@ pub(super) fn funding_cash_flow(
 ) -> Option<CashFlow<AssetNameExchange, InstrumentNameExchange>> {
     let (instrument, collateral) = dexes.perp(&funding.coin)?;
     let amount = parse_decimal(&funding.usdc, "funding.usdc")?;
-    let time_exchange = millis_to_datetime(funding.time)?;
+    let time_exchange = millis_to_timestamp(funding.time)?;
 
     Some(CashFlow::new(
         CashFlowKind::Funding {
@@ -97,8 +97,8 @@ pub(super) fn send_fundings(
 mod tests {
     use super::*;
     use crate::client::dedup::new_dedup_cache;
-    use chrono::{TimeZone, Utc};
     use ethers::types::H160;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
 
     fn funding(coin: &str, time: u64, usdc: &str, szi: &str, rate: &str) -> UserFunding {
@@ -125,7 +125,7 @@ mod tests {
             .map(|event| match event.kind {
                 AccountEventKind::CashFlow(flow) => (
                     flow.instrument.unwrap().to_string(),
-                    flow.time_exchange.timestamp_millis(),
+                    flow.time_exchange.as_millisecond(),
                 ),
                 other => panic!("expected CashFlow, got {other:?}"),
             })
@@ -159,7 +159,7 @@ mod tests {
                 AssetNameExchange::new("USDC"),
                 dec!(-3.625312),
                 Some(InstrumentNameExchange::new("ETH-USDC-PERP")),
-                Utc.timestamp_millis_opt(1_681_222_254_710).unwrap(),
+                Timestamp::from_millisecond(1_681_222_254_710).unwrap(),
                 None,
             )
         );

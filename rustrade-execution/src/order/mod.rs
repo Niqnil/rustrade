@@ -3,9 +3,9 @@ use crate::order::{
     request::{OrderRequestCancel, OrderRequestOpen, RequestCancel, RequestOpen},
     state::UnindexedOrderState,
 };
-use chrono::{DateTime, Utc};
 use derive_more::{Constructor, Display};
 use id::ClientOrderId;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -453,7 +453,7 @@ pub enum TimeInForce {
     /// Good until a specific date/time. Order expires if not filled by the specified time.
     #[display("GoodTillDate({expiry})")]
     GoodTillDate {
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
     },
     /// Execute at market open (OPG). Valid for various order types.
     AtOpen,
@@ -525,7 +525,7 @@ where
     /// The order an open request describes, [`OpenInFlight`] since `time_sent`.
     pub fn open_in_flight(
         request: &OrderRequestOpen<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) -> Self {
         let OrderRequestOpen {
             key,
@@ -616,7 +616,7 @@ mod tests {
             ),
             (
                 TimeInForce::GoodTillDate {
-                    expiry: DateTime::<Utc>::MIN_UTC,
+                    expiry: Timestamp::MIN,
                 },
                 TimeInForceKind::GoodTillDate,
             ),
@@ -787,7 +787,7 @@ mod tests {
 
         let open = Open::new(
             id::VenueOrderId::Assigned(OrderId::new("venue-1")),
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
             dec!(0),
         );
         let order = |state| Order {
@@ -808,7 +808,7 @@ mod tests {
         let amending = order(ActiveOrderState::AmendInFlight(AmendInFlight::new(
             open.clone(),
             AmendPatch::default().with_price(dec!(101)),
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         )));
         assert_eq!(
             amending.to_request_cancel().map(|cancel| cancel.state.id),
@@ -817,7 +817,7 @@ mod tests {
 
         let cancelling = order(ActiveOrderState::CancelInFlight(CancelInFlight::new(
             Some(open),
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         )));
         assert_eq!(cancelling.to_request_cancel(), None);
     }

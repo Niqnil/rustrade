@@ -6,8 +6,8 @@
 //! The library delivers the notice; what to do about it (stop opening positions, reduce exposure,
 //! alert someone) stays the consumer's.
 
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -43,7 +43,7 @@ pub struct AccountNotice<InstrumentKey> {
     /// could not attribute; each producer says which it sends.
     pub instrument: Option<InstrumentKey>,
     /// When the venue sent the notice.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// The venue's margin level when it sent the notice, when it reports one.
     ///
     /// It is the venue's own figure under the venue's own definition, so it is not comparable
@@ -121,7 +121,7 @@ mod tests {
         let notice = AccountNotice::new(
             NoticeKind::LiquidationWarning,
             Some(SmolStr::new("BTCUSDT")),
-            DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+            Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
             Some(Decimal::new(115, 2)),
             SmolStr::new("PRE_LIQUIDATION"),
         );

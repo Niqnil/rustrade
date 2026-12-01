@@ -222,7 +222,7 @@ pub(crate) fn dedup_key_from_event(event: &UnindexedAccountEvent) -> Option<Dedu
                 .unwrap_or_default(),
             id: notice.status.clone(),
             kind: DedupEventKind::Notice {
-                time_exchange_ms: notice.time_exchange.timestamp_millis(),
+                time_exchange_ms: notice.time_exchange.as_millisecond(),
             },
         }),
         AccountEventKind::MarginDebt(update) => Some(DedupKey {
@@ -233,7 +233,7 @@ pub(crate) fn dedup_key_from_event(event: &UnindexedAccountEvent) -> Option<Dedu
                 .unwrap_or_default(),
             id: update.asset.name().clone(),
             kind: DedupEventKind::MarginDebt {
-                time_exchange_ms: update.time_exchange.timestamp_millis(),
+                time_exchange_ms: update.time_exchange.as_millisecond(),
                 kind: update.kind,
                 borrowed: update.debt.borrowed,
                 interest: update.debt.interest,
@@ -327,7 +327,7 @@ mod tests {
         order::id::{OrderId, StrategyId},
         trade::{AssetFees, Trade, TradeId},
     };
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rustrade_instrument::{
         Side, asset::name::AssetNameExchange, exchange::ExchangeId,
@@ -342,7 +342,7 @@ mod tests {
                 OrderId::new("o"),
                 InstrumentNameExchange::new(instrument),
                 StrategyId::unknown(),
-                DateTime::UNIX_EPOCH,
+                Timestamp::UNIX_EPOCH,
                 Side::Buy,
                 Decimal::ONE,
                 Decimal::ONE,
@@ -379,7 +379,7 @@ mod tests {
             kind: AccountEventKind::Notice(crate::notice::AccountNotice::new(
                 crate::notice::NoticeKind::Other,
                 None,
-                DateTime::UNIX_EPOCH,
+                Timestamp::UNIX_EPOCH,
                 None,
                 "STATUS".into(),
             )),
@@ -423,7 +423,7 @@ mod tests {
             kind: AccountEventKind::Notice(crate::notice::AccountNotice::new(
                 crate::notice::NoticeKind::Other,
                 None,
-                DateTime::UNIX_EPOCH,
+                Timestamp::UNIX_EPOCH,
                 None,
                 "STATUS".into(),
             )),
@@ -453,7 +453,7 @@ mod tests {
                     MarginDetails::new(Decimal::new(borrowed, 8), Decimal::new(interest, 8)),
                     kind,
                     "VENUE".into(),
-                    DateTime::UNIX_EPOCH,
+                    Timestamp::UNIX_EPOCH,
                 )),
             })
         };

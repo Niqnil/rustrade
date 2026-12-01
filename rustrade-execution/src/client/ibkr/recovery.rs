@@ -60,7 +60,6 @@ use crate::{
     order::id::ClientOrderId,
     trade::{Trade, TradeAmendment, TradeAmendmentKind, TradeId, TradeOrigin},
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashSet;
 use ibapi::{
     TRANSPORT_RECONNECT_CODE,
@@ -68,6 +67,7 @@ use ibapi::{
     orders::{ExecutionData, ExecutionFilter, Executions},
     subscriptions::SubscriptionItem,
 };
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rustrade_instrument::{
@@ -109,7 +109,7 @@ pub(super) const CLIENT_SHUT_DOWN: &str = "IBKR client shut down: ibapi gave up 
 /// execution timestamps have whole-second resolution and come from IB's clock, not this host's.
 /// The margin covers all of that. Executions it reaches that the stream already delivered are
 /// dropped by the [`EventSink`].
-const RECOVERY_LOOKBACK: chrono::Duration = chrono::Duration::seconds(30);
+const RECOVERY_LOOKBACK: SignedDuration = SignedDuration::from_secs(30);
 
 /// Upper bound on reading one recovery's executions from TWS. Read in slices of [`POLL_INTERVAL`],
 /// so a consumer that goes meanwhile is noticed within one.
@@ -217,7 +217,7 @@ impl GapTracker {
         &self,
         connected: bool,
         venue: impl FnOnce() -> VenueClock,
-    ) -> Option<DateTime<Utc>> {
+    ) -> Option<Timestamp> {
         if !(self.recovery_due && connected) {
             return None;
         }
@@ -225,15 +225,15 @@ impl GapTracker {
             venue()
                 .span_start(start)
                 .unwrap_or(start.time)
-                .checked_sub_signed(RECOVERY_LOOKBACK)
-                .unwrap_or(DateTime::<Utc>::MIN_UTC)
+                .checked_sub(RECOVERY_LOOKBACK)
+                .unwrap_or(Timestamp::MIN)
         })
     }
 
     /// Where the gap open at `now` ends: the later of this host's and IB's time at `now`, as
     /// `venue` estimates it, or the gap's start counted on to `now` on tokio's clock
     /// ([`VenueClock::span_end`]). `None` without a gap open.
-    pub(super) fn gap_end(&self, venue: &VenueClock, now: HostMoment) -> Option<DateTime<Utc>> {
+    pub(super) fn gap_end(&self, venue: &VenueClock, now: HostMoment) -> Option<Timestamp> {
         self.gap_start.map(|start| venue.span_end(start, now))
     }
 
@@ -317,7 +317,7 @@ impl EventSink {
     /// Record `time`, which IB stamped on an execution the stream received just now, in the
     /// stream's clock. Only a time IB stamped: one this host filled in would read as an IB clock
     /// as far off as this host's.
-    pub(super) fn observe_stamp(&self, time: DateTime<Utc>) {
+    pub(super) fn observe_stamp(&self, time: Timestamp) {
         self.venue.lock().observe(time, tokio::time::Instant::now());
     }
 
@@ -490,11 +490,11 @@ impl RecoveryError {
 /// Keeps executions from `floor` on, that `scope` reports, in contracts this client registered,
 /// and pairs each with its commission report as the stream worker does.
 pub(super) struct RecoveredFills<'a> {
-    floor: DateTime<Utc>,
+    floor: Timestamp,
     scope: ExecutionScope,
     contracts: &'a ContractRegistry,
     /// The gateway's zone, for an execution time that names none.
-    session_zone: Option<chrono_tz::Tz>,
+    session_zone: Option<TimeZone>,
     awaiting_commission: ExecutionBuffer,
     trades: Vec<Trade<AssetNameExchange, InstrumentNameExchange>>,
     /// Executions kept although their timestamp did not parse.
@@ -503,10 +503,10 @@ pub(super) struct RecoveredFills<'a> {
 
 impl<'a> RecoveredFills<'a> {
     pub(super) fn new(
-        floor: DateTime<Utc>,
+        floor: Timestamp,
         scope: ExecutionScope,
         contracts: &'a ContractRegistry,
-        session_zone: Option<chrono_tz::Tz>,
+        session_zone: Option<TimeZone>,
     ) -> Self {
         Self {
             floor,
@@ -528,7 +528,7 @@ impl<'a> RecoveredFills<'a> {
                 // dedup cache.
                 let time = super::execution::parse_ib_timestamp(
                     &execution.execution.time,
-                    self.session_zone,
+                    self.session_zone.as_ref(),
                 );
                 match time {
                     Some(time) if time < self.floor => return,
@@ -593,14 +593,14 @@ impl<'a> RecoveredFills<'a> {
 /// to report, if any. The read succeeded, so the fills it lists are sent either way, but those
 /// before the start of IB's retention may be missing from it.
 fn retention_gap(
-    floor: DateTime<Utc>,
-    now: DateTime<Utc>,
+    floor: Timestamp,
+    now: Timestamp,
 ) -> Option<FillRecoveryGap<InstrumentNameExchange>> {
     let held_since = executions_held_since(floor, now)?;
     Some(FillRecoveryGap::new(
         FillRecoveryScope::AllInstruments,
         floor,
-        (held_since - chrono::Duration::milliseconds(1)).max(floor),
+        (held_since - SignedDuration::from_millis(1)).max(floor),
         1,
         FillRecoveryFailure::VenueRetention { held_since },
     ))
@@ -608,7 +608,7 @@ fn retention_gap(
 
 /// Send the gap [`retention_gap`] finds, if any. Returns `false` once the stream has ended or the
 /// consumer has gone.
-fn report_retention_gap(sink: &EventSink, floor: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+fn report_retention_gap(sink: &EventSink, floor: Timestamp, now: Timestamp) -> bool {
     retention_gap(floor, now).is_none_or(|gap| {
         warn!(
             since = %gap.start,
@@ -724,7 +724,7 @@ pub(super) struct RecoveryWatcher {
     /// reports are stamped.
     pub(super) clock: OrderClock,
     /// The gateway's zone, in which an order's time that names none is read.
-    pub(super) session_zone: Option<chrono_tz::Tz>,
+    pub(super) session_zone: Option<TimeZone>,
     pub(super) sink: EventSink,
     /// The runtime the order check, which is shared with the other venues, runs its timers on.
     pub(super) runtime: tokio::runtime::Handle,
@@ -794,12 +794,17 @@ impl RecoveryWatcher {
     }
 
     /// Recover the gap from `floor` on.
-    fn recover(&self, tracker: &mut GapTracker, floor: DateTime<Utc>) -> Recovery {
+    fn recover(&self, tracker: &mut GapTracker, floor: Timestamp) -> Recovery {
         // Taken before the read: IB's retention applied when it was requested.
-        let requested_at = Utc::now();
+        let requested_at = Timestamp::now();
         match recover_fills(
             &*self.client,
-            RecoveredFills::new(floor, self.scope, &self.contracts, self.session_zone),
+            RecoveredFills::new(
+                floor,
+                self.scope,
+                &self.contracts,
+                self.session_zone.clone(),
+            ),
             &self.pending,
             &self.sink,
             RECOVERY_TIMEOUT,
@@ -874,7 +879,7 @@ impl RecoveryWatcher {
             &self.pending_cancels,
             &self.earlier_completions,
             &self.clock,
-            self.session_zone,
+            self.session_zone.clone(),
         );
         let list_open = |_instruments: Vec<_>| std::future::ready(self.listed_cids());
         let lookup = |key, _| {
@@ -934,9 +939,10 @@ mod tests {
     };
     use rust_decimal::Decimal;
     use rustrade_instrument::Side;
+    use rustrade_instrument::zone;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     /// The moment this host's clock read `s`, with tokio's clock as far on from a fixed instant as
@@ -946,7 +952,7 @@ mod tests {
             std::sync::LazyLock::new(tokio::time::Instant::now);
         let time = at(s);
         let since = time - at("2026-09-29T00:00:00Z");
-        HostMoment::new(time, *BASE + since.to_std().unwrap())
+        HostMoment::new(time, *BASE + std::time::Duration::try_from(since).unwrap())
     }
 
     #[test]
@@ -1148,10 +1154,10 @@ mod tests {
     fn retention_gap_starts_at_the_floor_and_ends_before_the_cover() {
         let now = at("2026-10-24T12:00:00Z");
         let held_since = now - EXECUTIONS_COVER;
-        let floor = held_since - chrono::Duration::hours(3);
+        let floor = held_since - SignedDuration::from_hours(3);
         let gap = retention_gap(floor, now).unwrap();
         assert_eq!(gap.start, floor);
-        assert_eq!(gap.end, held_since - chrono::Duration::milliseconds(1));
+        assert_eq!(gap.end, held_since - SignedDuration::from_millis(1));
         assert_eq!(gap.attempts, 1);
         assert_eq!(gap.scope, FillRecoveryScope::AllInstruments);
         assert!(matches!(
@@ -1165,8 +1171,8 @@ mod tests {
         let now = at("2026-10-24T12:00:00Z");
         let held_since = now - EXECUTIONS_COVER;
         assert!(retention_gap(held_since, now).is_none());
-        assert!(retention_gap(held_since + chrono::Duration::seconds(1), now).is_none());
-        assert!(retention_gap(held_since - chrono::Duration::seconds(1), now).is_some());
+        assert!(retention_gap(held_since + SignedDuration::from_secs(1), now).is_none());
+        assert!(retention_gap(held_since - SignedDuration::from_secs(1), now).is_some());
     }
 
     /// The gap ends the moment before `held_since`, and never before it starts.
@@ -1175,13 +1181,13 @@ mod tests {
         let now = at("2026-10-24T12:00:00Z");
         let held_since = now - EXECUTIONS_COVER;
 
-        let early = held_since - chrono::Duration::hours(3);
+        let early = held_since - SignedDuration::from_hours(3);
         let gap = retention_gap(early, now).unwrap();
         assert_eq!(gap.start, early);
-        assert_eq!(gap.end, held_since - chrono::Duration::milliseconds(1));
+        assert_eq!(gap.end, held_since - SignedDuration::from_millis(1));
 
         // Less than the 1 ms the end backs off by: the end stays at the start.
-        let just_before = held_since - chrono::Duration::nanoseconds(1);
+        let just_before = held_since - SignedDuration::from_nanos(1);
         let gap = retention_gap(just_before, now).unwrap();
         assert_eq!((gap.start, gap.end), (just_before, just_before));
     }
@@ -1189,7 +1195,7 @@ mod tests {
     #[test]
     fn retention_gap_is_sent_and_reports_a_closed_stream() {
         let now = at("2026-10-24T12:00:00Z");
-        let old = now - EXECUTIONS_COVER - chrono::Duration::hours(1);
+        let old = now - EXECUTIONS_COVER - SignedDuration::from_hours(1);
         let (sink, mut rx) = sink();
         assert!(report_retention_gap(&sink, now, now));
         assert!(drain(&mut rx).is_empty());
@@ -1341,7 +1347,7 @@ mod tests {
         let open = || {
             OrderState::active(Open::new(
                 crate::order::id::VenueOrderId::Assigned(OrderId::new("7")),
-                Utc::now(),
+                Timestamp::now(),
                 Decimal::ZERO,
             ))
         };
@@ -1350,7 +1356,7 @@ mod tests {
         assert!(known.lock().contains(&ClientOrderId::new("a")));
         assert!(sink.send(snapshot(
             "a",
-            OrderState::inactive(Cancelled::new(OrderId::new("7"), Utc::now(), None))
+            OrderState::inactive(Cancelled::new(OrderId::new("7"), Timestamp::now(), None))
         )));
         assert!(!known.lock().contains(&ClientOrderId::new("a")));
 
@@ -1429,7 +1435,7 @@ mod tests {
     /// report the client stamped before it, even with the wall clock stepped back.
     #[test]
     fn a_correction_is_stamped_by_the_order_clock() {
-        let later = Utc::now() + chrono::TimeDelta::hours(1);
+        let later = Timestamp::now() + SignedDuration::from_hours(1);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink = EventSink::new(
             tx,
@@ -1871,7 +1877,9 @@ mod tests {
         Ok(SubscriptionItem::Data(item))
     }
 
-    const SINGAPORE: Option<chrono_tz::Tz> = Some(chrono_tz::Asia::Singapore);
+    fn singapore() -> Option<TimeZone> {
+        Some(zone::get("Asia/Singapore").unwrap())
+    }
 
     fn recover(
         script: &Script,
@@ -1879,11 +1887,11 @@ mod tests {
         timeout: Duration,
     ) -> Result<Vec<String>, RecoveryError> {
         let contracts = registered();
-        let fills = RecoveredFills::new(at("2026-09-29T14:00:00Z"), OWN, &contracts, SINGAPORE);
+        let fills = RecoveredFills::new(at("2026-09-29T14:00:00Z"), OWN, &contracts, singapore());
         let trades = recover_fills(script, fills, &ExecutionBuffer::new(), sink, timeout)?;
         Ok(trades
             .into_iter()
-            .map(|trade| format!("{} at {}", trade.id.0, trade.time_exchange.to_rfc3339()))
+            .map(|trade| format!("{} at {}", trade.id.0, trade.time_exchange))
             .collect())
     }
 
@@ -1910,7 +1918,7 @@ mod tests {
         );
 
         let recovered = recover(&script, &sink, RECOVERY_TIMEOUT).unwrap();
-        assert_eq!(recovered, ["gap at 2026-09-29T14:00:00+00:00"]);
+        assert_eq!(recovered, ["gap at 2026-09-29T14:00:00Z"]);
     }
 
     #[test]

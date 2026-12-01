@@ -12,8 +12,8 @@ use crate::{
     order::id::StrategyId,
     trade::{TimeSource, Trade, TradeOrigin},
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -37,7 +37,7 @@ impl SimulatedVenue {
     /// are not added to it.
     pub(super) fn sell_out(
         &mut self,
-        at: DateTime<Utc>,
+        at: Timestamp,
         instruments: &[InstrumentNameExchange],
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
@@ -143,7 +143,7 @@ impl SimulatedVenue {
         terms: &InstrumentTerms,
         quantity: Decimal,
         config: ExpirySellOut,
-        at: DateTime<Utc>,
+        at: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> Decimal {
         let not_sold = |reason: &str| {

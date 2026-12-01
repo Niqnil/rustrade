@@ -39,7 +39,7 @@ use binance_sdk::{
         rest_api::{GetForceLiquidationRecordParams, GetInterestHistoryParams},
     },
 };
-use chrono::{TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_execution::{
     cash_flow::CashFlowKind,
     client::{
@@ -69,10 +69,10 @@ async fn margin_interest_and_forced_liquidations_read_back() {
         .try_init();
     let (api_key, secret_key) = credentials();
     let client = BinanceMargin::new(BinanceMarginConfig::cross_margin(api_key, secret_key));
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let read = client
-        .fetch_margin_interest(now - TimeDelta::days(90), now)
+        .fetch_margin_interest(now - SignedDuration::from_hours(2160), now)
         .await
         .expect("fetch_margin_interest");
     assert!(
@@ -99,7 +99,7 @@ async fn margin_interest_and_forced_liquidations_read_back() {
     );
 
     let liquidations = client
-        .fetch_forced_liquidations(now - TimeDelta::days(90), now)
+        .fetch_forced_liquidations(now - SignedDuration::from_hours(2160), now)
         .await
         .expect("fetch_forced_liquidations");
     println!(
@@ -120,19 +120,19 @@ async fn margin_history_endpoints_answer_what_the_docs_do_not() {
             .build()
             .unwrap(),
     );
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Interest: which `asset` and `rawAsset` each `type` of record names, over the 90 days served,
     // in windows of 29 days. Field names and counts only.
     let mut kinds = BTreeMap::<(String, String, String), usize>::new();
     let mut end = now;
     for _ in 0..3 {
-        let start =
-            (end - TimeDelta::days(29)).max(now - TimeDelta::days(90) + TimeDelta::hours(1));
+        let start = (end - SignedDuration::from_hours(696))
+            .max(now - SignedDuration::from_hours(2160) + SignedDuration::from_hours(1));
         for current in 1..=50 {
             let params = GetInterestHistoryParams::builder()
-                .start_time(start.timestamp_millis())
-                .end_time(end.timestamp_millis())
+                .start_time(start.as_millisecond())
+                .end_time(end.as_millisecond())
                 .current(current)
                 .size(100)
                 .build()
@@ -163,8 +163,8 @@ async fn margin_history_endpoints_answer_what_the_docs_do_not() {
 
     // Forced liquidations, cross: does a query naming no pair return records marked isolated?
     let params = GetForceLiquidationRecordParams::builder()
-        .start_time((now - TimeDelta::days(90)).timestamp_millis())
-        .end_time(now.timestamp_millis())
+        .start_time((now - SignedDuration::from_hours(2160)).as_millisecond())
+        .end_time(now.as_millisecond())
         .size(100)
         .build()
         .unwrap();
@@ -186,8 +186,8 @@ async fn margin_history_endpoints_answer_what_the_docs_do_not() {
 
     // Forced liquidations: is a span of two years refused?
     let params = GetForceLiquidationRecordParams::builder()
-        .start_time((now - TimeDelta::days(730)).timestamp_millis())
-        .end_time(now.timestamp_millis())
+        .start_time((now - SignedDuration::from_hours(17520)).as_millisecond())
+        .end_time(now.as_millisecond())
         .size(100)
         .build()
         .unwrap();
@@ -207,13 +207,13 @@ async fn margin_history_endpoints_answer_what_the_docs_do_not() {
 async fn margin_trades_read_to_an_end_past_the_venues_clock() {
     let (api_key, secret_key) = credentials();
     let client = BinanceMargin::new(BinanceMarginConfig::cross_margin(api_key, secret_key));
-    let now = Utc::now();
+    let now = Timestamp::now();
     let symbol = std::env::var("BINANCE_MARGIN_TRADES_SYMBOL").unwrap_or_else(|_| "BTCUSDT".into());
 
     let read = client
         .fetch_trades(
-            now - TimeDelta::hours(1),
-            now + TimeDelta::hours(1),
+            now - SignedDuration::from_hours(1),
+            now + SignedDuration::from_hours(1),
             &[InstrumentNameExchange::new(symbol.as_str())],
         )
         .await

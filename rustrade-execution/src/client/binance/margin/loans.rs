@@ -112,25 +112,19 @@ mod tests {
     use crate::cash_flow::CashFlowLoan;
     use crate::margin::MarginBorrow;
     use crate::order::id::{ClientOrderId, OrderId};
-    use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal_macros::dec;
     use smol_str::format_smolstr;
 
-    fn at(minute: i64) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap() + TimeDelta::minutes(minute)
+    fn at(minute: i64) -> Timestamp {
+        "2026-11-02T10:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_mins(minute)
     }
 
     fn hour_from(minute: i64) -> CashFlowPeriod {
         CashFlowPeriod::new(at(minute), at(minute + 60)).unwrap()
     }
 
-    fn loan(
-        order: u32,
-        pair: &str,
-        asset: &str,
-        amount: Decimal,
-        time: DateTime<Utc>,
-    ) -> OrderLoan {
+    fn loan(order: u32, pair: &str, asset: &str, amount: Decimal, time: Timestamp) -> OrderLoan {
         OrderLoan::new(
             InstrumentNameExchange::new(pair),
             MarginBorrow::new(AssetNameExchange::new(asset), amount),

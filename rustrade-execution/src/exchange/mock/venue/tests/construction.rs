@@ -361,8 +361,8 @@ fn a_session_close_override_no_instrument_matches_is_logged() {
 fn new_york_close() -> crate::client::mock::SessionCalendarConfig {
     crate::client::mock::SessionCalendarConfig::Daily(
         rustrade_instrument::calendar::DailyClose::new(
-            chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            chrono_tz::America::New_York,
+            Time::new(16, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york(),
         ),
     )
 }

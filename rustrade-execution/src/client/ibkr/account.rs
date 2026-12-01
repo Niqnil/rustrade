@@ -3,9 +3,9 @@ use crate::{
     error::UnindexedClientError,
     position::{Position, PositionReport},
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
 use ibapi::{accounts::AccountSummaryTags, contracts::SecurityType};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange,
@@ -96,7 +96,7 @@ impl BalanceAggregator {
 
     /// Convert aggregated data to rustrade AssetBalance list, ordered by currency, each stamped
     /// `time`.
-    pub fn to_balances(&self, time: DateTime<Utc>) -> Vec<AssetBalance<AssetNameExchange>> {
+    pub fn to_balances(&self, time: Timestamp) -> Vec<AssetBalance<AssetNameExchange>> {
         let mut balances = BTreeMap::<&str, Balance>::new();
         // Currencies whose `free` is left uncapped though their account reported `AvailableFunds`.
         let mut unconverted = BTreeSet::<&str>::new();
@@ -219,7 +219,7 @@ impl PositionAggregator {
     /// As [`Self::into_positions`].
     pub(crate) fn into_reports<'a>(
         self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         requested: impl IntoIterator<Item = &'a InstrumentNameExchange>,
     ) -> Result<Vec<(InstrumentNameExchange, PositionReport)>, UnindexedClientError> {
         let listed_all = self.listed_all;
@@ -261,7 +261,7 @@ impl PositionAggregator {
     /// [`UnindexedClientError::Internal`] if a quantity does not convert to a [`Decimal`].
     pub(crate) fn into_positions(
         self,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<(InstrumentNameExchange, Option<Position>)>, UnindexedClientError> {
         let mut positions: Vec<(InstrumentNameExchange, Option<Position>)> = Vec::new();
         let mut by_instrument = FnvHashMap::default();
@@ -301,7 +301,7 @@ impl PositionAggregator {
 /// - `time_exchange`: `now`, since IB does not timestamp positions.
 fn convert_position(
     report: &ibapi::accounts::Position,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Position>, UnindexedClientError> {
     let quantity = Decimal::try_from(report.position).map_err(|e| {
         UnindexedClientError::Internal(format!(
@@ -447,7 +447,7 @@ mod tests {
             ],
         );
 
-        let balances = agg.to_balances(Utc::now());
+        let balances = agg.to_balances(Timestamp::now());
         let currencies = balances
             .iter()
             .map(|b| b.asset.as_ref())
@@ -473,7 +473,7 @@ mod tests {
             &[("SGD", "5000", "0", "1"), ("USD", "4000", "-2.5", "1.28")],
         );
 
-        let balances = agg.to_balances(Utc::now());
+        let balances = agg.to_balances(Timestamp::now());
         assert_eq!(balance_of(&balances, "SGD").free, dec!(1280));
         let usd = balance_of(&balances, "USD");
         assert_eq!(usd.free, dec!(1000), "1280 SGD at 1.28 SGD per USD");
@@ -498,7 +498,7 @@ mod tests {
             &[("USD", "500", "0.5", "1"), ("BASE", "500", "0.5", "1")],
         );
 
-        let balances = agg.to_balances(Utc::now());
+        let balances = agg.to_balances(Timestamp::now());
         assert_eq!(balances.len(), 2, "{balances:?}");
         let sgd = balance_of(&balances, "SGD");
         assert_eq!((sgd.total, sgd.free), (dec!(5000), dec!(1280)));
@@ -517,7 +517,7 @@ mod tests {
         agg.process(&account_summary("DU2", "AccruedCash", "-1", "EUR"));
         agg.process(&account_summary("DU1", "CashBalance", "5", "JPY"));
 
-        let balances = agg.to_balances(Utc::now());
+        let balances = agg.to_balances(Timestamp::now());
         let eur = balance_of(&balances, "EUR");
         assert_eq!((eur.total, eur.accrued), (dec!(30), Some(dec!(-1))));
         assert_eq!(balance_of(&balances, "JPY").accrued, None);
@@ -529,13 +529,13 @@ mod tests {
     fn test_balance_aggregator_free_is_total_without_funds_or_rate() {
         let mut agg = BalanceAggregator::new();
         ledger(&mut agg, None, &[("USD", "-50", "-0.1", "1")]);
-        let usd = *balance_of(&agg.to_balances(Utc::now()), "USD");
+        let usd = *balance_of(&agg.to_balances(Timestamp::now()), "USD");
         assert_eq!((usd.total, usd.free), (dec!(-50), dec!(-50)));
 
         let mut agg = BalanceAggregator::new();
         ledger(&mut agg, Some(("SGD", "10")), &[("USD", "500", "0", "n/a")]);
         assert_eq!(
-            balance_of(&agg.to_balances(Utc::now()), "USD").free,
+            balance_of(&agg.to_balances(Timestamp::now()), "USD").free,
             dec!(500)
         );
     }
@@ -548,7 +548,7 @@ mod tests {
         agg.process(&mock_account_summary("CashBalance", "75", "EUR"));
         agg.process(&mock_account_summary("AccruedCash", "1", "JPY"));
 
-        let balances = agg.to_balances(Utc::now());
+        let balances = agg.to_balances(Timestamp::now());
         assert_eq!(balances.len(), 1, "JPY has no cash: {balances:?}");
         let eur = balance_of(&balances, "EUR");
         assert_eq!(
@@ -581,8 +581,8 @@ mod tests {
         InstrumentNameExchange::from(name)
     }
 
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::new(1_700_000_000, 0).unwrap()
     }
 
     #[test]
@@ -794,10 +794,10 @@ mod tests {
     fn test_balance_aggregator_clear() {
         let mut agg = BalanceAggregator::new();
         ledger(&mut agg, Some(("USD", "900")), &[("USD", "1000", "0", "1")]);
-        assert_eq!(agg.to_balances(Utc::now()).len(), 1);
+        assert_eq!(agg.to_balances(Timestamp::now()).len(), 1);
 
         agg.clear();
-        assert!(agg.to_balances(Utc::now()).is_empty());
+        assert!(agg.to_balances(Timestamp::now()).is_empty());
     }
 
     #[test]

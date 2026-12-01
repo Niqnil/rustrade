@@ -73,7 +73,7 @@ async fn stream_stays_open(config: BinanceMarginConfig, instruments: &[Instrumen
     let lead = client
         .host_clock_lead()
         .expect("the server time was read before the first signed request");
-    println!("host clock lead: {} ms", lead.num_milliseconds());
+    println!("host clock lead: {} ms", lead.as_millis());
 
     let deadline = tokio::time::Instant::now() + listen_for();
     let mut kinds = Vec::new();

@@ -1709,7 +1709,7 @@ pub(crate) mod tests {
         },
         trade::{AssetFees, Trade, TradeId},
     };
-    use chrono::Utc;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::{Side, asset::name::AssetNameExchange};
 
@@ -1736,7 +1736,7 @@ pub(crate) mod tests {
     fn open(order_id: &str, filled: Decimal) -> Open {
         Open::new(
             VenueOrderId::Assigned(OrderId::new(order_id)),
-            Utc::now(),
+            Timestamp::now(),
             filled,
         )
     }
@@ -1770,7 +1770,7 @@ pub(crate) mod tests {
             OrderId::new(order_id),
             InstrumentNameExchange::new("BTCUSDT"),
             StrategyId::unknown(),
-            Utc::now(),
+            Timestamp::now(),
             Side::Buy,
             dec!(100),
             dec!(1),
@@ -1891,7 +1891,11 @@ pub(crate) mod tests {
         known.live(&old, dec!(2), OrderKind::Limit, &open("7", dec!(1)));
         known.observe(&linked(
             new.clone(),
-            OrderState::expired(Expired::new(OrderId::new("7"), Utc::now(), Some(dec!(1)))),
+            OrderState::expired(Expired::new(
+                OrderId::new("7"),
+                Timestamp::now(),
+                Some(dec!(1)),
+            )),
             Replaces::new(OrderId::new("7")).with_cid(old.cid.clone()),
         ));
         known.assert_consistent();
@@ -2281,7 +2285,7 @@ pub(crate) mod tests {
                 key: cancelled.clone(),
                 state: Ok(Cancelled::new(
                     OrderId::new("1"),
-                    Utc::now(),
+                    Timestamp::now(),
                     Some(Decimal::ZERO),
                 )),
             },
@@ -2296,7 +2300,7 @@ pub(crate) mod tests {
             inactive.clone(),
             OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled::new(
                 OrderId::new("3"),
-                Utc::now(),
+                Timestamp::now(),
                 Some(Decimal::ZERO),
             ))),
         ));
@@ -2336,7 +2340,7 @@ pub(crate) mod tests {
             &order,
             dec!(2),
             OrderKind::Limit,
-            &Open::new(VenueOrderId::ClientAssigned, Utc::now(), dec!(1)),
+            &Open::new(VenueOrderId::ClientAssigned, Timestamp::now(), dec!(1)),
         );
 
         known.assert_consistent();
@@ -2380,7 +2384,7 @@ pub(crate) mod tests {
             &in_flight,
             dec!(2),
             OrderKind::Limit,
-            &OrderState::active(OpenInFlight::new(Utc::now())),
+            &OrderState::active(OpenInFlight::new(Timestamp::now())),
         );
         assert!(
             !known.contains(&in_flight.cid),
@@ -2390,11 +2394,20 @@ pub(crate) mod tests {
         let ended = [
             (
                 "filled",
-                OrderState::fully_filled(Filled::new(OrderId::new("2"), Utc::now(), dec!(2), None)),
+                OrderState::fully_filled(Filled::new(
+                    OrderId::new("2"),
+                    Timestamp::now(),
+                    dec!(2),
+                    None,
+                )),
             ),
             (
                 "expired",
-                OrderState::inactive(Expired::new(OrderId::new("3"), Utc::now(), Some(dec!(1)))),
+                OrderState::inactive(Expired::new(
+                    OrderId::new("3"),
+                    Timestamp::now(),
+                    Some(dec!(1)),
+                )),
             ),
             (
                 "failed",
@@ -2446,7 +2459,7 @@ pub(crate) mod tests {
         known.observe(&fill("7", Some(dec!(2))));
         assert!(known.contains(&order.cid), "no longer found by its old id");
 
-        let no_id = Open::new(VenueOrderId::ClientAssigned, Utc::now(), dec!(1));
+        let no_id = Open::new(VenueOrderId::ClientAssigned, Timestamp::now(), dec!(1));
         known.live(&order, dec!(2), OrderKind::Limit, &no_id);
         known.assert_consistent();
 
@@ -2820,7 +2833,7 @@ pub(crate) mod tests {
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
             state: InactiveOrderState::Cancelled(Cancelled::new(
                 OrderId::new("1"),
-                Utc::now(),
+                Timestamp::now(),
                 Some(Decimal::ZERO),
             )),
         }
@@ -3481,7 +3494,7 @@ pub(crate) mod tests {
     fn cancelled_state(order_id: &str) -> OrderState<AssetNameExchange, InstrumentNameExchange> {
         OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled::new(
             OrderId::new(order_id),
-            Utc::now(),
+            Timestamp::now(),
             Some(Decimal::ZERO),
         )))
     }

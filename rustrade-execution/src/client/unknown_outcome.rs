@@ -400,7 +400,7 @@ mod tests {
         error::{ApiError, OrderError},
         order::id::{ClientOrderId, OrderId, StrategyId},
     };
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use std::cell::Cell;
 
@@ -507,7 +507,7 @@ mod tests {
         let policy = UnknownOutcomeLookup::default();
         // Lists nothing: an answer looked up by mistake would come back `Unresolved`.
         let empty = ListingClient::default();
-        let cancelled = Cancelled::new(OrderId::new("venue-id"), DateTime::<Utc>::MIN_UTC, None);
+        let cancelled = Cancelled::new(OrderId::new("venue-id"), Timestamp::MIN, None);
         let filled = OrderError::Rejected(ApiError::OrderAlreadyFullyFilled);
         let refused = OrderError::Rejected(ApiError::OrderRejected("no".to_string()));
         for (answer, settled) in [

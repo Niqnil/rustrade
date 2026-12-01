@@ -44,8 +44,8 @@ use binance_sdk::margin_trading::{
     rest_api::{KeepaliveUserDataStreamV2Params, RestApi},
     websocket_streams::{MarginLevelStatusChange, OutboundAccountPosition},
 };
-use chrono::{DateTime, TimeZone, Utc};
 use futures::{Sink, SinkExt as _, StreamExt as _};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange, exchange::ExchangeId, instrument::name::InstrumentNameExchange,
@@ -223,7 +223,7 @@ pub(super) enum FrameOutcome {
         key_expired: bool,
         /// The event's time `E`, when Binance sent it, by Binance's clock. `None` for a frame
         /// without a readable event type.
-        event_time: Option<DateTime<Utc>>,
+        event_time: Option<Timestamp>,
     },
 }
 
@@ -678,7 +678,7 @@ fn margin_level_notice(
     };
     let time_exchange = match change
         .e_uppercase
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
     {
         Some(time) => time,
         None => {
@@ -686,7 +686,7 @@ fn margin_level_notice(
                 %status,
                 "BinanceMargin marginLevelChange without a readable time (E), using now"
             );
-            Utc::now()
+            Timestamp::now()
         }
     };
     let margin_level = change.l.as_deref().and_then(|level| {
@@ -746,7 +746,7 @@ fn liability_debt_updates(
     let venue_kind = change.kind.unwrap_or_default();
     let time_exchange = change
         .time_ms
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok());
     if time_exchange.is_none() {
         warn!(
             kind = %venue_kind,
@@ -925,7 +925,7 @@ impl SessionEnd {
     /// How far before the moment this end is seen the gap it leaves begins, for fill recovery:
     /// [`disconnect_lookback`]. `None` when the consumer dropped the stream, which leaves nothing
     /// to recover.
-    fn gap_lookback(self) -> Option<chrono::Duration> {
+    fn gap_lookback(self) -> Option<SignedDuration> {
         match self {
             Self::ConsumerDropped => None,
             Self::HeartbeatTimeout => Some(disconnect_lookback(true)),
@@ -1568,7 +1568,7 @@ mod tests {
             FrameOutcome::Pushed { event_time, .. } => event_time,
             FrameOutcome::Response => panic!("{frame} is not a reply"),
         };
-        let expected = DateTime::<Utc>::from_timestamp_millis(1_700_000_002_000);
+        let expected = Timestamp::from_millisecond(1_700_000_002_000).ok();
         let new_order = serde_json::json!({
             "e": "executionReport", "E": 1_700_000_002_000_i64, "s": "BTCUSDT", "S": "BUY",
             "o": "LIMIT", "x": "NEW", "X": "NEW", "i": 1_i64, "c": "cid-1",
@@ -1689,7 +1689,7 @@ mod tests {
                             "the snapshot must carry the order's cumulative filled quantity (z)"
                         );
                         assert_eq!(
-                            open.time_exchange.timestamp_millis(),
+                            open.time_exchange.as_millisecond(),
                             1_700_000_000_000,
                             "stamped with the execution's transaction time (T), which is what \
                              gives the engine's staleness gate an ordering key"
@@ -1931,13 +1931,13 @@ mod tests {
             time_of(serde_json::json!({
                 "e": "outboundAccountPosition", "E": 3_000, "u": 2_000, "B": balances,
             })),
-            Utc.timestamp_millis_opt(2_000).unwrap()
+            Timestamp::from_millisecond(2_000).unwrap()
         );
         assert_eq!(
             time_of(serde_json::json!({
                 "e": "outboundAccountPosition", "E": 3_000, "B": balances,
             })),
-            Utc.timestamp_millis_opt(3_000).unwrap()
+            Timestamp::from_millisecond(3_000).unwrap()
         );
     }
 
@@ -2393,7 +2393,7 @@ mod tests {
                 ("BTCUSDT", "BTC", Decimal::new(5, 1), Decimal::new(1, 1)),
             ]
         );
-        let time = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+        let time = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
         assert!(buf.iter().all(|event| matches!(
             &event.kind,
             AccountEventKind::InstrumentBalanceUpdate(ibu) if ibu.balance.time_exchange == time
@@ -2418,13 +2418,13 @@ mod tests {
             time_of(serde_json::json!({
                 "e": "outboundAccountPosition", "E": 3_000, "u": 2_000, "B": balances,
             })),
-            Utc.timestamp_millis_opt(2_000).unwrap()
+            Timestamp::from_millisecond(2_000).unwrap()
         );
         assert_eq!(
             time_of(serde_json::json!({
                 "e": "outboundAccountPosition", "E": 3_000, "B": balances,
             })),
-            Utc.timestamp_millis_opt(3_000).unwrap()
+            Timestamp::from_millisecond(3_000).unwrap()
         );
     }
 
@@ -2536,7 +2536,7 @@ mod tests {
     #[test]
     fn a_liability_change_is_the_accounts_debt_after_it_per_asset() {
         let buf = delivered(&push(documented_liability_change()), &StreamAccount::Cross);
-        let time = Utc.timestamp_millis_opt(1_789_024_038_062).unwrap();
+        let time = Timestamp::from_millisecond(1_789_024_038_062).unwrap();
         assert_eq!(
             debt_updates(&buf),
             vec![
@@ -2660,7 +2660,7 @@ mod tests {
             &AccountNotice::new(
                 NoticeKind::MarginCall,
                 None,
-                Utc.timestamp_millis_opt(1_789_055_758_837).unwrap(),
+                Timestamp::from_millisecond(1_789_055_758_837).unwrap(),
                 Some(dec!(1.2)),
                 SmolStr::new("MARGIN_CALL"),
             ),
@@ -2696,7 +2696,7 @@ mod tests {
         assert_eq!(only_notice(&buf).margin_level, None);
 
         // No time: stamped now.
-        let before = Utc::now();
+        let before = Timestamp::now();
         let mut change = documented_margin_level_change();
         change.as_object_mut().unwrap().remove("E");
         let buf = delivered(&push(change), &StreamAccount::Cross);
@@ -2826,15 +2826,15 @@ mod tests {
     /// 30 s windows earlier still. A consumer that left leaves no gap.
     #[test]
     fn a_session_end_sets_where_its_gap_begins() {
-        let lookback = chrono::Duration::milliseconds(SIGNAL_RECOVERY_LOOKBACK_MS);
-        assert!(lookback > chrono::Duration::zero());
+        let lookback = SignedDuration::from_millis(SIGNAL_RECOVERY_LOOKBACK_MS);
+        assert!(lookback > SignedDuration::ZERO);
         assert_eq!(SessionEnd::ConsumerDropped.gap_lookback(), None);
         for end in [SessionEnd::Disconnected, SessionEnd::KeyExpired] {
             assert_eq!(end.gap_lookback(), Some(lookback), "{end:?}");
         }
         assert_eq!(
             SessionEnd::HeartbeatTimeout.gap_lookback(),
-            Some(chrono::Duration::seconds(60) + lookback)
+            Some(SignedDuration::from_secs(60) + lookback)
         );
     }
 
@@ -3063,7 +3063,7 @@ mod tests {
         });
         let call = notice("MARGIN_CALL", 1_700_000_000_000);
         let expired = push(
-            serde_json::json!({ "e": "listenKeyExpired", "E": Utc::now().timestamp_millis() }),
+            serde_json::json!({ "e": "listenKeyExpired", "E": Timestamp::now().as_millisecond() }),
         );
         // Ends when the client closes the socket, for the expired key.
         serve(
@@ -3138,7 +3138,7 @@ mod tests {
                 stream.run(session).await;
             });
             let expired = push(
-                serde_json::json!({ "e": "listenKeyExpired", "E": Utc::now().timestamp_millis() }),
+                serde_json::json!({ "e": "listenKeyExpired", "E": Timestamp::now().as_millisecond() }),
             );
             serve(&listener, "key-1", vec![], vec![expired], After::Answer).await;
             let server = serve(&listener, "key-2", vec![], vec![], After::Answer);
@@ -3209,11 +3209,11 @@ mod tests {
             stream.run(session).await;
         });
         // Binance's clock reads two minutes behind this host's.
-        let sent = Utc::now() - chrono::Duration::seconds(120);
+        let sent = Timestamp::now() - SignedDuration::from_secs(120);
         let expired =
-            push(serde_json::json!({ "e": "listenKeyExpired", "E": sent.timestamp_millis() }));
+            push(serde_json::json!({ "e": "listenKeyExpired", "E": sent.as_millisecond() }));
         serve(&listener, "key-1", vec![], vec![expired], After::Answer).await;
-        let reconnected = Utc::now();
+        let reconnected = Timestamp::now();
         let server = serve(&listener, "key-2", vec![], vec![], After::Answer);
         let recovered = async {
             loop {
@@ -3242,16 +3242,16 @@ mod tests {
         let lookback = SIGNAL_RECOVERY_LOOKBACK_MS;
         let start = millis("startTime");
         assert!(
-            start <= sent.timestamp_millis() + 1_000 - lookback,
+            start <= sent.as_millisecond() + 1_000 - lookback,
             "{query:?}"
         );
         assert!(
-            start >= sent.timestamp_millis() - 1_000 - lookback,
+            start >= sent.as_millisecond() - 1_000 - lookback,
             "{query:?}"
         );
         // The end is past this host's time at the reconnect.
         assert!(
-            millis("endTime") >= reconnected.timestamp_millis(),
+            millis("endTime") >= reconnected.as_millisecond(),
             "{query:?}"
         );
 
@@ -3323,10 +3323,10 @@ mod tests {
                 stream.run(session).await;
             });
             let expired = push(
-                serde_json::json!({ "e": "listenKeyExpired", "E": Utc::now().timestamp_millis() }),
+                serde_json::json!({ "e": "listenKeyExpired", "E": Timestamp::now().as_millisecond() }),
             );
             serve(&listener, "key-1", vec![], vec![expired], After::Answer).await;
-            let reconnected = Utc::now();
+            let reconnected = Timestamp::now();
             let server = serve(&listener, "key-2", vec![], vec![], After::Answer);
             let restated = async {
                 let mut restated = Vec::new();
@@ -3352,7 +3352,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let received = Utc::now();
+            let received = Timestamp::now();
 
             let expected_assets: &[&str] = if is_isolated {
                 &["BTC", "USDT"]
@@ -3441,13 +3441,13 @@ mod tests {
             let session = stream.open().await.unwrap();
             stream.run(session).await;
         });
-        let ahead_ms = (Utc::now() + chrono::Duration::seconds(60)).timestamp_millis();
+        let ahead_ms = (Timestamp::now() + SignedDuration::from_secs(60)).as_millisecond();
         let position = push(serde_json::json!({
             "e": "outboundAccountPosition", "E": ahead_ms, "u": ahead_ms,
             "B": [{ "a": "BTC", "f": "1", "l": "0" }],
         }));
         let expired = push(
-            serde_json::json!({ "e": "listenKeyExpired", "E": Utc::now().timestamp_millis() }),
+            serde_json::json!({ "e": "listenKeyExpired", "E": Timestamp::now().as_millisecond() }),
         );
         let delivered = tokio::time::Instant::now();
         serve(
@@ -3477,10 +3477,10 @@ mod tests {
 
         assert_eq!(
             balance.time_exchange,
-            Utc.timestamp_millis_opt(ahead_ms).unwrap()
+            Timestamp::from_millisecond(ahead_ms).unwrap()
         );
         assert!(
-            at >= delivered + REST_BALANCE_LAG.to_std().unwrap(),
+            at >= delivered + std::time::Duration::try_from(REST_BALANCE_LAG).unwrap(),
             "restated {:?} after the balance event, before the REST lag",
             at - delivered
         );
@@ -3546,7 +3546,7 @@ mod tests {
                 placed_kind,
                 &OrderState::active(crate::order::state::Open::new(
                     crate::order::id::VenueOrderId::Assigned(crate::order::id::OrderId::new("1")),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 )),
             );

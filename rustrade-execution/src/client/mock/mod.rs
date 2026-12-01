@@ -27,9 +27,9 @@ use crate::{
     slippage::SlippageConfig,
     trade::TradesRead,
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
 use futures::{StreamExt, stream::BoxStream};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -548,14 +548,14 @@ pub enum SessionCalendarConfig {
     /// One close time in a time zone, every weekday: see [`DailyClose`].
     ///
     /// ```
-    /// use chrono::NaiveTime;
+    /// use jiff::civil::time;
     /// use rustrade_execution::client::mock::SessionCalendarConfig;
-    /// use rustrade_instrument::calendar::{DailyClose, Tz};
+    /// use rustrade_instrument::{calendar::DailyClose, zone};
     ///
     /// // US equity options close at 16:00 New York time.
     /// let close = SessionCalendarConfig::Daily(DailyClose::new(
-    ///     NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-    ///     "America/New_York".parse::<Tz>().unwrap(),
+    ///     time(16, 0, 0, 0),
+    ///     zone::new_york(),
     /// ));
     /// ```
     Daily(DailyClose),
@@ -948,16 +948,16 @@ where
 
 impl<FnTime> MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc>,
+    FnTime: Fn() -> Timestamp,
 {
-    pub fn time_request(&self) -> DateTime<Utc> {
+    pub fn time_request(&self) -> Timestamp {
         (self.clock)()
     }
 }
 
 impl<FnTime> ExecutionClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     const EXCHANGE: ExchangeId = ExchangeId::Mock;
 
@@ -1240,8 +1240,8 @@ where
     /// complete.
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         let (response_tx, response_rx) = oneshot::channel();
@@ -1277,7 +1277,7 @@ where
 /// arrival, in the response to its open request, so it never reports `OpenFailed`.
 impl<FnTime> OrderStatusClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     async fn fetch_ended_orders(
         &self,
@@ -1312,7 +1312,7 @@ where
 /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for every one.
 impl<FnTime> BorrowCapacityClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     async fn fetch_borrow_capacity(
         &self,
@@ -1347,7 +1347,7 @@ where
 pub async fn request_borrow_capacity(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
     instrument: &InstrumentNameExchange,
     side: Side,
 ) -> Result<BorrowCapacity, UnindexedClientError> {
@@ -1376,7 +1376,7 @@ pub async fn request_borrow_capacity(
 /// of an accepted instruction is accepted again.
 impl<FnTime> OptionExerciseClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     async fn instruct_exercise(
         &self,
@@ -1414,7 +1414,7 @@ where
 pub async fn request_exercise_instruction(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
     instrument: &InstrumentNameExchange,
     instruction: ExerciseInstruction,
 ) -> Result<ExerciseAck, UnindexedClientError> {
@@ -1454,7 +1454,7 @@ pub async fn request_exercise_instruction(
 pub async fn request_checkpoint(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
 ) -> Result<u64, UnindexedClientError> {
     let offline =
         || UnindexedClientError::Connectivity(ConnectivityError::ExchangeOffline(mocked_exchange));
@@ -1480,7 +1480,7 @@ pub async fn request_checkpoint(
 pub async fn request_corporate_action(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
     id: SmolStr,
     instrument: InstrumentNameExchange,
     kind: CorporateActionKind,
@@ -1507,6 +1507,7 @@ pub async fn request_corporate_action(
 mod tests {
     use super::*;
     use crate::{AccountEventKind, balance::Balance, expiry::ExpiryAnchor};
+    use jiff::SignedDuration;
     use rust_decimal::Decimal;
     use rustrade_integration::collection::snapshot::Snapshot;
 
@@ -1642,7 +1643,7 @@ mod tests {
             fill::{BidAskFillModel, NextBarPrice},
             margin::MarginEffect,
         };
-        use chrono::NaiveTime;
+        use jiff::civil::Time;
         use rust_decimal_macros::dec;
         use std::time::Duration;
 
@@ -1666,14 +1667,14 @@ mod tests {
             &[TimeInForceKind::GoodUntilEndOfDay],
         );
         let session_close = SessionCalendarConfig::Daily(DailyClose::new(
-            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            "America/New_York".parse().unwrap(),
+            Time::new(16, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york(),
         ));
         let session_close_overrides = SessionCloseOverrides::new().with_kind(
             InstrumentKindDiscriminant::Option,
             SessionCalendarConfig::Daily(DailyClose::new(
-                NaiveTime::from_hms_opt(16, 15, 0).unwrap(),
-                "America/New_York".parse().unwrap(),
+                Time::new(16, 15, 0, 0).unwrap(),
+                rustrade_instrument::zone::new_york(),
             )),
         );
         let expiry_sell_out =
@@ -1766,7 +1767,7 @@ mod tests {
             AccountEventKind::BalanceSnapshot(Snapshot::new(AssetBalance {
                 asset: AssetNameExchange::new("btc"),
                 balance: Balance::new(Decimal::ONE, Decimal::ONE),
-                time_exchange: Utc::now(),
+                time_exchange: Timestamp::now(),
             })),
         )
     }
@@ -1785,13 +1786,13 @@ mod tests {
         let (request_tx, mut request_rx) = mpsc::unbounded_channel();
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
         );
-        let start = Utc::now() - chrono::TimeDelta::hours(1);
-        let end = Utc::now();
+        let start = Timestamp::now() - SignedDuration::from_hours(1);
+        let end = Timestamp::now();
 
         let trade = move |instrument: &str| {
             Trade::new(
@@ -1841,7 +1842,7 @@ mod tests {
         let (_event_tx, event_rx) = broadcast::channel::<UnindexedAccountEvent>(1);
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -1885,7 +1886,7 @@ mod tests {
         let (_event_tx, event_rx) = broadcast::channel::<UnindexedAccountEvent>(1);
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -1928,7 +1929,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .fetch_trades(Utc::now(), Utc::now(), instruments)
+                .fetch_trades(Timestamp::now(), Timestamp::now(), instruments)
                 .await
                 .unwrap_err(),
             ClientError::Api(refusal())
@@ -1951,14 +1952,14 @@ mod tests {
             response_tx.send(7).expect("the caller awaits the answer");
         });
 
-        let id = request_checkpoint(&request_tx, ExchangeId::Mock, Utc::now()).await;
+        let id = request_checkpoint(&request_tx, ExchangeId::Mock, Timestamp::now()).await;
         // Checked before joining the exchange's task, which waits for a request until one comes.
         assert_eq!(id.unwrap(), 7);
         exchange.await.unwrap();
 
         // The exchange's task has ended and dropped its receiver.
         assert!(matches!(
-            request_checkpoint(&request_tx, ExchangeId::Mock, Utc::now()).await,
+            request_checkpoint(&request_tx, ExchangeId::Mock, Timestamp::now()).await,
             Err(UnindexedClientError::Connectivity(
                 ConnectivityError::ExchangeOffline(ExchangeId::Mock)
             ))
@@ -1976,7 +1977,7 @@ mod tests {
         // directly (the `ExecutionClient::new(config)` trait method is shadowed here).
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -2017,7 +2018,7 @@ mod tests {
         let (request_tx, _request_rx) = mpsc::unbounded_channel();
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,

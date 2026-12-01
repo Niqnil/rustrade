@@ -14,9 +14,9 @@ use crate::{
     slippage::Slippage,
     stored::FormatVersion,
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange,
@@ -107,8 +107,8 @@ pub struct SimulatedVenueSnapshot {
     order_id_start: u128,
     trade_sequence: u64,
     cash_flow_sequence: u64,
-    time_exchange: DateTime<Utc>,
-    accrued_through: Option<DateTime<Utc>>,
+    time_exchange: Timestamp,
+    accrued_through: Option<Timestamp>,
     /// Sorted by asset.
     reported_debt: Vec<(AssetNameExchange, MarginDetails)>,
     liquidation_under_way: bool,
@@ -152,7 +152,7 @@ impl SimulatedVenueSnapshot {
     }
 
     /// The latest instant the venue's clock had reached.
-    pub fn time_exchange(&self) -> DateTime<Utc> {
+    pub fn time_exchange(&self) -> Timestamp {
         self.time_exchange
     }
 
@@ -167,7 +167,7 @@ impl SimulatedVenueSnapshot {
 
     /// The instant up to which the venue had charged every interest and holding-cost boundary, or
     /// `None` if its clock had never moved.
-    pub fn accrued_through(&self) -> Option<DateTime<Utc>> {
+    pub fn accrued_through(&self) -> Option<Timestamp> {
         self.accrued_through
     }
 }

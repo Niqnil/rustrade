@@ -19,10 +19,10 @@ use crate::{
     order::report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
     position::PositionReport,
 };
-use chrono::{DateTime, TimeZone, Utc};
 use fnv::FnvHashSet;
 use futures::Stream;
 use hyperliquid_rust_sdk::{ExchangeDataStatus, ExchangeResponseStatus};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -128,12 +128,12 @@ pub struct UserFill {
 /// The span `start..=end` in epoch milliseconds, as `userFillsByTime` takes it, or `None` when it
 /// is empty or ends before the epoch. Fill times are whole milliseconds, read from the
 /// millisecond holding `start`; the caller applies the exact span to the fills it reads.
-pub(super) fn span_millis(start: DateTime<Utc>, end: DateTime<Utc>) -> Option<(u64, u64)> {
+pub(super) fn span_millis(start: Timestamp, end: Timestamp) -> Option<(u64, u64)> {
     if start > end {
         return None;
     }
-    let end_ms = u64::try_from(end.timestamp_millis()).ok()?;
-    let start_ms = u64::try_from(start.timestamp_millis()).unwrap_or(0);
+    let end_ms = u64::try_from(end.as_millisecond()).ok()?;
+    let start_ms = u64::try_from(start.as_millisecond()).unwrap_or(0);
     Some((start_ms, end_ms))
 }
 
@@ -147,15 +147,12 @@ const FILLS_RETAINED: usize = 10_000;
 /// for it, before any filter by instrument) was read from `start_ms`: the time of the oldest fill
 /// held, when a full 10,000 came back and it is after `start_ms`. Fewer than 10,000 means nothing
 /// has been dropped, however old the span.
-pub(super) fn held_since(fills: &[UserFill], start_ms: u64) -> Option<DateTime<Utc>> {
+pub(super) fn held_since(fills: &[UserFill], start_ms: u64) -> Option<Timestamp> {
     if fills.len() < FILLS_RETAINED {
         return None;
     }
     let oldest = fills.iter().map(|fill| fill.time).min()?;
-    (oldest > start_ms).then(|| {
-        Utc.timestamp_millis_opt(i64::try_from(oldest).ok()?)
-            .single()
-    })?
+    (oldest > start_ms).then(|| Timestamp::from_millisecond(i64::try_from(oldest).ok()?).ok())?
 }
 
 /// Read every fill `address` made from `start_ms` to `end_ms`, both inclusive, in epoch
@@ -505,7 +502,7 @@ pub(super) async fn info<T: DeserializeOwned>(
 /// Each spot token balance in `balances` (`spotClearinghouseState`), free of what is on hold.
 pub(super) fn spot_balances<'a>(
     balances: impl IntoIterator<Item = &'a hyperliquid_rust_sdk::UserTokenBalance>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> impl Iterator<Item = AssetBalance<AssetNameExchange>> {
     balances.into_iter().map(move |balance| {
         let total = parse_decimal(&balance.total, "total").unwrap_or(Decimal::ZERO);
@@ -563,7 +560,7 @@ fn open_order_with_terms(
             Some(orig_sz) => parse_decimal(orig_sz, "origSz")?,
             None => remaining,
         };
-        let time_exchange = millis_to_datetime(row.timestamp)?;
+        let time_exchange = millis_to_timestamp(row.timestamp)?;
         Some((cid, side, terms, quantity, remaining, time_exchange))
     })();
 
@@ -944,7 +941,7 @@ pub(super) fn order_update_to_order(
     let side = parse_side(&order.side)?;
     let terms = terms.read(parse_decimal(&order.limit_px, "order.limitPx")?)?;
     let orig_sz = parse_decimal(&order.orig_sz, "order.origSz")?;
-    let Some(time_exchange) = millis_to_datetime(update.status_timestamp) else {
+    let Some(time_exchange) = millis_to_timestamp(update.status_timestamp) else {
         warn!(%exchange, oid = order.oid, status_timestamp = update.status_timestamp, "Invalid Hyperliquid order update timestamp - ignoring the update");
         return None;
     };
@@ -1018,12 +1015,11 @@ pub fn parse_side(side: &str) -> Option<Side> {
     }
 }
 
-/// Convert milliseconds timestamp to `DateTime<Utc>`.
+/// Convert milliseconds timestamp to `Timestamp`.
 ///
-/// Returns `None` for timestamps outside the representable range (year 292M+).
-pub fn millis_to_datetime(millis: u64) -> Option<DateTime<Utc>> {
-    Utc.timestamp_millis_opt(i64::try_from(millis).ok()?)
-        .single()
+/// Returns `None` for milliseconds outside the range of a [`Timestamp`] (years -9999 to 9999).
+pub fn millis_to_timestamp(millis: u64) -> Option<Timestamp> {
+    Timestamp::from_millisecond(i64::try_from(millis).ok()?).ok()
 }
 
 /// The time in force the Hyperliquid clients take. `post_only` only on a limit order, which goes
@@ -1258,7 +1254,7 @@ pub(super) fn placement_state(
             debug!(%exchange, %cid, oid = resting.oid, "Hyperliquid order resting");
             OrderState::active(Open {
                 id: VenueOrderId::Assigned(OrderId(format_smolstr!("{}", resting.oid))),
-                time_exchange: Utc::now(),
+                time_exchange: Timestamp::now(),
                 filled_quantity: Decimal::ZERO,
             })
         }
@@ -1274,7 +1270,7 @@ pub(super) fn placement_state(
                 debug!(%exchange, %cid, oid = filled.oid, avg_px = %filled.avg_px, "Hyperliquid order filled");
                 OrderState::fully_filled(Filled::new(
                     id,
-                    Utc::now(),
+                    Timestamp::now(),
                     total_sz,
                     parse_decimal(&filled.avg_px, "avgPx"),
                 ))
@@ -1282,12 +1278,12 @@ pub(super) fn placement_state(
                 debug!(%exchange, %cid, oid = filled.oid, %total_sz, %quantity, "Hyperliquid order filled in part, the rest resting");
                 OrderState::active(Open {
                     id: VenueOrderId::Assigned(id),
-                    time_exchange: Utc::now(),
+                    time_exchange: Timestamp::now(),
                     filled_quantity: total_sz,
                 })
             } else {
                 debug!(%exchange, %cid, oid = filled.oid, %total_sz, %quantity, "Hyperliquid order filled in part, the rest cancelled");
-                OrderState::inactive(Cancelled::new(id, Utc::now(), Some(total_sz)))
+                OrderState::inactive(Cancelled::new(id, Timestamp::now(), Some(total_sz)))
             }
         }
         Some(ExchangeDataStatus::Error(msg)) => {
@@ -1298,7 +1294,7 @@ pub(super) fn placement_state(
             debug!(%exchange, %cid, "Hyperliquid order waiting under its cloid");
             OrderState::active(Open {
                 id: VenueOrderId::ClientAssigned,
-                time_exchange: Utc::now(),
+                time_exchange: Timestamp::now(),
                 filled_quantity: Decimal::ZERO,
             })
         }
@@ -1468,7 +1464,7 @@ mod tests {
         let full = fills_at((0..FILLS_RETAINED as u64).map(|i| 5_000 + i));
         assert_eq!(
             held_since(&full, 1_000),
-            Some(Utc.timestamp_millis_opt(5_000).unwrap())
+            Some(Timestamp::from_millisecond(5_000).unwrap())
         );
 
         let short = fills_at((0..FILLS_RETAINED as u64 - 1).map(|i| 5_000 + i));
@@ -1736,7 +1732,7 @@ mod tests {
             TimeInForce::FillOrKill,
             TimeInForce::GoodUntilEndOfDay,
             TimeInForce::GoodTillDate {
-                expiry: DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
+                expiry: Timestamp::new(1_800_000_000, 0).unwrap(),
             },
             TimeInForce::AtOpen,
             TimeInForce::AtClose,
@@ -1894,12 +1890,12 @@ mod tests {
     }
 
     #[test]
-    fn test_millis_to_datetime() {
-        let dt = millis_to_datetime(1714100000000).unwrap();
-        assert_eq!(dt.timestamp_millis(), 1714100000000);
+    fn test_millis_to_timestamp() {
+        let dt = millis_to_timestamp(1714100000000).unwrap();
+        assert_eq!(dt.as_millisecond(), 1714100000000);
 
         // Zero timestamp (Unix epoch) is valid
-        assert!(millis_to_datetime(0).is_some());
+        assert!(millis_to_timestamp(0).is_some());
     }
 }
 
@@ -2207,7 +2203,7 @@ pub(super) mod info_tests {
 
     #[test]
     fn a_span_is_read_in_whole_milliseconds_and_an_empty_one_not_at_all() {
-        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
         assert_eq!(
             span_millis(
                 at("1970-01-01T00:00:01.000900Z"),

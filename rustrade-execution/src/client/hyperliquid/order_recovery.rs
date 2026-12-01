@@ -485,6 +485,7 @@ pub(super) mod tests {
         },
     };
     use futures::FutureExt as _;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_integration::collection::snapshot::Snapshot;
     use std::time::Duration;
@@ -940,7 +941,7 @@ pub(super) mod tests {
     fn open() -> Open {
         Open {
             id: VenueOrderId::Assigned(OrderId::new("42")),
-            time_exchange: chrono::Utc::now(),
+            time_exchange: Timestamp::now(),
             filled_quantity: dec!(0),
         }
     }
@@ -986,7 +987,7 @@ pub(super) mod tests {
         };
         let cancelled = InactiveOrderState::Cancelled(crate::order::state::Cancelled::new(
             OrderId::new("43"),
-            chrono::Utc::now(),
+            Timestamp::now(),
             Some(dec!(0)),
         ));
         let snapshot = crate::AccountSnapshot::new(

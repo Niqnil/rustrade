@@ -16,7 +16,7 @@ use crate::{
     },
     trade::Trade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
@@ -29,17 +29,17 @@ use tokio::sync::oneshot;
 
 #[derive(Debug)]
 pub struct MockExchangeRequest {
-    pub time_request: DateTime<Utc>,
+    pub time_request: Timestamp,
     pub kind: MockExchangeRequestKind,
 }
 
 impl MockExchangeRequest {
-    pub fn new(time_request: DateTime<Utc>, kind: MockExchangeRequestKind) -> Self {
+    pub fn new(time_request: Timestamp, kind: MockExchangeRequestKind) -> Self {
         Self { time_request, kind }
     }
 
     pub fn fetch_account_snapshot(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         assets: Vec<AssetNameExchange>,
         instruments: Vec<InstrumentNameExchange>,
         response_tx: oneshot::Sender<Result<UnindexedAccountSnapshot, UnindexedApiError>>,
@@ -55,7 +55,7 @@ impl MockExchangeRequest {
     }
 
     pub fn fetch_balances(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         assets: Vec<AssetNameExchange>,
         response_tx: oneshot::Sender<Vec<AssetBalance<AssetNameExchange>>>,
     ) -> Self {
@@ -69,7 +69,7 @@ impl MockExchangeRequest {
     }
 
     pub fn fetch_orders_open(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         instruments: Vec<InstrumentNameExchange>,
         response_tx: oneshot::Sender<
             Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedApiError>,
@@ -85,7 +85,7 @@ impl MockExchangeRequest {
     }
 
     pub fn fetch_borrow_capacity(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         instrument: InstrumentNameExchange,
         side: Side,
         response_tx: oneshot::Sender<Result<BorrowCapacity, UnindexedApiError>>,
@@ -101,7 +101,7 @@ impl MockExchangeRequest {
     }
 
     pub fn instruct_exercise(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         instrument: InstrumentNameExchange,
         instruction: ExerciseInstruction,
         response_tx: oneshot::Sender<Result<ExerciseAck, UnindexedApiError>>,
@@ -117,7 +117,7 @@ impl MockExchangeRequest {
     }
 
     pub fn fetch_orders_ended(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         orders: Vec<UnindexedOrderKey>,
         response_tx: oneshot::Sender<Vec<UnindexedInactiveOrder>>,
     ) -> Self {
@@ -131,12 +131,12 @@ impl MockExchangeRequest {
     }
 
     pub fn fetch_trades(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         response_tx: oneshot::Sender<
             Result<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>, UnindexedApiError>,
         >,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: Vec<InstrumentNameExchange>,
     ) -> Self {
         Self::new(
@@ -150,7 +150,7 @@ impl MockExchangeRequest {
         )
     }
 
-    pub fn checkpoint(time_request: DateTime<Utc>, response_tx: oneshot::Sender<u64>) -> Self {
+    pub fn checkpoint(time_request: Timestamp, response_tx: oneshot::Sender<u64>) -> Self {
         Self::new(
             time_request,
             MockExchangeRequestKind::Checkpoint { response_tx },
@@ -158,7 +158,7 @@ impl MockExchangeRequest {
     }
 
     pub fn cancel_order(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         response_tx: oneshot::Sender<UnindexedOrderResponseCancel>,
         request: OrderRequestCancel<ExchangeId, InstrumentNameExchange>,
     ) -> Self {
@@ -172,7 +172,7 @@ impl MockExchangeRequest {
     }
 
     pub fn amend_order(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         response_tx: oneshot::Sender<UnindexedOrderResponseAmend>,
         request: OrderRequestAmend<ExchangeId, InstrumentNameExchange>,
     ) -> Self {
@@ -189,7 +189,7 @@ impl MockExchangeRequest {
     /// [`MockExchangeRequestKind::ModifyExternally`]. What the change reports goes to the account
     /// stream; `response_tx` hears only whether it was made.
     pub fn modify_externally(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         response_tx: oneshot::Sender<Result<(), UnindexedOrderError>>,
         cid: ClientOrderId,
         change: impl Into<ExternalChange>,
@@ -208,7 +208,7 @@ impl MockExchangeRequest {
     /// `policy` says: see [`MockExchangeRequestKind::CorporateAction`]. What it causes goes to the
     /// account stream; `response_tx` hears what the venue did with it.
     pub fn corporate_action(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         response_tx: oneshot::Sender<CorporateActionResponse>,
         id: SmolStr,
         instrument: InstrumentNameExchange,
@@ -228,7 +228,7 @@ impl MockExchangeRequest {
     }
 
     pub fn open_order(
-        time_request: DateTime<Utc>,
+        time_request: Timestamp,
         response_tx: oneshot::Sender<
             Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         >,
@@ -298,8 +298,8 @@ pub enum MockExchangeRequestKind {
         response_tx: oneshot::Sender<
             Result<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>, UnindexedApiError>,
         >,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: Vec<InstrumentNameExchange>,
     },
     /// Send a [`VenueCheckpoint`](crate::exchange::mock::venue::VenueCheckpoint) on the account

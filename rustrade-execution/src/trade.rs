@@ -2,8 +2,8 @@ use crate::order::{
     id::{ClientOrderId, OrderId, StrategyId},
     request::ReduceOnly,
 };
-use chrono::{DateTime, Utc};
 use derive_more::{Constructor, From};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -73,7 +73,7 @@ pub struct Trade<AssetKey, InstrumentKey> {
     pub strategy: StrategyId,
     /// When the fill happened, as the venue stamped it, unless
     /// [`time_source`](Self::time_source) says this host's clock filled it in.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     pub side: Side,
     pub price: Decimal,
     /// The size of *this* execution.
@@ -183,7 +183,7 @@ impl<AssetKey, InstrumentKey> Trade<AssetKey, InstrumentKey> {
         order_id: OrderId,
         instrument: InstrumentKey,
         strategy: StrategyId,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         side: Side,
         price: Decimal,
         quantity: Decimal,
@@ -445,7 +445,7 @@ pub struct TradesRead<AssetKey, InstrumentKey> {
     /// The fills read, in the span and for the requested instruments.
     pub trades: Vec<Trade<AssetKey, InstrumentKey>>,
     /// Where to read on from, or `None` when the read reached the span's end.
-    pub resume: Option<DateTime<Utc>>,
+    pub resume: Option<Timestamp>,
     /// The earliest moment the read covers, when the span starts before it; fills before it may
     /// exist but be missing from `trades`. It is after the span's end when none of the span can
     /// be read. `None` when the venue's limit is not known to cut into the span, which is no
@@ -455,13 +455,13 @@ pub struct TradesRead<AssetKey, InstrumentKey> {
     /// `resume: None` covers what the venue holds, not what it held. The limit cuts into the span
     /// from its start, so only the first call of a span can report it; a caller reading on from
     /// `resume` has nothing to learn from a later call's.
-    pub held_since: Option<DateTime<Utc>>,
+    pub held_since: Option<Timestamp>,
 }
 
 impl<AssetKey, InstrumentKey> TradesRead<AssetKey, InstrumentKey> {
     /// A read that stopped at `resume` (`None`: it reached the span's end), with no venue limit
     /// cutting into the span.
-    pub fn new(trades: Vec<Trade<AssetKey, InstrumentKey>>, resume: Option<DateTime<Utc>>) -> Self {
+    pub fn new(trades: Vec<Trade<AssetKey, InstrumentKey>>, resume: Option<Timestamp>) -> Self {
         Self {
             trades,
             resume,
@@ -475,7 +475,7 @@ impl<AssetKey, InstrumentKey> TradesRead<AssetKey, InstrumentKey> {
     }
 
     /// Sets [`held_since`](Self::held_since).
-    pub fn with_held_since(mut self, held_since: Option<DateTime<Utc>>) -> Self {
+    pub fn with_held_since(mut self, held_since: Option<Timestamp>) -> Self {
         self.held_since = held_since;
         self
     }
@@ -674,7 +674,7 @@ pub struct TradeAmendment<AssetKey, InstrumentKey> {
     pub order_id: OrderId,
     /// When the venue amended the trade, or this host's time when it was received where the venue
     /// does not say: IBKR does not say when it corrected an execution.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// The [`TradeId`] of the trade amended, as the venue named it. `None` when the venue's notice
     /// did not name it: match it to a trade of [`order_id`](Self::order_id) yourself, or
     /// reconcile with
@@ -802,7 +802,7 @@ mod tests {
             OrderId::new("o-1"),
             InstrumentNameExchange::new("btc_usdt"),
             StrategyId::unknown(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             Side::Sell,
             Decimal::ONE,
             Decimal::TWO,
@@ -889,7 +889,7 @@ mod tests {
             OrderId::new("o-1"),
             (),
             StrategyId::unknown(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             side,
             dec!(100),
             quantity,

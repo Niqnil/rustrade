@@ -117,9 +117,9 @@ use binance_sdk::{
         },
     },
 };
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use futures::stream::BoxStream;
 use itertools::Itertools as _;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -535,7 +535,7 @@ impl BinanceSpot {
     ///
     /// An upper bound: the true lead, plus the time the kept read's answer took to arrive and the
     /// drift allowed for since. A read logs at `warn` when it finds the clocks 1 s or more apart.
-    pub fn host_clock_lead(&self) -> Option<TimeDelta> {
+    pub fn host_clock_lead(&self) -> Option<SignedDuration> {
         self.rate_limiter.host_clock_lead()
     }
 
@@ -2016,8 +2016,8 @@ impl ExecutionClient for BinanceSpot {
     /// so the read is always complete (`resume: None`).
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         use futures::StreamExt;
@@ -2033,8 +2033,8 @@ impl ExecutionClient for BinanceSpot {
         }
         // Binance stamps trades in whole milliseconds; the exact span is applied after the read.
         let span = MyTradesFrom::Span {
-            start: start.timestamp_millis(),
-            end: end.timestamp_millis(),
+            start: start.as_millisecond(),
+            end: end.as_millisecond(),
         };
         // Vec::new() — capacity(instruments.len()) would be misleading since this accumulates
         // up to BINANCE_MAX_TRADES * instruments.len() trades total.
@@ -2507,7 +2507,7 @@ async fn read_spot_restatement(
     rate_limiter: &Arc<RateLimitTracker>,
     assets: &[AssetNameExchange],
     clock: &SharedStreamClock,
-    floor: Option<DateTime<Utc>>,
+    floor: Option<Timestamp>,
 ) -> Result<Vec<UnindexedAccountEvent>, UnindexedClientError> {
     let (response, sent) = rest_read_with_retry(rest, rate_limiter, RequestKind::Query, |rest| {
         Box::pin(async move {
@@ -2740,7 +2740,7 @@ async fn recover_fills(
 /// if zero-balance assets are not desired.
 fn convert_balance_entry(
     b: binance_sdk::spot::rest_api::GetAccountResponseBalancesInner,
-    now: chrono::DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<AssetBalance<AssetNameExchange>> {
     let asset_name = AssetNameExchange::new(b.asset.as_deref()?);
     let free = match b.free.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
@@ -2769,7 +2769,7 @@ fn convert_balance_entry(
 fn filter_and_convert_balances(
     balances: Vec<binance_sdk::spot::rest_api::GetAccountResponseBalancesInner>,
     assets: &[AssetNameExchange],
-    time: chrono::DateTime<Utc>,
+    time: Timestamp,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
     balances
         .into_iter()
@@ -2838,12 +2838,12 @@ fn convert_my_trade(
     // clock and marked so.
     let (time_exchange, time_source) = match t
         .time
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
     {
         Some(ts) => (ts, TimeSource::Venue),
         None => {
             warn!(%instrument, trade_id = %trade_id_raw, "BinanceSpot trade missing/unparseable time, using now");
-            (Utc::now(), TimeSource::Host)
+            (Timestamp::now(), TimeSource::Host)
         }
     };
 
@@ -2928,7 +2928,7 @@ struct UserDataOutcome {
     /// The venue ended the stream: reconnect.
     terminated: bool,
     /// The event's time `E`, by Binance's clock.
-    event_time: Option<DateTime<Utc>>,
+    event_time: Option<Timestamp>,
 }
 
 /// Convert one user-data event of type `event_type`, appending its events to `buf`. Returns `true`
@@ -3205,7 +3205,7 @@ mod tests {
             filter_and_convert_balances(
                 vec![entry("BTC"), entry("USDT"), entry("ETH")],
                 assets,
-                Utc::now(),
+                Timestamp::now(),
             )
             .into_iter()
             .map(|balance| balance.asset.name().to_string())
@@ -4388,7 +4388,7 @@ mod tests {
     fn test_dedup_key_from_event_trade_includes_instrument() {
         use crate::order::id::{OrderId, StrategyId};
         use crate::trade::{AssetFees, Trade, TradeId};
-        use chrono::Utc;
+        use jiff::Timestamp;
         use rust_decimal::Decimal;
         use rustrade_instrument::Side;
 
@@ -4398,7 +4398,7 @@ mod tests {
             OrderId::new("4242"),
             instrument.clone(),
             StrategyId::unknown(),
-            Utc::now(),
+            Timestamp::now(),
             Side::Buy,
             Decimal::ZERO,
             Decimal::ZERO,
@@ -4428,7 +4428,7 @@ mod tests {
             OrderId::new("7777"),
             instrument2,
             StrategyId::unknown(),
-            Utc::now(),
+            Timestamp::now(),
             Side::Buy,
             Decimal::ZERO,
             Decimal::ZERO,
@@ -4509,7 +4509,7 @@ mod tests {
                 other => panic!("expected one event, got {other:?}"),
             }
         };
-        let at = |ms| Utc.timestamp_millis_opt(ms).unwrap();
+        let at = |ms| Timestamp::from_millisecond(ms).unwrap();
         assert_eq!(time_of(Some(2_000), Some(3_000)), at(2_000));
         assert_eq!(time_of(None, Some(3_000)), at(3_000));
     }
@@ -4804,7 +4804,7 @@ mod tests {
                 other => panic!("TRADE should yield Trade, got {other:?}"),
             }
         };
-        let at = |ms| Utc.timestamp_millis_opt(ms).unwrap();
+        let at = |ms| Timestamp::from_millisecond(ms).unwrap();
 
         let fill = trade(Some(1_700_000_000_000), Some(1_700_000_000_005));
         assert_eq!(
@@ -4819,10 +4819,10 @@ mod tests {
                 "{transaction_time:?}"
             );
         }
-        let before = Utc::now();
+        let before = Timestamp::now();
         let fill = trade(None, None);
         assert_eq!(fill.time_source, crate::trade::TimeSource::Host);
-        assert!((before..=Utc::now()).contains(&fill.time_exchange));
+        assert!((before..=Timestamp::now()).contains(&fill.time_exchange));
     }
 
     /// The `(Trade, OrderSnapshot)` pair a fill report must produce, in that order.
@@ -5378,7 +5378,7 @@ mod tests {
             assert_eq!(expired.filled_quantity, Some(Decimal::new(15, 4)));
             assert_eq!(
                 expired.time_exchange,
-                DateTime::<Utc>::from_timestamp_millis(1_700_000_002_000).unwrap()
+                Timestamp::from_millisecond(1_700_000_002_000).unwrap()
             );
         }
     }
@@ -5519,7 +5519,7 @@ mod tests {
             make_balance("BTC", "1.0", "0.0"),
             make_balance("USDT", "500.0", "50.0"),
         ];
-        let result = filter_and_convert_balances(balances, &[], Utc::now());
+        let result = filter_and_convert_balances(balances, &[], Timestamp::now());
         assert_eq!(result.len(), 2, "empty filter should return all balances");
     }
 
@@ -5530,7 +5530,7 @@ mod tests {
             make_balance("ETH", "10.0", "0.0"),
         ];
         let assets = vec![AssetNameExchange::new("BTC")];
-        let result = filter_and_convert_balances(balances, &assets, Utc::now());
+        let result = filter_and_convert_balances(balances, &assets, Timestamp::now());
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].asset, AssetNameExchange::new("BTC"));
         // total = free + locked = 1.5 + 0.5
@@ -5545,7 +5545,7 @@ mod tests {
             make_balance("ETH", "2.0", "0.0"),
         ];
         let assets = vec![AssetNameExchange::new("USDT")];
-        let result = filter_and_convert_balances(balances, &assets, Utc::now());
+        let result = filter_and_convert_balances(balances, &assets, Timestamp::now());
         assert!(
             result.is_empty(),
             "non-matching asset should be filtered out"
@@ -5562,7 +5562,7 @@ mod tests {
             },
             make_balance("USDT", "100.0", "0.0"),
         ];
-        let result = filter_and_convert_balances(balances, &[], Utc::now());
+        let result = filter_and_convert_balances(balances, &[], Timestamp::now());
         assert_eq!(
             result.len(),
             1,
@@ -5580,7 +5580,7 @@ mod tests {
                 locked: Some("0.0".to_string()),
             },
         ];
-        let result = filter_and_convert_balances(balances, &[], Utc::now());
+        let result = filter_and_convert_balances(balances, &[], Timestamp::now());
         assert!(
             result.is_empty(),
             "unparseable free field should be skipped"
@@ -5595,7 +5595,7 @@ mod tests {
             make_balance("BTC", "0.00000000", "0.00000000"),
             make_balance("USDT", "100.0", "0.0"),
         ];
-        let result = filter_and_convert_balances(balances, &[], Utc::now());
+        let result = filter_and_convert_balances(balances, &[], Timestamp::now());
         assert_eq!(result.len(), 2, "zero-balance entries must be included");
         let btc = result
             .iter()
@@ -5614,7 +5614,7 @@ mod tests {
             make_balance("BTC", "1.0", "0.0"),
             make_balance("BTC", "2.0", "0.0"),
         ];
-        let result = filter_and_convert_balances(balances, &[], Utc::now());
+        let result = filter_and_convert_balances(balances, &[], Timestamp::now());
         assert_eq!(
             result.len(),
             2,
@@ -5659,18 +5659,18 @@ mod tests {
         assert_eq!(
             (trade.time_exchange, trade.time_source),
             (
-                Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+                Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
                 TimeSource::Venue
             )
         );
-        let before = Utc::now();
+        let before = Timestamp::now();
         let t = binance_sdk::spot::rest_api::MyTradesResponseInner {
             time: None,
             ..make_base_trade()
         };
         let trade = convert_my_trade(&t, &instrument).unwrap();
         assert_eq!(trade.time_source, TimeSource::Host);
-        assert!((before..=Utc::now()).contains(&trade.time_exchange));
+        assert!((before..=Timestamp::now()).contains(&trade.time_exchange));
     }
 
     #[test]
@@ -5928,9 +5928,7 @@ mod tests {
             .expect("valid order should convert");
         assert_eq!(
             order.state.time_exchange,
-            Utc.timestamp_millis_opt(1_700_000_005_000)
-                .single()
-                .unwrap(),
+            Timestamp::from_millisecond(1_700_000_005_000).ok().unwrap(),
             "update_time must win over time"
         );
 
@@ -5945,9 +5943,7 @@ mod tests {
         .expect("valid order should convert");
         assert_eq!(
             order.state.time_exchange,
-            Utc.timestamp_millis_opt(1_700_000_000_000)
-                .single()
-                .unwrap(),
+            Timestamp::from_millisecond(1_700_000_000_000).ok().unwrap(),
             "absent update_time falls back to time"
         );
     }
@@ -6091,7 +6087,7 @@ mod tests {
                 OrderKind::Market,
                 TimeInForce::ImmediateOrCancel,
                 OrderState::<AssetNameExchange, InstrumentNameExchange>::Active(
-                    ActiveOrderState::OpenInFlight(OpenInFlight::new(Utc::now())),
+                    ActiveOrderState::OpenInFlight(OpenInFlight::new(Timestamp::now())),
                 ),
             )))),
         );
@@ -6111,7 +6107,7 @@ mod tests {
                 OrderKind::Market,
                 TimeInForce::ImmediateOrCancel,
                 OrderState::<AssetNameExchange, InstrumentNameExchange>::Active(
-                    ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Utc::now())),
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Timestamp::now())),
                 ),
             )))),
         );
@@ -6133,7 +6129,7 @@ mod tests {
                 OrderState::<AssetNameExchange, InstrumentNameExchange>::Inactive(
                     InactiveOrderState::FullyFilled(crate::order::state::Filled::new(
                         OrderId::new("123"),
-                        Utc::now(),
+                        Timestamp::now(),
                         Decimal::ONE, // FullyFilled must have non-zero filled_quantity
                         None,
                     )),
@@ -6314,7 +6310,7 @@ mod tests {
         let outcome = convert_user_data_events(new_order, &mut buf);
         assert_eq!(
             outcome.event_time,
-            DateTime::<Utc>::from_timestamp_millis(1_700_000_002_000)
+            Timestamp::from_millisecond(1_700_000_002_000).ok()
         );
 
         let ack = r#"{"id":"abc","status":200,"result":[]}"#;
@@ -7188,7 +7184,7 @@ mod tests {
     async fn a_restatement_is_stamped_no_earlier_than_the_last_balance_delivered() {
         use crate::client::binance::shared::REST_BALANCE_LAG;
         fn ahead_ms() -> i64 {
-            (Utc::now() + chrono::Duration::seconds(60)).timestamp_millis()
+            (Timestamp::now() + SignedDuration::from_secs(60)).as_millisecond()
         }
         fn position() -> String {
             let time = ahead_ms();
@@ -7247,7 +7243,8 @@ mod tests {
         // it, the read would follow the reconnect, 300 ms after the event, at once.
         let allowance = Duration::from_secs(1);
         assert!(
-            restated.1 + allowance >= pushed.1 + REST_BALANCE_LAG.to_std().unwrap(),
+            restated.1 + allowance
+                >= pushed.1 + std::time::Duration::try_from(REST_BALANCE_LAG).unwrap(),
             "restated {:?} after the balance event, before the REST lag",
             restated.1 - pushed.1
         );
@@ -7693,7 +7690,7 @@ mod tests {
                     "qty": "1",
                     "commission": "0",
                     "commissionAsset": "USDT",
-                    "time": Utc::now().timestamp_millis(),
+                    "time": Timestamp::now().as_millisecond(),
                     "isBuyer": true,
                     "isMaker": false,
                 }])),
@@ -7715,8 +7712,8 @@ mod tests {
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(
             &[InstrumentNameExchange::new("BTCUSDT")],
-            Utc::now() - chrono::Duration::minutes(1),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(1),
+            Timestamp::now(),
         );
 
         // Far under the 60 s pause set above, and ample for two local round trips.
@@ -7738,8 +7735,8 @@ mod tests {
     /// A gap whose every read fails is given up, and reported on the stream with the last read's error.
     #[tokio::test]
     async fn a_gap_whose_every_read_fails_is_reported_when_given_up() {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
-        let reconnect = Utc::now() - chrono::Duration::minutes(5);
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
+        let reconnect = Timestamp::now() - SignedDuration::from_mins(5);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/api/v3/myTrades"))
@@ -7790,10 +7787,7 @@ mod tests {
             gave_up.scope,
             crate::FillRecoveryScope::Instruments(vec![btc])
         );
-        assert_eq!(
-            gave_up.start.timestamp_millis(),
-            disconnect.timestamp_millis()
-        );
+        assert_eq!(gave_up.start.as_millisecond(), disconnect.as_millisecond());
         assert_eq!(
             gave_up.attempts,
             crate::client::order_recovery::MAX_GAP_RETRIES + 1
@@ -7809,12 +7803,12 @@ mod tests {
     /// span, forwards only the fill inside it (a later one arrived live), and clears it.
     #[tokio::test]
     async fn a_failed_recovery_keeps_its_closed_gap_for_the_retry() {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
-        let reconnect = Utc::now() - chrono::Duration::minutes(5);
-        let trade = |id: i64, time: DateTime<Utc>| {
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
+        let reconnect = Timestamp::now() - SignedDuration::from_mins(5);
+        let trade = |id: i64, time: Timestamp| {
             serde_json::json!({
                 "symbol": "BTCUSDT", "id": id, "orderId": id, "price": "100", "qty": "1",
-                "commission": "0", "commissionAsset": "USDT", "time": time.timestamp_millis(),
+                "commission": "0", "commissionAsset": "USDT", "time": time.as_millisecond(),
                 "isBuyer": true, "isMaker": false, "isBestMatch": true,
             })
         };
@@ -7833,8 +7827,8 @@ mod tests {
             .and(wiremock::matchers::path("/api/v3/myTrades"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                    trade(1, disconnect + chrono::Duration::minutes(1)),
-                    trade(2, Utc::now() - chrono::Duration::minutes(1)),
+                    trade(1, disconnect + SignedDuration::from_mins(1)),
+                    trade(2, Timestamp::now() - SignedDuration::from_mins(1)),
                 ])),
             )
             .mount(&server)
@@ -7904,7 +7898,7 @@ mod tests {
                     .map(|(_, value)| value.into_owned())
             })
             .collect();
-        let start = disconnect.timestamp_millis().to_string();
+        let start = disconnect.as_millisecond().to_string();
         assert_eq!(start_times, [start.clone(), start]);
     }
 
@@ -7912,13 +7906,13 @@ mod tests {
     /// An order Binance no longer knows leaves its fill without one, and the fill still goes out.
     #[tokio::test]
     async fn recovered_fills_carry_their_orders_client_order_ids() {
-        let disconnect = Utc::now() - chrono::Duration::minutes(10);
-        let reconnect = Utc::now() - chrono::Duration::minutes(5);
+        let disconnect = Timestamp::now() - SignedDuration::from_mins(10);
+        let reconnect = Timestamp::now() - SignedDuration::from_mins(5);
         let trade = |id: i64| {
             serde_json::json!({
                 "symbol": "BTCUSDT", "id": id, "orderId": id, "price": "100", "qty": "1",
                 "commission": "0", "commissionAsset": "USDT",
-                "time": (disconnect + chrono::Duration::minutes(1)).timestamp_millis(),
+                "time": (disconnect + SignedDuration::from_mins(1)).as_millisecond(),
                 "isBuyer": true, "isMaker": false, "isBestMatch": true,
             })
         };
@@ -8026,7 +8020,7 @@ mod tests {
     /// reaches past its end, without the executions after it.
     #[tokio::test]
     async fn a_span_walk_pages_by_id_and_stops_past_the_end() {
-        let start = Utc::now().timestamp_millis() - 600_000;
+        let start = Timestamp::now().as_millisecond() - 600_000;
         let end = start + 10_000;
         let trade = |id: i64, time: i64| {
             serde_json::json!({
@@ -8085,13 +8079,13 @@ mod tests {
     #[tokio::test]
     async fn fetch_trades_returns_only_the_span() {
         // Half a millisecond in, so a trade at the start of its millisecond is before it.
-        let start = DateTime::from_timestamp_millis(
-            (Utc::now() - chrono::Duration::minutes(10)).timestamp_millis(),
+        let start = Timestamp::from_millisecond(
+            (Timestamp::now() - SignedDuration::from_mins(10)).as_millisecond(),
         )
         .unwrap()
-            + chrono::Duration::microseconds(500);
-        let end = start + chrono::Duration::seconds(10);
-        let (start_ms, end_ms) = (start.timestamp_millis(), end.timestamp_millis());
+            + SignedDuration::from_micros(500);
+        let end = start + SignedDuration::from_secs(10);
+        let (start_ms, end_ms) = (start.as_millisecond(), end.as_millisecond());
         let trade = |id: i64, time: i64| {
             serde_json::json!({
                 "symbol": "BTCUSDT", "id": id, "orderId": id, "price": "100", "qty": "1",
@@ -8164,8 +8158,8 @@ mod tests {
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(
             std::slice::from_ref(&btc),
-            Utc::now() - chrono::Duration::minutes(10),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(10),
+            Timestamp::now(),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         // Paused: once the read is waiting, the clock jumps to the recovery timeout.
@@ -8234,8 +8228,8 @@ mod tests {
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(
             &instruments,
-            Utc::now() - chrono::Duration::minutes(10),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(10),
+            Timestamp::now(),
         );
         let (tx, _rx) = mpsc::unbounded_channel();
         // Paused: once every read is waiting, the clock jumps to the recovery timeout.
@@ -8309,7 +8303,7 @@ mod tests {
     fn an_ended_order_row_without_a_fill_reports_it_unknown() {
         use crate::order::state::{Expired, Filled, InactiveOrderState};
         let key = spot_key("BTCUSDT", "a");
-        let ended = Utc.timestamp_millis_opt(1_700_000_060_000).unwrap();
+        let ended = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
         let id = OrderId::new("7");
         let row = |status: &str, executed_qty: Option<&str>| {
             let mut row = order_row("a", status);
@@ -8353,7 +8347,7 @@ mod tests {
     fn an_ended_order_row_says_how_the_order_ended() {
         use crate::order::state::{Expired, Filled, InactiveOrderState};
         let key = spot_key("BTCUSDT", "a");
-        let ended = Utc.timestamp_millis_opt(1_700_000_060_000).unwrap();
+        let ended = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
         let id = OrderId::new("7");
 
         let mut filled = order_row("a", "FILLED");
@@ -8535,7 +8529,7 @@ mod tests {
         assert!(client.rate_limiter.signing_clock().is_none());
         assert_eq!(client.host_clock_lead(), None);
 
-        let host_ms = Utc::now().timestamp_millis();
+        let host_ms = Timestamp::now().as_millisecond();
         let read: crate::client::binance::server_time::ReadServerTime =
             Arc::new(move || Box::pin(async move { Ok(host_ms - 2_000) }));
         client.rate_limiter = Arc::new(
@@ -8550,7 +8544,7 @@ mod tests {
 
         let lead = client.host_clock_lead().unwrap();
         assert!(
-            lead >= TimeDelta::seconds(2) && lead < TimeDelta::seconds(3),
+            lead >= SignedDuration::from_secs(2) && lead < SignedDuration::from_secs(3),
             "{lead}"
         );
     }
@@ -8668,7 +8662,7 @@ mod tests {
     #[tokio::test]
     async fn a_repeated_instrument_name_is_read_once() {
         async fn read(instruments: &[InstrumentNameExchange]) -> [usize; 4] {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let server = wiremock::MockServer::start().await;
             wiremock::Mock::given(wiremock::matchers::method("GET"))
                 .and(wiremock::matchers::path("/api/v3/openOrders"))
@@ -8684,7 +8678,7 @@ mod tests {
                     serde_json::json!([{
                         "symbol": "BTCUSDT", "id": 1, "orderId": 7, "price": "100", "qty": "1",
                         "commission": "0", "commissionAsset": "USDT",
-                        "time": (now - chrono::Duration::minutes(5)).timestamp_millis(),
+                        "time": (now - SignedDuration::from_mins(5)).as_millisecond(),
                         "isBuyer": true, "isMaker": false, "isBestMatch": true,
                     }]),
                 ))
@@ -8705,7 +8699,7 @@ mod tests {
 
             let orders = client.fetch_open_orders(instruments).await.unwrap();
             let trades = client
-                .fetch_trades(now - chrono::Duration::minutes(10), now, instruments)
+                .fetch_trades(now - SignedDuration::from_mins(10), now, instruments)
                 .await
                 .unwrap();
             let snapshot = client.account_snapshot(&[], instruments).await.unwrap();
@@ -8759,11 +8753,11 @@ mod tests {
         );
         client.rest = rest_at(&server);
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         let fetched = client.fetch_balances(&[]).await.unwrap();
-        let retried = Utc::now();
+        let retried = Timestamp::now();
         let snapshot = client.account_snapshot(&[], &[]).await.unwrap();
-        let after = Utc::now();
+        let after = Timestamp::now();
 
         let within = |time, from, to| {
             assert!(
@@ -8788,7 +8782,7 @@ mod tests {
     #[tokio::test]
     async fn a_balance_read_is_stamped_on_binances_clock_when_the_host_clock_leads() {
         use crate::client::binance::shared::REST_BALANCE_LAG;
-        const LEAD: TimeDelta = TimeDelta::seconds(60);
+        const LEAD: SignedDuration = SignedDuration::from_secs(60);
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/api/v3/account"))
@@ -8807,13 +8801,13 @@ mod tests {
         );
         let clock = StreamClock::shared(client.rate_limiter.signing_clock());
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         let fetched = client.fetch_balances(&[]).await.unwrap();
         let snapshot = client.account_snapshot(&[], &[]).await.unwrap();
         let restated = read_spot_restatement(&client.rest, &client.rate_limiter, &[], &clock, None)
             .await
             .unwrap();
-        let after = Utc::now();
+        let after = Timestamp::now();
 
         let [restated] = restated.as_slice() else {
             panic!("one balance: {restated:?}");
@@ -8869,11 +8863,11 @@ mod tests {
         let failed = read_spot_restatement(&rest, &limiter, &btc, &clock, None).await;
         assert!(failed.is_err(), "{failed:?}");
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         let sent = read_spot_restatement(&rest, &limiter, &btc, &clock, None)
             .await
             .unwrap();
-        let after = Utc::now();
+        let after = Timestamp::now();
 
         let [event] = sent.as_slice() else {
             panic!("one balance: {sent:?}");
@@ -9041,7 +9035,7 @@ mod tests {
                 OrderKind::Limit,
                 &Open::new(
                     VenueOrderId::Assigned(OrderId::new(n.to_string())),
-                    Utc::now(),
+                    Timestamp::now(),
                     Decimal::ZERO,
                 ),
             );
@@ -9134,8 +9128,8 @@ mod tests {
         let mut unrecovered = UnrecoveredFills::default();
         unrecovered.open(
             &[InstrumentNameExchange::new("BTCUSDT")],
-            Utc::now() - chrono::Duration::minutes(1),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_mins(1),
+            Timestamp::now(),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
 
@@ -9249,7 +9243,7 @@ mod tests {
             OrderKind::Limit,
             &Open::new(
                 VenueOrderId::Assigned(OrderId::new("9")),
-                Utc::now(),
+                Timestamp::now(),
                 Decimal::ZERO,
             ),
         );
@@ -9335,7 +9329,7 @@ mod tests {
             OrderKind::Limit,
             &Open::new(
                 VenueOrderId::Assigned(OrderId::new("7")),
-                Utc::now(),
+                Timestamp::now(),
                 Decimal::ZERO,
             ),
         );
@@ -9509,7 +9503,11 @@ mod tests {
             &spot_key("BTCUSDT", "old"),
             Decimal::TWO,
             OrderKind::Limit,
-            &Open::new(VenueOrderId::ClientAssigned, Utc::now(), Decimal::ZERO),
+            &Open::new(
+                VenueOrderId::ClientAssigned,
+                Timestamp::now(),
+                Decimal::ZERO,
+            ),
         );
 
         let sent = check_spot(&server, &known).await;

@@ -92,7 +92,7 @@ use super::carried::{CarriedFills, carry_into_open};
 use super::common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter, OpenOrder,
     OpenOrderListing, UserFill, cancel_outcome, cancel_refusal, cid_to_cloid, classify_order,
-    cloid_to_cid, instrument_to_spot_coin, millis_to_datetime, open_order_to_order, open_orders,
+    cloid_to_cid, instrument_to_spot_coin, millis_to_timestamp, open_order_to_order, open_orders,
     parse_decimal, parse_side, placement_state, span_millis, spot_balances, spot_base_quote,
     spot_pair_to_instrument, user_fills_by_time,
 };
@@ -126,11 +126,11 @@ use crate::{
     },
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
-use chrono::{DateTime, Utc};
 use ethers::signers::Signer;
 use fnv::FnvHashSet;
 use futures::{StreamExt, stream::BoxStream};
 use hyperliquid_rust_sdk::{ExchangeClient, InfoClient, Message, Subscription};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -465,7 +465,7 @@ impl ExecutionClient for HyperliquidSpotClient {
         let address = self.wallet_h160();
 
         // The balances' time: the read describes the account no earlier than this.
-        let sent = Utc::now();
+        let sent = Timestamp::now();
         // Fetch spot token balances and open orders concurrently
         let (token_balances, open_orders) = tokio::try_join!(
             async {
@@ -915,7 +915,7 @@ impl ExecutionClient for HyperliquidSpotClient {
                     state: Ok(Cancelled::new(
                         cancelled_id.clone(),
                         // SDK cancel response omits server timestamp; use local clock.
-                        Utc::now(),
+                        Timestamp::now(),
                         // Nor does it carry the filled quantity.
                         None,
                     )),
@@ -1114,7 +1114,7 @@ impl ExecutionClient for HyperliquidSpotClient {
         let address = self.wallet_h160();
 
         // The balances' time: the read describes the account no earlier than this.
-        let sent = Utc::now();
+        let sent = Timestamp::now();
         let token_balances = self
             .info_client
             .user_token_balances(address)
@@ -1165,8 +1165,8 @@ impl ExecutionClient for HyperliquidSpotClient {
     /// [`ConnectivityError::Timeout`]: whether the pair is listed is then unknown.
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         self.check_instruments(instruments).await?;
@@ -1339,8 +1339,8 @@ fn spot_open_orders(
 fn spot_trades(
     fills: &[UserFill],
     pairs: &SpotPairs,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     instruments: &[InstrumentNameExchange],
 ) -> Result<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>, UnindexedClientError> {
     let instrument_filter = InstrumentFilter::new(instruments);
@@ -1368,7 +1368,7 @@ fn spot_trades(
         };
         let fee = parse_decimal(&fill.fee, "fee").unwrap_or(Decimal::ZERO);
 
-        let Some(time_exchange) = millis_to_datetime(fill.time) else {
+        let Some(time_exchange) = millis_to_timestamp(fill.time) else {
             warn!(time = fill.time, "Invalid fill timestamp, skipping");
             continue;
         };
@@ -1436,7 +1436,7 @@ fn fill_to_account_event(
     let price = parse_decimal(&fill.px, "fill.px")?;
     let quantity = parse_decimal(&fill.sz, "fill.sz")?;
     let fee = parse_decimal(&fill.fee, "fill.fee").unwrap_or(Decimal::ZERO);
-    let time_exchange = millis_to_datetime(fill.time)?;
+    let time_exchange = millis_to_timestamp(fill.time)?;
 
     let quote_asset = pair.quote();
     let instrument = spot_pair_to_instrument(pair);
@@ -1503,6 +1503,7 @@ fn order_update_to_account_event(
 mod tests {
     use super::super::spot_coins::test_spot_pairs;
     use crate::client::dedup::{dedup_key_from_event, is_duplicate};
+    use jiff::SignedDuration;
 
     mod order_recovery {
         use super::super::super::common::info_tests::info_client_against;
@@ -1882,11 +1883,11 @@ mod tests {
                     .await;
             }
 
-            let before = Utc::now();
+            let before = Timestamp::now();
             let fetched = client.fetch_balances(&[]).await.unwrap();
-            let between = Utc::now();
+            let between = Timestamp::now();
             let snapshot = client.account_snapshot(&[], &[]).await.unwrap();
-            let after = Utc::now();
+            let after = Timestamp::now();
 
             assert_eq!((fetched.len(), snapshot.balances.len()), (1, 1));
             // Each read's balances against the span its requests were sent in.
@@ -2338,8 +2339,8 @@ mod tests {
                 .iter()
                 .map(|name| InstrumentNameExchange::new(*name))
                 .collect();
-            let end = Utc::now();
-            let start = end - chrono::TimeDelta::hours(1);
+            let end = Timestamp::now();
+            let start = end - SignedDuration::from_hours(1);
             [
                 (
                     "account_snapshot",
@@ -2396,8 +2397,8 @@ mod tests {
                 }
             }
             // Checked even over an empty span (ending before it starts), which reads nothing.
-            let start = Utc::now();
-            let end = start - chrono::TimeDelta::hours(1);
+            let start = Timestamp::now();
+            let end = start - SignedDuration::from_hours(1);
             let instrument = InstrumentNameExchange::new("HYPE-PURR-SPOT");
             assert!(
                 matches!(
@@ -2732,7 +2733,7 @@ mod tests {
             let id = VenueOrderId::Assigned(OrderId::new("7"));
             let open = Open {
                 id: id.clone(),
-                time_exchange: Utc::now(),
+                time_exchange: Timestamp::now(),
                 filled_quantity: Decimal::ZERO,
             };
             client
@@ -3090,8 +3091,8 @@ mod tests {
         .unwrap()
     }
 
-    fn fill_time() -> DateTime<Utc> {
-        millis_to_datetime(1714100000000).unwrap()
+    fn fill_time() -> Timestamp {
+        millis_to_timestamp(1714100000000).unwrap()
     }
 
     #[test]
