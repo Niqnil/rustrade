@@ -703,6 +703,26 @@ mod tests {
         assert!(!temp.exists());
     }
 
+    // The error `unlink` gives for a directory differs by platform (`EPERM` on macOS).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_temporary_path_that_cannot_be_removed_fails_the_write_with_its_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ledger_path(&dir);
+        let temp = dir.path().join("key.allowance.tmp");
+        fs::create_dir(&temp).unwrap();
+        let clock = Clock::new();
+        let allowance = open(&path, 2, DAY, &clock);
+        let Err(AllowanceError::File {
+            path: named, kind, ..
+        }) = allowance.try_acquire().await
+        else {
+            panic!("the temporary path is a directory")
+        };
+        assert_eq!((named, kind), (temp, io::ErrorKind::IsADirectory));
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn a_request_dated_in_the_future_still_counts() {
         let dir = tempfile::tempdir().unwrap();
