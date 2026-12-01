@@ -381,8 +381,8 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///   This is the race `to_venue` exists to model; booking on observation made the cancel win every
 ///   time, at any latency.
 ///
-/// At `latency_ms: 0` the two instants coincide on every request, so none of this moves a result
-/// that a zero-latency run already produced.
+/// With a `to_venue` of zero the two instants coincide on every request, so none of this moves a
+/// result that a zero-latency run already produced.
 ///
 /// # A cancel-then-open group
 /// An [`ExecutionRequest::CancelThenOpen`] issued at `T` reaches the venue at `T + to_venue`, where
@@ -2036,7 +2036,7 @@ mod tests {
     use rustrade_execution::{
         AccountSnapshot, MarginEffect, PeriodicMarginInterest, SpotMarginConfig,
         balance::{AssetBalance, Balance},
-        client::mock::MockExecutionConfig,
+        client::mock::{MockExecutionConfig, VenueLatency},
         exchange::mock::VenueInstrumentMarket,
         fill::{MarketOrderTiming, NextBarPrice, StaleMarketPolicy},
         holding_cost::DayCount,
@@ -2077,6 +2077,7 @@ mod tests {
         }
     }
 
+    /// A venue with a round trip of `latency_ms`, split evenly between the legs.
     fn config(latency_ms: u64) -> MockExecutionConfig {
         MockExecutionConfig::new(
             EXCHANGE,
@@ -2085,7 +2086,7 @@ mod tests {
                 balances: vec![funded("btc", dec!(100)), funded("usdt", dec!(10_000_000))],
                 instruments: vec![],
             },
-            latency_ms,
+            VenueLatency::round_trip(std::time::Duration::from_millis(latency_ms)),
         )
     }
 
@@ -4226,7 +4227,7 @@ mod tests {
     /// things stamped `T`, a venue acts on what it was handed before it is shown anything else.
     /// That is what an earlier design did structurally by booking every request before the source
     /// was peeked, and keeping it is what makes booking at the arrival instant leave every
-    /// existing result untouched at `latency_ms: 0`, where the two instants coincide on every
+    /// existing result untouched at a `to_venue` of zero, where the two instants coincide on every
     /// request.
     #[tokio::test]
     async fn a_tick_at_the_arrival_instant_does_not_price_the_order() {
@@ -4342,7 +4343,7 @@ mod tests {
     /// prices, differing by exactly the ticks that printed while the order was in flight.
     ///
     /// This is the property modelling `to_venue` is *for*. While a market order was priced from
-    /// the snapshot its own request carried, `latency_ms` changed only when a result was delivered
+    /// the snapshot its own request carried, latency changed only when a result was delivered
     /// and never what it was — so a backtest could raise it to any value and report identical
     /// fills, which is a silent way of saying latency does not matter.
     #[tokio::test]
@@ -4384,6 +4385,115 @@ mod tests {
             fill_price_at(200).await,
             dec!(110),
             "a 100ms outbound leg carries the order over the tick at 50, and it pays that market"
+        );
+    }
+
+    /// A latency leg longer than the simulated clock's whole range is a returned error, naming
+    /// the leg, whether or not a `SignedDuration` could hold it. A leg of exactly that range is
+    /// accepted.
+    #[test]
+    fn add_venue_refuses_a_latency_leg_longer_than_the_simulated_clock() {
+        let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        let range =
+            std::time::Duration::try_from(Timestamp::MAX.duration_since(Timestamp::MIN)).unwrap();
+        let past_range = range + std::time::Duration::from_nanos(1);
+        assert!(
+            SignedDuration::try_from(past_range).is_ok(),
+            "the case past the clock's range must not be refused only as a SignedDuration"
+        );
+
+        for latency in [
+            VenueLatency::new(range, std::time::Duration::ZERO),
+            VenueLatency::new(std::time::Duration::ZERO, range),
+        ] {
+            let mut config = config(0);
+            config.latency = latency;
+            assert!(
+                SimExecutionBuilder::new(&instruments)
+                    .add_venue(config)
+                    .is_ok(),
+                "a leg of the clock's whole range is accepted: {latency:?}"
+            );
+        }
+
+        for (latency, leg) in [
+            (
+                VenueLatency::new(std::time::Duration::MAX, std::time::Duration::ZERO),
+                "to_venue",
+            ),
+            (
+                VenueLatency::new(std::time::Duration::ZERO, std::time::Duration::MAX),
+                "from_venue",
+            ),
+            (
+                VenueLatency::new(past_range, std::time::Duration::ZERO),
+                "to_venue",
+            ),
+            (
+                VenueLatency::new(std::time::Duration::ZERO, past_range),
+                "from_venue",
+            ),
+        ] {
+            let mut config = config(0);
+            config.latency = latency;
+            let Err(RustradeError::ExecutionBuilder(message)) =
+                SimExecutionBuilder::new(&instruments).add_venue(config)
+            else {
+                panic!("a leg longer than the clock's range is refused: {latency:?}");
+            };
+            assert!(message.contains(leg), "{message}");
+        }
+    }
+
+    /// The two legs are applied separately: the order is priced at the market when `to_venue` ends,
+    /// and its fill reaches the `Engine` `from_venue` after that. Swapping the legs, or applying
+    /// one twice, prices it or delivers it at another instant.
+    #[tokio::test]
+    async fn each_latency_leg_is_applied_on_its_own_side_of_the_venue() {
+        let mut config = config(0);
+        config.latency = VenueLatency::new(
+            std::time::Duration::from_millis(160),
+            std::time::Duration::from_millis(40),
+        );
+        let mut harness = Harness::with_config(
+            config,
+            vec![
+                market(0, dec!(100)),
+                market(50, dec!(110)),
+                // The last tick before the order arrives at 160.
+                market(150, dec!(120)),
+                // The fill is booked at 160 and reaches the `Engine` at 200, between these two.
+                market(190, dec!(100)),
+                market(210, dec!(100)),
+                market(400, dec!(100)),
+            ],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(0));
+        harness.send_open(dec!(1));
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            trade_prices(&events),
+            vec![dec!(120)],
+            "priced at the market the order reached after its 160ms way to the venue"
+        );
+        let labels = events.iter().map(label).collect::<Vec<_>>();
+        let trade = labels
+            .iter()
+            .position(|label| *label == "trade")
+            .expect("the order fills");
+        assert_eq!(
+            labels[..trade]
+                .iter()
+                .filter(|label| **label == "market")
+                .count(),
+            3,
+            "the fill arrives after the ticks at 50, 150 and 190 and before the one at 210: \
+             {labels:?}"
         );
     }
 

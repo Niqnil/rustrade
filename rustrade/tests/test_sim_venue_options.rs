@@ -128,7 +128,7 @@ fn mock_config(balances: Vec<AssetBalance<AssetNameExchange>>) -> MockExecutionC
             balances,
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
 }
 

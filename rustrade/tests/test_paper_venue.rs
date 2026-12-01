@@ -7,7 +7,7 @@
 //! `ExecutionBuilder::add_paper`, its `ExecutionManager`, and requests sent on the execution
 //! channel, all on tokio's paused clock with a `TokioClock`. The reference run steps the
 //! market-driven `SimulatedVenue` a backtest uses through the same script by hand, booking each
-//! request half the latency after it was sent, as `SimRunner` does.
+//! request its `to_venue` leg after it was sent, as `SimRunner` does.
 //!
 //! The script covers a limit order resting and then filled by the market, a market order whose
 //! price moves while it is on its way to the venue, and an order expiring at its deadline with no
@@ -179,7 +179,9 @@ fn config() -> MockExecutionConfig {
             balances: vec![funded("btc", dec!(10)), funded("usdt", dec!(100_000))],
             instruments: vec![],
         },
-        LATENCY_MS,
+        rustrade_execution::client::mock::VenueLatency::round_trip(
+            std::time::Duration::from_millis(LATENCY_MS),
+        ),
     )
     .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
         0.001
@@ -282,9 +284,11 @@ async fn paper_run() -> Vec<Booked> {
 }
 
 /// The reference run: the backtest's market-driven venue, stepped through the same script by
-/// hand, each request booked half the latency after it was sent.
+/// hand, each request booked its `to_venue` leg after it was sent.
 fn backtest_run() -> Vec<Booked> {
-    let (name, mut venue) = backtest_venue(&config());
+    let config = config();
+    let to_venue_ms = i64::try_from(config.latency.to_venue.as_millis()).unwrap();
+    let (name, mut venue) = backtest_venue(&config);
 
     // What the venue owes, in the order it falls due.
     enum Input {
@@ -299,10 +303,7 @@ fn backtest_run() -> Vec<Booked> {
                 offset_ms,
                 Input::Market(observe(&mut state, &trade_event(offset_ms, price))),
             ),
-            Step::Order(request, cid) => (
-                offset_ms + (LATENCY_MS / 2) as i64,
-                Input::Book(*request, cid),
-            ),
+            Step::Order(request, cid) => (offset_ms + to_venue_ms, Input::Book(*request, cid)),
         })
         .collect::<Vec<_>>();
     inputs.sort_by_key(|(offset_ms, _)| *offset_ms);

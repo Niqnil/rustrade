@@ -136,7 +136,7 @@ fn venue(instruments: usize, held: usize, liquidation: bool) -> SimulatedVenue {
             balances,
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_spot_margin(spot_margin);
     let map: FnvHashMap<_, _> = (0..instruments).map(|i| (name(i), spot(i))).collect();

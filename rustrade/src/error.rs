@@ -78,9 +78,9 @@ pub enum RustradeError {
     ///   the request that provoked it. It outranks every later source event, the simulated clock
     ///   never advances, and the market source is never drawn again. No discrete-event simulator
     ///   can resolve such a cycle by scheduling alone: there is no instant at which to place the
-    ///   response that is both "after its cause" and "before the next input". `latency_ms` is
-    ///   split into two legs of whole milliseconds, each `latency_ms / 2`, so any value below 2 is
-    ///   a zero round trip.
+    ///   response that is both "after its cause" and "before the next input". The round trip is
+    ///   zero when both legs of the venue's
+    ///   [`latency`](rustrade_execution::client::mock::MockExecutionConfig::latency) are zero.
     /// - **Running ahead of the source.** At a non-zero round trip simulated time does advance from
     ///   fill to fill, but the run is still abandoned once `limit` account events fall before the
     ///   next source event. A strategy that answers each fill with more than one order multiplies
@@ -94,7 +94,7 @@ pub enum RustradeError {
     ///
     /// # Fixing it
     /// Stop the strategy generating orders in response to its own account events. A non-zero
-    /// round trip (`latency_ms` of 2 or more) ends only the zero-delay kind. Raising
+    /// round trip (either latency leg above zero) ends only the zero-delay kind. Raising
     /// [`SimRunner::with_feedback_limit`] is right only when the burst is genuine, such as a tick
     /// crossing thousands of resting orders at once; for a zero-delay cycle it only delays the
     /// report, as no limit ends one.
@@ -108,7 +108,8 @@ pub enum RustradeError {
         "simulated feedback loop on {exchange} at {time}: {limit} account events were delivered \
          with no source event or venue deadline in between. Usually the strategy is trading on its \
          own fills faster than the source supplies events: stop generating orders from its own \
-         account events (a venue latency_ms below 2 is a zero round trip, which no limit ends). \
+         account events (a venue latency of zero both ways is a zero round trip, which no limit \
+         ends). \
          If one tick genuinely filled that many resting orders, raise the limit"
     )]
     SimFeedbackLoop {

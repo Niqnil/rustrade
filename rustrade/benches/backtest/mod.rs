@@ -84,7 +84,7 @@ const CONFIG: &str = r#"
     "executions": [
       {
         "mocked_exchange": "binance_spot",
-        "latency_ms": 100,
+        "latency": { "to_venue": "50ms", "from_venue": "50ms" },
         "fee_model": { "Percentage": { "rate": "0.05" } },
         "initial_state": {
           "exchange": "binance_spot",

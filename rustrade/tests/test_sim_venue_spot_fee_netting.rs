@@ -126,7 +126,7 @@ fn venue(fee_model: FeeModelConfig, spot_fee_asset: SpotFeeAsset) -> SimulatedVe
             balances: vec![funded(base(), INITIAL_BASE), funded(quote(), INITIAL_QUOTE)],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(fee_model)
     .with_spot_fee_asset(spot_fee_asset);

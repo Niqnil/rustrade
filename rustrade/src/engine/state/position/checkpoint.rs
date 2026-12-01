@@ -605,7 +605,7 @@ mod tests {
                     isolated: None,
                 }],
             },
-            0,
+            rustrade_execution::client::mock::VenueLatency::ZERO,
         );
         let mut venue = SimulatedVenue::new_market_driven(
             &config,
