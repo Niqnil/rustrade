@@ -47,7 +47,13 @@ mod tests {
         assert_eq!(at("1970-01-01T00:00:00.0015Z"), 1);
         assert_eq!(at("1969-12-31T23:59:59.9995Z"), -1);
         assert_eq!(at("1969-12-31T23:59:59.999Z"), -1);
-        assert_eq!(floor_millis(Timestamp::MAX), Timestamp::MAX.as_millisecond());
-        assert_eq!(floor_millis(Timestamp::MIN), Timestamp::MIN.as_millisecond());
+        assert_eq!(
+            floor_millis(Timestamp::MAX),
+            Timestamp::MAX.as_millisecond()
+        );
+        assert_eq!(
+            floor_millis(Timestamp::MIN),
+            Timestamp::MIN.as_millisecond()
+        );
     }
 }

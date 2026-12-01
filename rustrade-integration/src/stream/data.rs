@@ -1,5 +1,5 @@
-use jiff::Timestamp;
 use futures::Stream;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Generic `DataStream`.

@@ -710,16 +710,8 @@ mod tests {
     #[test]
     fn every_local_time_on_a_spring_forward_day_is_placed_by_the_rule() {
         for (zone, date, gap_start) in [
-            (
-                new_york(),
-                civil::date(2026, 3, 8),
-                at(2, 0),
-            ),
-            (
-                london(),
-                civil::date(2027, 3, 28),
-                at(1, 0),
-            ),
+            (new_york(), civil::date(2026, 3, 8), at(2, 0)),
+            (london(), civil::date(2027, 3, 28), at(1, 0)),
         ] {
             let gap_end = gap_start + SignedDuration::from_hours(1);
             let mut time = gap_start - SignedDuration::from_mins(5);
@@ -750,16 +742,8 @@ mod tests {
     #[test]
     fn every_local_time_on_a_fall_back_day_is_placed_by_the_rule() {
         for (zone, date, overlap_start) in [
-            (
-                new_york(),
-                civil::date(2026, 11, 1),
-                at(1, 0),
-            ),
-            (
-                london(),
-                civil::date(2026, 10, 25),
-                at(1, 0),
-            ),
+            (new_york(), civil::date(2026, 11, 1), at(1, 0)),
+            (london(), civil::date(2026, 10, 25), at(1, 0)),
         ] {
             let overlap_end = overlap_start + SignedDuration::from_hours(1);
             let mut time = overlap_start - SignedDuration::from_mins(5);
@@ -894,7 +878,10 @@ mod tests {
         assert!(london > close, "Europe/London sorts after America/New_York");
         assert!(DailyClose::new(at(15, 0), self::london()) < close);
         assert_eq!(close.cmp(&close), Ordering::Equal);
-        assert_eq!((london.close(), london.zone()), (at(16, 0), &self::london()));
+        assert_eq!(
+            (london.close(), london.zone()),
+            (at(16, 0), &self::london())
+        );
     }
 
     fn date(y: i16, m: i8, d: i8) -> Date {

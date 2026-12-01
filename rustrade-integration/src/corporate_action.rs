@@ -30,9 +30,9 @@
 //! [`CorporateAction`](rustrade_instrument::corporate_action::CorporateAction) descriptor via its
 //! own adapter.
 
-use jiff::civil::Date;
 use derive_more::Constructor;
 use futures::Stream;
+use jiff::civil::Date;
 use smol_str::SmolStr;
 
 #[doc(inline)]

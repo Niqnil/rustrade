@@ -24,9 +24,7 @@ where
 /// Deserialise a `u64` milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
 /// A value past the latest instant a `Timestamp` can hold is refused with an error.
-pub fn de_u64_epoch_ms_as_timestamp<'de, D>(
-    deserializer: D,
-) -> Result<jiff::Timestamp, D::Error>
+pub fn de_u64_epoch_ms_as_timestamp<'de, D>(deserializer: D) -> Result<jiff::Timestamp, D::Error>
 where
     D: serde::de::Deserializer<'de>,
 {
@@ -89,9 +87,7 @@ where
 }
 
 /// The instant `epoch_ms` milliseconds after the epoch, or an error past a `Timestamp`'s range.
-fn epoch_ms_as_timestamp<E: serde::de::Error>(
-    epoch_ms: u64,
-) -> Result<jiff::Timestamp, E> {
+fn epoch_ms_as_timestamp<E: serde::de::Error>(epoch_ms: u64) -> Result<jiff::Timestamp, E> {
     timestamp_from_epoch_duration(std::time::Duration::from_millis(epoch_ms))
         .ok_or_else(|| E::custom(format!("epoch_ms out of range: {epoch_ms}")))
 }
@@ -144,13 +140,9 @@ mod tests {
     #[derive(serde::Deserialize)]
     struct U64Ms(#[serde(deserialize_with = "de_u64_epoch_ms_as_timestamp")] Timestamp);
     #[derive(serde::Deserialize)]
-    struct StrU64Ms(
-        #[serde(deserialize_with = "de_str_u64_epoch_ms_as_timestamp")] Timestamp,
-    );
+    struct StrU64Ms(#[serde(deserialize_with = "de_str_u64_epoch_ms_as_timestamp")] Timestamp);
     #[derive(serde::Deserialize)]
-    struct StrF64Ms(
-        #[serde(deserialize_with = "de_str_f64_epoch_ms_as_timestamp")] Timestamp,
-    );
+    struct StrF64Ms(#[serde(deserialize_with = "de_str_f64_epoch_ms_as_timestamp")] Timestamp);
     #[derive(serde::Deserialize)]
     struct StrDecimalS(
         #[serde(deserialize_with = "de_str_decimal_epoch_s_as_timestamp")] Timestamp,

@@ -1,9 +1,9 @@
+use derive_more::Constructor;
 use jiff::{
     Timestamp,
     civil::{Date, Time},
     tz::Offset,
 };
-use derive_more::Constructor;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Example code: panics acceptable for demonstration
 
-use jiff::Timestamp;
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
 use reqwest::{RequestBuilder, StatusCode};
 use rustrade_instrument::asset::name::AssetNameInternal;
 use rustrade_integration::{

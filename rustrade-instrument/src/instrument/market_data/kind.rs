@@ -37,8 +37,10 @@ impl Display for MarketDataInstrumentKind {
                 MarketDataInstrumentKind::Spot => "spot".to_string(),
                 MarketDataInstrumentKind::Perpetual => "perpetual".to_string(),
                 MarketDataInstrumentKind::Cfd => "cfd".to_string(),
-                MarketDataInstrumentKind::Future(contract) =>
-                    format!("future_{}-UTC", jiff::tz::Offset::UTC.to_datetime(contract.expiry).date()),
+                MarketDataInstrumentKind::Future(contract) => format!(
+                    "future_{}-UTC",
+                    jiff::tz::Offset::UTC.to_datetime(contract.expiry).date()
+                ),
                 MarketDataInstrumentKind::Option(contract) => format!(
                     "option_{}_{}_{}-UTC_{}",
                     contract.kind,
