@@ -709,10 +709,10 @@ impl PositionSeed {
     /// ([`CashFlow::loan`](rustrade_execution::cash_flow::CashFlow::loan)), which links it to the
     /// order whenever it is stamped. A venue can stamp it before the seed's `time_enter`, as
     /// Binance stamps an `ON_BORROW` charge at the start of the hour the loan was taken in, and it
-    /// is still applied. So, unlike other flows (see [`Self::with_carry`]), the seeded carry, in
-    /// [`Self::with_carry`] and [`Self::with_carry_base`], must leave out the charges on these
-    /// orders' loans, or they are counted twice. A charge in any other asset is always added:
-    /// [`AssetCarry::other`] starts empty.
+    /// is still applied. So, unlike other flows (see [`Self::with_carry`]), carry set with
+    /// [`Self::with_carry`] or [`Self::with_carry_base`] must leave out the charges on these
+    /// orders' loans, or they are counted twice. A charge in any other asset cannot be counted
+    /// twice: [`AssetCarry::other`] starts empty, as no seed sets it.
     ///
     /// An order is not checked against the other seeds: the same order in two positions on one
     /// instrument makes a charge on its loan [`SeveralOpen`](CarryUpdate::SeveralOpen).

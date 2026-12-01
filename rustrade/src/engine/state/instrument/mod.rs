@@ -1898,8 +1898,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   position seeded with [`PositionSeed`](super::position::PositionSeed) names only the
     ///   orders given to
     ///   [`PositionSeed::with_orders_enter`](super::position::PositionSeed::with_orders_enter),
-    ///   and its seeded carry must leave out the charges on their loans, which are applied
-    ///   whenever stamped.
+    ///   and its seeded carry ([`with_carry`](super::position::PositionSeed::with_carry),
+    ///   [`with_carry_base`](super::position::PositionSeed::with_carry_base)) must leave out the
+    ///   charges on their loans, which are applied whenever stamped.
     /// - [`SeveralOpen`](CarryUpdate::SeveralOpen) for a flow that names no loan under
     ///   [`OmsMode::Hedging`]: the venue charges the instrument, not a slot, so which position the
     ///   flow belongs to is unknown. WARN.
@@ -5644,6 +5645,10 @@ mod tests {
         .with_orders_enter([OrderId::new("resting")])
         .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
         .unwrap();
+        assert_eq!(
+            state.position.positions[&PositionId::NETTING].orders_enter,
+            [OrderId::new("resting")]
+        );
 
         assert!(fill_after(&mut state, "resting", Side::Sell, dec!(1), 3600).is_none());
         assert!(fill_after(&mut state, "other", Side::Sell, dec!(1), 3700).is_none());
