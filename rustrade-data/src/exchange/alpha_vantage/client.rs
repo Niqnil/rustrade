@@ -5,6 +5,7 @@ use crate::{
     dividends::Dividend,
     earnings::EarningsRelease,
     exchange::{
+        allowance::RequestAllowance,
         http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, http_base_url, read_body_capped},
         pacer::Pacer,
     },
@@ -60,8 +61,12 @@ impl CalendarHorizon {
 /// A free key allows one request a second and 25 a day; premium plans allow more a minute. This
 /// client spaces its requests evenly, 50 a minute by default
 /// ([`with_requests_per_minute`](Self::with_requests_per_minute)). Clones share the pace;
-/// separate clients, or other programs using the same key, do not. The daily allowance is not
-/// tracked: a request over it is answered [`AlphaVantageError::Refused`].
+/// separate clients, or other programs using the same key, do not.
+///
+/// The daily allowance is tracked only when the client is given a [`RequestAllowance`]
+/// ([`with_allowance`](Self::with_allowance)), a count kept in a file that every client and
+/// program opening it shares. Without one, a request over the allowance is sent and answered
+/// [`AlphaVantageError::Refused`].
 ///
 /// # Errors and retries
 /// The client does not retry; see [`AlphaVantageError::is_transient`].
@@ -78,6 +83,8 @@ pub struct AlphaVantageClient {
     /// removed.
     api_key: String,
     pacer: Arc<Pacer>,
+    /// Counts every request sent, when the caller gave one.
+    allowance: Option<RequestAllowance>,
 }
 
 impl AlphaVantageClient {
@@ -107,6 +114,7 @@ impl AlphaVantageClient {
             base_url: DEFAULT_BASE_URL.to_owned(),
             api_key: api_key.to_owned(),
             pacer: Arc::new(Pacer::new(interval(DEFAULT_REQUESTS_PER_MINUTE))),
+            allowance: None,
         })
     }
 
@@ -131,6 +139,37 @@ impl AlphaVantageClient {
         }
     }
 
+    /// The same client counting every request it sends against `allowance`, such as a free key's
+    /// 25 a day, shared with every client and program that opens the same file.
+    ///
+    /// Each request is recorded once its turn in the pace comes, just before it is sent, and
+    /// counts whatever the answer. A request the allowance has no room for is not sent: it fails
+    /// with [`AlphaVantageError::Allowance`]. Clones share the allowance.
+    ///
+    /// Alpha Vantage does not say when its day resets, so a rolling window of 24 hours is the
+    /// closest match, and the count is an approximation: requests sent with the key without the
+    /// file are not seen, and Alpha Vantage's refusals are not recorded in it.
+    ///
+    /// # Example
+    /// ```no_run
+    /// # async fn example() -> Result<(), rustrade_data::exchange::alpha_vantage::AlphaVantageError> {
+    /// use rustrade_data::exchange::{allowance::RequestAllowance, alpha_vantage::AlphaVantageClient};
+    /// use std::{num::NonZeroU32, time::Duration};
+    ///
+    /// let day = Duration::from_secs(24 * 60 * 60);
+    /// let free_key = NonZeroU32::new(25).unwrap();
+    /// let allowance = RequestAllowance::open("/var/tmp/alpha-vantage.allowance", free_key, day)?;
+    /// let client = AlphaVantageClient::new("KEY")?.with_allowance(allowance);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_allowance(self, allowance: RequestAllowance) -> Self {
+        Self {
+            allowance: Some(allowance),
+            ..self
+        }
+    }
+
     /// `symbol`'s past quarterly earnings releases, oldest first. One request.
     ///
     /// A record is [`ReleaseStatus::Reported`] and public by the session bound of its date:
@@ -144,6 +183,8 @@ impl AlphaVantageClient {
     /// - [`AlphaVantageError::InvalidInput`] if `symbol` is empty.
     /// - [`AlphaVantageError::NotFound`] if Alpha Vantage has no earnings for `symbol`.
     /// - [`AlphaVantageError::Refused`] if Alpha Vantage refused the request.
+    /// - [`AlphaVantageError::Allowance`] if the client's allowance has no room, or its file
+    ///   cannot be used; nothing is sent.
     /// - Any other request error.
     ///
     /// [`ReleaseStatus::Reported`]: crate::earnings::ReleaseStatus::Reported
@@ -174,6 +215,8 @@ impl AlphaVantageClient {
     /// # Errors
     /// - [`AlphaVantageError::InvalidInput`] if `symbol` is empty.
     /// - [`AlphaVantageError::Refused`] if Alpha Vantage refused the request.
+    /// - [`AlphaVantageError::Allowance`] if the client's allowance has no room, or its file
+    ///   cannot be used; nothing is sent.
     /// - Any other request error.
     ///
     /// [`ReleaseStatus::Unknown`]: crate::earnings::ReleaseStatus::Unknown
@@ -211,6 +254,8 @@ impl AlphaVantageClient {
     /// # Errors
     /// - [`AlphaVantageError::InvalidInput`] if `symbol` is empty.
     /// - [`AlphaVantageError::Refused`] if Alpha Vantage refused the request.
+    /// - [`AlphaVantageError::Allowance`] if the client's allowance has no room, or its file
+    ///   cannot be used; nothing is sent.
     /// - [`AlphaVantageError::Decode`] if a row lacks its ex-date or has an amount that is not a
     ///   non-negative number.
     /// - Any other request error.
@@ -233,6 +278,9 @@ impl AlphaVantageClient {
     /// could otherwise cut the key and leave a part of it that no longer matches.
     pub(super) async fn get(&self, params: &[(&str, &str)]) -> Result<String, AlphaVantageError> {
         self.pacer.wait().await;
+        if let Some(allowance) = &self.allowance {
+            allowance.try_acquire().await?;
+        }
         // `without_url`: the URL carries the API key in its query.
         let transport = |e: reqwest::Error| AlphaVantageError::Http {
             message: self.scrubbed(e.without_url().to_string()),
@@ -274,6 +322,7 @@ impl std::fmt::Debug for AlphaVantageClient {
         f.debug_struct("AlphaVantageClient")
             .field("base_url", &self.base_url)
             .field("pacer", &self.pacer)
+            .field("allowance", &self.allowance)
             .finish_non_exhaustive()
     }
 }

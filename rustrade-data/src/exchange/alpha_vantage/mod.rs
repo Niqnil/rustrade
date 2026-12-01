@@ -17,6 +17,9 @@
 //!
 //! A free key allows 25 requests a day across all four. Each read is one request per company,
 //! so dividends and splits for a pool of 100 companies take 200 requests, eight days' allowance.
+//! To count them across clients and programs sharing a key, give the client a
+//! [`RequestAllowance`](crate::exchange::allowance::RequestAllowance)
+//! ([`AlphaVantageClient::with_allowance`]).
 //!
 //! # Data use
 //! Alpha Vantage's terms of service (<https://www.alphavantage.co/terms_of_service/>) grant the
