@@ -538,6 +538,7 @@ mod tests {
                 ask_amount: dec!(3.0),
             }
         );
+        assert_eq!(quote.time_exchange.as_millisecond(), 1704067200000);
 
         let book = only(transform::<MassiveServerCrypto, _>(
             &[("btc", "usd")],
@@ -552,6 +553,7 @@ mod tests {
             book.kind.best_ask,
             Some(Level::new(dec!(45240.0), dec!(3.0)))
         );
+        assert_eq!(book.time_exchange.as_millisecond(), 1704067200000);
         assert_eq!(book.kind.last_update_time, book.time_exchange);
     }
 
