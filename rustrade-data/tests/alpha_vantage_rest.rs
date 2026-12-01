@@ -536,8 +536,9 @@ async fn an_allowance_counts_every_request_sent_and_stops_the_next_before_it_is_
     let counted = client(&server).with_allowance(open());
 
     counted.dividends("XYZ").await.unwrap();
+    // A clone shares the allowance.
     assert!(matches!(
-        counted.dividends("XYZ").await,
+        counted.clone().dividends("XYZ").await,
         Err(AlphaVantageError::Api { status: 503, .. })
     ));
     let refused = counted.dividends("XYZ").await.unwrap_err();

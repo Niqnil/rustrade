@@ -28,6 +28,9 @@
 //!   [`RequestAllowance`] takes, so the processes sharing a file must run on one machine, with the
 //!   file on a local file system. Network file systems (NFS, SMB) are not supported. A program
 //!   that writes the file without taking the lock is not guarded against.
+//! - **No bound on the wait for the lock.** The lock is held only while the file is read and
+//!   replaced, but a program stopped while holding it (by a debugger, say) makes every other
+//!   opener wait until it is resumed or ends, each wait on a blocking thread.
 //! - **The window is fixed per file.** The file records its window, and opening it with another
 //!   window is an error ([`AllowanceError::WindowMismatch`]): counting it over a shorter window
 //!   would drop requests other programs still count. The limit is the opener's own; programs may
@@ -95,7 +98,8 @@ impl RequestAllowance {
     /// The file is created on the first request recorded, and `<path>.lock` and `<path>.tmp`
     /// beside it are used too, so the directory must exist and be writable, by the programs sharing
     /// the file only (see ["Known limits"](self#known-limits)). Opening reads the file once, under
-    /// its lock, to check it, so it does blocking file I/O.
+    /// its lock, to check it, so it does blocking file I/O on the calling thread: in async code,
+    /// open the allowance at startup or through `tokio::task::spawn_blocking`.
     ///
     /// # Errors
     /// - [`AllowanceError::InvalidInput`] if `window` is zero or longer than a
@@ -135,7 +139,8 @@ impl RequestAllowance {
     ///
     /// Call it right before sending: the request counts from this moment, whether it is then sent
     /// or not, and is never given back. Requests older than the window are dropped from the file
-    /// on the way.
+    /// on the way. The work runs on a blocking thread, so a future dropped once it has started
+    /// (by a timeout, say) may still record the request.
     ///
     /// # Errors
     /// - [`AllowanceError::Exhausted`] if `limit` requests were recorded in the past window,
@@ -347,7 +352,7 @@ impl Ledger {
     }
 
     fn has_room(&self, sent: &[Timestamp]) -> bool {
-        u32::try_from(sent.len()).is_ok_and(|used| used < self.limit.get())
+        sent.len() < self.limit.get() as usize
     }
 
     /// When the allowance next has room, given the requests `sent` in the window before `now`:
@@ -466,23 +471,29 @@ impl Ledger {
         drop(temp);
         fs::rename(&self.temp_path, &self.path)
             .map_err(|e| AllowanceError::file(&self.path, &e))?;
-        self.sync_directory()
+        self.sync_directory();
+        Ok(())
     }
 
-    /// Flush the directory, so the rename survives a crash. Unix only: elsewhere a directory
-    /// cannot be opened as a file.
+    /// Flush the directory, so the rename survives a crash. Best effort: the request is already
+    /// recorded for every reader once the rename lands, and some file systems refuse to flush a
+    /// directory, so a failure is logged at WARN rather than refusing every request. Unix only:
+    /// elsewhere a directory cannot be opened as a file.
     #[cfg(unix)]
-    fn sync_directory(&self) -> Result<(), AllowanceError> {
+    fn sync_directory(&self) {
         let directory = directory_of(&self.path);
-        File::open(directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| AllowanceError::file(directory, &e))
+        if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
+            tracing::warn!(
+                directory = %directory.display(),
+                %error,
+                "request allowance: could not flush the directory after recording a request; \
+                 the request may be lost if the machine crashes"
+            );
+        }
     }
 
     #[cfg(not(unix))]
-    fn sync_directory(&self) -> Result<(), AllowanceError> {
-        Ok(())
-    }
+    fn sync_directory(&self) {}
 }
 
 /// The directory holding `path`: its parent, or `.` for a bare file name.
