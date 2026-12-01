@@ -37,6 +37,10 @@ impl PositionSeed {
     ///   so this is later than the true entry.
     /// - No slot: under [`OmsMode::Hedging`](super::OmsMode::Hedging) add one with
     ///   [`Self::with_position_id`].
+    /// - No orders: the venue does not report which orders opened the position, so a charge on a
+    ///   loan one of them took is not applied to it. Name them with [`Self::with_orders_enter`],
+    ///   after taking any such charge the venue's carry already holds out of it (see that
+    ///   method).
     pub fn from_venue_position(
         instrument: impl Into<InstrumentNameInternal>,
         position: &VenuePosition,

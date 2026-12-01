@@ -786,13 +786,14 @@ mod tests {
         assert_eq!(position.pnl_realised, dec!(0.25));
     }
 
-    /// A seed serialised without `fees_enter` or `carry` still deserialises, with both zero.
+    /// A seed serialised without `fees_enter`, `carry` or `orders_enter` still deserialises, with
+    /// zeros and no orders.
     #[test]
-    fn seed_without_fees_enter_or_carry_deserialises_with_zeros() {
+    fn seed_without_fees_enter_carry_or_orders_enter_deserialises_with_defaults() {
         let seed = long_seed(SPOT, dec!(0.5));
         let mut json = serde_json::to_value(&seed).unwrap();
         let fields = json.as_object_mut().unwrap();
-        for field in ["fees_enter", "carry"] {
+        for field in ["fees_enter", "carry", "orders_enter"] {
             fields
                 .remove(field)
                 .unwrap_or_else(|| panic!("a serialised seed holds {field}"));
@@ -802,7 +803,64 @@ mod tests {
 
         assert_eq!(deserialised.fees_enter, Decimal::ZERO);
         assert_eq!(deserialised.carry, Decimal::ZERO);
+        assert!(deserialised.orders_enter.is_empty());
         assert_eq!(deserialised, seed);
+    }
+
+    /// A seed naming orders survives a serde round trip with them.
+    #[test]
+    fn seed_with_orders_enter_round_trips_through_serde() {
+        let seed = long_seed(SPOT, dec!(0.5)).with_orders_enter(["a", "b"].map(OrderId::new));
+
+        let json = serde_json::to_value(&seed).unwrap();
+        let deserialised: PositionSeed = serde_json::from_value(json).unwrap();
+
+        assert_eq!(deserialised.orders_enter, ["a", "b"].map(OrderId::new));
+        assert_eq!(deserialised, seed);
+    }
+
+    /// The seeded orders reach the position's `orders_enter`, each once, in the order first given;
+    /// a later call replaces an earlier one. The seed itself keeps what it was given, as a
+    /// deserialised one would.
+    #[test]
+    fn seeded_orders_enter_reach_the_position_each_once_in_order() {
+        let instruments = seed_instruments();
+        let seed = long_seed(SPOT, dec!(0.5))
+            .with_orders_enter([OrderId::new("stale")])
+            .with_orders_enter(["b", "a", "b", "c", "a"].map(OrderId::new));
+        assert_eq!(
+            seed.orders_enter,
+            ["b", "a", "b", "c", "a"].map(OrderId::new)
+        );
+
+        let state = try_build(&instruments, OmsMode::Netting, vec![seed]).unwrap();
+
+        let spot = state
+            .instruments
+            .instrument(&InstrumentNameInternal::new(SPOT));
+        let position = &spot.position.positions[&PositionId::NETTING];
+        assert_eq!(position.orders_enter, ["b", "a", "c"].map(OrderId::new));
+    }
+
+    /// A seed given no orders names none.
+    #[test]
+    fn a_seed_names_no_order_by_default() {
+        let instruments = seed_instruments();
+        let state = try_build(
+            &instruments,
+            OmsMode::Netting,
+            vec![long_seed(SPOT, dec!(0.5))],
+        )
+        .unwrap();
+
+        let spot = state
+            .instruments
+            .instrument(&InstrumentNameInternal::new(SPOT));
+        assert!(
+            spot.position.positions[&PositionId::NETTING]
+                .orders_enter
+                .is_empty()
+        );
     }
 
     /// Seeded carry starts the position's carry, apart from realised PnL, and reaches the exit
