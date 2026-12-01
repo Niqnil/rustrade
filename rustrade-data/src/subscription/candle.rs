@@ -1046,6 +1046,32 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_floors_a_sub_millisecond_pre_epoch_open() {
+        // The sub-bar opens 0.5 ms before the epoch, inside millisecond -1. Flooring puts it in
+        // the 2 ms bucket [-2 ms, 0); truncating to millisecond 0 would put it in [0, 2 ms).
+        let bars = [bar(
+            "1970-01-01T00:00:00.0005Z",
+            dec!(10),
+            dec!(12),
+            dec!(9),
+            dec!(11),
+            dec!(1),
+            1,
+        )];
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_millis(1),
+            SignedDuration::from_millis(2),
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].close_time,
+            "1970-01-01T00:00:00Z".parse::<Timestamp>().unwrap()
+        );
+    }
+
+    #[test]
     fn aggregate_with_target_equal_to_base_is_an_identity_regrid() {
         // k = 1 passes validation deliberately: on-grid input passes through.
         let bars = [
@@ -1580,7 +1606,11 @@ pub fn aggregate_candles(
         // ~±3.2 × 10¹⁴ ms — four orders of magnitude inside `i64`.
         let sub_open = open_time_from_close(candle.close_time, IntervalStep::Fixed(base_interval))
             .ok_or(AggregateCandlesError::TimestampOutOfRange { index })?;
-        let bucket_open_ms = sub_open.as_millisecond().div_euclid(target_ms) * target_ms;
+        // `as_millisecond` truncates toward zero; step back one for a negative sub-millisecond
+        // part so the bucket is floored before 1970 too.
+        let open_ms =
+            sub_open.as_millisecond() - i64::from(sub_open.subsec_nanosecond() % 1_000_000 < 0);
+        let bucket_open_ms = open_ms.div_euclid(target_ms) * target_ms;
 
         match &mut bucket {
             Some(current) if current.open_ms == bucket_open_ms => {

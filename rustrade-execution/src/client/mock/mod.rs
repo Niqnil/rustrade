@@ -631,7 +631,7 @@ pub enum SessionCalendarConfig {
     /// // US equity options close at 16:00 New York time.
     /// let close = SessionCalendarConfig::Daily(DailyClose::new(
     ///     time(16, 0, 0, 0),
-    ///     zone::new_york(),
+    ///     zone::new_york().clone(),
     /// ));
     /// ```
     Daily(DailyClose),
@@ -1815,13 +1815,13 @@ mod tests {
         );
         let session_close = SessionCalendarConfig::Daily(DailyClose::new(
             Time::new(16, 0, 0, 0).unwrap(),
-            rustrade_instrument::zone::new_york(),
+            rustrade_instrument::zone::new_york().clone(),
         ));
         let session_close_overrides = SessionCloseOverrides::new().with_kind(
             InstrumentKindDiscriminant::Option,
             SessionCalendarConfig::Daily(DailyClose::new(
                 Time::new(16, 15, 0, 0).unwrap(),
-                rustrade_instrument::zone::new_york(),
+                rustrade_instrument::zone::new_york().clone(),
             )),
         );
         let expiry_sell_out =

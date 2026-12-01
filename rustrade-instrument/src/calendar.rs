@@ -66,7 +66,7 @@ pub trait SessionCalendar: Debug + Send + Sync {
 
     /// The time zone the calendar dates its sessions in: the zone whose local date
     /// [`session_close_on`](Self::session_close_on) reads an instant on.
-    fn zone(&self) -> TimeZone;
+    fn zone(&self) -> &TimeZone;
 }
 
 /// Why a [`SessionCalendar`] could not answer.
@@ -238,15 +238,17 @@ pub enum SessionDatesError {
 /// zone here; such a rule also cannot be serialised, which writes the zone's IANA name.
 ///
 /// ```
-/// ```
-/// use jiff::civil::{date, time};
+/// use jiff::{
+///     civil::{date, time},
+///     tz::Offset,
+/// };
 /// use rustrade_instrument::{
 ///     calendar::{DailyClose, SessionCalendar, SessionDates},
 ///     zone,
 /// };
 ///
-/// let utc = |d, h| date(2026, 11, d).at(h, 0, 0, 0).in_tz("UTC").unwrap().timestamp();
-/// let close = DailyClose::new(time(16, 0, 0, 0), zone::new_york());
+/// let utc = |d, h| Offset::UTC.to_timestamp(date(2026, 11, d).at(h, 0, 0, 0)).unwrap();
+/// let close = DailyClose::new(time(16, 0, 0, 0), zone::new_york().clone());
 /// // Friday 2026-11-13 after the close: the next close is Monday's.
 /// assert_eq!(close.next_close_after(utc(13, 22)), Ok(utc(16, 21)));
 ///
@@ -430,8 +432,8 @@ impl SessionCalendar for DailyClose {
         Ok(self.dates.early_closes.contains(&date))
     }
 
-    fn zone(&self) -> TimeZone {
-        self.zone.clone()
+    fn zone(&self) -> &TimeZone {
+        &self.zone
     }
 }
 
@@ -564,7 +566,7 @@ mod tests {
     }
 
     fn new_york() -> TimeZone {
-        zone::new_york()
+        zone::new_york().clone()
     }
 
     fn london() -> TimeZone {
@@ -1157,6 +1159,6 @@ mod tests {
 
     #[test]
     fn the_calendar_gives_its_zone() {
-        assert_eq!(SessionCalendar::zone(&new_york_close()), new_york());
+        assert_eq!(SessionCalendar::zone(&new_york_close()), &new_york());
     }
 }

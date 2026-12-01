@@ -87,7 +87,8 @@ impl IbkrLiveBarSize {
 
     /// The open of the bar `time` falls in: `time` floored to a multiple of the bar's length.
     pub(super) fn bar_open(self, time: Timestamp) -> Timestamp {
-        let seconds = time.as_second();
+        // `as_second` truncates toward zero; step back one for a negative sub-second part.
+        let seconds = time.as_second() - i64::from(time.subsec_nanosecond() < 0);
         let floored = seconds - seconds.rem_euclid(self.seconds());
         // A whole second at or before `time`, so within the range `time` is in.
         Timestamp::new(floored, 0).ok().unwrap_or(time)
@@ -339,6 +340,11 @@ mod tests {
         assert_eq!(
             IbkrLiveBarSize::Min1.bar_open(at("1969-12-31T23:59:30Z")),
             at("1969-12-31T23:59:00Z")
+        );
+        // Half a second before the epoch is in the bar that opened 5 s before it, not at it.
+        assert_eq!(
+            IbkrLiveBarSize::Sec5.bar_open(at("1969-12-31T23:59:59.5Z")),
+            at("1969-12-31T23:59:55Z")
         );
     }
 

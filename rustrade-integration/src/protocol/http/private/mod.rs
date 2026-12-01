@@ -27,7 +27,7 @@ pub trait Signer {
     /// {
     ///     FtxSignConfig {
     ///         api_key: self.api_key.as_str(),
-    ///         time: Utc::now(),
+    ///         time: Timestamp::now(),
     ///         method: Request::method(),
     ///         path: Request::path()
     ///     }

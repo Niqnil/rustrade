@@ -74,7 +74,7 @@ pub enum OptionChainError {
     ExerciseRequired,
 
     /// An expiration's midnight UTC, the instant a contract's expiry is set to, is outside the
-    /// range of instants (it is 9999-12-31, or before -9999-01-02).
+    /// range of instants (it is 9999-12-31, or on or before -9999-01-02).
     #[error("expiration {expiration} is outside the range of instants")]
     ExpirationOutOfRange {
         /// The expiration.

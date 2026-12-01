@@ -214,7 +214,8 @@ fn floor_to_grid(time: Timestamp, width: SignedDuration) -> Option<Timestamp> {
     if width <= 0 {
         return None;
     }
-    let seconds = time.as_second();
+    // `as_second` truncates toward zero; step back one for a negative sub-second part.
+    let seconds = time.as_second() - i64::from(time.subsec_nanosecond() < 0);
     Timestamp::new(seconds - seconds.rem_euclid(width), 0).ok()
 }
 
@@ -1009,6 +1010,11 @@ mod tests {
 
         assert_eq!(
             floor_to_grid(before, SignedDuration::from_hours(1)).unwrap(),
+            "1969-12-31T23:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        let just_before = "1969-12-31T23:59:59.5Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(
+            floor_to_grid(just_before, SignedDuration::from_hours(1)).unwrap(),
             "1969-12-31T23:00:00Z".parse::<jiff::Timestamp>().unwrap()
         );
     }

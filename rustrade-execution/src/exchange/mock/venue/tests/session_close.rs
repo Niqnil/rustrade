@@ -17,7 +17,7 @@ use std::time::Duration;
 fn new_york_close() -> SessionCalendarConfig {
     SessionCalendarConfig::Daily(DailyClose::new(
         Time::new(16, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york(),
+        rustrade_instrument::zone::new_york().clone(),
     ))
 }
 
@@ -536,8 +536,9 @@ impl SessionCalendar for Unavailable {
         Err(CalendarError::unavailable("down for maintenance"))
     }
 
-    fn zone(&self) -> TimeZone {
-        TimeZone::UTC
+    fn zone(&self) -> &TimeZone {
+        static UTC: TimeZone = TimeZone::UTC;
+        &UTC
     }
 }
 
@@ -597,8 +598,9 @@ impl SessionCalendar for Stuck {
         Ok(false)
     }
 
-    fn zone(&self) -> TimeZone {
-        TimeZone::UTC
+    fn zone(&self) -> &TimeZone {
+        static UTC: TimeZone = TimeZone::UTC;
+        &UTC
     }
 }
 
@@ -633,7 +635,7 @@ fn a_day_market_order_needs_no_session_close() {
 fn late_close() -> SessionCalendarConfig {
     SessionCalendarConfig::Daily(DailyClose::new(
         Time::new(16, 15, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york(),
+        rustrade_instrument::zone::new_york().clone(),
     ))
 }
 
@@ -710,7 +712,7 @@ fn an_attached_calendar_replaces_the_venues_close_but_not_an_override() {
         SessionCloseOverrides::new().with_name(instrument_name(), late_close());
     let noon = SessionCalendarConfig::Daily(DailyClose::new(
         Time::new(12, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york(),
+        rustrade_instrument::zone::new_york().clone(),
     ));
 
     // The seeded order takes its instrument's close when the venue is built.
@@ -785,7 +787,7 @@ fn an_attached_calendar_closes_the_instruments_no_override_matches() {
     );
     let noon = SessionCalendarConfig::Daily(DailyClose::new(
         Time::new(12, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york(),
+        rustrade_instrument::zone::new_york().clone(),
     ));
     let mut venue = venue_from(&config)
         .with_session_calendar(noon.calendar())

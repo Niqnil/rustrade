@@ -362,7 +362,7 @@ fn new_york_close() -> crate::client::mock::SessionCalendarConfig {
     crate::client::mock::SessionCalendarConfig::Daily(
         rustrade_instrument::calendar::DailyClose::new(
             Time::new(16, 0, 0, 0).unwrap(),
-            rustrade_instrument::zone::new_york(),
+            rustrade_instrument::zone::new_york().clone(),
         ),
     )
 }

@@ -14,7 +14,11 @@ use time::OffsetDateTime;
 /// offset, and the instant is what is kept.
 #[cfg(feature = "ibkr")]
 pub(crate) fn utc_from_offset(time: OffsetDateTime) -> Option<Timestamp> {
-    Timestamp::from_nanosecond(time.unix_timestamp_nanos()).ok()
+    // Whole seconds (floored) and the non-negative nanoseconds after them, in `i64`/`i32`: this
+    // runs per live tick, so it avoids the `i128` division of a nanosecond count. `Timestamp::new`
+    // balances a negative second with positive nanoseconds.
+    let nanos = i32::try_from(time.nanosecond()).ok()?;
+    Timestamp::new(time.unix_timestamp(), nanos).ok()
 }
 
 /// `time` as an [`OffsetDateTime`] at UTC, to the nanosecond.
@@ -73,6 +77,20 @@ mod tests {
         // -0.25 s: the whole seconds round down and the fraction counts up from them.
         let utc = ts(-1, 750_000_000).unwrap();
         assert_eq!(offset_from_utc(utc), datetime!(1969-12-31 23:59:59.75 UTC));
+    }
+
+    #[cfg(feature = "ibkr")]
+    #[test]
+    fn an_offset_date_time_before_the_epoch_keeps_its_fraction() {
+        // `time` gives -1 s and 750 ms after it; the instant is 0.25 s before the epoch.
+        assert_eq!(
+            utc_from_offset(datetime!(1969-12-31 23:59:59.75 UTC)),
+            Some(Timestamp::from_millisecond(-250).unwrap())
+        );
+        assert_eq!(
+            utc_from_offset(datetime!(1969-12-31 18:59:59.75 -05:00)),
+            Some(Timestamp::from_millisecond(-250).unwrap())
+        );
     }
 
     /// 1677-09-21 to 2262-04-11 is all an `i64` count of nanoseconds holds, which is where the

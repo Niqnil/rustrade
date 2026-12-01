@@ -871,7 +871,7 @@ mod tests {
     fn a_cutoff_in_a_zone_with_daylight_saving_follows_local_time() {
         let accrual = DailyAccrual::new(
             cutoff(17),
-            zone::new_york(),
+            zone::new_york().clone(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );
@@ -892,7 +892,7 @@ mod tests {
     fn a_cutoff_in_a_daylight_saving_gap_moves_forward_by_the_gap() {
         let accrual = DailyAccrual::new(
             Time::new(2, 30, 0, 0).unwrap(),
-            zone::new_york(),
+            zone::new_york().clone(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );
@@ -936,7 +936,7 @@ mod tests {
     fn a_cutoff_that_falls_twice_is_taken_the_first_time() {
         let accrual = DailyAccrual::new(
             Time::new(1, 30, 0, 0).unwrap(),
-            zone::new_york(),
+            zone::new_york().clone(),
             AccrualDays::Calendar,
             DayCount::Act360,
         );

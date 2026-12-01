@@ -124,7 +124,7 @@ impl SimulatedVenue {
                     unplaced.push(name);
                     continue;
                 };
-                Some(ExpiryDay::of(expiry, calendar.zone()))
+                Some(ExpiryDay::of(expiry, calendar.zone().clone()))
             } else {
                 None
             };

@@ -6874,7 +6874,7 @@ impl AlpacaClient {
     /// // Give it the market's holidays and early closes with `DailyClose::with_dates`.
     /// let late_close = SessionCalendarConfig::Daily(DailyClose::new(
     ///     time(16, 15, 0, 0),
-    ///     zone::new_york(),
+    ///     zone::new_york().clone(),
     /// ));
     /// // The underlyings your option instruments use, spelled as they spell them.
     /// let traded = [AssetNameExchange::new("SPY"), AssetNameExchange::new("AAPL")];

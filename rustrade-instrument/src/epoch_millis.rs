@@ -56,4 +56,24 @@ mod tests {
             Timestamp::MIN.as_millisecond()
         );
     }
+
+    /// The last millisecond reads, and the one after it is refused rather than clamped. The
+    /// latest `Timestamp` falls inside that millisecond, so the reader must accept a count whose
+    /// whole-second part is the last second.
+    #[test]
+    fn reads_the_last_millisecond_and_refuses_the_one_after() {
+        #[derive(serde::Deserialize)]
+        struct Wrapper(#[serde(with = "super")] Timestamp);
+        let read = |millis: i64| serde_json::from_str::<Wrapper>(&millis.to_string());
+
+        let last = floor_millis(Timestamp::MAX);
+        let instant = read(last).unwrap().0;
+        assert_eq!(floor_millis(instant), last);
+        assert!(Timestamp::MAX - instant < jiff::SignedDuration::from_millis(1));
+        assert!(read(last + 1).is_err());
+        assert_eq!(
+            read(floor_millis(Timestamp::MIN)).unwrap().0,
+            Timestamp::MIN
+        );
+    }
 }

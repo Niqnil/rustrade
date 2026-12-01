@@ -1,7 +1,7 @@
 /// The [`Timestamp`](jiff::Timestamp) `duration` after the Unix epoch.
 ///
-/// Returns `None` when the instant is past the latest one a `Timestamp` can hold (the end of the
-/// year 9999).
+/// Returns `None` when the instant is past the latest one a `Timestamp` can hold
+/// (`9999-12-30T22:00:00.999999999Z`).
 pub fn timestamp_from_epoch_duration(duration: std::time::Duration) -> Option<jiff::Timestamp> {
     jiff::Timestamp::new(
         i64::try_from(duration.as_secs()).ok()?,

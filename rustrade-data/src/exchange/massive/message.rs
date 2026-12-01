@@ -211,7 +211,7 @@ impl MassiveMessage for MassiveTrade {
     }
 
     fn time_exchange(&self) -> Timestamp {
-        millis_to_datetime(self.timestamp)
+        millis_to_timestamp(self.timestamp)
     }
 }
 
@@ -225,7 +225,7 @@ impl MassiveMessage for MassiveQuote {
     }
 
     fn time_exchange(&self) -> Timestamp {
-        millis_to_datetime(self.timestamp)
+        millis_to_timestamp(self.timestamp)
     }
 }
 
@@ -241,7 +241,7 @@ impl MassiveMessage for MassiveAggregate {
     /// The window's close, which [`Candle::close_time`] is too: the event is stamped when the
     /// window it summarises ends.
     fn time_exchange(&self) -> Timestamp {
-        millis_to_datetime(self.end_timestamp)
+        millis_to_timestamp(self.end_timestamp)
     }
 }
 
@@ -419,7 +419,7 @@ where
 }
 
 /// A millisecond timestamp as an instant, or the epoch, with a warning, if it is out of range.
-fn millis_to_datetime(millis: i64) -> Timestamp {
+fn millis_to_timestamp(millis: i64) -> Timestamp {
     Timestamp::from_millisecond(millis).unwrap_or_else(|_| {
         tracing::warn!(
             millis,
@@ -538,6 +538,7 @@ mod tests {
                 ask_amount: dec!(3.0),
             }
         );
+        assert_eq!(quote.time_exchange.as_millisecond(), 1704067200000);
 
         let book = only(transform::<MassiveServerCrypto, _>(
             &[("btc", "usd")],
@@ -552,6 +553,7 @@ mod tests {
             book.kind.best_ask,
             Some(Level::new(dec!(45240.0), dec!(3.0)))
         );
+        assert_eq!(book.time_exchange.as_millisecond(), 1704067200000);
         assert_eq!(book.kind.last_update_time, book.time_exchange);
     }
 

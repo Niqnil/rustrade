@@ -506,7 +506,7 @@ impl ExpiryAnchor {
                 };
                 let zone = calendar.zone();
                 let date = zone.to_datetime(expiry).date();
-                let instant = instant_at_local(&zone, date, time)
+                let instant = instant_at_local(zone, date, time)
                     .ok_or(CalendarError::out_of_range(expiry))?;
                 if instant > expiry {
                     return Err(ExpiryAnchorError::AfterExpiry { instant, expiry });
@@ -565,7 +565,7 @@ mod tests {
     /// 16:00 New York every weekday, with Thanksgiving 2026 a holiday.
     fn new_york() -> DailyClose {
         let thanksgiving = Date::new(2026, 11, 26).unwrap();
-        DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york())
+        DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york().clone())
             .with_dates(SessionDates::new([thanksgiving], []).unwrap(), None)
             .unwrap()
     }
@@ -753,8 +753,9 @@ mod tests {
             Err(CalendarError::unavailable("down"))
         }
 
-        fn zone(&self) -> jiff::tz::TimeZone {
-            jiff::tz::TimeZone::UTC
+        fn zone(&self) -> &jiff::tz::TimeZone {
+            static UTC: jiff::tz::TimeZone = jiff::tz::TimeZone::UTC;
+            &UTC
         }
     }
 
@@ -787,7 +788,7 @@ mod tests {
             Err(CalendarError::unavailable("no half days"))
         }
 
-        fn zone(&self) -> jiff::tz::TimeZone {
+        fn zone(&self) -> &jiff::tz::TimeZone {
             rustrade_instrument::zone::new_york()
         }
     }

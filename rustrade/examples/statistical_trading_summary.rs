@@ -117,7 +117,7 @@ fn generate_synthetic_updates(base_time: Timestamp) -> Vec<ContrivedEvents> {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(9000.0), dec!(9000.0)),
             time_exchange: base_time
-                .checked_add(SignedDuration::from_hours(24 * 1))
+                .checked_add(SignedDuration::from_hours(24))
                 .unwrap(),
         })),
         // Update 2: plus 3000 usdt (ie/ executed a Side::Sell MARKET order with no fees)
@@ -150,7 +150,7 @@ fn generate_synthetic_updates(base_time: Timestamp) -> Vec<ContrivedEvents> {
                 fees_quote: Some(dec!(0.0)),
             },
             time_enter: base_time
-                .checked_add(SignedDuration::from_hours(24 * 1))
+                .checked_add(SignedDuration::from_hours(24))
                 .unwrap(),
             time_exit: base_time
                 .checked_add(SignedDuration::from_hours(24 * 2))
