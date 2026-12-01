@@ -125,10 +125,11 @@ pub type StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind> = <Si
 /// [`MarketOrderTiming::NextBar`]: rustrade_execution::fill::MarketOrderTiming::NextBar
 ///
 /// # Latency
-/// With a non-zero `latency_ms`, a request reaches its venue `to_venue` after it was sent, and its
-/// result reaches the `Engine` `from_venue` later, as on [`SimRunner`](super::SimRunner). A step or
-/// settle only runs what is due by its instant, so a delayed fill lands in the first step whose
-/// instant reaches it, before that step's market data.
+/// With a non-zero [`latency`](rustrade_execution::client::mock::MockExecutionConfig::latency), a
+/// request reaches its venue `to_venue` after it was sent, and its result reaches the `Engine`
+/// `from_venue` later, as on [`SimRunner`](super::SimRunner). A step or settle only runs what is
+/// due by its instant, so a delayed fill lands in the first step whose instant reaches it, before
+/// that step's market data.
 ///
 /// # A market order on an instrument with no event at this instant
 /// A venue keeps each instrument's last market. By default, a market order on an instrument with

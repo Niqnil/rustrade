@@ -99,7 +99,7 @@ fn venue() -> SimulatedVenue {
             ],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::maker_taker(
         dec!(0.001),

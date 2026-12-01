@@ -72,7 +72,7 @@ fn venue(amend: AmendConfig) -> SimulatedVenue {
             balances: vec![funded("btc", dec!(10)), funded("usdt", dec!(1_000_000))],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_amend(amend);
     let spot = Instrument {

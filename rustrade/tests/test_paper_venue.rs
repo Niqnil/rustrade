@@ -179,7 +179,9 @@ fn config() -> MockExecutionConfig {
             balances: vec![funded("btc", dec!(10)), funded("usdt", dec!(100_000))],
             instruments: vec![],
         },
-        LATENCY_MS,
+        rustrade_execution::client::mock::VenueLatency::round_trip(
+            std::time::Duration::from_millis(LATENCY_MS),
+        ),
     )
     .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
         0.001

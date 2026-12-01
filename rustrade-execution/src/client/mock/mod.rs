@@ -47,6 +47,7 @@ use smol_str::SmolStr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
@@ -73,16 +74,13 @@ pub struct MockExecutionConfig {
     pub mocked_exchange: ExchangeId,
     /// The account the venue starts with: its balances, positions and resting orders.
     pub initial_state: UnindexedAccountSnapshot,
-    /// The round trip, in milliseconds, of a request to the venue and its response back.
+    /// How long a request takes to reach the venue, and the venue's answer to come back. See
+    /// [`VenueLatency`].
     ///
     /// It is applied by the driver that carries requests to the venue, not by the venue itself;
-    /// each driver documents how it splits the round trip (see
-    /// [`MockExchange`](crate::exchange::mock::MockExchange)). At `0` the venue books a request at
-    /// the instant it is sent, which no live venue does: a strategy can learn to trade on prices it
-    /// could not have reached in time. Set it to the latency measured against the live venue. A
-    /// driver that splits it into two equal halves rounds each down to a whole millisecond, so an
-    /// odd value shortens that driver's round trip by one millisecond.
-    pub latency_ms: u64,
+    /// each driver documents how it applies the two legs (see
+    /// [`MockExchange`](crate::exchange::mock::MockExchange)).
+    pub latency: VenueLatency,
     /// Fee model used by the mock exchange to compute trading fees, for every instrument no entry
     /// of [`fee_model_overrides`](Self::fee_model_overrides) matches.
     ///
@@ -284,21 +282,90 @@ pub struct MockExecutionConfig {
     pub order_rules: BTreeMap<InstrumentNameExchange, OrderRules>,
 }
 
+/// How long a request takes to reach a simulated venue, and how long the venue's answer takes to
+/// come back: the two legs of a round trip, set separately.
+///
+/// - `to_venue` runs from the request being sent to the venue acting on it. It is the window in
+///   which the market can move away from an order that has not arrived yet, or fill an order whose
+///   cancel is still on its way, so it changes prices and fills, not only timing.
+/// - `from_venue` runs from the venue acting to its answer (a response, a fill, an expiry) reaching
+///   the client. A fill nothing requested, such as a resting order crossed by the market, pays this
+///   leg alone.
+///
+/// Live venues are often asymmetric, the way in more than the way back, and the way in grows under
+/// load. Set each leg to what was measured against the live venue: from the client's send time to
+/// the venue's own timestamp on its answer, and from that timestamp to the answer's arrival. Those
+/// two need synchronised clocks; with only a round trip measured on one clock,
+/// [`round_trip`](Self::round_trip) splits it evenly.
+///
+/// A leg of zero means the venue acts at the instant a request is sent, or the client learns of
+/// it at the instant it happens, which no live venue does: a strategy can learn to trade on prices
+/// it could not have reached in time.
+///
+/// # Known limitations
+/// - Each leg is fixed. Real latency varies and rises when the market is busy, which is when fills
+///   and cancels race, so a fixed value suits testing strategy logic and accounting better than
+///   estimating fill rates against other participants.
+/// - Every request pays the same `to_venue`: a cancel is not faster or slower than a new order.
+/// - Market data has no leg here. Data replayed at the venue's own timestamps reaches the strategy
+///   with no delay; data replayed at the times it was recorded as received already carries the
+///   recorder's delay, so adding to it would count that delay twice.
+///
+/// # Serialisation
+/// Each leg is written as an ISO 8601 duration (`"PT0.02S"`). Reading also accepts the friendly
+/// form (`"20ms"`) and refuses a negative duration.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+pub struct VenueLatency {
+    /// From a request being sent to the venue acting on it.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::required")]
+    pub to_venue: Duration,
+    /// From the venue acting to its answer reaching the client.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::required")]
+    pub from_venue: Duration,
+}
+
+impl VenueLatency {
+    /// No delay on either leg. Unlike any live venue; see the type's documentation.
+    pub const ZERO: Self = Self::new(Duration::ZERO, Duration::ZERO);
+
+    /// A request reaches the venue `to_venue` after it is sent, and the venue's answer comes back
+    /// `from_venue` after the venue acts.
+    pub const fn new(to_venue: Duration, from_venue: Duration) -> Self {
+        Self {
+            to_venue,
+            from_venue,
+        }
+    }
+
+    /// A round trip of `total`, split evenly between the two legs to the nanosecond. An odd
+    /// nanosecond goes to `from_venue`, so the legs always add up to `total` exactly.
+    pub fn round_trip(total: Duration) -> Self {
+        let to_venue = total / 2;
+        Self::new(to_venue, total - to_venue)
+    }
+
+    /// The whole round trip, `to_venue` plus `from_venue`, saturating at [`Duration::MAX`].
+    pub fn total(&self) -> Duration {
+        self.to_venue.saturating_add(self.from_venue)
+    }
+}
+
 impl MockExecutionConfig {
     /// A venue standing in for `mocked_exchange`, starting with the account `initial_state`, with
-    /// a round trip of `latency_ms` milliseconds (see [`latency_ms`](Self::latency_ms)).
+    /// the request and answer delays of `latency` (see [`latency`](Self::latency)).
     ///
     /// Every other setting takes its default, named in its field's documentation. Change one with
     /// its `with_*` method.
     pub fn new(
         mocked_exchange: ExchangeId,
         initial_state: UnindexedAccountSnapshot,
-        latency_ms: u64,
+        latency: VenueLatency,
     ) -> Self {
         Self {
             mocked_exchange,
             initial_state,
-            latency_ms,
+            latency,
             fee_model: FeeModelConfig::default(),
             fill_model: SimFillConfig::default(),
             spot_fee_asset: SpotFeeAsset::default(),
@@ -1537,7 +1604,7 @@ mod tests {
                 balances: vec![],
                 instruments: vec![],
             },
-            0,
+            VenueLatency::ZERO,
         );
         let mut json = serde_json::to_value(&config).unwrap();
         json.as_object_mut().unwrap().remove("split");
@@ -1617,11 +1684,15 @@ mod tests {
 
     #[test]
     fn a_new_config_holds_the_defaults_a_stored_config_reads_with() {
-        let built = MockExecutionConfig::new(ExchangeId::Mock, empty_snapshot(), 40);
+        let built = MockExecutionConfig::new(
+            ExchangeId::Mock,
+            empty_snapshot(),
+            VenueLatency::new(Duration::from_millis(30), Duration::from_millis(10)),
+        );
         let read: MockExecutionConfig = serde_json::from_value(serde_json::json!({
             "mocked_exchange": serde_json::to_value(ExchangeId::Mock).unwrap(),
             "initial_state": serde_json::to_value(empty_snapshot()).unwrap(),
-            "latency_ms": 40,
+            "latency": {"to_venue": "PT0.03S", "from_venue": "10ms"},
         }))
         .unwrap();
         assert_eq!(built, read);
@@ -1634,6 +1705,73 @@ mod tests {
             serde_json::from_value::<MockExecutionConfig>(missing_latency).is_err(),
             "a stored config must state its latency"
         );
+
+        let round_trip_in_milliseconds = serde_json::json!({
+            "mocked_exchange": serde_json::to_value(ExchangeId::Mock).unwrap(),
+            "initial_state": serde_json::to_value(empty_snapshot()).unwrap(),
+            "latency_ms": 40,
+        });
+        assert!(
+            serde_json::from_value::<MockExecutionConfig>(round_trip_in_milliseconds).is_err(),
+            "a config stored with the old round trip must not load with some latency in its place"
+        );
+    }
+
+    #[test]
+    fn venue_latency_writes_iso_durations_and_reads_both_forms() {
+        let latency = VenueLatency::new(Duration::from_millis(20), Duration::from_micros(1500));
+        let json = serde_json::to_value(latency).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"to_venue": "PT0.02S", "from_venue": "PT0.0015S"})
+        );
+        assert_eq!(
+            serde_json::from_value::<VenueLatency>(json).unwrap(),
+            latency
+        );
+        assert_eq!(
+            serde_json::from_value::<VenueLatency>(
+                serde_json::json!({"to_venue": "20ms", "from_venue": "1.5ms"})
+            )
+            .unwrap(),
+            latency
+        );
+    }
+
+    #[test]
+    fn venue_latency_refuses_a_negative_leg() {
+        let negative = serde_json::json!({"to_venue": "-PT0.02S", "from_venue": "PT0.02S"});
+        assert!(serde_json::from_value::<VenueLatency>(negative).is_err());
+    }
+
+    #[test]
+    fn a_round_trip_splits_evenly_and_keeps_its_odd_nanosecond() {
+        let even = VenueLatency::round_trip(Duration::from_millis(40));
+        assert_eq!(even.to_venue, Duration::from_millis(20));
+        assert_eq!(even.from_venue, Duration::from_millis(20));
+
+        // 1 ms was a zero round trip when each leg was a whole number of milliseconds.
+        let one_ms = VenueLatency::round_trip(Duration::from_millis(1));
+        assert_eq!(one_ms.to_venue, Duration::from_micros(500));
+        assert_eq!(one_ms.from_venue, Duration::from_micros(500));
+
+        let odd = VenueLatency::round_trip(Duration::from_nanos(3));
+        assert_eq!(odd.to_venue, Duration::from_nanos(1));
+        assert_eq!(odd.from_venue, Duration::from_nanos(2));
+        assert_eq!(odd.total(), Duration::from_nanos(3));
+    }
+
+    #[test]
+    fn total_adds_the_legs_and_saturates() {
+        assert_eq!(
+            VenueLatency::new(Duration::from_millis(30), Duration::from_millis(5)).total(),
+            Duration::from_millis(35)
+        );
+        assert_eq!(
+            VenueLatency::new(Duration::MAX, Duration::from_nanos(1)).total(),
+            Duration::MAX
+        );
+        assert_eq!(VenueLatency::ZERO.total(), Duration::ZERO);
     }
 
     #[test]
@@ -1684,29 +1822,36 @@ mod tests {
         let lapse_deadline =
             LapseDeadline::new(ExpiryAnchor::BeforeClose(Duration::from_secs(3600)));
 
-        let config = MockExecutionConfig::new(ExchangeId::Mock, empty_snapshot(), 40)
-            .with_fee_model(fee_model.clone())
-            .with_fill_model(SimFillConfig::BidAsk(BidAskFillModel))
-            .with_spot_fee_asset(SpotFeeAsset::Received)
-            .with_slippage(slippage)
-            .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
-            .with_stale_market(stale_market)
-            .with_spot_margin(spot_margin.clone())
-            .with_fee_asset(fee_asset.clone())
-            .with_long_option_expiry(LongOptionExpiry::Lapse)
-            .with_short_put_collateral(ShortPutCollateral::StrikeLessPremium)
-            .with_amend(AmendConfig::NONE)
-            .with_time_in_force(time_in_force.clone())
-            .with_session_close(session_close.clone())
-            .with_session_close_overrides(session_close_overrides.clone())
-            .with_fee_model_overrides(fee_model_overrides.clone())
-            .with_expiry_sell_out(expiry_sell_out)
-            .with_expiry_day_cutoff(expiry_day_cutoff)
-            .with_lapse_deadline(lapse_deadline);
+        let config = MockExecutionConfig::new(
+            ExchangeId::Mock,
+            empty_snapshot(),
+            VenueLatency::round_trip(Duration::from_millis(40)),
+        )
+        .with_fee_model(fee_model.clone())
+        .with_fill_model(SimFillConfig::BidAsk(BidAskFillModel))
+        .with_spot_fee_asset(SpotFeeAsset::Received)
+        .with_slippage(slippage)
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_stale_market(stale_market)
+        .with_spot_margin(spot_margin.clone())
+        .with_fee_asset(fee_asset.clone())
+        .with_long_option_expiry(LongOptionExpiry::Lapse)
+        .with_short_put_collateral(ShortPutCollateral::StrikeLessPremium)
+        .with_amend(AmendConfig::NONE)
+        .with_time_in_force(time_in_force.clone())
+        .with_session_close(session_close.clone())
+        .with_session_close_overrides(session_close_overrides.clone())
+        .with_fee_model_overrides(fee_model_overrides.clone())
+        .with_expiry_sell_out(expiry_sell_out)
+        .with_expiry_day_cutoff(expiry_day_cutoff)
+        .with_lapse_deadline(lapse_deadline);
 
         assert_eq!(config.mocked_exchange, ExchangeId::Mock);
         assert_eq!(config.initial_state, empty_snapshot());
-        assert_eq!(config.latency_ms, 40);
+        assert_eq!(
+            config.latency,
+            VenueLatency::round_trip(Duration::from_millis(40))
+        );
         assert_eq!(config.fee_model, fee_model);
         assert_eq!(config.fill_model, SimFillConfig::BidAsk(BidAskFillModel));
         assert_eq!(config.spot_fee_asset, SpotFeeAsset::Received);
@@ -1742,7 +1887,7 @@ mod tests {
                 balances: Vec::new(),
                 instruments: Vec::new(),
             },
-            0,
+            VenueLatency::ZERO,
         )
         .with_amend(AmendConfig::NONE);
         let mut json = serde_json::to_value(&config).unwrap();

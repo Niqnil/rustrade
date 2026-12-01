@@ -126,7 +126,9 @@ fn config(latency_ms: u64) -> MockExecutionConfig {
             balances: vec![],
             instruments: vec![],
         },
-        latency_ms,
+        rustrade_execution::client::mock::VenueLatency::round_trip(
+            std::time::Duration::from_millis(latency_ms),
+        ),
     )
 }
 
@@ -1288,7 +1290,7 @@ fn a_start_is_refused_for_a_configuration_that_already_has_an_opening_account() 
             }],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     );
     let with_instrument = MockExecutionConfig::new(
         EXCHANGE,
@@ -1303,7 +1305,7 @@ fn a_start_is_refused_for_a_configuration_that_already_has_an_opening_account() 
                 isolated: None,
             }],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     );
 
     for config in [with_balance, with_instrument] {
@@ -1721,7 +1723,7 @@ fn a_venue_whose_opening_account_it_cannot_index_is_refused() {
             }],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     );
     let build = SimExecutionBuilder::new(&instruments)
         .add_venue(unknown_asset)

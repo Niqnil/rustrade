@@ -250,13 +250,15 @@ impl<'a> SimExecutionBuilder<'a> {
     /// Adds a [`SimulatedVenue`] for the exchange the provided [`MockExecutionConfig`] mocks.
     ///
     /// # Latency
-    /// `config.latency_ms` is split evenly into the two offsets [`SimRunner`] schedules with: half
-    /// on the way to the venue, half on the way back. Both are **simulated** — no sleeping occurs
-    /// anywhere on this path, so a run's wall-clock duration does not scale with the latency being
-    /// modelled.
+    /// The two legs of [`config.latency`](MockExecutionConfig::latency) are the offsets
+    /// [`SimRunner`] schedules with: `to_venue` on the way to the venue, `from_venue` on the way
+    /// back. Both are **simulated**: no sleeping occurs anywhere on this path, so a run's
+    /// wall-clock duration does not scale with the latency being modelled. A request is acted on at
+    /// its due time, whether or not any market event falls there.
     ///
     /// # Errors
-    /// Returns [`RustradeError::ExecutionBuilder`] if any indexed instrument executed on this
+    /// Returns [`RustradeError::ExecutionBuilder`] if a latency leg is too long for the simulated
+    /// clock (beyond [`SignedDuration::MAX`]), if any indexed instrument executed on this
     /// exchange has an [`InstrumentKind`] outside [`MockExecution::SUPPORTED_KINDS`], or if a
     /// configuration for this exchange has already been added. The kind check runs *before* the
     /// instrument projection below, which panics on a kind it cannot model — so an unbacktestable
@@ -298,6 +300,16 @@ impl<'a> SimExecutionBuilder<'a> {
         position_seeds: Option<Vec<PositionSeed>>,
     ) -> Result<Self, RustradeError> {
         let exchange = config.mocked_exchange;
+        let leg = |leg: std::time::Duration, name: &str| {
+            SignedDuration::try_from(leg).map_err(|_| {
+                RustradeError::ExecutionBuilder(format!(
+                    "simulated venue {exchange}: latency leg {name} of {leg:?} is too long for \
+                     the simulated clock"
+                ))
+            })
+        };
+        let to_venue = leg(config.latency.to_venue, "to_venue")?;
+        let from_venue = leg(config.latency.from_venue, "from_venue")?;
 
         validate_supported_instrument_kinds(
             self.instruments,
@@ -324,17 +336,12 @@ impl<'a> SimExecutionBuilder<'a> {
             )));
         }
 
-        // Halved, matching the async driver's split of one round trip into two legs. Integer
-        // division truncates, so an odd `latency_ms` loses its final millisecond on each leg rather
-        // than skewing one direction.
-        let leg = SignedDuration::from_millis((config.latency_ms / 2) as i64);
-
         let venue = SimVenue {
             venue,
             indexer: AccountEventIndexer::new(Arc::new(instrument_map)),
             request_rx: execution_rx,
-            to_venue: leg,
-            from_venue: leg,
+            to_venue,
+            from_venue,
             position_seeds,
         };
 

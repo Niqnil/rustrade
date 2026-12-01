@@ -127,7 +127,7 @@ fn venue(spot_fee_asset: SpotFeeAsset) -> SimulatedVenue {
             ],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
         0.001
@@ -422,7 +422,7 @@ fn a_liquidation_flattens_the_engine_position_and_leaves_its_balances_the_venues
             balances: vec![funded(base(), Decimal::ZERO), funded(quote(), dec!(10000))],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(template.fee_model.clone())
     .with_spot_fee_asset(SpotFeeAsset::Received)

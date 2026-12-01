@@ -8913,7 +8913,7 @@ fn test_venue_checkpoint_is_answered_with_the_engine_positions() {
             balances: vec![],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     );
     let venue_checkpoint = SimulatedVenue::new(&config, FnvHashMap::default()).checkpoint();
     let before = engine.state.clone();

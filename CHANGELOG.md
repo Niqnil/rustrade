@@ -47,6 +47,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A simulated venue's latency is two configured legs** (`rustrade-execution`, `rustrade`;
+  **breaking**). `MockExecutionConfig::latency_ms`, one round trip in milliseconds that each driver
+  halved, is replaced by `latency: VenueLatency`, with a `to_venue` and a `from_venue` leg as
+  `std::time::Duration`s. Live venues are often slower one way than the other, and the way in is
+  the leg that decides prices and cancel races, so the two are now set separately.
+  - Build one with `VenueLatency::new(to_venue, from_venue)`, or with
+    `VenueLatency::round_trip(total)` from a round trip measured on one clock. That splits at the
+    nanosecond, with any odd nanosecond on `from_venue`, so the legs always add up to `total`. The
+    old halving rounded each leg down to a whole millisecond, so an odd `latency_ms` lost a
+    millisecond and a `latency_ms` of 1 was a zero round trip. `VenueLatency::ZERO` sets none.
+  - `MockExecutionConfig::new(mocked_exchange, initial_state, latency)` takes a `VenueLatency`, and
+    `MockExchange::new_market_driven` takes one in place of `latency_ms`.
+  - In a stored config, write `"latency": {"to_venue": "PT0.05S", "from_venue": "PT0.05S"}`.
+    Durations are written in ISO 8601, and reading also accepts the friendly form (`"50ms"`). A
+    negative leg is refused, and a config stored with `latency_ms` no longer loads. To reproduce an
+    old backtest's results, set each leg to half its `latency_ms`, rounded down to a whole
+    millisecond.
+  - A leg longer than the simulated clock can hold is an error from
+    `SimExecutionBuilder::add_venue`. A `MockExchange` drives legs of up to a day
+    (`MockExchange::MAX_LATENCY_LEG`, well inside tokio's timers): `ExecutionBuilder::add_mock` and
+    `add_paper` return an error for a longer one, and the driver's constructors panic.
+  - Unchanged: each leg is a fixed delay, every request pays the same `to_venue`, and market data
+    has no leg of its own. `VenueLatency`'s rustdoc says what that leaves out.
+
 - **All crates move from `chrono` and `chrono-tz` to `jiff`** (every crate; **breaking**). Instants
   are `jiff::Timestamp`, intervals and windows `jiff::SignedDuration`, calendar fields
   `jiff::civil::{Date, Time}`, and zones `jiff::tz::TimeZone`. No workspace crate depends on
@@ -183,8 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latency: when a strategy answers each fill with several orders, or trades on its own fills through
   a long gap in the data. Raising the latency does not help there. The message and rustdoc now say
   that the strategy is trading on its own fills faster than the source supplies events, and that a
-  `latency_ms` below 2 is a zero round trip, since each leg is `latency_ms / 2` in whole
-  milliseconds. Behaviour is unchanged; a new test pins the non-zero-latency case.
+  venue latency of zero both ways is a zero round trip. Behaviour is unchanged; a new test pins the
+  non-zero-latency case.
 - **An Okx future or option expiring around New Year is named with the right year**
   (`rustrade-data`). The market name took the expiry's year from its ISO 8601 week-based year, which
   differs from the calendar year for a few days around New Year: a contract expiring 2024-12-30 was

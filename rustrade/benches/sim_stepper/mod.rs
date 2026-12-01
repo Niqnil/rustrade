@@ -102,7 +102,7 @@ fn session() -> Session {
             balances: vec![],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_slippage(SlippageConfig::fixed(dec!(0.01)).unwrap())
     .with_spot_margin(

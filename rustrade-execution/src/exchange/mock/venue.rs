@@ -10540,7 +10540,7 @@ mod tests {
                     isolated: None,
                 }],
             },
-            0,
+            crate::client::mock::VenueLatency::ZERO,
         );
         let mut venue = SimulatedVenue::new(&config, instruments_of(cfd_instrument()));
         assert_eq!(cfd_position(&venue), Some((d("-1"), Some(d("5000")))));
@@ -10574,7 +10574,7 @@ mod tests {
                     isolated: None,
                 }],
             },
-            0,
+            crate::client::mock::VenueLatency::ZERO,
         );
         assert_eq!(
             SimulatedVenue::try_new(&config, instruments_of(cfd_instrument())).err(),
