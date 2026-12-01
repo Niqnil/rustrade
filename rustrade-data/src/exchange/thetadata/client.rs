@@ -20,7 +20,8 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:25503/v3";
 pub(crate) const MAX_DAYS_INTRADAY: u32 = 28;
 
 /// The longest span of days one request covers for daily data (end-of-day reports, interest
-/// rates). ThetaData was observed to refuse an option end-of-day request whose end date is more
+/// rates, one option expiration's open interest). ThetaData was observed to refuse an option
+/// end-of-day request, and a single expiration's open interest request, whose end date is more
 /// than 365 days after its start.
 pub(crate) const MAX_DAYS_DAILY: u32 = 365;
 
@@ -492,6 +493,21 @@ mod tests {
             vec![
                 (date(2024, 1, 1), date(2024, 1, 28)),
                 (date(2024, 1, 29), date(2024, 1, 29)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_calendar_month_fits_in_one_span_of_31_days() {
+        assert_eq!(
+            day_spans(date(2024, 3, 1), date(2024, 3, 31), 31).unwrap(),
+            vec![(date(2024, 3, 1), date(2024, 3, 31))]
+        );
+        assert_eq!(
+            day_spans(date(2024, 1, 1), date(2024, 2, 29), 31).unwrap(),
+            vec![
+                (date(2024, 1, 1), date(2024, 1, 31)),
+                (date(2024, 2, 1), date(2024, 2, 29)),
             ]
         );
     }
