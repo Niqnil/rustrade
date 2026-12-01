@@ -90,6 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     down and nanoseconds in `0..1e9`, so a pre-1970 instant orders correctly.
   - **Behaviour that stays.** LSE `from` and `to` bounds keep their 0/3/6/9-digit spelling.
 
+- **ThetaData open interest history is fetched in longer spans** (`rustrade-data`, `thetadata`
+  feature). `option_open_interest_history` now sends up to 31 days per request for a whole chain
+  (`Expiration::All`), so a calendar month's range is one request, and up to 365 days for a single
+  expiration, ThetaData's limit for it. Both were 28 days. A whole chain fetched over several days
+  in one request was checked to return the same rows as one request per day.
 - **ThetaData option end-of-day history covers up to 365 days per request** (`rustrade-data`,
   `thetadata` feature). `option_end_of_day_history` sent up to 28 days per request; it now sends up
   to 365, for one expiration and for a whole chain alike, so a long range takes fewer requests. The
@@ -152,11 +157,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A ThetaData whole chain's open interest history is fetched one day per request**
-  (`rustrade-data`, `thetadata` feature). `option_open_interest_history` with `Expiration::All`
-  sent up to 28 days per request, but ThetaData serves a whole chain's open interest for one date
-  per request. It now sends one request per day. A single expiration still takes 28 days per
-  request.
 - **A Databento candle range ending after 2262 or starting before 1677 no longer panics**
   (`rustrade-data`, `databento` feature). `DatabentoHistorical::fetch_candles` and
   `fetch_candles_stream` handed `DatabentoOhlcvParams::time_range` to the Databento client's own

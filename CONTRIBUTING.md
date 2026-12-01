@@ -320,11 +320,17 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    GitHub Release is created for it.
 
    Publishing uses crates.io [Trusted Publishing](https://crates.io/docs/trusted-publishing): the
-   workflow holds no crates.io token. Each crate's **Settings → Trusted Publishing** lists a GitHub
-   publisher with owner `Niqnil`, repository `rustrade`, workflow `publish.yml` and environment
-   `release`. The `release` environment (**Settings → Environments**) only deploys from tags
-   matching `v*`. A crate missing that publisher fails the release when its turn comes, after the
-   crates before it in the publish order are already out; add it and re-run.
+   workflow stores no crates.io token. It exchanges its OIDC identity for a token that lasts
+   30 minutes, and no long-lived token exists, so there is nothing to rotate or expire. A failed
+   release is therefore not an expired token. (Only a new crate's first publish, done by hand,
+   uses an API token; see below.)
+
+   Each crate's **Settings → Trusted Publishing** lists a GitHub publisher with owner `Niqnil`,
+   repository `rustrade`, workflow `publish.yml` and environment `release`. The entry and the
+   workflow must agree: removing or editing the entry, or renaming `publish.yml`, the environment
+   or the repository, breaks publishing. The `release` environment (**Settings → Environments**)
+   only deploys from tags matching `v*`. A crate missing that publisher fails the release when its
+   turn comes, after the crates before it in the publish order are already out; add it and re-run.
 
    **A new crate** cannot publish this way until it exists on crates.io. Publish its first version
    by hand with a short-lived API token scoped to `publish-new`, revoke the token, then add the
