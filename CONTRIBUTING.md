@@ -322,8 +322,8 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    Publishing uses crates.io [Trusted Publishing](https://crates.io/docs/trusted-publishing): the
    workflow stores no crates.io token. It exchanges its OIDC identity for a token that lasts
    30 minutes, and no long-lived token exists, so there is nothing to rotate or expire. A failed
-   release is therefore not an expired token. The one exception is the short-lived token for a
-   new crate's first publish (below).
+   release is therefore not an expired token. (Only a new crate's first publish, done by hand,
+   uses an API token; see below.)
 
    Each crate's **Settings → Trusted Publishing** lists a GitHub publisher with owner `Niqnil`,
    repository `rustrade`, workflow `publish.yml` and environment `release`. The entry and the
