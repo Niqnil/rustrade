@@ -71,6 +71,9 @@ mod tests {
         assert_eq!(floor_millis(instant), last);
         assert!(Timestamp::MAX - instant < jiff::SignedDuration::from_millis(1));
         assert!(read(last + 1).is_err());
-        assert_eq!(read(floor_millis(Timestamp::MIN)).unwrap().0, Timestamp::MIN);
+        assert_eq!(
+            read(floor_millis(Timestamp::MIN)).unwrap().0,
+            Timestamp::MIN
+        );
     }
 }
