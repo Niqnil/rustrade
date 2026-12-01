@@ -86,6 +86,10 @@ pub mod alpha_vantage;
 ))]
 pub(crate) mod new_york;
 
+// Documented by its own inner docs, whose links resolve in the module: an outer doc here would
+// make rustdoc resolve them from this module instead.
+pub mod allowance;
+
 /// Even request spacing, shared by the REST providers whose limits are a request rate.
 #[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
 pub(crate) mod pacer;

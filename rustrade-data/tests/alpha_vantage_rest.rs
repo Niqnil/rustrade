@@ -2,7 +2,8 @@
 //! here is synthetic.
 //!
 //! The tests pin what the client requests (path, function, symbol, horizon, the API key) and how
-//! it reads data, notices and error statuses, for earnings, dividends and splits.
+//! it reads data, notices and error statuses, for earnings, dividends and splits, and how a
+//! request allowance stops requests before they are sent.
 
 #![cfg(feature = "alpha-vantage")]
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
@@ -14,11 +15,14 @@ use rust_decimal_macros::dec;
 use rustrade_data::{
     dividends::DividendProvider,
     earnings::{EarningsProvider, ReleaseStatus, ReleaseTiming},
-    exchange::alpha_vantage::{AlphaVantageClient, AlphaVantageError, CalendarHorizon},
+    exchange::{
+        allowance::{AllowanceError, RequestAllowance},
+        alpha_vantage::{AlphaVantageClient, AlphaVantageError, CalendarHorizon},
+    },
 };
 use rustrade_instrument::corporate_action::CorporateActionKind;
 use rustrade_integration::corporate_action::{CorporateActionFilter, StockSplitSource};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path, query_param, query_param_is_missing},
@@ -505,4 +509,52 @@ async fn splits_with_no_bounds_return_every_split_and_an_empty_filter_is_refused
             "{filter:?}: {items:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_allowance_counts_every_request_sent_and_stops_the_next_before_it_is_sent() {
+    let server = MockServer::start().await;
+    // The first request is served and the second fails; both count.
+    Mock::given(method("GET"))
+        .and(path("/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DIVIDENDS))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/query"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("alpha-vantage.allowance");
+    let day = Duration::from_secs(24 * 60 * 60);
+    let open = || RequestAllowance::open(&file, NonZeroU32::new(2).unwrap(), day).unwrap();
+    let counted = client(&server).with_allowance(open());
+
+    counted.dividends("XYZ").await.unwrap();
+    // A clone shares the allowance.
+    assert!(matches!(
+        counted.clone().dividends("XYZ").await,
+        Err(AlphaVantageError::Api { status: 503, .. })
+    ));
+    let refused = counted.dividends("XYZ").await.unwrap_err();
+    let AlphaVantageError::Allowance(AllowanceError::Exhausted { next_free, .. }) = &refused else {
+        panic!("{refused:?}")
+    };
+    assert!(*next_free > jiff::Timestamp::now(), "{refused}");
+    assert!(!refused.is_transient());
+
+    // Another client naming the same file, as another program would, has no room either.
+    let other = client(&server).with_allowance(open());
+    assert!(matches!(
+        other.earnings_history("XYZ").await,
+        Err(AlphaVantageError::Allowance(
+            AllowanceError::Exhausted { .. }
+        ))
+    ));
+    assert_eq!(open().remaining().await.unwrap(), 0);
 }

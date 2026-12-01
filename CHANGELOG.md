@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`RequestAllowance`: a request allowance shared across clients and programs, and
+  `AlphaVantageClient::with_allowance`** (`rustrade-data`; the client behind the `alpha-vantage`
+  feature). `exchange::allowance::RequestAllowance::open(path, limit, window)` allows at most
+  `limit` requests in any rolling `window`, counted in a file at a path the caller names. Every
+  allowance that opens the file shares the count, in one program or several on the same machine,
+  and across restarts. `try_acquire` records a request just before it is sent, and the request
+  counts whatever its answer. When there is no room it refuses with `AllowanceError::Exhausted`,
+  which says when the next request is allowed. `remaining` and `next_free` read the count. Given
+  one, `AlphaVantageClient` counts every request it sends (for a free key, 25 in 24 hours) and fails
+  a request without sending it with the new `AlphaVantageError::Allowance`. A client without an
+  allowance is unchanged. The file is guarded by an advisory lock on `<path>.lock`, with the file
+  replaced whole on each change. A damaged file, or one opened with a window other than the one it
+  records, is an error, never read past. Same machine and local file systems only, in a directory
+  only the programs sharing the file can write. The count only approximates the provider's, which
+  may reset on its own schedule, and requests made with the key outside the file are not seen.
+
 - **`PositionSeed::with_orders_enter`: name the orders behind a seeded position** (`rustrade`).
   A seeded position named no order, so a charge on a loan its opening order took (`CashFlow::loan`,
   such as a Binance `ON_BORROW` charge linked after `BinanceMargin::recall_loans`) was
