@@ -41,9 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are `jiff::Timestamp`, intervals and windows `jiff::SignedDuration`, calendar fields
   `jiff::civil::{Date, Time}`, and zones `jiff::tz::TimeZone`. No workspace crate depends on
   `chrono` or `chrono-tz` any more; a caller that used `chrono` through our types depends on `jiff`
-  instead, at 1.0.3 or later as ours does (1.0.2 refused epoch milliseconds and microseconds in the
-  last second of its range, so `epoch_millis` could not read the millisecond holding
-  `Timestamp::MAX`). Migration:
+  instead. Our manifests require jiff 1.0.3 or later, because 1.0.2 refused epoch milliseconds and
+  microseconds in the last second of its range, so `epoch_millis` could not read the millisecond
+  holding `Timestamp::MAX`. Migration:
 
   | chrono | jiff |
   |---|---|
@@ -80,13 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `TimeZone` value instead of a generic zone; `DividendStore::new` and `EarningsStore::new` take
     a `TimeZone`, and `zone()` returns `&TimeZone`, as does `SessionCalendar::zone`;
     `IbkrClient::session_zone` returns `Option<&TimeZone>`; `PeriodicMarginInterest::new` and
-    `FundingModel::new` take a
-    `SignedDuration`; `SettlementCalendar::is_business_day` and `HolidayCalendar::new` take
-    `civil::Date`, `ExpiryAnchor::AtLocalTime` a `civil::Time`; `year_fraction` takes `Timestamp`;
-    the IBKR historical request bounds are `Option<Timestamp>`; `aggregate_candles`' base interval
-    and the interval fields of its errors are `SignedDuration`; a borrow price window above
-    `i64::MAX` milliseconds is refused; Hyperliquid's `HistoricalRequest::hourly` and `daily`
-    panic when `days` reaches past `Timestamp::MIN` (documented).
+    `FundingModel::new` take a `SignedDuration`; `SettlementCalendar::is_business_day` and
+    `HolidayCalendar::new` take `civil::Date`, `ExpiryAnchor::AtLocalTime` a `civil::Time`;
+    `year_fraction` takes `Timestamp`; the IBKR historical request bounds are `Option<Timestamp>`;
+    `aggregate_candles`' base interval and the interval fields of its errors are `SignedDuration`; a
+    borrow price window above `i64::MAX` milliseconds is refused; Hyperliquid's
+    `HistoricalRequest::hourly` and `daily` panic when `days` reaches past `Timestamp::MIN`
+    (documented).
   - **Renamed.** The `*_as_datetime_utc` deserialisers in `rustrade-integration` are
     `*_as_timestamp`, `datetime_utc_from_epoch_duration` is `timestamp_from_epoch_duration`, and
     Hyperliquid's `millis_to_datetime` (`rustrade-execution`) is `millis_to_timestamp`.
