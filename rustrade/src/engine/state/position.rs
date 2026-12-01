@@ -619,9 +619,9 @@ pub struct PositionSeed {
     /// deserialised seed.
     #[serde(default)]
     pub carry_base: Decimal,
-    /// The venue's ids of the orders that opened or added to the position, each once. Empty by
-    /// default, including when absent from a deserialised seed. See
-    /// [`PositionSeed::with_orders_enter`].
+    /// The venue's ids of the orders that opened or added to the position. Empty by default,
+    /// including when absent from a deserialised seed. An id held twice is kept once when the
+    /// position is built. See [`PositionSeed::with_orders_enter`].
     #[serde(default)]
     pub orders_enter: Vec<OrderId>,
 }
@@ -681,7 +681,8 @@ impl PositionSeed {
     /// behind the venue's would let a replayed flow already in the carry be added again.
     ///
     /// One exception: a charge on a loan taken by an order given to
-    /// [`Self::with_orders_enter`] is added whenever it is stamped, so the carry must leave it out.
+    /// [`Self::with_orders_enter`] is added whenever it is stamped, so the carry must leave it
+    /// out. The same holds for [`Self::with_carry_base`].
     pub fn with_carry(self, carry: Decimal) -> Self {
         Self { carry, ..self }
     }
@@ -689,7 +690,9 @@ impl PositionSeed {
     /// Set the carry the position has accrued in the instrument's base asset, signed, in units of
     /// that asset, such as the interest on a borrowed base asset. It starts the position's
     /// [`AssetCarry::base`], valued at the exit price when the position closes. The timing rule of
-    /// [`Self::with_carry`] applies.
+    /// [`Self::with_carry`] applies, including its exception: a charge on a loan taken by an order
+    /// given to [`Self::with_orders_enter`] is added whenever it is stamped, so leave it out. For a
+    /// seeded short of a borrowed base asset, that is where the charge on its loan lands.
     ///
     /// There is no seed for carry in any other asset: [`AssetCarry::other`] starts empty.
     pub fn with_carry_base(self, carry_base: Decimal) -> Self {
@@ -698,28 +701,24 @@ impl PositionSeed {
 
     /// Set the venue's ids of the orders that opened or added to the position, so a charge on a
     /// loan one of them took is applied to it, as for a position built from those orders' fills.
-    /// Each id is kept once, in the order given; an id given again is ignored. Without this the
-    /// seed names no order, and such a charge is
+    /// The position keeps each id once, in the order first given. A later call replaces the
+    /// orders an earlier one set. Without this the seed names no order, and such a charge is
     /// [`LoanOfOtherOrder`](CarryUpdate::LoanOfOtherOrder) and not applied.
     ///
     /// The charge names its loan
     /// ([`CashFlow::loan`](rustrade_execution::cash_flow::CashFlow::loan)), which links it to the
     /// order whenever it is stamped. A venue can stamp it before the seed's `time_enter`, as
     /// Binance stamps an `ON_BORROW` charge at the start of the hour the loan was taken in, and it
-    /// is still applied. So, unlike other flows (see [`Self::with_carry`]), the seeded carry must
-    /// leave out the charges on these orders' loans, or they are counted twice.
+    /// is still applied. So, unlike other flows (see [`Self::with_carry`]), the seeded carry, in
+    /// [`Self::with_carry`] and [`Self::with_carry_base`], must leave out the charges on these
+    /// orders' loans, or they are counted twice. A charge in any other asset is always added:
+    /// [`AssetCarry::other`] starts empty.
     ///
     /// An order is not checked against the other seeds: the same order in two positions on one
     /// instrument makes a charge on its loan [`SeveralOpen`](CarryUpdate::SeveralOpen).
     pub fn with_orders_enter(self, orders: impl IntoIterator<Item = OrderId>) -> Self {
-        let mut orders_enter: Vec<OrderId> = Vec::new();
-        for order in orders {
-            if !orders_enter.contains(&order) {
-                orders_enter.push(order);
-            }
-        }
         Self {
-            orders_enter,
+            orders_enter: orders.into_iter().collect(),
             ..self
         }
     }
@@ -766,6 +765,14 @@ impl PositionSeed {
             });
         }
 
+        // Each id once, as `Position::update` keeps them: a deserialised seed is not checked.
+        let mut orders_enter: Vec<OrderId> = Vec::with_capacity(self.orders_enter.len());
+        for order in self.orders_enter {
+            if !orders_enter.contains(&order) {
+                orders_enter.push(order);
+            }
+        }
+
         let position = Position {
             instrument,
             side: self.side,
@@ -785,7 +792,7 @@ impl PositionSeed {
             time_enter: self.time_enter,
             time_exchange_update: self.time_enter,
             trades: Vec::new(),
-            orders_enter: self.orders_enter,
+            orders_enter,
             contract_size,
         };
         manager.positions.insert(position_id, position);

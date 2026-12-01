@@ -1897,7 +1897,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   at DEBUG when it is older, as for [`NoOpenPosition`](CarryUpdate::NoOpenPosition). A
     ///   position seeded with [`PositionSeed`](super::position::PositionSeed) names only the
     ///   orders given to
-    ///   [`PositionSeed::with_orders_enter`](super::position::PositionSeed::with_orders_enter).
+    ///   [`PositionSeed::with_orders_enter`](super::position::PositionSeed::with_orders_enter),
+    ///   and its seeded carry must leave out the charges on their loans, which are applied
+    ///   whenever stamped.
     /// - [`SeveralOpen`](CarryUpdate::SeveralOpen) for a flow that names no loan under
     ///   [`OmsMode::Hedging`]: the venue charges the instrument, not a slot, so which position the
     ///   flow belongs to is unknown. WARN.
@@ -5624,6 +5626,32 @@ mod tests {
         ));
         assert_eq!(update, CarryUpdate::LoanOfOtherOrder);
         assert_eq!(netting_carry(&state), dec!(-1.5));
+    }
+
+    /// A seeded order that fills again into the seeded position, as one resting at the seed may,
+    /// is not listed twice.
+    #[test]
+    fn a_seeded_order_that_fills_again_is_listed_once() {
+        let mut state = instrument_state(OmsMode::Netting);
+        let quote = state.instrument.underlying.quote;
+        crate::engine::state::position::PositionSeed::new(
+            "btc_usdt",
+            Side::Sell,
+            dec!(1),
+            dec!(100),
+            after(1800),
+        )
+        .with_orders_enter([OrderId::new("resting")])
+        .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
+        .unwrap();
+
+        assert!(fill_after(&mut state, "resting", Side::Sell, dec!(1), 3600).is_none());
+        assert!(fill_after(&mut state, "other", Side::Sell, dec!(1), 3700).is_none());
+
+        assert_eq!(
+            state.position.positions[&PositionId::NETTING].orders_enter,
+            ["resting", "other"].map(OrderId::new)
+        );
     }
 
     /// The same order given to two hedging seeds on one instrument is not refused, as the

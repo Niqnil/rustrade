@@ -15,9 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CarryUpdate::LoanOfOtherOrder` and never reached its carry. The orders given here become the
   position's `orders_enter`, each once, so such a charge is applied whenever it is stamped, as
   for a position built from those orders' fills. Because it is applied even when stamped before
-  the seed's `time_enter`, carry seeded with `with_carry` must leave those charges out. The new
-  `orders_enter` field is `#[serde(default)]`, so a seed saved before it still loads, and
-  `from_venue_position` leaves it empty.
+  the seed's `time_enter`, carry seeded with `with_carry` or `with_carry_base` must leave those
+  charges out. The new `orders_enter` field is `#[serde(default)]`, so a seed saved before it in
+  a self-describing format such as JSON still loads, and `from_venue_position` leaves it empty.
 
 - **Timestamp decoding benchmark** (`rustrade-data`, benches only). The new `decode` benchmark
   times reading each timestamp wire format the integrations accept, alone and inside a whole

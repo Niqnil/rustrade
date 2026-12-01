@@ -807,15 +807,31 @@ mod tests {
         assert_eq!(deserialised, seed);
     }
 
+    /// A seed naming orders survives a serde round trip with them.
+    #[test]
+    fn seed_with_orders_enter_round_trips_through_serde() {
+        let seed = long_seed(SPOT, dec!(0.5)).with_orders_enter(["a", "b"].map(OrderId::new));
+
+        let json = serde_json::to_value(&seed).unwrap();
+        let deserialised: PositionSeed = serde_json::from_value(json).unwrap();
+
+        assert_eq!(deserialised.orders_enter, ["a", "b"].map(OrderId::new));
+        assert_eq!(deserialised, seed);
+    }
+
     /// The seeded orders reach the position's `orders_enter`, each once, in the order first given;
-    /// a later call replaces an earlier one.
+    /// a later call replaces an earlier one. The seed itself keeps what it was given, as a
+    /// deserialised one would.
     #[test]
     fn seeded_orders_enter_reach_the_position_each_once_in_order() {
         let instruments = seed_instruments();
         let seed = long_seed(SPOT, dec!(0.5))
             .with_orders_enter([OrderId::new("stale")])
             .with_orders_enter(["b", "a", "b", "c", "a"].map(OrderId::new));
-        assert_eq!(seed.orders_enter, ["b", "a", "c"].map(OrderId::new));
+        assert_eq!(
+            seed.orders_enter,
+            ["b", "a", "b", "c", "a"].map(OrderId::new)
+        );
 
         let state = try_build(&instruments, OmsMode::Netting, vec![seed]).unwrap();
 
