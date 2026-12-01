@@ -53,8 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `Utc::now()` | `Timestamp::now()` |
   | `to_rfc3339()` | `to_string()` |
 
-  - **Range.** jiff's years run from -9999 to 9999, where chrono's ran to ±262,143. A conversion that
-    could leave the range now returns `None` or an error instead of a value:
+  - **Range.** jiff's years run from -9999 to 9999, where chrono's ran to ±262,143. A conversion
+    that could leave the range now returns `None` or an error instead of a value:
     `split_effective_instant` returns an `Option`, `OptionChainError::ExpirationOutOfRange` is new,
     ThetaData's and Massive's `to_market_data_contract` return an `Option`, and the Databento
     request builder is infallible (an instant always fits, so the old year-9999 refusal is gone).
@@ -64,18 +64,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     fraction (`.1Z`, not `.100Z`; `Z`, not `+00:00`), and strings written before still read.
     `Display` and `Debug` of an instant are RFC 3339 and of a duration ISO 8601 (`PT2H`), which
     changes log lines and error messages. `Timestamp` writes epoch milliseconds truncating toward
-    zero where chrono floored; the two differ only before 1970. Instrument expiries (`epoch_millis`),
-    Alpaca's request bounds and candle bucketing keep flooring.
+    zero where chrono floored; the two differ only before 1970. Instrument expiries
+    (`epoch_millis`), Alpaca's request bounds, candle bucketing and Hyperliquid's fill spans keep
+    flooring.
   - **Time zones come from the bundled database.** Zone names resolve through `jiff`'s compiled-in
     tz database (`rustrade_instrument::zone`: `get`, `new_york`, `name`, `serde_name`,
-    `TZDB_VERSION`; `new_york` returns a `&'static TimeZone`), never the host's, so a backtest gives the same result on every machine.
+    `TZDB_VERSION`; `new_york` returns a `&'static TimeZone`), never the host's, so a backtest
+    gives the same result on every machine.
     Record `zone::TZDB_VERSION` with your results; `cargo update -p jiff-tzdb` takes a newer one.
     To use other rules, pass your own `TimeZone`. `DailyClose` compares, hashes and orders by its
     zone's IANA name.
   - **Breaking signatures.** `DailyAccrual`, `BorrowFeeModel` and `FinancingModel` take a
     `TimeZone` value instead of a generic zone; `DividendStore::new` and `EarningsStore::new` take
-    a `TimeZone`, and `zone()` returns `&TimeZone`, as does `SessionCalendar::zone`; `IbkrClient::session_zone` returns
-    `Option<&TimeZone>`; `PeriodicMarginInterest::new` and `FundingModel::new` take a
+    a `TimeZone`, and `zone()` returns `&TimeZone`, as does `SessionCalendar::zone`;
+    `IbkrClient::session_zone` returns `Option<&TimeZone>`; `PeriodicMarginInterest::new` and
+    `FundingModel::new` take a
     `SignedDuration`; `SettlementCalendar::is_business_day` and `HolidayCalendar::new` take
     `civil::Date`, `ExpiryAnchor::AtLocalTime` a `civil::Time`; `year_fraction` takes `Timestamp`;
     the IBKR historical request bounds are `Option<Timestamp>`; `aggregate_candles`' base interval
@@ -84,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     panic when `days` reaches past `Timestamp::MIN` (documented).
   - **Renamed.** The `*_as_datetime_utc` deserialisers in `rustrade-integration` are
     `*_as_timestamp`, `datetime_utc_from_epoch_duration` is `timestamp_from_epoch_duration`, and
-    `millis_to_datetime` is `millis_to_timestamp`.
+    Hyperliquid's `millis_to_datetime` (`rustrade-execution`) is `millis_to_timestamp`.
   - **A local time inside a daylight-saving gap or fold** follows jiff's `compatible` rule, which
     is the rule the earlier gap entry in this section describes.
   - **Engine clock.** The seqlock clock keeps its protocol; its raw instant stores seconds rounded
@@ -149,9 +152,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.74.0, which fixes reading a record shorter than its type requires: the decoder returns an
   error where it could read past the record's end or panic. No change to this crate's API.
 - **`timestamp_from_epoch_duration` (formerly `datetime_utc_from_epoch_duration`) returns an
-  `Option`** (`rustrade-integration`; **breaking**). It panicked when the instant was past the latest
-  one it could hold; it now returns `None`. Callers that pass a known-good duration can `unwrap` it; callers reading venue
-  input should map `None` to an error.
+  `Option`** (`rustrade-integration`; **breaking**). It panicked when the instant was past the
+  latest one it could hold; it now returns `None`. Callers that pass a known-good duration can
+  `unwrap` it; callers reading venue input should map `None` to an error.
 - **`de_str_f64_epoch_s_as_datetime_utc` is renamed `de_str_decimal_epoch_s_as_timestamp`**
   (`rustrade-integration`; **breaking**). It no longer parses through an `f64`: it reads a strict
   decimal string exactly (see Fixed), and the name now says so.
@@ -180,13 +183,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named `BTC-USD-251230`, and one expiring 2027-01-01 `BTC-USD-260101`. The subscription then named
   a contract that does not exist, or a different one. The name now uses the calendar year of the UTC
   expiry date.
-- **An epoch timestamp past the latest instant the readers can hold (the end of year 9999) is a
-  deserialisation error, not a panic** (`rustrade-integration`, `rustrade-data`). The epoch readers
-  in `rustrade_integration::serde::de` (now `de_u64_epoch_ms_as_timestamp`,
-  `de_str_u64_epoch_ms_as_timestamp`, `de_str_f64_epoch_ms_as_timestamp` and
-  `de_str_decimal_epoch_s_as_timestamp`) and the Bitfinex trade reader panicked on such a value, for example a
-  corrupt `u64` milliseconds field or `"1e30"` milliseconds in a string, taking the stream down
-  with them. Each now returns an error for that message.
+- **An epoch timestamp past the latest instant the readers can hold
+  (`9999-12-30T22:00:00.999999999Z`) is a deserialisation error, not a panic**
+  (`rustrade-integration`, `rustrade-data`). The epoch readers in `rustrade_integration::serde::de`
+  (now `de_u64_epoch_ms_as_timestamp`, `de_str_u64_epoch_ms_as_timestamp`,
+  `de_str_f64_epoch_ms_as_timestamp` and `de_str_decimal_epoch_s_as_timestamp`) and the Bitfinex
+  trade reader panicked on such a value, for example a corrupt `u64` milliseconds field or
+  `"1e30"` milliseconds in a string, taking the stream down with them. Each now returns an error
+  for that message.
 - **Decimal epoch seconds are read exactly** (`rustrade-integration`; **behaviour change**). The
   reader now named `de_str_decimal_epoch_s_as_timestamp` (see Changed) parsed the string as an
   `f64`, whose precision near today's timestamps is about a quarter of a microsecond, so
