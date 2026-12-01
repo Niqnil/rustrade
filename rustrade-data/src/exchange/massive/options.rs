@@ -548,8 +548,8 @@ impl MassiveOptionContract {
     ///
     /// Massive returns expiration as a date with no intraday time component;
     /// this method anchors it to UTC midnight for the `Timestamp` field. Returns `None` if that
-    /// instant is outside the range of a [`jiff::Timestamp`]: only for the expiration 9999-12-31 and those
-    /// before -9999-01-02.
+    /// instant is outside the range of a [`jiff::Timestamp`]: only for the expiration 9999-12-31
+    /// and those on or before -9999-01-02.
     ///
     /// A `From` impl is not provided because both `MassiveOptionContract` and
     /// `MarketDataOptionContract` are foreign to each other's defining crate

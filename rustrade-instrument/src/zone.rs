@@ -35,12 +35,15 @@ pub fn get(name: &str) -> Result<TimeZone, UnknownZone> {
 }
 
 /// `America/New_York`, the zone US exchanges keep their sessions in.
-pub fn new_york() -> TimeZone {
+///
+/// Borrowed from a value built on first use, so a per-row conversion costs no reference count;
+/// clone it where an owned zone is needed.
+pub fn new_york() -> &'static TimeZone {
     static NEW_YORK: LazyLock<TimeZone> = LazyLock::new(|| {
         #[allow(clippy::expect_used)] // A name in every release of the database, so a constant.
         get("America/New_York").expect("the compiled-in database has America/New_York")
     });
-    NEW_YORK.clone()
+    &NEW_YORK
 }
 
 /// The IANA name a zone is serialised under: its primary name, so an alias such as `US/Eastern`
@@ -99,7 +102,7 @@ mod tests {
     fn names_resolve_from_the_compiled_in_database() {
         let zone = get("america/new_york").unwrap();
         assert_eq!(name(&zone), Some("America/New_York"));
-        assert_eq!(new_york(), zone);
+        assert_eq!(new_york(), &zone);
         assert_eq!(
             get("Mars/Olympus_Mons"),
             Err(UnknownZone {

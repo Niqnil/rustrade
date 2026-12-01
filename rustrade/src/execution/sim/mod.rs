@@ -3142,7 +3142,7 @@ mod tests {
             "no calendar, no day limit"
         );
 
-        let close = DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york());
+        let close = DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york().clone());
         let options = SimVenueOptions::default().with_session_calendar(Arc::new(close));
         let mut venue =
             builder::market_driven_venue(&config(0), options, &instruments, None).unwrap();
@@ -3181,7 +3181,7 @@ mod tests {
         // 16:00 New York would place it at Monday 21:00 UTC.
         config.session_close = Some(SessionCalendarConfig::Daily(DailyClose::new(
             civil::time(16, 0, 0, 0),
-            zone::new_york(),
+            zone::new_york().clone(),
         )));
         config.initial_state.instruments = vec![InstrumentAccountSnapshot {
             instrument: InstrumentNameExchange::new("btc_usdt"),

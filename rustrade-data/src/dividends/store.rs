@@ -77,7 +77,7 @@ use std::{
 /// )
 /// .with_declaration_date(day(2026, 11, 17));
 ///
-/// let mut store = DividendStore::new(zone::new_york());
+/// let mut store = DividendStore::new(zone::new_york().clone());
 /// store.insert(dividend.clone());
 ///
 /// // Before its declaration, nothing is known; after, it is the next dividend.
@@ -280,7 +280,7 @@ mod tests {
     }
 
     fn new_york() -> DividendStore {
-        DividendStore::new(rustrade_instrument::zone::new_york())
+        DividendStore::new(rustrade_instrument::zone::new_york().clone())
     }
 
     /// XYZ's dividend of `amount` going ex on `ex_date`, known and fetched at `known_at`.

@@ -297,8 +297,8 @@ pub enum SplitAdjustmentKind {
 /// Resolve a **stock split**'s *effective date* (a calendar [`Date`] market fact) to the exact
 /// [`Timestamp`] at which the adjustment takes effect: **midnight (00:00) UTC** on that date.
 ///
-/// `None` if that instant is outside [`Timestamp`]'s range: only for 9999-12-31 and dates before
-/// -9999-01-02.
+/// `None` if that instant is outside [`Timestamp`]'s range: only for 9999-12-31 and dates on or
+/// before -9999-01-02.
 ///
 /// # Why midnight UTC
 ///

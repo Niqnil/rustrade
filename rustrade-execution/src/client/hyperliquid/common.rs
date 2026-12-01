@@ -132,9 +132,15 @@ pub(super) fn span_millis(start: Timestamp, end: Timestamp) -> Option<(u64, u64)
     if start > end {
         return None;
     }
-    let end_ms = u64::try_from(end.as_millisecond()).ok()?;
-    let start_ms = u64::try_from(start.as_millisecond()).unwrap_or(0);
+    let end_ms = u64::try_from(floor_millis(end)).ok()?;
+    let start_ms = u64::try_from(floor_millis(start)).unwrap_or(0);
     Some((start_ms, end_ms))
+}
+
+/// The millisecond holding `instant`: `as_millisecond` truncates toward zero, so step back one for
+/// a negative sub-millisecond part.
+fn floor_millis(instant: Timestamp) -> i64 {
+    instant.as_millisecond() - i64::from(instant.subsec_nanosecond() % 1_000_000 < 0)
 }
 
 /// The most fills one `userFillsByTime` response holds.
@@ -2221,6 +2227,11 @@ pub(super) mod info_tests {
         );
         assert_eq!(
             span_millis(at("1969-01-01T00:00:00Z"), at("1969-12-31T23:59:59Z")),
+            None
+        );
+        // An end inside the millisecond before the epoch is before the epoch.
+        assert_eq!(
+            span_millis(at("1969-12-31T23:59:59Z"), at("1969-12-31T23:59:59.9995Z")),
             None
         );
     }

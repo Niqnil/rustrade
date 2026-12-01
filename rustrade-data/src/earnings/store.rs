@@ -85,7 +85,7 @@ use std::{
 ///     ReleaseSource::new(EarningsProvider::AlphaVantage, fetched),
 /// );
 ///
-/// let mut store = EarningsStore::new(zone::new_york());
+/// let mut store = EarningsStore::new(zone::new_york().clone());
 /// store.insert(calendar_row.clone());
 ///
 /// // Before the row was fetched, nothing is known; after, it is the next release.
@@ -292,7 +292,7 @@ mod tests {
     }
 
     fn new_york() -> EarningsStore {
-        EarningsStore::new(rustrade_instrument::zone::new_york())
+        EarningsStore::new(rustrade_instrument::zone::new_york().clone())
     }
 
     const Q3: (i16, i8, i8) = (2025, 9, 30);

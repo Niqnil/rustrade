@@ -248,7 +248,7 @@ impl OptionContract {
     /// connectors follow, so the instant's UTC date is the expiration date.
     ///
     /// Returns `None` if that instant is outside [`Timestamp`]'s range: only for the expiration
-    /// 9999-12-31 and those before -9999-01-02.
+    /// 9999-12-31 and those on or before -9999-01-02.
     pub fn to_market_data_contract(
         &self,
         exercise: OptionExercise,

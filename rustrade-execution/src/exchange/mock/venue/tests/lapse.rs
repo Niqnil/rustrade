@@ -390,7 +390,7 @@ fn expiry_day_window() -> LapseDeadline {
 fn new_york_close() -> SessionCalendarConfig {
     SessionCalendarConfig::Daily(DailyClose::new(
         Time::new(16, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york(),
+        rustrade_instrument::zone::new_york().clone(),
     ))
 }
 
@@ -595,7 +595,7 @@ fn a_calendar_given_later_dates_the_window() {
         .expect("built without a calendar, for one given later")
         .with_session_calendar(Arc::new(DailyClose::new(
             Time::new(16, 0, 0, 0).unwrap(),
-            rustrade_instrument::zone::new_york(),
+            rustrade_instrument::zone::new_york().clone(),
         )))
         .expect("the calendar places the window");
     advance(&mut venue, time(1));

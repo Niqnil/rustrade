@@ -47,7 +47,7 @@ async fn main() {
         );
     }
 
-    let mut store = DividendStore::new(rustrade_instrument::zone::new_york());
+    let mut store = DividendStore::new(rustrade_instrument::zone::new_york().clone());
     store.extend(dividends);
     let now = Timestamp::now();
     let a_year_ago = now - SignedDuration::from_hours(24 * 365);

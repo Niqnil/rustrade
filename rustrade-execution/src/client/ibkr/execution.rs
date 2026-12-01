@@ -522,6 +522,10 @@ fn civil_ib_time(date: &str, time: &str) -> Option<civil::DateTime> {
 
 /// The tz database zone `name` names, or `None`, with a `warn!` the first time on this thread.
 fn resolve_zone(name: &str) -> Option<TimeZone> {
+    // A name already found unknown on this thread costs a set probe, not a database lookup.
+    if UNKNOWN_ZONES.with(|names| names.borrow().contains(name)) {
+        return None;
+    }
     let zone = zone::get(name).ok();
     if zone.is_none() && UNKNOWN_ZONES.with(|names| names.borrow_mut().insert(SmolStr::new(name))) {
         warn!(
@@ -735,7 +739,7 @@ mod tests {
         );
         assert_eq!(
             zone_of(time_tz::timezones::db::america::NEW_YORK),
-            Some(zone::new_york())
+            Some(zone::new_york().clone())
         );
     }
 
