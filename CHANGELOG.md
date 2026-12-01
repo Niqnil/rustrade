@@ -41,7 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are `jiff::Timestamp`, intervals and windows `jiff::SignedDuration`, calendar fields
   `jiff::civil::{Date, Time}`, and zones `jiff::tz::TimeZone`. No workspace crate depends on
   `chrono` or `chrono-tz` any more; a caller that used `chrono` through our types depends on `jiff`
-  (the same major version as ours) instead. Migration:
+  instead, at 1.0.3 or later as ours does (1.0.2 refused epoch milliseconds and microseconds in the
+  last second of its range, so `epoch_millis` could not read the millisecond holding
+  `Timestamp::MAX`). Migration:
 
   | chrono | jiff |
   |---|---|
