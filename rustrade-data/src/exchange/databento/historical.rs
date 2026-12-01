@@ -21,7 +21,7 @@
 //! let trades = client.fetch_trades(&params, ExchangeId::DatabentoGlbx, "ES").await?;
 //! ```
 
-use super::error::{DatabentoErrorKind, DatabentoResultExt, decode_error};
+use super::error::{DatabentoResultExt, decode_error};
 use super::transformer::{
     dbn_mbp1_to_quote, dbn_ohlcv_to_candle, dbn_trade_to_public_trade,
     ensure_databento_ohlcv_supports,
@@ -31,13 +31,13 @@ use crate::event::MarketEvent;
 use crate::exchange::offset_date_time::offset_from_utc;
 use crate::subscription::candle::{Candle, CandleInterval};
 use crate::subscription::{quote::Quote, trade::PublicTrade};
-use chrono::{DateTime, Utc};
 use databento::HistoricalClient;
 use databento::dbn::decode::DynDecoder;
 use databento::dbn::enums::VersionUpgradePolicy;
 use databento::dbn::{self, RType, Schema, decode::DecodeRecord};
 use databento::historical::timeseries::GetRangeParams;
 use futures::Stream;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use std::path::Path;
 use tracing::{debug, info};
@@ -137,7 +137,7 @@ impl DatabentoHistorical {
                 Ok((time_exchange, trade)) => {
                     trades.push(MarketEvent {
                         time_exchange,
-                        time_received: Utc::now(),
+                        time_received: Timestamp::now(),
                         exchange,
                         instrument: instrument.clone(),
                         kind: trade,
@@ -197,7 +197,7 @@ impl DatabentoHistorical {
                 Ok((time_exchange, quote)) => {
                     quotes.push(MarketEvent {
                         time_exchange,
-                        time_received: Utc::now(),
+                        time_received: Timestamp::now(),
                         exchange,
                         instrument: instrument.clone(),
                         kind: quote,
@@ -245,9 +245,7 @@ impl DatabentoHistorical {
     /// # Errors
     ///
     /// Returns [`DataError::UnsupportedInterval`] if `params.interval` is not one of Databento's
-    /// native intervals (`1s`/`1m`/`1h`/`1d`); [`DataError::Databento`] if a bound of
-    /// `params.time_range` lies outside the years -9999 to 9999 (kind `Api`, context
-    /// `time_range`), the request fails, a record fails to decode, a price field carries the
+    /// native intervals (`1s`/`1m`/`1h`/`1d`); [`DataError::Databento`] if the request fails, a record fails to decode, a price field carries the
     /// `UNDEF_PRICE` sentinel, or a candle's `close_time` overflows. A conversion failure is
     /// **propagated**, never silently skipped (native OHLCV bars have no skippable-malformed
     /// mode).
@@ -258,7 +256,7 @@ impl DatabentoHistorical {
         instrument: K,
     ) -> Result<Vec<MarketEvent<K, Candle>>, DataError> {
         let schema = ensure_databento_ohlcv_supports(exchange, params.interval)?;
-        let get_range = build_ohlcv_get_range(params, schema)?;
+        let get_range = build_ohlcv_get_range(params, schema);
 
         debug!(?get_range, "Fetching historical candles from Databento");
 
@@ -280,7 +278,7 @@ impl DatabentoHistorical {
             let (time_exchange, candle) = dbn_ohlcv_to_candle(record, params.interval)?;
             candles.push(MarketEvent {
                 time_exchange,
-                time_received: Utc::now(),
+                time_received: Timestamp::now(),
                 exchange,
                 instrument: instrument.clone(),
                 kind: candle,
@@ -302,8 +300,7 @@ impl DatabentoHistorical {
     /// # Errors
     ///
     /// Returns [`DataError::UnsupportedInterval`] up front if `params.interval` is unsupported, or
-    /// [`DataError::Databento`] if a bound of `params.time_range` lies outside the years -9999 to
-    /// 9999 (kind `Api`, context `time_range`) or the initial `get_range` request fails. Per-item
+    /// [`DataError::Databento`] if the initial `get_range` request fails. Per-item
     /// errors are yielded as `Err` items: a DBN decode failure (the decoder is then in an
     /// unspecified state — drop the stream), an rtype/schema contract violation
     /// (`assert_ohlcv_rtype_matches`; the stream keeps polling but every record is likely to fail
@@ -317,7 +314,7 @@ impl DatabentoHistorical {
     ) -> Result<impl Stream<Item = Result<MarketEvent<K, Candle>, DataError>> + use<K>, DataError>
     {
         let schema = ensure_databento_ohlcv_supports(exchange, params.interval)?;
-        let get_range = build_ohlcv_get_range(params, schema)?;
+        let get_range = build_ohlcv_get_range(params, schema);
 
         debug!(?get_range, "Streaming historical candles from Databento");
 
@@ -345,7 +342,7 @@ impl DatabentoHistorical {
                         let event = dbn_ohlcv_to_candle(record, state.interval).map(
                             |(time_exchange, candle)| MarketEvent {
                                 time_exchange,
-                                time_received: Utc::now(),
+                                time_received: Timestamp::now(),
                                 exchange: state.exchange,
                                 instrument: state.instrument.clone(),
                                 kind: candle,
@@ -414,7 +411,7 @@ impl DatabentoHistorical {
                             Ok((time_exchange, trade)) => {
                                 let event = MarketEvent {
                                     time_exchange,
-                                    time_received: Utc::now(),
+                                    time_received: Timestamp::now(),
                                     exchange: state.exchange,
                                     instrument: state.instrument.clone(),
                                     kind: trade,
@@ -488,7 +485,7 @@ impl DatabentoHistorical {
                             Ok((time_exchange, quote)) => {
                                 let event = MarketEvent {
                                     time_exchange,
-                                    time_received: Utc::now(),
+                                    time_received: Timestamp::now(),
                                     exchange: state.exchange,
                                     instrument: state.instrument.clone(),
                                     kind: quote,
@@ -530,7 +527,7 @@ impl DatabentoHistorical {
 /// load-bearing for each candle's `close_time`, so letting a caller supply it
 /// independently of the interval would be a footgun.
 ///
-/// All fields use standard/`chrono` types so consumers need not depend on the
+/// All fields use standard and `jiff` types so consumers need not depend on the
 /// `databento` or `time` crates to build a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabentoOhlcvParams {
@@ -543,7 +540,7 @@ pub struct DatabentoOhlcvParams {
     /// inverted or empty range is not validated here and surfaces as a
     /// [`DataError::Databento`] from the API call. See
     /// [`DatabentoHistorical::fetch_candles`].
-    pub time_range: (DateTime<Utc>, DateTime<Utc>),
+    pub time_range: (Timestamp, Timestamp),
     /// Candle interval/resolution. Must be one of Databento's native intervals
     /// (`Sec1`/`Min1`/`Hour1`/`Day1`), else the fetch returns
     /// [`DataError::UnsupportedInterval`].
@@ -551,32 +548,17 @@ pub struct DatabentoOhlcvParams {
 }
 
 /// Build a [`GetRangeParams`] for an OHLCV query from typed params + derived schema.
-///
-/// # Errors
-/// [`DataError::Databento`] of kind [`Api`](DatabentoErrorKind::Api) if a bound of
-/// [`DatabentoOhlcvParams::time_range`] lies outside the years -9999 to 9999 the Databento client
-/// can represent.
-fn build_ohlcv_get_range(
-    params: &DatabentoOhlcvParams,
-    schema: Schema,
-) -> Result<GetRangeParams, DataError> {
-    let bound = |time: DateTime<Utc>| {
-        offset_from_utc(time).ok_or_else(|| DataError::Databento {
-            kind: DatabentoErrorKind::Api,
-            context: "time_range".to_owned(),
-            message: format!("{time} is outside the years -9999 to 9999 Databento accepts"),
-        })
-    };
+fn build_ohlcv_get_range(params: &DatabentoOhlcvParams, schema: Schema) -> GetRangeParams {
     let (start, end) = params.time_range;
-    let range = (bound(start)?, bound(end)?);
-    Ok(GetRangeParams::builder()
+    let range = (offset_from_utc(start), offset_from_utc(end));
+    GetRangeParams::builder()
         // `.dataset()` takes `impl ToString` and stringifies internally, so pass
         // `&str` to avoid an extra `String` allocation from a redundant `.clone()`.
         .dataset(params.dataset.as_str())
         .symbols(params.symbols.clone())
         .schema(schema)
         .date_time_range(range)
-        .build())
+        .build()
 }
 
 /// Defensive backstop: assert a decoded record's `rtype` maps to the schema we
@@ -812,7 +794,7 @@ mod tests {
             ),
             interval: CandleInterval::Min1,
         };
-        let get_range = build_ohlcv_get_range(&params, Schema::Ohlcv1M).unwrap();
+        let get_range = build_ohlcv_get_range(&params, Schema::Ohlcv1M);
         assert_eq!(get_range.schema, Schema::Ohlcv1M);
         assert_eq!(get_range.dataset, "GLBX.MDP3");
         assert_eq!(
@@ -827,75 +809,25 @@ mod tests {
         );
     }
 
-    /// The Databento client's own conversion from `DateTime<Utc>` panics outside 1677–2262, so a
-    /// range there must not reach it. Past year 9999, which the client cannot hold at all, the
-    /// request is refused with an error instead.
+    /// The Databento client's own conversion from a calendar-time crate's instant panics outside
+    /// 1677-2262, so a range there must not reach it: the bounds are converted here instead.
     #[test]
-    fn a_time_range_beyond_2262_is_sent_and_one_beyond_9999_is_refused() {
-        let params = |end: DateTime<Utc>| DatabentoOhlcvParams {
-            dataset: "GLBX.MDP3".to_string(),
-            symbols: vec!["ESM5".to_string()],
-            time_range: ("2024-01-01T00:00:00Z".parse().unwrap(), end),
-            interval: CandleInterval::Min1,
-        };
-
-        let get_range = build_ohlcv_get_range(
-            &params("2300-01-01T00:00:00Z".parse().unwrap()),
-            Schema::Ohlcv1M,
-        )
-        .unwrap();
-        assert_eq!(
-            get_range.date_time_range.end,
-            time::macros::datetime!(2300-01-01 00:00 UTC)
-        );
-
-        let error =
-            build_ohlcv_get_range(&params(DateTime::<Utc>::MAX_UTC), Schema::Ohlcv1M).unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                DataError::Databento { kind: DatabentoErrorKind::Api, context, .. }
-                    if context == "time_range"
-            ),
-            "{error:?}"
-        );
-    }
-
-    /// Both public entry points refuse an unrepresentable range before any request is made, so
-    /// this runs offline: the key only has to pass the client's format check.
-    #[tokio::test]
-    async fn fetch_candles_refuses_a_range_beyond_9999_before_sending() {
-        let mut client = DatabentoHistorical::new(&format!("db-{}", "x".repeat(29))).unwrap();
+    fn a_time_range_beyond_2262_is_sent() {
         let params = DatabentoOhlcvParams {
             dataset: "GLBX.MDP3".to_string(),
             symbols: vec!["ESM5".to_string()],
             time_range: (
                 "2024-01-01T00:00:00Z".parse().unwrap(),
-                DateTime::<Utc>::MAX_UTC,
+                "2300-01-01T00:00:00Z".parse().unwrap(),
             ),
             interval: CandleInterval::Min1,
         };
-        let refused_range = |error: &DataError| {
-            matches!(
-                error,
-                DataError::Databento { kind: DatabentoErrorKind::Api, context, .. }
-                    if context == "time_range"
-            )
-        };
 
-        let error = client
-            .fetch_candles(&params, ExchangeId::DatabentoGlbx, "ES")
-            .await
-            .unwrap_err();
-        assert!(refused_range(&error), "{error:?}");
-
-        let Err(error) = client
-            .fetch_candles_stream(&params, ExchangeId::DatabentoGlbx, "ES")
-            .await
-        else {
-            panic!("the stream was opened");
-        };
-        assert!(refused_range(&error), "{error:?}");
+        let get_range = build_ohlcv_get_range(&params, Schema::Ohlcv1M);
+        assert_eq!(
+            get_range.date_time_range.end,
+            time::macros::datetime!(2300-01-01 00:00 UTC)
+        );
     }
 
     #[test]
@@ -916,7 +848,7 @@ mod tests {
                     time_range,
                     interval: CandleInterval::Min1,
                 };
-                let ticks = build_ohlcv_get_range(&candles, Schema::Trades).unwrap();
+                let ticks = build_ohlcv_get_range(&candles, Schema::Trades);
                 (
                     client
                         .fetch_candles_stream(&candles, exchange, "ES")

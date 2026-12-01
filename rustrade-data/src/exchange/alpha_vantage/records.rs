@@ -5,7 +5,10 @@ use crate::{
     earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus, ReleaseTiming},
     exchange::new_york,
 };
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use serde::Deserialize;
 
 /// The keys of the notices Alpha Vantage sends in place of data, with HTTP 200. The first two
@@ -20,10 +23,7 @@ const FISCAL_DATE_ENDING: &str = "fiscalDateEnding";
 const TIME_OF_THE_DAY: &str = "timeOfTheDay";
 
 /// The regular session's open in New York, by which a release before the open is public.
-const SESSION_OPEN: NaiveTime = match NaiveTime::from_hms_opt(9, 30, 0) {
-    Some(time) => time,
-    None => unreachable!(),
-};
+const SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
 
 /// The error for a JSON body that is one of Alpha Vantage's notices, if it is one.
 pub(crate) fn notice(body: &str) -> Option<AlphaVantageError> {
@@ -73,7 +73,7 @@ struct Quarter {
 pub(crate) fn history(
     body: &str,
     symbol: &str,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Result<Vec<EarningsRelease>, AlphaVantageError> {
     let history: History = serde_json::from_str(body)
         .map_err(|e| AlphaVantageError::decode(format!("earnings history: {e}")))?;
@@ -115,7 +115,7 @@ pub(crate) fn history(
 /// estimated) and known at `observed_at`.
 pub(crate) fn calendar(
     body: &str,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Result<Vec<EarningsRelease>, AlphaVantageError> {
     if body.trim_start().starts_with('{') {
         return Err(notice(body).unwrap_or_else(|| {
@@ -197,8 +197,8 @@ fn cut_notice(record: &csv::StringRecord) -> Option<AlphaVantageError> {
     }
 }
 
-pub(super) fn date(text: &str, field: &str) -> Result<NaiveDate, AlphaVantageError> {
-    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+pub(super) fn date(text: &str, field: &str) -> Result<Date, AlphaVantageError> {
+    Date::strptime("%Y-%m-%d", text)
         .map_err(|_| AlphaVantageError::decode(format!("{field} {text:?} is not a date")))
 }
 
@@ -216,18 +216,13 @@ fn timing(text: &str) -> Result<ReleaseTiming, AlphaVantageError> {
 
 /// When a release dated `date` was public by: the open on `date` if it came before the
 /// open, else the end of `date` (00:00 New York the next day), the latest the date allows.
-fn session_bound(
-    date: NaiveDate,
-    timing: ReleaseTiming,
-) -> Result<DateTime<Utc>, AlphaVantageError> {
+fn session_bound(date: Date, timing: ReleaseTiming) -> Result<Timestamp, AlphaVantageError> {
     let local = match timing {
-        ReleaseTiming::BeforeOpen => date.and_time(SESSION_OPEN),
+        ReleaseTiming::BeforeOpen => date.to_datetime(SESSION_OPEN),
         _ => date
-            .succ_opt()
-            .ok_or_else(|| {
-                AlphaVantageError::decode(format!("reportedDate {date} has no next day"))
-            })?
-            .and_time(NaiveTime::MIN),
+            .tomorrow()
+            .map_err(|_| AlphaVantageError::decode(format!("reportedDate {date} has no next day")))?
+            .to_datetime(Time::midnight()),
     };
     // Neither 09:30 nor 00:00 falls in the hour New York skips for daylight saving (02:00).
     new_york::to_utc(local)
@@ -238,11 +233,11 @@ fn session_bound(
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use smol_str::SmolStr;
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i16, m: i8, d: i8) -> Date {
+        jiff::civil::date(y, m, d)
     }
 
     fn symbols(releases: &[EarningsRelease]) -> Vec<SmolStr> {
@@ -252,9 +247,9 @@ mod tests {
             .collect()
     }
 
-    fn observed() -> DateTime<Utc> {
+    fn observed() -> Timestamp {
         // 2026-11-13 15:00 New York.
-        Utc.with_ymd_and_hms(2026, 11, 13, 20, 0, 0).unwrap()
+        "2026-11-13T20:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     #[test]
@@ -311,9 +306,7 @@ mod tests {
             .iter()
             .map(|r| (r.fiscal_period_end, r.date, r.timing, r.status, r.known_at))
             .collect();
-        let ny = |y, m, d, h, min| {
-            new_york::to_utc(day(y, m, d).and_hms_opt(h, min, 0).unwrap()).unwrap()
-        };
+        let ny = |y, m, d, h, min| new_york::to_utc(day(y, m, d).at(h, min, 0, 0)).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -364,7 +357,7 @@ mod tests {
             {"fiscalDateEnding": "2026-07-31", "reportedDate": "2026-11-13", "reportTime": ""}
         ]}"#;
         let releases = history(body, "XYZ", observed()).unwrap();
-        let open = new_york::to_utc(day(2026, 11, 13).and_time(SESSION_OPEN)).unwrap();
+        let open = new_york::to_utc(day(2026, 11, 13).to_datetime(SESSION_OPEN)).unwrap();
         let rows: Vec<_> = releases
             .iter()
             .map(|r| (r.timing, r.status, r.known_at))

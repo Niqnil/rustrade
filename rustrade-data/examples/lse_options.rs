@@ -42,8 +42,9 @@
 //! - **Prints carry no identifier.** Two prints can be identical in every field and are both real;
 //!   the fetch keeps both.
 
-use chrono::{Datelike, Duration, NaiveTime, Utc, Weekday};
 use futures::StreamExt;
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil::Weekday};
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::subscription::candle::CandleInterval;
 use std::collections::HashMap;
@@ -58,14 +59,14 @@ async fn main() {
 
     // Five minutes of the previous weekday's session. 15:00 UTC is inside US options hours in both
     // summer and winter; a US holiday simply returns nothing.
-    let mut day = Utc::now().date_naive() - Duration::days(1);
-    while matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
-        day -= Duration::days(1);
+    let mut day = Offset::UTC.to_datetime(Timestamp::now()).date() - SignedDuration::from_hours(24);
+    while matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday) {
+        day -= SignedDuration::from_hours(24);
     }
-    let start = day
-        .and_time(NaiveTime::from_hms_opt(15, 0, 0).unwrap())
-        .and_utc();
-    let end = start + Duration::minutes(5);
+    let start = Offset::UTC
+        .to_timestamp(day.to_datetime(jiff::civil::time(15, 0, 0, 0)))
+        .unwrap();
+    let end = start + SignedDuration::from_mins(5);
 
     let prints = client.fetch_option_flow(Some("SPY"), start, end);
     futures::pin_mut!(prints);

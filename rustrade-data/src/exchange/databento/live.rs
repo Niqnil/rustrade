@@ -54,11 +54,11 @@ use super::transformer::{
 use crate::error::DataError;
 use crate::event::{DataKind, MarketEvent};
 use crate::subscription::candle::CandleInterval;
-use chrono::Utc;
 use databento::LiveClient;
 use databento::dbn::{Mbp1Msg, OhlcvMsg, PitSymbolMap, RecordRef, Schema, TradeMsg};
 use databento::live::Subscription;
 use futures::Stream;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use std::collections::HashMap;
 use tracing::{debug, trace, warn};
@@ -349,7 +349,7 @@ fn process_record<K: Clone>(
             Ok((time_exchange, public_trade)) => {
                 return Some(Ok(MarketEvent {
                     time_exchange,
-                    time_received: Utc::now(),
+                    time_received: Timestamp::now(),
                     exchange,
                     instrument,
                     kind: DataKind::Trade(public_trade),
@@ -379,7 +379,7 @@ fn process_record<K: Clone>(
             Ok((time_exchange, l1)) => {
                 return Some(Ok(MarketEvent {
                     time_exchange,
-                    time_received: Utc::now(),
+                    time_received: Timestamp::now(),
                     exchange,
                     instrument,
                     kind: DataKind::OrderBookL1(l1),
@@ -425,7 +425,7 @@ fn process_record<K: Clone>(
         return Some(
             dbn_ohlcv_to_candle(ohlcv, interval).map(|(time_exchange, candle)| MarketEvent {
                 time_exchange,
-                time_received: Utc::now(),
+                time_received: Timestamp::now(),
                 exchange,
                 instrument,
                 kind: DataKind::Candle(candle),

@@ -11,7 +11,7 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::exchange::lse::catalogue::LsePairSearch;
 use rustrade_data::exchange::lse::client::LseClient;
@@ -34,7 +34,7 @@ fn client(server: &MockServer) -> LseClient {
         .with_pace(Duration::ZERO)
 }
 
-fn utc(raw: &str) -> DateTime<Utc> {
+fn utc(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 
@@ -80,7 +80,7 @@ async fn mount_window(server: &MockServer, from: &str, to: &str, body: String) {
         .await;
 }
 
-fn closes(candles: &[Candle]) -> Vec<DateTime<Utc>> {
+fn closes(candles: &[Candle]) -> Vec<Timestamp> {
     candles.iter().map(|candle| candle.close_time).collect()
 }
 

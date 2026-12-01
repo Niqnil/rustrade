@@ -34,11 +34,11 @@ const ERROR_MESSAGE_BODY_BYTES: usize = 512;
 ///
 /// ```ignore
 /// use rustrade_data::exchange::massive::MassiveRestClient;
-/// use chrono::{Utc, Duration};
+/// use jiff::{Timestamp, SignedDuration};
 ///
 /// let client = MassiveRestClient::from_env()?;
-/// let to = Utc::now();
-/// let from = to - Duration::days(1);
+/// let to = Timestamp::now();
+/// let from = to - SignedDuration::from_hours(24);
 ///
 /// let mut stream = client.fetch_aggregates("X:BTCUSD", 1, "minute", from, to);
 /// while let Some(candle) = stream.next().await {
@@ -355,8 +355,8 @@ impl MassiveRestClient {
         ticker: &'a str,
         multiplier: u32,
         timespan: &'a str,
-        from: chrono::DateTime<chrono::Utc>,
-        to: chrono::DateTime<chrono::Utc>,
+        from: jiff::Timestamp,
+        to: jiff::Timestamp,
     ) -> impl Stream<Item = Result<Candle, MassiveError>> + 'a {
         try_stream! {
             Self::validate_ticker(ticker)?;
@@ -379,8 +379,8 @@ impl MassiveRestClient {
             // candle would have an unrepresentable open and so cannot exist, making
             // the un-widened bound already correct. See `open_time_from_close`.
             let request_from = open_time_from_close(from, bar_step).unwrap_or(from);
-            let from_ms = request_from.timestamp_millis();
-            let to_ms = to.timestamp_millis();
+            let from_ms = request_from.as_millisecond();
+            let to_ms = to.as_millisecond();
 
             let initial_url = format!(
                 "{}/v2/aggs/ticker/{}/range/{}/{}/{}/{}?adjusted=true&sort=asc&limit=50000",
@@ -428,16 +428,16 @@ impl MassiveRestClient {
     pub fn fetch_trades<'a>(
         &'a self,
         ticker: &'a str,
-        from: chrono::DateTime<chrono::Utc>,
-        to: chrono::DateTime<chrono::Utc>,
+        from: jiff::Timestamp,
+        to: jiff::Timestamp,
     ) -> impl Stream<Item = Result<PublicTrade, MassiveError>> + 'a {
         try_stream! {
             Self::validate_ticker(ticker)?;
 
-            let from_ns = from.timestamp_nanos_opt().ok_or_else(|| MassiveError::InvalidInput {
+            let from_ns = i64::try_from(from.as_nanosecond()).map_err(|_| MassiveError::InvalidInput {
                 message: "from timestamp out of nanosecond range (~1678-2262)".into(),
             })?;
-            let to_ns = to.timestamp_nanos_opt().ok_or_else(|| MassiveError::InvalidInput {
+            let to_ns = i64::try_from(to.as_nanosecond()).map_err(|_| MassiveError::InvalidInput {
                 message: "to timestamp out of nanosecond range (~1678-2262)".into(),
             })?;
 
@@ -490,16 +490,16 @@ impl MassiveRestClient {
     pub fn fetch_quotes<'a>(
         &'a self,
         ticker: &'a str,
-        from: chrono::DateTime<chrono::Utc>,
-        to: chrono::DateTime<chrono::Utc>,
+        from: jiff::Timestamp,
+        to: jiff::Timestamp,
     ) -> impl Stream<Item = Result<OrderBookL1, MassiveError>> + 'a {
         try_stream! {
             Self::validate_ticker(ticker)?;
 
-            let from_ns = from.timestamp_nanos_opt().ok_or_else(|| MassiveError::InvalidInput {
+            let from_ns = i64::try_from(from.as_nanosecond()).map_err(|_| MassiveError::InvalidInput {
                 message: "from timestamp out of nanosecond range (~1678-2262)".into(),
             })?;
-            let to_ns = to.timestamp_nanos_opt().ok_or_else(|| MassiveError::InvalidInput {
+            let to_ns = i64::try_from(to.as_nanosecond()).map_err(|_| MassiveError::InvalidInput {
                 message: "to timestamp out of nanosecond range (~1678-2262)".into(),
             })?;
 

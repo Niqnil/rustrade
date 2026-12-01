@@ -31,7 +31,7 @@
 use crate::exchange::lse::client::LseClient;
 use crate::exchange::lse::error::LseError;
 use crate::exchange::lse::historical::parse_provider_time;
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use smol_str::SmolStr;
@@ -74,9 +74,9 @@ pub struct LseMacroKindSummary {
     /// How many countries they cover.
     pub countries: u64,
     /// The earliest day any of them covers.
-    pub first: Option<NaiveDate>,
+    pub first: Option<Date>,
     /// The latest day any of them covers; a release series reaches into the future.
-    pub last: Option<NaiveDate>,
+    pub last: Option<Date>,
 }
 
 /// What one country has, from [`fetch_macro_summary`](LseClient::fetch_macro_summary).
@@ -219,10 +219,10 @@ pub struct LseMacroSeries {
     pub frequency_note: Option<String>,
     /// Its first day.
     #[serde(default)]
-    pub first: Option<NaiveDate>,
+    pub first: Option<Date>,
     /// Its last day; a release series reaches into the future with scheduled releases.
     #[serde(default)]
-    pub last: Option<NaiveDate>,
+    pub last: Option<Date>,
     /// How many figures it has.
     #[serde(default)]
     pub values: Option<u64>,
@@ -299,7 +299,7 @@ impl<'a> LseMacroFilter<'a> {
 pub struct LseMacroObservation {
     /// The period the figure describes (a month's first day for a monthly series), **not** the day
     /// it was published.
-    pub day: NaiveDate,
+    pub day: Date,
     /// The figure.
     #[serde(deserialize_with = "deserialize_decimal")]
     pub value: Decimal,
@@ -310,7 +310,7 @@ pub struct LseMacroObservation {
 #[non_exhaustive]
 pub struct LseMacroYield {
     /// The day.
-    pub day: NaiveDate,
+    pub day: Date,
     /// The yield at that day's close, in percent.
     #[serde(deserialize_with = "deserialize_decimal")]
     pub close: Decimal,
@@ -372,7 +372,7 @@ impl std::fmt::Display for LseReleaseValue {
 /// A UTC timestamp written as the provider's text.
 fn deserialize_provider_time<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<DateTime<Utc>, D::Error> {
+) -> Result<Timestamp, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse_provider_time(&text).map_err(serde::de::Error::custom)
 }
@@ -383,7 +383,7 @@ fn deserialize_provider_time<'de, D: Deserializer<'de>>(
 pub struct LseMacroRelease {
     /// When it was, or is scheduled to be, released.
     #[serde(deserialize_with = "deserialize_provider_time")]
-    pub released_at: DateTime<Utc>,
+    pub released_at: Timestamp,
     /// The released figure; `None` until it is out.
     pub actual: Option<LseReleaseValue>,
     /// The previous figure, as given at this release. It may since have been revised, so a copy
@@ -454,8 +454,8 @@ impl LseClient {
     pub async fn fetch_macro_observations(
         &self,
         code: &str,
-        from: Option<NaiveDate>,
-        to: Option<NaiveDate>,
+        from: Option<Date>,
+        to: Option<Date>,
     ) -> Result<Vec<LseMacroObservation>, LseError> {
         self.fetch_macro_rows(LseMacroKind::Observation, code, from, to)
             .await
@@ -473,8 +473,8 @@ impl LseClient {
     pub async fn fetch_macro_yields(
         &self,
         code: &str,
-        from: Option<NaiveDate>,
-        to: Option<NaiveDate>,
+        from: Option<Date>,
+        to: Option<Date>,
     ) -> Result<Vec<LseMacroYield>, LseError> {
         self.fetch_macro_rows(LseMacroKind::Yield, code, from, to)
             .await
@@ -493,8 +493,8 @@ impl LseClient {
     pub async fn fetch_macro_releases(
         &self,
         code: &str,
-        from: Option<NaiveDate>,
-        to: Option<NaiveDate>,
+        from: Option<Date>,
+        to: Option<Date>,
     ) -> Result<Vec<LseMacroRelease>, LseError> {
         self.fetch_macro_rows(LseMacroKind::Release, code, from, to)
             .await
@@ -505,8 +505,8 @@ impl LseClient {
         &self,
         kind: LseMacroKind,
         code: &str,
-        from: Option<NaiveDate>,
-        to: Option<NaiveDate>,
+        from: Option<Date>,
+        to: Option<Date>,
     ) -> Result<Vec<Row>, LseError> {
         if let (Some(from), Some(to)) = (from, to)
             && from > to
@@ -601,10 +601,7 @@ mod tests {
 
         assert_eq!(answer.rows[0].value, decimal("3"));
         assert_eq!(answer.rows[1].value, decimal("2.65"));
-        assert_eq!(
-            answer.rows[1].day,
-            NaiveDate::from_ymd_opt(2026, 2, 1).unwrap()
-        );
+        assert_eq!(answer.rows[1].day, jiff::civil::date(2026, 2, 1));
     }
 
     #[test]

@@ -4,8 +4,11 @@
 //! (`2024-11-04T09:30:00`, `2024-11-04T17:16:56.205`). Converting one to an instant needs the zone's
 //! rules on that date, which move with daylight saving.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use chrono_tz::America::New_York;
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+};
+use rustrade_instrument::zone;
 
 /// The UTC instant of a New York wall-clock time.
 ///
@@ -16,19 +19,19 @@ use chrono_tz::America::New_York;
 ///   extended-hours request can meet it.
 /// - **The skipped hour** (the second Sunday of March, 02:00 to 03:00 does not exist): no instant
 ///   has that wall time, so the time is refused (`None`) rather than shifted.
-pub fn new_york_to_utc(local: NaiveDateTime) -> Option<DateTime<Utc>> {
+pub fn new_york_to_utc(local: DateTime) -> Option<Timestamp> {
     crate::exchange::new_york::to_utc(local)
 }
 
 /// The New York date of `instant`.
-pub(crate) fn new_york_date(instant: DateTime<Utc>) -> NaiveDate {
-    instant.with_timezone(&New_York).date_naive()
+pub(crate) fn new_york_date(instant: Timestamp) -> Date {
+    zone::new_york().to_datetime(instant).date()
 }
 
 /// Parse a ThetaData timestamp (`YYYY-MM-DDTHH:MM:SS` with an optional fraction) as New York time
 /// and convert it to UTC.
-pub(crate) fn parse_timestamp(text: &str) -> Result<DateTime<Utc>, String> {
-    let local = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+pub(crate) fn parse_timestamp(text: &str) -> Result<Timestamp, String> {
+    let local = DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", text)
         .map_err(|e| format!("timestamp {text:?}: {e}"))?;
     new_york_to_utc(local).ok_or_else(|| {
         format!("timestamp {text:?} falls in the hour New York skips for daylight saving")
@@ -36,36 +39,38 @@ pub(crate) fn parse_timestamp(text: &str) -> Result<DateTime<Utc>, String> {
 }
 
 /// Parse a ThetaData date, `YYYY-MM-DD` or `YYYYMMDD` (both appear in responses).
-pub(crate) fn parse_date(text: &str) -> Result<NaiveDate, String> {
+pub(crate) fn parse_date(text: &str) -> Result<Date, String> {
     let text = text.trim();
-    NaiveDate::parse_from_str(text, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(text, "%Y%m%d"))
+    Date::strptime("%Y-%m-%d", text)
+        .or_else(|_| Date::strptime("%Y%m%d", text))
         .map_err(|e| format!("date {text:?}: {e}"))
 }
 
 /// Parse a ThetaData time of day, `HH:MM:SS` with an optional fraction.
-pub(crate) fn parse_time(text: &str) -> Result<NaiveTime, String> {
-    NaiveTime::parse_from_str(text, "%H:%M:%S%.f").map_err(|e| format!("time {text:?}: {e}"))
+pub(crate) fn parse_time(text: &str) -> Result<Time, String> {
+    Time::strptime("%H:%M:%S%.f", text).map_err(|e| format!("time {text:?}: {e}"))
 }
 
 /// The date as a request parameter.
-pub(crate) fn format_date(date: NaiveDate) -> String {
-    date.format("%Y%m%d").to_string()
+pub(crate) fn format_date(date: Date) -> String {
+    date.strftime("%Y%m%d").to_string()
 }
 
 /// The time of day as a request parameter, to the millisecond.
-pub(crate) fn format_time(time: NaiveTime) -> String {
-    time.format("%H:%M:%S%.3f").to_string()
+pub(crate) fn format_time(time: Time) -> String {
+    time.strftime("%H:%M:%S%.3f").to_string()
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::{civil::date, tz::Offset};
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
+        Offset::UTC
+            .to_timestamp(date(y, m, d).at(h, min, s, 0))
+            .unwrap()
     }
 
     #[test]
@@ -84,9 +89,9 @@ mod tests {
     #[test]
     fn fractions_of_any_length_parse() {
         let t = parse_timestamp("2024-11-04T17:16:56.205").unwrap();
-        assert_eq!(t.timestamp_subsec_millis(), 205);
+        assert_eq!(t.subsec_nanosecond() / 1_000_000, 205);
         let t = parse_timestamp("2024-01-04T17:17:06.02").unwrap();
-        assert_eq!(t.timestamp_subsec_millis(), 20);
+        assert_eq!(t.subsec_nanosecond() / 1_000_000, 20);
     }
 
     #[test]
@@ -126,7 +131,7 @@ mod tests {
 
     #[test]
     fn dates_parse_in_both_spellings() {
-        let date = NaiveDate::from_ymd_opt(2025, 11, 8).unwrap();
+        let date = jiff::civil::date(2025, 11, 8);
         assert_eq!(parse_date("2025-11-08").unwrap(), date);
         assert_eq!(parse_date("20251108").unwrap(), date);
         assert_eq!(parse_date(" 2025-11-08").unwrap(), date);
@@ -137,7 +142,7 @@ mod tests {
     #[test]
     fn times_of_day_round_trip() {
         let time = parse_time("13:00:00").unwrap();
-        assert_eq!(time, NaiveTime::from_hms_opt(13, 0, 0).unwrap());
+        assert_eq!(time, jiff::civil::time(13, 0, 0, 0));
         assert_eq!(format_time(time), "13:00:00.000");
         assert!(parse_time("1pm").is_err());
     }

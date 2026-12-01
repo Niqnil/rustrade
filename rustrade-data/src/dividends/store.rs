@@ -1,8 +1,8 @@
 //! [`DividendStore`]: cash dividends as they were known at a given time.
 
 use super::Dividend;
-use chrono::{DateTime, NaiveDate, Utc};
-use rustrade_instrument::calendar::Tz;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, civil::Date};
 use smol_str::SmolStr;
 use std::{
     cmp::Ordering,
@@ -59,15 +59,15 @@ use std::{
 ///   `as_of` to reach the one standing, so its cost grows with the records kept.
 ///
 /// ```
-/// use chrono::{NaiveDate, TimeZone, Utc};
+/// use jiff::SignedDuration;
 /// use rust_decimal_macros::dec;
 /// use rustrade_data::dividends::{Dividend, DividendProvenance, DividendProvider, DividendStore};
-/// use rustrade_instrument::calendar::Tz;
+/// use rustrade_instrument::zone;
 ///
-/// let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-/// let fetched = Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap();
+/// let day = jiff::civil::date;
+/// let fetched = "2026-11-24T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
 /// // Declared 17 November, so known from 00:00 New York on 18 November.
-/// let declared = Utc.with_ymd_and_hms(2026, 11, 18, 5, 0, 0).unwrap();
+/// let declared = "2026-11-18T05:00:00Z".parse::<jiff::Timestamp>().unwrap();
 /// let dividend = Dividend::new(
 ///     "XYZ",
 ///     day(2026, 12, 2),
@@ -77,23 +77,23 @@ use std::{
 /// )
 /// .with_declaration_date(day(2026, 11, 17));
 ///
-/// let mut store = DividendStore::new("America/New_York".parse::<Tz>().unwrap());
+/// let mut store = DividendStore::new(zone::new_york());
 /// store.insert(dividend.clone());
 ///
 /// // Before its declaration, nothing is known; after, it is the next dividend.
-/// assert_eq!(store.next("XYZ", declared - chrono::TimeDelta::seconds(1)), None);
+/// assert_eq!(store.next("XYZ", declared - SignedDuration::from_secs(1)), None);
 /// assert_eq!(store.next("XYZ", declared), Some(&dividend));
 /// // From 00:00 New York on its ex-date it is the previous one.
-/// let ex = Utc.with_ymd_and_hms(2026, 12, 2, 5, 0, 0).unwrap();
+/// let ex = "2026-12-02T05:00:00Z".parse::<jiff::Timestamp>().unwrap();
 /// assert_eq!(store.next("XYZ", ex), None);
 /// assert_eq!(store.previous("XYZ", ex), Some(&dividend));
 /// ```
 #[derive(Debug, Clone)]
 pub struct DividendStore {
-    zone: Tz,
+    zone: TimeZone,
     /// Each symbol's dividends by ex-date, each dividend's records in supersession order, the
     /// strongest last.
-    dividends: HashMap<SmolStr, BTreeMap<NaiveDate, Vec<Record>>>,
+    dividends: HashMap<SmolStr, BTreeMap<Date, Vec<Record>>>,
     records: usize,
 }
 
@@ -117,7 +117,7 @@ impl Record {
 
 impl DividendStore {
     /// An empty store comparing ex-dates in `zone`, the time zone of the listing exchange.
-    pub fn new(zone: Tz) -> Self {
+    pub fn new(zone: TimeZone) -> Self {
         Self {
             zone,
             dividends: HashMap::new(),
@@ -126,8 +126,8 @@ impl DividendStore {
     }
 
     /// The time zone the store reads ex-dates in.
-    pub fn zone(&self) -> Tz {
-        self.zone
+    pub fn zone(&self) -> &TimeZone {
+        &self.zone
     }
 
     /// Adds `dividend`, in any order relative to the records already held. Returns `false`, and
@@ -155,12 +155,7 @@ impl DividendStore {
 
     /// The record that stands for `symbol`'s dividend going ex on `ex_date` as of `as_of`, by the
     /// [supersession](Self#contract) order, or `None` if none of its records was public by then.
-    pub fn current(
-        &self,
-        symbol: &str,
-        ex_date: NaiveDate,
-        as_of: DateTime<Utc>,
-    ) -> Option<&Dividend> {
+    pub fn current(&self, symbol: &str, ex_date: Date, as_of: Timestamp) -> Option<&Dividend> {
         self.dividends
             .get(symbol)?
             .get(&ex_date)
@@ -169,14 +164,14 @@ impl DividendStore {
 
     /// The dividend of `symbol` known as of `as_of` with the earliest ex-date after `as_of`'s
     /// date, or `None` if none is known by then. See the [contract](Self#contract).
-    pub fn next(&self, symbol: &str, as_of: DateTime<Utc>) -> Option<&Dividend> {
+    pub fn next(&self, symbol: &str, as_of: Timestamp) -> Option<&Dividend> {
         let today = self.today(as_of);
-        self.known(symbol, as_of, today.succ_opt()?..).next()
+        self.known(symbol, as_of, today.tomorrow().ok()?..).next()
     }
 
     /// The dividend of `symbol` known as of `as_of` with the latest ex-date on or before
     /// `as_of`'s date, or `None` if none is known by then. See the [contract](Self#contract).
-    pub fn previous(&self, symbol: &str, as_of: DateTime<Utc>) -> Option<&Dividend> {
+    pub fn previous(&self, symbol: &str, as_of: Timestamp) -> Option<&Dividend> {
         self.known(symbol, as_of, ..=self.today(as_of)).next_back()
     }
 
@@ -187,10 +182,10 @@ impl DividendStore {
     /// A range that holds no date, such as one starting after it ends (an expiry already past),
     /// yields nothing. The cost grows with the ex-dates in the range, so a query made per bar
     /// should bound it at both ends. The iterator borrows the store only, not `symbol`.
-    pub fn known<R: RangeBounds<NaiveDate>>(
+    pub fn known<R: RangeBounds<Date>>(
         &self,
         symbol: &str,
-        as_of: DateTime<Utc>,
+        as_of: Timestamp,
         ex_dates: R,
     ) -> impl DoubleEndedIterator<Item = &Dividend> + use<'_, R> {
         let holds_dates = holds_dates(&ex_dates);
@@ -209,7 +204,7 @@ impl DividendStore {
     pub fn observations(
         &self,
         symbol: &str,
-        ex_date: NaiveDate,
+        ex_date: Date,
     ) -> impl Iterator<Item = &Dividend> + use<'_> {
         self.dividends
             .get(symbol)
@@ -230,8 +225,8 @@ impl DividendStore {
     }
 
     /// `as_of`'s date in the store's zone.
-    fn today(&self, as_of: DateTime<Utc>) -> NaiveDate {
-        as_of.with_timezone(&self.zone).date_naive()
+    fn today(&self, as_of: Timestamp) -> Date {
+        self.zone.to_datetime(as_of).date()
     }
 }
 
@@ -245,7 +240,7 @@ impl Extend<Dividend> for DividendStore {
 
 /// Whether `range` holds any date. [`BTreeMap::range`] panics on one that starts after it ends,
 /// or that excludes both of two equal bounds, so [`DividendStore::known`] asks this first.
-fn holds_dates(range: &impl RangeBounds<NaiveDate>) -> bool {
+fn holds_dates(range: &impl RangeBounds<Date>) -> bool {
     match (range.start_bound(), range.end_bound()) {
         (
             Bound::Included(start) | Bound::Excluded(start),
@@ -257,7 +252,7 @@ fn holds_dates(range: &impl RangeBounds<NaiveDate>) -> bool {
 }
 
 /// The strongest of `records` public by `as_of`: they are held in supersession order.
-fn standing_record(records: &[Record], as_of: DateTime<Utc>) -> Option<&Dividend> {
+fn standing_record(records: &[Record], as_of: Timestamp) -> Option<&Dividend> {
     records
         .iter()
         .rev()
@@ -270,24 +265,26 @@ fn standing_record(records: &[Record], as_of: DateTime<Utc>) -> Option<&Dividend
 mod tests {
     use super::*;
     use crate::dividends::{DividendProvenance, DividendProvider};
-    use chrono::{TimeDelta, TimeZone};
+    use jiff::SignedDuration;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i16, m: i8, d: i8) -> Date {
+        jiff::civil::date(y, m, d)
     }
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(y, m, d).at(h, min, 0, 0))
+            .unwrap()
     }
 
     fn new_york() -> DividendStore {
-        DividendStore::new("America/New_York".parse().unwrap())
+        DividendStore::new(rustrade_instrument::zone::new_york())
     }
 
     /// XYZ's dividend of `amount` going ex on `ex_date`, known and fetched at `known_at`.
-    fn record(ex_date: NaiveDate, amount: Decimal, known_at: DateTime<Utc>) -> Dividend {
+    fn record(ex_date: Date, amount: Decimal, known_at: Timestamp) -> Dividend {
         Dividend::new(
             "XYZ",
             ex_date,
@@ -306,7 +303,7 @@ mod tests {
         assert!(store.insert(row.clone()));
         assert_eq!((store.len(), store.is_empty()), (1, false));
 
-        let before = known_at - TimeDelta::nanoseconds(1);
+        let before = known_at - SignedDuration::from_nanos(1);
         assert_eq!(store.current("XYZ", row.ex_date, before), None);
         assert_eq!(store.next("XYZ", before), None);
         assert_eq!(store.known("XYZ", before, ..).count(), 0);
@@ -377,7 +374,7 @@ mod tests {
         let known_at = utc(2026, 1, 5, 12, 0);
         let base = record(ex, dec!(0.25), known_at);
         let mut observed_later = record(ex, dec!(0.27), known_at);
-        observed_later.source.observed_at = known_at + TimeDelta::seconds(1);
+        observed_later.source.observed_at = known_at + SignedDuration::from_secs(1);
 
         let mut store = new_york();
         store.extend([observed_later.clone(), base.clone()]);
@@ -526,7 +523,7 @@ mod tests {
         let known_at = utc(2026, 1, 5, 0, 0);
         let row = record(day(2026, 2, 3), dec!(0.25), known_at);
         let mut refetch = row.clone();
-        refetch.source.observed_at = known_at + TimeDelta::days(1);
+        refetch.source.observed_at = known_at + SignedDuration::from_hours(24);
         let mut store = new_york();
         assert!(store.insert(row.clone()));
         assert!(!store.insert(row.clone()));
@@ -543,9 +540,9 @@ mod tests {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<DividendStore>();
 
-        let tokyo: Tz = "Asia/Tokyo".parse().unwrap();
-        let mut store = DividendStore::new(tokyo);
-        assert_eq!(store.zone(), tokyo);
+        let tokyo = rustrade_instrument::zone::get("Asia/Tokyo").unwrap();
+        let mut store = DividendStore::new(tokyo.clone());
+        assert_eq!(store.zone(), &tokyo);
         let row = record(day(2026, 2, 3), dec!(25), utc(2026, 1, 5, 0, 0));
         store.insert(row.clone());
         // 2026-02-02 15:00 UTC is already 2026-02-03 in Tokyo.

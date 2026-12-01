@@ -857,10 +857,7 @@ async fn statuses_and_bands_share_the_connection_and_each_stream_decodes_only_it
 
     let status: MarketEvent<MarketDataInstrument, TradingStatus> = next_event(&mut statuses).await;
     assert_eq!(status.instrument, instrument("aapl"));
-    assert_eq!(
-        status.time_exchange.to_rfc3339(),
-        "2026-09-25T14:00:02+00:00"
-    );
+    assert_eq!(status.time_exchange.to_string(), "2026-09-25T14:00:02Z");
     assert_eq!(
         (
             status.kind.state,

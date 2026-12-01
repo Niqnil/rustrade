@@ -24,8 +24,8 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Duration, Utc};
 use futures_util::{Stream, StreamExt};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::exchange::massive::{
     DividendQuery, MassiveError, MassiveRestClient, OptionContractQuery, OptionSnapshotQuery,
     SplitQuery, TickerQuery,
@@ -162,8 +162,8 @@ async fn aggregates_stream_detects_next_url_cycle() {
     mount_self_referential_page(&server).await;
 
     let client = client_for(&server);
-    let to = Utc::now();
-    let from = to - Duration::minutes(5);
+    let to = Timestamp::now();
+    let from = to - SignedDuration::from_mins(5);
     let error =
         drain_to_terminal_error(client.fetch_aggregates("X:BTCUSD", 1, "minute", from, to)).await;
 
@@ -176,8 +176,8 @@ async fn trades_stream_detects_next_url_cycle() {
     mount_self_referential_page(&server).await;
 
     let client = client_for(&server);
-    let to = Utc::now();
-    let from = to - Duration::minutes(5);
+    let to = Timestamp::now();
+    let from = to - SignedDuration::from_mins(5);
     let error = drain_to_terminal_error(client.fetch_trades("X:BTCUSD", from, to)).await;
 
     assert_cycle_detected("fetch_trades", error);
@@ -189,8 +189,8 @@ async fn quotes_stream_detects_next_url_cycle() {
     mount_self_referential_page(&server).await;
 
     let client = client_for(&server);
-    let to = Utc::now();
-    let from = to - Duration::minutes(5);
+    let to = Timestamp::now();
+    let from = to - SignedDuration::from_mins(5);
     let error = drain_to_terminal_error(client.fetch_quotes("X:BTCUSD", from, to)).await;
 
     assert_cycle_detected("fetch_quotes", error);
@@ -342,8 +342,8 @@ async fn aggregates_stream_rejects_cross_origin_next_url_without_leaking_token()
         .await;
 
     let client = client_for(&primary);
-    let to = Utc::now();
-    let from = to - Duration::minutes(5);
+    let to = Timestamp::now();
+    let from = to - SignedDuration::from_mins(5);
     let terminal_err =
         drain_to_terminal_error(client.fetch_aggregates("X:BTCUSD", 1, "minute", from, to)).await;
 
@@ -377,8 +377,8 @@ async fn aggregates_request_attaches_bearer_token_to_trusted_origin() {
         .await;
 
     let client = client_for(&server);
-    let to = Utc::now();
-    let from = to - Duration::minutes(5);
+    let to = Timestamp::now();
+    let from = to - SignedDuration::from_mins(5);
     let mut stream = pin!(client.fetch_aggregates("X:BTCUSD", 1, "minute", from, to));
 
     while let Some(item) = stream.next().await {
@@ -422,8 +422,8 @@ async fn aggregates_stream_does_not_follow_redirect_off_origin() {
         .await;
 
     let client = client_for(&primary);
-    let to = Utc::now();
-    let from = to - Duration::minutes(5);
+    let to = Timestamp::now();
+    let from = to - SignedDuration::from_mins(5);
     let terminal_err =
         drain_to_terminal_error(client.fetch_aggregates("X:BTCUSD", 1, "minute", from, to)).await;
 

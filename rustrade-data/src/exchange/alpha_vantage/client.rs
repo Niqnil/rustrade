@@ -9,7 +9,7 @@ use crate::{
         pacer::Pacer,
     },
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 /// Where Alpha Vantage serves its API.
@@ -156,7 +156,7 @@ impl AlphaVantageClient {
         let body = self
             .get(&[("function", "EARNINGS"), ("symbol", symbol)])
             .await?;
-        let observed_at = Utc::now();
+        let observed_at = Timestamp::now();
         if let Some(error) = records::notice(&body) {
             return Err(error);
         }
@@ -190,7 +190,7 @@ impl AlphaVantageClient {
             params.push(("symbol", checked_symbol(symbol)?));
         }
         let body = self.get(&params).await?;
-        let observed_at = Utc::now();
+        let observed_at = Timestamp::now();
         records::calendar(&body, observed_at)
     }
 
@@ -219,7 +219,7 @@ impl AlphaVantageClient {
         let body = self
             .get(&[("function", "DIVIDENDS"), ("symbol", symbol)])
             .await?;
-        let observed_at = Utc::now();
+        let observed_at = Timestamp::now();
         if let Some(error) = records::notice(&body) {
             return Err(error);
         }

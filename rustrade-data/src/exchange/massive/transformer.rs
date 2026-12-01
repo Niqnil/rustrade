@@ -9,7 +9,7 @@ use crate::{
         trade::PublicTrade,
     },
 };
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -238,7 +238,7 @@ impl AggregateBar {
     /// # Errors
     ///
     /// Returns [`MassiveError::InvalidInput`] if the computed `close_time`
-    /// overflows the representable [`DateTime<Utc>`] range. An un-parseable
+    /// overflows the representable [`Timestamp`] range. An un-parseable
     /// *input* `timestamp` is, by contrast, tolerated with a warning and
     /// `UNIX_EPOCH` (preserving prior behaviour) — only a computed *boundary*
     /// overflow is a hard error.
@@ -247,16 +247,13 @@ impl AggregateBar {
         step: IntervalStep,
         provenance: AggregateProvenance,
     ) -> Result<Candle, MassiveError> {
-        let start_time = Utc
-            .timestamp_millis_opt(self.timestamp)
-            .single()
-            .unwrap_or_else(|| {
-                tracing::warn!(
-                    timestamp_ms = self.timestamp,
-                    "AggregateBar has out-of-range timestamp; using UNIX_EPOCH"
-                );
-                DateTime::<Utc>::UNIX_EPOCH
-            });
+        let start_time = Timestamp::from_millisecond(self.timestamp).unwrap_or_else(|_| {
+            tracing::warn!(
+                timestamp_ms = self.timestamp,
+                "AggregateBar has out-of-range timestamp; using UNIX_EPOCH"
+            );
+            Timestamp::UNIX_EPOCH
+        });
         let close_time =
             close_time_from_open(start_time, step).ok_or_else(|| MassiveError::InvalidInput {
                 message: format!("candle close_time overflow: open={start_time}, step={step:?}"),
@@ -299,17 +296,17 @@ pub fn parse_aggregates_response(body: &str) -> Result<AggregatesResponse, Massi
 pub fn timespan_to_step(multiplier: u32, timespan: &str) -> IntervalStep {
     let mult = i64::from(multiplier);
     match timespan {
-        "second" => IntervalStep::Fixed(Duration::seconds(mult)),
-        "minute" => IntervalStep::Fixed(Duration::minutes(mult)),
-        "hour" => IntervalStep::Fixed(Duration::hours(mult)),
-        "day" => IntervalStep::Fixed(Duration::days(mult)),
-        "week" => IntervalStep::Fixed(Duration::weeks(mult)),
+        "second" => IntervalStep::Fixed(SignedDuration::from_secs(mult)),
+        "minute" => IntervalStep::Fixed(SignedDuration::from_mins(mult)),
+        "hour" => IntervalStep::Fixed(SignedDuration::from_hours(mult)),
+        "day" => IntervalStep::Fixed(SignedDuration::from_hours(24 * mult)),
+        "week" => IntervalStep::Fixed(SignedDuration::from_hours(168 * mult)),
         "month" => IntervalStep::Months(multiplier),
         "quarter" => IntervalStep::Months(multiplier.saturating_mul(3)),
         "year" => IntervalStep::Months(multiplier.saturating_mul(12)),
         _ => {
             tracing::warn!(timespan = %timespan, "unknown timespan, defaulting to minutes");
-            IntervalStep::Fixed(Duration::minutes(mult))
+            IntervalStep::Fixed(SignedDuration::from_mins(mult))
         }
     }
 }
@@ -412,25 +409,25 @@ impl TradeRecord {
         }
     }
 
-    /// Get the exchange timestamp as `DateTime<Utc>`.
+    /// Get the exchange timestamp as `Timestamp`.
     #[allow(dead_code)] // Public API for consumers accessing raw TradeRecord
-    pub fn timestamp(&self) -> DateTime<Utc> {
+    pub fn timestamp(&self) -> Timestamp {
         nanos_to_datetime(self.participant_timestamp)
     }
 }
 
-/// Convert nanosecond timestamp to `DateTime<Utc>`.
+/// Convert nanosecond timestamp to `Timestamp`.
 ///
-/// Returns [`DateTime::<Utc>::UNIX_EPOCH`] for out-of-range timestamps.
+/// Returns [`Timestamp::UNIX_EPOCH`] for out-of-range timestamps.
 /// Negative values (pre-epoch) are handled correctly using Euclidean division.
-fn nanos_to_datetime(nanos: i64) -> DateTime<Utc> {
+fn nanos_to_datetime(nanos: i64) -> Timestamp {
     let secs = nanos.div_euclid(1_000_000_000);
-    // rem_euclid always returns non-negative value in [0, 999_999_999], fits u32
+    // rem_euclid always returns non-negative value in [0, 999_999_999], fits i32
     #[allow(clippy::cast_possible_truncation)]
-    let nsecs = nanos.rem_euclid(1_000_000_000) as u32;
-    Utc.timestamp_opt(secs, nsecs).single().unwrap_or_else(|| {
+    let nsecs = nanos.rem_euclid(1_000_000_000) as i32;
+    Timestamp::new(secs, nsecs).unwrap_or_else(|_| {
         tracing::warn!(nanos, "out-of-range nanosecond timestamp; using UNIX_EPOCH");
-        DateTime::<Utc>::UNIX_EPOCH
+        Timestamp::UNIX_EPOCH
     })
 }
 
@@ -525,8 +522,8 @@ impl QuoteRecord {
         }
     }
 
-    /// Get the exchange timestamp as `DateTime<Utc>`.
-    pub fn timestamp(&self) -> DateTime<Utc> {
+    /// Get the exchange timestamp as `Timestamp`.
+    pub fn timestamp(&self) -> Timestamp {
         nanos_to_datetime(self.participant_timestamp)
     }
 }
@@ -550,14 +547,14 @@ pub fn parse_quotes_response(body: &str) -> Result<QuotesResponse, MassiveError>
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct FairMarketValue {
     /// Timestamp of the FMV calculation
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// Calculated fair market value price
     pub price: Decimal,
 }
 
 impl FairMarketValue {
     /// Create a new FairMarketValue.
-    pub fn new(time: DateTime<Utc>, price: Decimal) -> Self {
+    pub fn new(time: Timestamp, price: Decimal) -> Self {
         Self { time, price }
     }
 }
@@ -640,7 +637,7 @@ mod tests {
 
         // close_time should be 1 minute after start
         let expected_close =
-            Utc.timestamp_millis_opt(1704067200000).single().unwrap() + Duration::minutes(1);
+            Timestamp::from_millisecond(1704067200000).unwrap() + SignedDuration::from_mins(1);
         assert_eq!(candle.close_time, expected_close);
     }
 
@@ -666,7 +663,7 @@ mod tests {
                 .into_candle(1, "month", AggregateProvenance::TradeTape)
                 .unwrap()
                 .close_time
-                .timestamp_millis(),
+                .as_millisecond(),
             1_706_745_600_000 // 2024-02-01 00:00:00 UTC
         );
         // Quarter: Jan 1 -> Apr 1.
@@ -675,7 +672,7 @@ mod tests {
                 .into_candle(1, "quarter", AggregateProvenance::TradeTape)
                 .unwrap()
                 .close_time
-                .timestamp_millis(),
+                .as_millisecond(),
             1_711_929_600_000 // 2024-04-01 00:00:00 UTC
         );
         // Year: Jan 1 -> next Jan 1.
@@ -684,7 +681,7 @@ mod tests {
                 .into_candle(1, "year", AggregateProvenance::TradeTape)
                 .unwrap()
                 .close_time
-                .timestamp_millis(),
+                .as_millisecond(),
             1_735_689_600_000 // 2025-01-01 00:00:00 UTC
         );
     }
@@ -722,23 +719,23 @@ mod tests {
     fn test_timespan_to_step() {
         assert_eq!(
             timespan_to_step(1, "second"),
-            IntervalStep::Fixed(Duration::seconds(1))
+            IntervalStep::Fixed(SignedDuration::from_secs(1))
         );
         assert_eq!(
             timespan_to_step(5, "minute"),
-            IntervalStep::Fixed(Duration::minutes(5))
+            IntervalStep::Fixed(SignedDuration::from_mins(5))
         );
         assert_eq!(
             timespan_to_step(1, "hour"),
-            IntervalStep::Fixed(Duration::hours(1))
+            IntervalStep::Fixed(SignedDuration::from_hours(1))
         );
         assert_eq!(
             timespan_to_step(1, "day"),
-            IntervalStep::Fixed(Duration::days(1))
+            IntervalStep::Fixed(SignedDuration::from_hours(24))
         );
         assert_eq!(
             timespan_to_step(1, "week"),
-            IntervalStep::Fixed(Duration::weeks(1))
+            IntervalStep::Fixed(SignedDuration::from_hours(168))
         );
         // Calendar units map to month counts (multiplier-scaled), not Durations.
         assert_eq!(timespan_to_step(1, "month"), IntervalStep::Months(1));
@@ -808,7 +805,7 @@ mod tests {
     #[test]
     fn test_fair_market_value() {
         let fmv = FairMarketValue::new(
-            Utc.timestamp_millis_opt(1704067200000).single().unwrap(),
+            Timestamp::from_millisecond(1704067200000).unwrap(),
             dec!(65150.0),
         );
         assert_eq!(fmv.price, dec!(65150.0));

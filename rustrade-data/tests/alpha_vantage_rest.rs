@@ -8,8 +8,8 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::NaiveDate;
 use futures::StreamExt;
+use jiff::civil::Date;
 use rust_decimal_macros::dec;
 use rustrade_data::{
     dividends::DividendProvider,
@@ -26,8 +26,8 @@ use wiremock::{
 
 const KEY: &str = "TESTKEY123456789";
 
-fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+fn date(y: i16, m: i8, d: i8) -> Date {
+    jiff::civil::date(y, m, d)
 }
 
 /// A client for `server`, paced fast enough that tests do not wait.

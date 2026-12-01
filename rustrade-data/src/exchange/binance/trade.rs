@@ -5,7 +5,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
@@ -64,7 +64,7 @@ pub struct BinanceTrade {
         alias = "T",
         deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     #[serde(alias = "t")]
     pub id: u64,
     #[serde(
@@ -93,7 +93,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceTrade)>
     fn from((exchange_id, instrument, trade): (ExchangeId, InstrumentKey, BinanceTrade)) -> Self {
         Self(vec![Ok(MarketEvent {
             time_exchange: trade.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange: exchange_id,
             instrument,
             kind: PublicTrade {
@@ -144,9 +144,7 @@ mod tests {
 
         use super::*;
         use rust_decimal_macros::dec;
-        use rustrade_integration::{
-            error::SocketError, serde::de::timestamp_from_epoch_duration,
-        };
+        use rustrade_integration::{error::SocketError, serde::de::timestamp_from_epoch_duration};
         use serde::de::Error;
 
         #[test]
@@ -168,10 +166,8 @@ mod tests {
                     "#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: timestamp_from_epoch_duration(Duration::from_millis(
-                            1749354825200,
-                        ))
-                        .unwrap(),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1749354825200))
+                            .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),
@@ -200,10 +196,8 @@ mod tests {
                     "#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: timestamp_from_epoch_duration(Duration::from_millis(
-                            1749354825200,
-                        ))
-                        .unwrap(),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1749354825200))
+                            .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),
@@ -220,10 +214,8 @@ mod tests {
                     "#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: timestamp_from_epoch_duration(Duration::from_millis(
-                            1749354825200,
-                        ))
-                        .unwrap(),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1749354825200))
+                            .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),
@@ -238,10 +230,8 @@ mod tests {
                     }"#,
                     expected: Ok(BinanceTrade {
                         subscription_id: SubscriptionId::from("@trade|ETHUSDT"),
-                        time: timestamp_from_epoch_duration(Duration::from_millis(
-                            1749354825200,
-                        ))
-                        .unwrap(),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1749354825200))
+                            .unwrap(),
                         id: 1000000000,
                         price: dec!(10000.19),
                         amount: dec!(0.239000),

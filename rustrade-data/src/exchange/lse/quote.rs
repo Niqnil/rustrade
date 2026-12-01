@@ -6,7 +6,7 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::book::OrderBookL1,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 
@@ -54,7 +54,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, LseMessage)>
 
         Self(vec![Ok(MarketEvent {
             time_exchange: tick.time_exchange,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange,
             instrument,
             kind: OrderBookL1 {

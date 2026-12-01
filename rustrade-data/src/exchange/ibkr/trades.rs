@@ -9,8 +9,8 @@
 //! the trade price to concurrent bid/ask quotes.
 
 use crate::{exchange::offset_date_time::utc_from_offset, subscription::trade::PublicTrade};
-use chrono::{DateTime, Utc};
 use ibapi::market_data::realtime::Trade;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use smol_str::{SmolStr, format_smolstr};
 use std::{
@@ -89,11 +89,11 @@ pub fn from_ib_trade(trade: &Trade) -> Option<PublicTrade> {
 ///
 /// # Fallback behavior
 ///
-/// Falls back to `now` if the timestamp is out of range. In practice this is
-/// unreachable: `time::OffsetDateTime` (IB's type) has range year ±9999, while
-/// `chrono::DateTime<Utc>` has range year ±262143 — any valid IB timestamp
-/// converts successfully. The fallback exists for defensive safety.
-pub fn parse_trade_time(trade: &Trade, now: DateTime<Utc>) -> DateTime<Utc> {
+/// Falls back to `now` if the timestamp is out of range. In practice this does not happen:
+/// `time::OffsetDateTime` (IB's type) and [`Timestamp`] both span years -9999 to 9999, and differ
+/// only in the last day and a bit at each end, which no IB timestamp reaches. The fallback, with a
+/// warning, covers those instants.
+pub fn parse_trade_time(trade: &Trade, now: Timestamp) -> Timestamp {
     utc_from_offset(trade.time).unwrap_or_else(|| {
         warn!(
             unix_timestamp = trade.time.unix_timestamp(),
@@ -223,14 +223,19 @@ mod tests {
     #[test]
     fn parses_valid_timestamp() {
         let trade = make_trade(1700000000, 100.0, 10.0);
-        let fallback = Utc::now();
+        let fallback = Timestamp::now();
         let time = parse_trade_time(&trade, fallback);
 
         // Should use trade timestamp, not fallback
-        assert_eq!(time.timestamp(), 1700000000);
+        assert_eq!(time.as_second(), 1700000000);
     }
 
-    // Note: No test for fallback path — it's unreachable. See parse_trade_time docs.
-    // time::OffsetDateTime range (±9999 years) is a subset of chrono::DateTime<Utc>
-    // range (±262143 years), so any valid IB timestamp always converts successfully.
+    #[test]
+    fn an_instant_past_the_timestamp_range_falls_back_to_now() {
+        // 9999-12-31T23:59:59Z: a valid `OffsetDateTime`, past the end of a `Timestamp`.
+        let trade = make_trade(253_402_300_799, 100.0, 10.0);
+        let fallback = Timestamp::now();
+
+        assert_eq!(parse_trade_time(&trade, fallback), fallback);
+    }
 }

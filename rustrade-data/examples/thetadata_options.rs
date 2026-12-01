@@ -39,8 +39,9 @@
 //! - **An empty side is a zero price**, kept in the row and mapped to an absent level by
 //!   `top_of_book`.
 
-use chrono::{Duration, Utc};
 use futures::StreamExt;
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::{
     exchange::thetadata::{
         DEFAULT_BASE_URL, Expiration, InterestRateSeries, OptionSelection, ThetaDataClient,
@@ -76,7 +77,7 @@ async fn main() {
         .await;
     let next = *expirations
         .iter()
-        .find(|expiration| **expiration >= Utc::now().date_naive())
+        .find(|expiration| **expiration >= Offset::UTC.to_datetime(Timestamp::now()).date())
         .expect("a future expiration");
     let strikes = client
         .option_strikes(UNDERLYING, next)
@@ -88,9 +89,13 @@ async fn main() {
         expirations.len()
     );
 
-    let end = Utc::now().date_naive();
+    let end = Offset::UTC.to_datetime(Timestamp::now()).date();
     let sofr = client
-        .interest_rate_history(InterestRateSeries::Sofr, end - Duration::days(10), end)
+        .interest_rate_history(
+            InterestRateSeries::Sofr,
+            end - SignedDuration::from_hours(240),
+            end,
+        )
         .filter_map(|rate| async move { rate.ok() })
         .collect::<Vec<_>>()
         .await;

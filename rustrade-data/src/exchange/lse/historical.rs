@@ -1,7 +1,7 @@
 //! Historical candles from LSE Data 3.0, read as verified CSV chunks.
 //!
 //! ```no_run
-//! # use chrono::{Duration, Utc};
+//! # use jiff::{SignedDuration, Timestamp};
 //! # use futures::StreamExt;
 //! # use rustrade_data::exchange::lse::client::LseClient;
 //! # use rustrade_data::exchange::lse::error::LseError;
@@ -10,12 +10,12 @@
 //! # use rustrade_data::subscription::candle::CandleInterval;
 //! # async fn example() -> Result<(), LseError> {
 //! let client = LseClient::from_env()?;
-//! let end = Utc::now();
+//! let end = Timestamp::now();
 //! let request = LseCandleRequest::new(
 //!     LseMarketCode::Forex,
 //!     "EUR_USD",
 //!     CandleInterval::Hour1,
-//!     end - Duration::days(7),
+//!     end - SignedDuration::from_hours(168),
 //!     end,
 //! );
 //!
@@ -43,16 +43,16 @@ use crate::subscription::candle::{
     Candle, CandleInterval, IntervalStep, close_time_from_open, open_time_from_close,
 };
 use async_stream::try_stream;
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use futures::{Stream, StreamExt};
+use jiff::{
+    SignedDuration, Span, Timestamp,
+    civil::{Date, DateTime, Time},
+    tz::Offset,
+};
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 use std::str::FromStr;
 use tracing::debug;
-
-/// Format of a timestamp bound sent as `from` / `to`: UTC, no zone suffix, with a fraction only
-/// when the instant has one (`%.f` prints 0, 3, 6 or 9 digits as needed).
-const BOUND_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
 
 /// Format of a date bound sent as `from` / `to`.
 const BOUND_DATE_FORMAT: &str = "%Y-%m-%d";
@@ -73,9 +73,9 @@ pub struct LseCandleRequest {
     /// The resolution. The provider serves 14 of [`CandleInterval`]'s variants.
     pub interval: CandleInterval,
     /// Inclusive lower bound on [`close_time`](Candle::close_time).
-    pub start: DateTime<Utc>,
+    pub start: Timestamp,
     /// Inclusive upper bound on [`close_time`](Candle::close_time).
-    pub end: DateTime<Utc>,
+    pub end: Timestamp,
     /// Whether prices and volumes are adjusted for splits (`true`, the provider's default) or
     /// served as published.
     pub adjusted: bool,
@@ -88,8 +88,8 @@ impl LseCandleRequest {
         market: LseMarketCode,
         symbol: impl Into<SmolStr>,
         interval: CandleInterval,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Self {
         Self {
             market,
@@ -124,17 +124,17 @@ pub enum LseWindow {
     /// Instants in `[from, to)`: `from` inclusive, `to` exclusive, to the nanosecond.
     Times {
         /// Inclusive lower bound.
-        from: DateTime<Utc>,
+        from: Timestamp,
         /// Exclusive upper bound.
-        to: DateTime<Utc>,
+        to: Timestamp,
     },
     /// Trading days in `[from, to]`, both inclusive. A daily or longer bar is selected by its
     /// session date.
     Dates {
         /// First trading day.
-        from: NaiveDate,
+        from: Date,
         /// Last trading day, included.
-        to: NaiveDate,
+        to: Date,
     },
 }
 
@@ -142,13 +142,10 @@ impl LseWindow {
     /// The `from` and `to` query values, as the provider spells them.
     pub(super) fn bounds(&self) -> (String, String) {
         match self {
-            Self::Times { from, to } => (
-                from.format(BOUND_TIME_FORMAT).to_string(),
-                to.format(BOUND_TIME_FORMAT).to_string(),
-            ),
+            Self::Times { from, to } => (super::bound_time(*from), super::bound_time(*to)),
             Self::Dates { from, to } => (
-                from.format(BOUND_DATE_FORMAT).to_string(),
-                to.format(BOUND_DATE_FORMAT).to_string(),
+                from.strftime(BOUND_DATE_FORMAT).to_string(),
+                to.strftime(BOUND_DATE_FORMAT).to_string(),
             ),
         }
     }
@@ -169,15 +166,14 @@ impl LseWindow {
     }
 
     /// The window as instants: `[from, to)`.
-    pub(super) fn instants(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+    pub(super) fn instants(&self) -> (Timestamp, Timestamp) {
         match self {
             Self::Times { from, to } => (*from, *to),
+            // A date whose midnight is outside `Timestamp`'s range lies past the end of what it can
+            // hold (or before its start), so the bound is that end.
             Self::Dates { from, to } => (
-                from.and_time(chrono::NaiveTime::MIN).and_utc(),
-                to.succ_opt()
-                    .unwrap_or(*to)
-                    .and_time(chrono::NaiveTime::MIN)
-                    .and_utc(),
+                midnight_utc(*from).unwrap_or(Timestamp::MIN),
+                midnight_utc(to.tomorrow().unwrap_or(*to)).unwrap_or(Timestamp::MAX),
             ),
         }
     }
@@ -187,7 +183,7 @@ impl LseWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Period {
     /// A fixed width below a day, on a grid every width of which divides a UTC day.
-    Intraday(TimeDelta),
+    Intraday(SignedDuration),
     /// One session, labelled by its date.
     Day,
     /// Monday to Sunday, labelled by its Monday.
@@ -199,8 +195,10 @@ enum Period {
 impl Period {
     fn of(interval: CandleInterval) -> Self {
         match interval.to_step() {
-            IntervalStep::Fixed(width) if width < TimeDelta::days(1) => Self::Intraday(width),
-            IntervalStep::Fixed(width) if width < TimeDelta::days(7) => Self::Day,
+            IntervalStep::Fixed(width) if width < SignedDuration::from_hours(24) => {
+                Self::Intraday(width)
+            }
+            IntervalStep::Fixed(width) if width < SignedDuration::from_hours(168) => Self::Day,
             IntervalStep::Fixed(_) => Self::Week,
             IntervalStep::Months(_) => Self::Month,
         }
@@ -211,13 +209,33 @@ impl Period {
 ///
 /// Every intraday width the provider serves divides a day, so the epoch grid is the UTC-day grid
 /// the provider buckets on (measured: hours at `:00`, four hours at `00/04/08/...` UTC).
-fn floor_to_grid(time: DateTime<Utc>, width: TimeDelta) -> Option<DateTime<Utc>> {
-    let width = width.num_seconds();
+fn floor_to_grid(time: Timestamp, width: SignedDuration) -> Option<Timestamp> {
+    let width = width.as_secs();
     if width <= 0 {
         return None;
     }
-    let seconds = time.timestamp();
-    DateTime::from_timestamp(seconds - seconds.rem_euclid(width), 0)
+    let seconds = time.as_second();
+    Timestamp::new(seconds - seconds.rem_euclid(width), 0).ok()
+}
+
+/// 00:00 UTC on `date`; `None` if that instant is outside [`Timestamp`]'s range.
+fn midnight_utc(date: Date) -> Option<Timestamp> {
+    Offset::UTC
+        .to_timestamp(date.to_datetime(Time::midnight()))
+        .ok()
+}
+
+/// `date` moved by `days` days; `None` if the result is not a date.
+fn add_days(date: Date, days: i64) -> Option<Date> {
+    date.checked_add(SignedDuration::from_hours(days.checked_mul(24)?))
+        .ok()
+}
+
+/// `date` moved by `months` calendar months, the day clamped to the month's last; `None` if the
+/// result is not a date.
+fn add_months(date: Date, months: u32) -> Option<Date> {
+    date.checked_add(Span::new().try_months(i64::from(months)).ok()?)
+        .ok()
 }
 
 /// The aligned windows covering every candle that can close in `[start, end]`, in order.
@@ -237,12 +255,12 @@ fn floor_to_grid(time: DateTime<Utc>, width: TimeDelta) -> Option<DateTime<Utc>>
 /// range is widened by a day at the top. The caller trims on close.
 pub(super) fn windows(
     interval: CandleInterval,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     chunk_bars: u32,
 ) -> Vec<LseWindow> {
     let step = interval.to_step();
-    // `None` (underflow near `DateTime::MIN_UTC`) leaves the bound un-widened: a bar whose open is
+    // `None` (underflow near `Timestamp::MIN`) leaves the bound un-widened: a bar whose open is
     // unrepresentable cannot exist, so the un-widened bound is already correct.
     let lowest_open = open_time_from_close(start, step).unwrap_or(start);
     let highest_open = open_time_from_close(end, step).unwrap_or(end);
@@ -257,8 +275,8 @@ pub(super) fn windows(
             ) else {
                 return windows;
             };
-            let to = last.checked_add_signed(width).unwrap_or(last);
-            // `None` when `chunk_bars` periods overflow a `TimeDelta`: one window then spans the
+            let to = last.checked_add(width).unwrap_or(last);
+            // `None` when `chunk_bars` periods overflow a `SignedDuration`: one window then spans the
             // whole range, which is what so many bars per chunk asks for.
             let span = i32::try_from(chunk_bars)
                 .ok()
@@ -266,7 +284,7 @@ pub(super) fn windows(
             let mut cursor = from;
             while cursor < to {
                 let next = span
-                    .and_then(|span| cursor.checked_add_signed(span))
+                    .and_then(|span| cursor.checked_add(span).ok())
                     .map_or(to, |next| next.min(to));
                 windows.push(LseWindow::Times {
                     from: cursor,
@@ -276,31 +294,21 @@ pub(super) fn windows(
             }
         }
         period => {
-            let mut from = lowest_open.date_naive();
-            let mut to = highest_open
-                .date_naive()
-                .checked_add_days(Days::new(1))
-                .unwrap_or(highest_open.date_naive());
+            let utc_date = |instant| Offset::UTC.to_datetime(instant).date();
+            let mut from = utc_date(lowest_open);
+            let mut to = utc_date(highest_open)
+                .tomorrow()
+                .unwrap_or(utc_date(highest_open));
             match period {
                 Period::Week => {
-                    from = from
-                        .checked_sub_days(Days::new(u64::from(
-                            from.weekday().num_days_from_monday(),
-                        )))
+                    from = add_days(from, -i64::from(from.weekday().to_monday_zero_offset()))
                         .unwrap_or(from);
-                    to = to
-                        .checked_add_days(Days::new(u64::from(
-                            6 - to.weekday().num_days_from_monday(),
-                        )))
+                    to = add_days(to, 6 - i64::from(to.weekday().to_monday_zero_offset()))
                         .unwrap_or(to);
                 }
                 Period::Month => {
-                    from = from.with_day(1).unwrap_or(from);
-                    to = to
-                        .with_day(1)
-                        .and_then(|first| first.checked_add_months(Months::new(1)))
-                        .and_then(|next| next.pred_opt())
-                        .unwrap_or(to);
+                    from = from.first_of_month();
+                    to = to.last_of_month();
                 }
                 Period::Day | Period::Intraday(_) => {}
             }
@@ -308,22 +316,20 @@ pub(super) fn windows(
             while cursor <= to {
                 // The last date of a chunk of `chunk_bars` periods starting at `cursor`.
                 let next = match period {
-                    Period::Week => cursor.checked_add_days(Days::new(7 * u64::from(chunk_bars))),
-                    Period::Month => cursor.checked_add_months(Months::new(chunk_bars)),
-                    Period::Day | Period::Intraday(_) => {
-                        cursor.checked_add_days(Days::new(u64::from(chunk_bars)))
-                    }
+                    Period::Week => add_days(cursor, 7 * i64::from(chunk_bars)),
+                    Period::Month => add_months(cursor, chunk_bars),
+                    Period::Day | Period::Intraday(_) => add_days(cursor, i64::from(chunk_bars)),
                 };
                 let last = next
-                    .and_then(|next| next.pred_opt())
+                    .and_then(|next| next.yesterday().ok())
                     .map_or(to, |last| last.min(to));
                 windows.push(LseWindow::Dates {
                     from: cursor,
                     to: last,
                 });
-                match last.succ_opt() {
-                    Some(following) => cursor = following,
-                    None => break,
+                match last.tomorrow() {
+                    Ok(following) => cursor = following,
+                    Err(_) => break,
                 }
             }
         }
@@ -335,9 +341,9 @@ pub(super) fn windows(
 /// One candle row as the provider writes it, in CSV or in Parquet.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CandleRow {
-    pub(super) open_time: DateTime<Utc>,
+    pub(super) open_time: Timestamp,
     /// The session date of a daily or longer bar (the `date` column), else `None`.
-    pub(super) session: Option<NaiveDate>,
+    pub(super) session: Option<Date>,
     pub(super) open: Decimal,
     pub(super) high: Decimal,
     pub(super) low: Decimal,
@@ -347,9 +353,9 @@ pub(super) struct CandleRow {
 }
 
 /// Parse a provider timestamp (`YYYY-MM-DD hh:mm:ss[.fraction]`, UTC, no zone suffix).
-pub(super) fn parse_provider_time(label: &str) -> Result<DateTime<Utc>, LseError> {
-    NaiveDateTime::parse_from_str(label, PROVIDER_TIMESTAMP_FORMAT)
-        .map(|naive| naive.and_utc())
+pub(super) fn parse_provider_time(label: &str) -> Result<Timestamp, LseError> {
+    DateTime::strptime(PROVIDER_TIMESTAMP_FORMAT, label)
+        .and_then(|local| Offset::UTC.to_timestamp(local))
         .map_err(|error| LseError::Deserialize {
             message: format!("invalid timestamp {label:?}: {error}"),
         })
@@ -447,7 +453,7 @@ fn candle_rows(body: &[u8]) -> Result<Vec<CandleRow>, LseError> {
                 session: date
                     .and_then(|index| cell(record, index))
                     .map(|label| {
-                        NaiveDate::parse_from_str(label, BOUND_DATE_FORMAT).map_err(|error| {
+                        Date::strptime(BOUND_DATE_FORMAT, label).map_err(|error| {
                             LseError::Deserialize {
                                 message: format!("invalid session date {label:?}: {error}"),
                             }
@@ -477,13 +483,15 @@ fn candle_rows(body: &[u8]) -> Result<Vec<CandleRow>, LseError> {
 
 /// The bar's position in its series: its open for an intraday interval, its session date (at
 /// midnight UTC) for a daily or longer one, whose opens float with its first trade.
-fn ordinal(row: &CandleRow, period: Period) -> Result<DateTime<Utc>, LseError> {
+fn ordinal(row: &CandleRow, period: Period) -> Result<Timestamp, LseError> {
     match period {
         Period::Intraday(_) => Ok(row.open_time),
-        Period::Day | Period::Week | Period::Month => row
-            .session
-            .map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc())
-            .ok_or(LseError::NullValue { column: "date" }),
+        Period::Day | Period::Week | Period::Month => {
+            let date = row.session.ok_or(LseError::NullValue { column: "date" })?;
+            midnight_utc(date).ok_or_else(|| LseError::Deserialize {
+                message: format!("session date {date} is outside the range of an instant"),
+            })
+        }
     }
 }
 
@@ -502,7 +510,7 @@ pub(super) struct CandleSeries {
     step: IntervalStep,
     period: Period,
     /// The previous bar's position and open.
-    previous: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    previous: Option<(Timestamp, Timestamp)>,
 }
 
 impl CandleSeries {
@@ -763,14 +771,13 @@ pub(crate) mod test_support {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn t(text: &str) -> DateTime<Utc> {
+    fn t(text: &str) -> Timestamp {
         parse_provider_time(text).unwrap()
     }
 
-    fn d(text: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(text, BOUND_DATE_FORMAT).unwrap()
+    fn d(text: &str) -> Date {
+        Date::strptime(BOUND_DATE_FORMAT, text).unwrap()
     }
 
     #[test]
@@ -839,7 +846,7 @@ mod tests {
 
     #[test]
     fn chunk_bars_too_many_for_a_time_delta_give_one_window() {
-        // Four hours times `i32::MAX` overflows a `TimeDelta`.
+        // Four hours times `i32::MAX` overflows a `SignedDuration`.
         let [LseWindow::Times { from, to }] = windows(
             CandleInterval::Hour4,
             t("2026-11-20 05:00:00"),
@@ -934,8 +941,8 @@ mod tests {
             let LseWindow::Dates { from, to } = window else {
                 panic!("dates expected");
             };
-            assert_eq!(from.weekday(), chrono::Weekday::Mon, "{window:?}");
-            assert_eq!(to.weekday(), chrono::Weekday::Sun, "{window:?}");
+            assert_eq!(from.weekday(), jiff::civil::Weekday::Monday, "{window:?}");
+            assert_eq!(to.weekday(), jiff::civil::Weekday::Sunday, "{window:?}");
         }
         assert_eq!(windows.len(), 4);
     }
@@ -998,11 +1005,11 @@ mod tests {
 
     #[test]
     fn floor_to_grid_handles_instants_before_the_epoch() {
-        let before = Utc.with_ymd_and_hms(1969, 12, 31, 23, 30, 0).unwrap();
+        let before = "1969-12-31T23:30:00Z".parse::<jiff::Timestamp>().unwrap();
 
         assert_eq!(
-            floor_to_grid(before, TimeDelta::hours(1)).unwrap(),
-            Utc.with_ymd_and_hms(1969, 12, 31, 23, 0, 0).unwrap()
+            floor_to_grid(before, SignedDuration::from_hours(1)).unwrap(),
+            "1969-12-31T23:00:00Z".parse::<jiff::Timestamp>().unwrap()
         );
     }
 
@@ -1069,7 +1076,7 @@ mod tests {
         ));
     }
 
-    fn bar(open_time: DateTime<Utc>, session: Option<NaiveDate>) -> CandleRow {
+    fn bar(open_time: Timestamp, session: Option<Date>) -> CandleRow {
         CandleRow {
             open_time,
             session,

@@ -1,29 +1,32 @@
-//! Conversions between [`time::OffsetDateTime`] and [`DateTime<Utc>`](chrono::DateTime).
+//! Conversions between [`time::OffsetDateTime`] and [`jiff::Timestamp`].
 //!
 //! The IBKR and Databento client libraries speak `time`; every timestamp this crate exposes is a
-//! [`DateTime<Utc>`](chrono::DateTime). Each crossing between the two goes through this module,
-//! so the rule for an instant one side cannot represent is written once.
+//! [`jiff::Timestamp`]. Each crossing between the two goes through this module, so the rule for an
+//! instant one side cannot represent is written once.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use time::OffsetDateTime;
 
-/// The UTC instant of `time`, to the nanosecond; `None` if [`DateTime<Utc>`] cannot represent it.
+/// The instant of `time`, to the nanosecond; `None` if [`Timestamp`] cannot represent it (an
+/// `OffsetDateTime` built with `time`'s `large-dates` feature can reach past year 9999).
 ///
 /// The offset is dropped, not applied twice: an `OffsetDateTime` names one instant whatever its
 /// offset, and the instant is what is kept.
 #[cfg(feature = "ibkr")]
-pub(crate) fn utc_from_offset(time: OffsetDateTime) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(time.unix_timestamp(), time.nanosecond())
+pub(crate) fn utc_from_offset(time: OffsetDateTime) -> Option<Timestamp> {
+    Timestamp::from_nanosecond(time.unix_timestamp_nanos()).ok()
 }
 
-/// `time` as an [`OffsetDateTime`] at UTC, to the nanosecond; `None` if `OffsetDateTime` cannot
-/// represent it: outside years -9999 to 9999, unless a build enables `time`'s `large-dates`
-/// feature.
-#[cfg(feature = "databento")]
-pub(crate) fn offset_from_utc(time: DateTime<Utc>) -> Option<OffsetDateTime> {
-    let nanos =
-        i128::from(time.timestamp()) * 1_000_000_000 + i128::from(time.timestamp_subsec_nanos());
-    OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()
+/// `time` as an [`OffsetDateTime`] at UTC, to the nanosecond.
+///
+/// Never fails: a [`Timestamp`] spans years -9999 to 9999, which is the range `OffsetDateTime`
+/// holds without `time`'s `large-dates` feature, and that feature only widens it.
+#[cfg(any(feature = "databento", feature = "ibkr"))]
+pub(crate) fn offset_from_utc(time: Timestamp) -> OffsetDateTime {
+    // A Timestamp's range is inside OffsetDateTime's, so the conversion cannot fail.
+    #[allow(clippy::expect_used)]
+    OffsetDateTime::from_unix_timestamp_nanos(time.as_nanosecond())
+        .expect("a Timestamp is within the range of an OffsetDateTime")
 }
 
 #[cfg(test)]
@@ -32,12 +35,16 @@ mod tests {
     use super::*;
     use time::macros::datetime;
 
+    fn ts(seconds: i64, nanos: i32) -> Option<Timestamp> {
+        Timestamp::new(seconds, nanos).ok()
+    }
+
     #[cfg(feature = "ibkr")]
     #[test]
     fn an_offset_date_time_keeps_its_nanoseconds() {
         assert_eq!(
             utc_from_offset(datetime!(2026-05-04 14:30:00.123_456_789 UTC)),
-            DateTime::from_timestamp(1_777_905_000, 123_456_789)
+            ts(1_777_905_000, 123_456_789)
         );
     }
 
@@ -46,62 +53,67 @@ mod tests {
     fn an_offset_names_the_same_instant() {
         assert_eq!(
             utc_from_offset(datetime!(2026-05-04 10:30:00 -04:00)),
-            DateTime::from_timestamp(1_777_905_000, 0)
+            ts(1_777_905_000, 0)
         );
     }
 
-    #[cfg(feature = "databento")]
+    #[cfg(any(feature = "databento", feature = "ibkr"))]
     #[test]
     fn a_utc_instant_keeps_its_nanoseconds() {
-        let utc = DateTime::from_timestamp(1_777_905_000, 123_456_789).unwrap();
+        let utc = ts(1_777_905_000, 123_456_789).unwrap();
         assert_eq!(
             offset_from_utc(utc),
-            Some(datetime!(2026-05-04 14:30:00.123_456_789 UTC))
+            datetime!(2026-05-04 14:30:00.123_456_789 UTC)
         );
     }
 
-    #[cfg(feature = "databento")]
+    #[cfg(any(feature = "databento", feature = "ibkr"))]
     #[test]
     fn an_instant_before_the_epoch_keeps_its_fraction() {
         // -0.25 s: the whole seconds round down and the fraction counts up from them.
-        let utc = DateTime::from_timestamp(-1, 750_000_000).unwrap();
-        assert_eq!(
-            offset_from_utc(utc),
-            Some(datetime!(1969-12-31 23:59:59.75 UTC))
-        );
+        let utc = ts(-1, 750_000_000).unwrap();
+        assert_eq!(offset_from_utc(utc), datetime!(1969-12-31 23:59:59.75 UTC));
     }
 
     /// 1677-09-21 to 2262-04-11 is all an `i64` count of nanoseconds holds, which is where the
-    /// Databento client's own conversion from `DateTime<Utc>` panics.
-    #[cfg(feature = "databento")]
+    /// Databento client's own conversion from a calendar-time crate's instant panics.
+    #[cfg(any(feature = "databento", feature = "ibkr"))]
     #[test]
     fn instants_outside_the_nanosecond_range_of_an_i64_still_convert() {
         assert_eq!(
-            offset_from_utc(DateTime::from_timestamp(-10_000_000_000, 0).unwrap()),
-            Some(datetime!(1653-02-10 06:13:20 UTC))
+            offset_from_utc(ts(-10_000_000_000, 0).unwrap()),
+            datetime!(1653-02-10 06:13:20 UTC)
         );
         assert_eq!(
-            offset_from_utc(DateTime::from_timestamp(10_000_000_000, 0).unwrap()),
-            Some(datetime!(2286-11-20 17:46:40 UTC))
+            offset_from_utc(ts(10_000_000_000, 0).unwrap()),
+            datetime!(2286-11-20 17:46:40 UTC)
         );
     }
 
-    /// Holds while nothing in the build enables `time`'s `large-dates` feature, as nothing in this
-    /// workspace does.
-    #[cfg(feature = "databento")]
+    /// The ends of a `Timestamp`'s range are inside `OffsetDateTime`'s, so the conversion has no
+    /// failing case.
+    #[cfg(any(feature = "databento", feature = "ibkr"))]
     #[test]
-    fn an_instant_past_year_9999_has_no_offset_date_time() {
-        assert_eq!(offset_from_utc(DateTime::<Utc>::MAX_UTC), None);
-        assert_eq!(offset_from_utc(DateTime::<Utc>::MIN_UTC), None);
-        // 9999-12-31T23:59:59.999999999Z, the last instant an `OffsetDateTime` holds.
-        let last = DateTime::from_timestamp(253_402_300_799, 999_999_999).unwrap();
+    fn the_ends_of_the_timestamp_range_convert() {
         assert_eq!(
-            offset_from_utc(last),
-            Some(datetime!(9999-12-31 23:59:59.999_999_999 UTC))
+            offset_from_utc(Timestamp::MAX),
+            datetime!(9999-12-30 22:00:00.999_999_999 UTC)
         );
         assert_eq!(
-            offset_from_utc(last + chrono::TimeDelta::nanoseconds(1)),
-            None
+            offset_from_utc(Timestamp::MIN),
+            datetime!(-9999-01-02 01:59:59 UTC)
         );
+    }
+
+    /// An `OffsetDateTime` past the end of a `Timestamp`'s range has no `Timestamp`.
+    #[cfg(feature = "ibkr")]
+    #[test]
+    fn an_offset_date_time_past_the_timestamp_range_has_no_timestamp() {
+        assert_eq!(
+            utc_from_offset(datetime!(9999-12-30 22:00:00.999_999_999 UTC)),
+            Some(Timestamp::MAX)
+        );
+        assert_eq!(utc_from_offset(datetime!(9999-12-30 22:00:01 UTC)), None);
+        assert_eq!(utc_from_offset(datetime!(9999-12-31 23:59:59 UTC)), None);
     }
 }

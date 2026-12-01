@@ -56,8 +56,8 @@ use crate::{
     exchange::ExchangeSub,
     subscription::trading_status::{HaltReason, TradingState, TradingStatus},
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashSet;
+use jiff::Timestamp;
 use rustrade_integration::subscription::SubscriptionId;
 use serde::{Deserialize, Deserializer};
 use smol_str::{SmolStr, format_smolstr};
@@ -89,7 +89,7 @@ pub struct AlpacaStatus {
     #[serde(rename = "rc", default)]
     pub reason_code: Option<SmolStr>,
     #[serde(rename = "t")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(rename = "z", default)]
     pub tape: Option<SmolStr>,
 }
@@ -99,7 +99,7 @@ impl AlpacaMessage for AlpacaStatus {
         &self.subscription_id
     }
 
-    fn time_exchange(&self) -> DateTime<Utc> {
+    fn time_exchange(&self) -> Timestamp {
         self.timestamp
     }
 }
@@ -354,7 +354,7 @@ mod tests {
             subscription_id: SubscriptionId::from("statuses|AAPL"),
             status_code: sc.map(SmolStr::new),
             reason_code: rc.map(SmolStr::new),
-            timestamp: DateTime::<Utc>::MIN_UTC,
+            timestamp: Timestamp::MIN,
             tape: tape.map(SmolStr::new),
         }
     }
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(status.status_code.as_deref(), Some("H"));
         assert_eq!(status.reason_code.as_deref(), Some("T12"));
         assert_eq!(status.tape.as_deref(), Some("C"));
-        assert_eq!(status.timestamp.to_rfc3339(), "2021-02-22T19:15:00+00:00");
+        assert_eq!(status.timestamp.to_string(), "2021-02-22T19:15:00Z");
     }
 
     #[test]

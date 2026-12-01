@@ -7,7 +7,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::book::OrderBookEvent,
 };
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_integration::{serde::de::de_str, subscription::SubscriptionId};
 use serde::{Deserialize, Serialize};
@@ -121,9 +121,9 @@ where
             return Self(vec![]);
         };
 
-        let time_exchange = match Utc.timestamp_millis_opt(data.time as i64).single() {
-            Some(time) => time,
-            None => {
+        let time_exchange = match Timestamp::from_millisecond(data.time as i64) {
+            Ok(time) => time,
+            Err(_) => {
                 return Self(vec![Err(DataError::Socket(format!(
                     "Hyperliquid book timestamp {} out of range",
                     data.time
@@ -139,7 +139,7 @@ where
             (vec![], vec![])
         };
 
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
 
         // Hyperliquid L2 book messages carry no sequence number; use the message
         // timestamp (millis) as a monotonic proxy for snapshot ordering.

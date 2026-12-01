@@ -1,8 +1,8 @@
 //! [`EarningsStore`]: earnings releases as they were known at a given time.
 
 use super::{EarningsKey, EarningsRelease, ReleaseStatus};
-use chrono::{DateTime, NaiveDate, Utc};
-use rustrade_instrument::calendar::Tz;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, civil::Date};
 use smol_str::SmolStr;
 use std::{
     cmp::Ordering,
@@ -66,15 +66,15 @@ use std::{
 ///   passed can then be previous beside the record reporting that the release happened.
 ///
 /// ```
-/// use chrono::{NaiveDate, TimeZone, Utc};
+/// use jiff::SignedDuration;
 /// use rustrade_data::earnings::{
 ///     EarningsProvider, EarningsRelease, EarningsStore, ReleaseSource, ReleaseStatus,
 ///     ReleaseTiming,
 /// };
-/// use rustrade_instrument::calendar::Tz;
+/// use rustrade_instrument::zone;
 ///
-/// let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-/// let fetched = Utc.with_ymd_and_hms(2026, 1, 5, 12, 0, 0).unwrap();
+/// let day = jiff::civil::date;
+/// let fetched = "2026-01-05T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
 /// let calendar_row = EarningsRelease::new(
 ///     "XYZ",
 ///     day(2025, 12, 31),
@@ -85,20 +85,20 @@ use std::{
 ///     ReleaseSource::new(EarningsProvider::AlphaVantage, fetched),
 /// );
 ///
-/// let mut store = EarningsStore::new("America/New_York".parse::<Tz>().unwrap());
+/// let mut store = EarningsStore::new(zone::new_york());
 /// store.insert(calendar_row.clone());
 ///
 /// // Before the row was fetched, nothing is known; after, it is the next release.
-/// assert_eq!(store.next("XYZ", fetched - chrono::TimeDelta::seconds(1)), None);
+/// assert_eq!(store.next("XYZ", fetched - SignedDuration::from_secs(1)), None);
 /// assert_eq!(store.next("XYZ", fetched), Some(&calendar_row));
 /// assert_eq!(store.previous("XYZ", fetched), None);
 /// ```
 #[derive(Debug, Clone)]
 pub struct EarningsStore {
-    zone: Tz,
+    zone: TimeZone,
     /// Each symbol's releases by period, each release's records in supersession order, the
     /// strongest last.
-    releases: HashMap<SmolStr, BTreeMap<NaiveDate, Vec<Record>>>,
+    releases: HashMap<SmolStr, BTreeMap<Date, Vec<Record>>>,
     records: usize,
 }
 
@@ -132,7 +132,7 @@ enum Standing {
 
 impl EarningsStore {
     /// An empty store comparing release dates in `zone`, the time zone of the listing exchange.
-    pub fn new(zone: Tz) -> Self {
+    pub fn new(zone: TimeZone) -> Self {
         Self {
             zone,
             releases: HashMap::new(),
@@ -141,8 +141,8 @@ impl EarningsStore {
     }
 
     /// The time zone the store reads release dates in.
-    pub fn zone(&self) -> Tz {
-        self.zone
+    pub fn zone(&self) -> &TimeZone {
+        &self.zone
     }
 
     /// Adds `release`, in any order relative to the records already held. Returns `false`, and
@@ -171,7 +171,7 @@ impl EarningsStore {
 
     /// The record that stands for the release `key` as of `as_of`, by the
     /// [supersession](Self#contract) order, or `None` if none of its records was public by then.
-    pub fn current(&self, key: &EarningsKey, as_of: DateTime<Utc>) -> Option<&EarningsRelease> {
+    pub fn current(&self, key: &EarningsKey, as_of: Timestamp) -> Option<&EarningsRelease> {
         self.releases
             .get(key.symbol())?
             .get(&key.period())
@@ -181,7 +181,7 @@ impl EarningsStore {
     /// The coming release of `symbol` as of `as_of` with the earliest date, or `None` if none is
     /// known by then. A [`Postponed`](ReleaseStatus::Postponed) release is coming whatever its
     /// date, and is ordered by the date it was postponed from. See the [contract](Self#contract).
-    pub fn next(&self, symbol: &str, as_of: DateTime<Utc>) -> Option<&EarningsRelease> {
+    pub fn next(&self, symbol: &str, as_of: Timestamp) -> Option<&EarningsRelease> {
         self.standing(symbol, as_of)
             .filter(|(standing, _, _)| matches!(standing, Standing::Coming))
             .min_by_key(|(_, period, release)| (release.date, *period))
@@ -190,7 +190,7 @@ impl EarningsStore {
 
     /// The release of `symbol` that has happened as of `as_of` with the latest date, or `None`
     /// if none is known by then. See the [contract](Self#contract).
-    pub fn previous(&self, symbol: &str, as_of: DateTime<Utc>) -> Option<&EarningsRelease> {
+    pub fn previous(&self, symbol: &str, as_of: Timestamp) -> Option<&EarningsRelease> {
         self.standing(symbol, as_of)
             .filter(|(standing, _, _)| matches!(standing, Standing::Past))
             .max_by_key(|(_, period, release)| (release.date, *period))
@@ -227,9 +227,9 @@ impl EarningsStore {
     fn standing<'a>(
         &'a self,
         symbol: &str,
-        as_of: DateTime<Utc>,
-    ) -> impl Iterator<Item = (Standing, NaiveDate, &'a EarningsRelease)> {
-        let today = as_of.with_timezone(&self.zone).date_naive();
+        as_of: Timestamp,
+    ) -> impl Iterator<Item = (Standing, Date, &'a EarningsRelease)> {
+        let today = self.zone.to_datetime(as_of).date();
         self.releases
             .get(symbol)
             .into_iter()
@@ -250,7 +250,7 @@ impl Extend<EarningsRelease> for EarningsStore {
 }
 
 /// The strongest of `records` public by `as_of`: they are held in supersession order.
-fn standing_record(records: &[Record], as_of: DateTime<Utc>) -> Option<&EarningsRelease> {
+fn standing_record(records: &[Record], as_of: Timestamp) -> Option<&EarningsRelease> {
     records
         .iter()
         .rev()
@@ -259,7 +259,7 @@ fn standing_record(records: &[Record], as_of: DateTime<Utc>) -> Option<&Earnings
 }
 
 /// Where `release`, a standing record, puts its release on the exchange's date `today`.
-fn standing(release: &EarningsRelease, today: NaiveDate) -> Standing {
+fn standing(release: &EarningsRelease, today: Date) -> Standing {
     match release.status {
         ReleaseStatus::Canceled => Standing::Excluded,
         ReleaseStatus::Postponed => Standing::Coming,
@@ -279,31 +279,33 @@ fn standing(release: &EarningsRelease, today: NaiveDate) -> Standing {
 mod tests {
     use super::*;
     use crate::earnings::{EarningsProvider, ReleaseSource, ReleaseTiming};
-    use chrono::{TimeDelta, TimeZone};
+    use jiff::SignedDuration;
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i16, m: i8, d: i8) -> Date {
+        jiff::civil::date(y, m, d)
     }
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(y, m, d).at(h, min, 0, 0))
+            .unwrap()
     }
 
     fn new_york() -> EarningsStore {
-        EarningsStore::new("America/New_York".parse().unwrap())
+        EarningsStore::new(rustrade_instrument::zone::new_york())
     }
 
-    const Q3: (i32, u32, u32) = (2025, 9, 30);
-    const Q4: (i32, u32, u32) = (2025, 12, 31);
-    const Q1: (i32, u32, u32) = (2026, 3, 31);
+    const Q3: (i16, i8, i8) = (2025, 9, 30);
+    const Q4: (i16, i8, i8) = (2025, 12, 31);
+    const Q1: (i16, i8, i8) = (2026, 3, 31);
 
     /// A record of XYZ's release for the period ending `period`, dated `date`, known and fetched
     /// at `known_at`.
     fn record(
-        period: (i32, u32, u32),
-        date: NaiveDate,
+        period: (i16, i8, i8),
+        date: Date,
         status: ReleaseStatus,
-        known_at: DateTime<Utc>,
+        known_at: Timestamp,
     ) -> EarningsRelease {
         EarningsRelease::new(
             "XYZ",
@@ -326,7 +328,7 @@ mod tests {
         assert_eq!((store.len(), store.is_empty()), (1, false));
 
         let key = row.key();
-        let before = known_at - TimeDelta::nanoseconds(1);
+        let before = known_at - SignedDuration::from_nanos(1);
         assert_eq!(store.current(&key, before), None);
         assert_eq!(store.next("XYZ", before), None);
         assert_eq!(store.current(&key, known_at), Some(&row));
@@ -525,9 +527,9 @@ mod tests {
     #[test]
     fn ties_on_known_at_fall_to_observed_at_then_updated_at_then_insertion() {
         let known_at = utc(2026, 1, 5, 12, 0);
-        let later = known_at + TimeDelta::seconds(1);
+        let later = known_at + SignedDuration::from_secs(1);
         let base = record(Q4, day(2026, 1, 28), ReleaseStatus::Unknown, known_at);
-        let with = |date: NaiveDate, source: ReleaseSource| {
+        let with = |date: Date, source: ReleaseSource| {
             let mut release = base.clone();
             release.date = date;
             release.source = source;
@@ -676,7 +678,7 @@ mod tests {
             Q4,
             day(2026, 1, 28),
             ReleaseStatus::Unknown,
-            known_at + TimeDelta::days(1),
+            known_at + SignedDuration::from_hours(24),
         );
         let mut store = new_york();
         assert!(store.insert(row.clone()));
@@ -698,9 +700,9 @@ mod tests {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<EarningsStore>();
 
-        let tokyo: Tz = "Asia/Tokyo".parse().unwrap();
-        let mut store = EarningsStore::new(tokyo);
-        assert_eq!(store.zone(), tokyo);
+        let tokyo = rustrade_instrument::zone::get("Asia/Tokyo").unwrap();
+        let mut store = EarningsStore::new(tokyo.clone());
+        assert_eq!(store.zone(), &tokyo);
         let row = record(
             Q4,
             day(2026, 1, 28),

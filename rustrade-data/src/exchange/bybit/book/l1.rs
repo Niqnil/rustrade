@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 
 use crate::{
@@ -22,7 +22,7 @@ where
 
         Self(vec![Ok(MarketEvent {
             time_exchange: book.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange,
             instrument,
             kind: OrderBookL1 {

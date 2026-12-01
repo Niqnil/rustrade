@@ -168,7 +168,7 @@ impl<InstrumentKey> MassiveInstrument for MarketInstrumentData<InstrumentKey> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::instrument::{
         kind::option::{OptionExercise, OptionKind},
@@ -183,7 +183,7 @@ mod tests {
         MarketDataInstrumentKind::Option(MarketDataOptionContract {
             kind: OptionKind::Call,
             exercise: OptionExercise::American,
-            expiry: "2025-12-19T21:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            expiry: "2025-12-19T21:00:00Z".parse::<Timestamp>().unwrap(),
             strike: dec!(150),
         })
     }

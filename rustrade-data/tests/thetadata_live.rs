@@ -11,8 +11,12 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
 use futures_util::{Stream, StreamExt};
+use jiff::tz::Offset;
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_data::exchange::thetadata::{
@@ -34,8 +38,13 @@ async fn collect<T>(stream: impl Stream<Item = Result<T, ThetaDataError>>) -> Ve
     stream.map(|row| row.unwrap()).collect().await
 }
 
-fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+/// The UTC calendar date of an instant.
+fn utc_date(instant: jiff::Timestamp) -> Date {
+    Offset::UTC.to_datetime(instant).date()
+}
+
+fn date(y: i16, m: i8, d: i8) -> Date {
+    jiff::civil::date(y, m, d)
 }
 
 #[tokio::test]
@@ -59,7 +68,7 @@ async fn lists_name_known_symbols() {
     assert!(!expirations.is_empty());
     let next = *expirations
         .iter()
-        .find(|expiration| **expiration >= Utc::now().date_naive())
+        .find(|expiration| **expiration >= Offset::UTC.to_datetime(Timestamp::now()).date())
         .expect("SPY has a future expiration");
     let strikes = collect(client.option_strikes("SPY", next)).await;
     assert!(!strikes.is_empty());
@@ -91,11 +100,9 @@ async fn end_of_day_history_covers_each_trading_day() {
         assert!((start..=end).contains(&eod.date), "{eod:?}");
         assert_eq!(
             candle.close_time,
-            eod.date
-                .succ_opt()
+            Offset::UTC
+                .to_timestamp(eod.date.tomorrow().unwrap().to_datetime(Time::midnight()))
                 .unwrap()
-                .and_time(NaiveTime::MIN)
-                .and_utc()
         );
         assert!(eod.created < candle.close_time, "{eod:?}");
     }
@@ -134,7 +141,7 @@ async fn end_of_day_history_longer_than_one_request_is_split() {
     assert!(
         stock
             .windows(2)
-            .all(|w| w[0].created.date_naive() < w[1].created.date_naive()),
+            .all(|w| utc_date(w[0].created) < utc_date(w[1].created)),
         "one report per day, in order"
     );
 
@@ -147,9 +154,9 @@ async fn end_of_day_history_longer_than_one_request_is_split() {
             .await;
     assert!(option.len() > 260, "{} reports", option.len());
     assert!(
-        option.windows(2).all(|w| {
-            w[0].end_of_day.created.date_naive() < w[1].end_of_day.created.date_naive()
-        }),
+        option
+            .windows(2)
+            .all(|w| utc_date(w[0].end_of_day.created) < utc_date(w[1].end_of_day.created)),
         "one report per day, in order"
     );
 }
@@ -165,7 +172,7 @@ async fn whole_chain_end_of_day_history_takes_several_days_per_request() {
             .await;
     let mut days: Vec<_> = rows
         .iter()
-        .map(|row| row.end_of_day.created.date_naive())
+        .map(|row| Offset::UTC.to_datetime(row.end_of_day.created).date())
         .collect();
     days.sort_unstable();
     days.dedup();

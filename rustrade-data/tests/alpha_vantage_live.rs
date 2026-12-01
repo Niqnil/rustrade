@@ -11,8 +11,9 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Datelike, NaiveDate, Utc};
 use futures::StreamExt;
+use jiff::tz::Offset;
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use rustrade_data::{
     dividends::DividendProvider,
@@ -28,7 +29,7 @@ fn client() -> AlphaVantageClient {
     AlphaVantageClient::new(&key).unwrap()
 }
 
-fn is_month_end(date: NaiveDate) -> bool {
+fn is_month_end(date: Date) -> bool {
     nearest_month_end(date) == date
 }
 
@@ -59,7 +60,11 @@ async fn every_endpoint_reads_live() {
         .await
         .unwrap();
     assert!(all.len() > 100, "{} releases", all.len());
-    let yesterday = Utc::now().date_naive().pred_opt().unwrap();
+    let yesterday = Offset::UTC
+        .to_datetime(Timestamp::now())
+        .date()
+        .yesterday()
+        .unwrap();
     assert!(all.iter().all(|r| r.status == ReleaseStatus::Unknown
         && r.known_at == r.source.observed_at
         && is_month_end(r.fiscal_period_end)

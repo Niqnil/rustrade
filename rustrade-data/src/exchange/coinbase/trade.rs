@@ -5,7 +5,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
@@ -37,7 +37,7 @@ pub struct CoinbaseTrade {
     pub subscription_id: SubscriptionId,
     #[serde(alias = "trade_id")]
     pub id: u64,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     #[serde(
         alias = "size",
         deserialize_with = "rustrade_integration::serde::de::de_str"
@@ -60,7 +60,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, CoinbaseTrade)>
     fn from((exchange_id, instrument, trade): (ExchangeId, InstrumentKey, CoinbaseTrade)) -> Self {
         Self(vec![Ok(MarketEvent {
             time_exchange: trade.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange: exchange_id,
             instrument,
             kind: PublicTrade {
@@ -87,11 +87,9 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::NaiveDateTime;
     use rust_decimal_macros::dec;
     use rustrade_integration::error::SocketError;
     use serde::de::Error;
-    use std::str::FromStr;
 
     #[test]
     fn test_de_coinbase_trade() {
@@ -125,9 +123,7 @@ mod tests {
                     price: dec!(400.23),
                     amount: dec!(5.23512),
                     side: Side::Sell,
-                    time: NaiveDateTime::from_str("2014-11-07T08:19:27.028459")
-                        .unwrap()
-                        .and_utc(),
+                    time: "2014-11-07T08:19:27.028459Z".parse().unwrap(),
                 }),
             },
         ];

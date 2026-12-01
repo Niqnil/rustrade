@@ -8,7 +8,7 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::error::LseError;
@@ -25,8 +25,8 @@ fn client(server: &MockServer) -> LseClient {
         .with_pace(Duration::ZERO)
 }
 
-fn day(text: &str) -> NaiveDate {
-    NaiveDate::from_str(text).unwrap()
+fn day(text: &str) -> Date {
+    Date::from_str(text).unwrap()
 }
 
 fn json(body: &str) -> ResponseTemplate {

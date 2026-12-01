@@ -7,7 +7,7 @@ use crate::{
     subscription::{Map, trade::PublicTrade},
     transformer::ExchangeTransformer,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::{
@@ -53,7 +53,7 @@ pub struct AlpacaTrade {
     #[serde(rename = "s")]
     pub size: Decimal,
     #[serde(rename = "t")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(rename = "x", default)]
     pub exchange: Option<SmolStr>,
     #[serde(rename = "z", default)]
@@ -158,7 +158,7 @@ where
 
     fn transform(&mut self, input: Self::Input) -> Self::OutputIter {
         let mut results = Vec::with_capacity(input.0.len());
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
 
         for trade in input.0 {
             match self.instrument_map.find(&trade.subscription_id) {

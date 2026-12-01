@@ -10,8 +10,8 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal_macros::dec;
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::error::LseError;
@@ -29,7 +29,7 @@ fn client(server: &MockServer) -> LseClient {
         .with_pace(Duration::ZERO)
 }
 
-fn utc(raw: &str) -> DateTime<Utc> {
+fn utc(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 
@@ -247,8 +247,8 @@ async fn no_underlying_sends_no_underlying_filter() {
 #[tokio::test]
 async fn a_range_ending_inside_the_settle_margin_is_refused_without_a_request() {
     let server = MockServer::start().await;
-    let end = Utc::now();
-    let start = end - chrono::TimeDelta::minutes(5);
+    let end = Timestamp::now();
+    let start = end - SignedDuration::from_mins(5);
 
     let results: Vec<_> = client(&server)
         .fetch_option_flow(Some("TEST"), start, end)

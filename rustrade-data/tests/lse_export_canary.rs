@@ -38,7 +38,11 @@
 #![cfg(feature = "lse-parquet")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc, Weekday};
+use jiff::tz::Offset;
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, Weekday},
+};
 use rustrade_data::event::DataKind;
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::export::{
@@ -69,14 +73,17 @@ fn client() -> Option<LseClient> {
 /// The three most recent Tuesdays to Thursdays at least two days back, newest first: full US
 /// sessions, long ingested. More than one, because any of them can be a market holiday
 /// (Thanksgiving is a Thursday), which the provider answers with nothing stored.
-fn settled_midweek_days() -> Vec<NaiveDate> {
-    let mut day = Utc::now().date_naive() - Duration::days(2);
+fn settled_midweek_days() -> Vec<Date> {
+    let mut day = Offset::UTC.to_datetime(Timestamp::now()).date() - SignedDuration::from_hours(48);
     let mut days = Vec::new();
     while days.len() < 3 {
-        if matches!(day.weekday(), Weekday::Tue | Weekday::Wed | Weekday::Thu) {
+        if matches!(
+            day.weekday(),
+            Weekday::Tuesday | Weekday::Wednesday | Weekday::Thursday
+        ) {
             days.push(day);
         }
-        day -= Duration::days(1);
+        day -= SignedDuration::from_hours(24);
     }
     days
 }
@@ -85,8 +92,8 @@ fn settled_midweek_days() -> Vec<NaiveDate> {
 async fn download_first_trading_day(
     client: &LseClient,
     directory: &Path,
-    request: impl Fn(NaiveDate) -> LseExportRequest,
-) -> (NaiveDate, LseExportFile) {
+    request: impl Fn(Date) -> LseExportRequest,
+) -> (Date, LseExportFile) {
     for day in settled_midweek_days() {
         let request = request(day);
         let destination = directory.join(request.file_name());
@@ -107,9 +114,10 @@ async fn download_first_trading_day(
     );
 }
 
-fn at(day: NaiveDate, hour: u32, minute: u32) -> DateTime<Utc> {
-    day.and_time(NaiveTime::from_hms_opt(hour, minute, 0).unwrap())
-        .and_utc()
+fn at(day: Date, hour: i8, minute: i8) -> Timestamp {
+    Offset::UTC
+        .to_timestamp(day.at(hour, minute, 0, 0))
+        .unwrap()
 }
 
 fn decode_candles(path: &Path, interval: CandleInterval) -> Vec<Candle> {
@@ -175,7 +183,7 @@ async fn minute_candles_download_verified_and_match_the_csv_path() {
             LseMarketCode::UsStocks,
             "AAPL",
             CandleInterval::Min1,
-            from + Duration::minutes(1),
+            from + SignedDuration::from_mins(1),
             to,
         ))
         .await
@@ -211,7 +219,7 @@ async fn the_trade_slice_decodes_as_trades_to_the_nanosecond() {
     for row in read_export_rows(&destination, LseExportData::TradeSlice).unwrap() {
         let (time, kind) = row.unwrap();
         assert!(matches!(kind, DataKind::Trade(_)), "{kind:?}");
-        sub_millisecond |= time.timestamp_subsec_nanos() % 1_000_000 != 0;
+        sub_millisecond |= time.subsec_nanosecond() % 1_000_000 != 0;
         trades += 1;
     }
     println!("CANARY: {trades} trades in one minute");
@@ -231,8 +239,8 @@ async fn the_trade_slice_decodes_as_trades_to_the_nanosecond() {
 async fn a_window_with_nothing_stored_is_none() {
     let Some(client) = client() else { return };
     let mut saturday = settled_midweek_days()[0];
-    while saturday.weekday() != Weekday::Sat {
-        saturday -= Duration::days(1);
+    while saturday.weekday() != Weekday::Saturday {
+        saturday -= SignedDuration::from_hours(24);
     }
     let request = LseExportRequest::new(
         LseMarketCode::UsStocks,

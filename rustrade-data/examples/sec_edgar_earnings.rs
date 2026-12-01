@@ -22,7 +22,7 @@
 //! - SEC states that information on sec.gov may be copied and redistributed, citing SEC as the
 //!   source. See <https://www.sec.gov/about/privacy-information>.
 
-use chrono::{Days, Utc};
+use jiff::{SignedDuration, Timestamp, tz::Offset};
 use rustrade_data::exchange::sec_edgar::SecEdgarClient;
 
 #[tokio::main]
@@ -42,8 +42,10 @@ async fn main() {
         company.title, company.ticker, company.cik
     );
 
-    let to = Utc::now().date_naive();
-    let from = to.checked_sub_days(Days::new(3 * 365)).unwrap();
+    let to = Offset::UTC.to_datetime(Timestamp::now()).date();
+    let from = to
+        .checked_sub(SignedDuration::from_hours(24 * 3 * 365))
+        .unwrap();
     let releases = client
         .earnings_releases(company.cik, symbol.as_str(), from, to)
         .await

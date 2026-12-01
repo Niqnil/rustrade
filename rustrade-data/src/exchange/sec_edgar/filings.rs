@@ -3,7 +3,7 @@
 
 use super::error::SecEdgarError;
 use crate::earnings::ReleaseTiming;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use jiff::civil::{Date, DateTime, Time};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -18,14 +18,8 @@ const FOREIGN_FORMS: [&str; 3] = ["20-F", "40-F", "6-K"];
 const RESULTS_ITEM: &str = "2.02";
 
 /// The regular session of the US equity exchanges, New York time.
-const SESSION_OPEN: NaiveTime = match NaiveTime::from_hms_opt(9, 30, 0) {
-    Some(time) => time,
-    None => unreachable!(),
-};
-const SESSION_CLOSE: NaiveTime = match NaiveTime::from_hms_opt(16, 0, 0) {
-    Some(time) => time,
-    None => unreachable!(),
-};
+const SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
+const SESSION_CLOSE: Time = jiff::civil::time(16, 0, 0, 0);
 
 /// The submissions document of one company (`/submissions/CIK##########.json`), reduced to what
 /// this integration reads.
@@ -48,7 +42,7 @@ pub(crate) struct SubmissionFilings {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PageRef {
     pub(crate) name: String,
-    pub(crate) filing_to: NaiveDate,
+    pub(crate) filing_to: Date,
 }
 
 /// A filing index in EDGAR's columnar form: one array per field, one entry per filing.
@@ -72,10 +66,10 @@ pub(crate) struct Filing {
     pub(crate) form: String,
     /// The filing date EDGAR assigned. A filing accepted after 17:30 New York time is dated the
     /// next business day.
-    pub(crate) filed: NaiveDate,
+    pub(crate) filed: Date,
     /// For a 10-Q or 10-K, the period end. For an 8-K, the date of the earliest event the filing
     /// reports, which is not necessarily its release's date.
-    pub(crate) report_date: Option<NaiveDate>,
+    pub(crate) report_date: Option<Date>,
     /// The acceptance time as the index reports it. Only used to order filings of one day: it can
     /// be hours off (the filing header's time is the reliable one).
     pub(crate) acceptance: String,
@@ -126,8 +120,8 @@ impl Columns {
     }
 }
 
-fn parse_date(text: &str) -> Result<NaiveDate, SecEdgarError> {
-    NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d")
+fn parse_date(text: &str) -> Result<Date, SecEdgarError> {
+    Date::strptime("%Y-%m-%d", text.trim())
         .map_err(|e| SecEdgarError::decode(format!("date {text:?}: {e}")))
 }
 
@@ -135,7 +129,7 @@ fn parse_date(text: &str) -> Result<NaiveDate, SecEdgarError> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Releases<'a> {
     /// Each paired with the end of the fiscal period it reports, in period order.
-    Paired(Vec<(NaiveDate, &'a Filing)>),
+    Paired(Vec<(Date, &'a Filing)>),
     /// The company files foreign private issuer reports; see
     /// [`SecEdgarError::ForeignPrivateIssuer`].
     ForeignPrivateIssuer,
@@ -161,7 +155,7 @@ pub(crate) enum Releases<'a> {
 ///   index says which Item 2.02 filing is its release.
 /// - 8-K/A amendments are left out; an amended release keeps its original date.
 pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
-    let mut periods: BTreeMap<NaiveDate, NaiveDate> = BTreeMap::new();
+    let mut periods: BTreeMap<Date, Date> = BTreeMap::new();
     for filing in filings {
         if let (true, Some(period_end)) = (
             PERIODIC_FORMS.contains(&filing.form.as_str()),
@@ -188,15 +182,14 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
         .iter()
         .filter(|f| f.form == "8-K" && f.items.split(',').any(|i| i.trim() == RESULTS_ITEM))
         .collect();
-    let periods: Vec<(NaiveDate, NaiveDate)> = periods.into_iter().collect();
+    let periods: Vec<(Date, Date)> = periods.into_iter().collect();
     let paired = periods
         .iter()
         .enumerate()
         .filter_map(|(index, &(period_end, report_filed))| {
             let next_end = periods.get(index + 1).map(|&(next_end, _)| next_end);
             let last = next_end.map_or(report_filed, |next_end| report_filed.min(next_end));
-            let reports_before_the_report =
-                |date: NaiveDate| date > period_end && date <= report_filed;
+            let reports_before_the_report = |date: Date| date > period_end && date <= report_filed;
             results
                 .iter()
                 .copied()
@@ -216,7 +209,7 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
 
 /// The acceptance time in a filing header (`…-index-headers.html`), New York time. The header
 /// carries it as `<ACCEPTANCE-DATETIME>YYYYMMDDHHMMSS`, raw or HTML-escaped.
-pub(crate) fn acceptance_time(header: &str) -> Result<NaiveDateTime, SecEdgarError> {
+pub(crate) fn acceptance_time(header: &str) -> Result<DateTime, SecEdgarError> {
     let digits = ["<ACCEPTANCE-DATETIME>", "&lt;ACCEPTANCE-DATETIME&gt;"]
         .iter()
         .filter_map(|tag| header.find(tag).map(|at| &header[at + tag.len()..]))
@@ -229,14 +222,14 @@ pub(crate) fn acceptance_time(header: &str) -> Result<NaiveDateTime, SecEdgarErr
         })
         .next()
         .ok_or_else(|| SecEdgarError::decode("filing header has no ACCEPTANCE-DATETIME"))?;
-    NaiveDateTime::parse_from_str(digits, "%Y%m%d%H%M%S")
+    DateTime::strptime("%Y%m%d%H%M%S", digits)
         .map_err(|e| SecEdgarError::decode(format!("ACCEPTANCE-DATETIME {digits:?}: {e}")))
 }
 
 /// Where a New York time of day falls against the regular session, 09:30 to 16:00. Early closes
 /// are not known here: a release after an early close but before 16:00 reads as during the
 /// session.
-pub(crate) fn timing(local: NaiveTime) -> ReleaseTiming {
+pub(crate) fn timing(local: Time) -> ReleaseTiming {
     if local < SESSION_OPEN {
         ReleaseTiming::BeforeOpen
     } else if local < SESSION_CLOSE {
@@ -251,8 +244,8 @@ pub(crate) fn timing(local: NaiveTime) -> ReleaseTiming {
 mod tests {
     use super::*;
 
-    fn date(text: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    fn date(text: &str) -> Date {
+        Date::strptime("%Y-%m-%d", text).unwrap()
     }
 
     fn filing(accession: &str, form: &str, filed: &str, report: &str, items: &str) -> Filing {
@@ -266,7 +259,7 @@ mod tests {
         }
     }
 
-    fn paired(filings: &[Filing]) -> Vec<(NaiveDate, &str)> {
+    fn paired(filings: &[Filing]) -> Vec<(Date, &str)> {
         match releases(filings) {
             Releases::Paired(pairs) => pairs
                 .into_iter()
@@ -577,11 +570,11 @@ mod tests {
         let escaped = "<pre>&lt;ACCEPTANCE-DATETIME&gt;20260414063242\n</pre>";
         assert_eq!(
             acceptance_time(raw).unwrap(),
-            NaiveDateTime::parse_from_str("2026-11-02 16:30:23", "%Y-%m-%d %H:%M:%S").unwrap()
+            jiff::civil::datetime(2026, 11, 2, 16, 30, 23, 0)
         );
         assert_eq!(
             acceptance_time(escaped).unwrap(),
-            NaiveDateTime::parse_from_str("2026-04-14 06:32:42", "%Y-%m-%d %H:%M:%S").unwrap()
+            jiff::civil::datetime(2026, 4, 14, 6, 32, 42, 0)
         );
         for bad in [
             "no tag here",
@@ -597,7 +590,7 @@ mod tests {
 
     #[test]
     fn the_session_bounds_split_the_day() {
-        let at = |h, m, s| NaiveTime::from_hms_opt(h, m, s).unwrap();
+        let at = |h, m, s| jiff::civil::time(h, m, s, 0);
         assert_eq!(timing(at(0, 0, 0)), ReleaseTiming::BeforeOpen);
         assert_eq!(timing(at(9, 29, 59)), ReleaseTiming::BeforeOpen);
         assert_eq!(timing(at(9, 30, 0)), ReleaseTiming::DuringSession);

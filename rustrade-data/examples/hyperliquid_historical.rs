@@ -7,7 +7,7 @@
 // Example binary: panics are acceptable for demonstration code.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::exchange::hyperliquid::{
     Network,
     historical::{HistoricalRequest, HyperliquidHistoricalData},
@@ -28,8 +28,8 @@ async fn main() {
     let request = HistoricalRequest {
         coin: "BTC".to_string(),
         interval: CandleInterval::Hour1,
-        start_time: Utc::now() - Duration::days(7),
-        end_time: Utc::now(),
+        start_time: Timestamp::now() - SignedDuration::from_hours(168),
+        end_time: Timestamp::now(),
     };
 
     info!("Fetching BTC hourly candles for last 7 days...");

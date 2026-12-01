@@ -13,6 +13,7 @@
 //! # Example
 //!
 //! ```ignore
+//! use jiff::{Timestamp, ToSpan, tz::Offset};
 //! use rustrade_data::exchange::massive::{MassiveRestClient, OptionContractQuery};
 //!
 //! let client = MassiveRestClient::from_env()?;
@@ -20,8 +21,8 @@
 //! // Discover AAPL options expiring in the next 30 days
 //! let query = OptionContractQuery::new()
 //!     .underlying_ticker("AAPL")
-//!     .expiration_date_gte(chrono::Utc::now().date_naive())
-//!     .expiration_date_lte(chrono::Utc::now().date_naive() + chrono::Duration::days(30))
+//!     .expiration_date_gte(Offset::UTC.to_datetime(Timestamp::now()).date())
+//!     .expiration_date_lte(Offset::UTC.to_datetime(Timestamp::now()).date() + 30.days())
 //!     .limit(100);
 //!
 //! let contracts = client.fetch_option_contracts(&query).await?;
@@ -32,7 +33,10 @@ use super::pagination::PaginationGuard;
 use super::reference::SortOrder;
 use super::rest::MassiveRestClient;
 use crate::subscription::greeks::OptionGreeks;
-use chrono::{NaiveDate, NaiveTime};
+use jiff::{
+    civil::{Date, Time},
+    tz::Offset,
+};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
@@ -53,12 +57,12 @@ use tracing::{debug, warn};
 ///
 /// ```ignore
 /// use rustrade_data::exchange::massive::OptionContractQuery;
-/// use chrono::NaiveDate;
+/// use jiff::civil::Date;
 ///
 /// let query = OptionContractQuery::new()
 ///     .underlying_ticker("AAPL")
 ///     .contract_type(OptionKind::Call)
-///     .expiration_date_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
+///     .expiration_date_gte(jiff::civil::date(2024, 1, 1))
 ///     .strike_price_gte(dec!(150))
 ///     .strike_price_lte(dec!(200))
 ///     .limit(500);
@@ -70,15 +74,15 @@ pub struct OptionContractQuery {
     /// Filter by contract type (call/put).
     pub contract_type: Option<OptionKind>,
     /// Filter by exact expiration date.
-    pub expiration_date: Option<NaiveDate>,
+    pub expiration_date: Option<Date>,
     /// Filter by expiration date >= value.
-    pub expiration_date_gte: Option<NaiveDate>,
+    pub expiration_date_gte: Option<Date>,
     /// Filter by expiration date > value.
-    pub expiration_date_gt: Option<NaiveDate>,
+    pub expiration_date_gt: Option<Date>,
     /// Filter by expiration date <= value.
-    pub expiration_date_lte: Option<NaiveDate>,
+    pub expiration_date_lte: Option<Date>,
     /// Filter by expiration date < value.
-    pub expiration_date_lt: Option<NaiveDate>,
+    pub expiration_date_lt: Option<Date>,
     /// Filter by exact strike price.
     pub strike_price: Option<Decimal>,
     /// Filter by strike price >= value.
@@ -92,7 +96,7 @@ pub struct OptionContractQuery {
     /// Include expired contracts (default: false).
     pub expired: Option<bool>,
     /// Point-in-time query date (default: today).
-    pub as_of: Option<NaiveDate>,
+    pub as_of: Option<Date>,
     /// Results per page (max 1000).
     pub limit: Option<u16>,
     /// Sort direction.
@@ -124,35 +128,35 @@ impl OptionContractQuery {
 
     /// Filter by exact expiration date.
     #[must_use]
-    pub fn expiration_date(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date(mut self, v: Date) -> Self {
         self.expiration_date = Some(v);
         self
     }
 
     /// Filter by expiration date >= value.
     #[must_use]
-    pub fn expiration_date_gte(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date_gte(mut self, v: Date) -> Self {
         self.expiration_date_gte = Some(v);
         self
     }
 
     /// Filter by expiration date > value.
     #[must_use]
-    pub fn expiration_date_gt(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date_gt(mut self, v: Date) -> Self {
         self.expiration_date_gt = Some(v);
         self
     }
 
     /// Filter by expiration date <= value.
     #[must_use]
-    pub fn expiration_date_lte(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date_lte(mut self, v: Date) -> Self {
         self.expiration_date_lte = Some(v);
         self
     }
 
     /// Filter by expiration date < value.
     #[must_use]
-    pub fn expiration_date_lt(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date_lt(mut self, v: Date) -> Self {
         self.expiration_date_lt = Some(v);
         self
     }
@@ -201,7 +205,7 @@ impl OptionContractQuery {
 
     /// Point-in-time query date (default: today).
     #[must_use]
-    pub fn as_of(mut self, v: NaiveDate) -> Self {
+    pub fn as_of(mut self, v: Date) -> Self {
         self.as_of = Some(v);
         self
     }
@@ -342,11 +346,11 @@ pub struct OptionSnapshotQuery {
     /// Filter by strike price <= value.
     pub strike_price_lte: Option<Decimal>,
     /// Filter by exact expiration date.
-    pub expiration_date: Option<NaiveDate>,
+    pub expiration_date: Option<Date>,
     /// Filter by expiration date >= value.
-    pub expiration_date_gte: Option<NaiveDate>,
+    pub expiration_date_gte: Option<Date>,
     /// Filter by expiration date <= value.
-    pub expiration_date_lte: Option<NaiveDate>,
+    pub expiration_date_lte: Option<Date>,
     /// Filter by contract type (call/put).
     pub contract_type: Option<OptionKind>,
     /// Results per page (max 250 for snapshots).
@@ -387,21 +391,21 @@ impl OptionSnapshotQuery {
 
     /// Filter by exact expiration date.
     #[must_use]
-    pub fn expiration_date(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date(mut self, v: Date) -> Self {
         self.expiration_date = Some(v);
         self
     }
 
     /// Filter by expiration date >= value.
     #[must_use]
-    pub fn expiration_date_gte(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date_gte(mut self, v: Date) -> Self {
         self.expiration_date_gte = Some(v);
         self
     }
 
     /// Filter by expiration date <= value.
     #[must_use]
-    pub fn expiration_date_lte(mut self, v: NaiveDate) -> Self {
+    pub fn expiration_date_lte(mut self, v: Date) -> Self {
         self.expiration_date_lte = Some(v);
         self
     }
@@ -528,7 +532,7 @@ pub struct MassiveOptionContract {
     /// Exercise style (American, European, Bermudan).
     pub exercise_style: OptionExercise,
     /// Expiration date.
-    pub expiration_date: NaiveDate,
+    pub expiration_date: Date,
     /// Strike price.
     pub strike_price: Decimal,
     /// Number of shares per contract (typically 100).
@@ -543,19 +547,23 @@ impl MassiveOptionContract {
     /// Convert to a library-standard [`MarketDataOptionContract`].
     ///
     /// Massive returns expiration as a date with no intraday time component;
-    /// this method anchors it to UTC midnight for the `DateTime<Utc>` field.
+    /// this method anchors it to UTC midnight for the `Timestamp` field. Returns `None` if that
+    /// instant is outside the range of a [`jiff::Timestamp`]: only for the expiration 9999-12-31 and those
+    /// before -9999-01-02.
     ///
     /// A `From` impl is not provided because both `MassiveOptionContract` and
     /// `MarketDataOptionContract` are foreign to each other's defining crate
     /// (orphan rule).
     #[must_use]
-    pub fn to_market_data_contract(&self) -> MarketDataOptionContract {
-        MarketDataOptionContract {
+    pub fn to_market_data_contract(&self) -> Option<MarketDataOptionContract> {
+        Some(MarketDataOptionContract {
             kind: self.contract_type,
             exercise: self.exercise_style,
-            expiry: self.expiration_date.and_time(NaiveTime::MIN).and_utc(),
+            expiry: Offset::UTC
+                .to_timestamp(self.expiration_date.to_datetime(Time::midnight()))
+                .ok()?,
             strike: self.strike_price,
-        }
+        })
     }
 }
 
@@ -1140,7 +1148,7 @@ mod tests {
         let query = OptionContractQuery::new()
             .underlying_ticker("AAPL")
             .contract_type(OptionKind::Call)
-            .expiration_date_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
+            .expiration_date_gte(jiff::civil::date(2024, 1, 1))
             .strike_price_gte(dec!(150))
             .strike_price_lte(dec!(200))
             .limit(500);
@@ -1157,16 +1165,16 @@ mod tests {
     #[test]
     fn test_option_contract_query_validation_ok() {
         let query = OptionContractQuery::new()
-            .expiration_date_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-            .expiration_date_lte(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+            .expiration_date_gte(jiff::civil::date(2024, 1, 1))
+            .expiration_date_lte(jiff::civil::date(2024, 12, 31));
         assert!(query.validate().is_ok());
     }
 
     #[test]
     fn test_option_contract_query_validation_conflict_expiration() {
         let query = OptionContractQuery::new()
-            .expiration_date(NaiveDate::from_ymd_opt(2024, 6, 21).unwrap())
-            .expiration_date_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
+            .expiration_date(jiff::civil::date(2024, 6, 21))
+            .expiration_date_gte(jiff::civil::date(2024, 1, 1));
         assert!(query.validate().is_err());
     }
 
@@ -1201,8 +1209,8 @@ mod tests {
     #[test]
     fn test_option_snapshot_query_validation_conflict_expiration() {
         let query = OptionSnapshotQuery::new()
-            .expiration_date(NaiveDate::from_ymd_opt(2024, 6, 21).unwrap())
-            .expiration_date_lte(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+            .expiration_date(jiff::civil::date(2024, 6, 21))
+            .expiration_date_lte(jiff::civil::date(2024, 12, 31));
         assert!(query.validate().is_err());
     }
 
@@ -1227,10 +1235,7 @@ mod tests {
         assert_eq!(contract.underlying_ticker, "AAPL");
         assert_eq!(contract.contract_type, OptionKind::Call);
         assert_eq!(contract.exercise_style, OptionExercise::American);
-        assert_eq!(
-            contract.expiration_date,
-            NaiveDate::from_ymd_opt(2025, 12, 19).unwrap()
-        );
+        assert_eq!(contract.expiration_date, jiff::civil::date(2025, 12, 19));
         assert_eq!(contract.strike_price, dec!(150));
         assert_eq!(contract.shares_per_contract, 100);
         assert_eq!(contract.primary_exchange, Some("XCBO".to_string()));
@@ -1269,7 +1274,7 @@ mod tests {
         )
         .unwrap();
         let massive = raw.into_massive_option_contract().unwrap();
-        let md = massive.to_market_data_contract();
+        let md = massive.to_market_data_contract().unwrap();
 
         assert_eq!(md.kind, OptionKind::Call);
         assert_eq!(md.exercise, OptionExercise::American);
@@ -1277,11 +1282,15 @@ mod tests {
         // Expiration is anchored at UTC midnight on the expiration date.
         assert_eq!(
             md.expiry,
-            NaiveDate::from_ymd_opt(2025, 12, 19)
+            Offset::UTC
+                .to_timestamp(jiff::civil::date(2025, 12, 19).to_datetime(Time::midnight()))
                 .unwrap()
-                .and_time(NaiveTime::MIN)
-                .and_utc()
         );
+
+        // The last date's midnight UTC is past the last instant a `Timestamp` holds.
+        let mut last = massive;
+        last.expiration_date = jiff::civil::date(9999, 12, 31);
+        assert_eq!(last.to_market_data_contract(), None);
     }
 
     #[test]

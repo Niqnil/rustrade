@@ -9,8 +9,8 @@ use super::{
     time,
 };
 use crate::subscription::book::OrderBookL1;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::Stream;
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 
@@ -38,7 +38,7 @@ impl Listing {
 #[non_exhaustive]
 pub struct OptionQuote {
     pub contract: OptionContract,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub nbbo: Nbbo,
 }
 
@@ -64,7 +64,7 @@ pub struct OptionBar {
 #[non_exhaustive]
 pub struct OptionOpenInterest {
     pub contract: OptionContract,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub open_interest: u64,
 }
 
@@ -81,7 +81,7 @@ pub struct OptionEndOfDay {
 #[non_exhaustive]
 pub struct OptionOhlcSnapshot {
     pub contract: OptionContract,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub open: Decimal,
     pub high: Decimal,
     pub low: Decimal,
@@ -140,7 +140,7 @@ impl ThetaDataClient {
     pub fn option_expirations(
         &self,
         root: &str,
-    ) -> impl Stream<Item = Result<NaiveDate, ThetaDataError>> + Send + use<> {
+    ) -> impl Stream<Item = Result<Date, ThetaDataError>> + Send + use<> {
         self.rows(
             "option/list/expirations".into(),
             vec![("symbol", root.to_owned())],
@@ -152,7 +152,7 @@ impl ThetaDataClient {
     pub fn option_strikes(
         &self,
         root: &str,
-        expiration: NaiveDate,
+        expiration: Date,
     ) -> impl Stream<Item = Result<Decimal, ThetaDataError>> + Send + use<> {
         self.rows(
             "option/list/strikes".into(),
@@ -170,7 +170,7 @@ impl ThetaDataClient {
         &self,
         listing: Listing,
         selection: &OptionSelection,
-    ) -> impl Stream<Item = Result<NaiveDate, ThetaDataError>> + Send + use<> {
+    ) -> impl Stream<Item = Result<Date, ThetaDataError>> + Send + use<> {
         let checked = match selection.expiration {
             Expiration::On(_) => Ok(selection
                 .params()
@@ -196,7 +196,7 @@ impl ThetaDataClient {
     pub fn option_contracts(
         &self,
         listing: Listing,
-        date: NaiveDate,
+        date: Date,
         roots: &[&str],
     ) -> impl Stream<Item = Result<OptionContract, ThetaDataError>> + Send + use<> {
         let mut params = vec![("date", time::format_date(date))];
@@ -219,8 +219,8 @@ impl ThetaDataClient {
     pub fn option_quote_history(
         &self,
         selection: &OptionSelection,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<OptionQuote, ThetaDataError>> + Send + use<> {
@@ -246,8 +246,8 @@ impl ThetaDataClient {
     pub fn option_ohlc_history(
         &self,
         selection: &OptionSelection,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<OptionBar, ThetaDataError>> + Send + use<> {
@@ -267,7 +267,7 @@ impl ThetaDataClient {
         let client = self.clone();
         async_stream::try_stream! {
             checked?;
-            let length = interval.duration().unwrap_or(TimeDelta::zero());
+            let length = interval.duration().unwrap_or(SignedDuration::ZERO);
             let decode = move |row: &Row<'_>| {
                 Ok(OptionBar { contract: row.contract()?, bar: row.bar(length)? })
             };
@@ -293,8 +293,8 @@ impl ThetaDataClient {
     pub fn option_open_interest_history(
         &self,
         selection: &OptionSelection,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
     ) -> impl Stream<Item = Result<OptionOpenInterest, ThetaDataError>> + Send + use<> {
         let days = match selection.expiration {
             Expiration::All => 1,
@@ -314,8 +314,8 @@ impl ThetaDataClient {
     pub fn option_end_of_day_history(
         &self,
         selection: &OptionSelection,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
     ) -> impl Stream<Item = Result<OptionEndOfDay, ThetaDataError>> + Send + use<> {
         self.ranged_rows(
             "option/history/eod".into(),

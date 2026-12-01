@@ -55,18 +55,16 @@ massive = ["dep:urlencoding", "serde_json/raw_value"]
 # ⚠️ The data this integration retrieves is NOT redistributable, whatever this crate's own licence
 # says. See `exchange::thetadata` and https://www.thetadata.net/terms-and-conditions
 #
-# `chrono-tz` converts ThetaData's New York wall-clock times to UTC (already in the workspace tree
-# via `rustrade-execution`). `serde_json/raw_value` reads each price's decimal text exactly, and
+# `serde_json/raw_value` reads each price's decimal text exactly, and
 # `reqwest/stream` decodes a response line by line instead of buffering it.
-thetadata = ["dep:chrono-tz", "serde_json/raw_value", "reqwest/stream"]
+thetadata = ["serde_json/raw_value", "reqwest/stream"]
 # SEC EDGAR: past earnings releases from 8-K filings. No account or key; SEC requires a declared
-# User-Agent. `chrono-tz` converts EDGAR's New York acceptance times to UTC (already in the
-# workspace tree via `rustrade-execution`).
-sec-edgar = ["dep:chrono-tz"]
+# User-Agent.
+sec-edgar = []
 # Alpha Vantage: earnings calendar and earnings history (free key; non-commercial terms).
-# `chrono-tz` places its session-bound times in New York; `csv` reads the calendar, which Alpha
-# Vantage serves only as CSV (already in the workspace tree via `databento`'s `dbn`).
-alpha-vantage = ["dep:chrono-tz", "dep:csv"]
+# `csv` reads the calendar, which Alpha Vantage serves only as CSV (already in the workspace tree
+# via `databento`'s `dbn`).
+alpha-vantage = ["dep:csv"]
 
 [dev-dependencies]
 rustrade-instrument = { workspace = true, features = ["test-utils"] }
@@ -156,7 +154,7 @@ rust_decimal = { workspace = true, features = ["serde-with-str", "serde-with-flo
 smol_str = { workspace = true, features = ["serde"] }
 
 # Misc
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true }
 derive_more = { workspace = true }
 itertools = { workspace = true }
 vecmap-rs = { workspace = true }
@@ -174,13 +172,13 @@ hyperliquid_rust_sdk = { version = "0.6", optional = true }
 
 # Databento (optional, behind "databento" feature)
 # Note: databento re-exports dbn, so we don't need a separate dbn dependency.
-# Its `chrono` feature is left off: its conversion panics outside 1677-2262, so the
-# candle path converts its range to `time::OffsetDateTime` itself (`exchange::offset_date_time`).
+# Its optional calendar-time conversion feature is left off: that conversion panics outside
+# 1677-2262, so the candle path converts its range to `time::OffsetDateTime` itself
+# (`exchange::offset_date_time`).
 databento = { version = "0.65", optional = true }
 
 # Massive (optional, behind "massive" feature)
 urlencoding = { version = "2.1", optional = true }
-chrono-tz = { workspace = true, optional = true }
 
 [[bench]]
 name = "decode"

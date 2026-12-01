@@ -47,8 +47,8 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_data::{
@@ -600,7 +600,7 @@ async fn a_live_tick_sent_before_the_confirmation_reaches_the_stream() {
     let mut opened = stream(&subscriber(&harness.url), &[subscription("btc")]).await;
     assert_eq!(
         next_event(&mut opened).await.time_exchange,
-        INSTANT.parse::<DateTime<Utc>>().unwrap(),
+        INSTANT.parse::<Timestamp>().unwrap(),
     );
 
     drop(opened);
@@ -1079,8 +1079,8 @@ where
     assert!(next.is_none(), "expected the stream to end, got {next:?}");
 }
 
-fn at(spelling: &str) -> DateTime<Utc> {
-    spelling.parse::<DateTime<Utc>>().unwrap()
+fn at(spelling: &str) -> Timestamp {
+    spelling.parse::<Timestamp>().unwrap()
 }
 
 /// The failure the whole connection design exists for: the provider allows a key one connection per

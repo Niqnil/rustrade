@@ -6,8 +6,8 @@ use crate::{
     exchange::subscription::ExchangeSub,
     subscription::book::OrderBookEvent,
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{error::SocketError, subscription::SubscriptionId};
 use serde::{Deserialize, Serialize};
@@ -58,10 +58,18 @@ pub struct BinanceOrderBookL2Meta<InstrumentKey, Sequencer> {
 pub struct BinanceOrderBookL2Snapshot {
     #[serde(rename = "lastUpdateId")]
     pub last_update_id: u64,
-    #[serde(default, rename = "E", with = "chrono::serde::ts_milliseconds_option")]
-    pub time_exchange: Option<DateTime<Utc>>,
-    #[serde(default, rename = "T", with = "chrono::serde::ts_milliseconds_option")]
-    pub time_engine: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        rename = "E",
+        with = "jiff::fmt::serde::timestamp::millisecond::optional"
+    )]
+    pub time_exchange: Option<Timestamp>,
+    #[serde(
+        default,
+        rename = "T",
+        with = "jiff::fmt::serde::timestamp::millisecond::optional"
+    )]
+    pub time_engine: Option<Timestamp>,
     pub bids: Vec<BinanceLevel>,
     pub asks: Vec<BinanceLevel>,
 }
@@ -104,7 +112,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceOrderBookL2Snapshot)
         // below falls back to `time_received` (its non-`Option` contract always
         // yields a value), whereas the book's `OrderBookTimes.time_exchange` keeps
         // the raw `snapshot.time_exchange` (`None` = "the venue gave nothing").
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
         Self {
             time_exchange: snapshot.time_exchange.unwrap_or(time_received),
             time_received,
@@ -211,10 +219,8 @@ mod tests {
                     "#,
                     expected: BinanceOrderBookL2Snapshot {
                         last_update_id: 1027024,
-                        time_exchange: Some(
-                            DateTime::from_timestamp_millis(1589436922972).unwrap(),
-                        ),
-                        time_engine: Some(DateTime::from_timestamp_millis(1589436922959).unwrap()),
+                        time_exchange: Some(Timestamp::from_millisecond(1589436922972).unwrap()),
+                        time_engine: Some(Timestamp::from_millisecond(1589436922959).unwrap()),
                         bids: vec![BinanceLevel {
                             price: dec!(4.0),
                             amount: dec!(431.0),
@@ -243,8 +249,8 @@ mod tests {
         use rust_decimal_macros::dec;
 
         fn snapshot(
-            time_exchange: Option<DateTime<Utc>>,
-            time_engine: Option<DateTime<Utc>>,
+            time_exchange: Option<Timestamp>,
+            time_engine: Option<Timestamp>,
         ) -> BinanceOrderBookL2Snapshot {
             BinanceOrderBookL2Snapshot {
                 last_update_id: 1,
@@ -262,8 +268,8 @@ mod tests {
         fn futures_seed_carries_distinct_times_not_transposed() {
             // Futures REST seed carries both "E" and "T": the second site (with the
             // futures diff) where both are `Some` and differ — guards field ordering.
-            let e = DateTime::from_timestamp_millis(1589436922972).unwrap(); // "E"
-            let t = DateTime::from_timestamp_millis(1589436922959).unwrap(); // "T"
+            let e = Timestamp::from_millisecond(1589436922972).unwrap(); // "E"
+            let t = Timestamp::from_millisecond(1589436922959).unwrap(); // "T"
             assert_ne!(e, t);
 
             let event: MarketEvent<&str, OrderBookEvent> = (

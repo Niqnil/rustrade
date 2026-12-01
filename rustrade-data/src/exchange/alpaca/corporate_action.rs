@@ -102,11 +102,11 @@ fn map_split(split: AlpacaStockSplit) -> Option<CorporateAction<SmolStr>> {
 #[allow(clippy::unwrap_used)] // Tests should panic on unexpected values
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
     use rust_decimal::Decimal;
     use rustrade_instrument::corporate_action::SplitRatio;
 
-    fn split(symbol: &str, new_rate: i64, old_rate: i64, ex_date: NaiveDate) -> AlpacaStockSplit {
+    fn split(symbol: &str, new_rate: i64, old_rate: i64, ex_date: Date) -> AlpacaStockSplit {
         AlpacaStockSplit {
             symbol: symbol.to_string(),
             ex_date,
@@ -119,8 +119,8 @@ mod tests {
     fn build_query_joins_symbols_and_dates() {
         let filter = CorporateActionFilter::new(
             vec![SmolStr::new("NVDA"), SmolStr::new("AAPL")],
-            NaiveDate::from_ymd_opt(2024, 1, 1),
-            NaiveDate::from_ymd_opt(2024, 12, 31),
+            Some(jiff::civil::date(2024, 1, 1)),
+            Some(jiff::civil::date(2024, 12, 31)),
         );
 
         let query = build_query(&filter);
@@ -143,13 +143,7 @@ mod tests {
 
     #[test]
     fn map_split_forward_ratio() {
-        let action = map_split(split(
-            "NVDA",
-            10,
-            1,
-            NaiveDate::from_ymd_opt(2024, 6, 10).unwrap(),
-        ))
-        .unwrap();
+        let action = map_split(split("NVDA", 10, 1, jiff::civil::date(2024, 6, 10))).unwrap();
         assert_eq!(action.instrument, SmolStr::new("NVDA"));
         assert_eq!(
             action.kind,
@@ -162,13 +156,7 @@ mod tests {
     #[test]
     fn map_split_reverse_ratio() {
         // 1-for-25 reverse → ratio 0.04.
-        let action = map_split(split(
-            "ATRA",
-            1,
-            25,
-            NaiveDate::from_ymd_opt(2024, 6, 20).unwrap(),
-        ))
-        .unwrap();
+        let action = map_split(split("ATRA", 1, 25, jiff::civil::date(2024, 6, 20))).unwrap();
         assert_eq!(
             action.kind,
             CorporateActionKind::StockSplit {
@@ -182,7 +170,7 @@ mod tests {
         // Pins the provenance: `effective_date` is the raw split's `ex_date`. Paired with the
         // `reference::ex_date_provenance_ignores_payable_date` deser test (which proves the parsed
         // `ex_date` is the JSON `ex_date`, not `payable_date`), this covers the full chain.
-        let ex_date = NaiveDate::from_ymd_opt(2024, 6, 12).unwrap();
+        let ex_date = jiff::civil::date(2024, 6, 12);
         let action = map_split(split("APH", 2, 1, ex_date)).unwrap();
         assert_eq!(action.effective_date, Some(ex_date));
     }
@@ -190,14 +178,6 @@ mod tests {
     #[test]
     fn map_split_drops_degenerate_ratio() {
         // old_rate == 0 → division by zero → skipped.
-        assert!(
-            map_split(split(
-                "BAD",
-                1,
-                0,
-                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap()
-            ))
-            .is_none()
-        );
+        assert!(map_split(split("BAD", 1, 0, jiff::civil::date(2024, 1, 1))).is_none());
     }
 }

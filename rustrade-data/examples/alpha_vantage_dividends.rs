@@ -27,8 +27,8 @@
 //!   Vantage gives no declaration date, so those dividends are known only from their ex-date.
 //! - **Splits have no declaration date**: they are known only once they take effect.
 
-use chrono::{Days, Utc};
 use futures::StreamExt;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::{dividends::DividendStore, exchange::alpha_vantage::AlphaVantageClient};
 use rustrade_integration::corporate_action::{CorporateActionFilter, StockSplitSource};
 
@@ -47,10 +47,10 @@ async fn main() {
         );
     }
 
-    let mut store = DividendStore::new("America/New_York".parse().unwrap());
+    let mut store = DividendStore::new(rustrade_instrument::zone::new_york());
     store.extend(dividends);
-    let now = Utc::now();
-    let a_year_ago = now - Days::new(365);
+    let now = Timestamp::now();
+    let a_year_ago = now - SignedDuration::from_hours(24 * 365);
     for (label, as_of) in [("now", now), ("a year ago", a_year_ago)] {
         let next = store.next(&symbol, as_of);
         let previous = store.previous(&symbol, as_of);

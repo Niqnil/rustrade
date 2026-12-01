@@ -8,8 +8,9 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 use futures_util::{Stream, StreamExt};
+use jiff::civil::Date;
+use jiff::tz::Offset;
 use rust_decimal_macros::dec;
 use rustrade_data::{
     books::Level,
@@ -26,8 +27,8 @@ use wiremock::{
     matchers::{method, path, query_param, query_param_is_missing},
 };
 
-fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+fn date(y: i16, m: i8, d: i8) -> Date {
+    jiff::civil::date(y, m, d)
 }
 
 fn ndjson(lines: &[&str]) -> ResponseTemplate {
@@ -94,8 +95,8 @@ async fn option_quote_history_sends_the_contract_and_decodes_rows() {
         .await;
 
     let window = TimeWindow {
-        start: NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
-        end: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        start: jiff::civil::time(9, 30, 0, 0),
+        end: jiff::civil::time(10, 0, 0, 0),
     };
     let quotes = collect(client(&server).await.option_quote_history(
         &OptionSelection::contract(&xyz_call()),
@@ -111,9 +112,9 @@ async fn option_quote_history_sends_the_contract_and_decodes_rows() {
     // 09:31 New York on 2024-03-01 is EST, UTC-5.
     assert_eq!(
         quotes[0].time,
-        Utc.with_ymd_and_hms(2024, 3, 1, 14, 31, 0).unwrap()
+        "2024-03-01T14:31:00Z".parse::<jiff::Timestamp>().unwrap()
     );
-    assert_eq!(quotes[1].time.timestamp_subsec_millis(), 500);
+    assert_eq!(quotes[1].time.subsec_nanosecond() / 1_000_000, 500);
     assert_eq!(quotes[0].nbbo.bid, dec!(1.10));
     assert_eq!(quotes[0].nbbo.ask_size, 7);
     let book = OrderBookL1::from(&quotes[0]);
@@ -152,7 +153,10 @@ async fn a_long_range_is_split_and_streamed_in_order() {
     ))
     .await;
 
-    let days: Vec<_> = quotes.iter().map(|q| q.time.date_naive()).collect();
+    let days: Vec<_> = quotes
+        .iter()
+        .map(|q| Offset::UTC.to_datetime(q.time).date())
+        .collect();
     assert_eq!(
         days,
         vec![date(2024, 1, 2), date(2024, 1, 29), date(2024, 2, 26)]
@@ -437,11 +441,11 @@ async fn option_bars_carry_their_close_time_and_vwap() {
     // 09:30 New York in July is EDT, UTC-4.
     assert_eq!(
         bar.open_time,
-        Utc.with_ymd_and_hms(2024, 7, 1, 13, 30, 0).unwrap()
+        "2024-07-01T13:30:00Z".parse::<jiff::Timestamp>().unwrap()
     );
     assert_eq!(
         bar.candle.close_time,
-        Utc.with_ymd_and_hms(2024, 7, 1, 13, 35, 0).unwrap()
+        "2024-07-01T13:35:00Z".parse::<jiff::Timestamp>().unwrap()
     );
     assert_eq!(
         (
@@ -519,7 +523,7 @@ async fn option_daily_history_decodes_open_interest_and_end_of_day() {
     assert_eq!(open_interest[0].open_interest, 1234);
     assert_eq!(
         open_interest[0].time,
-        Utc.with_ymd_and_hms(2024, 3, 4, 11, 30, 2).unwrap()
+        "2024-03-04T11:30:02Z".parse::<jiff::Timestamp>().unwrap()
     );
 
     let end_of_day =
@@ -534,7 +538,7 @@ async fn option_daily_history_decodes_open_interest_and_end_of_day() {
     assert_eq!(eod.closing_nbbo.bid_size, 12);
     assert_eq!(
         eod.last_trade,
-        Utc.with_ymd_and_hms(2024, 3, 4, 20, 59, 58).unwrap()
+        "2024-03-04T20:59:58Z".parse::<jiff::Timestamp>().unwrap()
     );
 }
 
@@ -784,7 +788,7 @@ async fn stock_and_index_endpoints_decode_their_rows() {
     let bars = collect(client.stock_ohlc_history("XYZ", day, day, Interval::H1, None)).await;
     assert_eq!(
         bars[0].candle.close_time,
-        Utc.with_ymd_and_hms(2024, 3, 4, 16, 0, 0).unwrap()
+        "2024-03-04T16:00:00Z".parse::<jiff::Timestamp>().unwrap()
     );
     assert_eq!(bars[0].vwap, Some(dec!(10.2)));
     let bars = collect(client.index_ohlc_history("IDX", day, day, Interval::H1, None)).await;
@@ -844,7 +848,7 @@ async fn the_calendar_decodes_days_and_holidays() {
 
     let today = client.market_day_today().await.unwrap().unwrap();
     assert_eq!(today.kind, MarketDayKind::Open);
-    assert_eq!(today.close, NaiveTime::from_hms_opt(16, 0, 0));
+    assert_eq!(today.close, Some(jiff::civil::time(16, 0, 0, 0)));
     let christmas = client
         .market_day(date(2024, 12, 25))
         .await
@@ -858,7 +862,7 @@ async fn the_calendar_decodes_days_and_holidays() {
     assert_eq!(holidays.len(), 2);
     assert_eq!(holidays[0].date, date(2024, 7, 3));
     assert_eq!(holidays[0].day.kind, MarketDayKind::EarlyClose);
-    assert_eq!(holidays[0].day.close, NaiveTime::from_hms_opt(13, 0, 0));
+    assert_eq!(holidays[0].day.close, Some(jiff::civil::time(13, 0, 0, 0)));
 
     server.reset().await;
     Mock::given(path("/v3/calendar/on_date"))

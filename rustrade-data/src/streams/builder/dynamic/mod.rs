@@ -918,7 +918,7 @@ impl<InstrumentKey> Default for Rxs<InstrumentKey> {
 mod tests {
     use super::*;
     use crate::subscription::{candle::CandleInterval, exchange_supports_instrument_kind_sub_kind};
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rustrade_instrument::instrument::{
         kind::option::{OptionExercise, OptionKind},
@@ -1091,7 +1091,7 @@ mod tests {
 
     /// One [`MarketDataInstrumentKind`] per variant.
     fn instrument_kinds() -> [MarketDataInstrumentKind; 5] {
-        let expiry = Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
+        let expiry = "2030-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let every = [
             MarketDataInstrumentKind::Spot,
             MarketDataInstrumentKind::Perpetual,
@@ -1207,7 +1207,7 @@ mod tests {
         MarketDataInstrumentKind::Option(MarketDataOptionContract {
             kind: OptionKind::Call,
             exercise: OptionExercise::American,
-            expiry: Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap(),
+            expiry: "2030-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
             strike: Decimal::ONE_HUNDRED,
         })
     }
@@ -1239,8 +1239,8 @@ mod tests {
         };
         fn event<Kind>(kind: Kind) -> MarketStreamResult<u8, Kind> {
             Event::Item(Ok(MarketEvent {
-                time_exchange: Utc.timestamp_opt(0, 0).unwrap(),
-                time_received: Utc.timestamp_opt(0, 0).unwrap(),
+                time_exchange: Timestamp::new(0, 0).unwrap(),
+                time_received: Timestamp::new(0, 0).unwrap(),
                 exchange: ExchangeId::AlpacaIex,
                 instrument: 1_u8,
                 kind,

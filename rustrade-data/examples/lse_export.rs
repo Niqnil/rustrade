@@ -24,7 +24,8 @@
 //! cargo run --example lse_export --features lse-parquet
 //! ```
 
-use chrono::{Datelike, Duration, NaiveTime, Utc, Weekday};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil::Weekday};
 use rustrade_data::event::DataKind;
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::export::{LseExistingFile, LseExportData, LseExportRequest};
@@ -39,13 +40,13 @@ async fn main() {
     let client = LseClient::from_env().expect("set LSE_API_KEY");
 
     // An hour of the last weekday's US regular session, two days back so it is fully loaded.
-    let mut day = Utc::now().date_naive() - Duration::days(2);
-    while matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
-        day -= Duration::days(1);
+    let mut day = Offset::UTC.to_datetime(Timestamp::now()).date() - SignedDuration::from_hours(48);
+    while matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday) {
+        day -= SignedDuration::from_hours(24);
     }
-    let from = day
-        .and_time(NaiveTime::from_hms_opt(15, 0, 0).unwrap())
-        .and_utc();
+    let from = Offset::UTC
+        .to_timestamp(day.to_datetime(jiff::civil::time(15, 0, 0, 0)))
+        .unwrap();
     let data = LseExportData::Candles(CandleInterval::Min1);
     let request = LseExportRequest::new(
         LseMarketCode::UsStocks,
@@ -53,7 +54,7 @@ async fn main() {
         data,
         LseWindow::Times {
             from,
-            to: from + Duration::hours(1),
+            to: from + SignedDuration::from_hours(1),
         },
     );
 

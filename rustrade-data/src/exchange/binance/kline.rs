@@ -34,7 +34,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::candle::{Candle, CandleInterval, close_time_from_open},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::subscription::SubscriptionId;
@@ -65,7 +65,7 @@ pub struct BinanceKlineData {
         alias = "t",
         deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
-    pub open_time: DateTime<Utc>,
+    pub open_time: Timestamp,
     #[serde(alias = "i")]
     pub interval: CandleInterval,
     #[serde(
@@ -107,7 +107,7 @@ impl BinanceKlineData {
     ///
     /// - In-progress klines (`x == false`) yield an empty [`MarketIter`] (no event).
     /// - A closed kline whose computed `close_time` overflows the representable
-    ///   [`DateTime<Utc>`] range yields an observable [`DataError`] rather than a silent
+    ///   [`Timestamp`] range yields an observable [`DataError`] rather than a silent
     ///   drop or a plausible-but-wrong timestamp (unreachable for real intervals, but the
     ///   boundary contract forbids a silent fallback).
     fn into_market_iter<InstrumentKey>(
@@ -122,7 +122,7 @@ impl BinanceKlineData {
         match close_time_from_open(self.open_time, self.interval.to_step()) {
             Some(close_time) => MarketIter(vec![Ok(MarketEvent {
                 time_exchange: close_time,
-                time_received: Utc::now(),
+                time_received: Timestamp::now(),
                 exchange: exchange_id,
                 instrument,
                 kind: Candle {
@@ -137,7 +137,7 @@ impl BinanceKlineData {
                 },
             })]),
             None => MarketIter(vec![Err(DataError::Socket(format!(
-                "Binance candle close_time overflow: open_time {} + interval {} exceeds the representable DateTime<Utc> range",
+                "Binance candle close_time overflow: open_time {} + interval {} exceeds the representable Timestamp range",
                 self.open_time, self.interval
             )))]),
         }
@@ -305,7 +305,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceContinuousKline)>
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use rust_decimal_macros::dec;
 
     /// Spot `@kline_1m` frame for a closed candle.
@@ -401,7 +401,7 @@ mod tests {
         let event = events.into_iter().next().unwrap().unwrap();
         // close_time = open (1638747660000ms) + 1m = 1638747720000ms — NOT the wire `T`
         // (1638747719999ms, the `period-end − 1ms` convention).
-        let expected = Utc.timestamp_millis_opt(1638747720000).unwrap();
+        let expected = Timestamp::from_millisecond(1638747720000).unwrap();
         assert_eq!(event.kind.close_time, expected);
         assert_eq!(event.time_exchange, expected);
         assert_eq!(event.kind.trade_count, Some(100));
@@ -431,7 +431,7 @@ mod tests {
         let event = events.into_iter().next().unwrap().unwrap();
         // close_time = open (1607443020000ms) + 1m = 1607443080000ms — the exclusive boundary,
         // NOT the wire `T` (1607443079999ms).
-        let expected = Utc.timestamp_millis_opt(1607443080000).unwrap();
+        let expected = Timestamp::from_millisecond(1607443080000).unwrap();
         assert_eq!(event.kind.close_time, expected);
         assert_eq!(event.time_exchange, expected);
         assert_eq!(event.kind.open, dec!(18787.00));

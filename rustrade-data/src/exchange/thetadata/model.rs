@@ -8,7 +8,11 @@ use crate::{
         candle::{Candle, CandleInterval, close_time_from_open},
     },
 };
-use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, Time},
+    tz::Offset,
+};
 use rust_decimal::Decimal;
 use rustrade_instrument::instrument::{
     kind::option::{OptionExercise, OptionKind},
@@ -66,7 +70,7 @@ impl Interval {
     }
 
     /// The interval's length, or `None` for `Tick`.
-    pub fn duration(self) -> Option<TimeDelta> {
+    pub fn duration(self) -> Option<SignedDuration> {
         let ms = match self {
             Self::Tick => return None,
             Self::Ms10 => 10,
@@ -84,14 +88,14 @@ impl Interval {
             Self::M30 => 1_800_000,
             Self::H1 => 3_600_000,
         };
-        Some(TimeDelta::milliseconds(ms))
+        Some(SignedDuration::from_millis(ms))
     }
 
     /// Whether ThetaData serves this interval only one day per request: `Tick` and every interval
     /// below one minute.
     pub(crate) fn is_single_day(self) -> bool {
         self.duration()
-            .is_none_or(|duration| duration < TimeDelta::minutes(1))
+            .is_none_or(|duration| duration < SignedDuration::from_mins(1))
     }
 }
 
@@ -102,7 +106,7 @@ pub enum Expiration {
     /// Every expiration (`*`).
     All,
     /// One expiration date.
-    On(NaiveDate),
+    On(Date),
 }
 
 impl Expiration {
@@ -229,7 +233,7 @@ impl OptionSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OptionContract {
     pub root: SmolStr,
-    pub expiration: NaiveDate,
+    pub expiration: Date,
     pub strike: Decimal,
     pub kind: OptionKind,
 }
@@ -242,13 +246,21 @@ impl OptionContract {
     ///
     /// The expiry is midnight UTC of the expiration date, the convention the crate's other option
     /// connectors follow, so the instant's UTC date is the expiration date.
-    pub fn to_market_data_contract(&self, exercise: OptionExercise) -> MarketDataOptionContract {
-        MarketDataOptionContract {
+    ///
+    /// Returns `None` if that instant is outside [`Timestamp`]'s range: only for the expiration
+    /// 9999-12-31 and those before -9999-01-02.
+    pub fn to_market_data_contract(
+        &self,
+        exercise: OptionExercise,
+    ) -> Option<MarketDataOptionContract> {
+        Some(MarketDataOptionContract {
             kind: self.kind,
             exercise,
-            expiry: self.expiration.and_time(NaiveTime::MIN).and_utc(),
+            expiry: Offset::UTC
+                .to_timestamp(self.expiration.to_datetime(Time::midnight()))
+                .ok()?,
             strike: self.strike,
-        }
+        })
     }
 }
 
@@ -277,7 +289,7 @@ impl Nbbo {
     /// A zero price maps to an absent level: a zero-priced level would assert someone trades at
     /// zero, and a mid-price averaged against it is wrong in a way nothing downstream can detect.
     /// A zero size at a real price is kept: the price is still a quote.
-    pub fn top_of_book(&self, time: DateTime<Utc>) -> OrderBookL1 {
+    pub fn top_of_book(&self, time: Timestamp) -> OrderBookL1 {
         let side = |price: Decimal, size: u64| {
             (!price.is_zero()).then(|| Level::new(price, Decimal::from(size)))
         };
@@ -293,7 +305,7 @@ impl Nbbo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Quote {
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub nbbo: Nbbo,
 }
 
@@ -308,7 +320,7 @@ impl From<&Quote> for OrderBookL1 {
 #[non_exhaustive]
 pub struct SymbolQuote {
     pub symbol: SmolStr,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub nbbo: Nbbo,
 }
 
@@ -335,11 +347,11 @@ impl From<&SymbolQuote> for OrderBookL1 {
 #[non_exhaustive]
 pub struct EndOfDay {
     /// The trading day reported: the New York date of `created`.
-    pub date: NaiveDate,
+    pub date: Date,
     /// When ThetaData generated the report.
-    pub created: DateTime<Utc>,
+    pub created: Timestamp,
     /// The time of the day's last trade.
-    pub last_trade: DateTime<Utc>,
+    pub last_trade: Timestamp,
     /// The day's OHLC, volume and trade count, closing at 00:00 UTC after `date`. On a day without
     /// a trade the prices are zero: skip such candles before feeding them to an engine, which
     /// would otherwise price the instrument at zero.
@@ -353,7 +365,7 @@ pub struct EndOfDay {
 #[non_exhaustive]
 pub struct OhlcSnapshot {
     pub symbol: SmolStr,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub open: Decimal,
     pub high: Decimal,
     pub low: Decimal,
@@ -371,7 +383,7 @@ pub struct OhlcSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Bar {
-    pub open_time: DateTime<Utc>,
+    pub open_time: Timestamp,
     pub candle: Candle,
     /// The volume-weighted average price ThetaData reports with the bar.
     pub vwap: Option<Decimal>,
@@ -493,15 +505,15 @@ impl<'a> Row<'a> {
             .map_err(|e| self.error(format_args!("field `{name}` = {text}: {e}")))
     }
 
-    pub(crate) fn timestamp(&self, name: &str) -> Result<DateTime<Utc>, ThetaDataError> {
+    pub(crate) fn timestamp(&self, name: &str) -> Result<Timestamp, ThetaDataError> {
         time::parse_timestamp(&self.str(name)?).map_err(|e| self.error(e))
     }
 
-    pub(crate) fn date(&self, name: &str) -> Result<NaiveDate, ThetaDataError> {
+    pub(crate) fn date(&self, name: &str) -> Result<Date, ThetaDataError> {
         time::parse_date(&self.str(name)?).map_err(|e| self.error(e))
     }
 
-    pub(crate) fn time_of_day_opt(&self, name: &str) -> Result<Option<NaiveTime>, ThetaDataError> {
+    pub(crate) fn time_of_day_opt(&self, name: &str) -> Result<Option<Time>, ThetaDataError> {
         let Some(raw) = self.raw_opt(name) else {
             return Ok(None);
         };
@@ -552,9 +564,12 @@ impl<'a> Row<'a> {
     pub(crate) fn end_of_day(&self) -> Result<EndOfDay, ThetaDataError> {
         let created = self.timestamp("created")?;
         let date = time::new_york_date(created);
-        let open_time = date.and_time(NaiveTime::MIN).and_utc();
+        let out_of_range = || self.error("end-of-day candle close time out of range");
+        let open_time = Offset::UTC
+            .to_timestamp(date.to_datetime(Time::midnight()))
+            .map_err(|_| out_of_range())?;
         let close_time = close_time_from_open(open_time, CandleInterval::Day1.to_step())
-            .ok_or_else(|| self.error("end-of-day candle close time out of range"))?;
+            .ok_or_else(out_of_range)?;
         Ok(EndOfDay {
             date,
             created,
@@ -572,11 +587,11 @@ impl<'a> Row<'a> {
         })
     }
 
-    pub(crate) fn bar(&self, interval: TimeDelta) -> Result<Bar, ThetaDataError> {
+    pub(crate) fn bar(&self, interval: SignedDuration) -> Result<Bar, ThetaDataError> {
         let open_time = self.timestamp("timestamp")?;
         let close_time = open_time
-            .checked_add_signed(interval)
-            .ok_or_else(|| self.error("bar close time out of range"))?;
+            .checked_add(interval)
+            .map_err(|_| self.error("bar close time out of range"))?;
         Ok(Bar {
             open_time,
             candle: Candle {
@@ -674,7 +689,7 @@ mod tests {
     fn a_stock_quote_row_decodes() {
         let line = format!(r#"{{{NBBO},"timestamp":"2024-01-02T09:31:00"}}"#);
         let quote: Quote = Row::parse(&line).unwrap().quote().unwrap();
-        assert_eq!(quote.time.to_rfc3339(), "2024-01-02T14:31:00+00:00");
+        assert_eq!(quote.time.to_string(), "2024-01-02T14:31:00Z");
         assert_eq!(
             quote.nbbo,
             Nbbo {
@@ -739,16 +754,25 @@ mod tests {
             contract,
             OptionContract {
                 root: "SPXW".into(),
-                expiration: NaiveDate::from_ymd_opt(2024, 11, 8).unwrap(),
+                expiration: jiff::civil::date(2024, 11, 8),
                 strike: dec!(5725),
                 kind: OptionKind::Put,
             }
         );
-        let market = contract.to_market_data_contract(OptionExercise::European);
-        assert_eq!(market.expiry.to_rfc3339(), "2024-11-08T00:00:00+00:00");
+        let market = contract
+            .to_market_data_contract(OptionExercise::European)
+            .unwrap();
+        assert_eq!(market.expiry.to_string(), "2024-11-08T00:00:00Z");
         assert_eq!(market.strike, dec!(5725));
         assert_eq!(market.kind, OptionKind::Put);
         assert_eq!(market.exercise, OptionExercise::European);
+
+        // The last date's midnight UTC is past the last instant a `Timestamp` holds.
+        let last = OptionContract {
+            expiration: jiff::civil::date(9999, 12, 31),
+            ..contract
+        };
+        assert_eq!(last.to_market_data_contract(OptionExercise::European), None);
 
         assert_eq!(option_kind("call").unwrap(), OptionKind::Call);
         assert_eq!(option_kind("C").unwrap(), OptionKind::Call);
@@ -760,7 +784,7 @@ mod tests {
     fn selection_params_spell_every_filter() {
         let contract = OptionContract {
             root: "AAPL".into(),
-            expiration: NaiveDate::from_ymd_opt(2024, 11, 8).unwrap(),
+            expiration: jiff::civil::date(2024, 11, 8),
             strike: dec!(220.500),
             kind: OptionKind::Call,
         };
@@ -798,10 +822,10 @@ mod tests {
     fn intervals_spell_and_measure_themselves() {
         assert_eq!(Interval::M1.as_str(), "1m");
         assert_eq!(Interval::Tick.as_str(), "tick");
-        assert_eq!(Interval::H1.duration(), Some(TimeDelta::hours(1)));
+        assert_eq!(Interval::H1.duration(), Some(SignedDuration::from_hours(1)));
         assert_eq!(
             Interval::Ms500.duration(),
-            Some(TimeDelta::milliseconds(500))
+            Some(SignedDuration::from_millis(500))
         );
         assert_eq!(Interval::Tick.duration(), None);
         assert!(Interval::Tick.is_single_day());
@@ -824,8 +848,8 @@ mod tests {
             .unwrap()
             .end_of_day()
             .unwrap();
-        assert_eq!(eod.date, NaiveDate::from_ymd_opt(2024, 3, 4).unwrap());
-        assert_eq!(eod.created.to_rfc3339(), "2024-03-04T22:15:01.500+00:00");
+        assert_eq!(eod.date, jiff::civil::date(2024, 3, 4));
+        assert_eq!(eod.created.to_string(), "2024-03-04T22:15:01.5Z");
         assert_eq!(
             eod.candle,
             Candle {
@@ -846,10 +870,10 @@ mod tests {
             .unwrap()
             .end_of_day()
             .unwrap();
-        assert_eq!(late.date, NaiveDate::from_ymd_opt(2024, 3, 4).unwrap());
+        assert_eq!(late.date, jiff::civil::date(2024, 3, 4));
         assert_eq!(
             late.candle.close_time,
-            "2024-03-05T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
+            "2024-03-05T00:00:00Z".parse::<Timestamp>().unwrap()
         );
     }
 }

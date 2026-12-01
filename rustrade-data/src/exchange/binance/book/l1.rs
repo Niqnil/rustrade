@@ -5,7 +5,7 @@ use crate::{
     exchange::{binance::channel::BinanceChannel, subscription::ExchangeSub},
     subscription::book::OrderBookL1,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::subscription::SubscriptionId;
@@ -61,16 +61,16 @@ pub struct BinanceOrderBookL1 {
     /// is the venue's. See `OrderBookL1::last_update_time` and, for the consumer side,
     /// `DefaultInstrumentMarketData::price` in the `rustrade` crate.
     ///
-    /// `Utc::now` rather than an `Option`: `time_exchange` is not optional, so the receipt instant
+    /// `Timestamp::now` rather than an `Option`: `time_exchange` is not optional, so the receipt instant
     /// is the only available answer, and it is the correct ordering key for a live stream where
     /// receipt order *is* arrival order. Recording such a feed to a file bakes the recorder's clock
     /// in permanently, which is worth knowing before replaying one against venue-stamped data.
     #[serde(
         alias = "T",
         deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp",
-        default = "Utc::now"
+        default = "Timestamp::now"
     )]
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     #[serde(alias = "b", with = "rust_decimal::serde::str")]
     pub best_bid_price: Decimal,
     #[serde(alias = "B", with = "rust_decimal::serde::str")]
@@ -107,7 +107,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceOrderBookL1)>
 
         Self(vec![Ok(MarketEvent {
             time_exchange: book.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange: exchange_id,
             instrument,
             kind: OrderBookL1 {
@@ -146,7 +146,7 @@ mod tests {
                 expected: BinanceOrderBookL1,
             }
 
-            let time = Utc::now();
+            let time = Timestamp::now();
 
             let tests = vec![
                 TestCase {

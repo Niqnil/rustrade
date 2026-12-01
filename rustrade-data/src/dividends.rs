@@ -40,7 +40,7 @@
 //! the bars a provider serves are often split-adjusted. Restating it on a split-adjusted basis,
 //! and projecting dividends not yet declared, are the caller's.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -64,19 +64,19 @@ pub struct Dividend {
     pub symbol: SmolStr,
     /// The first day the stock trades without the right to the dividend, in the local time of
     /// its listing exchange (New York for US issuers).
-    pub ex_date: NaiveDate,
+    pub ex_date: Date,
     /// The amount per share as paid, in the currency the stock is quoted in, not adjusted for
     /// later splits.
     pub amount: Decimal,
     /// The day the issuer declared the dividend, where the provider gives it.
-    pub declaration_date: Option<NaiveDate>,
+    pub declaration_date: Option<Date>,
     /// The day holders of record are entitled to the dividend, where the provider gives it.
-    pub record_date: Option<NaiveDate>,
+    pub record_date: Option<Date>,
     /// The day the dividend is paid, where the provider gives it.
-    pub payment_date: Option<NaiveDate>,
+    pub payment_date: Option<Date>,
     /// The earliest instant this record's content is known to have been public. See
     /// ["Point in time"](self#point-in-time).
-    pub known_at: DateTime<Utc>,
+    pub known_at: Timestamp,
     /// Where the record came from.
     pub source: DividendProvenance,
 }
@@ -86,14 +86,14 @@ impl Dividend {
     /// `known_at`, reported by `source`, with no declaration, record or payment date.
     ///
     /// ```
-    /// use chrono::{NaiveDate, TimeZone, Utc};
+    /// use jiff::{Timestamp, civil::Date};
     /// use rust_decimal_macros::dec;
     /// use rustrade_data::dividends::{Dividend, DividendProvenance, DividendProvider};
     ///
-    /// let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-    /// let fetched = Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap();
+    /// let day = jiff::civil::date;
+    /// let fetched = "2026-11-24T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
     /// // Known from the end of its declaration date, 00:00 New York on 18 November.
-    /// let known_at = Utc.with_ymd_and_hms(2026, 11, 18, 5, 0, 0).unwrap();
+    /// let known_at = "2026-11-18T05:00:00Z".parse::<jiff::Timestamp>().unwrap();
     /// let dividend = Dividend::new(
     ///     "XYZ",
     ///     day(2026, 12, 2),
@@ -107,9 +107,9 @@ impl Dividend {
     /// ```
     pub fn new(
         symbol: impl Into<SmolStr>,
-        ex_date: NaiveDate,
+        ex_date: Date,
         amount: Decimal,
-        known_at: DateTime<Utc>,
+        known_at: Timestamp,
         source: DividendProvenance,
     ) -> Self {
         Self {
@@ -125,7 +125,7 @@ impl Dividend {
     }
 
     /// With the day the issuer declared the dividend.
-    pub fn with_declaration_date(self, date: NaiveDate) -> Self {
+    pub fn with_declaration_date(self, date: Date) -> Self {
         Self {
             declaration_date: Some(date),
             ..self
@@ -133,7 +133,7 @@ impl Dividend {
     }
 
     /// With the record date.
-    pub fn with_record_date(self, date: NaiveDate) -> Self {
+    pub fn with_record_date(self, date: Date) -> Self {
         Self {
             record_date: Some(date),
             ..self
@@ -141,7 +141,7 @@ impl Dividend {
     }
 
     /// With the payment date.
-    pub fn with_payment_date(self, date: NaiveDate) -> Self {
+    pub fn with_payment_date(self, date: Date) -> Self {
         Self {
             payment_date: Some(date),
             ..self
@@ -161,12 +161,12 @@ pub struct DividendProvenance {
     /// The provider's own identifier for the record, where it has one.
     pub record_id: Option<SmolStr>,
     /// When this library fetched the record.
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 impl DividendProvenance {
     /// A record from `provider`, fetched at `observed_at`, with no record identifier.
-    pub fn new(provider: DividendProvider, observed_at: DateTime<Utc>) -> Self {
+    pub fn new(provider: DividendProvider, observed_at: Timestamp) -> Self {
         Self {
             provider,
             record_id: None,
@@ -197,13 +197,13 @@ pub enum DividendProvider {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use rust_decimal_macros::dec;
 
     #[test]
     fn a_dividend_starts_without_optional_dates_and_takes_each_on_its_own() {
-        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        let at = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+        let day = jiff::civil::date;
+        let at = "2026-01-02T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let source = DividendProvenance::new(DividendProvider::AlphaVantage, at);
         let dividend = Dividend::new("XYZ", day(2026, 2, 1), dec!(0.5), at, source.clone());
         assert_eq!(

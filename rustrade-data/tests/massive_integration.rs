@@ -73,8 +73,8 @@
 // Integration tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Duration, Utc};
 use futures_util::StreamExt;
+use jiff::{SignedDuration, Timestamp, tz::Offset};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_data::{
@@ -107,9 +107,9 @@ fn init_logging() {
 
 /// Get a time range from ~1 month ago (5 minutes of data).
 /// This is well within the 2-year free tier limit for all asset classes.
-fn historical_time_range() -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>) {
-    let end = Utc::now() - Duration::days(30);
-    let start = end - Duration::minutes(5);
+fn historical_time_range() -> (jiff::Timestamp, jiff::Timestamp) {
+    let end = Timestamp::now() - SignedDuration::from_hours(720);
+    let start = end - SignedDuration::from_mins(5);
     (start, end)
 }
 
@@ -864,7 +864,9 @@ async fn test_corporate_actions_dividends() {
     let client = MassiveRestClient::from_env().expect("Failed to create client");
 
     // Query AAPL dividends from the last 2 years (within free tier)
-    let two_years_ago = (Utc::now() - Duration::days(730)).date_naive();
+    let two_years_ago = Offset::UTC
+        .to_datetime(Timestamp::now() - SignedDuration::from_hours(17520))
+        .date();
     let query = DividendQuery::new()
         .ticker("AAPL")
         .ex_dividend_date_gte(two_years_ago)
@@ -909,7 +911,9 @@ async fn test_corporate_actions_splits() {
     let client = MassiveRestClient::from_env().expect("Failed to create client");
 
     // Query recent stock splits (within free tier data range)
-    let two_years_ago = (Utc::now() - Duration::days(730)).date_naive();
+    let two_years_ago = Offset::UTC
+        .to_datetime(Timestamp::now() - SignedDuration::from_hours(17520))
+        .date();
     let query = SplitQuery::new()
         .execution_date_gte(two_years_ago)
         .limit(10);
@@ -988,7 +992,6 @@ async fn test_corporate_actions_splits_specific_ticker() {
 #[tokio::test]
 #[ignore]
 async fn test_corporate_actions_splits_via_source_trait() {
-    use chrono::NaiveDate;
     use rustrade_instrument::corporate_action::{CorporateActionKind, SplitRatio};
     use rustrade_integration::corporate_action::{CorporateActionFilter, StockSplitSource};
     use smol_str::SmolStr;
@@ -1000,8 +1003,8 @@ async fn test_corporate_actions_splits_via_source_trait() {
     // NVIDIA's 10-for-1 forward split executed on 2024-06-10 (a real, stable historical split).
     let filter = CorporateActionFilter::new(
         vec![SmolStr::new("NVDA")],
-        NaiveDate::from_ymd_opt(2024, 1, 1),
-        NaiveDate::from_ymd_opt(2024, 12, 31),
+        Some(jiff::civil::date(2024, 1, 1)),
+        Some(jiff::civil::date(2024, 12, 31)),
     );
 
     let actions: Vec<_> = client.fetch_splits(&filter).collect::<Vec<_>>().await;
@@ -1016,7 +1019,7 @@ async fn test_corporate_actions_splits_via_source_trait() {
     let nvda = actions
         .iter()
         .map(|result| result.as_ref().expect("fetch_splits yielded an error"))
-        .find(|action| action.effective_date == NaiveDate::from_ymd_opt(2024, 6, 10))
+        .find(|action| action.effective_date == Some(jiff::civil::date(2024, 6, 10)))
         .expect("NVDA 2024-06-10 split should be present in the result set");
 
     assert_eq!(nvda.instrument, "NVDA");

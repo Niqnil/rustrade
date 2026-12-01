@@ -21,7 +21,7 @@ use crate::{
     },
     transformer::ExchangeTransformer,
 };
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use rustrade_integration::{
@@ -75,7 +75,7 @@ pub trait MassiveMessage: DeserializeOwned {
     fn symbol(&self) -> &str;
 
     /// When the provider stamped it.
-    fn time_exchange(&self) -> DateTime<Utc>;
+    fn time_exchange(&self) -> Timestamp;
 
     /// The subscription it belongs to, as the instrument map keys subscriptions.
     fn subscription_id(&self) -> SubscriptionId {
@@ -210,7 +210,7 @@ impl MassiveMessage for MassiveTrade {
         &self.symbol
     }
 
-    fn time_exchange(&self) -> DateTime<Utc> {
+    fn time_exchange(&self) -> Timestamp {
         millis_to_datetime(self.timestamp)
     }
 }
@@ -224,7 +224,7 @@ impl MassiveMessage for MassiveQuote {
         &self.symbol
     }
 
-    fn time_exchange(&self) -> DateTime<Utc> {
+    fn time_exchange(&self) -> Timestamp {
         millis_to_datetime(self.timestamp)
     }
 }
@@ -240,7 +240,7 @@ impl MassiveMessage for MassiveAggregate {
 
     /// The window's close, which [`Candle::close_time`] is too: the event is stamped when the
     /// window it summarises ends.
-    fn time_exchange(&self) -> DateTime<Utc> {
+    fn time_exchange(&self) -> Timestamp {
         millis_to_datetime(self.end_timestamp)
     }
 }
@@ -376,7 +376,7 @@ where
     type OutputIter = Vec<Result<Self::Output, Self::Error>>;
 
     fn transform(&mut self, MassiveMessages(messages): Self::Input) -> Self::OutputIter {
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
 
         messages
             .into_iter()
@@ -419,16 +419,14 @@ where
 }
 
 /// A millisecond timestamp as an instant, or the epoch, with a warning, if it is out of range.
-fn millis_to_datetime(millis: i64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(millis)
-        .single()
-        .unwrap_or_else(|| {
-            tracing::warn!(
-                millis,
-                "out-of-range millisecond timestamp; using UNIX_EPOCH"
-            );
-            DateTime::<Utc>::UNIX_EPOCH
-        })
+fn millis_to_datetime(millis: i64) -> Timestamp {
+    Timestamp::from_millisecond(millis).unwrap_or_else(|_| {
+        tracing::warn!(
+            millis,
+            "out-of-range millisecond timestamp; using UNIX_EPOCH"
+        );
+        Timestamp::UNIX_EPOCH
+    })
 }
 
 #[cfg(test)]
@@ -498,7 +496,7 @@ mod tests {
 
         assert_eq!(event.instrument.base.name().as_str(), "btc");
         assert_eq!(event.exchange, ExchangeId::MassiveCrypto);
-        assert_eq!(event.time_exchange.timestamp_millis(), 1704067200000);
+        assert_eq!(event.time_exchange.as_millisecond(), 1704067200000);
         assert_eq!(event.kind.price, dec!(45230.5));
         assert_eq!(event.kind.amount, dec!(0.5));
         assert_eq!(event.kind.side, Some(Side::Buy));
@@ -613,7 +611,7 @@ mod tests {
             ),
         ));
 
-        assert_eq!(candle.time_exchange.timestamp_millis(), start + 60_000);
+        assert_eq!(candle.time_exchange.as_millisecond(), start + 60_000);
         assert_eq!(candle.kind.close_time, candle.time_exchange);
         assert_eq!(candle.kind.open, dec!(150.1));
         assert_eq!(candle.kind.high, dec!(150.5));

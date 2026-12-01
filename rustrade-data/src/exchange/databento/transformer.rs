@@ -19,8 +19,8 @@ use crate::error::DataError;
 use crate::subscription::book::OrderBookL1;
 use crate::subscription::candle::{Candle, CandleInterval, close_time_from_open};
 use crate::subscription::{quote::Quote, trade::PublicTrade};
-use chrono::{DateTime, TimeZone, Utc};
 use databento::dbn::{Mbp1Msg, OhlcvMsg, Schema, TradeMsg};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use rustrade_instrument::exchange::ExchangeId;
@@ -42,7 +42,7 @@ const UNDEF_SIZE: u32 = u32::MAX;
 /// - Other values: Returns error (malformed data)
 pub fn dbn_trade_to_public_trade(
     trade: &TradeMsg,
-) -> Result<(DateTime<Utc>, PublicTrade), &'static str> {
+) -> Result<(Timestamp, PublicTrade), &'static str> {
     if trade.price == UNDEF_PRICE {
         return Err("undefined price");
     }
@@ -79,7 +79,7 @@ pub fn dbn_trade_to_public_trade(
 /// Note: When DBN provides `UNDEF_SIZE` (`u32::MAX`) for bid/ask size, the
 /// corresponding `bid_amount`/`ask_amount` is set to zero. Callers cannot
 /// distinguish "empty book level" from "size unavailable in feed."
-pub fn dbn_mbp1_to_quote(msg: &Mbp1Msg) -> Result<(DateTime<Utc>, Quote), &'static str> {
+pub fn dbn_mbp1_to_quote(msg: &Mbp1Msg) -> Result<(Timestamp, Quote), &'static str> {
     let [level] = &msg.levels;
 
     if level.bid_px == UNDEF_PRICE || level.ask_px == UNDEF_PRICE {
@@ -121,9 +121,7 @@ pub fn dbn_mbp1_to_quote(msg: &Mbp1Msg) -> Result<(DateTime<Utc>, Quote), &'stat
 /// with `Option<Level>` fields, allowing callers to distinguish "no data" from "level exists."
 ///
 /// Prices are converted losslessly from DBN's fixed-point `i64` (9 decimal places) to `Decimal`.
-pub fn dbn_mbp1_to_orderbook_l1(
-    msg: &Mbp1Msg,
-) -> Result<(DateTime<Utc>, OrderBookL1), &'static str> {
+pub fn dbn_mbp1_to_orderbook_l1(msg: &Mbp1Msg) -> Result<(Timestamp, OrderBookL1), &'static str> {
     let [level] = &msg.levels;
 
     let time_exchange = nanos_to_datetime(msg.hd.ts_event)?;
@@ -162,13 +160,11 @@ pub fn dbn_mbp1_to_orderbook_l1(
     ))
 }
 
-fn nanos_to_datetime(nanos: u64) -> Result<DateTime<Utc>, &'static str> {
+fn nanos_to_datetime(nanos: u64) -> Result<Timestamp, &'static str> {
     let secs = i64::try_from(nanos / 1_000_000_000).map_err(|_| "timestamp out of i64 range")?;
-    let nsecs = (nanos % 1_000_000_000) as u32;
+    let nsecs = (nanos % 1_000_000_000) as i32;
 
-    Utc.timestamp_opt(secs, nsecs)
-        .single()
-        .ok_or("invalid timestamp")
+    Timestamp::new(secs, nsecs).map_err(|_| "invalid timestamp")
 }
 
 /// Build a Databento conversion [`DataError`] for an OHLCV record.
@@ -209,7 +205,7 @@ fn ohlcv_conversion_error(message: String) -> DataError {
 ///
 /// Returns [`DataError::Databento`] if any price field is the DBN `UNDEF_PRICE`
 /// sentinel (`i64::MAX`), if `ts_event` is unrepresentable, or if the computed
-/// `close_time` overflows the [`DateTime<Utc>`] range. The latter two are
+/// `close_time` overflows the [`Timestamp`] range. The latter two are
 /// defensively unreachable in practice: DBN `ts_event` is `u64` nanoseconds and
 /// caps near year 2554, far inside the representable range even after adding a
 /// daily step — but the contract surfaces the failure rather than silently
@@ -225,7 +221,7 @@ fn ohlcv_conversion_error(message: String) -> DataError {
 pub fn dbn_ohlcv_to_candle(
     msg: &OhlcvMsg,
     interval: CandleInterval,
-) -> Result<(DateTime<Utc>, Candle), DataError> {
+) -> Result<(Timestamp, Candle), DataError> {
     // Guard the DBN undefined-price sentinel (`i64::MAX`), consistent with the
     // trade/quote paths in this module. Native OHLCV bars should never carry it
     // (Databento only emits a bar when data exists), but if one ever does, decoding
@@ -360,7 +356,7 @@ mod tests {
         assert_eq!(public_trade.amount, dec!(100));
         assert_eq!(public_trade.side, Some(Side::Buy));
         assert_eq!(public_trade.id.as_str(), "12345");
-        assert_eq!(time.timestamp(), 1_700_000_000);
+        assert_eq!(time.as_second(), 1_700_000_000);
     }
 
     #[test]
@@ -426,7 +422,7 @@ mod tests {
         assert_eq!(quote.ask_price, dec!(100.5));
         assert_eq!(quote.bid_amount, dec!(1000));
         assert_eq!(quote.ask_amount, dec!(500));
-        assert_eq!(time.timestamp(), 1_700_000_000);
+        assert_eq!(time.as_second(), 1_700_000_000);
     }
 
     #[test]
@@ -447,8 +443,8 @@ mod tests {
         assert_eq!(best_ask.price, Decimal::from_str("100.5").unwrap());
         assert_eq!(best_bid.amount, Decimal::from(1000));
         assert_eq!(best_ask.amount, Decimal::from(500));
-        assert_eq!(time.timestamp(), 1_700_000_000);
-        assert_eq!(l1.last_update_time.timestamp(), 1_700_000_000);
+        assert_eq!(time.as_second(), 1_700_000_000);
+        assert_eq!(l1.last_update_time.as_second(), 1_700_000_000);
     }
 
     #[test]
@@ -501,7 +497,7 @@ mod tests {
         let (time_exchange, candle) = dbn_ohlcv_to_candle(&msg, CandleInterval::Min1).unwrap();
 
         // close_time = open + 1m, and time_exchange == close_time (period END).
-        assert_eq!(candle.close_time.timestamp(), 1_704_067_260);
+        assert_eq!(candle.close_time.as_second(), 1_704_067_260);
         assert_eq!(time_exchange, candle.close_time);
         // Fixed-point 1e-9 decode is lossless.
         assert_eq!(candle.open, dec!(45000.5));
@@ -534,7 +530,7 @@ mod tests {
             );
             let (_, candle) = dbn_ohlcv_to_candle(&msg, interval).unwrap();
             assert_eq!(
-                candle.close_time.timestamp(),
+                candle.close_time.as_second(),
                 expected_close_secs,
                 "interval {interval}"
             );
@@ -545,7 +541,7 @@ mod tests {
     fn ohlcv_to_candle_never_overflows_for_max_u64_ts_event() {
         // The conversion's overflow arms (ts_event unrepresentable / close_time
         // overflow) are defensively unreachable given the `u64`-nanosecond input
-        // domain: u64::MAX ns is only ~year 2554, far inside chrono's range even
+        // domain: u64::MAX ns is only ~year 2554, far inside the range of a Timestamp even
         // after adding the largest native step (1 day). This documents that no
         // OhlcvMsg fixture can exercise the error path — the path exists to
         // *surface* (never skip) a failure if DBN ever widens the field, per the

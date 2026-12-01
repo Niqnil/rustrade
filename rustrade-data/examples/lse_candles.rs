@@ -40,8 +40,8 @@
 //! - The module documentation lists the data's known traps, some measured only on the provider's
 //!   previous API: `rustrade_data::exchange::lse`.
 
-use chrono::{Duration, Utc};
 use futures::StreamExt;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::historical::LseCandleRequest;
 use rustrade_data::exchange::lse::market::LseMarketCode;
@@ -65,8 +65,8 @@ async fn main() {
         "allowance"
     );
 
-    let end = Utc::now();
-    let start = end - Duration::days(30);
+    let end = Timestamp::now();
+    let start = end - SignedDuration::from_hours(720);
 
     // Streaming: chunks are processed as they arrive. Prefer this over `collect_candles` for long
     // backfills at fine resolutions, where the whole range will not fit in memory.

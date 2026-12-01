@@ -7,7 +7,7 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ pub struct KrakenTrade {
     )]
     pub amount: Decimal,
     pub trade_id: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl KrakenChannelData for KrakenTrade {
@@ -50,7 +50,7 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, KrakenTrades)>
     fn from((exchange, instrument, trades): (ExchangeId, InstrumentKey, KrakenTrades)) -> Self {
         match trades {
             KrakenTrades::Data(trades) => {
-                let time_received = Utc::now();
+                let time_received = Timestamp::now();
                 trades
                     .data
                     .into_iter()
@@ -80,7 +80,8 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, KrakenTrades)>
 mod tests {
     use super::*;
     use crate::Identifier;
-    use chrono::TimeZone;
+    use jiff::SignedDuration;
+
     use rust_decimal_macros::dec;
     use rustrade_integration::subscription::SubscriptionId;
 
@@ -106,10 +107,10 @@ mod tests {
 
         let actual: KrakenTrades = serde_json::from_str(&input).unwrap();
 
-        let time = Utc
-            .with_ymd_and_hms(2018, 8, 18, 17, 40, 57)
+        let time = "2018-08-18T17:40:57Z"
+            .parse::<Timestamp>()
             .unwrap()
-            .checked_add_signed(chrono::Duration::microseconds(321_597))
+            .checked_add(SignedDuration::from_micros(321_597))
             .unwrap();
         assert_eq!(
             actual,

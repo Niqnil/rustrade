@@ -6,8 +6,8 @@ use super::error::MassiveError;
 use super::pagination::PaginationGuard;
 use super::rest::MassiveRestClient;
 use async_stream::try_stream;
-use chrono::{DateTime, NaiveDate, Utc};
 use futures::Stream;
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -271,7 +271,7 @@ pub struct Ticker {
     /// Locale (us, global).
     pub locale: Option<String>,
     /// Last update timestamp.
-    pub last_updated_utc: Option<DateTime<Utc>>,
+    pub last_updated_utc: Option<Timestamp>,
 }
 
 /// Detailed ticker information from the ticker details endpoint.
@@ -298,9 +298,9 @@ pub struct TickerDetails {
     /// Ticker root (e.g., AAPL for AAPL).
     pub ticker_root: Option<String>,
     /// IPO/listing date.
-    pub list_date: Option<NaiveDate>,
+    pub list_date: Option<Date>,
     /// Delisting date (if delisted).
-    pub delisted_utc: Option<DateTime<Utc>>,
+    pub delisted_utc: Option<Timestamp>,
     /// Shares outstanding.
     pub share_class_shares_outstanding: Option<u64>,
     /// Weighted shares outstanding.
@@ -347,7 +347,7 @@ pub struct MarketStatus {
     /// Overall market status.
     pub market: String,
     /// Server timestamp.
-    pub server_time: DateTime<Utc>,
+    pub server_time: Timestamp,
     /// Whether after-hours trading is active.
     pub after_hours: bool,
     /// Whether early/pre-market trading is active.
@@ -373,7 +373,7 @@ pub struct CurrencyStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarketHoliday {
     /// Holiday date.
-    pub date: NaiveDate,
+    pub date: Date,
     /// Exchange code.
     pub exchange: String,
     /// Holiday name.
@@ -381,9 +381,9 @@ pub struct MarketHoliday {
     /// Status: "closed" or "early-close".
     pub status: String,
     /// Trading open time (for early-close days).
-    pub open: Option<DateTime<Utc>>,
+    pub open: Option<Timestamp>,
     /// Trading close time (for early-close days).
-    pub close: Option<DateTime<Utc>>,
+    pub close: Option<Timestamp>,
 }
 
 /// Dividend payment frequency.
@@ -449,13 +449,13 @@ pub struct Dividend {
     /// Currency of the dividend.
     pub currency: String,
     /// Declaration date.
-    pub declaration_date: Option<NaiveDate>,
+    pub declaration_date: Option<Date>,
     /// Ex-dividend date (must hold shares before this date).
-    pub ex_dividend_date: NaiveDate,
+    pub ex_dividend_date: Date,
     /// Record date.
-    pub record_date: Option<NaiveDate>,
+    pub record_date: Option<Date>,
     /// Payment date.
-    pub pay_date: Option<NaiveDate>,
+    pub pay_date: Option<Date>,
     /// Dividend frequency.
     pub frequency: Option<DividendFrequency>,
     /// Distribution type (CD=regular, SC=special, LT=long-term, ST=short-term).
@@ -468,7 +468,7 @@ pub struct StockSplit {
     /// Ticker symbol.
     pub ticker: String,
     /// Execution date of the split.
-    pub execution_date: NaiveDate,
+    pub execution_date: Date,
     /// Split ratio numerator (shares after split).
     pub split_to: Decimal,
     /// Split ratio denominator (shares before split).
@@ -485,11 +485,11 @@ pub struct DividendQuery {
     /// Filter by ticker symbol.
     pub ticker: Option<String>,
     /// Filter by ex-dividend date (exact).
-    pub ex_dividend_date: Option<NaiveDate>,
+    pub ex_dividend_date: Option<Date>,
     /// Filter by ex-dividend date >= value.
-    pub ex_dividend_date_gte: Option<NaiveDate>,
+    pub ex_dividend_date_gte: Option<Date>,
     /// Filter by ex-dividend date <= value.
-    pub ex_dividend_date_lte: Option<NaiveDate>,
+    pub ex_dividend_date_lte: Option<Date>,
     /// Filter by dividend type (CD, SC, LT, ST).
     pub dividend_type: Option<String>,
     /// Results per page (max 1000).
@@ -514,21 +514,21 @@ impl DividendQuery {
 
     /// Filter by exact ex-dividend date.
     #[must_use]
-    pub fn ex_dividend_date(mut self, v: NaiveDate) -> Self {
+    pub fn ex_dividend_date(mut self, v: Date) -> Self {
         self.ex_dividend_date = Some(v);
         self
     }
 
     /// Filter by ex-dividend date >= value.
     #[must_use]
-    pub fn ex_dividend_date_gte(mut self, v: NaiveDate) -> Self {
+    pub fn ex_dividend_date_gte(mut self, v: Date) -> Self {
         self.ex_dividend_date_gte = Some(v);
         self
     }
 
     /// Filter by ex-dividend date <= value.
     #[must_use]
-    pub fn ex_dividend_date_lte(mut self, v: NaiveDate) -> Self {
+    pub fn ex_dividend_date_lte(mut self, v: Date) -> Self {
         self.ex_dividend_date_lte = Some(v);
         self
     }
@@ -617,11 +617,11 @@ pub struct SplitQuery {
     /// Filter by ticker symbol.
     pub ticker: Option<String>,
     /// Filter by execution date (exact).
-    pub execution_date: Option<NaiveDate>,
+    pub execution_date: Option<Date>,
     /// Filter by execution date >= value.
-    pub execution_date_gte: Option<NaiveDate>,
+    pub execution_date_gte: Option<Date>,
     /// Filter by execution date <= value.
-    pub execution_date_lte: Option<NaiveDate>,
+    pub execution_date_lte: Option<Date>,
     /// Results per page (max 1000).
     pub limit: Option<u16>,
     /// Sort direction.
@@ -644,21 +644,21 @@ impl SplitQuery {
 
     /// Filter by exact execution date.
     #[must_use]
-    pub fn execution_date(mut self, v: NaiveDate) -> Self {
+    pub fn execution_date(mut self, v: Date) -> Self {
         self.execution_date = Some(v);
         self
     }
 
     /// Filter by execution date >= value.
     #[must_use]
-    pub fn execution_date_gte(mut self, v: NaiveDate) -> Self {
+    pub fn execution_date_gte(mut self, v: Date) -> Self {
         self.execution_date_gte = Some(v);
         self
     }
 
     /// Filter by execution date <= value.
     #[must_use]
-    pub fn execution_date_lte(mut self, v: NaiveDate) -> Self {
+    pub fn execution_date_lte(mut self, v: Date) -> Self {
         self.execution_date_lte = Some(v);
         self
     }
@@ -780,9 +780,9 @@ impl RawTicker {
 }
 
 /// Parse an RFC3339 timestamp, logging a warning and returning `None` on failure.
-fn parse_rfc3339_or_warn(s: String) -> Option<DateTime<Utc>> {
-    match DateTime::parse_from_rfc3339(&s) {
-        Ok(dt) => Some(dt.with_timezone(&Utc)),
+fn parse_rfc3339_or_warn(s: String) -> Option<Timestamp> {
+    match s.parse::<Timestamp>() {
+        Ok(dt) => Some(dt),
         Err(e) => {
             warn!(value = %s, error = %e, "Failed to parse RFC3339 timestamp from Massive API");
             None
@@ -949,8 +949,8 @@ struct RawCurrencyStatus {
 impl RawMarketStatus {
     fn into_market_status(self) -> Result<MarketStatus, MassiveError> {
         let server_time = match self.server_time {
-            Some(s) => DateTime::parse_from_rfc3339(&s)
-                .map(|dt| dt.with_timezone(&Utc))
+            Some(s) => s
+                .parse::<Timestamp>()
                 .map_err(|e| MassiveError::Deserialize {
                     message: format!("invalid serverTime: {e}"),
                     payload: s,
@@ -993,12 +993,13 @@ struct RawMarketHoliday {
 
 impl RawMarketHoliday {
     fn into_market_holiday(self) -> Result<MarketHoliday, MassiveError> {
-        let date = self.date.parse().map_err(|e: chrono::format::ParseError| {
-            MassiveError::Deserialize {
+        let date = self
+            .date
+            .parse()
+            .map_err(|e: jiff::Error| MassiveError::Deserialize {
                 message: format!("invalid date format: {e}"),
                 payload: self.date.clone(),
-            }
-        })?;
+            })?;
 
         Ok(MarketHoliday {
             date,
@@ -1040,7 +1041,7 @@ impl RawDividend {
         let ex_dividend_date =
             self.ex_dividend_date
                 .parse()
-                .map_err(|e: chrono::format::ParseError| MassiveError::Deserialize {
+                .map_err(|e: jiff::Error| MassiveError::Deserialize {
                     message: format!("invalid ex_dividend_date: {e}"),
                     payload: self.ex_dividend_date.clone(),
                 })?;
@@ -1101,7 +1102,7 @@ impl RawSplit {
         let execution_date =
             self.execution_date
                 .parse()
-                .map_err(|e: chrono::format::ParseError| MassiveError::Deserialize {
+                .map_err(|e: jiff::Error| MassiveError::Deserialize {
                     message: format!("invalid execution_date: {e}"),
                     payload: self.execution_date.clone(),
                 })?;
@@ -1538,10 +1539,7 @@ mod tests {
         assert!(details.address.is_some());
         let addr = details.address.unwrap();
         assert_eq!(addr.city, Some("Cupertino".into()));
-        assert_eq!(
-            details.list_date,
-            Some(NaiveDate::from_ymd_opt(1980, 12, 12).unwrap())
-        );
+        assert_eq!(details.list_date, Some(jiff::civil::date(1980, 12, 12)));
     }
 
     #[test]
@@ -1661,8 +1659,8 @@ mod tests {
 
     #[test]
     fn test_dividend_query_with_date_range() {
-        let from = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
-        let to = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
+        let from = jiff::civil::date(2024, 1, 1);
+        let to = jiff::civil::date(2024, 12, 31);
         let query = DividendQuery::new()
             .ticker("AAPL")
             .ex_dividend_date_gte(from)
@@ -1707,10 +1705,7 @@ mod tests {
             Decimal::from_f64_retain(0.25).unwrap()
         );
         assert_eq!(dividend.currency, "USD");
-        assert_eq!(
-            dividend.ex_dividend_date,
-            NaiveDate::from_ymd_opt(2024, 2, 9).unwrap()
-        );
+        assert_eq!(dividend.ex_dividend_date, jiff::civil::date(2024, 2, 9));
         assert_eq!(dividend.frequency, Some(DividendFrequency::Quarterly));
         assert_eq!(dividend.dividend_type, Some("CD".into()));
     }
@@ -1750,8 +1745,8 @@ mod tests {
 
     #[test]
     fn test_split_query_with_date_range() {
-        let from = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
-        let to = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
+        let from = jiff::civil::date(2020, 1, 1);
+        let to = jiff::civil::date(2024, 12, 31);
         let query = SplitQuery::new()
             .ticker("NVDA")
             .execution_date_gte(from)
@@ -1791,10 +1786,7 @@ mod tests {
             .into_stock_split()
             .unwrap();
         assert_eq!(split.ticker, "TSLA");
-        assert_eq!(
-            split.execution_date,
-            NaiveDate::from_ymd_opt(2022, 8, 25).unwrap()
-        );
+        assert_eq!(split.execution_date, jiff::civil::date(2022, 8, 25));
         assert_eq!(split.split_to, Decimal::from(3));
         assert_eq!(split.split_from, Decimal::from(1));
     }

@@ -7,8 +7,11 @@ use super::{
 };
 use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
 use async_stream::try_stream;
-use chrono::{NaiveDate, NaiveTime, TimeDelta};
 use futures::{Stream, StreamExt};
+use jiff::{
+    SignedDuration,
+    civil::{Date, Time},
+};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -36,8 +39,8 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Without one, ThetaData serves the regular session, 09:30 to 16:00.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TimeWindow {
-    pub start: NaiveTime,
-    pub end: NaiveTime,
+    pub start: Time,
+    pub end: Time,
 }
 
 /// A client for the REST API of a [Theta Terminal] the caller runs.
@@ -256,7 +259,7 @@ impl ThetaDataClient {
         &self,
         path: String,
         params: Vec<(&'static str, String)>,
-        range: (NaiveDate, NaiveDate),
+        range: (Date, Date),
         max_days: u32,
         decode: F,
     ) -> impl Stream<Item = Result<T, ThetaDataError>> + Send + use<T, F>
@@ -336,26 +339,26 @@ pub(crate) fn max_days(interval: Interval) -> u32 {
 
 /// `start..=end` cut into consecutive spans of at most `max_days` days each.
 pub(crate) fn day_spans(
-    start: NaiveDate,
-    end: NaiveDate,
+    start: Date,
+    end: Date,
     max_days: u32,
-) -> Result<Vec<(NaiveDate, NaiveDate)>, ThetaDataError> {
+) -> Result<Vec<(Date, Date)>, ThetaDataError> {
     if start > end {
         return Err(ThetaDataError::invalid_input(format!(
             "start date {start} is after end date {end}"
         )));
     }
     let span_days = i64::from(max_days.max(1));
-    let total_days = end.signed_duration_since(start).num_days() + 1;
+    let total_days = i64::from((end - start).get_days()) + 1;
     // Iterating over a span count fixed up front, not until a date condition holds, keeps the loop
     // bounded: the span list cannot grow without end, whatever the dates.
     let span_count = (total_days + span_days - 1) / span_days;
     Ok((0..span_count)
         .map(|index| {
             // Every span starts on or before `end`, so this cannot overflow.
-            let span_start = start + TimeDelta::days(index * span_days);
+            let span_start = start + SignedDuration::from_hours(24 * index * span_days);
             let span_end = span_start
-                .checked_add_signed(TimeDelta::days(span_days - 1))
+                .checked_add(SignedDuration::from_hours(24 * span_days - 1))
                 .map_or(end, |span_end| span_end.min(end));
             (span_start, span_end)
         })
@@ -380,8 +383,8 @@ pub(crate) fn interval_params(
 mod tests {
     use super::*;
 
-    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn date(y: i16, m: i8, d: i8) -> Date {
+        jiff::civil::date(y, m, d)
     }
 
     /// Feed `body` in chunks of `size` bytes and collect the lines, as the response loop does.
@@ -506,11 +509,8 @@ mod tests {
 
     #[test]
     fn a_range_ending_on_the_last_date_terminates() {
-        let spans = day_spans(NaiveDate::MAX.pred_opt().unwrap(), NaiveDate::MAX, 28).unwrap();
-        assert_eq!(
-            spans,
-            vec![(NaiveDate::MAX.pred_opt().unwrap(), NaiveDate::MAX)]
-        );
+        let spans = day_spans(Date::MAX.yesterday().unwrap(), Date::MAX, 28).unwrap();
+        assert_eq!(spans, vec![(Date::MAX.yesterday().unwrap(), Date::MAX)]);
     }
 
     #[test]
@@ -528,8 +528,8 @@ mod tests {
             vec![("interval", "5m".to_owned())]
         );
         let window = TimeWindow {
-            start: NaiveTime::from_hms_opt(4, 0, 0).unwrap(),
-            end: NaiveTime::from_hms_milli_opt(20, 0, 0, 0).unwrap(),
+            start: jiff::civil::time(4, 0, 0, 0),
+            end: jiff::civil::time(20, 0, 0, 0),
         };
         assert_eq!(
             interval_params(Interval::M1, Some(window)),

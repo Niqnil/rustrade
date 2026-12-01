@@ -4,7 +4,7 @@
 
 use super::super::pagination::PaginationGuard;
 use super::{AlpacaOptionsClient, AlpacaOptionsError};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 use serde::{Deserialize, Serialize};
@@ -30,12 +30,12 @@ const MAX_PAGES: usize = 100;
 ///
 /// ```
 /// use rustrade_data::exchange::alpaca::options::AlpacaOptionContractQuery;
-/// use chrono::NaiveDate;
+/// use jiff::civil::Date;
 /// use rust_decimal_macros::dec;
 ///
 /// let query = AlpacaOptionContractQuery::new(vec!["AAPL".into(), "TSLA".into()])
-///     .expiration_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-///     .expiration_lte(NaiveDate::from_ymd_opt(2024, 3, 31).unwrap())
+///     .expiration_gte(jiff::civil::date(2024, 1, 1))
+///     .expiration_lte(jiff::civil::date(2024, 3, 31))
 ///     .strike_gte(dec!(100))
 ///     .strike_lte(dec!(200))
 ///     .call_only();
@@ -45,9 +45,9 @@ pub struct AlpacaOptionContractQuery {
     /// Filter by underlying symbols (e.g., ["AAPL", "TSLA"]).
     pub underlying_symbols: Vec<String>,
     /// Minimum expiration date (inclusive).
-    pub expiration_date_gte: Option<NaiveDate>,
+    pub expiration_date_gte: Option<Date>,
     /// Maximum expiration date (inclusive).
-    pub expiration_date_lte: Option<NaiveDate>,
+    pub expiration_date_lte: Option<Date>,
     /// Minimum strike price (inclusive).
     pub strike_price_gte: Option<Decimal>,
     /// Maximum strike price (inclusive).
@@ -71,14 +71,14 @@ impl AlpacaOptionContractQuery {
 
     /// Filter contracts expiring on or after this date.
     #[must_use]
-    pub fn expiration_gte(mut self, date: NaiveDate) -> Self {
+    pub fn expiration_gte(mut self, date: Date) -> Self {
         self.expiration_date_gte = Some(date);
         self
     }
 
     /// Filter contracts expiring on or before this date.
     #[must_use]
-    pub fn expiration_lte(mut self, date: NaiveDate) -> Self {
+    pub fn expiration_lte(mut self, date: Date) -> Self {
         self.expiration_date_lte = Some(date);
         self
     }
@@ -140,10 +140,10 @@ impl AlpacaOptionContractQuery {
             params.push(("underlying_symbols", self.underlying_symbols.join(",")));
         }
         if let Some(date) = self.expiration_date_gte {
-            params.push(("expiration_date_gte", date.format("%Y-%m-%d").to_string()));
+            params.push(("expiration_date_gte", date.strftime("%Y-%m-%d").to_string()));
         }
         if let Some(date) = self.expiration_date_lte {
-            params.push(("expiration_date_lte", date.format("%Y-%m-%d").to_string()));
+            params.push(("expiration_date_lte", date.strftime("%Y-%m-%d").to_string()));
         }
         if let Some(strike) = self.strike_price_gte {
             params.push(("strike_price_gte", strike.to_string()));
@@ -204,7 +204,7 @@ pub struct AlpacaOptionContract {
     pub tradable: bool,
     /// Expiration date.
     #[serde(with = "date_format")]
-    pub expiration_date: NaiveDate,
+    pub expiration_date: Date,
     /// Root symbol (e.g., "AAPL").
     pub root_symbol: String,
     /// Underlying symbol.
@@ -227,13 +227,13 @@ pub struct AlpacaOptionContract {
     pub open_interest: Option<Decimal>,
     /// Date of open interest data.
     #[serde(default, with = "option_date_format")]
-    pub open_interest_date: Option<NaiveDate>,
+    pub open_interest_date: Option<Date>,
     /// Previous close price.
     #[serde(default, deserialize_with = "deserialize_option_decimal_string")]
     pub close_price: Option<Decimal>,
     /// Date of close price.
     #[serde(default, with = "option_date_format")]
-    pub close_price_date: Option<NaiveDate>,
+    pub close_price_date: Option<Date>,
 }
 
 impl AlpacaOptionContract {
@@ -363,50 +363,50 @@ where
 }
 
 mod date_format {
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
     use serde::{self, Deserialize, Deserializer, Serializer};
 
     pub(super) const FORMAT: &str = "%Y-%m-%d";
 
-    pub fn serialize<S>(date: &NaiveDate, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(date: &Date, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.serialize_str(&date.format(FORMAT).to_string())
+        serializer.serialize_str(&date.strftime(FORMAT).to_string())
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<NaiveDate, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Date, D::Error>
     where
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        NaiveDate::parse_from_str(&s, FORMAT).map_err(serde::de::Error::custom)
+        Date::strptime(FORMAT, &s).map_err(serde::de::Error::custom)
     }
 }
 
 mod option_date_format {
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
     use serde::{self, Deserialize, Deserializer, Serializer};
 
     use super::date_format::FORMAT;
 
-    pub fn serialize<S>(date: &Option<NaiveDate>, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(date: &Option<Date>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         match date {
-            Some(d) => serializer.serialize_some(&d.format(FORMAT).to_string()),
+            Some(d) => serializer.serialize_some(&d.strftime(FORMAT).to_string()),
             None => serializer.serialize_none(),
         }
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<NaiveDate>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Date>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let opt: Option<String> = Option::deserialize(deserializer)?;
         match opt {
-            Some(s) if !s.is_empty() => NaiveDate::parse_from_str(&s, FORMAT)
+            Some(s) if !s.is_empty() => Date::strptime(FORMAT, &s)
                 .map(Some)
                 .map_err(serde::de::Error::custom),
             _ => Ok(None),
@@ -436,8 +436,8 @@ mod tests {
     #[test]
     fn query_builder_full() {
         let query = AlpacaOptionContractQuery::new(vec!["AAPL".into(), "TSLA".into()])
-            .expiration_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-            .expiration_lte(NaiveDate::from_ymd_opt(2024, 3, 31).unwrap())
+            .expiration_gte(jiff::civil::date(2024, 1, 1))
+            .expiration_lte(jiff::civil::date(2024, 3, 31))
             .strike_gte(dec!(100))
             .strike_lte(dec!(200))
             .call_only()
@@ -531,10 +531,7 @@ mod tests {
         assert_eq!(contract.size, dec!(100));
         assert_eq!(contract.kind(), Some(OptionKind::Call));
         assert_eq!(contract.exercise(), Some(OptionExercise::American));
-        assert_eq!(
-            contract.expiration_date,
-            NaiveDate::from_ymd_opt(2024, 1, 19).unwrap()
-        );
+        assert_eq!(contract.expiration_date, jiff::civil::date(2024, 1, 19));
     }
 
     #[test]

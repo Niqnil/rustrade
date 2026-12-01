@@ -133,6 +133,7 @@ impl<'de> serde::Deserialize<'de> for BitfinexMessage {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::Side;
     use rustrade_integration::{error::SocketError, serde::de::timestamp_from_epoch_duration};
@@ -145,7 +146,7 @@ mod tests {
                 r#"[420191,"te",[1225484398,{time_ms},0.08980641,19027.02807752]]"#
             ))
         };
-        let last_ms = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
+        let last_ms = Timestamp::MAX.as_millisecond();
         assert!(trade(&last_ms.to_string()).is_ok());
         assert!(trade(&(last_ms + 1).to_string()).is_err());
         assert!(trade(&u64::MAX.to_string()).is_err());
@@ -170,10 +171,8 @@ mod tests {
                     channel_id: 420191,
                     payload: BitfinexPayload::Trade(BitfinexTrade {
                         id: 1225484398,
-                        time: timestamp_from_epoch_duration(Duration::from_millis(
-                            1665452200022,
-                        ))
-                        .unwrap(),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1665452200022))
+                            .unwrap(),
                         side: Side::Sell,
                         price: dec!(19027.02807752),
                         amount: dec!(0.08980641),
@@ -187,10 +186,8 @@ mod tests {
                     channel_id: 420191,
                     payload: BitfinexPayload::Trade(BitfinexTrade {
                         id: 1225484398,
-                        time: timestamp_from_epoch_duration(Duration::from_millis(
-                            1665452200022,
-                        ))
-                        .unwrap(),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1665452200022))
+                            .unwrap(),
                         side: Side::Buy,
                         price: dec!(19027.02807752),
                         amount: dec!(0.08980641),

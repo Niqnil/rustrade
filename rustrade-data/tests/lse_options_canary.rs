@@ -53,8 +53,12 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Datelike, Duration, NaiveDateTime, NaiveTime, Utc, Weekday};
 use futures::TryStreamExt;
+use jiff::tz::Offset;
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{DateTime, Time, Weekday},
+};
 use rust_decimal::Decimal;
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::options::LseOptionPrint;
@@ -77,7 +81,7 @@ const UNDERLYING: &str = "SPY";
 
 /// 15:00 UTC is inside the US options session on both sides of the DST change (13:30–20:00 UTC in
 /// summer, 14:30–21:00 in winter), so the probe window never lands on a closed market by season.
-const PROBE_TIME: NaiveTime = NaiveTime::from_hms_opt(15, 0, 0).unwrap();
+const PROBE_TIME: Time = jiff::civil::time(15, 0, 0, 0);
 
 /// How far back to look for a session. A week always spans at least five weekdays, which absorbs a
 /// holiday; a feed with nothing in it has stopped.
@@ -96,18 +100,24 @@ fn client() -> Option<LseClient> {
 }
 
 /// The one-minute probe window on the most recent weekday that holds prints, and those prints.
-async fn recent_session(client: &LseClient) -> (DateTime<Utc>, Vec<LseOptionPrint>) {
-    let today = Utc::now().date_naive();
+async fn recent_session(client: &LseClient) -> (Timestamp, Vec<LseOptionPrint>) {
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
 
     for days_back in 1..=LOOKBACK_DAYS {
-        let day = today - Duration::days(days_back);
-        if matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+        let day = today - SignedDuration::from_hours(24 * days_back);
+        if matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday) {
             continue;
         }
 
-        let start = day.and_time(PROBE_TIME).and_utc();
+        let start = Offset::UTC
+            .to_timestamp(day.to_datetime(PROBE_TIME))
+            .unwrap();
         let prints = client
-            .collect_option_flow(Some(UNDERLYING), start, start + Duration::minutes(1))
+            .collect_option_flow(
+                Some(UNDERLYING),
+                start,
+                start + SignedDuration::from_mins(1),
+            )
             .await
             .expect("option flow fetch");
 
@@ -138,17 +148,18 @@ fn busiest_ticker(prints: &[LseOptionPrint]) -> String {
 }
 
 /// One raw page of the tape in `[start, end)`, oldest first, as JSON rows.
-async fn raw_page(start: DateTime<Utc>, end: DateTime<Utc>, limit: usize) -> Vec<Value> {
+async fn raw_page(start: Timestamp, end: Timestamp, limit: usize) -> Vec<Value> {
     let key = std::env::var(KEY_ENV).expect("key checked above");
-    let format = "%Y-%m-%d %H:%M:%S%.f";
+    // Nine fraction digits whatever the instant: the provider accepts the bound to the nanosecond.
+    let format = "%Y-%m-%d %H:%M:%S%.9f";
     let page: Value = reqwest::Client::new()
         .get(FLOW_URL)
         .header("x-api-key", key)
         .header("user-agent", "rustrade-data-canary")
         .query(&[
             ("underlying", UNDERLYING.to_owned()),
-            ("from", start.format(format).to_string()),
-            ("to", end.format(format).to_string()),
+            ("from", start.strftime(format).to_string()),
+            ("to", end.strftime(format).to_string()),
             ("order", "asc".to_owned()),
             ("limit", limit.to_string()),
         ])
@@ -164,11 +175,14 @@ async fn raw_page(start: DateTime<Utc>, end: DateTime<Utc>, limit: usize) -> Vec
 }
 
 /// A raw row's `ts`, to the nanosecond.
-fn row_time(row: &Value) -> DateTime<Utc> {
+fn row_time(row: &Value) -> Timestamp {
     let ts = row["ts"].as_str().expect("a string ts");
-    NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S%.f")
-        .unwrap_or_else(|error| panic!("ts {ts:?}: {error}"))
-        .and_utc()
+    Offset::UTC
+        .to_timestamp(
+            DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", ts)
+                .unwrap_or_else(|error| panic!("ts {ts:?}: {error}")),
+        )
+        .unwrap()
 }
 
 /// Rows in a canonical order, so two reads compare whatever order ties came back in.
@@ -184,7 +198,7 @@ fn canonical(rows: &[Value]) -> Vec<String> {
 async fn the_print_tape_is_live_and_decodes() {
     let Some(client) = client() else { return };
     let (start, prints) = recent_session(&client).await;
-    let end = start + Duration::minutes(1);
+    let end = start + SignedDuration::from_mins(1);
 
     assert!(
         prints.windows(2).all(|pair| pair[0].time <= pair[1].time),
@@ -218,7 +232,7 @@ async fn the_print_tape_is_live_and_decodes() {
             "print of {ticker} has no strike"
         );
         assert!(
-            print.contract.expiry >= print.time.date_naive(),
+            print.contract.expiry >= Offset::UTC.to_datetime(print.time).date(),
             "print of {ticker} is for a contract that had already expired"
         );
     }
@@ -242,7 +256,7 @@ async fn paging_by_time_returns_exactly_what_one_page_returns() {
     let (start, _) = recent_session(&client).await;
     // SPY prints some 350 times a second mid-session (21,095 in one minute, measured 2026-11-25),
     // so two seconds fit one page with room to spare.
-    let end = start + Duration::seconds(2);
+    let end = start + SignedDuration::from_secs(2);
 
     let whole = raw_page(start, end, MAX_PAGE_ROWS).await;
     assert!(!whole.is_empty(), "the probe window emptied between reads");
@@ -270,7 +284,7 @@ async fn paging_by_time_returns_exactly_what_one_page_returns() {
                 "a full page at one instant; raise the limit"
             );
             walked.extend(page);
-            cursor = latest + Duration::nanoseconds(1);
+            cursor = latest + SignedDuration::from_nanos(1);
         } else {
             walked.extend(page.into_iter().filter(|row| row_time(row) < latest));
             cursor = latest;
@@ -320,7 +334,10 @@ async fn candles_and_greeks_exist_for_a_contract_that_printed() {
     let Some(client) = client() else { return };
     let (start, prints) = recent_session(&client).await;
     let ticker = busiest_ticker(&prints);
-    let (from, to) = (start - Duration::hours(1), start + Duration::hours(1));
+    let (from, to) = (
+        start - SignedDuration::from_hours(1),
+        start + SignedDuration::from_hours(1),
+    );
 
     let candles: Vec<_> = client
         .fetch_option_candles(&ticker, CandleInterval::Min1, from, to)

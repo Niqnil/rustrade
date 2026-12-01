@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Example code: panics acceptable for demonstration
 
-use chrono::{TimeZone, Utc};
 use futures::StreamExt;
+use jiff::Timestamp;
 use rustrade_data::{
     exchange::{
         binance::{futures::BinanceFuturesUsd, spot::BinanceSpot},
@@ -114,8 +114,8 @@ fn init_logging() {
 }
 
 fn put_contract() -> MarketDataOptionContract {
-    let expiry = Utc.timestamp_millis_opt(1758844800000).unwrap();
-    if expiry < Utc::now() {
+    let expiry = Timestamp::from_millisecond(1758844800000).unwrap();
+    if expiry < Timestamp::now() {
         panic!("Put contract has expired, please configure a non-expired instrument")
     }
     MarketDataOptionContract {
@@ -127,16 +127,16 @@ fn put_contract() -> MarketDataOptionContract {
 }
 
 fn future_contract_expiry() -> MarketDataFutureContract {
-    let expiry = Utc.timestamp_millis_opt(1743120000000).unwrap();
-    if expiry < Utc::now() {
+    let expiry = Timestamp::from_millisecond(1743120000000).unwrap();
+    if expiry < Timestamp::now() {
         panic!("Future contract has expired, please configure a non-expired instrument")
     }
     MarketDataFutureContract { expiry }
 }
 
 fn call_contract() -> MarketDataOptionContract {
-    let expiry = Utc.timestamp_millis_opt(1758844800000).unwrap();
-    if expiry < Utc::now() {
+    let expiry = Timestamp::from_millisecond(1758844800000).unwrap();
+    if expiry < Timestamp::now() {
         panic!("Future contract has expired, please configure a non-expired instrument")
     }
 

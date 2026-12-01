@@ -4565,8 +4565,6 @@ name = "rustrade-data"
 version = "0.23.0"
 dependencies = [
  "async-stream",
- "chrono",
- "chrono-tz",
  "criterion",
  "csv",
  "databento",
@@ -4579,6 +4577,7 @@ dependencies = [
  "hyperliquid_rust_sdk",
  "ibapi",
  "itertools 0.15.0",
+ "jiff",
  "parking_lot",
  "parquet",
  "quick-xml",

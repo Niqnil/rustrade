@@ -1038,7 +1038,8 @@ async fn test_sip_quote_stream_receives_data() {
 // Options Market Data Tests (REST API - available 24/7)
 // ============================================================================
 
-use chrono::Utc;
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::exchange::alpaca::options::{
     AlpacaOptionContractQuery, AlpacaOptionFeed, AlpacaOptionsClient,
 };
@@ -1054,8 +1055,8 @@ async fn test_fetch_aapl_option_contracts() {
     let client = AlpacaOptionsClient::from_env().expect("Failed to create options client");
 
     // Query AAPL options expiring in the next 60 days
-    let today = Utc::now().date_naive();
-    let sixty_days = today + chrono::Duration::days(60);
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+    let sixty_days = today + SignedDuration::from_hours(1440);
 
     let query = AlpacaOptionContractQuery::new(vec!["AAPL".into()])
         .expiration_gte(today)
@@ -1117,8 +1118,8 @@ async fn test_fetch_call_options_only() {
 
     let client = AlpacaOptionsClient::from_env().expect("Failed to create options client");
 
-    let today = Utc::now().date_naive();
-    let thirty_days = today + chrono::Duration::days(30);
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+    let thirty_days = today + SignedDuration::from_hours(720);
 
     let query = AlpacaOptionContractQuery::new(vec!["AAPL".into()])
         .expiration_gte(today)
@@ -1156,8 +1157,8 @@ async fn test_fetch_aapl_chain_snapshot_with_greeks() {
     let client = AlpacaOptionsClient::from_env().expect("Failed to create options client");
 
     // First get some contracts
-    let today = Utc::now().date_naive();
-    let thirty_days = today + chrono::Duration::days(30);
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+    let thirty_days = today + SignedDuration::from_hours(720);
 
     // `limit` is the PAGE SIZE, not a cap on results: `fetch_contracts` pages until the
     // chain is exhausted. A page size of 10 walks the whole 30-day AAPL chain ten contracts
@@ -1262,8 +1263,8 @@ async fn test_fetch_opra_snapshots() {
     let client = AlpacaOptionsClient::from_env().expect("Failed to create options client");
 
     // Get some AAPL contracts
-    let today = Utc::now().date_naive();
-    let thirty_days = today + chrono::Duration::days(30);
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+    let thirty_days = today + SignedDuration::from_hours(720);
 
     let query = AlpacaOptionContractQuery::new(vec!["AAPL".into()])
         .expiration_gte(today)

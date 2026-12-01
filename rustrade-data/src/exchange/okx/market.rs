@@ -1,9 +1,6 @@
 use super::Okx;
 use crate::{Identifier, instrument::MarketInstrumentData, subscription::Subscription};
-use chrono::{
-    DateTime, Utc,
-    format::{DelayedFormat, StrftimeItems},
-};
+use jiff::{Timestamp, tz::Offset};
 use rustrade_instrument::{
     Keyed,
     instrument::{
@@ -73,13 +70,13 @@ fn okx_market(instrument: &MarketDataInstrument) -> OkxMarket {
     })
 }
 
-/// Format the expiry `DateTime<Utc>` to be Okx API compatible: the UTC calendar date as `YYMMDD`.
+/// Format the expiry `Timestamp` to be Okx API compatible: the UTC calendar date as `YYMMDD`.
 ///
 /// eg/ "230526" (26th of May 2023)
 ///
 /// See docs: <https://www.okx.com/docs-v5/en/#rest-api-public-data-get-instruments>
-fn format_expiry<'a>(expiry: DateTime<Utc>) -> DelayedFormat<StrftimeItems<'a>> {
-    expiry.date_naive().format("%y%m%d")
+fn format_expiry(expiry: Timestamp) -> impl std::fmt::Display {
+    Offset::UTC.to_datetime(expiry).strftime("%y%m%d")
 }
 
 #[cfg(test)]
@@ -94,7 +91,7 @@ mod tests {
         },
     };
 
-    fn expiry(date: &str) -> DateTime<Utc> {
+    fn expiry(date: &str) -> Timestamp {
         format!("{date}T08:00:00Z").parse().unwrap()
     }
 

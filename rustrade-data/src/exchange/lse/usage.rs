@@ -7,7 +7,7 @@
 //! [`LseError::RateLimited`](super::error::LseError::RateLimited) carrying the provider's code,
 //! never as a silent stall or a blind retry; pacing against the figures here is the caller's call.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::SmolStr;
 use std::collections::BTreeMap;
@@ -55,7 +55,7 @@ pub struct LseUsage {
 #[non_exhaustive]
 pub struct LseRowAllowance {
     /// The UTC day `used_today` counts.
-    pub day: NaiveDate,
+    pub day: Date,
     /// Rows the key may read per day, or `None` when the plan has no daily cap. Past it the
     /// provider answers `429 rows-exhausted`.
     #[serde(deserialize_with = "deserialize_cap")]

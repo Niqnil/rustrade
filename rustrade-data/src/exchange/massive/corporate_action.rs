@@ -111,7 +111,6 @@ fn map_split(split: StockSplit) -> Option<CorporateAction<SmolStr>> {
 #[allow(clippy::unwrap_used)] // Tests should panic on unexpected values
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
     use rust_decimal::Decimal;
     use rustrade_instrument::corporate_action::SplitRatio;
 
@@ -119,8 +118,8 @@ mod tests {
     fn build_split_queries_fans_out_per_symbol() {
         let filter = CorporateActionFilter::new(
             vec![SmolStr::new("AAPL"), SmolStr::new("NVDA")],
-            NaiveDate::from_ymd_opt(2020, 1, 1),
-            NaiveDate::from_ymd_opt(2024, 12, 31),
+            Some(jiff::civil::date(2020, 1, 1)),
+            Some(jiff::civil::date(2024, 12, 31)),
         );
 
         let queries = build_split_queries(&filter);
@@ -134,7 +133,7 @@ mod tests {
 
     #[test]
     fn build_split_queries_empty_symbols_is_one_unfiltered_query() {
-        let filter = CorporateActionFilter::new(vec![], NaiveDate::from_ymd_opt(2023, 1, 1), None);
+        let filter = CorporateActionFilter::new(vec![], Some(jiff::civil::date(2023, 1, 1)), None);
 
         let queries = build_split_queries(&filter);
         assert_eq!(queries.len(), 1);
@@ -147,7 +146,7 @@ mod tests {
     fn map_split_computes_forward_ratio() {
         let split = StockSplit {
             ticker: "AAPL".to_string(),
-            execution_date: NaiveDate::from_ymd_opt(2020, 8, 31).unwrap(),
+            execution_date: jiff::civil::date(2020, 8, 31),
             split_to: Decimal::from(4),
             split_from: Decimal::from(1),
         };
@@ -161,14 +160,14 @@ mod tests {
             }
         );
         // Pins the provenance: `effective_date` is mapped from the raw split's `execution_date`.
-        assert_eq!(action.effective_date, NaiveDate::from_ymd_opt(2020, 8, 31));
+        assert_eq!(action.effective_date, Some(jiff::civil::date(2020, 8, 31)));
     }
 
     #[test]
     fn map_split_drops_degenerate_ratio() {
         let split = StockSplit {
             ticker: "BAD".to_string(),
-            execution_date: NaiveDate::from_ymd_opt(2023, 1, 1).unwrap(),
+            execution_date: jiff::civil::date(2023, 1, 1),
             split_to: Decimal::from(1),
             split_from: Decimal::ZERO,
         };
@@ -191,7 +190,7 @@ mod tests {
                     CorporateActionKind::StockSplit {
                         ratio: SplitRatio::new(Decimal::from(3)).unwrap(),
                     },
-                    NaiveDate::from_ymd_opt(2022, 8, 25),
+                    Some(jiff::civil::date(2022, 8, 25)),
                 ))])
             }
         }

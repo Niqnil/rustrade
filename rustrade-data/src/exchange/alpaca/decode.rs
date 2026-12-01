@@ -14,7 +14,7 @@ use crate::{
     subscription::{Map, SubscriptionKind},
     transformer::ExchangeTransformer,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Transformer, protocol::websocket::WsMessage, subscription::SubscriptionId,
@@ -29,7 +29,7 @@ pub trait AlpacaMessage {
     fn subscription_id(&self) -> &SubscriptionId;
 
     /// When the venue says the message's event happened.
-    fn time_exchange(&self) -> DateTime<Utc>;
+    fn time_exchange(&self) -> Timestamp;
 }
 
 /// How one Alpaca channel's messages decode into events.
@@ -103,7 +103,7 @@ where
     type OutputIter = Vec<Result<Self::Output, Self::Error>>;
 
     fn transform(&mut self, input: Self::Input) -> Self::OutputIter {
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
 
         input
             .into_iter()
@@ -159,8 +159,8 @@ mod tests {
             &self.id
         }
 
-        fn time_exchange(&self) -> DateTime<Utc> {
-            DateTime::<Utc>::from_timestamp(i64::from(self.n), 0).unwrap()
+        fn time_exchange(&self) -> Timestamp {
+            Timestamp::new(i64::from(self.n), 0).unwrap()
         }
     }
 
@@ -211,7 +211,7 @@ mod tests {
             (event.exchange, event.instrument, event.kind),
             (ExchangeId::AlpacaIex, 1, 2)
         );
-        assert_eq!(event.time_exchange.timestamp(), 2);
+        assert_eq!(event.time_exchange.as_second(), 2);
         assert!(matches!(results[1], Err(DataError::Socket(_))));
         assert_eq!(results[2].as_ref().unwrap().kind, 6);
         // The unidentified message never reached the decoder.

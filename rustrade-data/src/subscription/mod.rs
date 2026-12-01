@@ -481,7 +481,7 @@ mod tests {
 
     mod supports {
         use super::*;
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rust_decimal::Decimal;
         use rustrade_instrument::{
             exchange::ExchangeId,
@@ -592,7 +592,7 @@ mod tests {
             MarketDataInstrumentKind::Option(MarketDataOptionContract {
                 kind: OptionKind::Call,
                 exercise: OptionExercise::American,
-                expiry: DateTime::<Utc>::MAX_UTC,
+                expiry: Timestamp::MAX,
                 strike: Decimal::ONE,
             })
         }
@@ -814,6 +814,7 @@ mod tests {
 
     mod supports_massive {
         use super::*;
+        use jiff::Timestamp;
         use rustrade_instrument::instrument::{
             kind::option::{OptionExercise, OptionKind},
             market_data::kind::MarketDataOptionContract,
@@ -823,7 +824,7 @@ mod tests {
             MarketDataInstrumentKind::Option(MarketDataOptionContract {
                 kind: OptionKind::Call,
                 exercise: OptionExercise::American,
-                expiry: chrono::DateTime::<chrono::Utc>::MAX_UTC,
+                expiry: Timestamp::MAX,
                 strike: rust_decimal::Decimal::ONE,
             })
         }

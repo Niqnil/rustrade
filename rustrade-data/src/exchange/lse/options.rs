@@ -1,14 +1,14 @@
 //! US equity and ETF option prints, chains, candles and Greeks from LSE Data 3.0.
 //!
 //! ```no_run
-//! # use chrono::{Duration, TimeZone, Utc};
+//! # use jiff::{SignedDuration, Timestamp};
 //! # use futures::StreamExt;
 //! # use rustrade_data::exchange::lse::client::LseClient;
 //! # use rustrade_data::exchange::lse::error::LseError;
 //! # async fn example() -> Result<(), LseError> {
 //! let client = LseClient::from_env()?;
-//! let start = Utc.with_ymd_and_hms(2026, 11, 25, 15, 0, 0).unwrap();
-//! let end = start + Duration::minutes(5);
+//! let start = "2026-11-25T15:00:00Z".parse::<jiff::Timestamp>().unwrap();
+//! let end = start + SignedDuration::from_mins(5);
 //!
 //! let prints = client.fetch_option_flow(Some("SPY"), start, end);
 //! futures::pin_mut!(prints);
@@ -65,8 +65,8 @@ use crate::subscription::{
     trade::PublicTrade,
 };
 use async_stream::try_stream;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::{Stream, StreamExt};
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use rustrade_instrument::{exchange::ExchangeId, instrument::kind::option::OptionKind};
 use serde::{Deserialize, Serialize};
@@ -84,14 +84,11 @@ use tracing::debug;
 /// [`LseError::InvalidInput`]: the caller asked for a range that ends too recently, and an
 /// earlier `end` fixes it. A floor informed by observation, not a
 /// guarantee.
-pub const OPTION_FLOW_SETTLE_MARGIN: TimeDelta = TimeDelta::seconds(60);
-
-/// Format of a print-tape bound: UTC, with the fraction the provider accepts (to the nanosecond).
-const FLOW_BOUND_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
+pub const OPTION_FLOW_SETTLE_MARGIN: SignedDuration = SignedDuration::from_secs(60);
 
 /// The widest window one walk step pages through. The provider refuses a sweep of the whole tape
 /// (no underlying) over more than seven days; a day keeps every window well inside that.
-const MAX_FLOW_WINDOW: TimeDelta = TimeDelta::days(1);
+const MAX_FLOW_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// Rows asked for per page of the print tape: the provider's maximum.
 const FLOW_PAGE_ROWS: u32 = 5000;
@@ -116,7 +113,7 @@ pub struct LseOptionContract {
     /// [`ticker`](Self::ticker), so it is exact and spells the ticker back.
     pub strike: Decimal,
     /// Read from [`ticker`](Self::ticker), like `kind` and `strike`.
-    pub expiry: NaiveDate,
+    pub expiry: Date,
 }
 
 impl LseOptionContract {
@@ -167,7 +164,7 @@ pub fn rest_symbol(ticker: &str) -> Option<SmolStr> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LseOptionPrint {
     /// When the print was recorded, UTC, to the nanosecond.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub contract: LseOptionContract,
     /// The provider's number for the contract.
     pub pair_id: u64,
@@ -234,7 +231,7 @@ pub struct LseOptionChainEntry {
     /// The contract's last trade price, if it has traded.
     pub last_price: Option<Decimal>,
     /// When it last traded.
-    pub last_trade_at: Option<DateTime<Utc>>,
+    pub last_trade_at: Option<Timestamp>,
     /// Contracts traded today.
     pub volume_today: Option<u64>,
     /// Notional premium traded today.
@@ -243,7 +240,7 @@ pub struct LseOptionChainEntry {
     /// then.
     pub greeks: OptionGreeks,
     /// When the Greeks were computed.
-    pub greeks_at: Option<DateTime<Utc>>,
+    pub greeks_at: Option<Timestamp>,
 }
 
 /// One page of an option chain.
@@ -254,7 +251,7 @@ pub struct LseOptionChain {
     pub underlying: SmolStr,
     /// The underlying's price, and when it was taken.
     pub underlying_price: Option<Decimal>,
-    pub underlying_at: Option<DateTime<Utc>>,
+    pub underlying_at: Option<Timestamp>,
     /// How many contracts matched the filters, across every page.
     pub contracts: u64,
     /// This page's contracts.
@@ -266,9 +263,9 @@ pub struct LseOptionChain {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LseOptionMinuteGreeks {
     /// The minute's close: its open plus one minute. The instant the figures are stamped with.
-    pub close_time: DateTime<Utc>,
+    pub close_time: Timestamp,
     /// The instant of the option price the figures were computed from.
-    pub price_at: Option<DateTime<Utc>>,
+    pub price_at: Option<Timestamp>,
     /// The option price the figures were computed from.
     pub option_price: Option<Decimal>,
     /// Where that price came from, as the provider names it.
@@ -301,7 +298,7 @@ impl LseOptionMinuteGreeks {
 }
 
 fn option_event<InstrumentKey>(
-    time: DateTime<Utc>,
+    time: Timestamp,
     instrument: InstrumentKey,
     kind: DataKind,
 ) -> MarketEvent<InstrumentKey, DataKind> {
@@ -342,7 +339,7 @@ struct FlowRow {
 }
 
 impl FlowRow {
-    fn into_print(self, time: DateTime<Utc>) -> Result<LseOptionPrint, LseError> {
+    fn into_print(self, time: Timestamp) -> Result<LseOptionPrint, LseError> {
         Ok(LseOptionPrint {
             time,
             contract: LseOptionContract::from_row(self.ticker, self.underlying)?,
@@ -414,7 +411,7 @@ struct ChainPage {
 }
 
 /// Parse an optional provider timestamp.
-fn optional_time(label: Option<&str>) -> Result<Option<DateTime<Utc>>, LseError> {
+fn optional_time(label: Option<&str>) -> Result<Option<Timestamp>, LseError> {
     label
         .filter(|label| !label.is_empty())
         .map(parse_provider_time)
@@ -516,12 +513,12 @@ impl GreeksColumns {
         let open = parse_provider_time(
             cell(record, self.time).ok_or(LseError::NullValue { column: "time" })?,
         )?;
-        let close_time =
-            open.checked_add_signed(TimeDelta::minutes(1))
-                .ok_or(LseError::TimestampOverflow {
-                    open,
-                    interval: CandleInterval::Min1,
-                })?;
+        let close_time = open
+            .checked_add(SignedDuration::from_mins(1))
+            .map_err(|_| LseError::TimestampOverflow {
+                open,
+                interval: CandleInterval::Min1,
+            })?;
 
         Ok(LseOptionMinuteGreeks {
             close_time,
@@ -566,8 +563,8 @@ impl LseClient {
         &'a self,
         ticker: &'a str,
         interval: CandleInterval,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> impl Stream<Item = Result<Candle, LseError>> + 'a {
         try_stream! {
             let symbol = rest_symbol(ticker).ok_or_else(|| LseError::InvalidInput {
@@ -602,8 +599,8 @@ impl LseClient {
     pub fn fetch_option_greeks<'a>(
         &'a self,
         ticker: &'a str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> impl Stream<Item = Result<LseOptionMinuteGreeks, LseError>> + 'a {
         try_stream! {
             let symbol = rest_symbol(ticker).ok_or_else(|| LseError::InvalidInput {
@@ -615,7 +612,7 @@ impl LseClient {
                 })?;
             }
 
-            let mut previous: Option<DateTime<Utc>> = None;
+            let mut previous: Option<Timestamp> = None;
             for window in windows(CandleInterval::Min1, start, end, self.chunk_bars().get()) {
                 let (from, to) = window.bounds();
                 let query = [
@@ -639,7 +636,7 @@ impl LseClient {
                 let mut minutes = Vec::with_capacity(records.len());
                 for record in &records {
                     let minute = columns.parse(record)?;
-                    let open = minute.close_time - TimeDelta::minutes(1);
+                    let open = minute.close_time - SignedDuration::from_mins(1);
                     if open < window_start || open >= window_end {
                         Err(LseError::UnexpectedCandleRange {
                             symbol: symbol.to_string(),
@@ -741,8 +738,8 @@ impl LseClient {
     pub fn fetch_option_flow<'a>(
         &'a self,
         underlying: Option<&'a str>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> impl Stream<Item = Result<LseOptionPrint, LseError>> + 'a {
         try_stream! {
             if start > end {
@@ -750,30 +747,30 @@ impl LseClient {
                     message: format!("start ({start}) must not be after end ({end})"),
                 })?;
             }
-            let settled_until = Utc::now() - OPTION_FLOW_SETTLE_MARGIN;
+            let settled_until = Timestamp::now() - OPTION_FLOW_SETTLE_MARGIN;
             if end > settled_until {
                 Err(LseError::InvalidInput {
                     message: format!(
                         "end ({end}) is within the {}s settle margin of now: the provider can \
                          serve a window that recent incomplete with no indication, so it is \
                          refused rather than returned short (see OPTION_FLOW_SETTLE_MARGIN)",
-                        OPTION_FLOW_SETTLE_MARGIN.num_seconds()
+                        OPTION_FLOW_SETTLE_MARGIN.as_secs()
                     ),
                 })?;
             }
 
-            let mut previous: Option<DateTime<Utc>> = None;
+            let mut previous: Option<Timestamp> = None;
             let mut window_start = start;
             while window_start < end {
                 let window_end = window_start
-                    .checked_add_signed(MAX_FLOW_WINDOW)
+                    .checked_add(MAX_FLOW_WINDOW)
                     .map_or(end, |candidate| candidate.min(end));
                 let mut cursor = window_start;
 
                 while cursor < window_end {
                     let mut query = vec![
-                        ("from", cursor.format(FLOW_BOUND_FORMAT).to_string()),
-                        ("to", window_end.format(FLOW_BOUND_FORMAT).to_string()),
+                        ("from", super::bound_time(cursor)),
+                        ("to", super::bound_time(window_end)),
                         ("order", "asc".to_owned()),
                         ("limit", FLOW_PAGE_ROWS.to_string()),
                     ];
@@ -849,7 +846,7 @@ impl LseClient {
                         }
                         // `latest` is before `window_end`, so one nanosecond on is representable.
                         cursor = latest
-                            .checked_add_signed(TimeDelta::nanoseconds(1))
+                            .checked_add(SignedDuration::from_nanos(1))
                             .unwrap_or(window_end);
                     } else {
                         // Hold back the latest instant's group, which the page may have split; the
@@ -880,8 +877,8 @@ impl LseClient {
     pub async fn collect_option_flow(
         &self,
         underlying: Option<&str>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<Vec<LseOptionPrint>, LseError> {
         let stream = self.fetch_option_flow(underlying, start, end);
         futures::pin_mut!(stream);
@@ -925,7 +922,7 @@ mod tests {
         assert_eq!((print.pair_id, print.size), (42, 3));
         assert_eq!((print.price, print.premium), (dec!(1), dec!(300)));
         assert_eq!(print.venue, "A");
-        assert_eq!(print.time.timestamp_subsec_nanos(), 75_000_123);
+        assert_eq!(print.time.subsec_nanosecond(), 75_000_123);
         assert_eq!(
             print.greeks,
             OptionGreeks {
@@ -980,21 +977,18 @@ mod tests {
             .replace(r#""strike":10.5"#, r#""strike":10.499999999999998"#)
             .replace(r#""contract_type":"call""#, r#""contract_type":"put""#);
         let row: FlowRow = serde_json::from_str(&json).unwrap();
-        let contract = row.into_print(Utc::now()).unwrap().contract;
+        let contract = row.into_print(Timestamp::now()).unwrap().contract;
 
         assert_eq!(contract.strike.to_string(), "10.5");
         assert_eq!(contract.kind, OptionKind::Call);
-        assert_eq!(
-            contract.expiry,
-            NaiveDate::from_ymd_opt(2024, 1, 5).unwrap()
-        );
+        assert_eq!(contract.expiry, jiff::civil::date(2024, 1, 5));
     }
 
     #[test]
     fn a_ticker_that_is_not_osi_is_a_typed_error() {
         let json = FLOW_ROW.replace("\"ticker\":\"TEST240105C00010500\"", "\"ticker\":\"TEST\"");
         let row: FlowRow = serde_json::from_str(&json).unwrap();
-        let error = row.into_print(Utc::now()).unwrap_err();
+        let error = row.into_print(Timestamp::now()).unwrap_err();
 
         assert!(matches!(error, LseError::Deserialize { .. }));
         assert!(error.to_string().contains("\"TEST\""), "{error}");

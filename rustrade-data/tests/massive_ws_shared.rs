@@ -713,7 +713,7 @@ async fn candles_read_the_per_second_and_per_minute_channels() {
     );
 
     let candle = next_event(&mut candles).await;
-    assert_eq!(candle.kind.close_time.timestamp_millis(), 1759056060000);
+    assert_eq!(candle.kind.close_time.as_millisecond(), 1759056060000);
     assert_eq!(candle.kind.volume, Some(dec!(10.0)));
 }
 

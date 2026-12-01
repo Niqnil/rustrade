@@ -18,8 +18,8 @@
 // Integration test: panics on bad input are acceptable.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::Duration;
 use futures_util::StreamExt;
+use jiff::SignedDuration;
 use rust_decimal::Decimal;
 use rustrade_data::{
     exchange::hyperliquid::{
@@ -141,8 +141,8 @@ async fn test_historical_candles_all_intervals() {
     ];
 
     for interval in intervals {
-        let end_time = chrono::Utc::now();
-        let start_time = end_time - Duration::days(1);
+        let end_time = jiff::Timestamp::now();
+        let start_time = end_time - SignedDuration::from_hours(24);
 
         let request = HistoricalRequest {
             coin: "BTC".to_string(),

@@ -3,7 +3,7 @@ use crate::{
     exchange::bitmex::message::BitmexMessage,
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ pub type BitmexTrade = BitmexMessage<BitmexTradeInner>;
 ///```
 #[derive(Clone, PartialEq, PartialOrd, Debug, Deserialize, Serialize)]
 pub struct BitmexTradeInner {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub symbol: String,
     pub side: Side,
     #[serde(rename = "size")]
@@ -59,7 +59,7 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, BitmexTrade)>
                 .map(|trade| {
                     Ok(MarketEvent {
                         time_exchange: trade.timestamp,
-                        time_received: Utc::now(),
+                        time_received: Timestamp::now(),
                         exchange,
                         instrument: instrument.clone(),
                         kind: PublicTrade {
@@ -76,12 +76,13 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, BitmexTrade)>
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
 
     mod de {
         use super::*;
-        use chrono::{Duration, TimeZone};
+        use jiff::SignedDuration;
         use rust_decimal_macros::dec;
         use rustrade_integration::error::SocketError;
 
@@ -111,8 +112,8 @@ mod tests {
                     }
                     "#,
                     expected: Ok(BitmexTradeInner {
-                        timestamp: Utc.with_ymd_and_hms(2023, 2, 18, 9, 27, 59).unwrap()
-                            + Duration::milliseconds(701),
+                        timestamp: "2023-02-18T09:27:59Z".parse::<jiff::Timestamp>().unwrap()
+                            + SignedDuration::from_millis(701),
                         symbol: "XBTUSD".to_string(),
                         side: Side::Sell,
                         amount: dec!(200),
@@ -175,8 +176,8 @@ mod tests {
                     expected: Ok(BitmexTrade {
                         table: "trade".to_string(),
                         data: vec![BitmexTradeInner {
-                            timestamp: Utc.with_ymd_and_hms(2023, 2, 18, 9, 27, 59).unwrap()
-                                + Duration::milliseconds(701),
+                            timestamp: "2023-02-18T09:27:59Z".parse::<jiff::Timestamp>().unwrap()
+                                + SignedDuration::from_millis(701),
                             symbol: "XBTUSD".to_string(),
                             side: Side::Sell,
                             amount: dec!(200),

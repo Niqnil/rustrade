@@ -46,7 +46,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::price_band::{PriceBand, PriceBandUpdate},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_integration::subscription::SubscriptionId;
 use serde::{Deserialize, Deserializer};
@@ -79,7 +79,7 @@ pub struct AlpacaLuld {
     #[serde(rename = "i", default)]
     pub indicator: Option<SmolStr>,
     #[serde(rename = "t")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(rename = "z", default)]
     pub tape: Option<SmolStr>,
 }
@@ -89,7 +89,7 @@ impl AlpacaMessage for AlpacaLuld {
         &self.subscription_id
     }
 
-    fn time_exchange(&self) -> DateTime<Utc> {
+    fn time_exchange(&self) -> Timestamp {
         self.timestamp
     }
 }
@@ -215,10 +215,7 @@ mod tests {
         let input = r#"[{"T":"l","S":"IONM","u":3.24,"d":2.65,"i":"B","t":"2023-04-06T13:34:45.565004401Z","z":"C"},{"T":"s","S":"IONM","sc":"H","t":"2023-04-06T13:34:45Z","z":"C"}]"#;
         let luld = luld(input);
         assert_eq!(luld.subscription_id.as_ref(), "lulds|IONM");
-        assert_eq!(
-            luld.timestamp.to_rfc3339(),
-            "2023-04-06T13:34:45.565004401+00:00"
-        );
+        assert_eq!(luld.timestamp.to_string(), "2023-04-06T13:34:45.565004401Z");
 
         let band = AlpacaLuldDecoder.decode(luld).unwrap();
 

@@ -16,8 +16,8 @@
 //!
 //! The frames are synthetic, built to each venue's documented shape.
 
-use chrono::{DateTime, Utc};
 use criterion::{Criterion, Throughput};
+use jiff::Timestamp;
 use rustrade_data::exchange::{
     binance::trade::BinanceTrade, gateio::spot::trade::GateioSpotTrade,
     kraken::trade::KrakenTrades, okx::trade::OkxTrades,
@@ -38,7 +38,7 @@ fn benchmark_decode() {
 struct EpochMs(
     #[serde(deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp")]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
-    DateTime<Utc>,
+    Timestamp,
 );
 
 /// A timestamp read as a string holding an integer number of milliseconds (OKX).
@@ -48,7 +48,7 @@ struct StrEpochMs(
         deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_timestamp"
     )]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
-    DateTime<Utc>,
+    Timestamp,
 );
 
 /// A timestamp read as a string holding a decimal number of milliseconds (Gate.io).
@@ -58,7 +58,7 @@ struct StrDecimalEpochMs(
         deserialize_with = "rustrade_integration::serde::de::de_str_f64_epoch_ms_as_timestamp"
     )]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
-    DateTime<Utc>,
+    Timestamp,
 );
 
 /// A timestamp read as a string holding a decimal number of seconds. A public reader no built-in
@@ -69,25 +69,25 @@ struct StrDecimalEpochS(
         deserialize_with = "rustrade_integration::serde::de::de_str_decimal_epoch_s_as_timestamp"
     )]
     #[allow(dead_code)] // Only built by the decode being timed; the value is never read
-    DateTime<Utc>,
+    Timestamp,
 );
 
 fn bench_timestamp(c: &mut Criterion) {
     let mut group = c.benchmark_group("timestamp");
     group.throughput(Throughput::Elements(1));
 
-    bench_read::<DateTime<Utc>>(&mut group, "rfc3339_whole", r#""2026-05-04T14:30:00Z""#);
-    bench_read::<DateTime<Utc>>(
+    bench_read::<Timestamp>(&mut group, "rfc3339_whole", r#""2026-05-04T14:30:00Z""#);
+    bench_read::<Timestamp>(
         &mut group,
         "rfc3339_millis",
         r#""2026-05-04T14:30:00.123Z""#,
     );
-    bench_read::<DateTime<Utc>>(
+    bench_read::<Timestamp>(
         &mut group,
         "rfc3339_micros",
         r#""2026-05-04T14:30:00.123456Z""#,
     );
-    bench_read::<DateTime<Utc>>(
+    bench_read::<Timestamp>(
         &mut group,
         "rfc3339_nanos",
         r#""2026-05-04T14:30:00.123456789Z""#,
@@ -101,7 +101,7 @@ fn bench_timestamp(c: &mut Criterion) {
     );
     bench_read::<StrDecimalEpochS>(&mut group, "str_decimal_epoch_s", r#""1777905000.123456""#);
 
-    let time: DateTime<Utc> = serde_json::from_str(r#""2026-05-04T14:30:00.123456789Z""#).unwrap();
+    let time: Timestamp = serde_json::from_str(r#""2026-05-04T14:30:00.123456789Z""#).unwrap();
     group.bench_function("write_rfc3339", |b| {
         b.iter(|| serde_json::to_string(black_box(&time)).unwrap())
     });
