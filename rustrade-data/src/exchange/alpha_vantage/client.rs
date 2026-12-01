@@ -158,7 +158,9 @@ impl AlphaVantageClient {
     ///
     /// let day = Duration::from_secs(24 * 60 * 60);
     /// let free_key = NonZeroU32::new(25).unwrap();
-    /// let allowance = RequestAllowance::open("/var/tmp/alpha-vantage.allowance", free_key, day)?;
+    /// // A directory only this user can write; see the allowance's "Known limits".
+    /// let file = "/home/me/.local/state/app/alpha-vantage.allowance";
+    /// let allowance = RequestAllowance::open(file, free_key, day)?;
     /// let client = AlphaVantageClient::new("KEY")?.with_allowance(allowance);
     /// # Ok(())
     /// # }

@@ -21,9 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a request without sending it with the new `AlphaVantageError::Allowance`. A client without an
   allowance is unchanged. The file is guarded by an advisory lock on `<path>.lock`, with the file
   replaced whole on each change. A damaged file, or one opened with a window other than the one it
-  records, is an error, never read past. Same machine and local file systems only. The count only
-  approximates the provider's, which may reset on its own schedule, and requests made with the key
-  outside the file are not seen.
+  records, is an error, never read past. Same machine and local file systems only, in a directory
+  only the programs sharing the file can write. The count only approximates the provider's, which
+  may reset on its own schedule, and requests made with the key outside the file are not seen.
 
 - **`PositionSeed::with_orders_enter`: name the orders behind a seeded position** (`rustrade`).
   A seeded position named no order, so a charge on a loan its opening order took (`CashFlow::loan`,

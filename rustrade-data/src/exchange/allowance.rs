@@ -32,6 +32,10 @@
 //!   window is an error ([`AllowanceError::WindowMismatch`]): counting it over a shorter window
 //!   would drop requests other programs still count. The limit is the opener's own; programs may
 //!   share a file with different limits.
+//! - **A directory only the sharing programs can write.** Anyone who can write the directory can
+//!   change the count or break the lock, so keep the file in a directory of your own, such as a
+//!   per-user state directory, never one every user can write (`/tmp`, `/var/tmp`). The temporary
+//!   file is created afresh each time and never written through a link someone left in its place.
 //!
 //! # Example
 //! ```no_run
@@ -41,7 +45,9 @@
 //! # async fn example() -> Result<(), AllowanceError> {
 //! let day = Duration::from_secs(24 * 60 * 60);
 //! let limit = NonZeroU32::new(25).unwrap();
-//! let allowance = RequestAllowance::open("/var/tmp/alpha-vantage-key.allowance", limit, day)?;
+//! // A directory only this user can write, such as `$XDG_STATE_HOME/<app>`.
+//! let file = "/home/me/.local/state/app/alpha-vantage.allowance";
+//! let allowance = RequestAllowance::open(file, limit, day)?;
 //! println!("{} requests left", allowance.remaining().await?);
 //! match allowance.try_acquire().await {
 //!     Ok(()) => { /* send the request */ }
@@ -87,8 +93,9 @@ impl RequestAllowance {
     /// An allowance of `limit` requests in any rolling `window`, counted in the file at `path`.
     ///
     /// The file is created on the first request recorded, and `<path>.lock` and `<path>.tmp`
-    /// beside it are used too, so the directory must exist and be writable. Opening reads the file
-    /// once, under its lock, to check it, so it does blocking file I/O.
+    /// beside it are used too, so the directory must exist and be writable, by the programs sharing
+    /// the file only (see ["Known limits"](self#known-limits)). Opening reads the file once, under
+    /// its lock, to check it, so it does blocking file I/O.
     ///
     /// # Errors
     /// - [`AllowanceError::InvalidInput`] if `window` is zero or longer than a
@@ -433,6 +440,10 @@ impl Ledger {
 
     /// Replace the file with one holding `sent`: written whole to the temporary file, flushed to
     /// disk, and renamed over the file, so no reader sees it half written.
+    ///
+    /// The temporary file is removed (a link is removed itself, not its target) and created anew
+    /// with `create_new`, which never follows a link. So a link left at its path, or put there
+    /// between the two steps, fails the write instead of truncating the file it points to.
     fn write(&self, sent: &[Timestamp]) -> Result<(), AllowanceError> {
         let mut text = format!("{HEADER}\n{WINDOW_PREFIX}{}\n", self.window);
         for at in sent {
@@ -440,7 +451,16 @@ impl Ledger {
             let _ = writeln!(text, "{at}");
         }
         let temp_error = |e: io::Error| AllowanceError::file(&self.temp_path, &e);
-        let mut temp = File::create(&self.temp_path).map_err(temp_error)?;
+        match fs::remove_file(&self.temp_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(temp_error(e)),
+        }
+        let mut temp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.temp_path)
+            .map_err(temp_error)?;
         temp.write_all(text.as_bytes()).map_err(temp_error)?;
         temp.sync_all().map_err(temp_error)?;
         drop(temp);
@@ -453,10 +473,7 @@ impl Ledger {
     /// cannot be opened as a file.
     #[cfg(unix)]
     fn sync_directory(&self) -> Result<(), AllowanceError> {
-        let directory = match self.path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
+        let directory = directory_of(&self.path);
         File::open(directory)
             .and_then(|directory| directory.sync_all())
             .map_err(|e| AllowanceError::file(directory, &e))
@@ -465,6 +482,15 @@ impl Ledger {
     #[cfg(not(unix))]
     fn sync_directory(&self) -> Result<(), AllowanceError> {
         Ok(())
+    }
+}
+
+/// The directory holding `path`: its parent, or `.` for a bare file name.
+#[cfg(unix)]
+fn directory_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 
@@ -654,6 +680,29 @@ mod tests {
         assert!(!dir.path().join("key.allowance.tmp").exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_left_at_the_temporary_path_is_replaced_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ledger_path(&dir);
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "keep me").unwrap();
+        let temp = dir.path().join("key.allowance.tmp");
+        std::os::unix::fs::symlink(&victim, &temp).unwrap();
+        let clock = Clock::new();
+        let allowance = open(&path, 2, DAY, &clock);
+        allowance.try_acquire().await.unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(allowance.remaining().await.unwrap(), 1);
+
+        // A file left at the temporary path by a crash is replaced too.
+        fs::write(&temp, "stale").unwrap();
+        allowance.try_acquire().await.unwrap();
+        assert_eq!(allowance.remaining().await.unwrap(), 0);
+        assert!(!temp.exists());
+    }
+
     #[tokio::test]
     async fn a_request_dated_in_the_future_still_counts() {
         let dir = tempfile::tempdir().unwrap();
@@ -791,6 +840,34 @@ mod tests {
         };
         assert_eq!(kind, io::ErrorKind::NotFound);
         assert_eq!(named, dir.path().join("missing").join("key.allowance.lock"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_a_file_error_not_a_damaged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ledger_path(&dir);
+        // A directory where the file should be: reading it fails, and says so.
+        fs::create_dir(&path).unwrap();
+        let Err(AllowanceError::File { path: named, .. }) =
+            RequestAllowance::open(&path, limit(1), DAY)
+        else {
+            panic!("the file is a directory")
+        };
+        assert_eq!(named, path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_flushed_is_the_files_parent_or_the_current_one() {
+        assert_eq!(
+            directory_of(Path::new("/state/app/key.allowance")),
+            Path::new("/state/app")
+        );
+        assert_eq!(
+            directory_of(Path::new("app/key.allowance")),
+            Path::new("app")
+        );
+        assert_eq!(directory_of(Path::new("key.allowance")), Path::new("."));
     }
 
     #[test]
