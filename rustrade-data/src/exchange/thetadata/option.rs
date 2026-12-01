@@ -1,9 +1,7 @@
 //! Option lists, history and snapshots.
 
 use super::{
-    client::{
-        MAX_DAYS_DAILY, MAX_DAYS_INTRADAY, ThetaDataClient, TimeWindow, interval_params, max_days,
-    },
+    client::{MAX_DAYS_DAILY, ThetaDataClient, TimeWindow, interval_params, max_days},
     error::ThetaDataError,
     model::{Bar, EndOfDay, Expiration, Interval, Nbbo, OptionContract, OptionSelection, Row},
     time,
