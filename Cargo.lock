@@ -4505,13 +4505,13 @@ dependencies = [
 name = "rustrade"
 version = "0.23.0"
 dependencies = [
- "chrono",
  "criterion",
  "derive_more 2.1.1",
  "fnv",
  "futures",
  "indexmap 2.14.2",
  "itertools 0.15.0",
+ "jiff",
  "loom",
  "parking_lot",
  "pin-project",
@@ -4689,8 +4689,8 @@ dependencies = [
 name = "rustrade-pricing"
 version = "0.23.0"
 dependencies = [
- "chrono",
  "criterion",
+ "jiff",
  "libm",
  "rustrade-instrument",
  "thiserror 2.0.21",

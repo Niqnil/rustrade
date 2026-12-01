@@ -6,7 +6,7 @@ use crate::{
         mean::{MeanDrawdown, MeanDrawdownGenerator},
     },
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_execution::balance::{AssetBalance, Balance};
 use rustrade_integration::collection::snapshot::Snapshot;
@@ -141,11 +141,7 @@ impl TearSheetAssetGenerator {
     /// [`DrawdownGenerator`] tracks peak state and does not itself guard against out-of-order
     /// timestamps (the engine applies a staleness gate before calling this). `pub(crate)`: an
     /// internal helper for [`Self::update_from_balance`] and the engine's balance-apply path.
-    pub(crate) fn update_from_balance_parts(
-        &mut self,
-        balance: Balance,
-        time_exchange: DateTime<Utc>,
-    ) {
+    pub(crate) fn update_from_balance_parts(&mut self, balance: Balance, time_exchange: Timestamp) {
         self.balance_now = Some(balance);
 
         if let Some(next_drawdown) = self
@@ -186,11 +182,11 @@ impl TearSheetAssetGenerator {
 mod tests {
     use super::*;
     use crate::test_utils::time_plus_days;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::asset::AssetIndex;
 
-    fn balance(balance: Balance, time: DateTime<Utc>) -> AssetBalance<AssetIndex> {
+    fn balance(balance: Balance, time: Timestamp) -> AssetBalance<AssetIndex> {
         AssetBalance {
             asset: AssetIndex(0),
             balance,
@@ -198,8 +194,8 @@ mod tests {
         }
     }
 
-    fn duration_ms(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
-        end.signed_duration_since(start).num_milliseconds()
+    fn duration_ms(start: Timestamp, end: Timestamp) -> i64 {
+        i64::try_from(end.duration_since(start).as_millis()).unwrap()
     }
 
     #[test]
@@ -209,7 +205,7 @@ mod tests {
             expected: TearSheetAssetGenerator,
         }
 
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
 
         let mut generator = TearSheetAssetGenerator::init(&Timed::new(
             Balance::new(dec!(1.0), dec!(1.0)),
@@ -485,7 +481,7 @@ mod tests {
         );
 
         // A generator serialised before `basis` existed (field absent) loads as Gross.
-        let legacy = r#"{"balance_now":null,"drawdown":{"peak":null,"drawdown_max":"0","time_peak":null,"time_now":"-262143-01-01T00:00:00Z"},"drawdown_mean":{"count":0,"mean_drawdown":null},"drawdown_max":{"max":null}}"#;
+        let legacy = r#"{"balance_now":null,"drawdown":{"peak":null,"drawdown_max":"0","time_peak":null,"time_now":"-009999-01-02T01:59:59Z"},"drawdown_mean":{"count":0,"mean_drawdown":null},"drawdown_max":{"max":null}}"#;
         let generator: TearSheetAssetGenerator = serde_json::from_str(legacy).unwrap();
         assert_eq!(generator.basis, BalanceBasis::Gross);
     }
@@ -494,7 +490,7 @@ mod tests {
     /// would, because `net_asset == total` with no margin. (Default-Gross ⇒ no change for cash users.)
     #[test]
     fn cash_balance_gross_equals_net_asset() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let seed = Timed::new(Balance::new(dec!(100.0), dec!(100.0)), base_time);
 
         let mut gross = TearSheetAssetGenerator::init(&seed);
@@ -516,7 +512,7 @@ mod tests {
     /// stays the raw gross figure regardless of basis.
     #[test]
     fn margin_gross_tracks_total() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let seed = Timed::new(
             Balance::new_margin(dec!(200.0), dec!(50.0), dec!(150.0), dec!(0.0)),
             base_time,
@@ -535,7 +531,7 @@ mod tests {
     /// `balance_now.total` is still the raw gross 180 — only the drawdown basis changes.
     #[test]
     fn margin_net_asset_tracks_net() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let seed = Timed::new(
             Balance::new_margin(dec!(200.0), dec!(50.0), dec!(150.0), dec!(0.0)),
             base_time,
@@ -555,7 +551,7 @@ mod tests {
     /// loan and its interest out of holdings moves nothing further.
     #[test]
     fn net_asset_drawdown_counts_interest_as_it_accrues() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let seed = Timed::new(
             Balance::new_margin(dec!(200.0), dec!(200.0), dec!(150.0), dec!(0.0)),
             base_time,
@@ -583,7 +579,7 @@ mod tests {
     /// is silently dropped — no drawdown is ever recorded even though net moved.
     #[test]
     fn net_asset_zero_peak_silently_drops_drawdown() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         // Seed peak at net == 0 (fully borrowed): total 100, borrowed 100.
         let seed = Timed::new(
             Balance::new_margin(dec!(100.0), dec!(0.0), dec!(100.0), dec!(0.0)),
@@ -604,7 +600,7 @@ mod tests {
     /// `reset` preserves the configured basis rather than reverting to Gross.
     #[test]
     fn reset_preserves_basis() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let seed = Timed::new(Balance::new(dec!(100.0), dec!(100.0)), base_time);
         let mut generator = TearSheetAssetGenerator::init_with_basis(&seed, BalanceBasis::NetAsset);
 

@@ -69,8 +69,8 @@
 //! than the plan allows: a backtest over a shorter period than requested looks exactly like a
 //! successful run, so check the first bar's time against the range you asked for.
 
-use chrono::{DateTime, Duration, NaiveTime, Utc};
 use futures::StreamExt;
+use jiff::{SignedDuration, Timestamp, tz::Offset};
 use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
@@ -154,10 +154,15 @@ async fn main() {
         .collect::<Vec<_>>();
 
     // Whole days, ending at the start of yesterday (UTC), so the range is settled history.
-    let end: DateTime<Utc> = (Utc::now().date_naive() - Duration::days(1))
-        .and_time(NaiveTime::MIN)
-        .and_utc();
-    let start = end - Duration::days(60);
+    let yesterday = Offset::UTC
+        .to_datetime(Timestamp::now())
+        .date()
+        .yesterday()
+        .expect("today is not the first day jiff can name");
+    let end = Offset::UTC
+        .to_timestamp(yesterday.at(0, 0, 0, 0))
+        .expect("yesterday's midnight is a valid Timestamp");
+    let start = end - SignedDuration::from_hours(24 * 60);
 
     // The factory: called once at construction to resolve the first event's time, then once per
     // backtest. Everything provider-specific — fetching, pagination, the k-way merge, the

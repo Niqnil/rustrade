@@ -1,6 +1,6 @@
 //! Contract and market inputs to an option model, and the errors their validation raises.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 
 /// Seconds in the 365-day year that [`year_fraction`] divides by.
@@ -12,9 +12,9 @@ const SECONDS_PER_YEAR: f64 = 365.0 * 86_400.0;
 /// each [`CashDividend::time`]. Pass the exact instants, the expiry's time of day included (for
 /// example 16:00 New York for a US equity option on its last trading day), so an option's last
 /// hours are not rounded away. The result is negative when `end` is before `start`.
-pub fn year_fraction(start: DateTime<Utc>, end: DateTime<Utc>) -> f64 {
-    let delta = end - start;
-    let seconds = delta.num_seconds() as f64;
+pub fn year_fraction(start: Timestamp, end: Timestamp) -> f64 {
+    let delta = end.duration_since(start);
+    let seconds = delta.as_secs() as f64;
     let nanos = f64::from(delta.subsec_nanos());
     (seconds + nanos * 1e-9) / SECONDS_PER_YEAR
 }
@@ -250,7 +250,7 @@ pub enum PricingError {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::SignedDuration;
 
     fn inputs() -> OptionInputs {
         OptionInputs::new(
@@ -265,15 +265,15 @@ mod tests {
 
     #[test]
     fn year_fraction_counts_seconds_over_365_days() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let end = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let start: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let end: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
         assert_eq!(year_fraction(start, end), 1.0);
 
-        let half_day = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let half_day: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
         assert_eq!(year_fraction(start, half_day), 0.5 / 365.0);
         assert_eq!(year_fraction(half_day, start), -0.5 / 365.0);
 
-        let plus_half_second = start + chrono::Duration::milliseconds(500);
+        let plus_half_second = start + SignedDuration::from_millis(500);
         assert_eq!(
             year_fraction(start, plus_half_second),
             0.5 / SECONDS_PER_YEAR

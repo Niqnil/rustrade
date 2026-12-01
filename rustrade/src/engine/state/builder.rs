@@ -10,8 +10,8 @@ use crate::{
     },
     statistic::summary::asset::BalanceBasis,
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
+use jiff::Timestamp;
 use rustrade_execution::balance::{AssetBalance, Balance};
 use rustrade_instrument::{
     Keyed,
@@ -31,7 +31,7 @@ use tracing::{debug, warn};
 pub struct EngineStateBuilder<'a, GlobalData, FnInstrumentData> {
     instruments: &'a IndexedInstruments,
     trading_state: Option<TradingState>,
-    time_engine_start: Option<DateTime<Utc>>,
+    time_engine_start: Option<Timestamp>,
     global: GlobalData,
     balances: FnvHashMap<ExchangeAsset<AssetNameInternal>, Balance>,
     instrument_data_init: FnInstrumentData,
@@ -150,8 +150,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// Providing this is useful for back-test scenarios where the time should be seeded with a
     /// "historical" clock time (eg/ from first historical `MarketEvent`).
     ///
-    /// Defaults to `Utc::now`
-    pub fn time_engine_start(self, value: DateTime<Utc>) -> Self {
+    /// Defaults to `Timestamp::now`
+    pub fn time_engine_start(self, value: Timestamp) -> Self {
         Self {
             time_engine_start: Some(value),
             ..self
@@ -310,8 +310,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
 
         // Default if not provided
         let time_engine_start = time_engine_start.unwrap_or_else(|| {
-            debug!("EngineStateBuilder using Utc::now as time_engine_start default");
-            Utc::now()
+            debug!("EngineStateBuilder using Timestamp::now as time_engine_start default");
+            Timestamp::now()
         });
         let trading = trading_state.unwrap_or_default();
 
@@ -506,8 +506,8 @@ mod tests {
             .build()
     }
 
-    fn time(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn time(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn long_seed(instrument: &str, quantity_abs: Decimal) -> PositionSeed {
@@ -554,8 +554,8 @@ mod tests {
         // selected on the builder must surface on the generated summary.
         let mut generator = TradingSummaryGenerator::init(
             Decimal::ZERO,
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
+            Timestamp::MIN,
             &state.instruments,
             &state.assets,
         );

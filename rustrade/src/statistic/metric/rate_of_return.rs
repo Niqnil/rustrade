@@ -40,8 +40,8 @@ where
         TargetInterval: TimeInterval,
     {
         // Determine scale factor: linear scaling of Self Intervals in TargetIntervals
-        let target_secs = Decimal::from(target.interval().num_seconds());
-        let current_secs = Decimal::from(self.interval.interval().num_seconds());
+        let target_secs = Decimal::from(target.interval().as_secs());
+        let current_secs = Decimal::from(self.interval.interval().as_secs());
 
         let scale = target_secs
             .abs()
@@ -59,7 +59,7 @@ where
 mod tests {
     use super::*;
     use crate::statistic::time::{Annual252, Daily};
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn test_rate_of_return_custom_interval() {
         let mean_return = dec!(0.0025); // 0.25%
-        let time_period = TimeDelta::hours(4);
+        let time_period = SignedDuration::from_hours(4);
 
         let actual = RateOfReturn::calculate(mean_return, time_period);
 
@@ -145,14 +145,14 @@ mod tests {
         // Test scaling from 2 hours to 8 hours (linear scaling factor of 4)
         let two_hour = RateOfReturn {
             value: dec!(0.01), // 1% per 2 hours
-            interval: TimeDelta::hours(2),
+            interval: SignedDuration::from_hours(2),
         };
 
-        let actual = two_hour.scale(TimeDelta::hours(8));
+        let actual = two_hour.scale(SignedDuration::from_hours(8));
 
         let expected = RateOfReturn {
             value: dec!(0.04), // Should be 4% per 8 hours
-            interval: TimeDelta::hours(8),
+            interval: SignedDuration::from_hours(8),
         };
 
         assert_eq!(actual.value, expected.value);

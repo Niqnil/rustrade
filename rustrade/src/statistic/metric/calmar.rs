@@ -60,8 +60,8 @@ where
         TargetInterval: TimeInterval,
     {
         // Determine scale factor: square root of number of Self Intervals in TargetIntervals
-        let target_secs = Decimal::from(target.interval().num_seconds());
-        let current_secs = Decimal::from(self.interval.interval().num_seconds());
+        let target_secs = Decimal::from(target.interval().as_secs());
+        let current_secs = Decimal::from(self.interval.interval().as_secs());
 
         #[allow(clippy::expect_used)]
         // Zero-duration intervals yield Decimal::MAX (via unwrap_or); abs() ensures valid sqrt() input
@@ -84,7 +84,7 @@ where
 mod tests {
     use super::*;
     use crate::statistic::time::{Annual252, Daily};
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
     use std::str::FromStr;
 
@@ -187,7 +187,7 @@ mod tests {
         let risk_free_return = dec!(0.0015); // 0.15%
         let mean_return = dec!(0.0025); // 0.25%
         let max_drawdown = dec!(0.02); // 2%
-        let time_period = TimeDelta::hours(4);
+        let time_period = SignedDuration::from_hours(4);
 
         let actual =
             CalmarRatio::calculate(risk_free_return, mean_return, max_drawdown, time_period);
@@ -225,15 +225,15 @@ mod tests {
     fn test_calmar_ratio_scale_custom_intervals() {
         let two_hour = CalmarRatio {
             value: dec!(0.05),
-            interval: TimeDelta::hours(2),
+            interval: SignedDuration::from_hours(2),
         };
 
-        let actual = two_hour.scale(TimeDelta::hours(8));
+        let actual = two_hour.scale(SignedDuration::from_hours(8));
 
         // 0.05 * sqrt(4) = 0.05 * 2 = 0.1
         let expected = CalmarRatio {
             value: dec!(0.1),
-            interval: TimeDelta::hours(8),
+            interval: SignedDuration::from_hours(8),
         };
 
         assert_eq!(actual.value, expected.value);

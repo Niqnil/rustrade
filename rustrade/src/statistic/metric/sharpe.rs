@@ -49,8 +49,8 @@ where
         TargetInterval: TimeInterval,
     {
         // Determine scale factor: square root of number of Self Intervals in TargetIntervals
-        let target_secs = Decimal::from(target.interval().num_seconds());
-        let current_secs = Decimal::from(self.interval.interval().num_seconds());
+        let target_secs = Decimal::from(target.interval().as_secs());
+        let current_secs = Decimal::from(self.interval.interval().as_secs());
 
         #[allow(clippy::expect_used)]
         // Zero-duration intervals yield Decimal::MAX (via unwrap_or); abs() ensures valid sqrt() input
@@ -73,7 +73,7 @@ where
 mod tests {
     use super::*;
     use crate::statistic::time::{Annual252, Daily};
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -81,7 +81,7 @@ mod tests {
         let risk_free_return = dec!(0.001);
         let mean_return = dec!(0.002);
         let std_dev_returns = dec!(0.0);
-        let time_period = TimeDelta::hours(2);
+        let time_period = SignedDuration::from_hours(2);
 
         let result =
             SharpeRatio::calculate(risk_free_return, mean_return, std_dev_returns, time_period);
@@ -94,7 +94,7 @@ mod tests {
         let risk_free_return = dec!(0.0015); // 0.15%
         let mean_return = dec!(0.0025); // 0.25%
         let std_dev_returns = dec!(0.02); // 2%
-        let time_period = TimeDelta::hours(2);
+        let time_period = SignedDuration::from_hours(2);
 
         let actual =
             SharpeRatio::calculate(risk_free_return, mean_return, std_dev_returns, time_period);

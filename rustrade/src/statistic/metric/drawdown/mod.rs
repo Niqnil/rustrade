@@ -1,6 +1,6 @@
 use crate::Timed;
-use chrono::{DateTime, TimeDelta, Utc};
 use derive_more::Constructor;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -20,14 +20,14 @@ pub mod mean;
 #[derive(Debug, Clone, PartialEq, PartialOrd, Default, Deserialize, Serialize, Constructor)]
 pub struct Drawdown {
     pub value: Decimal,
-    pub time_start: DateTime<Utc>,
-    pub time_end: DateTime<Utc>,
+    pub time_start: Timestamp,
+    pub time_end: Timestamp,
 }
 
 impl Drawdown {
     /// Time period of the [`Drawdown`].
-    pub fn duration(&self) -> TimeDelta {
-        self.time_end.signed_duration_since(self.time_start)
+    pub fn duration(&self) -> SignedDuration {
+        self.time_end.duration_since(self.time_start)
     }
 }
 
@@ -38,8 +38,8 @@ impl Drawdown {
 pub struct DrawdownGenerator {
     pub peak: Option<Decimal>,
     pub drawdown_max: Decimal,
-    pub time_peak: Option<DateTime<Utc>>,
-    pub time_now: DateTime<Utc>,
+    pub time_peak: Option<Timestamp>,
+    pub time_now: Timestamp,
 }
 
 impl DrawdownGenerator {
@@ -122,7 +122,7 @@ mod tests {
             expected_output: Option<Drawdown>,
         }
 
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
 
         let mut generator = DrawdownGenerator::default();
 

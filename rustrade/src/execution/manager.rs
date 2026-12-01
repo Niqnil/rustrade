@@ -9,7 +9,6 @@ use crate::execution::{
         look_up_unknown_outcome,
     },
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
 use fnv::{FnvHashMap, FnvHashSet};
 use futures::{
@@ -17,6 +16,7 @@ use futures::{
     future::Either,
     stream::{BoxStream, FuturesUnordered},
 };
+use jiff::Timestamp;
 use rustrade_data::streams::{
     consumer::{STREAM_RECONNECTION_POLICY, StreamKey},
     reconnect::stream::{
@@ -149,16 +149,16 @@ impl AccountStreamOptions {
 
 /// A source of the current time, injectable so a simulation or a test controls it.
 #[derive(Clone)]
-pub struct Clock(Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>);
+pub struct Clock(Arc<dyn Fn() -> Timestamp + Send + Sync>);
 
 impl Clock {
     /// A clock that calls `now`.
-    pub fn new(now: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
+    pub fn new(now: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         Self(Arc::new(now))
     }
 
     /// The current time.
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> Timestamp {
         (self.0)()
     }
 }
@@ -166,7 +166,7 @@ impl Clock {
 impl Default for Clock {
     /// The system clock.
     fn default() -> Self {
-        Self::new(Utc::now)
+        Self::new(Timestamp::now)
     }
 }
 
@@ -405,7 +405,7 @@ where
                         {
                             warn!(
                                 exchange_id = %indexer.map.exchange.value,
-                                host_lead_ms = lead.num_milliseconds(),
+                                host_lead_ms = lead.as_millis(),
                                 max_clock_skew = ?fill_recovery.max_clock_skew,
                                 "AccountStream fill recovery: this host's clock differs from \
                                  the venue's by more than the allowance, or the last fill \
@@ -2170,7 +2170,7 @@ impl HeldGroups {
 mod tests {
     use super::*;
     use crate::execution::request::ExecutionRequest;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         AccountSnapshot, FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope,
@@ -2300,8 +2300,8 @@ mod tests {
 
         async fn fetch_trades(
             &self,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: &[InstrumentNameExchange],
         ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
         {
@@ -2466,7 +2466,7 @@ mod tests {
             >,
         >,
         /// The span of each `fetch_trades` call.
-        fetched: Arc<std::sync::Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>>,
+        fetched: Arc<std::sync::Mutex<Vec<(Timestamp, Timestamp)>>>,
         /// What `process_account_events` does; the identity when unset.
         stage: Option<Stage>,
     }
@@ -2517,7 +2517,7 @@ mod tests {
                         AssetBalance::new(
                             asset.clone(),
                             rustrade_execution::balance::Balance::new(dec!(1), dec!(1)),
-                            DateTime::<Utc>::MIN_UTC,
+                            Timestamp::MIN,
                         )
                     })
                     .collect(),
@@ -2589,8 +2589,8 @@ mod tests {
 
         async fn fetch_trades(
             &self,
-            start: DateTime<Utc>,
-            end: DateTime<Utc>,
+            start: Timestamp,
+            end: Timestamp,
             _: &[InstrumentNameExchange],
         ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
         {
@@ -2719,7 +2719,7 @@ mod tests {
             OrderId::new("o"),
             InstrumentNameExchange::new("btc_usdt"),
             StrategyId::unknown(),
-            DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap(),
+            Timestamp::from_second(1_800_000_000 + secs).unwrap(),
             Side::Buy,
             dec!(1),
             dec!(1),
@@ -2763,7 +2763,7 @@ mod tests {
     }
 
     fn at_clock(secs: i64) -> Clock {
-        Clock::new(move || DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap())
+        Clock::new(move || Timestamp::from_second(1_800_000_000 + secs).unwrap())
     }
 
     /// The fills read for the span a stream was down come before the snapshot that follows them,
@@ -2802,7 +2802,7 @@ mod tests {
                 "trade c",
             ]
         );
-        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        let at = |secs: i64| Timestamp::from_second(1_800_000_000 + secs).unwrap();
         // The first open reads nothing; the re-init reads around the watermark, to past the
         // allowance after the local time counted on from it on tokio's clock. The end's margin
         // above 130 is real time elapsed, generous so a loaded runner does not fail it.
@@ -2845,7 +2845,7 @@ mod tests {
         let readings = Arc::new(std::sync::atomic::AtomicI64::new(0));
         Clock::new(move || {
             let reading = readings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            DateTime::<Utc>::from_timestamp(1_800_000_000 + secs + 1000 * reading, 0).unwrap()
+            Timestamp::from_second(1_800_000_000 + secs + 1000 * reading).unwrap()
         })
     }
 
@@ -2871,7 +2871,7 @@ mod tests {
             events.iter().map(describe).collect::<Vec<_>>(),
             ["snapshot", "trade x", "reconnecting", "snapshot"]
         );
-        let opened = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let opened = Timestamp::from_second(1_800_000_000).unwrap();
         let [(start, _)] = fetched.lock().unwrap().clone()[..] else {
             panic!("one read")
         };
@@ -2997,7 +2997,7 @@ mod tests {
             events.iter().map(describe).collect::<Vec<_>>(),
             ["snapshot", "reconnecting", "snapshot"]
         );
-        let fill = DateTime::<Utc>::from_timestamp(1_800_000_010, 0).unwrap();
+        let fill = Timestamp::from_second(1_800_000_010).unwrap();
         let [(start, _)] = fetched.lock().unwrap().clone()[..] else {
             panic!("one read")
         };
@@ -3093,7 +3093,7 @@ mod tests {
         let [_, AccountStreamEvent::Item(event)] = &events[..] else {
             panic!("expected the snapshot then an event, got {events:?}");
         };
-        let time = DateTime::<Utc>::from_timestamp(1_800_000_010, 0).unwrap();
+        let time = Timestamp::from_second(1_800_000_010).unwrap();
         assert_eq!(
             event.kind,
             AccountEventKind::FillRecoveryGaveUp(FillRecoveryGap::new(
@@ -3130,7 +3130,7 @@ mod tests {
             events.iter().map(describe).collect::<Vec<_>>(),
             ["snapshot", "trade x", "reconnecting", "trade m", "snapshot"]
         );
-        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        let at = |secs: i64| Timestamp::from_second(1_800_000_000 + secs).unwrap();
         let [(start, end)] = fetched.lock().unwrap().clone()[..] else {
             panic!("one read")
         };
@@ -3156,8 +3156,7 @@ mod tests {
         let attempts = Arc::clone(&client.attempts);
         let clock = Clock::new(move || {
             let reopened = attempts.load(std::sync::atomic::Ordering::Relaxed) >= 2;
-            DateTime::<Utc>::from_timestamp(1_800_000_000 + if reopened { 0 } else { 100 }, 0)
-                .unwrap()
+            Timestamp::from_second(1_800_000_000 + if reopened { 0 } else { 100 }).unwrap()
         });
         let Ok(manager) = init_flaky_recovering(client, clock).await else {
             panic!("the first attempt succeeds, so init should too");
@@ -3169,7 +3168,7 @@ mod tests {
             events.iter().map(describe).collect::<Vec<_>>(),
             ["snapshot", "trade x", "reconnecting", "snapshot"]
         );
-        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        let at = |secs: i64| Timestamp::from_second(1_800_000_000 + secs).unwrap();
         let [(start, end)] = fetched.lock().unwrap().clone()[..] else {
             panic!("one read")
         };
@@ -3191,8 +3190,7 @@ mod tests {
         let attempts = Arc::clone(&client.attempts);
         let clock = Clock::new(move || {
             let reopened = attempts.load(std::sync::atomic::Ordering::Relaxed) >= 2;
-            DateTime::<Utc>::from_timestamp(1_800_000_000 + if reopened { 0 } else { 100 }, 0)
-                .unwrap()
+            Timestamp::from_second(1_800_000_000 + if reopened { 0 } else { 100 }).unwrap()
         });
         let Ok(manager) = init_flaky_recovering(client, clock).await else {
             panic!("the first attempt succeeds, so init should too");
@@ -3204,7 +3202,7 @@ mod tests {
             events.iter().map(describe).collect::<Vec<_>>(),
             ["snapshot", "reconnecting", "snapshot"]
         );
-        let at = |secs: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+        let at = |secs: i64| Timestamp::from_second(1_800_000_000 + secs).unwrap();
         let [(_, end)] = fetched.lock().unwrap().clone()[..] else {
             panic!("one read")
         };
@@ -3399,8 +3397,7 @@ mod tests {
         let sim_now = {
             let sim_secs = Arc::clone(&sim_secs);
             move || {
-                DateTime::<Utc>::from_timestamp(1_800_000_000 + sim_secs.load(Ordering::Relaxed), 0)
-                    .unwrap()
+                Timestamp::from_second(1_800_000_000 + sim_secs.load(Ordering::Relaxed)).unwrap()
             }
         };
         // Capacity 1, so three events sent while the stream is not read lag it.
@@ -3779,7 +3776,7 @@ mod tests {
                 AccountEventKind::BalanceStreamUpdate(Snapshot(AssetBalanceUpdate::new(
                     AssetNameExchange::new(asset),
                     BalanceUpdate::new(dec!(1), dec!(0)),
-                    DateTime::<Utc>::MIN_UTC,
+                    Timestamp::MIN,
                 ))),
             )
         };
@@ -3789,7 +3786,7 @@ mod tests {
             AccountEventKind::BalanceSnapshot(Snapshot(AssetBalance::new(
                 AssetNameExchange::new("sol"),
                 Balance::new(dec!(1), dec!(1)),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
             ))),
         );
         // A cash flow in an unregistered asset loses ledger data, so it stays an error.
@@ -3800,7 +3797,7 @@ mod tests {
                 AssetNameExchange::new("bnb"),
                 dec!(1),
                 None,
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 None,
             )),
         );
@@ -4008,7 +4005,7 @@ mod tests {
                     time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
                     state: Open::new(
                         VenueOrderId::Assigned(OrderId::new("venue-id")),
-                        DateTime::<Utc>::MIN_UTC,
+                        Timestamp::MIN,
                         dec!(0),
                     ),
                 }],
@@ -4026,7 +4023,7 @@ mod tests {
                     time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
                     state: Open::new(
                         VenueOrderId::Assigned(OrderId::new("venue-id")),
-                        DateTime::<Utc>::MIN_UTC,
+                        Timestamp::MIN,
                         filled_quantity,
                     ),
                 }],
@@ -4036,8 +4033,8 @@ mod tests {
 
         async fn fetch_trades(
             &self,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: &[InstrumentNameExchange],
         ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
         {
@@ -4090,7 +4087,7 @@ mod tests {
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
                         state: InactiveOrderState::Cancelled(Cancelled::new(
                             OrderId::new("venue-id"),
-                            DateTime::<Utc>::MIN_UTC,
+                            Timestamp::MIN,
                             Some(dec!(0)),
                         )),
                     }])
@@ -4228,7 +4225,7 @@ mod tests {
         Amended::new(
             Open::new(
                 VenueOrderId::Assigned(OrderId::new("venue-id")),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 dec!(0),
             ),
             Some(price),
@@ -4730,7 +4727,7 @@ mod tests {
                 let state = match answer {
                     Answer::Cancelled => Ok(Cancelled::new(
                         OrderId::new("venue-id"),
-                        DateTime::<Utc>::MIN_UTC,
+                        Timestamp::MIN,
                         Some(dec!(0)),
                     )),
                     Answer::AlreadyFilled => {
@@ -4771,7 +4768,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     let cancelled = Ok(Cancelled::new(
                         OrderId::new("venue-id"),
-                        DateTime::<Utc>::MIN_UTC,
+                        Timestamp::MIN,
                         Some(dec!(0)),
                     ));
                     let (cancel_state, open_state) = match native {
@@ -4824,8 +4821,8 @@ mod tests {
 
             async fn fetch_trades(
                 &self,
-                _: DateTime<Utc>,
-                _: DateTime<Utc>,
+                _: Timestamp,
+                _: Timestamp,
                 _: &[InstrumentNameExchange],
             ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
             {
@@ -4856,13 +4853,13 @@ mod tests {
                     Found::Live => VenueOrderStatus::Live(Box::new(venue_order(key, resting()))),
                     Found::Cancelled => ended(InactiveOrderState::Cancelled(Cancelled::new(
                         OrderId::new("venue-id"),
-                        DateTime::<Utc>::MIN_UTC,
+                        Timestamp::MIN,
                         Some(dec!(0)),
                     ))),
                     Found::Filled => ended(InactiveOrderState::FullyFilled(
                         rustrade_execution::order::state::Filled::new(
                             OrderId::new("venue-id"),
-                            DateTime::<Utc>::MIN_UTC,
+                            Timestamp::MIN,
                             dec!(1),
                             None,
                         ),
@@ -4892,7 +4889,7 @@ mod tests {
         fn resting() -> Open {
             Open::new(
                 VenueOrderId::Assigned(OrderId::new("venue-id")),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 dec!(0),
             )
         }
@@ -5019,7 +5016,7 @@ mod tests {
                 "{:?}",
                 InactiveOrderState::<AssetIndex, InstrumentIndex>::Cancelled(Cancelled::new(
                     OrderId::new("venue-id"),
-                    DateTime::<Utc>::MIN_UTC,
+                    Timestamp::MIN,
                     Some(dec!(0)),
                 ))
             )
@@ -5602,7 +5599,7 @@ mod tests {
                 let start = Instant::now();
                 let clock = Clock::new(move || {
                     let elapsed = i64::try_from(start.elapsed().as_secs()).unwrap();
-                    DateTime::<Utc>::from_timestamp(elapsed, 0).unwrap()
+                    Timestamp::from_second(elapsed).unwrap()
                 });
                 let drain = futures::stream::once(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(drain_after)).await;
@@ -5632,7 +5629,7 @@ mod tests {
                             }) => Some(format!(
                                 "deadline {} {}",
                                 deadline.key.cid,
-                                deadline.deadline.timestamp()
+                                deadline.deadline.as_second()
                             )),
                             AccountStreamEvent::Item(AccountEvent {
                                 kind: AccountEventKind::OrderSnapshot(Snapshot(order)),

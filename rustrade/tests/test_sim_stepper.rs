@@ -11,9 +11,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use fnv::FnvHashMap;
 use futures::{StreamExt, stream};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -101,8 +101,8 @@ type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 type TestEngine<Strategy> =
     SimEngine<DefaultGlobalData, DefaultInstrumentMarketData, Strategy, DefaultRiskManager<State>>;
 
-fn at(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs, 0).unwrap()
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs).unwrap()
 }
 
 fn instruments() -> IndexedInstruments {
@@ -306,7 +306,7 @@ fn events<Output>(
 }
 
 /// `(instrument, side, price, quantity, time)` of each trade among `events`.
-type Fill = (InstrumentIndex, Side, Decimal, Decimal, DateTime<Utc>);
+type Fill = (InstrumentIndex, Side, Decimal, Decimal, Timestamp);
 
 fn fills<'a>(events: impl IntoIterator<Item = &'a EngineEvent<DataKind>>) -> Vec<Fill> {
     events
@@ -372,7 +372,7 @@ fn loan<Strategy>(engine: &TestEngine<Strategy>, asset: &str) -> Option<MarginDe
 /// `(amount, time)` of each margin interest charge among `events`.
 fn interest_charged<'a>(
     events: impl IntoIterator<Item = &'a EngineEvent<DataKind>>,
-) -> Vec<(Decimal, DateTime<Utc>)> {
+) -> Vec<(Decimal, Timestamp)> {
     events
         .into_iter()
         .filter_map(|event| match event {
@@ -1447,10 +1447,11 @@ fn short_one_btc() -> SimStart {
 #[test]
 fn a_start_short_on_a_venue_that_lends_owes_its_base_and_pays_interest_from_the_next_boundary() {
     // 87.6% a year on BTC loans, exactly 0.01% an hour.
-    let interest = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365).with_rates(
-        AssetNameExchange::new("btc"),
-        RateSeries::constant(dec!(0.876)),
-    );
+    let interest = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
+        .with_rates(
+            AssetNameExchange::new("btc"),
+            RateSeries::constant(dec!(0.876)),
+        );
     let mut s = session_modelling(
         lending(dec!(4)),
         SimVenueOptions::default().with_margin_interest(Arc::new(interest)),
@@ -1499,10 +1500,11 @@ fn a_start_short_on_a_venue_that_lends_owes_its_base_and_pays_interest_from_the_
 
 #[test]
 fn a_strategy_routing_interest_to_its_base_puts_the_venues_interest_on_the_shorts_carry() {
-    let interest = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365).with_rates(
-        AssetNameExchange::new("btc"),
-        RateSeries::constant(dec!(0.876)),
-    );
+    let interest = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
+        .with_rates(
+            AssetNameExchange::new("btc"),
+            RateSeries::constant(dec!(0.876)),
+        );
     let mut s = session_modelling(
         lending(dec!(4)),
         SimVenueOptions::default().with_margin_interest(Arc::new(interest)),
@@ -1540,7 +1542,7 @@ fn a_strategy_routing_interest_to_its_base_puts_the_venues_interest_on_the_short
 /// 87.6% a year on BTC loans, exactly 0.01% an hour.
 fn btc_loans_hourly() -> Arc<PeriodicMarginInterest> {
     Arc::new(
-        PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365).with_rates(
+        PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365).with_rates(
             AssetNameExchange::new("btc"),
             RateSeries::constant(dec!(0.876)),
         ),
@@ -2125,7 +2127,7 @@ fn the_same_inputs_give_the_same_events() {
 /// every event, and by a stepper.
 #[derive(Debug, Default)]
 struct EveryBar {
-    acted: Mutex<FnvHashMap<InstrumentIndex, DateTime<Utc>>>,
+    acted: Mutex<FnvHashMap<InstrumentIndex, Timestamp>>,
 }
 
 impl AlgoStrategy for EveryBar {
@@ -2158,7 +2160,7 @@ impl AlgoStrategy for EveryBar {
                         exchange: instrument.instrument.exchange,
                         instrument: instrument.key,
                         strategy: StrategyId::new("every-bar"),
-                        cid: ClientOrderId::new(format!("{}-{}", instrument.key, bar.timestamp())),
+                        cid: ClientOrderId::new(format!("{}-{}", instrument.key, bar.as_second())),
                     },
                     state: RequestOpen::new(
                         side,
@@ -2225,7 +2227,7 @@ impl OnTradingDisabled<HistoricalClock, State, MultiExchangeTxMap, DefaultRiskMa
 }
 
 /// Bars for both instruments at three instants, the second and third with prices moved.
-fn bars() -> Vec<(DateTime<Utc>, Vec<EngineEvent<DataKind>>)> {
+fn bars() -> Vec<(Timestamp, Vec<EngineEvent<DataKind>>)> {
     [
         (dec!(100), dec!(50)),
         (dec!(104), dec!(48)),

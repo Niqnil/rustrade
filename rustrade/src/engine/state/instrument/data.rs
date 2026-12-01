@@ -2,8 +2,8 @@ use crate::{
     Timed,
     engine::{Processor, state::order::in_flight_recorder::InFlightRequestRecorder},
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{
     event::{DataKind, MarketEvent},
@@ -138,7 +138,7 @@ impl DefaultInstrumentMarketData {
     /// Whether processing `candle`, on an event stamped `time_exchange`, keeps it as this
     /// instrument's newest candle: it has closed by its own instant, and closes after the candle
     /// held. See the [`Processor`] impl, which applies exactly this.
-    pub(crate) fn takes_candle(&self, candle: &Candle, time_exchange: DateTime<Utc>) -> bool {
+    pub(crate) fn takes_candle(&self, candle: &Candle, time_exchange: Timestamp) -> bool {
         candle.close_time <= time_exchange
             && self
                 .candle
@@ -147,7 +147,7 @@ impl DefaultInstrumentMarketData {
 
     /// Whether processing a trade on an event stamped `time_exchange` keeps it as this
     /// instrument's last traded price: it is newer than the one held. See the [`Processor`] impl.
-    pub(crate) fn takes_trade(&self, time_exchange: DateTime<Utc>) -> bool {
+    pub(crate) fn takes_trade(&self, time_exchange: Timestamp) -> bool {
         self.last_traded_price
             .as_ref()
             .is_none_or(|price| price.time < time_exchange)
@@ -455,21 +455,21 @@ impl<ExchangeKey, InstrumentKey> InFlightRequestRecorder<ExchangeKey, Instrument
     fn record_in_flight_cancel(
         &mut self,
         _: &OrderRequestCancel<ExchangeKey, InstrumentKey>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
     fn record_in_flight_open(
         &mut self,
         _: &OrderRequestOpen<ExchangeKey, InstrumentKey>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
     fn record_in_flight_amend(
         &mut self,
         _: &OrderRequestAmend<ExchangeKey, InstrumentKey>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 }
@@ -565,7 +565,7 @@ impl<ExchangeKey, InstrumentKey> InFlightRequestRecorder<ExchangeKey, Instrument
     fn record_in_flight_cancel(
         &mut self,
         request: &OrderRequestCancel<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         self.market.record_in_flight_cancel(request, time_sent);
     }
@@ -573,7 +573,7 @@ impl<ExchangeKey, InstrumentKey> InFlightRequestRecorder<ExchangeKey, Instrument
     fn record_in_flight_open(
         &mut self,
         request: &OrderRequestOpen<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         self.market.record_in_flight_open(request, time_sent);
     }
@@ -581,7 +581,7 @@ impl<ExchangeKey, InstrumentKey> InFlightRequestRecorder<ExchangeKey, Instrument
     fn record_in_flight_amend(
         &mut self,
         request: &OrderRequestAmend<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         self.market.record_in_flight_amend(request, time_sent);
     }
@@ -598,11 +598,11 @@ mod tests {
     };
     use rustrade_instrument::{Side, instrument::InstrumentIndex};
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
-    fn event(time: DateTime<Utc>, kind: DataKind) -> MarketEvent<InstrumentIndex, DataKind> {
+    fn event(time: Timestamp, kind: DataKind) -> MarketEvent<InstrumentIndex, DataKind> {
         MarketEvent {
             time_exchange: time,
             time_received: time,
@@ -622,7 +622,7 @@ mod tests {
     }
 
     /// A candle closing at `close_time` with `close` as its close price.
-    fn candle(close_time: DateTime<Utc>, close: Decimal) -> DataKind {
+    fn candle(close_time: Timestamp, close: Decimal) -> DataKind {
         DataKind::Candle(Candle {
             close_time,
             open: close,
@@ -638,7 +638,7 @@ mod tests {
     ///
     /// `last_update_time` is passed explicitly because it — not the wrapping event's
     /// `time_exchange` — is what both the staleness guard and `price()` order on.
-    fn l1(last_update_time: DateTime<Utc>, price: Decimal) -> DataKind {
+    fn l1(last_update_time: Timestamp, price: Decimal) -> DataKind {
         DataKind::OrderBookL1(OrderBookL1 {
             last_update_time,
             best_bid: Some(Level::new(price, dec!(1))),
@@ -648,7 +648,7 @@ mod tests {
 
     /// A two-sided book carrying prices but **no sizes** — what a bulk export or an FX quote tape
     /// publishes. The volume-weighted mid is undefined; the plain mid is `(bid + ask) / 2`.
-    fn l1_without_sizes(last_update_time: DateTime<Utc>, bid: Decimal, ask: Decimal) -> DataKind {
+    fn l1_without_sizes(last_update_time: Timestamp, bid: Decimal, ask: Decimal) -> DataKind {
         DataKind::OrderBookL1(OrderBookL1 {
             last_update_time,
             best_bid: Some(Level::new(bid, Decimal::ZERO)),

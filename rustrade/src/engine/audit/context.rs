@@ -1,6 +1,6 @@
 use crate::Sequence;
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// `Engine` context that an [`AuditTick`](super::AuditTick) was generated in.
@@ -9,5 +9,5 @@ use serde::{Deserialize, Serialize};
 )]
 pub struct EngineContext {
     pub sequence: Sequence,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
 }

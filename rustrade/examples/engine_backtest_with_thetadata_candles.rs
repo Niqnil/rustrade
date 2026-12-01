@@ -68,8 +68,8 @@
 //! The config charges no fees (`"Zero"`), as commission-free US stock brokers do. Before adding a
 //! strategy, set the fee model to your broker's schedule.
 
-use chrono::NaiveDate;
 use futures::{Stream, StreamExt};
+use jiff::civil::date;
 use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
@@ -135,8 +135,8 @@ async fn main() {
         .unwrap();
 
     // A range inside the free plan's history; end-of-day history goes back further on paid plans.
-    let start = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
-    let end = NaiveDate::from_ymd_opt(2025, 6, 30).unwrap();
+    let start = date(2025, 1, 2);
+    let end = date(2025, 6, 30);
 
     let mut events = Vec::new();
     for symbol in SYMBOLS {

@@ -42,7 +42,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -110,7 +110,7 @@ type ProbeTxMap = rustrade::engine::execution_tx::MultiExchangeTxMap<
     rustrade_integration::channel::UnboundedTx<ExecutionRequest>,
 >;
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 

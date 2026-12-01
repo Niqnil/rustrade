@@ -9,7 +9,7 @@
 //! Weakening any ordering or check in the seqlock makes `racing_advances_end_at_the_later_instant`
 //! fail; the single-writer model is a sanity check beside it.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use loom::{sync::Arc, thread};
 
 #[path = "../src/engine/clock/seqlock.rs"]
@@ -28,10 +28,10 @@ use seqlock::{RawInstant, SeqLockInstant};
 
 /// Instants that differ in both seconds and nanoseconds, so a read mixing two of them is none of
 /// them.
-fn instant(n: i64) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()
-        + TimeDelta::seconds(n)
-        + TimeDelta::nanoseconds(n)
+fn instant(n: i64) -> Timestamp {
+    Timestamp::from_second(1_700_000_000).unwrap()
+        + SignedDuration::from_secs(n)
+        + SignedDuration::from_nanos(n)
 }
 
 /// A read overlapping an advance sees the instant before it or after it, never a mix, and a later
@@ -82,7 +82,7 @@ fn racing_advances_end_at_the_later_instant() {
 
         let held_before: Vec<_> = writers
             .into_iter()
-            .map(|writer| writer.join().unwrap().to_datetime())
+            .map(|writer| writer.join().unwrap().to_timestamp())
             .collect();
         // Advancing to 2 saw 0 or 1 held; advancing to 1 saw 0 or 2.
         assert!(
@@ -94,5 +94,43 @@ fn racing_advances_end_at_the_later_instant() {
             "{held_before:?}"
         );
         assert_eq!(clock.load(), instant(2));
+    });
+}
+
+/// The same around the epoch, where the sub-second part of a `Timestamp` changes sign: the seqlock
+/// holds the seconds rounded down, so the pair of fields still orders as the instants do, and a
+/// read mixing two writes' fields is none of them.
+#[test]
+fn a_read_across_the_epoch_sees_one_instant() {
+    // -1.75 s, -0.5 s and +0.75 s: held as (-2 s, 0.25 s), (-1 s, 0.5 s) and (0 s, 0.75 s), so no
+    // two share seconds or nanoseconds, and a mixed read is none of them.
+    let before = Timestamp::new(-1, -750_000_000).unwrap();
+    let middle = Timestamp::new(0, -500_000_000).unwrap();
+    let after = Timestamp::new(0, 750_000_000).unwrap();
+
+    loom::model(move || {
+        let clock = Arc::new(SeqLockInstant::new(before));
+
+        let writers: Vec<_> = [after, middle]
+            .into_iter()
+            .map(|time| {
+                let clock = Arc::clone(&clock);
+                thread::spawn(move || clock.advance(time.into()))
+            })
+            .collect();
+
+        let first = clock.load();
+        let second = clock.load();
+        assert!([before, middle, after].contains(&first), "{first:?}");
+        assert!(second >= first, "{second:?} read after {first:?}");
+
+        for writer in writers {
+            let held_before = writer.join().unwrap().to_timestamp();
+            assert!(
+                [before, middle, after].contains(&held_before),
+                "{held_before:?}"
+            );
+        }
+        assert_eq!(clock.load(), after);
     });
 }

@@ -6,7 +6,7 @@
 //! - `read`: one `time()`.
 //! - `advance_and_read`: one `advance_to` a later instant, then three `time()`, roughly what one
 //!   event costs the engine and the simulated venue. It includes computing the next instant with
-//!   `DateTime + TimeDelta`, which costs the same whatever the clock.
+//!   `Timestamp + SignedDuration`, which costs the same whatever the clock.
 //! - `process_same_instant`: one `process` of an event at the clock's instant, as for every event
 //!   after the first that shares a timestamp.
 //! - `per_thread/<n>`: `advance_and_read` on `n` threads at once, each on its own clock, the
@@ -15,8 +15,8 @@
 //!   one comes from interference between the clocks, such as two sharing a cache line, but also
 //!   from scheduling noise, and from hardware threads sharing a core once `n` exceeds the cores.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use criterion::Criterion;
+use jiff::{SignedDuration, Timestamp};
 use rustrade::{
     EngineEvent,
     engine::{
@@ -42,13 +42,13 @@ criterion::criterion_group!(
 
 const THREADS: [usize; 3] = [2, 8, 16];
 
-fn start() -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()
+fn start() -> Timestamp {
+    Timestamp::from_second(1_700_000_000).unwrap()
 }
 
 /// One advance to the next nanosecond, then three reads.
-fn advance_and_read(clock: &HistoricalClock, time: &mut DateTime<Utc>) {
-    *time += TimeDelta::nanoseconds(1);
+fn advance_and_read(clock: &HistoricalClock, time: &mut Timestamp) {
+    *time += SignedDuration::from_nanos(1);
     clock.advance_to(black_box(*time));
     for _ in 0..3 {
         black_box(clock.time());

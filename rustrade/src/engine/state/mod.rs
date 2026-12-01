@@ -965,7 +965,7 @@ mod tests {
         use crate::engine::state::{
             global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
         };
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rustrade_execution::{FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope};
 
         let instruments = IndexedInstruments::new([test_instrument(EXECUTION, "btc", "usdt")]);
@@ -979,8 +979,8 @@ mod tests {
             ExchangeIndex::new(0),
             AccountEventKind::FillRecoveryGaveUp(FillRecoveryGap::new(
                 FillRecoveryScope::Instruments(vec![InstrumentIndex::new(0)]),
-                DateTime::<Utc>::MIN_UTC,
-                DateTime::<Utc>::MAX_UTC,
+                Timestamp::MIN,
+                Timestamp::MAX,
                 6,
                 FillRecoveryFailure::TimedOut { timeout_secs: 30 },
             )),
@@ -1001,7 +1001,7 @@ mod tests {
             connectivity::Health, global::DefaultGlobalData,
             instrument::data::DefaultInstrumentMarketData,
         };
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rustrade_execution::{
             FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope,
             error::{
@@ -1049,8 +1049,8 @@ mod tests {
             exchange,
             AccountEventKind::FillRecoveryGaveUp(FillRecoveryGap::new(
                 FillRecoveryScope::AllInstruments,
-                DateTime::<Utc>::MIN_UTC,
-                DateTime::<Utc>::MAX_UTC,
+                Timestamp::MIN,
+                Timestamp::MAX,
                 1,
                 FillRecoveryFailure::TimedOut { timeout_secs: 30 },
             )),
@@ -1069,7 +1069,7 @@ mod tests {
         use crate::engine::state::{
             global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
         };
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rust_decimal::Decimal;
         use rustrade_execution::{
             order::id::OrderId,
@@ -1088,7 +1088,7 @@ mod tests {
             AccountEventKind::TradeAmended(TradeAmendment::new(
                 InstrumentIndex::new(0),
                 OrderId::new("ord-1"),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 Some(TradeId::new("t-1")),
                 TradeAmendmentKind::Busted {
                     quantity: Some(Decimal::ONE),
@@ -1108,7 +1108,7 @@ mod tests {
         use crate::engine::state::{
             global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
         };
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rust_decimal_macros::dec;
         use rustrade_execution::notice::{AccountNotice, NoticeKind};
         use smol_str::SmolStr;
@@ -1131,7 +1131,7 @@ mod tests {
                 AccountEventKind::Notice(AccountNotice::new(
                     kind,
                     instrument,
-                    DateTime::<Utc>::MIN_UTC,
+                    Timestamp::MIN,
                     Some(dec!(1.05)),
                     SmolStr::new("STATUS"),
                 )),
@@ -1154,7 +1154,7 @@ mod tests {
         use crate::engine::state::{
             global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
         };
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rust_decimal_macros::dec;
         use rustrade_execution::{MarginDebtKind, MarginDebtUpdate, balance::MarginDetails};
         use smol_str::SmolStr;
@@ -1176,7 +1176,7 @@ mod tests {
                     debt,
                     MarginDebtKind::Interest,
                     SmolStr::new("INTEREST"),
-                    DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+                    Timestamp::from_second(1_700_000_000).unwrap(),
                 )),
             )
         };
@@ -1206,7 +1206,7 @@ mod tests {
             global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
             position::PositionSeed,
         };
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rust_decimal::Decimal;
         use rust_decimal_macros::dec;
         use rustrade_execution::cash_flow::{CashFlow, CashFlowKind};
@@ -1215,7 +1215,7 @@ mod tests {
         let instruments = IndexedInstruments::new([test_instrument(EXECUTION, "btc", "usdt")]);
         let name = instruments.instruments()[0].value.name_internal.clone();
         let quote = instruments.instruments()[0].value.underlying.quote;
-        let time = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let time = Timestamp::from_second(1_700_000_000).unwrap();
         let mut state: EngineState<DefaultGlobalData, DefaultInstrumentMarketData> =
             EngineState::builder(&instruments, DefaultGlobalData, |_| {
                 DefaultInstrumentMarketData::default()
@@ -1279,7 +1279,7 @@ mod tests {
         balance: Option<rustrade_execution::balance::Balance>,
     ) -> (EngineState<(), ()>, AssetIndex) {
         use crate::Timed;
-        use chrono::{DateTime, Utc};
+        use jiff::Timestamp;
         use rustrade_execution::{
             order::id::{OrderId, StrategyId},
             trade::{AssetFees, Trade},
@@ -1325,7 +1325,7 @@ mod tests {
                 OrderId::new(format!("o{index}")),
                 index,
                 StrategyId::new("s"),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 side,
                 Decimal::ONE_HUNDRED,
                 quantity,
@@ -1338,7 +1338,7 @@ mod tests {
             ));
         }
         state.assets.asset_index_mut(&btc).balance =
-            balance.map(|balance| Timed::new(balance, DateTime::<Utc>::MIN_UTC));
+            balance.map(|balance| Timed::new(balance, Timestamp::MIN));
         (state, btc)
     }
 

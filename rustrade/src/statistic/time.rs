@@ -1,4 +1,4 @@
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use std::fmt::Debug;
@@ -15,21 +15,21 @@ use std::fmt::Debug;
 /// // Daily TimeInterval
 /// let daily = Daily;
 /// assert_eq!(daily.name().as_str(), "Daily");
-/// assert_eq!(daily.interval().num_days(), 1);
+/// assert_eq!(daily.interval().as_hours(), 24);
 ///
 /// // Traditional markets annualised TimeInterval (252 trading days per year)
 /// let annual_traditional = Annual252;
 /// assert_eq!(annual_traditional.name().as_str(), "Annual(252)");
-/// assert_eq!(annual_traditional.interval().num_days(), 252);
+/// assert_eq!(annual_traditional.interval().as_hours(), 24 * 252);
 ///
 /// // Crypto-centric annualised TimeInterval (24/7 trading)
 /// let annual_crypto = Annual365;
 /// assert_eq!(annual_crypto.name().as_str(), "Annual(365)");
-/// assert_eq!(annual_crypto.interval().num_days(), 365);
+/// assert_eq!(annual_crypto.interval().as_hours(), 24 * 365);
 /// ```
 pub trait TimeInterval: Debug + Copy {
     fn name(&self) -> SmolStr;
-    fn interval(&self) -> TimeDelta;
+    fn interval(&self) -> SignedDuration;
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Default, Deserialize, Serialize)]
@@ -40,8 +40,8 @@ impl TimeInterval for Annual365 {
         SmolStr::new("Annual(365)")
     }
 
-    fn interval(&self) -> TimeDelta {
-        TimeDelta::days(365)
+    fn interval(&self) -> SignedDuration {
+        SignedDuration::from_hours(24 * 365)
     }
 }
 
@@ -53,8 +53,8 @@ impl TimeInterval for Annual252 {
         SmolStr::new("Annual(252)")
     }
 
-    fn interval(&self) -> TimeDelta {
-        TimeDelta::days(252)
+    fn interval(&self) -> SignedDuration {
+        SignedDuration::from_hours(24 * 252)
     }
 }
 
@@ -66,17 +66,17 @@ impl TimeInterval for Daily {
         SmolStr::new("Daily")
     }
 
-    fn interval(&self) -> TimeDelta {
-        TimeDelta::days(1)
+    fn interval(&self) -> SignedDuration {
+        SignedDuration::from_hours(24)
     }
 }
 
-impl TimeInterval for TimeDelta {
+impl TimeInterval for SignedDuration {
     fn name(&self) -> SmolStr {
-        format_smolstr!("Duration {} (minutes)", self.num_minutes())
+        format_smolstr!("Duration {} (minutes)", self.as_mins())
     }
 
-    fn interval(&self) -> TimeDelta {
+    fn interval(&self) -> SignedDuration {
         *self
     }
 }

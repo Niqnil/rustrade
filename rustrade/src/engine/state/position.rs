@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 pub use rustrade_execution::order::id::PositionId;
 use rustrade_execution::{
@@ -347,7 +347,7 @@ pub struct PositionManager<AssetKey = AssetIndex, InstrumentKey = InstrumentInde
     ///
     /// `#[serde(default)]` so a manager serialised before this field existed still loads.
     #[serde(default)]
-    time_history_start: Option<DateTime<Utc>>,
+    time_history_start: Option<Timestamp>,
 }
 
 impl<AssetKey, InstrumentKey> Default for PositionManager<AssetKey, InstrumentKey> {
@@ -380,12 +380,12 @@ impl<AssetKey, InstrumentKey> PositionManager<AssetKey, InstrumentKey> {
     ///
     /// A position inserted into [`Self::positions`] directly, rather than by a fill or a seed, does
     /// not move it.
-    pub fn time_history_start(&self) -> Option<DateTime<Utc>> {
+    pub fn time_history_start(&self) -> Option<Timestamp> {
         self.time_history_start
     }
 
     /// Move [`Self::time_history_start`] to `time` when that is later.
-    pub(crate) fn record_position_end(&mut self, time: DateTime<Utc>) {
+    pub(crate) fn record_position_end(&mut self, time: Timestamp) {
         self.time_history_start = Some(self.time_history_start.map_or(time, |t| t.max(time)));
     }
 
@@ -395,7 +395,7 @@ impl<AssetKey, InstrumentKey> PositionManager<AssetKey, InstrumentKey> {
     pub(crate) fn remove_ended(
         &mut self,
         position_id: &PositionId,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> Option<Position<AssetKey, InstrumentKey>> {
         let removed = self.positions.shift_remove(position_id)?;
         self.record_position_end(time);
@@ -595,7 +595,7 @@ pub struct PositionSeed {
     pub price_entry_average: Decimal,
     /// When the position was entered. Not checked: a value later than the fill that closes the
     /// position gives its [`PositionExited`] a `time_enter` after its `time_exit`.
-    pub time_enter: DateTime<Utc>,
+    pub time_enter: Timestamp,
     /// Slot the position occupies in its instrument's [`PositionManager`].
     ///
     /// - [`OmsMode::Netting`]: `None`, or [`PositionId::NETTING`], the only netting slot.
@@ -626,7 +626,7 @@ impl PositionSeed {
         side: Side,
         quantity_abs: Decimal,
         price_entry_average: Decimal,
-        time_enter: DateTime<Utc>,
+        time_enter: Timestamp,
     ) -> Self {
         Self {
             instrument: instrument.into(),
@@ -868,7 +868,7 @@ pub enum PositionSeedError {
 /// use rustrade_instrument::asset::QuoteAsset;
 /// use rustrade_instrument::instrument::name::InstrumentNameInternal;
 /// use rustrade_instrument::Side;
-/// use chrono::{DateTime, Utc};
+/// use jiff::Timestamp;
 /// use std::str::FromStr;
 /// use rust_decimal_macros::dec;
 ///
@@ -878,7 +878,7 @@ pub enum PositionSeedError {
 ///     OrderId::new("order_1"),
 ///     InstrumentNameInternal::new("BTC-USD"),
 ///     StrategyId::new("strategy_1"),
-///     DateTime::from_str("2024-01-01T00:00:00Z").unwrap(),
+///     Timestamp::from_str("2024-01-01T00:00:00Z").unwrap(),
 ///     Side::Buy,
 ///     dec!(50_000.0),
 ///     dec!(0.1),
@@ -894,7 +894,7 @@ pub enum PositionSeedError {
 ///     OrderId::new("order_2"),
 ///     InstrumentNameInternal::new("BTC-USD"),
 ///     StrategyId::new("strategy_1"),
-///     DateTime::from_str("2024-01-01T01:00:00Z").unwrap(),
+///     Timestamp::from_str("2024-01-01T01:00:00Z").unwrap(),
 ///     Side::Sell,
 ///     dec!(60_000.0),
 ///     dec!(0.05),
@@ -918,7 +918,7 @@ pub enum PositionSeedError {
 /// use rustrade_instrument::asset::QuoteAsset;
 /// use rustrade_instrument::instrument::name::InstrumentNameInternal;
 /// use rustrade_instrument::Side;
-/// use chrono::{DateTime, Utc};
+/// use jiff::Timestamp;
 /// use std::str::FromStr;
 /// use rust_decimal_macros::dec;
 ///
@@ -928,7 +928,7 @@ pub enum PositionSeedError {
 ///     OrderId::new("order_1"),
 ///     InstrumentNameInternal::new("BTC-USD"),
 ///     StrategyId::new("strategy_1"),
-///     DateTime::from_str("2024-01-01T00:00:00Z").unwrap(),
+///     Timestamp::from_str("2024-01-01T00:00:00Z").unwrap(),
 ///     Side::Sell,
 ///     dec!(50_000.0),
 ///     dec!(0.1),
@@ -944,7 +944,7 @@ pub enum PositionSeedError {
 ///     OrderId::new("order_2"),
 ///     InstrumentNameInternal::new("BTC-USD"),
 ///     StrategyId::new("strategy_1"),
-///     DateTime::from_str("2024-01-01T01:00:00Z").unwrap(),
+///     Timestamp::from_str("2024-01-01T01:00:00Z").unwrap(),
 ///     Side::Buy,
 ///     dec!(40_000.0),
 ///     dec!(0.2),
@@ -1030,13 +1030,13 @@ pub struct Position<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     pub fees_exit: AssetFees<AssetKey>,
 
     /// Timestamp of [`Trade`] that triggered the initial [`Position`] entry.
-    pub time_enter: DateTime<Utc>,
+    pub time_enter: Timestamp,
 
     /// Timestamp of most recent [`Position`] update.
     ///
     /// Note this could be an update triggered by a [`Trade`], or a `pnl_unrealised` update by a
     /// new market price.
-    pub time_exchange_update: DateTime<Utc>,
+    pub time_exchange_update: Timestamp,
 
     /// [`TradeId`]s of all the [`Trade`]s associated with this [`Position`].
     ///
@@ -1304,7 +1304,7 @@ impl<AssetKey, InstrumentKey> Position<AssetKey, InstrumentKey> {
         &mut self,
         slot: CarrySlot<AssetKey>,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> CarryUpdate
     where
         AssetKey: SameAsset + Debug,
@@ -1815,10 +1815,10 @@ pub struct PositionExited<AssetKey, InstrumentKey = InstrumentIndex> {
     pub fees_exit: AssetFees<AssetKey>,
 
     /// Timestamp of [`Trade`] that triggered the initial [`Position`] entry.
-    pub time_enter: DateTime<Utc>,
+    pub time_enter: Timestamp,
 
     /// Timestamp of [`Trade`] that triggered the closing of the [`Position`].
-    pub time_exit: DateTime<Utc>,
+    pub time_exit: Timestamp,
 
     /// [`TradeId`]s of all the [`Trade`]s associated with the closed [`Position`].
     pub trades: Vec<TradeId>,
@@ -2064,7 +2064,7 @@ mod tests {
     /// position, which names only it.
     #[test]
     fn a_position_names_the_orders_that_opened_or_added_to_it() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let fill = |order: &str, side: Side, quantity: f64, day: u64| {
             let mut fill = trade(time_plus_days(base_time, day), side, 100.0, quantity, 0.0);
             fill.order_id = OrderId::new(order);
@@ -2101,7 +2101,7 @@ mod tests {
             expected_position_exited: Option<PositionExited<QuoteAsset, InstrumentNameInternal>>,
         }
 
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
 
         let cases = vec![
             // TC0: Increase long position
@@ -2639,8 +2639,8 @@ mod tests {
                 fees: dec!(0.0),
                 fees_quote: Some(dec!(0.0)),
             },
-            time_enter: DateTime::<Utc>::MIN_UTC,
-            time_exchange_update: DateTime::<Utc>::MIN_UTC,
+            time_enter: Timestamp::MIN,
+            time_exchange_update: Timestamp::MIN,
             trades: vec![TradeId::new("t")],
             orders_enter: Vec::new(),
             contract_size: Decimal::ONE,
@@ -2682,8 +2682,8 @@ mod tests {
                 fees: dec!(0.0),
                 fees_quote: Some(dec!(0.0)),
             },
-            time_enter: DateTime::<Utc>::MIN_UTC,
-            time_exchange_update: DateTime::<Utc>::MIN_UTC,
+            time_enter: Timestamp::MIN,
+            time_exchange_update: Timestamp::MIN,
             trades: vec![TradeId::new("t")],
             orders_enter: Vec::new(),
             contract_size: Decimal::ONE,
@@ -2702,7 +2702,7 @@ mod tests {
     /// position carries them. On an open position it is applied, and its fee charged there.
     #[test]
     fn a_zero_quantity_fill_on_an_empty_slot_is_unapplied() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let mut manager =
             PositionManager::<QuoteAsset, InstrumentNameInternal>::new(OmsMode::Netting);
 
@@ -2740,7 +2740,7 @@ mod tests {
 
     #[test]
     fn realised_pnl_leaves_out_a_fee_with_no_quote_equivalent() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let no_quote_equivalent = |mut trade: Trade<QuoteAsset, InstrumentNameInternal>| {
             trade.fees.fees_quote = None;
             trade
@@ -2794,7 +2794,7 @@ mod tests {
 
     #[test]
     fn increase_and_flip_leave_out_a_fee_with_no_quote_equivalent() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let no_quote_equivalent = |mut trade: Trade<QuoteAsset, InstrumentNameInternal>| {
             trade.fees.fees_quote = None;
             trade
@@ -2887,8 +2887,8 @@ mod tests {
                 fees: dec!(0.0),
                 fees_quote: Some(dec!(0.0)),
             },
-            time_enter: DateTime::<Utc>::MIN_UTC,
-            time_exchange_update: DateTime::<Utc>::MIN_UTC,
+            time_enter: Timestamp::MIN,
+            time_exchange_update: Timestamp::MIN,
             trades: vec![TradeId::new("t")],
             orders_enter: Vec::new(),
             contract_size: Decimal::ONE,
@@ -3128,7 +3128,7 @@ mod tests {
 
     #[test]
     fn test_carry_stays_with_the_closed_position_and_a_flip_starts_at_zero() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let open = || {
             let mut position = Position::from(&trade(base_time, Side::Buy, 100.0, 2.0, 0.0));
             assert_eq!(
@@ -3179,7 +3179,7 @@ mod tests {
 
     #[test]
     fn test_base_carry_is_valued_at_the_price_it_is_asked_at() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let mut position = Position::from(&trade(base_time, Side::Sell, 100.0, 2.0, 0.0));
         assert_eq!(
             position.apply_carry(CarrySlot::Base, dec!(-0.01), time_plus_days(base_time, 1)),
@@ -3215,7 +3215,7 @@ mod tests {
 
     #[test]
     fn test_exit_price_is_the_closing_trade_s_on_a_close_and_a_flip() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let open = || {
             let mut position = Position::from(&trade(base_time, Side::Sell, 100.0, 2.0, 0.0));
             assert_eq!(
@@ -3261,7 +3261,7 @@ mod tests {
 
     #[test]
     fn test_base_carry_without_an_exit_price_is_unpriced_not_zero() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let mut position = Position::from(&trade(base_time, Side::Sell, 100.0, 1.0, 0.0));
         assert_eq!(
             position.apply_carry(CarrySlot::Quote, dec!(-2), time_plus_days(base_time, 1)),
@@ -3291,7 +3291,7 @@ mod tests {
             Side::Sell,
             dec!(1),
             dec!(100),
-            time_plus_days(DateTime::<Utc>::MIN_UTC, 1),
+            time_plus_days(Timestamp::MIN, 1),
         )
         .with_carry_base(dec!(-0.02));
         assert_eq!(seed.carry_base, dec!(-0.02));
@@ -3323,7 +3323,7 @@ mod tests {
         );
 
         // A record from before the fields existed loads with none.
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let position = Position::from(&trade(base_time, Side::Buy, 100.0, 1.0, 0.0));
         let exited = position.into_exited(None);
         let mut value = serde_json::to_value(&exited).unwrap();
@@ -3342,7 +3342,7 @@ mod tests {
     fn test_apply_carry_adds_a_third_asset_in_any_ascii_case_to_one_slot() {
         use rustrade_instrument::asset::name::AssetNameExchange;
 
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let opening = trade(base_time, Side::Buy, 100.0, 2.0, 0.0);
         let opening = Trade::new(
             opening.id,
@@ -3377,7 +3377,7 @@ mod tests {
 
     #[test]
     fn test_apply_carry_holds_last_good_on_overflow() {
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
         let mut position = Position::from(&trade(base_time, Side::Buy, 100.0, 1.0, 0.0));
         assert_eq!(
             position.apply_carry(CarrySlot::Quote, dec!(1), time_plus_days(base_time, 1)),
@@ -3421,8 +3421,8 @@ mod tests {
                 fees: dec!(0.0),
                 fees_quote: Some(dec!(0.0)),
             },
-            time_enter: DateTime::<Utc>::MIN_UTC,
-            time_exchange_update: DateTime::<Utc>::MIN_UTC,
+            time_enter: Timestamp::MIN,
+            time_exchange_update: Timestamp::MIN,
             trades: vec![TradeId::new("t")],
             orders_enter: Vec::new(),
             contract_size: Decimal::ONE,
@@ -3531,8 +3531,8 @@ mod tests {
                 fees: dec!(3.0),
                 fees_quote: Some(dec!(3.0)),
             },
-            time_enter: DateTime::<Utc>::MIN_UTC,
-            time_exchange_update: DateTime::<Utc>::MIN_UTC,
+            time_enter: Timestamp::MIN,
+            time_exchange_update: Timestamp::MIN,
             trades: vec![TradeId::new("t")],
             orders_enter: Vec::new(),
             contract_size: Decimal::ONE,
@@ -3757,7 +3757,7 @@ mod tests {
     #[test]
     fn a_position_manager_serialised_without_a_history_start_loads_with_none() {
         let mut manager = PositionManager::<AssetIndex, InstrumentIndex>::new(OmsMode::Netting);
-        manager.record_position_end(DateTime::<Utc>::MIN_UTC);
+        manager.record_position_end(Timestamp::MIN);
         let mut value = serde_json::to_value(&manager).unwrap();
         value
             .as_object_mut()

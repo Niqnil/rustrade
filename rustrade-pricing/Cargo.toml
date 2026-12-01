@@ -20,7 +20,7 @@ rustrade-instrument = { workspace = true }
 libm = { version = "0.2.16" }
 
 # Misc
-chrono = { workspace = true }
+jiff = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

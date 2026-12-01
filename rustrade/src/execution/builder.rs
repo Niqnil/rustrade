@@ -982,7 +982,7 @@ where
 mod tests {
     use super::*;
     use crate::engine::clock::HistoricalClock;
-    use chrono::{DateTime, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal_macros::dec;
     use rustrade_execution::{AccountSnapshot, client::mock::MockExecutionConfig};
     use rustrade_instrument::{
@@ -1002,7 +1002,7 @@ mod tests {
     /// A venue that only ever prices the fixture instrument.
     const DATA_VENUE: ExchangeId = ExchangeId::LseEquities;
 
-    fn at(raw: &str) -> DateTime<Utc> {
+    fn at(raw: &str) -> Timestamp {
         raw.parse().unwrap()
     }
 
@@ -1370,7 +1370,7 @@ mod tests {
 
     #[test]
     fn a_mock_venue_reads_missed_fills_on_the_engine_clock() {
-        let seed = DateTime::<Utc>::from_timestamp(1_600_000_000, 0).unwrap();
+        let seed = Timestamp::from_second(1_600_000_000).unwrap();
         let options = mock_account_stream_options(HistoricalClock::new(seed));
         assert_eq!(options.clock.now(), seed);
         assert_eq!(
@@ -1435,7 +1435,7 @@ mod tests {
     fn add_paper_refuses_margin_interest_on_a_cash_account() {
         let instruments = instruments(InstrumentKind::Spot);
         let interest = rustrade_execution::PeriodicMarginInterest::new(
-            chrono::TimeDelta::hours(1),
+            SignedDuration::from_hours(1),
             rustrade_execution::holding_cost::DayCount::Act365,
         );
         let options = PaperOptions::default().with_venue(
@@ -1490,7 +1490,7 @@ mod tests {
         let (ours, other) = (index_on(EXCHANGE), index_on(ExchangeId::BinanceSpot));
 
         let trade = |seconds: i64, instrument, price| {
-            let time = at("2025-03-24T22:00:00Z") + chrono::TimeDelta::seconds(seconds);
+            let time = at("2025-03-24T22:00:00Z") + SignedDuration::from_secs(seconds);
             reconnect::Event::Item(MarketEvent {
                 time_exchange: time,
                 time_received: time,

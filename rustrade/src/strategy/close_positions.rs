@@ -189,7 +189,7 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         order::id::OrderId,
@@ -203,7 +203,7 @@ mod tests {
             OrderId::new("order"),
             InstrumentIndex(0),
             StrategyId::new("strategy"),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             Side::Buy,
             dec!(100),
             quantity,
@@ -284,7 +284,7 @@ mod tests {
         ]);
         let mut state: EngineState<(), DefaultInstrumentMarketData> =
             EngineState::builder(&instruments, (), |_| DefaultInstrumentMarketData {
-                last_traded_price: Some(Timed::new(dec!(100), DateTime::<Utc>::MIN_UTC)),
+                last_traded_price: Some(Timed::new(dec!(100), Timestamp::MIN)),
                 ..Default::default()
             })
             .build();

@@ -38,9 +38,9 @@ use crate::{
         log_venue_summary,
     },
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
 use futures::{Stream, StreamExt, future::try_join_all, stream::FusedStream};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::AccountEvent;
@@ -595,7 +595,7 @@ where
     aux: std::iter::Peekable<
         std::vec::IntoIter<Timed<EngineEvent<MarketKind, ExchangeKey, AssetKey, InstrumentKey>>>,
     >,
-    last_market_time: DateTime<Utc>,
+    last_market_time: Timestamp,
     source_error: Arc<OnceLock<RustradeError>>,
     terminated: bool,
 }
@@ -627,7 +627,7 @@ where
                 // Can't decide ordering until the market's next event (or its end) is known.
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Some(Ok(market_next))) => {
-                    // Copy the Copy `DateTime` out so the peek borrow of `this.market` ends here,
+                    // Copy the `Timestamp` out so the peek borrow of `this.market` ends here,
                     // freeing `this.market` to be re-polled in the `else` arm below.
                     let market_time = match market_next {
                         MarketStreamEvent::Item(market_event) => market_event.time_exchange,
@@ -688,7 +688,7 @@ where
 /// source failure: recorded and terminal. This is the only place a *streamed* source's ordering can
 /// be checked — [`MarketDataInMemory`](market_data::MarketDataInMemory) asserts sortedness in its
 /// constructor, but a lazy source cannot be inspected without reading it, so the check has to ride
-/// the read. The comparison is one `DateTime` compare per event against a value this function
+/// the read. The comparison is one `Timestamp` compare per event against a value this function
 /// already maintains for `Reconnecting` ordering, so the streamed path is not paying for a
 /// guarantee the in-memory path gets free.
 ///
@@ -705,7 +705,7 @@ where
 /// was already seeded against the wrong instant, so it is the same violation.
 fn take_market<MarketKind, ExchangeKey, AssetKey, InstrumentKey>(
     polled: Poll<Option<Result<MarketStreamEvent<InstrumentKey, MarketKind>, RustradeError>>>,
-    last_market_time: &mut DateTime<Utc>,
+    last_market_time: &mut Timestamp,
     source_error: &Arc<OnceLock<RustradeError>>,
 ) -> Poll<Option<Timed<EngineEvent<MarketKind, ExchangeKey, AssetKey, InstrumentKey>>>>
 where
@@ -760,7 +760,7 @@ where
 /// [`SimRunner`]: crate::execution::sim::SimRunner
 fn convert_market<MarketKind, ExchangeKey, AssetKey, InstrumentKey>(
     event: MarketStreamEvent<InstrumentKey, MarketKind>,
-    last_market_time: &mut DateTime<Utc>,
+    last_market_time: &mut Timestamp,
 ) -> Timed<EngineEvent<MarketKind, ExchangeKey, AssetKey, InstrumentKey>>
 where
     EngineEvent<MarketKind, ExchangeKey, AssetKey, InstrumentKey>:
@@ -780,7 +780,7 @@ where
 /// `source_error` receives a market source failure, for the caller to check once the run ends.
 fn merge_market_with_aux<St, MarketKind, ExchangeKey, AssetKey, InstrumentKey>(
     market: St,
-    seed: DateTime<Utc>,
+    seed: Timestamp,
     aux: Vec<Timed<EngineEvent<MarketKind, ExchangeKey, AssetKey, InstrumentKey>>>,
     source_error: Arc<OnceLock<RustradeError>>,
 ) -> TimedMergeStream<St, MarketKind, ExchangeKey, AssetKey, InstrumentKey>
@@ -806,8 +806,8 @@ mod tests {
     use rustrade_data::{event::DataKind, subscription::trade::PublicTrade};
     use rustrade_instrument::exchange::ExchangeId;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     /// A `Timed` aux marker whose `ContractExpiry` instrument id identifies it in assertions.
@@ -856,7 +856,7 @@ mod tests {
 
     async fn merge(
         market: Vec<MarketStreamEvent<InstrumentIndex, DataKind>>,
-        seed: DateTime<Utc>,
+        seed: Timestamp,
         aux: Vec<Timed<EngineEvent<DataKind>>>,
     ) -> Vec<EngineEvent<DataKind>> {
         let (merged, error) = merge_fallible(market.into_iter().map(Ok).collect(), seed, aux).await;
@@ -870,7 +870,7 @@ mod tests {
     /// Merge a market script that may contain failures, returning the recorded source error.
     async fn merge_fallible(
         market: Vec<Result<MarketStreamEvent<InstrumentIndex, DataKind>, RustradeError>>,
-        seed: DateTime<Utc>,
+        seed: Timestamp,
         aux: Vec<Timed<EngineEvent<DataKind>>>,
     ) -> (Vec<EngineEvent<DataKind>>, Option<RustradeError>) {
         let source_error = Arc::new(OnceLock::new());
@@ -1061,8 +1061,8 @@ mod tests {
         assert!(matches!(error, RustradeError::BacktestMarketData(_)));
         // Both instants are named, so the offending event is identifiable without a re-run.
         let message = error.to_string();
-        assert!(message.contains("1970-01-01 00:00:10"), "{message}");
-        assert!(message.contains("1970-01-01 00:00:30"), "{message}");
+        assert!(message.contains("1970-01-01T00:00:10Z"), "{message}");
+        assert!(message.contains("1970-01-01T00:00:30Z"), "{message}");
     }
 
     /// Equal timestamps are the common case on a tick tape and on a k-way merge of several

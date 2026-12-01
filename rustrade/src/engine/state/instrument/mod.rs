@@ -17,9 +17,9 @@ use crate::{
     },
     statistic::summary::instrument::TearSheetGenerator,
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
 use itertools::Either;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::event::MarketEvent;
 use rustrade_execution::{
@@ -1881,8 +1881,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   ([`TearSheetGenerator::time_engine_start`]), and at DEBUG when it is older: a venue whose
     ///   stream opens by replaying recent flows, as Hyperliquid's does, sends ones that predate the
     ///   session. The session start is the `time_engine_start` given to the
-    ///   [`EngineStateBuilder`](crate::engine::state::builder::EngineStateBuilder), `Utc::now` by
-    ///   default; a run over historical flows should set it, or its flows all log at DEBUG.
+    ///   [`EngineStateBuilder`](crate::engine::state::builder::EngineStateBuilder),
+    ///   `Timestamp::now` by default; a run over historical flows should set it, or its flows all
+    ///   log at DEBUG.
     /// - A flow that names the loan it is the charge on ([`CashFlow::loan`]), whenever it is
     ///   stamped: applied, as below, to the open position that the order that took the loan opened
     ///   or added to (it is in
@@ -3082,7 +3083,7 @@ where
 /// Generates an indexed [`InstrumentStates`]. Uses default values for
 pub fn generate_indexed_instrument_states<'a, FnPosMan, FnOrders, FnInsData, InstrumentData>(
     instruments: &'a IndexedInstruments,
-    time_engine_start: DateTime<Utc>,
+    time_engine_start: Timestamp,
     position_manager_init: FnPosMan,
     orders_init: FnOrders,
     instrument_data_init: FnInsData,
@@ -3212,6 +3213,7 @@ fn on_borrow_period<AssetKey, InstrumentKey>(
 mod tests {
     use super::*;
     use crate::engine::state::{EngineState, order::in_flight_recorder::InFlightRequestRecorder};
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         cash_flow::CashFlowLoan,
@@ -3234,10 +3236,10 @@ mod tests {
     };
 
     /// When a test's in-flight request was sent; no test here depends on its value.
-    const TIME_SENT: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+    const TIME_SENT: Timestamp = Timestamp::MIN;
 
     const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
-    const TIME: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+    const TIME: Timestamp = Timestamp::MIN;
 
     /// The single instrument every test here trades, as an owned [`InstrumentState`] in the
     /// requested [`OmsMode`].
@@ -5112,15 +5114,15 @@ mod tests {
     }
 
     /// `seconds` after [`TIME`], the session start and the harness fills' time.
-    fn after(seconds: i64) -> DateTime<Utc> {
-        TIME + chrono::TimeDelta::seconds(seconds)
+    fn after(seconds: i64) -> Timestamp {
+        TIME + SignedDuration::from_secs(seconds)
     }
 
     /// A funding payment for the harness instrument, in `asset`, posted at `time`.
     fn funding(
         asset: AssetIndex,
         amount: Decimal,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> CashFlow<AssetIndex, InstrumentIndex> {
         CashFlow::new(
             rustrade_execution::cash_flow::CashFlowKind::Funding {
@@ -5207,7 +5209,7 @@ mod tests {
     fn interest(
         asset: AssetIndex,
         timing: InterestTiming,
-        time: DateTime<Utc>,
+        time: Timestamp,
         period: Option<CashFlowPeriod>,
     ) -> CashFlow<AssetIndex, InstrumentIndex> {
         CashFlow::new(
@@ -6038,7 +6040,7 @@ mod tests {
 
         let before = state.tear_sheet.clone();
         let mut free = fill_charging(Side::Buy, Decimal::ZERO, quote, Decimal::ZERO);
-        free.time_exchange = TIME + chrono::TimeDelta::days(1);
+        free.time_exchange = TIME + SignedDuration::from_hours(24);
         let (_, warnings) = count_warnings(|| state.update_from_trade(&free));
         assert_eq!(warnings, 1);
         assert_eq!(state.tear_sheet, before);
@@ -6164,7 +6166,7 @@ mod tests {
             DatedFeeModel::new(
                 per_contract(dec!(1)),
                 vec![FeeChange::new(
-                    TIME + chrono::TimeDelta::seconds(1),
+                    TIME + SignedDuration::from_secs(1),
                     per_contract(dec!(3)),
                 )],
             )
@@ -6181,7 +6183,7 @@ mod tests {
 
         let mut after = fill(OrderId::new("b"), Side::Buy, dec!(1));
         after.id = TradeId::new("b1");
-        after.time_exchange = TIME + chrono::TimeDelta::seconds(1);
+        after.time_exchange = TIME + SignedDuration::from_secs(1);
         let _ = state.update_from_trade(&after);
         assert_eq!(fees(&state), dec!(4), "from the change");
     }

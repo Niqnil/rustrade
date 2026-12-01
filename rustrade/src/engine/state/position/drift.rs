@@ -88,13 +88,13 @@ impl<AssetKey, InstrumentKey> PositionManager<AssetKey, InstrumentKey> {
 mod tests {
     use super::*;
     use crate::engine::state::position::{OmsMode, PositionSeed};
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::order::id::PositionId;
     use rustrade_instrument::asset::AssetIndex;
 
     fn seed(side: Side, quantity: Decimal, price: Decimal, id: Option<&str>) -> PositionSeed {
-        let seed = PositionSeed::new("x", side, quantity, price, DateTime::<Utc>::MIN_UTC);
+        let seed = PositionSeed::new("x", side, quantity, price, Timestamp::MIN);
         match id {
             Some(id) => seed.with_position_id(PositionId::new(id)),
             None => seed,

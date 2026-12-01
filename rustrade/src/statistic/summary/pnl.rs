@@ -190,7 +190,7 @@ impl PnLReturns {
 mod tests {
     use super::*;
     use crate::engine::state::position::AssetCarry;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         order::id::PositionId,
@@ -226,8 +226,8 @@ mod tests {
                 fees: dec!(0.0),
                 fees_quote: Some(dec!(0.0)),
             },
-            time_enter: DateTime::<Utc>::MIN_UTC,
-            time_exit: DateTime::<Utc>::MIN_UTC,
+            time_enter: Timestamp::MIN,
+            time_exit: Timestamp::MIN,
             trades: vec![TradeId::new("t")],
         }
     }

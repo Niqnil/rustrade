@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Example code: panics acceptable for demonstration
 
-use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -78,7 +78,7 @@ struct MultiStrategyCustomInstrumentData {
 }
 
 impl MultiStrategyCustomInstrumentData {
-    pub fn init(time_engine_start: DateTime<Utc>) -> Self {
+    pub fn init(time_engine_start: Timestamp) -> Self {
         Self {
             market_data: DefaultInstrumentMarketData::default(),
             strategy_a: StrategyCustomInstrumentData::init(time_engine_start),
@@ -94,7 +94,7 @@ struct StrategyCustomInstrumentData {
 }
 
 impl StrategyCustomInstrumentData {
-    pub fn init(time_engine_start: DateTime<Utc>) -> Self {
+    pub fn init(time_engine_start: Timestamp) -> Self {
         Self {
             tear: TearSheetGenerator::init(time_engine_start),
             position: PositionManager::default(),
@@ -332,21 +332,21 @@ impl InFlightRequestRecorder for MultiStrategyCustomInstrumentData {
     fn record_in_flight_cancel(
         &mut self,
         _: &OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
     fn record_in_flight_open(
         &mut self,
         _: &OrderRequestOpen<ExchangeIndex, InstrumentIndex>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
     fn record_in_flight_amend(
         &mut self,
         _: &OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 }
@@ -354,7 +354,7 @@ impl InFlightRequestRecorder for MultiStrategyCustomInstrumentData {
 impl Default for StrategyCustomInstrumentData {
     fn default() -> Self {
         Self {
-            tear: TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC),
+            tear: TearSheetGenerator::init(Timestamp::MIN),
             position: Default::default(),
         }
     }
@@ -390,7 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DefaultRiskManager::default(),
         market_stream,
         DefaultGlobalData,
-        |_| MultiStrategyCustomInstrumentData::init(Utc::now()),
+        |_| MultiStrategyCustomInstrumentData::init(Timestamp::now()),
     );
 
     // Build & run System:

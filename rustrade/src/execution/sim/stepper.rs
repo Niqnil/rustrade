@@ -15,7 +15,7 @@ use crate::{
     error::RustradeError,
     shutdown::Shutdown,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_instrument::{
@@ -178,9 +178,9 @@ where
 {
     core: SimCore<MarketKind>,
     /// The clock's instant when this stepper was built, which the first step may not precede.
-    session_start: DateTime<Utc>,
+    session_start: Timestamp,
     /// The instant of the most recent step.
-    instant: Option<DateTime<Utc>>,
+    instant: Option<Timestamp>,
     /// Whether the `Engine` passed to the first call has been checked against this stepper.
     checked: bool,
     ended: Option<Ended>,
@@ -220,15 +220,12 @@ pub enum SimStepError {
     /// A step's instant is not after the previous step's, or is before the session start.
     #[error("a step at {time} is not after the previous instant {previous}")]
     NotLater {
-        time: DateTime<Utc>,
-        previous: DateTime<Utc>,
+        time: Timestamp,
+        previous: Timestamp,
     },
     /// An event passed to a step is stamped at another instant.
     #[error("an event stamped {found} was passed to the step at {time}")]
-    OffInstant {
-        time: DateTime<Utc>,
-        found: DateTime<Utc>,
-    },
+    OffInstant { time: Timestamp, found: Timestamp },
     /// The simulation is misconfigured in a way that would otherwise drop or misplace an event,
     /// such as a key absent from a venue's own index.
     #[error("{0}")]
@@ -253,7 +250,7 @@ pub enum SimStepError {
 #[derive(Debug, Clone, Copy)]
 enum Until {
     /// Up to and including this instant.
-    Instant(DateTime<Utc>),
+    Instant(Timestamp),
     /// Until nothing is left.
     Drained,
 }
@@ -304,7 +301,7 @@ where
     }
 
     /// The instant of the most recent step, or `None` before the first.
-    pub fn instant(&self) -> Option<DateTime<Utc>> {
+    pub fn instant(&self) -> Option<Timestamp> {
         self.instant
     }
 
@@ -327,7 +324,7 @@ where
     pub fn step<GlobalData, InstrumentData, Strategy, Risk>(
         &mut self,
         engine: &mut SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
-        time: DateTime<Utc>,
+        time: Timestamp,
         events: impl IntoIterator<Item = EngineEvent<MarketKind>>,
     ) -> Result<Vec<StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind>>, RustradeError>
     where
@@ -587,7 +584,7 @@ where
 }
 
 /// The instant an event states it belongs to, for the events that state one.
-fn stamp<MarketKind>(event: &EngineEvent<MarketKind>) -> Option<DateTime<Utc>> {
+fn stamp<MarketKind>(event: &EngineEvent<MarketKind>) -> Option<Timestamp> {
     match event {
         EngineEvent::Market(MarketStreamEvent::Item(event)) => Some(event.time_exchange),
         EngineEvent::CorporateAction { effective_time, .. } => Some(*effective_time),

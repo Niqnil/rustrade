@@ -393,7 +393,7 @@ fn map_position_keys<AssetFrom, AssetTo, InstrumentFrom, InstrumentTo, Error>(
 mod tests {
     use super::*;
     use crate::engine::state::position::PositionSeed;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         order::id::{OrderId, StrategyId},
@@ -432,8 +432,8 @@ mod tests {
             .build()
     }
 
-    fn time(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn time(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn spot() -> InstrumentNameInternal {

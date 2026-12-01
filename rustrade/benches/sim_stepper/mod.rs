@@ -12,8 +12,8 @@
 //! Each `hold` and `round_trip` iteration runs `STEPS` one-second bars on a fresh session; building
 //! the session is excluded. `build` times the construction alone.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use criterion::{BatchSize, Criterion, Throughput};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -89,8 +89,8 @@ struct Session {
     stepper: SimStepper<DataKind>,
 }
 
-fn at(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(START_SECS + secs, 0).unwrap()
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(START_SECS + secs).unwrap()
 }
 
 fn session() -> Session {
@@ -113,10 +113,11 @@ fn session() -> Session {
         )
         .unwrap(),
     );
-    let interest = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365).with_rates(
-        AssetNameExchange::new("btc"),
-        RateSeries::constant(dec!(0.08)),
-    );
+    let interest = PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
+        .with_rates(
+            AssetNameExchange::new("btc"),
+            RateSeries::constant(dec!(0.08)),
+        );
     let options = SimVenueOptions::default().with_margin_interest(Arc::new(interest));
     let start = SimStart::new(
         vec![StartBalance::new(

@@ -7,8 +7,8 @@
 //! held constant, the case a skip-if-unchanged optimisation would serve.
 #![allow(clippy::unwrap_used)] // Benchmark setup: a panic on bad fixture data is acceptable
 
-use chrono::{DateTime, Utc};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::engine::state::{
@@ -42,7 +42,7 @@ const EVENTS: usize = 1_000;
 /// Open positions on the instrument. 1 is Netting's maximum; the rest need Hedging.
 const POSITIONS: [usize; 5] = [0, 1, 4, 16, 64];
 
-const T0: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+const T0: Timestamp = Timestamp::UNIX_EPOCH;
 
 fn benchmark_market_event() {
     let mut c = Criterion::default().configure_from_args();
@@ -177,7 +177,7 @@ fn state_with_positions(
 fn market_events(price: Price) -> Vec<MarketEvent<InstrumentIndex, DataKind>> {
     (0..EVENTS)
         .map(|index| {
-            let time = T0 + chrono::TimeDelta::milliseconds(index as i64);
+            let time = T0 + SignedDuration::from_millis(index as i64);
             MarketEvent {
                 time_exchange: time,
                 time_received: time,

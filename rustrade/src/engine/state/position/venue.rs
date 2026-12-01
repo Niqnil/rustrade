@@ -180,7 +180,7 @@ pub enum VenuePositionSkipReason {
 #[allow(clippy::unwrap_used)] // Test code: panicking on a bad fixture is acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
@@ -193,8 +193,8 @@ mod tests {
     const EXCHANGE: ExchangeId = ExchangeId::AlpacaBroker;
     const OTHER: ExchangeId = ExchangeId::Ibkr;
 
-    fn time() -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()
+    fn time() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     fn venue_position(quantity: Decimal, entry_price: Option<Decimal>) -> VenuePosition {

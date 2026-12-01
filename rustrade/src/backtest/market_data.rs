@@ -1,6 +1,6 @@
 use crate::error::RustradeError;
-use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_instrument::instrument::InstrumentIndex;
 use std::{marker::PhantomData, sync::Arc};
@@ -63,10 +63,10 @@ pub trait BacktestMarketData {
     /// The type of market events provided by this data source.
     type Kind;
 
-    /// Return the `DateTime<Utc>` of the first event in the market data `Stream`.
+    /// Return the `Timestamp` of the first event in the market data `Stream`.
     ///
     /// Must be coherent with [`stream`](Self::stream) — see the trait-level caller obligations.
-    fn time_first_event(&self) -> impl Future<Output = Result<DateTime<Utc>, RustradeError>>;
+    fn time_first_event(&self) -> impl Future<Output = Result<Timestamp, RustradeError>>;
 
     /// Return a `Stream` of `MarketStreamEvent`s, sorted ascending by `time_exchange`.
     ///
@@ -92,7 +92,7 @@ pub trait BacktestMarketData {
 /// Cannot fail mid-stream, so every item is `Ok`.
 #[derive(Debug, Clone)]
 pub struct MarketDataInMemory<Kind> {
-    time_first_event: DateTime<Utc>,
+    time_first_event: Timestamp,
     events: Arc<Vec<MarketStreamEvent<InstrumentIndex, Kind>>>,
 }
 
@@ -102,7 +102,7 @@ where
 {
     type Kind = Kind;
 
-    async fn time_first_event(&self) -> Result<DateTime<Utc>, RustradeError> {
+    async fn time_first_event(&self) -> Result<Timestamp, RustradeError> {
         Ok(self.time_first_event)
     }
 
@@ -211,7 +211,7 @@ impl<Kind> MarketDataInMemory<Kind> {
 /// anything.
 #[derive(Debug, Clone)]
 pub struct MarketDataStreamed<Factory, Kind> {
-    time_first_event: DateTime<Utc>,
+    time_first_event: Timestamp,
     factory: Factory,
     // `fn() -> Kind` rather than `Kind`, so the auto-trait implementations of this struct depend
     // only on `Factory`: the event type is a marker here, never held.
@@ -273,7 +273,7 @@ where
 {
     type Kind = Kind;
 
-    async fn time_first_event(&self) -> Result<DateTime<Utc>, RustradeError> {
+    async fn time_first_event(&self) -> Result<Timestamp, RustradeError> {
         Ok(self.time_first_event)
     }
 
@@ -301,8 +301,8 @@ mod tests {
     use rustrade_instrument::{Side, exchange::ExchangeId};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn item(secs: i64) -> MarketStreamEvent<InstrumentIndex, DataKind> {

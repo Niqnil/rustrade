@@ -39,11 +39,11 @@ can be used on its own.
 [dependencies]
 rustrade-pricing = "0.23"
 rustrade-instrument = "0.23" # OptionKind and OptionExercise
-chrono = "0.4"               # only for year_fraction's timestamps
+jiff = "1"                   # only for year_fraction's timestamps
 ```
 
 ```rust
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 use rustrade_pricing::{
     implied_volatility, year_fraction, CashDividend, FiniteDifferenceModel,
@@ -51,9 +51,9 @@ use rustrade_pricing::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let now = Utc.with_ymd_and_hms(2026, 11, 16, 15, 0, 0).unwrap();
-    let ex_dividend = Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap();
-    let expiry = Utc.with_ymd_and_hms(2027, 1, 15, 21, 0, 0).unwrap();
+    let now: Timestamp = "2026-11-16T15:00:00Z".parse()?;
+    let ex_dividend: Timestamp = "2026-12-10T14:30:00Z".parse()?;
+    let expiry: Timestamp = "2027-01-15T21:00:00Z".parse()?;
 
     // An American call struck at 100 on a stock at 102, with a 4% rate and one $0.50 dividend
     // before expiry.

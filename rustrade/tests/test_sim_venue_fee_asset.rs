@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -49,8 +49,8 @@ use rustrade_instrument::{
 
 const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
 
-fn time(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+fn time(seconds: i64) -> Timestamp {
+    Timestamp::from_second(1_700_000_000 + seconds).unwrap()
 }
 
 fn asset(name: &str) -> AssetNameExchange {

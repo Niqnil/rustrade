@@ -44,7 +44,10 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, date},
+};
 use rust_decimal_macros::dec;
 use rustrade::{
     CorporateActionKind, EngineEvent, SplitRatio, SplitRoundingPolicy, Timed,
@@ -123,13 +126,14 @@ async fn main() {
     .build();
 
     // Construct the corporate-action event. Obligations 1, 3, 4 are all visible here.
-    let effective_date = NaiveDate::from_ymd_opt(2025, 3, 24).unwrap();
+    let effective_date = date(2025, 3, 24);
     // 4: resolve the effective *date* to the effective *instant*. Midnight UTC lands the adjustment
     //    in the overnight gap, after the prior session and before the effective one — where a broker
     //    applies it. The clock advances to this instant in backtest. Computed once: it is both the
     //    event's `effective_time` and the merge-sort key (the same instant, so the split interleaves
     //    at the right point).
-    let effective_time = split_effective_instant(effective_date);
+    let effective_time =
+        split_effective_instant(effective_date).expect("the date is within the supported range");
     let split = Timed::new(
         EngineEvent::CorporateAction {
             // 1: a unique action id (the sole idempotency key). A same-day correction would be a
@@ -202,14 +206,15 @@ fn live_injection_sketch(
     feed_tx: &FeedTx<EngineEvent>,
     instrument: InstrumentIndex,
     ratio: SplitRatio,
-    effective_date: NaiveDate,
+    effective_date: Date,
 ) {
     let event = EngineEvent::CorporateAction {
         id: format!("AAPL-{effective_date}-split").into(),
         instrument,
         kind: CorporateActionKind::StockSplit { ratio },
         policy: SplitRoundingPolicy::Fractional,
-        effective_time: split_effective_instant(effective_date),
+        effective_time: split_effective_instant(effective_date)
+            .expect("the date is within the supported range"),
     };
 
     // `Tx::send` accepts anything `Into<EngineEvent>`; the fully-constructed event qualifies
@@ -244,7 +249,7 @@ fn live_injection_sketch(
 /// `test_engine_process_engine_event_with_audit` integration tests.)
 // Defined for documentation; never called, so it would otherwise trip `dead_code`.
 #[allow(dead_code)]
-fn standard_option_split_sketch(equity: InstrumentIndex, effective_date: NaiveDate) -> EngineEvent {
+fn standard_option_split_sketch(equity: InstrumentIndex, effective_date: Date) -> EngineEvent {
     EngineEvent::CorporateAction {
         id: format!("MSFT-{effective_date}-2for1-split").into(),
         instrument: equity,
@@ -254,7 +259,8 @@ fn standard_option_split_sketch(equity: InstrumentIndex, effective_date: NaiveDa
             ratio: SplitRatio::new(dec!(2)).expect("2 is a valid (positive) split ratio"),
         },
         policy: SplitRoundingPolicy::Fractional,
-        effective_time: split_effective_instant(effective_date),
+        effective_time: split_effective_instant(effective_date)
+            .expect("the date is within the supported range"),
     }
 }
 
@@ -288,9 +294,10 @@ fn standard_option_split_sketch(equity: InstrumentIndex, effective_date: NaiveDa
 fn non_standard_option_split_wrapper_sketch(
     equity: InstrumentIndex,
     old_option: InstrumentIndex,
-    effective_date: NaiveDate,
+    effective_date: Date,
 ) -> Vec<Timed<EngineEvent>> {
-    let effective_time = split_effective_instant(effective_date);
+    let effective_time =
+        split_effective_instant(effective_date).expect("the date is within the supported range");
     vec![
         // 1: the non-standard split (a 1-for-2 reverse ⇒ `ratio = 0.5`, never standard). Targets the
         //    *equity*; the engine applies the equity split, records the `id`, and emits
@@ -314,7 +321,7 @@ fn non_standard_option_split_wrapper_sketch(
             EngineEvent::Command(Command::ClosePositions(InstrumentFilter::Instruments(
                 OneOrMany::One(old_option),
             ))),
-            effective_time + chrono::TimeDelta::seconds(60),
+            effective_time + SignedDuration::from_secs(60),
         ),
     ]
 }
@@ -349,7 +356,7 @@ fn synthetic_trades(
     .collect()
 }
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 

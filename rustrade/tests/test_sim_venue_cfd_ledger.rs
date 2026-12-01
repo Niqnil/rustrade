@@ -16,8 +16,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
 use fnv::FnvHashMap;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -98,7 +98,7 @@ fn contract_size() -> Decimal {
     dec!(25)
 }
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 
@@ -562,7 +562,7 @@ async fn a_backtest_opens_and_closes_a_cfd_with_one_positions_margin() {
 /// short of the PnL, the tear sheet reports it as carry, and its PnL is net of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backtest_charges_a_held_cfd_its_funding_and_the_engine_carries_it() {
-    let funding = FundingModel::new(TimeDelta::hours(1)).with_rates(
+    let funding = FundingModel::new(SignedDuration::from_hours(1)).with_rates(
         InstrumentNameExchange::new("spx500_usd"),
         RateSeries::constant(dec!(0.0001)),
     );

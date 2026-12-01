@@ -256,14 +256,14 @@ mod tests {
     use super::*;
     use crate::SplitRoundingPolicy;
     use crate::shutdown::Shutdown;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rustrade_instrument::corporate_action::{CorporateActionKind, SplitRatio};
 
     fn at(secs: i64) -> Timed<EngineEvent> {
         Timed::new(
             EngineEvent::Shutdown(Shutdown::Immediate),
-            DateTime::from_timestamp(secs, 0).expect("valid timestamp"),
+            Timestamp::from_second(secs).expect("valid timestamp"),
         )
     }
 
@@ -278,10 +278,9 @@ mod tests {
                     ratio: SplitRatio::new(Decimal::from(2)).expect("valid ratio"),
                 },
                 policy: SplitRoundingPolicy::Fractional,
-                effective_time: DateTime::from_timestamp(effective_secs, 0)
-                    .expect("valid timestamp"),
+                effective_time: Timestamp::from_second(effective_secs).expect("valid timestamp"),
             },
-            DateTime::from_timestamp(time_secs, 0).expect("valid timestamp"),
+            Timestamp::from_second(time_secs).expect("valid timestamp"),
         )
     }
 
@@ -338,8 +337,8 @@ mod tests {
         >(&[corp_action(1_000, 2_000)]);
     }
 
-    fn time_at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+    fn time_at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).expect("valid timestamp")
     }
 
     /// A `ContractExpiry` event ordered at `time_secs`, targeting `InstrumentIndex(0)`.

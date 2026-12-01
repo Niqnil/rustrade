@@ -26,7 +26,7 @@ use crate::{
     },
     execution::unknown_outcome::UnknownOutcomeLookup,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_execution::order::{OrderKey, state::ActiveOrderState};
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
@@ -209,7 +209,7 @@ pub struct InFlightOverdue<ExchangeKey = ExchangeIndex, InstrumentKey = Instrume
     pub request: InFlightRequest,
     /// When the engine sent the request, by its `EngineClock`'s
     /// [`time`](crate::engine::clock::EngineClock::time).
-    pub time_sent: DateTime<Utc>,
+    pub time_sent: Timestamp,
     /// The exchange's deadline the request exceeded.
     pub deadline: Duration,
     /// How long the request had been in flight when the engine flagged it, measured on the
@@ -271,7 +271,7 @@ pub(crate) struct InFlightWatch {
     /// The shortest of `deadlines`, or `None` if there are none.
     shortest: Option<Duration>,
     /// The instant each send was made at, by the `time_sent` it stamped.
-    sends: BTreeMap<DateTime<Utc>, EngineInstant>,
+    sends: BTreeMap<Timestamp, EngineInstant>,
     /// When the last scan ran.
     last_scan: Option<EngineInstant>,
     /// The earliest instant a scan can find an order newly overdue, or `None` if none can be.
@@ -302,7 +302,7 @@ impl InFlightWatch {
     /// `instant_sent` is called only if some exchange has a deadline.
     pub(crate) fn on_sent(
         &mut self,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
         instant_sent: impl FnOnce() -> EngineInstant,
     ) {
         let Some(shortest) = self.shortest else {
@@ -329,14 +329,14 @@ impl InFlightWatch {
     pub(crate) fn check<'a, InstrumentData: 'a>(
         &mut self,
         now: impl FnOnce() -> EngineInstant,
-        time_now: impl Fn() -> DateTime<Utc>,
+        time_now: impl Fn() -> Timestamp,
         instruments: impl Iterator<Item = &'a InstrumentState<InstrumentData>>,
     ) -> Vec<InFlightOverdue> {
         let Some(next_scan) = self.next_scan else {
             return Vec::new();
         };
         let now = now();
-        let mut time_read = None::<DateTime<Utc>>;
+        let mut time_read = None::<Timestamp>;
         if now < next_scan {
             return Vec::new();
         }
@@ -366,7 +366,8 @@ impl InFlightWatch {
                 let sent = *held.entry(time_sent).or_insert_with(|| {
                     self.sends.get(&time_sent).copied().unwrap_or_else(|| {
                         let time_now = *time_read.get_or_insert_with(&time_now);
-                        let since_sent = (time_now - time_sent).to_std().unwrap_or_default();
+                        let since_sent =
+                            Duration::try_from(time_now - time_sent).unwrap_or_default();
                         now.saturating_sub(since_sent)
                     })
                 });
@@ -414,7 +415,7 @@ impl InFlightWatch {
 mod tests {
     use super::*;
     use crate::engine::state::{EngineState, order::TrackedOrder};
-    use chrono::TimeDelta;
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal_macros::dec;
     use rustrade_execution::order::{
         Order, OrderKind, TimeInForce,
@@ -426,10 +427,10 @@ mod tests {
         test_utils::instrument as test_instrument,
     };
 
-    const T: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+    const T: Timestamp = Timestamp::UNIX_EPOCH;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        T + TimeDelta::seconds(secs)
+    fn at(secs: i64) -> Timestamp {
+        T + SignedDuration::from_secs(secs)
     }
 
     fn instant(secs: u64) -> EngineInstant {
@@ -437,8 +438,8 @@ mod tests {
     }
 
     /// The instant of a clock whose instant is its time, as `HistoricalClock`'s is.
-    fn instant_of(time: DateTime<Utc>) -> EngineInstant {
-        EngineInstant::from_elapsed((time - T).to_std().expect("not before T"))
+    fn instant_of(time: Timestamp) -> EngineInstant {
+        EngineInstant::from_elapsed(Duration::try_from(time - T).expect("not before T"))
     }
 
     /// Instrument 0 on exchange 0, whose deadline is 10 s, and instrument 1 on exchange 1, whose
@@ -537,7 +538,7 @@ mod tests {
     fn check(
         watch: &mut InFlightWatch,
         state: &EngineState<(), ()>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<(String, InFlightRequest)> {
         check_at(watch, state, now, instant_of(now))
             .into_iter()
@@ -549,7 +550,7 @@ mod tests {
     fn check_at(
         watch: &mut InFlightWatch,
         state: &EngineState<(), ()>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         instant_now: EngineInstant,
     ) -> Vec<InFlightOverdue> {
         watch.check(|| instant_now, || now, state.instruments.0.values())
@@ -633,7 +634,7 @@ mod tests {
         assert_eq!(watch.next_scan, None);
 
         let mut watch = watch;
-        watch.on_sent(DateTime::<Utc>::MIN_UTC, || {
+        watch.on_sent(Timestamp::MIN, || {
             panic!("the instant was read with no deadline to measure")
         });
         assert_eq!(watch.next_scan, None);
@@ -840,7 +841,7 @@ mod tests {
         send(&mut state, &mut watch, 0, "logged", open_sent(0));
         let overdue = watch.check(
             || instant_of(at(10)),
-            || -> DateTime<Utc> { panic!("the wall clock was read with every order logged") },
+            || -> Timestamp { panic!("the wall clock was read with every order logged") },
             state.instruments.0.values(),
         );
         assert_eq!(cids(&overdue), ["logged"]);
@@ -886,7 +887,7 @@ mod tests {
 
         let overdue = watch.check(
             || -> EngineInstant { panic!("the clock was read with nothing in flight") },
-            || -> DateTime<Utc> { panic!("the clock was read with nothing in flight") },
+            || -> Timestamp { panic!("the clock was read with nothing in flight") },
             state.instruments.0.values(),
         );
         assert!(overdue.is_empty());

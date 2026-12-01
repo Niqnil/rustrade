@@ -22,7 +22,7 @@
 //!    for strategies that must hold more than the built-in state does — a rolling
 //!    window, an indicator, or a bar count.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade::{
     backtest::{
@@ -131,16 +131,16 @@ async fn main() {
 /// engine clock orders on. Open time is never used for `time_exchange`.
 fn candle_market_data() -> Vec<MarketStreamEvent<InstrumentIndex, DataKind>> {
     // First candle opens just after the mock account's initial balance timestamp.
-    let first_open: DateTime<Utc> = "2025-03-24T22:00:00Z".parse().unwrap();
-    let step = IntervalStep::Fixed(Duration::hours(1));
+    let first_open: Timestamp = "2025-03-24T22:00:00Z".parse().unwrap();
+    let step = IntervalStep::Fixed(SignedDuration::from_hours(1));
 
     (0..48)
         .map(|i| {
-            let open_time = first_open + Duration::hours(i);
+            let open_time = first_open + SignedDuration::from_hours(i);
             // Derive the exclusive period-end boundary via the shared helper, the
             // same way the library's candle producers do.
             let close_time = close_time_from_open(open_time, step)
-                .expect("1h candle boundary is well within DateTime<Utc> range");
+                .expect("1h candle boundary is well within Timestamp range");
 
             // A gentle deterministic drift so the demo has price movement.
             let close = Decimal::from(60_000) + Decimal::from(i * 25);
@@ -159,7 +159,7 @@ fn candle_market_data() -> Vec<MarketStreamEvent<InstrumentIndex, DataKind>> {
                 // be lookahead.
                 time_exchange: candle.close_time,
                 // Synthetic: an in-memory backtest has no real receipt instant.
-                // A live producer would stamp local wall-clock here (e.g. `Utc::now()`);
+                // A live producer would stamp local wall-clock here (e.g. `Timestamp::now()`);
                 // only `time_exchange` drives clock/replay ordering.
                 time_received: candle.close_time,
                 exchange: ExchangeId::BinanceSpot,
@@ -219,21 +219,21 @@ impl<ExchangeKey, InstrumentKey> InFlightRequestRecorder<ExchangeKey, Instrument
     fn record_in_flight_cancel(
         &mut self,
         _: &OrderRequestCancel<ExchangeKey, InstrumentKey>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
     fn record_in_flight_open(
         &mut self,
         _: &OrderRequestOpen<ExchangeKey, InstrumentKey>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
     fn record_in_flight_amend(
         &mut self,
         _: &OrderRequestAmend<ExchangeKey, InstrumentKey>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 }

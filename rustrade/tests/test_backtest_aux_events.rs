@@ -20,7 +20,7 @@
 
 use std::{fs::File, io::BufReader, sync::Arc};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -85,7 +85,7 @@ fn load_config() -> Config {
     serde_json::from_reader(reader).expect("backtest_config.json must deserialize")
 }
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 

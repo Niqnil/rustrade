@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -54,7 +54,7 @@ const EXECUTION: ExchangeId = ExchangeId::BinanceSpot;
 
 type BacktestState = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 

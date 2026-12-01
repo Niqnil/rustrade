@@ -53,7 +53,7 @@ impl MaxDrawdownGenerator {
 mod tests {
     use super::*;
     use crate::test_utils::time_plus_days;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -64,7 +64,7 @@ mod tests {
             expected_output: Option<MaxDrawdown>,
         }
 
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
 
         let mut generator = MaxDrawdownGenerator::default();
 

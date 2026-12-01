@@ -101,9 +101,9 @@ where
 
         let mut duration_cell = Cell::new(&{
             let duration = self.trading_duration();
-            let minutes = duration.num_minutes();
-            let hours = duration.num_hours();
-            let days = duration.num_days();
+            let minutes = duration.as_mins();
+            let hours = duration.as_hours();
+            let days = duration.as_hours() / 24;
 
             match (minutes, hours, days) {
                 // Less than 1 hour - show minutes
@@ -355,7 +355,7 @@ mod tests {
         summary::{asset::BalanceBasis, instrument::TearSheetGenerator},
         time::Annual365,
     };
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::balance::Balance;
     use rustrade_instrument::{
@@ -378,8 +378,8 @@ mod tests {
         );
 
         TradingSummary {
-            time_engine_start: DateTime::<Utc>::MIN_UTC,
-            time_engine_end: DateTime::<Utc>::MIN_UTC,
+            time_engine_start: Timestamp::MIN,
+            time_engine_end: Timestamp::MIN,
             instruments: FnvIndexMap::default(),
             assets,
             basis,
@@ -430,7 +430,7 @@ mod tests {
         fills_unmatched: usize,
         detail: Option<&str>,
     ) -> TradingSummary<Annual365> {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.fills_routed_by_fallback = fills_routed_by_fallback;
         generator.fills_unmatched = fills_unmatched;
         generator.first_fallback_detail = detail.map(String::from);
@@ -442,8 +442,8 @@ mod tests {
         );
 
         TradingSummary {
-            time_engine_start: DateTime::<Utc>::MIN_UTC,
-            time_engine_end: DateTime::<Utc>::MIN_UTC,
+            time_engine_start: Timestamp::MIN,
+            time_engine_end: Timestamp::MIN,
             instruments,
             assets: FnvIndexMap::default(),
             basis: BalanceBasis::default(),
@@ -492,8 +492,8 @@ mod tests {
     /// The instrument table shows the fees no position carried, and a PnL that includes them.
     #[test]
     fn instrument_table_shows_unattributed_fees_within_pnl() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
-        generator.record_fee_unattributed(dec!(12.5), DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
+        generator.record_fee_unattributed(dec!(12.5), Timestamp::MIN);
         let mut summary = summary_with_fallback(0, 0, None);
         summary.instruments.insert(
             InstrumentNameInternal::new("btc_usdt"),
@@ -515,7 +515,7 @@ mod tests {
     /// The instrument table shows the dust held, in full, and its value.
     #[test]
     fn instrument_table_shows_dust_held() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_dust(dec!(0.00000991), dec!(0.9));
         let mut summary = summary_with_fallback(0, 0, None);
         summary.instruments.insert(
@@ -538,7 +538,7 @@ mod tests {
     /// The instrument table shows the value of the reduce-only fills' excess.
     #[test]
     fn instrument_table_shows_reduce_only_excess() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_reduce_only_capped(dec!(49));
         let mut summary = summary_with_fallback(0, 0, None);
         summary.instruments.insert(
@@ -557,7 +557,7 @@ mod tests {
     /// The instrument table shows the value of the free base traded past positions.
     #[test]
     fn instrument_table_shows_free_base_traded() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_free_base_traded(dec!(0.75));
         let mut summary = summary_with_fallback(0, 0, None);
         summary.instruments.insert(

@@ -5,7 +5,7 @@ use crate::{
         sim::{SimStartError, SimStepError},
     },
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_data::error::DataError;
 use rustrade_instrument::{exchange::ExchangeId, index::error::IndexError};
 use serde::{Deserialize, Serialize};
@@ -113,7 +113,7 @@ pub enum RustradeError {
     )]
     SimFeedbackLoop {
         exchange: ExchangeId,
-        time: DateTime<Utc>,
+        time: Timestamp,
         limit: usize,
     },
 

@@ -7,8 +7,8 @@ use crate::{
         sim::{SimStart, SimStartError, SimVenue},
     },
 };
-use chrono::TimeDelta;
 use fnv::FnvHashMap;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_execution::{
     client::{
         ExecutionClient,
@@ -302,7 +302,7 @@ impl<'a> SimExecutionBuilder<'a> {
         validate_supported_instrument_kinds(
             self.instruments,
             exchange,
-            <MockExecution<fn() -> chrono::DateTime<chrono::Utc>> as ExecutionClient>::SUPPORTED_KINDS,
+            <MockExecution<fn() -> Timestamp> as ExecutionClient>::SUPPORTED_KINDS,
         )?;
 
         // Market-driven: `SimRunner::poll_next` routes every source market event to this venue
@@ -327,7 +327,7 @@ impl<'a> SimExecutionBuilder<'a> {
         // Halved, matching the async driver's split of one round trip into two legs. Integer
         // division truncates, so an odd `latency_ms` loses its final millisecond on each leg rather
         // than skewing one direction.
-        let leg = TimeDelta::milliseconds((config.latency_ms / 2) as i64);
+        let leg = SignedDuration::from_millis((config.latency_ms / 2) as i64);
 
         let venue = SimVenue {
             venue,
@@ -374,7 +374,7 @@ impl<'a> SimExecutionBuilder<'a> {
         validate_supported_instrument_kinds(
             self.instruments,
             exchange,
-            <MockExecution<fn() -> chrono::DateTime<chrono::Utc>> as ExecutionClient>::SUPPORTED_KINDS,
+            <MockExecution<fn() -> Timestamp> as ExecutionClient>::SUPPORTED_KINDS,
         )?;
 
         let (initial_state, seeds) = start.resolve(

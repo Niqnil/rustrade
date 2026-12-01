@@ -6,8 +6,8 @@ use crate::engine::state::order::{
     manager::OrderManager,
     terms::{OrderTerms, OrderTermsChanged, OrderTermsDiverged, Reconciled, reconcile},
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_execution::{
     error::{ApiError, OrderError},
@@ -338,13 +338,13 @@ pub const MAX_SUPERSEDED_IDS: usize = 16;
 #[non_exhaustive]
 pub struct TermsTimes {
     /// When the venue last stated the order's total quantity.
-    pub quantity: Option<DateTime<Utc>>,
+    pub quantity: Option<Timestamp>,
     /// When the venue last stated the order's limit price.
-    pub price: Option<DateTime<Utc>>,
+    pub price: Option<Timestamp>,
     /// When the venue last stated the order's kind.
-    pub kind: Option<DateTime<Utc>>,
+    pub kind: Option<Timestamp>,
     /// When the venue last stated the order's time in force.
-    pub time_in_force: Option<DateTime<Utc>>,
+    pub time_in_force: Option<Timestamp>,
 }
 
 impl TermsTimes {
@@ -355,8 +355,8 @@ impl TermsTimes {
 
     /// The terms of `stated` that a report stamped `time` speaks to: those last stated no later
     /// than `time`.
-    fn in_sequence(&self, stated: ReportedTerms, time: DateTime<Utc>) -> ReportedTerms {
-        let current = |held: Option<DateTime<Utc>>| held.is_none_or(|held| time >= held);
+    fn in_sequence(&self, stated: ReportedTerms, time: Timestamp) -> ReportedTerms {
+        let current = |held: Option<Timestamp>| held.is_none_or(|held| time >= held);
         ReportedTerms::NONE
             .with_quantity(stated.quantity && current(self.quantity))
             .with_price(stated.price && current(self.price))
@@ -365,8 +365,8 @@ impl TermsTimes {
     }
 
     /// Record that the venue stated the terms of `stated` at `time`, never moving a time back.
-    fn stated_at(&mut self, stated: ReportedTerms, time: DateTime<Utc>) {
-        let advance = |held: &mut Option<DateTime<Utc>>, stated: bool| {
+    fn stated_at(&mut self, stated: ReportedTerms, time: Timestamp) {
+        let advance = |held: &mut Option<Timestamp>, stated: bool| {
             if stated {
                 *held = Some(held.map_or(time, |held| held.max(time)));
             }
@@ -2118,7 +2118,7 @@ where
     fn record_in_flight_cancel(
         &mut self,
         request: &OrderRequestCancel<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         let Some(TrackedOrder { order, .. }) = self.0.get_mut(&request.key.cid) else {
             error!(
@@ -2150,7 +2150,7 @@ where
     fn record_in_flight_open(
         &mut self,
         request: &OrderRequestOpen<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         match self.0.entry(request.key.cid.clone()) {
             // The order already under the id is the one a venue keeps, refusing this request as a
@@ -2176,7 +2176,7 @@ where
     fn record_in_flight_amend(
         &mut self,
         request: &OrderRequestAmend<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         let Some(TrackedOrder { order, .. }) = self.0.get_mut(&request.key.cid) else {
             error!(
@@ -2227,8 +2227,8 @@ mod tests {
     use smol_str::SmolStr;
 
     /// When a test's in-flight request was sent. Distinct from every `Open::time_exchange` the
-    /// tests use (around `MIN_UTC`), so a transition that took the wrong time would fail.
-    const TIME_SENT: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+    /// tests use (around `Timestamp::MIN`), so a transition that took the wrong time would fail.
+    const TIME_SENT: Timestamp = Timestamp::UNIX_EPOCH;
 
     fn orders(
         orders: impl IntoIterator<Item = Order<ExchangeId, u64, ActiveOrderState>>,
@@ -2264,7 +2264,7 @@ mod tests {
         let open_as = |cid: &str, id: VenueOrderId| {
             order(
                 ClientOrderId::new(cid),
-                ActiveOrderState::Open(Open::new(id, DateTime::<Utc>::MIN_UTC, Decimal::ZERO)),
+                ActiveOrderState::Open(Open::new(id, Timestamp::MIN, Decimal::ZERO)),
             )
         };
         let open = |cid: &str, id: &str| open_as(cid, assigned(id));
@@ -2373,7 +2373,7 @@ mod tests {
             time_in_force: TimeInForce::GoodUntilEndOfDay,
             state: OrderState::fully_filled(Filled::new(
                 OrderId(SmolStr::default()),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 Default::default(),
                 None,
             )),
@@ -2434,7 +2434,7 @@ mod tests {
             time_in_force: TimeInForce::GoodUntilEndOfDay,
             state: OrderState::expired(Expired::new(
                 OrderId(SmolStr::default()),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 Default::default(),
             )),
         })
@@ -2442,7 +2442,7 @@ mod tests {
 
     fn order_snapshot_open(
         cid: ClientOrderId,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Snapshot<Order<ExchangeId, u64, OrderState<u64, u64>>> {
         Snapshot(Order {
             key: OrderKey {
@@ -2460,7 +2460,7 @@ mod tests {
         })
     }
 
-    fn open(time_exchange: DateTime<Utc>) -> Open {
+    fn open(time_exchange: Timestamp) -> Open {
         Open {
             id: VenueOrderId::Assigned(OrderId(SmolStr::default())),
             time_exchange,
@@ -2469,7 +2469,7 @@ mod tests {
     }
 
     /// An `Open` whose cumulative fill is the point rather than incidental.
-    fn open_filled(time_exchange: DateTime<Utc>, filled_quantity: Decimal) -> Open {
+    fn open_filled(time_exchange: Timestamp, filled_quantity: Decimal) -> Open {
         Open {
             id: VenueOrderId::Assigned(OrderId(SmolStr::default())),
             time_exchange,
@@ -2478,7 +2478,7 @@ mod tests {
     }
 
     /// An `Open` the venue has named, for the cases where *which* order it names is the point.
-    fn open_assigned(id: &str, time_exchange: DateTime<Utc>) -> Open {
+    fn open_assigned(id: &str, time_exchange: Timestamp) -> Open {
         Open {
             id: VenueOrderId::Assigned(OrderId::new(id)),
             time_exchange,
@@ -2487,7 +2487,7 @@ mod tests {
     }
 
     /// An `Open` the venue accepted without naming -- addressable only by its client id.
-    fn open_client_assigned(time_exchange: DateTime<Utc>) -> Open {
+    fn open_client_assigned(time_exchange: Timestamp) -> Open {
         Open {
             id: VenueOrderId::ClientAssigned,
             time_exchange,
@@ -2549,7 +2549,7 @@ mod tests {
             },
             state: Ok(Cancelled {
                 id: OrderId(SmolStr::default()),
-                time_exchange: DateTime::<Utc>::MIN_UTC,
+                time_exchange: Timestamp::MIN,
                 filled_quantity: Default::default(),
             }),
         }
@@ -2587,7 +2587,7 @@ mod tests {
             expected: Orders<ExchangeId, u64>,
         }
 
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let cid = ClientOrderId::default();
 
         let cases = vec![
@@ -3043,7 +3043,7 @@ mod tests {
     /// cannot move an order past its own creation stamp.
     #[test]
     fn a_creation_time_stamped_snapshot_lands_once_it_reports_more_filled() {
-        let time_created = DateTime::<Utc>::MIN_UTC;
+        let time_created = Timestamp::MIN;
         let time_filled = time_plus_secs(time_created, 1);
         let cid = ClientOrderId::default();
 
@@ -3096,7 +3096,7 @@ mod tests {
     /// which is the whole of its life before the first execution.
     #[test]
     fn a_creation_time_stamped_snapshot_is_still_discarded_when_it_reports_no_more_filled() {
-        let time_created = DateTime::<Utc>::MIN_UTC;
+        let time_created = Timestamp::MIN;
         let time_filled = time_plus_secs(time_created, 1);
         let cid = ClientOrderId::default();
         let filled = dec!(0.3);
@@ -3133,7 +3133,7 @@ mod tests {
     /// The shape a venue takes on when it reports no timestamp of its own.
     ///
     /// IBKR's `orderStatus` callback carries no timestamp field, so the client stamps
-    /// `Utc::now()` as it processes each one. Those stamps record *arrival*, not the venue's
+    /// `Timestamp::now()` as it processes each one. Those stamps record *arrival*, not the venue's
     /// sequence, and they rise monotonically -- which means ordering on the stamp alone admits
     /// every snapshot and leaves the venue with last-writer-wins rather than ordering.
     ///
@@ -3146,7 +3146,7 @@ mod tests {
     /// venue's 0.6 to a stale 0.3.
     #[test]
     fn a_receipt_stamped_snapshot_cannot_rewind_the_cumulative_it_arrives_after() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let cid = ClientOrderId::default();
 
         let mut state = orders([order(cid.clone(), ActiveOrderState::Open(open(time_base)))]);
@@ -3183,7 +3183,7 @@ mod tests {
     /// over another's -- or retire an order that is still resting at the venue.
     #[test]
     fn a_snapshot_naming_a_different_exchange_order_is_refused() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let cid = ClientOrderId::default();
 
         let mut state = orders([order(
@@ -3218,7 +3218,7 @@ mod tests {
     /// exists to prevent.
     #[test]
     fn an_order_the_venue_has_not_named_adopts_the_id_a_later_snapshot_brings() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let time_named = time_plus_secs(time_base, 1);
         let cid = ClientOrderId::default();
 
@@ -3248,7 +3248,7 @@ mod tests {
     /// flight whatever the carried `Open` says, and the tracked `Open` is kept instead.
     #[test]
     fn a_cancel_in_flight_does_not_adopt_an_open_naming_a_different_exchange_order() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let cid = ClientOrderId::default();
 
         let mut state = orders([order(
@@ -3302,7 +3302,7 @@ mod tests {
     /// reaches only the order the venue named in it.
     #[test]
     fn a_fill_only_advances_the_order_the_venue_named_in_it() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let cid = ClientOrderId::default();
 
         // `order` builds `quantity: dec!(1)`.
@@ -3346,7 +3346,7 @@ mod tests {
     /// id to this order.
     #[test]
     fn a_fill_cannot_advance_an_order_the_venue_has_not_named() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let cid = ClientOrderId::default();
 
         let mut state = orders([order(
@@ -3375,7 +3375,7 @@ mod tests {
         }
 
         let cid = ClientOrderId::default();
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
 
         let cases = vec![
             TestCase {
@@ -3508,7 +3508,7 @@ mod tests {
         let cid = ClientOrderId::new("resent");
         let held_open = Open::new(
             VenueOrderId::Assigned(OrderId::new("venue")),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             Decimal::ZERO,
         );
         let mut state = orders([order(
@@ -3575,7 +3575,7 @@ mod tests {
     /// response to placing it arrives, carrying the order's state at placement.
     #[test]
     fn a_late_open_response_does_not_track_an_order_the_stream_retired() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let cid = ClientOrderId::new("raced");
         let mut state = Orders::<ExchangeId, u64>::default();
         state.record_in_flight_open(&request_open(cid.clone()), TIME_SENT);
@@ -3597,7 +3597,7 @@ mod tests {
     /// says only that no answer came in time. The venue's later report of the order must track it.
     #[test]
     fn an_open_that_timed_out_is_tracked_when_the_venue_reports_it_open() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let cid = ClientOrderId::new("timed-out");
         let mut state = Orders::<ExchangeId, u64>::default();
         state.record_in_flight_open(&request_open(cid.clone()), TIME_SENT);
@@ -3625,7 +3625,7 @@ mod tests {
     /// an id the engine does not track.
     #[test]
     fn an_unknown_outcome_changes_no_order() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let cancel_in_flight = ActiveOrderState::CancelInFlight(CancelInFlight {
             order: Some(open(time)),
             time_sent: TIME_SENT,
@@ -3654,7 +3654,7 @@ mod tests {
     /// otherwise, the order stays tracked, so its later fills and its cancel still reach it.
     #[test]
     fn a_never_placed_report_ends_only_an_order_the_venue_has_not_reported() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let not_placed = [
             OrderError::NotPlaced(NotPlacedReason::UnknownToVenue),
             OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Timeout)),
@@ -3705,7 +3705,7 @@ mod tests {
     /// the order cannot track it again.
     #[test]
     fn a_stale_snapshot_does_not_track_an_order_retired_any_way() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let open_order = |cid: &ClientOrderId| {
             order(
                 cid.clone(),
@@ -3783,7 +3783,7 @@ mod tests {
         assert!(!state.0.contains_key(&cid), "precondition: untracked");
 
         state.update_from_state_only_snapshot(
-            order_snapshot_open(cid.clone(), DateTime::<Utc>::MIN_UTC).as_ref(),
+            order_snapshot_open(cid.clone(), Timestamp::MIN).as_ref(),
         );
         assert!(state.0.contains_key(&cid));
     }
@@ -3796,7 +3796,7 @@ mod tests {
         let mut state = Orders::<ExchangeId, u64>::default();
         state.record_in_flight_open(&request_open(cid.clone()), TIME_SENT);
         state.update_from_state_only_snapshot(
-            order_snapshot_open(cid.clone(), DateTime::<Utc>::MIN_UTC).as_ref(),
+            order_snapshot_open(cid.clone(), Timestamp::MIN).as_ref(),
         );
 
         state.record_in_flight_open(&request_open(cid.clone()), TIME_SENT);
@@ -3829,7 +3829,7 @@ mod tests {
         );
         state.record_in_flight_open(&request_open(working.clone()), TIME_SENT);
         state.update_from_state_only_snapshot(
-            order_snapshot_open(working.clone(), DateTime::<Utc>::MIN_UTC).as_ref(),
+            order_snapshot_open(working.clone(), Timestamp::MIN).as_ref(),
         );
         state.record_in_flight_open(&request_open(in_flight.clone()), TIME_SENT);
 
@@ -3851,7 +3851,7 @@ mod tests {
 
     #[test]
     fn a_retired_order_is_forgotten_after_the_window_or_a_new_open_under_its_id() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let retire = |state: &mut Orders<ExchangeId, u64>, cid: &ClientOrderId| {
             state.record_in_flight_open(&request_open(cid.clone()), TIME_SENT);
             state.update_from_state_only_snapshot(order_snapshot_cancelled(cid.clone()).as_ref());
@@ -3890,7 +3890,7 @@ mod tests {
         let live = ClientOrderId::new("live");
         let mut state = orders([order(
             live.clone(),
-            ActiveOrderState::Open(open(DateTime::<Utc>::MIN_UTC)),
+            ActiveOrderState::Open(open(Timestamp::MIN)),
         )]);
         state.record_in_flight_open(&request_open(retired.clone()), TIME_SENT);
         state.update_from_state_only_snapshot(order_snapshot_cancelled(retired.clone()).as_ref());
@@ -3914,7 +3914,7 @@ mod tests {
     /// Contract expiry voids every order at once; a late report of one must not track it again.
     #[test]
     fn clearing_remembers_every_order_it_drops() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let cids = ["open", "cancelling"].map(ClientOrderId::new);
         let [open_cid, cancelling] = &cids;
         let mut state = orders([
@@ -3936,7 +3936,7 @@ mod tests {
     /// open response that follows cannot track the order.
     #[test]
     fn an_untracked_order_reported_ended_is_remembered() {
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let mut state = Orders::<ExchangeId, u64>::default();
 
         let cancel_failed = ClientOrderId::new("cancel-failed");
@@ -3970,8 +3970,8 @@ mod tests {
             },
         };
 
-        fn t(secs: i64) -> DateTime<Utc> {
-            time_plus_secs(DateTime::<Utc>::MIN_UTC, secs)
+        fn t(secs: i64) -> Timestamp {
+            time_plus_secs(Timestamp::MIN, secs)
         }
 
         fn cid() -> ClientOrderId {
@@ -4331,8 +4331,8 @@ mod tests {
             state::AmendInFlight,
         };
 
-        fn t(secs: i64) -> DateTime<Utc> {
-            time_plus_secs(DateTime::<Utc>::MIN_UTC, secs)
+        fn t(secs: i64) -> Timestamp {
+            time_plus_secs(Timestamp::MIN, secs)
         }
 
         fn cid() -> ClientOrderId {
@@ -5224,7 +5224,7 @@ mod tests {
         fn working(filled: Decimal) -> OrderState<u64, u64> {
             OrderState::active(Open {
                 filled_quantity: filled,
-                ..open_assigned("venue", DateTime::<Utc>::MIN_UTC)
+                ..open_assigned("venue", Timestamp::MIN)
             })
         }
 
@@ -5355,8 +5355,8 @@ mod tests {
             state::AmendInFlight,
         };
 
-        fn t(secs: i64) -> DateTime<Utc> {
-            time_plus_secs(DateTime::<Utc>::MIN_UTC, secs)
+        fn t(secs: i64) -> Timestamp {
+            time_plus_secs(Timestamp::MIN, secs)
         }
 
         fn cid() -> ClientOrderId {
@@ -5558,8 +5558,8 @@ mod tests {
             state::{AmendInFlight, Cancelled, OpenInFlight},
         };
 
-        fn t(secs: i64) -> DateTime<Utc> {
-            time_plus_secs(DateTime::<Utc>::MIN_UTC, secs)
+        fn t(secs: i64) -> Timestamp {
+            time_plus_secs(Timestamp::MIN, secs)
         }
 
         fn old_cid() -> ClientOrderId {
@@ -6254,8 +6254,8 @@ mod tests {
         };
         use rustrade_instrument::corporate_action::SplitRatio;
 
-        fn t(secs: i64) -> DateTime<Utc> {
-            time_plus_secs(DateTime::<Utc>::MIN_UTC, secs)
+        fn t(secs: i64) -> Timestamp {
+            time_plus_secs(Timestamp::MIN, secs)
         }
 
         fn cid() -> ClientOrderId {

@@ -14,8 +14,8 @@
 //! market event or request to move the clock. Both runs must book the same fills and the same
 //! expiry, at the same instants.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -76,12 +76,12 @@ const LATENCY_MS: u64 = 100;
 
 /// The session's start. Everything in the script is an offset from it, in milliseconds, late
 /// enough that the manager has finished opening the account before the first event.
-fn start() -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()
+fn start() -> Timestamp {
+    Timestamp::from_second(1_700_000_000).unwrap()
 }
 
-fn at(offset_ms: i64) -> DateTime<Utc> {
-    start() + TimeDelta::milliseconds(offset_ms)
+fn at(offset_ms: i64) -> Timestamp {
+    start() + SignedDuration::from_millis(offset_ms)
 }
 
 /// One scripted input, at its offset from the start.
@@ -191,7 +191,7 @@ fn config() -> MockExecutionConfig {
 enum Booked {
     Fill {
         order: OrderId,
-        time: DateTime<Utc>,
+        time: Timestamp,
         side: Side,
         price: Decimal,
         quantity: Decimal,
@@ -199,7 +199,7 @@ enum Booked {
     },
     Expired {
         cid: ClientOrderId,
-        time: DateTime<Utc>,
+        time: Timestamp,
     },
 }
 
@@ -414,7 +414,7 @@ fn paper_build_with(
     instruments: &IndexedInstruments,
     config: MockExecutionConfig,
     options: PaperOptions,
-    clock_start: DateTime<Utc>,
+    clock_start: Timestamp,
 ) -> (ExecutionBuild, PaperVenue, MarketTx) {
     let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
     let (tap, feed) = PaperMarketFeed::tap(market_rx);

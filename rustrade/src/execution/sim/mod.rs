@@ -11,9 +11,9 @@ use crate::{
     },
     shutdown::Shutdown,
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use fnv::FnvHashMap;
 use futures::{Stream, stream::FusedStream};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_execution::{
     AccountEvent, AccountEventKind, UnindexedAccountEvent,
@@ -87,9 +87,9 @@ pub struct SimVenue {
     ///
     /// The venue really does act at that later instant, against the market it holds then — see
     /// [`SimRunner`]'s `# A request is booked when it arrives`.
-    pub to_venue: TimeDelta,
+    pub to_venue: SignedDuration,
     /// Simulated delay from the venue acting to the `Engine` observing the result.
-    pub from_venue: TimeDelta,
+    pub from_venue: SignedDuration,
     /// The positions this venue was started with, when it was built from a [`SimStart`] by
     /// [`SimExecutionBuilder::add_venue_with_start`]: the `Engine` must be seeded with exactly
     /// these. `None` for a venue built from its configuration alone.
@@ -151,17 +151,17 @@ enum Action {
 #[derive(Debug)]
 pub(crate) struct Wakeups {
     /// The earliest wake-up queued for each venue and not yet popped.
-    queued: FnvHashMap<ExchangeIndex, DateTime<Utc>>,
+    queued: FnvHashMap<ExchangeIndex, Timestamp>,
     /// The session start. A deadline before it — a seeded order that had already expired — is
     /// woken for at the session start instead, so nothing is stamped before the run began.
-    floor: DateTime<Utc>,
+    floor: Timestamp,
     /// Set once the source is exhausted: simulated time then ends with the last source event, as
     /// it always has, so no deadline after it is woken for. See [`SimRunner`]'s `# Termination`.
     stopped: bool,
 }
 
 impl Wakeups {
-    fn new(floor: DateTime<Utc>) -> Self {
+    fn new(floor: Timestamp) -> Self {
         Self {
             queued: FnvHashMap::default(),
             floor,
@@ -208,7 +208,7 @@ impl Wakeups {
     /// Whether a wake-up for `exchange` popped at `time` is the earliest one queued for it,
     /// consuming it if so. Any other has been overtaken by an earlier one that has already woken
     /// the venue, and must do nothing.
-    fn take(&mut self, exchange: ExchangeIndex, time: DateTime<Utc>) -> bool {
+    fn take(&mut self, exchange: ExchangeIndex, time: Timestamp) -> bool {
         let live = self.queued.get(&exchange) == Some(&time);
         if live {
             self.queued.remove(&exchange);
@@ -240,7 +240,7 @@ enum Payload {
 /// One payload and the simulated instant it comes due.
 #[derive(Debug)]
 struct ScheduledEvent {
-    time: DateTime<Utc>,
+    time: Timestamp,
     /// Precedence within one instant. See [`SimRunner`]'s ordering contract.
     ///
     /// Part of [`Ord`] rather than of the peek alone. Comparing it only where the queue is
@@ -257,7 +257,7 @@ struct ScheduledEvent {
 
 impl ScheduledEvent {
     /// The key this entry is ordered by, and the one a peek is compared against.
-    fn key(&self) -> (DateTime<Utc>, u8, u64) {
+    fn key(&self) -> (Timestamp, u8, u64) {
         (self.time, self.class, self.seq)
     }
 }
@@ -596,7 +596,7 @@ fn source_class<MarketKind>(event: &EngineEvent<MarketKind>) -> u8 {
 ///
 /// # Panics
 /// Panics if a venue reports an account event or response whose exchange, asset or instrument is
-/// absent from that venue's own index, and if a simulated timestamp overflows [`DateTime<Utc>`].
+/// absent from that venue's own index, and if a simulated timestamp overflows [`Timestamp`].
 /// Both mean the simulation is misconfigured in a way that would otherwise silently drop a fill,
 /// which is the failure mode this type exists to remove.
 #[pin_project::pin_project]
@@ -876,7 +876,7 @@ where
 }
 
 /// A simulation misconfigured in a way that would otherwise silently drop or misplace an event:
-/// a key absent from a venue's own index, or a simulated instant [`DateTime<Utc>`] cannot hold.
+/// a key absent from a venue's own index, or a simulated instant [`Timestamp`] cannot hold.
 ///
 /// [`SimRunner`] panics with it, as its `# Panics` says. [`SimStepper`] returns it as
 /// [`SimStepError::Misconfigured`].
@@ -947,7 +947,7 @@ where
     /// A source event already routed to the venues and not yet shown to the `Engine`, because it
     /// released a held market order whose fill must be shown first, with the `(time, class)` it
     /// is ordered by. See [`Routed::AfterReleased`].
-    deferred: Option<((DateTime<Utc>, u8), EngineEvent<MarketKind>)>,
+    deferred: Option<((Timestamp, u8), EngineEvent<MarketKind>)>,
 }
 
 /// Manual because a derive would demand `MarketKind: Debug`, which the queued events need only to
@@ -1037,14 +1037,14 @@ where
 
     /// Whether the queue's earliest entry comes due at or before `ordering`, the `(time, class)` of
     /// the next source event.
-    pub(crate) fn leads(&self, ordering: (DateTime<Utc>, u8)) -> bool {
+    pub(crate) fn leads(&self, ordering: (Timestamp, u8)) -> bool {
         self.pending
             .peek()
             .is_some_and(|Reverse(next)| (next.time, next.class) <= ordering)
     }
 
     /// Whether the queue's earliest entry comes due at or before `time`.
-    pub(crate) fn due_by(&self, time: DateTime<Utc>) -> bool {
+    pub(crate) fn due_by(&self, time: Timestamp) -> bool {
         self.pending
             .peek()
             .is_some_and(|Reverse(next)| next.time <= time)
@@ -1089,7 +1089,7 @@ where
     /// it released, to be shown by [`take_deferred`](Self::take_deferred).
     pub(crate) fn route_source(
         &mut self,
-        time: DateTime<Utc>,
+        time: Timestamp,
         event: EngineEvent<MarketKind>,
     ) -> Result<Option<EngineEvent<MarketKind>>, SimFault> {
         // A source event is the only thing that proves simulated time is advancing.
@@ -1217,7 +1217,7 @@ fn route_market<MarketKind>(
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     wakeups: &mut Wakeups,
-    time: DateTime<Utc>,
+    time: Timestamp,
     event: &EngineEvent<MarketKind>,
 ) -> Result<Routed, SimFault>
 where
@@ -1331,7 +1331,7 @@ fn route_corporate_action<MarketKind>(
     instrument: InstrumentIndex,
     kind: &CorporateActionKind,
     policy: SplitRoundingPolicy,
-    effective_time: DateTime<Utc>,
+    effective_time: Timestamp,
 ) -> Result<(), SimFault>
 where
     MarketKind: VenueMarketUpdate,
@@ -1570,7 +1570,7 @@ fn act(
     seq: &mut u64,
     wakeups: &mut Wakeups,
     exchange: ExchangeIndex,
-    time: DateTime<Utc>,
+    time: Timestamp,
     action: Action,
 ) -> Result<bool, SimFault> {
     let slot = venues.get_mut(&exchange).ok_or_else(|| {
@@ -1724,7 +1724,7 @@ fn act(
 fn push(
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
-    time: DateTime<Utc>,
+    time: Timestamp,
     class: u8,
     exchange: ExchangeIndex,
     payload: Payload,
@@ -1746,11 +1746,11 @@ fn push(
 /// happen. A timestamp that cannot absorb a millisecond offset is a corrupt dataset, so it is
 /// reported rather than absorbed.
 fn checked_offset(
-    time: DateTime<Utc>,
-    offset: TimeDelta,
+    time: Timestamp,
+    offset: SignedDuration,
     what: &str,
-) -> Result<DateTime<Utc>, SimFault> {
-    time.checked_add_signed(offset).ok_or_else(|| {
+) -> Result<Timestamp, SimFault> {
+    time.checked_add(offset).map_err(|_| {
         SimFault(format!(
             "cannot represent the simulated time of {what}: {time} + {offset}"
         ))
@@ -1768,7 +1768,7 @@ fn schedule<Response>(
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     exchange: ExchangeIndex,
-    time: DateTime<Utc>,
+    time: Timestamp,
     outcome: VenueOutcome<Response>,
     wrap: fn(Response) -> Deliverable,
 ) {
@@ -1792,21 +1792,21 @@ fn schedule<Response>(
 /// `cancel_after` after the open left, `arrived - to_venue`. One shorter than the trip to the
 /// venue is queued at `arrived` instead, since nothing can be queued before the instant being
 /// acted on. The `Engine` then holds the order for its acknowledgement either way, so it is
-/// cancelled at the same instant. A deadline past what [`DateTime<Utc>`] holds is never reached,
+/// cancelled at the same instant. A deadline past what [`Timestamp`] holds is never reached,
 /// so it is not queued.
 fn schedule_deadline(
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     exchange: ExchangeIndex,
-    arrived: DateTime<Utc>,
-    to_venue: TimeDelta,
+    arrived: Timestamp,
+    to_venue: SignedDuration,
     key: UnindexedOrderKey,
     cancel_after: std::time::Duration,
 ) {
-    let Some(due) = TimeDelta::from_std(cancel_after)
+    let Some(due) = SignedDuration::try_from(cancel_after)
         .ok()
-        .and_then(|after| after.checked_sub(&to_venue))
-        .and_then(|offset| arrived.checked_add_signed(offset.max(TimeDelta::zero())))
+        .and_then(|after| after.checked_sub(to_venue))
+        .and_then(|offset| arrived.checked_add(offset.max(SignedDuration::ZERO)).ok())
     else {
         return;
     };
@@ -1832,7 +1832,7 @@ fn schedule_events(
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
     exchange: ExchangeIndex,
-    time: DateTime<Utc>,
+    time: Timestamp,
     events: Vec<UnindexedAccountEvent>,
 ) {
     for event in events {
@@ -2057,8 +2057,8 @@ mod tests {
 
     const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
 
-    fn at(millis: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(millis).unwrap()
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_millisecond(millis).unwrap()
     }
 
     /// The single fixture instrument's index.
@@ -2328,7 +2328,7 @@ mod tests {
         }
 
         /// A resting buy that retires itself at `expiry`, returning the id so it can be cancelled.
-        fn send_limit_gtd(&self, price: Decimal, expiry: DateTime<Utc>) -> ClientOrderId {
+        fn send_limit_gtd(&self, price: Decimal, expiry: Timestamp) -> ClientOrderId {
             let cid = ClientOrderId::random();
             self.send(ExecutionRequest::Open(OrderRequestOpen {
                 key: OrderKey {
@@ -2489,7 +2489,7 @@ mod tests {
         }
 
         let popped = std::iter::from_fn(|| heap.pop())
-            .map(|Reverse(event)| (event.time.timestamp_millis(), event.seq))
+            .map(|Reverse(event)| (event.time.as_millisecond(), event.seq))
             .collect::<Vec<_>>();
 
         assert_eq!(popped, vec![(5, 9), (10, 1), (10, 2), (10, 3), (20, 5)]);
@@ -3057,7 +3057,7 @@ mod tests {
     fn a_venue_charging_margin_interest_without_spot_margin_is_refused() {
         let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
         let options = SimVenueOptions::default().with_margin_interest(Arc::new(
-            PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365),
+            PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365),
         ));
 
         let refused = SimExecutionBuilder::new(&instruments)
@@ -3105,7 +3105,8 @@ mod tests {
     /// order is refused, and with it the order rests.
     #[test]
     fn a_session_calendar_in_the_options_lets_the_venue_take_a_day_limit() {
-        use rustrade_instrument::calendar::{DailyClose, Tz};
+        use jiff::civil;
+        use rustrade_instrument::{calendar::DailyClose, zone};
 
         let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
         let day_limit = || OrderRequestOpen {
@@ -3141,10 +3142,7 @@ mod tests {
             "no calendar, no day limit"
         );
 
-        let close = DailyClose::new(
-            chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            "America/New_York".parse::<Tz>().unwrap(),
-        );
+        let close = DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york());
         let options = SimVenueOptions::default().with_session_calendar(Arc::new(close));
         let mut venue =
             builder::market_driven_venue(&config(0), options, &instruments, None).unwrap();
@@ -3161,7 +3159,7 @@ mod tests {
     /// the configured close places it.
     #[test]
     fn a_session_calendar_in_the_options_places_seeded_day_orders_over_the_configured_close() {
-        use chrono::{NaiveTime, TimeZone, Utc};
+        use jiff::{SignedDuration, Timestamp, civil, tz::TimeZone};
         use rustrade_execution::{
             InstrumentAccountSnapshot,
             client::mock::SessionCalendarConfig,
@@ -3173,18 +3171,17 @@ mod tests {
             position::PositionReport,
         };
         use rustrade_instrument::{
-            calendar::{DailyClose, Tz},
-            instrument::name::InstrumentNameExchange,
+            calendar::DailyClose, instrument::name::InstrumentNameExchange, zone,
         };
 
         let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
         // Accepted Monday 2026-11-09 at 15:00 UTC.
-        let accepted = Utc.with_ymd_and_hms(2026, 11, 9, 15, 0, 0).unwrap();
+        let accepted: Timestamp = "2026-11-09T15:00:00Z".parse().unwrap();
         let mut config = config(0);
         // 16:00 New York would place it at Monday 21:00 UTC.
         config.session_close = Some(SessionCalendarConfig::Daily(DailyClose::new(
-            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            "America/New_York".parse::<Tz>().unwrap(),
+            civil::time(16, 0, 0, 0),
+            zone::new_york(),
         )));
         config.initial_state.instruments = vec![InstrumentAccountSnapshot {
             instrument: InstrumentNameExchange::new("btc_usdt"),
@@ -3218,21 +3215,21 @@ mod tests {
         assert_eq!(
             configured.next_deadline(),
             Some(
-                Utc.with_ymd_and_hms(2026, 11, 9, 21, 0, 0).unwrap()
-                    + chrono::TimeDelta::nanoseconds(1)
+                "2026-11-09T21:00:00Z".parse::<Timestamp>().unwrap()
+                    + SignedDuration::from_nanos(1)
             )
         );
 
         // 12:00 UTC places it at Tuesday noon, the first close after 15:00 Monday.
-        let noon = DailyClose::new(NaiveTime::from_hms_opt(12, 0, 0).unwrap(), Tz::UTC);
+        let noon = DailyClose::new(civil::time(12, 0, 0, 0), TimeZone::UTC);
         let options = SimVenueOptions::default().with_session_calendar(Arc::new(noon));
         let venue = builder::market_driven_venue(&config, options, &instruments, None).unwrap();
 
         assert_eq!(
             venue.next_deadline(),
             Some(
-                Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()
-                    + chrono::TimeDelta::nanoseconds(1)
+                "2026-11-10T12:00:00Z".parse::<Timestamp>().unwrap()
+                    + SignedDuration::from_nanos(1)
             )
         );
     }
@@ -4708,7 +4705,7 @@ mod tests {
     }
 
     /// The instant stamped on each order deadline in `events`, in delivery order.
-    fn deadline_times(events: &[EngineEvent<DataKind>]) -> Vec<DateTime<Utc>> {
+    fn deadline_times(events: &[EngineEvent<DataKind>]) -> Vec<Timestamp> {
         events
             .iter()
             .filter_map(|event| match event {

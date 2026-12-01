@@ -88,7 +88,7 @@ where
     /// the clock advances to *before* the action is validated. Injecting an out-of-order event moves
     /// the clock forward (observably, via out-of-order logs) and subsequent earlier events will then
     /// not advance it. A [`LiveClock`](crate::engine::clock::LiveClock) is unaffected (it reads
-    /// `Utc::now()`).
+    /// `Timestamp::now()`).
     ///
     /// Every event sent here is counted in [`feed_depth`](Self::feed_depth), like those the
     /// market and account forwarders send.
