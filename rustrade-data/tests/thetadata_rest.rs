@@ -562,24 +562,30 @@ async fn option_daily_history_spans_follow_thetadatas_limits() {
     let chain = OptionSelection::new("XYZ", Expiration::All);
     let single = OptionSelection::new("XYZ", Expiration::On(date(2024, 12, 20)));
 
-    // A whole chain's open interest: one date per request.
+    // A whole chain's open interest: 31 days per request, so a calendar month is one request.
+    let _guards = respond(&server, "open_interest", "*", "20240301", "20240331").await;
+    let rows =
+        collect(client.option_open_interest_history(&chain, date(2024, 3, 1), date(2024, 3, 31)))
+            .await;
+    assert!(rows.is_empty());
+    drop(_guards);
     let _guards = (
-        respond(&server, "open_interest", "*", "20240304", "20240304").await,
-        respond(&server, "open_interest", "*", "20240305", "20240305").await,
+        respond(&server, "open_interest", "*", "20240301", "20240331").await,
+        respond(&server, "open_interest", "*", "20240401", "20240401").await,
     );
     let rows =
-        collect(client.option_open_interest_history(&chain, date(2024, 3, 4), date(2024, 3, 5)))
+        collect(client.option_open_interest_history(&chain, date(2024, 3, 1), date(2024, 4, 1)))
             .await;
     assert!(rows.is_empty());
     drop(_guards);
 
-    // One expiration's open interest: 28 days per request.
+    // One expiration's open interest: 365 days per request.
     let _guards = (
-        respond(&server, "open_interest", "20241220", "20240301", "20240328").await,
-        respond(&server, "open_interest", "20241220", "20240329", "20240329").await,
+        respond(&server, "open_interest", "20241220", "20240101", "20241230").await,
+        respond(&server, "open_interest", "20241220", "20241231", "20241231").await,
     );
     let rows =
-        collect(client.option_open_interest_history(&single, date(2024, 3, 1), date(2024, 3, 29)))
+        collect(client.option_open_interest_history(&single, date(2024, 1, 1), date(2024, 12, 31)))
             .await;
     assert!(rows.is_empty());
     drop(_guards);

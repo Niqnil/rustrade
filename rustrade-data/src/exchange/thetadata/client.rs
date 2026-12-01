@@ -497,6 +497,21 @@ mod tests {
     }
 
     #[test]
+    fn a_calendar_month_fits_in_one_span_of_31_days() {
+        assert_eq!(
+            day_spans(date(2024, 3, 1), date(2024, 3, 31), 31).unwrap(),
+            vec![(date(2024, 3, 1), date(2024, 3, 31))]
+        );
+        assert_eq!(
+            day_spans(date(2024, 1, 1), date(2024, 2, 29), 31).unwrap(),
+            vec![
+                (date(2024, 1, 1), date(2024, 1, 31)),
+                (date(2024, 2, 1), date(2024, 2, 29)),
+            ]
+        );
+    }
+
+    #[test]
     fn a_reversed_range_is_refused() {
         assert!(matches!(
             day_spans(date(2024, 1, 2), date(2024, 1, 1), 28),

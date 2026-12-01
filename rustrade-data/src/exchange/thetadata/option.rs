@@ -14,6 +14,10 @@ use futures::Stream;
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 
+/// The longest span of days one request for a whole chain's open interest covers: the longest
+/// calendar month, so a calendar month's range is one request.
+const MAX_DAYS_CHAIN_OPEN_INTEREST: u32 = 31;
+
 /// Which events a date or contract listing counts: days or contracts with trades, or with quotes.
 ///
 /// Quotes are the wider listing: a contract can be quoted on a day it never trades.
@@ -287,9 +291,10 @@ impl ThetaDataClient {
     /// Open interest for the selected contracts over `start..=end`, one report per contract and
     /// day (value plan). See [`OptionOpenInterest`] for which day a figure describes.
     ///
-    /// A selection of every expiration is fetched one day per request: ThetaData serves a whole
-    /// chain's open interest for one date at a time. A single expiration is fetched up to 28 days
-    /// per request; whether ThetaData accepts a longer span for it has not been verified.
+    /// A selection of every expiration is fetched up to 31 days per request, so a calendar month's
+    /// range is one request; a single expiration up to 365 days, ThetaData's limit for it.
+    /// ThetaData also serves a whole chain over longer spans, but a response grows with the
+    /// chain and the days: 31 days keeps one response to about a month of the chain.
     pub fn option_open_interest_history(
         &self,
         selection: &OptionSelection,
@@ -297,8 +302,8 @@ impl ThetaDataClient {
         end: NaiveDate,
     ) -> impl Stream<Item = Result<OptionOpenInterest, ThetaDataError>> + Send + use<> {
         let days = match selection.expiration {
-            Expiration::All => 1,
-            Expiration::On(_) => MAX_DAYS_INTRADAY,
+            Expiration::All => MAX_DAYS_CHAIN_OPEN_INTEREST,
+            Expiration::On(_) => MAX_DAYS_DAILY,
         };
         self.ranged_rows(
             "option/history/open_interest".into(),
