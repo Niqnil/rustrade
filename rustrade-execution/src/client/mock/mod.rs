@@ -311,6 +311,15 @@ pub struct MockExecutionConfig {
 ///   with no delay; data replayed at the times it was recorded as received already carries the
 ///   recorder's delay, so adding to it would count that delay twice.
 ///
+/// # Limits
+/// A `VenueLatency` holds any leg, but each driver refuses one it cannot run:
+/// - A [`MockExchange`](crate::exchange::mock::MockExchange), which waits each leg in real time,
+///   takes legs of up to [`MAX_LATENCY_LEG`](crate::exchange::mock::MockExchange::MAX_LATENCY_LEG)
+///   (a day). Its constructors panic on a longer one; check first with
+///   [`latency_fits`](crate::exchange::mock::MockExchange::latency_fits).
+/// - The `rustrade` crate's backtest venues (`SimExecutionBuilder::add_venue`) return an error for
+///   a leg longer than the whole range of a [`jiff::Timestamp`].
+///
 /// # Serialisation
 /// Each leg is written as an ISO 8601 duration (`"PT0.02S"`). Reading also accepts the friendly
 /// form (`"20ms"`) and refuses a negative duration.

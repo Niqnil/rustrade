@@ -85,8 +85,9 @@ pub struct MockExchange {
     /// The venue's state machine. Ledger, pricing and ordering obligations live here.
     pub venue: SimulatedVenue,
     /// Simulated delays to and from the venue. Transport policy, so it lives on the driver, not
-    /// the venue.
-    pub latency: VenueLatency,
+    /// the venue. Private so that every leg stays within
+    /// [`MAX_LATENCY_LEG`](Self::MAX_LATENCY_LEG), as the constructors check.
+    latency: VenueLatency,
     pub request_rx: mpsc::UnboundedReceiver<MockExchangeRequest>,
     pub event_tx: broadcast::Sender<UnindexedAccountEvent>,
     /// The market feed and clock of a market-driven driver, `None` for a request-priced one.
@@ -131,6 +132,11 @@ impl MockExchange {
     /// constructors panic when they are not.
     pub fn latency_fits(latency: VenueLatency) -> bool {
         latency.to_venue <= Self::MAX_LATENCY_LEG && latency.from_venue <= Self::MAX_LATENCY_LEG
+    }
+
+    /// The delays this driver applies to and from its venue, fixed when it was built.
+    pub fn latency(&self) -> VenueLatency {
+        self.latency
     }
 
     /// A request-priced driver, building its venue from `config` with [`SimulatedVenue::new`].
@@ -543,9 +549,9 @@ impl MockExchange {
     /// deliver them; dropping them would leave the client holding an order the venue no longer has.
     #[must_use]
     fn advance_venue_time(&mut self, time_request: Timestamp) -> Vec<UnindexedAccountEvent> {
-        // A leg within `MAX_LATENCY_LEG` always converts; the constructors refuse a longer one.
-        let to_venue =
-            SignedDuration::try_from(self.latency.to_venue).unwrap_or(SignedDuration::MAX);
+        #[allow(clippy::expect_used)] // An invariant: the constructors refuse a longer leg.
+        let to_venue = SignedDuration::try_from(self.latency.to_venue)
+            .expect("a leg within MAX_LATENCY_LEG converts to a SignedDuration");
         let time_exchange = time_request.checked_add(to_venue).unwrap_or(time_request);
 
         self.venue.advance_time(time_exchange)

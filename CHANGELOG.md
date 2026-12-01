@@ -64,10 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     negative leg is refused, and a config stored with `latency_ms` no longer loads. To reproduce an
     old backtest's results, set each leg to half its `latency_ms`, rounded down to a whole
     millisecond.
-  - A leg longer than the simulated clock can hold is an error from
-    `SimExecutionBuilder::add_venue`. A `MockExchange` drives legs of up to a day
+  - A leg longer than the simulated clock's whole range (`jiff::Timestamp::MIN` to `MAX`) is an
+    error from `SimExecutionBuilder::add_venue`. A `MockExchange` drives legs of up to a day
     (`MockExchange::MAX_LATENCY_LEG`, well inside tokio's timers): `ExecutionBuilder::add_mock` and
-    `add_paper` return an error for a longer one, and the driver's constructors panic.
+    `add_paper` return an error for a longer one, and the driver's constructors panic. Its
+    `latency_ms` field is replaced by a `latency()` getter, so a leg cannot be changed past that
+    check once the driver is built.
   - Unchanged: each leg is a fixed delay, every request pays the same `to_venue`, and market data
     has no leg of its own. `VenueLatency`'s rustdoc says what that leaves out.
 

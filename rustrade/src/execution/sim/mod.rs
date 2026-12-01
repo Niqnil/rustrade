@@ -4388,10 +4388,34 @@ mod tests {
         );
     }
 
-    /// A latency leg too long for the simulated clock is a returned error, naming the leg.
+    /// A latency leg longer than the simulated clock's whole range is a returned error, naming
+    /// the leg, whether or not a `SignedDuration` could hold it. A leg of exactly that range is
+    /// accepted.
     #[test]
-    fn add_venue_refuses_a_latency_leg_too_long_for_the_simulated_clock() {
+    fn add_venue_refuses_a_latency_leg_longer_than_the_simulated_clock() {
         let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        let range =
+            std::time::Duration::try_from(Timestamp::MAX.duration_since(Timestamp::MIN)).unwrap();
+        let past_range = range + std::time::Duration::from_nanos(1);
+        assert!(
+            SignedDuration::try_from(past_range).is_ok(),
+            "the case past the clock's range must not be refused only as a SignedDuration"
+        );
+
+        for latency in [
+            VenueLatency::new(range, std::time::Duration::ZERO),
+            VenueLatency::new(std::time::Duration::ZERO, range),
+        ] {
+            let mut config = config(0);
+            config.latency = latency;
+            assert!(
+                SimExecutionBuilder::new(&instruments)
+                    .add_venue(config)
+                    .is_ok(),
+                "a leg of the clock's whole range is accepted: {latency:?}"
+            );
+        }
+
         for (latency, leg) in [
             (
                 VenueLatency::new(std::time::Duration::MAX, std::time::Duration::ZERO),
@@ -4401,13 +4425,21 @@ mod tests {
                 VenueLatency::new(std::time::Duration::ZERO, std::time::Duration::MAX),
                 "from_venue",
             ),
+            (
+                VenueLatency::new(past_range, std::time::Duration::ZERO),
+                "to_venue",
+            ),
+            (
+                VenueLatency::new(std::time::Duration::ZERO, past_range),
+                "from_venue",
+            ),
         ] {
             let mut config = config(0);
             config.latency = latency;
             let Err(RustradeError::ExecutionBuilder(message)) =
                 SimExecutionBuilder::new(&instruments).add_venue(config)
             else {
-                panic!("a leg of Duration::MAX is refused");
+                panic!("a leg longer than the clock's range is refused: {latency:?}");
             };
             assert!(message.contains(leg), "{message}");
         }
