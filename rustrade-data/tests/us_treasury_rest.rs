@@ -304,3 +304,59 @@ async fn a_file_with_a_column_that_is_not_a_tenor_is_refused() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_range_of_one_day_returns_that_day() {
+    let server = MockServer::start().await;
+    mount_manifest(&server, "2026-12-01", LISTED).await;
+    mount_archive(
+        &server,
+        "par-yield-curve-rates-2026.csv",
+        "Date,\"1 Mo\"\n12/01/2026,4.30\n11/30/2026,4.29\n",
+        1,
+    )
+    .await;
+    let curves = client(&server)
+        .par_yield_curve(date(2026, 11, 30)..=date(2026, 11, 30))
+        .await
+        .unwrap();
+    assert_eq!(dates(&curves), [date(2026, 11, 30)]);
+}
+
+/// The largest file Treasury serves is about 0.6 MB; the client must read files several times
+/// that, so growth in a file never fails a read.
+#[tokio::test]
+async fn a_file_of_a_few_megabytes_is_read() {
+    let server = MockServer::start().await;
+    // JSON allows any amount of whitespace, so padding keeps the manifest valid.
+    let padded = format!(
+        "{}{}",
+        manifest("2026-12-01", LISTED),
+        " ".repeat(4 * 1024 * 1024)
+    );
+    Mock::given(method("GET"))
+        .and(path(MANIFEST))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(padded, "application/json"))
+        .mount(&server)
+        .await;
+    mount_archive(
+        &server,
+        "par-yield-curve-rates-2026.csv",
+        "Date,\"1 Mo\"\n12/01/2026,4.30\n",
+        1,
+    )
+    .await;
+    let curves = client(&server)
+        .par_yield_curve(date(2026, 12, 1)..=date(2026, 12, 1))
+        .await
+        .unwrap();
+    assert_eq!(dates(&curves), [date(2026, 12, 1)]);
+}
+
+#[tokio::test]
+async fn debug_names_the_server() {
+    let server = MockServer::start().await;
+    let debug = format!("{:?}", client(&server));
+    assert!(debug.starts_with("UsTreasuryClient"), "{debug}");
+    assert!(debug.contains(&server.uri()), "{debug}");
+}

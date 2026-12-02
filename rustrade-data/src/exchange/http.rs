@@ -276,4 +276,49 @@ mod tests {
         ));
         assert_eq!(read_limited("", 0).await.unwrap(), b"");
     }
+
+    /// Serve `body` as one chunk of a chunked response, which declares no length, so the limit
+    /// is checked while reading rather than up front. `wiremock` always sends a length.
+    #[cfg(feature = "us-treasury")]
+    async fn read_limited_undeclared(
+        body: &'static str,
+        limit: usize,
+    ) -> Result<Vec<u8>, LimitedBodyError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0, "the client closed before sending its request");
+                request.extend_from_slice(&buf[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert_eq!(response.content_length(), None);
+        let result = read_body_limited(response, limit).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[cfg(feature = "us-treasury")]
+    #[tokio::test]
+    async fn an_undeclared_length_is_limited_while_reading() {
+        assert_eq!(
+            read_limited_undeclared("0123456789", 10).await.unwrap(),
+            b"0123456789"
+        );
+        assert!(matches!(
+            read_limited_undeclared("0123456789", 9).await,
+            Err(LimitedBodyError::TooLarge)
+        ));
+    }
 }

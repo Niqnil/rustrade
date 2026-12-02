@@ -272,6 +272,11 @@ mod tests {
                     "../par-yield-curve-rates-2026.csv",
                     "relative/daily-treasury-rate-archives/par-yield-curve-rates-2026.csv",
                     "par-yield-curve-rates-202a.csv",
+                    // Absolute and in a folder of that name, but holding `..`, `?`, `#` or `\`.
+                    "/x/../daily-treasury-rate-archives/par-yield-curve-rates-2026.csv",
+                    "/x?y/daily-treasury-rate-archives/par-yield-curve-rates-2026.csv",
+                    "/x#y/daily-treasury-rate-archives/par-yield-curve-rates-2026.csv",
+                    "/x\\y/daily-treasury-rate-archives/par-yield-curve-rates-2026.csv",
                 ],
             )
             .as_bytes(),
