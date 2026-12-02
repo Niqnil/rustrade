@@ -20,7 +20,7 @@ use crate::{
 };
 use jiff::tz::{Offset, TimeZone};
 use rustrade_instrument::{
-    calendar::DailyClose,
+    calendar::DailySession,
     instrument::kind::{
         InstrumentKindDiscriminant,
         option::{OptionKind, OptionSettlement},
@@ -233,10 +233,14 @@ fn after_the_cutoff_an_amend_raising_a_closing_sale_is_refused() {
 
 /// A close every day at [`time`]`(seconds)`'s time of day, in UTC. [`expiry`] falls on that date.
 fn closing_at(seconds: i64) -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        Offset::UTC.to_datetime(time(seconds)).time(),
-        TimeZone::UTC,
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::midnight(),
+            Offset::UTC.to_datetime(time(seconds)).time(),
+            TimeZone::UTC,
+        )
+        .unwrap(),
+    )
 }
 
 /// Opening orders refused from ten seconds before the close of the option's expiry day.

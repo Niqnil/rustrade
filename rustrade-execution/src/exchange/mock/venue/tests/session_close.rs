@@ -7,18 +7,22 @@ use crate::{
     order::amend::{AmendPatch, AmendTarget, RequestAmend},
 };
 use jiff::{
-    civil,
+    civil::{self, Date},
     tz::{Offset, TimeZone},
 };
-use rustrade_instrument::calendar::{CalendarError, DailyClose, SessionCalendar};
+use rustrade_instrument::calendar::{CalendarError, DailySession, Session, SessionCalendar};
 use std::time::Duration;
 
 /// 16:00 New York, every weekday.
 fn new_york_close() -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        Time::new(16, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york().clone(),
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(16, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    )
 }
 
 fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
@@ -524,15 +528,7 @@ fn a_seeded_day_order_expires_at_the_close_after_its_acceptance() {
 struct Unavailable;
 
 impl SessionCalendar for Unavailable {
-    fn next_close_after(&self, _: Timestamp) -> Result<Timestamp, CalendarError> {
-        Err(CalendarError::unavailable("down for maintenance"))
-    }
-
-    fn session_close_on(&self, _: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
-        Err(CalendarError::unavailable("down for maintenance"))
-    }
-
-    fn closes_early_on(&self, _: Timestamp) -> Result<bool, CalendarError> {
+    fn session_on(&self, _: Date) -> Result<Option<Session>, CalendarError> {
         Err(CalendarError::unavailable("down for maintenance"))
     }
 
@@ -581,21 +577,22 @@ fn a_seeded_day_order_the_calendar_cannot_answer_for_is_an_error() {
     );
 }
 
-/// A calendar answering the instant it was asked from, not one after it.
+/// A calendar answering the instant it was asked from, not one after it: it overrides the
+/// provided scan with a broken one.
 #[derive(Debug)]
 struct Stuck;
 
 impl SessionCalendar for Stuck {
+    fn session_on(&self, _: Date) -> Result<Option<Session>, CalendarError> {
+        Ok(None)
+    }
+
     fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
         Ok(after)
     }
 
     fn session_close_on(&self, at: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
         Ok(Some(at))
-    }
-
-    fn closes_early_on(&self, _: Timestamp) -> Result<bool, CalendarError> {
-        Ok(false)
     }
 
     fn zone(&self) -> &TimeZone {
@@ -633,10 +630,14 @@ fn a_day_market_order_needs_no_session_close() {
 
 /// 16:15 New York, every weekday: a class of instrument that closes after the rest.
 fn late_close() -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        Time::new(16, 15, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york().clone(),
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(16, 15, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    )
 }
 
 /// Tuesday 2026-11-10's late close, 16:15 EST.
@@ -710,10 +711,14 @@ fn an_attached_calendar_replaces_the_venues_close_but_not_an_override() {
     let mut config = seeded_day_config(None, monday);
     config.session_close_overrides =
         SessionCloseOverrides::new().with_name(instrument_name(), late_close());
-    let noon = SessionCalendarConfig::Daily(DailyClose::new(
-        Time::new(12, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york().clone(),
-    ));
+    let noon = SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(12, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    );
 
     // The seeded order takes its instrument's close when the venue is built.
     let venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
@@ -785,10 +790,14 @@ fn an_attached_calendar_closes_the_instruments_no_override_matches() {
     let config = day_config().with_session_close_overrides(
         SessionCloseOverrides::new().with_kind(InstrumentKindDiscriminant::Option, late_close()),
     );
-    let noon = SessionCalendarConfig::Daily(DailyClose::new(
-        Time::new(12, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york().clone(),
-    ));
+    let noon = SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(12, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    );
     let mut venue = venue_from(&config)
         .with_session_calendar(noon.calendar())
         .unwrap();

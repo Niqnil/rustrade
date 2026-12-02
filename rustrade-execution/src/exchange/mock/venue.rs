@@ -739,13 +739,14 @@ pub enum VenueRegime {
 ///   the close, so a tick or a bar stamped exactly at the close is matched before the order
 ///   expires.
 /// - **An order sent outside the session is accepted** and expires at the next close: one sent
-///   after Friday's close expires at Monday's. The venue knows no open time, so such an order works
-///   at once and can fill on after-hours data that a live venue would hold until the next open.
+///   after Friday's close expires at Monday's. The venue does not read the calendar's open yet, so
+///   such an order works at once and can fill on after-hours data that a live venue would hold
+///   until the next open.
 /// - **A seeded day order** (one in `initial_state`) expires at the close after the instant the
 ///   live venue accepted it, its [`Open::time_exchange`], which may already have passed. The
 ///   venue does not refuse one when it has no calendar, since the live venue already accepted
 ///   it, but then it has no deadline and works until cancelled.
-/// - The configured [`DailyClose`](rustrade_instrument::calendar::DailyClose) knows only the
+/// - The configured [`DailySession`](rustrade_instrument::calendar::DailySession) knows only the
 ///   holidays and early closes it is given: see [`SessionCalendarConfig`]'s known limitations.
 ///
 /// A market order works only on arrival, which honours every time in force that bounds *how long*
@@ -8370,7 +8371,7 @@ fn deadline_after_close(
     );
     close
         .checked_add(SignedDuration::from_nanos(1))
-        .map_err(|_| CalendarError::out_of_range(after))
+        .map_err(|_| CalendarError::out_of_range(calendar.zone().to_datetime(close).date()))
 }
 
 /// What a supported time in force makes one arriving order do.

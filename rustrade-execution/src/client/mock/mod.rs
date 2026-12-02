@@ -34,7 +34,7 @@ use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
-    calendar::{DailyClose, SessionCalendar},
+    calendar::{DailySession, SessionCalendar},
     corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     exchange::ExchangeId,
     instrument::{
@@ -598,43 +598,49 @@ impl MockExecutionConfig {
 ///
 /// A day limit order the venue accepts expires at the first instant after the next close (see
 /// [`SessionCalendar::next_close_after`]), as a [`TimeInForce::GoodTillDate`] order expires at
-/// its `expiry`. Something trading at the close itself can still fill it. An order sent after
-/// the close, on a weekend or before the open is accepted and expires at the next close, so one
-/// sent after Friday's close expires at Monday's.
+/// its `expiry`. Something trading at the close itself can still fill it, though the session, as
+/// [`Session::contains`] reads it, ends just before the close. An order sent after the close, on a
+/// weekend or before the open is accepted and expires at the next close, so one sent after
+/// Friday's close expires at Monday's.
 ///
 /// # Known limitations
 /// - **Holidays and early closes only as listed** in [`Daily`](Self::Daily): a day order lives
 ///   through a market holiday, and past an early close, that its [`SessionDates`] do not list.
-///
-/// [`SessionDates`]: rustrade_instrument::calendar::SessionDates
-/// - **No open time**: a day order sent after the close works at once, so it can fill on
-///   after-hours data that the live venue would hold until the next open.
+/// - **The open is not used yet**: a [`DailySession`] needs an open time, but the venue reads only
+///   the close. A day order sent after the close works at once, so it can fill on after-hours
+///   data that the live venue would hold until the next open.
 /// - **One close per instrument, fixed when the venue is built**: a venue whose instruments close
 ///   at different times (US equity options at 16:00 ET, index options at 16:15 ET) gives each
 ///   class its own with [`MockExecutionConfig::session_close_overrides`]. Refuse a day order
 ///   where the live venue refuses one with [`MockExecutionConfig::time_in_force`].
 ///
 /// `#[non_exhaustive]`, so other sources of a close can be added without breaking a caller. Not
-/// `Copy`, since a [`DailyClose`] holds its holiday and early-close dates; `Ord` and `Hash` are
+/// `Copy`, since a [`DailySession`] holds its holiday and early-close dates; `Ord` and `Hash` are
 /// what [`MockExecutionConfig`] requires.
+///
+/// [`SessionDates`]: rustrade_instrument::calendar::SessionDates
+/// [`Session::contains`]: rustrade_instrument::calendar::Session::contains
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionCalendarConfig {
-    /// One close time in a time zone, every weekday: see [`DailyClose`].
+    /// One session in a time zone, every weekday: see [`DailySession`]. The venue reads its
+    /// close; the open is required but not yet used.
     ///
     /// ```
     /// use jiff::civil::time;
     /// use rustrade_execution::client::mock::SessionCalendarConfig;
-    /// use rustrade_instrument::{calendar::DailyClose, zone};
+    /// use rustrade_instrument::{calendar::DailySession, zone};
     ///
     /// // US equity options close at 16:00 New York time.
-    /// let close = SessionCalendarConfig::Daily(DailyClose::new(
+    /// let close = SessionCalendarConfig::Daily(DailySession::new(
+    ///     time(9, 30, 0, 0),
     ///     time(16, 0, 0, 0),
     ///     zone::new_york().clone(),
-    /// ));
+    /// )
+    /// .unwrap());
     /// ```
-    Daily(DailyClose),
+    Daily(DailySession),
 }
 
 /// Session closes for some instruments, each in place of a venue's
@@ -1813,16 +1819,24 @@ mod tests {
             InstrumentKindDiscriminant::Option,
             &[TimeInForceKind::GoodUntilEndOfDay],
         );
-        let session_close = SessionCalendarConfig::Daily(DailyClose::new(
-            Time::new(16, 0, 0, 0).unwrap(),
-            rustrade_instrument::zone::new_york().clone(),
-        ));
+        let session_close = SessionCalendarConfig::Daily(
+            DailySession::new(
+                Time::new(9, 30, 0, 0).unwrap(),
+                Time::new(16, 0, 0, 0).unwrap(),
+                rustrade_instrument::zone::new_york().clone(),
+            )
+            .unwrap(),
+        );
         let session_close_overrides = SessionCloseOverrides::new().with_kind(
             InstrumentKindDiscriminant::Option,
-            SessionCalendarConfig::Daily(DailyClose::new(
-                Time::new(16, 15, 0, 0).unwrap(),
-                rustrade_instrument::zone::new_york().clone(),
-            )),
+            SessionCalendarConfig::Daily(
+                DailySession::new(
+                    Time::new(9, 30, 0, 0).unwrap(),
+                    Time::new(16, 15, 0, 0).unwrap(),
+                    rustrade_instrument::zone::new_york().clone(),
+                )
+                .unwrap(),
+            ),
         );
         let expiry_sell_out =
             ExpirySellOut::new(ExpiryAnchor::BeforeClose(Duration::from_secs(3600)));

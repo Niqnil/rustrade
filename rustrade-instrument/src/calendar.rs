@@ -1,11 +1,22 @@
-//! [`SessionCalendar`] answers when trading sessions close: the first close after an instant,
-//! which is what a day order's lifetime needs, and the close of the session on an instant's own
-//! date, which is what a rule set before the close of a given day needs. [`DailyClose`] answers
-//! both from a fixed rule: one close time in a time zone, every weekday, except the market
-//! holidays and early closes listed in its [`SessionDates`].
+//! [`SessionCalendar`] answers when a market's trading sessions open and close.
+//!
+//! A calendar gives the [`Session`] on a trade date ([`session_on`](SessionCalendar::session_on)),
+//! and every other answer is built on that one:
+//! - the session an instant falls in ([`session_at`](SessionCalendar::session_at));
+//! - the first open or close after an instant, which is what a day order's lifetime needs
+//!   ([`next_open_after`](SessionCalendar::next_open_after),
+//!   [`next_close_after`](SessionCalendar::next_close_after));
+//! - the sessions in a range, and the trading time in it, the time spent inside sessions
+//!   ([`sessions_between`](SessionCalendar::sessions_between),
+//!   [`trading_time_between`](SessionCalendar::trading_time_between));
+//! - the close of the session on an instant's own date, which is what a rule set before the close
+//!   of a given day needs ([`session_close_on`](SessionCalendar::session_close_on)).
+//!
+//! [`DailySession`] answers from a fixed rule: one open and one close time in a time zone, every
+//! weekday, except the market holidays and early closes listed in its [`SessionDates`].
 
 use jiff::{
-    Timestamp,
+    SignedDuration, Timestamp,
     civil::{Date, Time, Weekday},
     tz::TimeZone,
 };
@@ -18,28 +29,242 @@ use std::{
 };
 use thiserror::Error;
 
-/// When a market's trading sessions close.
+/// One trading session: the trade date it belongs to, and the instants it opens and closes.
 ///
-/// Instants go in and come out in UTC. The trading days and the close times are the
-/// implementation's own business, so a fixed daily rule ([`DailyClose`]) and an exchange calendar
-/// with holidays and early closes answer through the same methods. The time zone is given by
-/// [`zone`](Self::zone), for a rule set by local date or time of day, such as one that holds only
-/// on an option's expiry day.
+/// The session is half-open, `[open, close)`: it [contains](Self::contains) its open and not its
+/// close, so adjacent sessions tile time without counting an instant twice.
 ///
-/// # Contract
-/// [`next_close_after`](Self::next_close_after) answers a close **strictly after** `after`: at
-/// exactly a close, it answers the next session's. A caller relies on this to step from one
-/// close to the next, and may treat an answer not after `after` as a broken calendar.
-///
-/// [`closes_early_on`](Self::closes_early_on) answers `true` only for a date that has a session:
-/// one [`session_close_on`](Self::session_close_on) answers a close for.
-pub trait SessionCalendar: Debug + Send + Sync {
-    /// The first session close strictly after `after`.
+/// The trade date is the date the schedule assigns the session to, in the calendar's time zone.
+/// It is the close's local date, except where a clock change moves the close past local midnight:
+/// a session that opens one evening and closes the next day belongs to the day it closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Session {
+    date: Date,
+    open: Timestamp,
+    close: Timestamp,
+    closes_early: bool,
+}
+
+impl Session {
+    /// A regular session on trade date `date`, open from `open` until `close`.
     ///
     /// # Errors
-    /// A [`CalendarError`] if the calendar cannot say: for example, `after` is past the last
-    /// session it knows of.
-    fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError>;
+    /// [`SessionError::NotBeforeClose`] if `open` is not before `close`.
+    pub fn new(date: Date, open: Timestamp, close: Timestamp) -> Result<Self, SessionError> {
+        if open >= close {
+            return Err(SessionError::NotBeforeClose { open, close });
+        }
+        Ok(Self {
+            date,
+            open,
+            close,
+            closes_early: false,
+        })
+    }
+
+    /// This session, marked as closing early: the market's half day.
+    pub fn closing_early(self) -> Self {
+        Self {
+            closes_early: true,
+            ..self
+        }
+    }
+
+    /// The trade date.
+    pub fn date(&self) -> Date {
+        self.date
+    }
+
+    /// The instant the session opens, inside it.
+    pub fn open(&self) -> Timestamp {
+        self.open
+    }
+
+    /// The instant the session closes, just past it.
+    pub fn close(&self) -> Timestamp {
+        self.close
+    }
+
+    /// Whether the session closes early.
+    pub fn closes_early(&self) -> bool {
+        self.closes_early
+    }
+
+    /// Whether `instant` is in the session: at or after the open and before the close.
+    pub fn contains(&self, instant: Timestamp) -> bool {
+        self.open <= instant && instant < self.close
+    }
+
+    /// How long the session lasts.
+    pub fn duration(&self) -> SignedDuration {
+        self.close.duration_since(self.open)
+    }
+
+    /// How much of the session lies in `[start, end)`: zero if none does, or if `start` is not
+    /// before `end`.
+    pub fn overlap(&self, start: Timestamp, end: Timestamp) -> SignedDuration {
+        let start = start.max(self.open);
+        let end = end.min(self.close);
+        if start < end {
+            end.duration_since(start)
+        } else {
+            SignedDuration::ZERO
+        }
+    }
+}
+
+/// Why a [`Session`] was refused.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SessionError {
+    /// The open is not before the close.
+    #[error("a session opening at {open} must close after it, not at {close}")]
+    NotBeforeClose {
+        /// The open.
+        open: Timestamp,
+        /// The close.
+        close: Timestamp,
+    },
+}
+
+/// A market's trading sessions.
+///
+/// Instants go in and come out in UTC. The trading days and the session times are the
+/// implementation's own business, so a fixed daily rule ([`DailySession`]) and an exchange
+/// calendar with holidays and early closes answer through the same methods. An implementation
+/// gives [`session_on`](Self::session_on) and [`zone`](Self::zone); the other methods are built
+/// on them, and may be overridden with a faster equivalent.
+///
+/// # Contract
+/// - [`session_on`](Self::session_on) answers a session whose [`date`](Session::date) is the date
+///   asked, opening and closing within the local dates from the day before it to the day after it
+///   in [`zone`](Self::zone).
+/// - Sessions do not overlap: each closes at or before the next one opens.
+/// - No more than [`max_closure_days`](Self::max_closure_days) consecutive dates go without a
+///   session, except past the dates the calendar knows, where it answers an error.
+///
+/// The provided methods answer [`CalendarError::Inconsistent`] where they see the first two
+/// broken. [`next_open_after`](Self::next_open_after) and
+/// [`next_close_after`](Self::next_close_after) answer an instant **strictly after** the one
+/// given: at exactly a close, the next session's close. A caller relies on this to step from one
+/// close to the next, and may treat an answer not after the instant given as a broken calendar.
+///
+/// # Cost
+/// Each provided method reads [`session_on`](Self::session_on) once per date it looks at: three
+/// dates for [`session_at`](Self::session_at); for the scans after an instant, the dates from the
+/// day before the instant's to the first that answers; and for a range, every date in it and one
+/// either side, however long the range.
+pub trait SessionCalendar: Debug + Send + Sync {
+    /// The time zone the calendar dates its sessions in.
+    fn zone(&self) -> &TimeZone;
+
+    /// The session on trade date `date`, or `None` if that date has none (a weekend or a
+    /// holiday).
+    ///
+    /// # Errors
+    /// A [`CalendarError`] if the calendar cannot say: for example, `date` is outside the dates it
+    /// knows.
+    fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError>;
+
+    /// The most consecutive dates with no session: how far the scans after an instant look
+    /// before answering [`CalendarError::NoSessionWithin`].
+    ///
+    /// The default, 400, covers any closure an exchange has had. A calendar that knows its own
+    /// bound may answer it.
+    fn max_closure_days(&self) -> u32 {
+        400
+    }
+
+    /// The session `instant` is in, or `None` between sessions.
+    ///
+    /// # Errors
+    /// A [`CalendarError`] if the calendar cannot say.
+    fn session_at(&self, instant: Timestamp) -> Result<Option<Session>, CalendarError> {
+        let date = local_date(self.zone(), instant);
+        // A session dated `label` lies within the local dates `label - 1 ..= label + 1`, so one
+        // containing `instant` is dated within a day of `instant`'s own date.
+        for label in [Some(date), date.yesterday().ok(), date.tomorrow().ok()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(session) = checked_session_on(self, label)?
+                && session.contains(instant)
+            {
+                return Ok(Some(session));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first session opening strictly after `after`.
+    ///
+    /// # Errors
+    /// - [`CalendarError::NoSessionWithin`] if none opens within
+    ///   [`max_closure_days`](Self::max_closure_days) of `after`.
+    /// - Any other [`CalendarError`] if the calendar cannot say.
+    fn next_session_after(&self, after: Timestamp) -> Result<Session, CalendarError> {
+        first_session_after(self, after, |session| session.open > after)
+    }
+
+    /// The first session open strictly after `after`.
+    ///
+    /// # Errors
+    /// As [`next_session_after`](Self::next_session_after).
+    fn next_open_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
+        self.next_session_after(after).map(|session| session.open)
+    }
+
+    /// The first session close strictly after `after`: the close of the session `after` is in,
+    /// or else of the next one.
+    ///
+    /// # Errors
+    /// As [`next_session_after`](Self::next_session_after).
+    fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
+        first_session_after(self, after, |session| session.close > after)
+            .map(|session| session.close)
+    }
+
+    /// The sessions overlapping `[start, end)`, in order: each one that opens before `end` and
+    /// closes after `start`. None if `start` equals `end`.
+    ///
+    /// # Errors
+    /// - [`CalendarError::InvertedRange`] if `start` is after `end`.
+    /// - Any other [`CalendarError`] if the calendar cannot say.
+    fn sessions_between(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Session>, CalendarError> {
+        if start > end {
+            return Err(CalendarError::InvertedRange { start, end });
+        }
+        let mut sessions = Vec::new();
+        for_each_session_between(self, start, end, |session| sessions.push(session))?;
+        Ok(sessions)
+    }
+
+    /// The trading time from `start` to `end`: how much of `[start, end)` lies inside sessions.
+    ///
+    /// Antisymmetric: from a later `start` to an earlier `end` it is the negated time from `end`
+    /// to `start`. A caller weighting the time between sessions (a night, a weekend) can add its
+    /// own share from [`sessions_between`](Self::sessions_between).
+    ///
+    /// # Errors
+    /// A [`CalendarError`] if the calendar cannot say.
+    fn trading_time_between(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<SignedDuration, CalendarError> {
+        if start > end {
+            return self.trading_time_between(end, start).map(|time| -time);
+        }
+        let mut time = SignedDuration::ZERO;
+        for_each_session_between(self, start, end, |session| {
+            time += session.overlap(start, end);
+        })?;
+        Ok(time)
+    }
 
     /// The close of the session on the date `instant` falls on, in the calendar's own time zone,
     /// or `None` if that date has no session (a weekend or a holiday).
@@ -51,7 +276,10 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say: for example, the date is outside the
     /// sessions it knows of.
-    fn session_close_on(&self, instant: Timestamp) -> Result<Option<Timestamp>, CalendarError>;
+    fn session_close_on(&self, instant: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
+        let session = checked_session_on(self, local_date(self.zone(), instant))?;
+        Ok(session.map(|session| session.close))
+    }
 
     /// Whether the session on the date `instant` falls on, in the calendar's own time zone, closes
     /// early: `false` for a regular session and for a date with no session.
@@ -62,23 +290,154 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say, as for
     /// [`session_close_on`](Self::session_close_on).
-    fn closes_early_on(&self, instant: Timestamp) -> Result<bool, CalendarError>;
+    fn closes_early_on(&self, instant: Timestamp) -> Result<bool, CalendarError> {
+        let session = checked_session_on(self, local_date(self.zone(), instant))?;
+        Ok(session.is_some_and(|session| session.closes_early))
+    }
+}
 
-    /// The time zone the calendar dates its sessions in: the zone whose local date
-    /// [`session_close_on`](Self::session_close_on) reads an instant on.
-    fn zone(&self) -> &TimeZone;
+/// `calendar`'s session on `date`, refused as inconsistent if it is dated otherwise.
+fn checked_session_on<C: SessionCalendar + ?Sized>(
+    calendar: &C,
+    date: Date,
+) -> Result<Option<Session>, CalendarError> {
+    let session = calendar.session_on(date)?;
+    if let Some(session) = session
+        && session.date != date
+    {
+        return Err(CalendarError::inconsistent(
+            date,
+            format!(
+                "asked for the session on {date}, it answered one on {}",
+                session.date
+            ),
+        ));
+    }
+    Ok(session)
+}
+
+/// The first of `calendar`'s sessions after `after` that `wanted` accepts, where every session
+/// dated two days or more after `after`'s local date is accepted.
+fn first_session_after<C: SessionCalendar + ?Sized>(
+    calendar: &C,
+    after: Timestamp,
+    wanted: impl Fn(&Session) -> bool,
+) -> Result<Session, CalendarError> {
+    // From the day before `after`'s local date: a clock change can move a session's close onto
+    // the next local date. Every session dated two days or more after `after`'s date opens and
+    // closes after it, and one lies within `max_closure_days + 1` dates of those, so the scan
+    // ends within `max_closure_days + 4` dates.
+    let date = local_date(calendar.zone(), after);
+    let mut label = date.yesterday().unwrap_or(date);
+    let days = calendar.max_closure_days().saturating_add(4);
+    for _ in 0..days {
+        if let Some(session) = checked_session_on(calendar, label)?
+            && wanted(&session)
+        {
+            return Ok(session);
+        }
+        label = label
+            .tomorrow()
+            .map_err(|_| CalendarError::out_of_range(label))?;
+    }
+    Err(CalendarError::NoSessionWithin { after, days })
+}
+
+/// Calls `visit` on each of `calendar`'s sessions overlapping `[start, end)`, in order, for a
+/// `start` not after `end`.
+fn for_each_session_between<C: SessionCalendar + ?Sized>(
+    calendar: &C,
+    start: Timestamp,
+    end: Timestamp,
+    mut visit: impl FnMut(Session),
+) -> Result<(), CalendarError> {
+    if start >= end {
+        return Ok(());
+    }
+    // A session overlapping the range is dated within a day of the range's local dates.
+    let zone = calendar.zone();
+    let first = local_date(zone, start);
+    let first = first.yesterday().unwrap_or(first);
+    let last = local_date(zone, end);
+    let last = last.tomorrow().unwrap_or(last);
+    let mut previous: Option<Session> = None;
+    let mut label = first;
+    loop {
+        if let Some(session) = checked_session_on(calendar, label)? {
+            if let Some(previous) = previous
+                && previous.close > session.open
+            {
+                return Err(CalendarError::inconsistent(
+                    label,
+                    format!(
+                        "the session on {} closes at {}, after the next opens at {}",
+                        previous.date, previous.close, session.open
+                    ),
+                ));
+            }
+            if session.open < end && session.close > start {
+                visit(session);
+            }
+            previous = Some(session);
+        }
+        if label >= last {
+            return Ok(());
+        }
+        label = label
+            .tomorrow()
+            .map_err(|_| CalendarError::out_of_range(label))?;
+    }
 }
 
 /// Why a [`SessionCalendar`] could not answer.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CalendarError {
-    /// The calendar knows of no session close after `after`.
-    #[error("no session close is known after {after}")]
+    /// The calendar knows no session on `date`: the date is past the sessions it knows of, or
+    /// its session's open or close is outside [`Timestamp`]'s range.
+    #[error("no session is known on {date}")]
     #[non_exhaustive]
     OutOfRange {
+        /// The date.
+        date: Date,
+    },
+    /// No session opens, or closes, within `days` dates of `after`.
+    #[error("no session within {days} days of {after}")]
+    #[non_exhaustive]
+    NoSessionWithin {
         /// The instant the calendar was asked from.
         after: Timestamp,
+        /// How many dates were looked at.
+        days: u32,
+    },
+    /// A range was asked for whose start is after its end.
+    #[error("the range from {start} to {end} starts after it ends")]
+    #[non_exhaustive]
+    InvertedRange {
+        /// The start.
+        start: Timestamp,
+        /// The end.
+        end: Timestamp,
+    },
+    /// The session on `date` could not be formed: a clock change put its open at or after its
+    /// close.
+    #[error("the session on {date} is invalid: {source}")]
+    #[non_exhaustive]
+    InvalidSession {
+        /// The trade date.
+        date: Date,
+        /// Why.
+        source: SessionError,
+    },
+    /// The calendar broke its contract around `date`: a session dated other than asked, or two
+    /// sessions overlapping.
+    #[error("the session calendar is inconsistent on {date}: {reason}")]
+    #[non_exhaustive]
+    Inconsistent {
+        /// The date.
+        date: Date,
+        /// What was seen, for a log.
+        reason: String,
     },
     /// The calendar could not be consulted, for example because the source it reads from
     /// failed.
@@ -92,8 +451,16 @@ pub enum CalendarError {
 
 impl CalendarError {
     /// [`CalendarError::OutOfRange`].
-    pub fn out_of_range(after: Timestamp) -> Self {
-        Self::OutOfRange { after }
+    pub fn out_of_range(date: Date) -> Self {
+        Self::OutOfRange { date }
+    }
+
+    /// [`CalendarError::Inconsistent`].
+    pub fn inconsistent(date: Date, reason: impl Into<String>) -> Self {
+        Self::Inconsistent {
+            date,
+            reason: reason.into(),
+        }
     }
 
     /// [`CalendarError::Unavailable`].
@@ -109,8 +476,8 @@ impl CalendarError {
 /// One list serves every class of instrument trading on the market: options that close at 16:00
 /// and options that close at 16:15 keep the same holidays and close early on the same days, each
 /// at its own early-close time. So the dates are kept apart from the close times, and one
-/// `SessionDates` is given to the [`DailyClose`] of each class
-/// ([`DailyClose::with_dates`]).
+/// `SessionDates` is given to the [`DailySession`] of each class
+/// ([`DailySession::with_dates`]).
 ///
 /// The dates are the user's to supply: none are built in, since an exchange sets its holidays a
 /// year or so ahead and may add one at short notice.
@@ -220,17 +587,24 @@ pub enum SessionDatesError {
     },
 }
 
-/// A session close at one local time of day, every weekday by the date in `zone`, except the
-/// days its [`SessionDates`] list: no session on a holiday, and an early close on an early-close
-/// day.
+/// A session from one local open time to one local close time, every weekday by the date in
+/// `zone`, except the days its [`SessionDates`] list: no session on a holiday, and an early close
+/// on an early-close day.
 ///
 /// A fixed rule, not an exchange's own calendar: the holidays and early closes are what the user
-/// lists ([`with_dates`](Self::with_dates)), and with none listed it answers a close on every
-/// weekday, a market holiday included, and the regular close on a half day.
+/// lists ([`with_dates`](Self::with_dates)), and with none listed it answers a session on every
+/// weekday, a market holiday included, and the regular close on a half day. An early close moves
+/// the close only; the session still opens at its open time.
 ///
-/// `zone` is an IANA zone, so the close moves with daylight saving: 16:00 in `America/New_York`
-/// is 20:00 UTC in summer and 21:00 UTC in winter. A close falling in a daylight-saving gap or
-/// overlap is placed as [`instant_at_local`] places it.
+/// **Across midnight.** An open time later than the close time opens the session on the evening
+/// before its trade date, as a futures session opening at 18:00 and closing at 17:00 does. The
+/// session belongs to the date it closes on: Monday's session opens on Sunday evening, a holiday
+/// removes the whole session, the evening before it included, and a weekend date has none.
+///
+/// `zone` is an IANA zone, so the session moves with daylight saving: 16:00 in `America/New_York`
+/// is 20:00 UTC in summer and 21:00 UTC in winter. An open or close falling in a daylight-saving
+/// gap or overlap is placed as [`instant_at_local`] places it; a date where that puts the open at
+/// or after the close answers [`CalendarError::InvalidSession`].
 ///
 /// Two rules are equal when their times, dates and zone names are: zones are compared by their
 /// IANA name (an alias by its primary name, so `US/Eastern` equals `America/New_York`), and a
@@ -239,49 +613,68 @@ pub enum SessionDatesError {
 ///
 /// ```
 /// use jiff::{
+///     SignedDuration,
 ///     civil::{date, time},
 ///     tz::Offset,
 /// };
 /// use rustrade_instrument::{
-///     calendar::{DailyClose, SessionCalendar, SessionDates},
+///     calendar::{DailySession, SessionCalendar, SessionDates},
 ///     zone,
 /// };
 ///
-/// let utc = |d, h| Offset::UTC.to_timestamp(date(2026, 11, d).at(h, 0, 0, 0)).unwrap();
-/// let close = DailyClose::new(time(16, 0, 0, 0), zone::new_york().clone());
-/// // Friday 2026-11-13 after the close: the next close is Monday's.
-/// assert_eq!(close.next_close_after(utc(13, 22)), Ok(utc(16, 21)));
+/// let utc = |d, h, m| Offset::UTC.to_timestamp(date(2026, 11, d).at(h, m, 0, 0)).unwrap();
+/// let session =
+///     DailySession::new(time(9, 30, 0, 0), time(16, 0, 0, 0), zone::new_york().clone()).unwrap();
+/// // Friday 2026-11-13 after the close: the next open and close are Monday's.
+/// assert_eq!(session.next_open_after(utc(13, 22, 0)), Ok(utc(16, 14, 30)));
+/// assert_eq!(session.next_close_after(utc(13, 22, 0)), Ok(utc(16, 21, 0)));
+/// // From Friday noon to Monday noon (New York time), the market trades for 7 hours.
+/// assert_eq!(
+///     session.trading_time_between(utc(13, 17, 0), utc(16, 17, 0)),
+///     Ok(SignedDuration::from_hours(7))
+/// );
 ///
 /// // Thanksgiving is a holiday and the day after it closes at 13:00.
 /// let date = |d| date(2026, 11, d);
-/// let close = close
+/// let session = session
 ///     .with_dates(
 ///         SessionDates::new([date(26)], [date(27)]).unwrap(),
 ///         Some(time(13, 0, 0, 0)),
 ///     )
 ///     .unwrap();
 /// // After Wednesday's close, the next close is Friday's early one, 13:00 EST.
-/// assert_eq!(close.next_close_after(utc(25, 22)), Ok(utc(27, 18)));
+/// assert_eq!(session.next_close_after(utc(25, 22, 0)), Ok(utc(27, 18, 0)));
+/// assert_eq!(session.session_on(date(26)), Ok(None));
+/// assert!(session.session_on(date(27)).unwrap().unwrap().closes_early());
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "DailyCloseRepr", into = "DailyCloseRepr")]
-pub struct DailyClose {
+#[serde(try_from = "DailySessionRepr", into = "DailySessionRepr")]
+pub struct DailySession {
+    open: Time,
     close: Time,
     zone: TimeZone,
     early_close: Option<Time>,
     dates: SessionDates,
 }
 
-impl DailyClose {
-    /// A close at local time `close` in `zone`, every weekday, with no holidays and no early
-    /// closes.
-    pub fn new(close: Time, zone: TimeZone) -> Self {
-        Self {
+impl DailySession {
+    /// A session opening at local time `open` and closing at local time `close` in `zone`, every
+    /// weekday, with no holidays and no early closes. An `open` later than `close` opens on the
+    /// evening before.
+    ///
+    /// # Errors
+    /// [`DailySessionError::ZeroLengthSession`] if `open` equals `close`.
+    pub fn new(open: Time, close: Time, zone: TimeZone) -> Result<Self, DailySessionError> {
+        if open == close {
+            return Err(DailySessionError::ZeroLengthSession { time: open });
+        }
+        Ok(Self {
+            open,
             close,
             zone,
             early_close: None,
             dates: SessionDates::default(),
-        }
+        })
     }
 
     /// This rule, with no session on the holidays of `dates` and a close at local time
@@ -292,21 +685,29 @@ impl DailyClose {
     /// half day listed; such a rule answers as one without it but is not equal to it.
     ///
     /// # Errors
-    /// - [`DailyCloseError::EarlyCloseMissing`] if `dates` lists an early-close day and
+    /// - [`DailySessionError::EarlyCloseMissing`] if `dates` lists an early-close day and
     ///   `early_close` is `None`.
-    /// - [`DailyCloseError::EarlyCloseNotBeforeClose`] if `early_close` is not before the
+    /// - [`DailySessionError::EarlyCloseNotBeforeClose`] if `early_close` is not before the
     ///   regular close.
+    /// - [`DailySessionError::EarlyCloseNotAfterOpen`] if the session opens and closes on the
+    ///   same day and `early_close` is not after the open.
     pub fn with_dates(
         self,
         dates: SessionDates,
         early_close: Option<Time>,
-    ) -> Result<Self, DailyCloseError> {
+    ) -> Result<Self, DailySessionError> {
         match early_close {
-            None if !dates.early_closes.is_empty() => Err(DailyCloseError::EarlyCloseMissing),
+            None if !dates.early_closes.is_empty() => Err(DailySessionError::EarlyCloseMissing),
             Some(early_close) if early_close >= self.close => {
-                Err(DailyCloseError::EarlyCloseNotBeforeClose {
+                Err(DailySessionError::EarlyCloseNotBeforeClose {
                     early_close,
                     close: self.close,
+                })
+            }
+            Some(early_close) if !self.crosses_midnight() && early_close <= self.open => {
+                Err(DailySessionError::EarlyCloseNotAfterOpen {
+                    early_close,
+                    open: self.open,
                 })
             }
             _ => Ok(Self {
@@ -317,12 +718,17 @@ impl DailyClose {
         }
     }
 
+    /// The local time of day of the open.
+    pub fn open(&self) -> Time {
+        self.open
+    }
+
     /// The local time of day of the regular close.
     pub fn close(&self) -> Time {
         self.close
     }
 
-    /// The zone the close is in.
+    /// The zone the times are in.
     pub fn zone(&self) -> &TimeZone {
         &self.zone
     }
@@ -335,6 +741,12 @@ impl DailyClose {
     /// The holidays and early-close days.
     pub fn dates(&self) -> &SessionDates {
         &self.dates
+    }
+
+    /// Whether the session opens on the evening before its trade date: its open time is later
+    /// than its close time.
+    pub fn crosses_midnight(&self) -> bool {
+        self.open > self.close
     }
 
     /// The local time of day of the session's close on local `date`, or `None` if `date` has no
@@ -353,7 +765,7 @@ impl DailyClose {
     }
 }
 
-/// What a [`DailyClose`] compares and hashes its zone by: the zone's IANA name, then its offset
+/// What a [`DailySession`] compares and hashes its zone by: the zone's IANA name, then its offset
 /// if it is fixed. [`TimeZone`] has no order or hash of its own.
 fn zone_key(zone: &TimeZone) -> (Option<&str>, Option<i32>) {
     (
@@ -362,85 +774,86 @@ fn zone_key(zone: &TimeZone) -> (Option<&str>, Option<i32>) {
     )
 }
 
-impl PartialEq for DailyClose {
+impl PartialEq for DailySession {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for DailyClose {}
+impl Eq for DailySession {}
 
-impl Hash for DailyClose {
+impl Hash for DailySession {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.close.hash(state);
+        self.open.hash(state);
         zone_key(&self.zone).hash(state);
         self.early_close.hash(state);
         self.dates.hash(state);
     }
 }
 
-/// Ordered by close time, then by zone name, then by early close and dates.
-impl Ord for DailyClose {
+/// Ordered by close time, then by open time, then by zone name, then by early close and dates.
+impl Ord for DailySession {
     fn cmp(&self, other: &Self) -> Ordering {
         self.close
             .cmp(&other.close)
+            .then_with(|| self.open.cmp(&other.open))
             .then_with(|| zone_key(&self.zone).cmp(&zone_key(&other.zone)))
             .then_with(|| self.early_close.cmp(&other.early_close))
             .then_with(|| self.dates.cmp(&other.dates))
     }
 }
 
-impl PartialOrd for DailyClose {
+impl PartialOrd for DailySession {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl SessionCalendar for DailyClose {
-    fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
-        // A session lies within `holidays + 1` weeks of `after`'s local date: past that date, whose
-        // close may already have passed, those weeks hold at least `5 * weeks - 1` weekdays, more
-        // than the holidays can take.
-        let dates = 7 * (self.dates.holidays.len() + 1);
-        let mut date = local_date(&self.zone, after);
-        for _ in 0..dates {
-            if let Some(time) = self.close_time_on(date)
-                && let Some(close) = instant_at_local(&self.zone, date, time)
-                && close > after
-            {
-                return Ok(close);
-            }
-            date = date
-                .tomorrow()
-                .map_err(|_| CalendarError::out_of_range(after))?;
-        }
-        Err(CalendarError::out_of_range(after))
-    }
-
-    fn session_close_on(&self, instant: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
-        let date = local_date(&self.zone, instant);
-        self.close_time_on(date)
-            .map(|time| {
-                instant_at_local(&self.zone, date, time).ok_or(CalendarError::out_of_range(instant))
-            })
-            .transpose()
-    }
-
-    fn closes_early_on(&self, instant: Timestamp) -> Result<bool, CalendarError> {
-        let date = local_date(&self.zone, instant);
-        // `SessionDates` refuses a weekend or holiday early close, so a listed date has a session.
-        Ok(self.dates.early_closes.contains(&date))
-    }
-
+impl SessionCalendar for DailySession {
     fn zone(&self) -> &TimeZone {
         &self.zone
     }
+
+    fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+        let Some(close_time) = self.close_time_on(date) else {
+            return Ok(None);
+        };
+        let open_date = if self.crosses_midnight() {
+            date.yesterday()
+                .map_err(|_| CalendarError::out_of_range(date))?
+        } else {
+            date
+        };
+        let instant = |date, time| {
+            instant_at_local(&self.zone, date, time).ok_or(CalendarError::out_of_range(date))
+        };
+        let open = instant(open_date, self.open)?;
+        let close = instant(date, close_time)?;
+        let session = Session::new(date, open, close)
+            .map_err(|source| CalendarError::InvalidSession { date, source })?;
+        Ok(Some(if self.dates.early_closes.contains(&date) {
+            session.closing_early()
+        } else {
+            session
+        }))
+    }
+
+    fn max_closure_days(&self) -> u32 {
+        // Within `holidays + 1` weeks there are at least `5 * weeks` weekdays, more than the
+        // holidays can take.
+        u32::try_from(self.dates.holidays.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+            .saturating_mul(7)
+    }
 }
 
-/// [`DailyClose`]'s serialised form, validated on the way in.
+/// [`DailySession`]'s serialised form, validated on the way in.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct DailyCloseRepr {
+struct DailySessionRepr {
+    open: Time,
     close: Time,
     #[serde(with = "crate::zone::serde_name")]
     zone: TimeZone,
@@ -452,11 +865,12 @@ struct DailyCloseRepr {
     early_closes: BTreeSet<Date>,
 }
 
-impl TryFrom<DailyCloseRepr> for DailyClose {
-    type Error = DailyCloseError;
+impl TryFrom<DailySessionRepr> for DailySession {
+    type Error = DailySessionError;
 
-    fn try_from(repr: DailyCloseRepr) -> Result<Self, Self::Error> {
-        let DailyCloseRepr {
+    fn try_from(repr: DailySessionRepr) -> Result<Self, Self::Error> {
+        let DailySessionRepr {
+            open,
             close,
             zone,
             early_close,
@@ -464,13 +878,14 @@ impl TryFrom<DailyCloseRepr> for DailyClose {
             early_closes,
         } = repr;
         let dates = SessionDates::new(holidays, early_closes)?;
-        Self::new(close, zone).with_dates(dates, early_close)
+        Self::new(open, close, zone)?.with_dates(dates, early_close)
     }
 }
 
-impl From<DailyClose> for DailyCloseRepr {
-    fn from(close: DailyClose) -> Self {
-        let DailyClose {
+impl From<DailySession> for DailySessionRepr {
+    fn from(session: DailySession) -> Self {
+        let DailySession {
+            open,
             close,
             zone,
             early_close,
@@ -479,8 +894,9 @@ impl From<DailyClose> for DailyCloseRepr {
                     holidays,
                     early_closes,
                 },
-        } = close;
+        } = session;
         Self {
+            open,
             close,
             zone,
             early_close,
@@ -490,10 +906,16 @@ impl From<DailyClose> for DailyCloseRepr {
     }
 }
 
-/// Why a [`DailyClose`] was refused.
+/// Why a [`DailySession`] was refused.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum DailyCloseError {
+pub enum DailySessionError {
+    /// The open and the close are the same time of day.
+    #[error("the session opens and closes at {time}")]
+    ZeroLengthSession {
+        /// The time.
+        time: Time,
+    },
     /// Early-close days are listed, but no early-close time.
     #[error("early-close days are listed, but no early-close time")]
     EarlyCloseMissing,
@@ -504,6 +926,14 @@ pub enum DailyCloseError {
         early_close: Time,
         /// The regular close time.
         close: Time,
+    },
+    /// The early close is not after the open of a session that opens and closes on the same day.
+    #[error("the early close {early_close} is not after the open {open}")]
+    EarlyCloseNotAfterOpen {
+        /// The early-close time.
+        early_close: Time,
+        /// The open time.
+        open: Time,
     },
     /// The dates were refused.
     #[error(transparent)]
@@ -582,8 +1012,8 @@ mod tests {
         zone::get("Etc/GMT-14").unwrap()
     }
 
-    fn new_york_close() -> DailyClose {
-        DailyClose::new(at(16, 0), new_york())
+    fn new_york_close() -> DailySession {
+        DailySession::new(at(9, 30), at(16, 0), new_york()).unwrap()
     }
 
     #[test]
@@ -636,7 +1066,8 @@ mod tests {
             Ok(utc(2026, 11, 16, 21, 0, 0))
         );
         // Friday 23:00 UTC in Tokyo is already Saturday 08:00 there: the next close is Monday.
-        let tokyo = DailyClose::new(at(15, 0), zone::get("Asia/Tokyo").unwrap());
+        let tokyo =
+            DailySession::new(at(9, 0), at(15, 0), zone::get("Asia/Tokyo").unwrap()).unwrap();
         assert_eq!(
             tokyo.next_close_after(utc(2026, 11, 13, 23, 0, 0)),
             Ok(utc(2026, 11, 16, 6, 0, 0))
@@ -794,7 +1225,7 @@ mod tests {
             instant_at_local(&apia, saturday, at(16, 0))
         );
 
-        let close = DailyClose::new(at(16, 0), apia.clone());
+        let close = DailySession::new(at(9, 0), at(16, 0), apia.clone()).unwrap();
         let thursday = utc(2011, 12, 30, 2, 0, 0); // 16:00 -10:00 on the 29th
         let friday = utc(2011, 12, 31, 2, 0, 0); // 16:00 +14:00 on the 31st
         let monday = utc(2012, 1, 2, 2, 0, 0);
@@ -810,7 +1241,7 @@ mod tests {
     /// dates (the last Sundays of March and October), not the US's.
     #[test]
     fn a_london_close_moves_with_the_uk_clock_change() {
-        let close = DailyClose::new(at(16, 30), london());
+        let close = DailySession::new(at(9, 0), at(16, 30), london()).unwrap();
         // Friday 2026-10-23 (BST), then Monday 2026-10-26 (GMT, after Sunday's change).
         assert_eq!(
             close.next_close_after(utc(2026, 10, 23, 12, 0, 0)),
@@ -862,27 +1293,32 @@ mod tests {
 
     #[test]
     fn the_last_representable_date_is_out_of_range_not_a_panic() {
-        let close = DailyClose::new(at(16, 0), TimeZone::UTC);
+        let close = DailySession::new(at(9, 0), at(16, 0), TimeZone::UTC).unwrap();
         assert_eq!(
             close.next_close_after(Timestamp::MAX),
-            Err(CalendarError::out_of_range(Timestamp::MAX))
+            Err(CalendarError::out_of_range(date(9999, 12, 31)))
         );
     }
 
     #[test]
-    fn a_daily_close_round_trips_through_json_and_orders_by_time_then_zone() {
+    fn a_daily_session_round_trips_through_json_and_orders_by_close_open_then_zone() {
         let close = new_york_close();
         let json = serde_json::to_string(&close).unwrap();
-        assert_eq!(json, r#"{"close":"16:00:00","zone":"America/New_York"}"#);
-        assert_eq!(serde_json::from_str::<DailyClose>(&json).unwrap(), close);
+        assert_eq!(
+            json,
+            r#"{"open":"09:30:00","close":"16:00:00","zone":"America/New_York"}"#
+        );
+        assert_eq!(serde_json::from_str::<DailySession>(&json).unwrap(), close);
 
-        let london = DailyClose::new(at(16, 0), london());
+        let london = DailySession::new(at(9, 30), at(16, 0), london()).unwrap();
         assert!(london > close, "Europe/London sorts after America/New_York");
-        assert!(DailyClose::new(at(15, 0), self::london()) < close);
+        assert!(DailySession::new(at(10, 0), at(15, 0), self::london()).unwrap() < close);
+        let earlier_open = DailySession::new(at(9, 0), at(16, 0), self::london()).unwrap();
+        assert!(earlier_open < close, "the open sorts before the zone");
         assert_eq!(close.cmp(&close), Ordering::Equal);
         assert_eq!(
-            (london.close(), london.zone()),
-            (at(16, 0), &self::london())
+            (london.open(), london.close(), london.zone()),
+            (at(9, 30), at(16, 0), &self::london())
         );
     }
 
@@ -892,7 +1328,7 @@ mod tests {
 
     /// New York at 16:00, with Thanksgiving 2026 (Thursday 11-26) a holiday and the day after it
     /// closing at 13:00.
-    fn thanksgiving_close() -> DailyClose {
+    fn thanksgiving_close() -> DailySession {
         new_york_close()
             .with_dates(
                 SessionDates::new([date(2026, 11, 26)], [date(2026, 11, 27)]).unwrap(),
@@ -963,10 +1399,14 @@ mod tests {
         // Friday 03:00 UTC is still Thanksgiving.
         assert_eq!(close.closes_early_on(utc(2026, 11, 28, 3, 0, 0)), Ok(true));
         assert_eq!(close.closes_early_on(utc(2026, 11, 27, 3, 0, 0)), Ok(false));
-        // The last instant still has a local date, even 14 hours ahead of UTC: `Timestamp`'s range
-        // leaves room for any offset.
-        let ahead = DailyClose::new(at(16, 0), gmt_minus_14());
-        assert_eq!(ahead.closes_early_on(Timestamp::MAX), Ok(false));
+        // The last instant still has a local date, even 14 hours ahead of UTC (`Timestamp`'s range
+        // leaves room for any offset), but that date's close is past the last instant: the
+        // calendar cannot say, rather than answering a regular session.
+        let ahead = DailySession::new(at(9, 0), at(16, 0), gmt_minus_14()).unwrap();
+        assert_eq!(
+            ahead.closes_early_on(Timestamp::MAX),
+            Err(CalendarError::out_of_range(date(9999, 12, 31)))
+        );
     }
 
     #[test]
@@ -998,15 +1438,15 @@ mod tests {
         );
         // A close past the last instant is an error, not a panic (`Etc/GMT-14` is 14 hours ahead
         // of UTC, so the last instant's local date is 9999-12-31, whose close is out of range).
-        let ahead = DailyClose::new(at(16, 0), gmt_minus_14());
+        let ahead = DailySession::new(at(9, 0), at(16, 0), gmt_minus_14()).unwrap();
         let last = Timestamp::MAX;
         assert_eq!(
             ahead.session_close_on(last),
-            Err(CalendarError::out_of_range(last))
+            Err(CalendarError::out_of_range(date(9999, 12, 31)))
         );
         assert_eq!(
             ahead.next_close_after(last),
-            Err(CalendarError::out_of_range(last))
+            Err(CalendarError::out_of_range(date(9999, 12, 31)))
         );
     }
 
@@ -1047,11 +1487,11 @@ mod tests {
 
         assert_eq!(
             new_york_close().with_dates(early.clone(), None),
-            Err(DailyCloseError::EarlyCloseMissing)
+            Err(DailySessionError::EarlyCloseMissing)
         );
         assert_eq!(
             new_york_close().with_dates(early.clone(), Some(at(16, 0))),
-            Err(DailyCloseError::EarlyCloseNotBeforeClose {
+            Err(DailySessionError::EarlyCloseNotBeforeClose {
                 early_close: at(16, 0),
                 close: at(16, 0)
             })
@@ -1075,26 +1515,36 @@ mod tests {
         let json = serde_json::to_string(&close).unwrap();
         assert_eq!(
             json,
-            r#"{"close":"16:00:00","zone":"America/New_York","early_close":"13:00:00","holidays":["2026-11-26"],"early_closes":["2026-11-27"]}"#
+            r#"{"open":"09:30:00","close":"16:00:00","zone":"America/New_York","early_close":"13:00:00","holidays":["2026-11-26"],"early_closes":["2026-11-27"]}"#
         );
-        assert_eq!(serde_json::from_str::<DailyClose>(&json).unwrap(), close);
+        assert_eq!(serde_json::from_str::<DailySession>(&json).unwrap(), close);
 
         let refused = |json: &str| {
-            serde_json::from_str::<DailyClose>(json)
+            serde_json::from_str::<DailySession>(json)
                 .unwrap_err()
                 .to_string()
         };
         assert!(
-            refused(r#"{"close":"16:00:00","zone":"UTC","early_closes":["2026-11-27"]}"#)
+            refused(r#"{"open":"09:30:00","close":"16:00:00","zone":"UTC","early_closes":["2026-11-27"]}"#)
                 .contains("no early-close time")
         );
         assert!(
-            refused(r#"{"close":"16:00:00","zone":"UTC","holidays":["2026-11-28"]}"#)
-                .contains("weekend")
+            refused(
+                r#"{"open":"09:30:00","close":"16:00:00","zone":"UTC","holidays":["2026-11-28"]}"#
+            )
+            .contains("weekend")
         );
         assert!(
-            refused(r#"{"close":"16:00:00","zone":"UTC","holiday":["2026-11-26"]}"#)
-                .contains("unknown field")
+            refused(
+                r#"{"open":"09:30:00","close":"16:00:00","zone":"UTC","holiday":["2026-11-26"]}"#
+            )
+            .contains("unknown field")
+        );
+        // An open is required: a close-only rule from before sessions had opens fails loudly.
+        assert!(refused(r#"{"close":"16:00:00","zone":"UTC"}"#).contains("missing field `open`"));
+        assert!(
+            refused(r#"{"open":"16:00:00","close":"16:00:00","zone":"UTC"}"#)
+                .contains("opens and closes at 16:00")
         );
 
         let dates = SessionDates::new([date(2026, 11, 26)], []).unwrap();
@@ -1155,6 +1605,562 @@ mod tests {
             close.session_close_on(utc(2026, 7, 3, 12, 0, 0)),
             Ok(Some(utc(2026, 7, 3, 17, 0, 0)))
         );
+    }
+
+    fn minutes(n: i64) -> SignedDuration {
+        SignedDuration::from_mins(n)
+    }
+
+    fn session(open: Timestamp, close: Timestamp) -> Session {
+        let date = new_york().to_datetime(close).date();
+        Session::new(date, open, close).unwrap()
+    }
+
+    #[test]
+    fn a_session_is_half_open_and_measures_its_overlap_with_a_range() {
+        let open = utc(2026, 11, 24, 14, 30, 0);
+        let close = utc(2026, 11, 24, 21, 0, 0);
+        assert_eq!(
+            Session::new(date(2026, 11, 24), close, open),
+            Err(SessionError::NotBeforeClose {
+                open: close,
+                close: open
+            })
+        );
+        assert!(Session::new(date(2026, 11, 24), open, open).is_err());
+
+        let session = session(open, close);
+        assert!(session.contains(open));
+        assert!(session.contains(close - SignedDuration::from_nanos(1)));
+        assert!(!session.contains(close));
+        assert!(!session.contains(open - SignedDuration::from_nanos(1)));
+        assert_eq!(session.duration(), minutes(390));
+        assert!(!session.closes_early());
+        assert!(session.closing_early().closes_early());
+        assert_eq!(
+            (session.date(), session.open(), session.close()),
+            (date(2026, 11, 24), open, close)
+        );
+
+        let hour = SignedDuration::from_hours(1);
+        // Inside, across either end, around it, beyond it, and an empty or inverted range.
+        assert_eq!(session.overlap(open + hour, open + 2 * hour), hour);
+        assert_eq!(session.overlap(open - hour, open + hour), hour);
+        assert_eq!(session.overlap(close - hour, close + hour), hour);
+        assert_eq!(session.overlap(open - hour, close + hour), minutes(390));
+        assert_eq!(session.overlap(close, close + hour), SignedDuration::ZERO);
+        assert_eq!(session.overlap(open - hour, open), SignedDuration::ZERO);
+        assert_eq!(
+            session.overlap(open + hour, open + hour),
+            SignedDuration::ZERO
+        );
+        assert_eq!(session.overlap(close, open), SignedDuration::ZERO);
+    }
+
+    #[test]
+    fn the_session_on_a_date_opens_and_closes_by_the_rule_and_its_dates() {
+        let rule = thanksgiving_close();
+        // Tuesday 2026-11-24: 09:30 to 16:00 EST.
+        let tuesday = rule.session_on(date(2026, 11, 24)).unwrap().unwrap();
+        assert_eq!(
+            tuesday,
+            Session::new(
+                date(2026, 11, 24),
+                utc(2026, 11, 24, 14, 30, 0),
+                utc(2026, 11, 24, 21, 0, 0)
+            )
+            .unwrap()
+        );
+        // Thanksgiving and a Saturday have none; the half day keeps its open and closes early.
+        assert_eq!(rule.session_on(date(2026, 11, 26)), Ok(None));
+        assert_eq!(rule.session_on(date(2026, 11, 28)), Ok(None));
+        let friday = rule.session_on(date(2026, 11, 27)).unwrap().unwrap();
+        assert_eq!(
+            (friday.open(), friday.close(), friday.closes_early()),
+            (
+                utc(2026, 11, 27, 14, 30, 0),
+                utc(2026, 11, 27, 18, 0, 0),
+                true
+            )
+        );
+        // In summer, an hour earlier in UTC.
+        let summer = rule.session_on(date(2026, 7, 7)).unwrap().unwrap();
+        assert_eq!(
+            (summer.open(), summer.close()),
+            (utc(2026, 7, 7, 13, 30, 0), utc(2026, 7, 7, 20, 0, 0))
+        );
+        assert_eq!(rule.max_closure_days(), 14);
+        assert_eq!(new_york_close().max_closure_days(), 7);
+        assert!(!rule.crosses_midnight());
+    }
+
+    #[test]
+    fn the_session_at_an_instant_includes_its_open_and_not_its_close() {
+        let rule = thanksgiving_close();
+        let tuesday = rule.session_on(date(2026, 11, 24)).unwrap();
+        let open = utc(2026, 11, 24, 14, 30, 0);
+        let close = utc(2026, 11, 24, 21, 0, 0);
+        let nano = SignedDuration::from_nanos(1);
+
+        assert_eq!(rule.session_at(open - nano), Ok(None));
+        assert_eq!(rule.session_at(open), Ok(tuesday));
+        assert_eq!(rule.session_at(close - nano), Ok(tuesday));
+        assert_eq!(rule.session_at(close), Ok(None));
+        // The holiday, the weekend, and a time after the half day's early close.
+        assert_eq!(rule.session_at(utc(2026, 11, 26, 16, 0, 0)), Ok(None));
+        assert_eq!(rule.session_at(utc(2026, 11, 28, 16, 0, 0)), Ok(None));
+        assert_eq!(rule.session_at(utc(2026, 11, 27, 19, 0, 0)), Ok(None));
+    }
+
+    #[test]
+    fn the_next_open_is_strictly_after_and_skips_holidays_and_weekends() {
+        let rule = thanksgiving_close();
+        let wednesday_open = utc(2026, 11, 25, 14, 30, 0);
+        assert_eq!(
+            rule.next_open_after(utc(2026, 11, 25, 9, 0, 0)),
+            Ok(wednesday_open)
+        );
+        assert_eq!(
+            rule.next_open_after(wednesday_open - SignedDuration::from_nanos(1)),
+            Ok(wednesday_open)
+        );
+        // At exactly the open, and during the session: the next day's, past the holiday.
+        let friday = rule.session_on(date(2026, 11, 27)).unwrap().unwrap();
+        assert_eq!(rule.next_open_after(wednesday_open), Ok(friday.open()));
+        assert_eq!(
+            rule.next_session_after(utc(2026, 11, 25, 16, 0, 0)),
+            Ok(friday)
+        );
+        // From the half day's afternoon, Monday.
+        assert_eq!(
+            rule.next_open_after(utc(2026, 11, 27, 19, 0, 0)),
+            Ok(utc(2026, 11, 30, 14, 30, 0))
+        );
+    }
+
+    /// Opens 18:00 New York time on the evening before, closes 17:00: a futures-style session.
+    fn evening_session() -> DailySession {
+        DailySession::new(at(18, 0), at(17, 0), new_york()).unwrap()
+    }
+
+    #[test]
+    fn a_session_across_midnight_opens_the_evening_before_its_trade_date() {
+        let rule = evening_session();
+        assert!(rule.crosses_midnight());
+        // Monday 2026-11-23's session opens Sunday 18:00 EST and closes Monday 17:00 EST.
+        let monday = rule.session_on(date(2026, 11, 23)).unwrap().unwrap();
+        assert_eq!(
+            (monday.open(), monday.close(), monday.duration()),
+            (
+                utc(2026, 11, 22, 23, 0, 0),
+                utc(2026, 11, 23, 22, 0, 0),
+                SignedDuration::from_hours(23)
+            )
+        );
+        // Sunday evening is in Monday's session; Friday evening is in none (Saturday has none).
+        assert_eq!(
+            rule.session_at(utc(2026, 11, 23, 1, 0, 0)),
+            Ok(Some(monday))
+        );
+        assert_eq!(rule.session_at(utc(2026, 11, 28, 1, 0, 0)), Ok(None));
+        assert_eq!(
+            rule.next_open_after(utc(2026, 11, 27, 23, 0, 0)),
+            Ok(utc(2026, 11, 29, 23, 0, 0))
+        );
+        // Monday evening belongs to Tuesday's session, and its close is Tuesday's.
+        assert_eq!(
+            rule.next_close_after(utc(2026, 11, 23, 23, 30, 0)),
+            Ok(utc(2026, 11, 24, 22, 0, 0))
+        );
+
+        // A Monday holiday removes the whole session, Sunday evening included.
+        let holiday = rule
+            .with_dates(SessionDates::new([date(2026, 11, 23)], []).unwrap(), None)
+            .unwrap();
+        assert_eq!(holiday.session_at(utc(2026, 11, 23, 1, 0, 0)), Ok(None));
+        assert_eq!(
+            holiday.next_open_after(utc(2026, 11, 22, 12, 0, 0)),
+            Ok(utc(2026, 11, 23, 23, 0, 0))
+        );
+
+        // A half day across midnight closes early on its trade date, still opening the evening
+        // before.
+        let half_day = evening_session()
+            .with_dates(
+                SessionDates::new([], [date(2026, 11, 27)]).unwrap(),
+                Some(at(12, 0)),
+            )
+            .unwrap();
+        let friday = half_day.session_on(date(2026, 11, 27)).unwrap().unwrap();
+        assert_eq!(
+            (friday.open(), friday.close(), friday.closes_early()),
+            (
+                utc(2026, 11, 26, 23, 0, 0),
+                utc(2026, 11, 27, 17, 0, 0),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_daily_session_refuses_a_zero_length_or_an_early_close_outside_it() {
+        assert_eq!(
+            DailySession::new(at(16, 0), at(16, 0), new_york()),
+            Err(DailySessionError::ZeroLengthSession { time: at(16, 0) })
+        );
+        let early = SessionDates::new([], [date(2026, 11, 27)]).unwrap();
+        assert_eq!(
+            new_york_close().with_dates(early.clone(), Some(at(9, 30))),
+            Err(DailySessionError::EarlyCloseNotAfterOpen {
+                early_close: at(9, 30),
+                open: at(9, 30)
+            })
+        );
+        assert!(
+            new_york_close()
+                .with_dates(early.clone(), Some(at(9, 31)))
+                .is_ok()
+        );
+        // Across midnight the early close need only be before the close: the open was the
+        // evening before.
+        assert!(
+            evening_session()
+                .with_dates(early.clone(), Some(at(1, 0)))
+                .is_ok()
+        );
+        assert_eq!(
+            evening_session().with_dates(early, Some(at(17, 0))),
+            Err(DailySessionError::EarlyCloseNotBeforeClose {
+                early_close: at(17, 0),
+                close: at(17, 0)
+            })
+        );
+    }
+
+    /// Cairo moves its clocks forward at midnight on a Friday (2024-04-26, 00:00 to 01:00), so a
+    /// weekday open in the gap moves an hour later, past a close just after the gap.
+    #[test]
+    fn a_clock_change_that_puts_the_open_after_the_close_is_an_invalid_session() {
+        let cairo = zone::get("Africa/Cairo").unwrap();
+        let rule = DailySession::new(at(0, 30), at(1, 15), cairo).unwrap();
+        let friday = date(2024, 4, 26);
+        assert!(matches!(
+            rule.session_on(friday),
+            Err(CalendarError::InvalidSession { date, .. }) if date == friday
+        ));
+        // The day before is a regular session.
+        assert!(rule.session_on(date(2024, 4, 25)).unwrap().is_some());
+    }
+
+    /// Samoa skipped Friday 2011-12-30, so that day's session runs on the 31st. From inside it,
+    /// on the 31st, the next close is its own, not Monday's.
+    #[test]
+    fn an_instant_in_a_session_moved_onto_the_next_date_finds_that_sessions_close() {
+        let rule = DailySession::new(at(9, 0), at(16, 0), apia()).unwrap();
+        // 10:00 +14:00 on Saturday the 31st.
+        let inside = utc(2011, 12, 30, 20, 0, 0);
+        let friday_close = utc(2011, 12, 31, 2, 0, 0);
+        assert_eq!(rule.next_close_after(inside), Ok(friday_close));
+        let session = rule.session_at(inside).unwrap().unwrap();
+        assert_eq!(
+            (session.date(), session.close()),
+            (date(2011, 12, 30), friday_close)
+        );
+    }
+
+    /// Instants every 47 minutes over three weeks around Thanksgiving and a clock change, for
+    /// the evening and the day rule.
+    fn grid() -> Vec<Timestamp> {
+        let mut instants = Vec::new();
+        let mut instant = utc(2026, 10, 28, 0, 0, 0);
+        while instant < utc(2026, 11, 3, 0, 0, 0) {
+            instants.push(instant);
+            instant += minutes(47);
+        }
+        let mut instant = utc(2026, 11, 20, 0, 0, 0);
+        while instant < utc(2026, 12, 2, 0, 0, 0) {
+            instants.push(instant);
+            instant += minutes(47);
+        }
+        instants
+    }
+
+    fn rules() -> [DailySession; 2] {
+        let thanksgiving = SessionDates::new([date(2026, 11, 26)], [date(2026, 11, 27)]).unwrap();
+        [
+            thanksgiving_close(),
+            evening_session()
+                .with_dates(thanksgiving, Some(at(12, 0)))
+                .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn the_answers_agree_with_one_another_at_every_instant() {
+        for rule in rules() {
+            for &instant in &grid() {
+                let next = rule.next_session_after(instant).unwrap();
+                assert!(next.open() > instant);
+                assert_eq!(rule.next_open_after(instant), Ok(next.open()));
+                match rule.session_at(instant).unwrap() {
+                    Some(session) => {
+                        assert!(session.contains(instant));
+                        assert_eq!(rule.next_close_after(instant), Ok(session.close()));
+                        assert_eq!(
+                            rule.sessions_between(session.close(), next.open()),
+                            Ok(vec![])
+                        );
+                    }
+                    None => {
+                        assert_eq!(rule.next_close_after(instant), Ok(next.close()));
+                        // Nothing trades from here to the next open.
+                        assert_eq!(
+                            rule.trading_time_between(instant, next.open()),
+                            Ok(SignedDuration::ZERO)
+                        );
+                    }
+                }
+                let on_date = rule
+                    .session_on(new_york().to_datetime(instant).date())
+                    .unwrap();
+                assert_eq!(
+                    rule.session_close_on(instant),
+                    Ok(on_date.map(|session| session.close()))
+                );
+                assert_eq!(
+                    rule.closes_early_on(instant),
+                    Ok(on_date.is_some_and(|session| session.closes_early()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trading_time_is_the_sum_of_overlaps_additive_antisymmetric_and_bounded() {
+        for rule in rules() {
+            let grid = grid();
+            for window in grid.windows(3).step_by(5) {
+                let (a, b, c) = (window[0], window[1], window[2]);
+                for (start, end) in [(a, c), (grid[0], c), (a, *grid.last().unwrap())] {
+                    let time = rule.trading_time_between(start, end).unwrap();
+                    let sessions = rule.sessions_between(start, end).unwrap();
+                    let sum = sessions
+                        .iter()
+                        .map(|session| session.overlap(start, end))
+                        .fold(SignedDuration::ZERO, |sum, overlap| sum + overlap);
+                    assert_eq!(time, sum, "{start} {end}");
+                    assert!(sessions.iter().all(|s| s.open() < end && s.close() > start));
+                    assert!(sessions.windows(2).all(|w| w[0].close() <= w[1].open()));
+                    assert!(SignedDuration::ZERO <= time && time <= end.duration_since(start));
+                    assert_eq!(rule.trading_time_between(end, start), Ok(-time));
+                }
+                let whole = rule.trading_time_between(a, c).unwrap();
+                let parts = rule.trading_time_between(a, b).unwrap()
+                    + rule.trading_time_between(b, c).unwrap();
+                assert_eq!(whole, parts, "{a} {b} {c}");
+            }
+        }
+    }
+
+    /// Trading time against a count of the minutes inside a session, over a week holding the
+    /// holiday, the half day and a weekend.
+    #[test]
+    fn trading_time_matches_a_count_of_minutes_in_session() {
+        for rule in rules() {
+            let start = utc(2026, 11, 24, 0, 0, 0);
+            let end = utc(2026, 12, 1, 0, 0, 0);
+            let mut counted = 0;
+            let mut minute = start;
+            while minute < end {
+                if rule.session_at(minute).unwrap().is_some() {
+                    counted += 1;
+                }
+                minute += minutes(1);
+            }
+            assert_eq!(rule.trading_time_between(start, end), Ok(minutes(counted)));
+        }
+        // The day rule: Tuesday, Wednesday and Monday whole, Friday until 13:00.
+        assert_eq!(
+            thanksgiving_close()
+                .trading_time_between(utc(2026, 11, 24, 0, 0, 0), utc(2026, 12, 1, 0, 0, 0)),
+            Ok(minutes(3 * 390 + 210))
+        );
+    }
+
+    #[test]
+    fn sessions_between_refuses_an_inverted_range_and_excludes_touching_sessions() {
+        let rule = new_york_close();
+        let open = utc(2026, 11, 24, 14, 30, 0);
+        let close = utc(2026, 11, 24, 21, 0, 0);
+        assert_eq!(
+            rule.sessions_between(close, open),
+            Err(CalendarError::InvertedRange {
+                start: close,
+                end: open
+            })
+        );
+        assert_eq!(rule.sessions_between(open, open), Ok(vec![]));
+        let tuesday = rule.session_on(date(2026, 11, 24)).unwrap().unwrap();
+        // A range ending at the open, or starting at the close, does not overlap the session.
+        assert_eq!(
+            rule.sessions_between(utc(2026, 11, 24, 0, 0, 0), open),
+            Ok(vec![])
+        );
+        assert_eq!(
+            rule.sessions_between(close, utc(2026, 11, 25, 0, 0, 0)),
+            Ok(vec![])
+        );
+        let nano = SignedDuration::from_nanos(1);
+        assert_eq!(
+            rule.sessions_between(open - nano, open + nano),
+            Ok(vec![tuesday])
+        );
+        assert_eq!(
+            rule.trading_time_between(open - nano, open + nano),
+            Ok(nano)
+        );
+    }
+
+    #[test]
+    fn a_closure_longer_than_a_week_still_answers_the_next_open() {
+        let holidays = (0..21)
+            .map(|days: i64| date(2026, 11, 2) + days.days())
+            .filter(|date| !is_weekend(*date));
+        let rule = new_york_close()
+            .with_dates(SessionDates::new(holidays, []).unwrap(), None)
+            .unwrap();
+        assert_eq!(
+            rule.next_open_after(utc(2026, 10, 30, 21, 0, 0)),
+            Ok(utc(2026, 11, 23, 14, 30, 0))
+        );
+        assert_eq!(
+            rule.trading_time_between(utc(2026, 10, 31, 0, 0, 0), utc(2026, 11, 23, 0, 0, 0)),
+            Ok(SignedDuration::ZERO)
+        );
+    }
+
+    /// Answers whatever session it was built with on every weekday, to break the contract.
+    #[derive(Debug)]
+    struct Broken {
+        answer: fn(Date) -> Option<Session>,
+    }
+
+    impl SessionCalendar for Broken {
+        fn zone(&self) -> &TimeZone {
+            static UTC: TimeZone = TimeZone::UTC;
+            &UTC
+        }
+
+        fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+            Ok((self.answer)(date))
+        }
+    }
+
+    #[test]
+    fn a_calendar_breaking_its_contract_is_reported_not_trusted() {
+        let instant = utc(2026, 11, 24, 12, 0, 0);
+        // Every date answers Tuesday's session.
+        let misdated = Broken {
+            answer: |_| {
+                Some(session(
+                    utc(2026, 11, 24, 14, 30, 0),
+                    utc(2026, 11, 24, 21, 0, 0),
+                ))
+            },
+        };
+        assert!(matches!(
+            misdated.next_close_after(instant),
+            Err(CalendarError::Inconsistent { .. })
+        ));
+        assert!(matches!(
+            misdated.session_at(instant),
+            Err(CalendarError::Inconsistent { .. })
+        ));
+        assert!(matches!(
+            misdated.session_close_on(utc(2026, 11, 25, 12, 0, 0)),
+            Err(CalendarError::Inconsistent { .. })
+        ));
+
+        // Each date's session runs two days, overlapping the next.
+        let overlapping = Broken {
+            answer: |date| {
+                let open = TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).unwrap();
+                Some(Session::new(date, open, open + SignedDuration::from_hours(48)).unwrap())
+            },
+        };
+        assert!(matches!(
+            overlapping.sessions_between(instant, instant + SignedDuration::from_hours(72)),
+            Err(CalendarError::Inconsistent { .. })
+        ));
+        assert!(matches!(
+            overlapping.trading_time_between(instant, instant + SignedDuration::from_hours(72)),
+            Err(CalendarError::Inconsistent { .. })
+        ));
+
+        // No session ever: the scans give up after the closure bound, a day before and three past.
+        let closed = Broken { answer: |_| None };
+        assert_eq!(
+            closed.next_close_after(instant),
+            Err(CalendarError::NoSessionWithin {
+                after: instant,
+                days: 404
+            })
+        );
+        assert_eq!(
+            closed.next_open_after(instant),
+            Err(CalendarError::NoSessionWithin {
+                after: instant,
+                days: 404
+            })
+        );
+        assert_eq!(
+            closed.trading_time_between(instant, instant + SignedDuration::from_hours(240)),
+            Ok(SignedDuration::ZERO)
+        );
+    }
+
+    #[test]
+    fn the_ends_of_time_are_errors_or_answers_never_panics() {
+        for zone in [
+            gmt_minus_14(),
+            zone::get("Etc/GMT+12").unwrap(),
+            TimeZone::UTC,
+        ] {
+            for rule in [
+                DailySession::new(at(9, 30), at(16, 0), zone.clone()).unwrap(),
+                DailySession::new(at(18, 0), at(17, 0), zone.clone()).unwrap(),
+            ] {
+                for instant in [Timestamp::MIN, Timestamp::MAX] {
+                    let _ = rule.session_at(instant);
+                    let _ = rule.next_open_after(instant);
+                    let _ = rule.next_close_after(instant);
+                    let _ = rule.session_close_on(instant);
+                    let _ = rule.closes_early_on(instant);
+                    let _ = rule.sessions_between(Timestamp::MIN, instant);
+                    let _ = rule.trading_time_between(instant, Timestamp::MIN);
+                }
+                // No close is left after the last instant.
+                assert!(matches!(
+                    rule.next_close_after(Timestamp::MAX),
+                    Err(CalendarError::OutOfRange { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_calendar_answers_through_a_trait_object() {
+        fn ask(calendar: &dyn SessionCalendar, instant: Timestamp) -> SignedDuration {
+            calendar.next_open_after(instant).unwrap();
+            calendar.session_at(instant).unwrap();
+            calendar
+                .trading_time_between(instant, instant + SignedDuration::from_hours(24))
+                .unwrap()
+        }
+        let shared: std::sync::Arc<dyn SessionCalendar> = std::sync::Arc::new(new_york_close());
+        let instant = utc(2026, 11, 24, 12, 0, 0);
+        assert_eq!(ask(shared.as_ref(), instant), minutes(390));
+        assert_eq!(ask(&new_york_close(), instant), minutes(390));
     }
 
     #[test]

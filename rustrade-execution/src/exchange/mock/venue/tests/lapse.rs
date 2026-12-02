@@ -17,7 +17,7 @@ use crate::{
 };
 use jiff::civil::{self, Date};
 use rustrade_instrument::{
-    calendar::DailyClose,
+    calendar::DailySession,
     instrument::kind::option::{OptionKind, OptionSettlement},
 };
 use std::time::Duration;
@@ -296,10 +296,14 @@ fn a_deadline_before_the_close_is_placed_under_the_session_calendar() {
     let mut venue = holding_calls("1", |config| {
         // The session closes at the expiry itself, 22:15 UTC on a Tuesday, so the deadline ten
         // seconds before it is at `time(90)`.
-        config.session_close = Some(SessionCalendarConfig::Daily(DailyClose::new(
-            Time::new(22, 15, 0, 0).unwrap(),
-            jiff::tz::TimeZone::UTC,
-        )));
+        config.session_close = Some(SessionCalendarConfig::Daily(
+            DailySession::new(
+                Time::new(0, 0, 0, 0).unwrap(),
+                Time::new(22, 15, 0, 0).unwrap(),
+                jiff::tz::TimeZone::UTC,
+            )
+            .unwrap(),
+        ));
         config.lapse_deadline = Some(LapseDeadline::new(ExpiryAnchor::BeforeClose(
             Duration::from_secs(10),
         )));
@@ -388,10 +392,14 @@ fn expiry_day_window() -> LapseDeadline {
 
 /// New York's 16:00 close: the expiry day is dated in its zone.
 fn new_york_close() -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        Time::new(16, 0, 0, 0).unwrap(),
-        rustrade_instrument::zone::new_york().clone(),
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(16, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    )
 }
 
 /// [`driven_instruments`], with the call expiring at [`evening_expiry`].
@@ -593,10 +601,14 @@ fn a_calendar_given_later_dates_the_window() {
     config.lapse_deadline = Some(expiry_day_window());
     let mut venue = SimulatedVenue::try_new_market_driven(&config, evening_instruments())
         .expect("built without a calendar, for one given later")
-        .with_session_calendar(Arc::new(DailyClose::new(
-            Time::new(16, 0, 0, 0).unwrap(),
-            rustrade_instrument::zone::new_york().clone(),
-        )))
+        .with_session_calendar(Arc::new(
+            DailySession::new(
+                Time::new(9, 30, 0, 0).unwrap(),
+                Time::new(16, 0, 0, 0).unwrap(),
+                rustrade_instrument::zone::new_york().clone(),
+            )
+            .unwrap(),
+        ))
         .expect("the calendar places the window");
     advance(&mut venue, time(1));
     feed(&mut venue, "100", "1.5", time(2));

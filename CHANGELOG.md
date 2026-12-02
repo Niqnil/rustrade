@@ -95,6 +95,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The session calendar knows when sessions open, and how much trading time lies in a range**
+  (`rustrade-instrument`, `rustrade-execution`, `rustrade`; **breaking**). `SessionCalendar` now
+  answers from one required method, `session_on(date)`, which gives that trade date's `Session`:
+  its date, open and close instants, and whether it closes early. A session is half-open, `[open,
+  close)`. Built on it, and overridable: `session_at(instant)` (`None` between sessions),
+  `next_session_after` and `next_open_after` (strictly after), `next_close_after`,
+  `sessions_between(start, end)`, `trading_time_between(start, end) -> SignedDuration` (the time
+  inside sessions, negated for a range given backwards), and the existing `session_close_on` and
+  `closes_early_on`. `max_closure_days` bounds the scans after an instant (400 dates by default).
+  `DailyClose` is renamed `DailySession` and takes an open time:
+  `DailySession::new(open, close, zone)` returns a `Result` (`DailySessionError`, formerly
+  `DailyCloseError`, which gains `ZeroLengthSession` and `EarlyCloseNotAfterOpen`). An open later
+  than the close opens the session the evening before its trade date, as a futures session
+  does; the session belongs to the date it closes on, so a holiday removes it whole. Serialised,
+  `open` is required, so a `{close, zone}` config written before this change fails to load rather
+  than gaining an open it did not state. `CalendarError::OutOfRange` is keyed by date
+  (`out_of_range(date)`), and gains `NoSessionWithin`, `InvertedRange`, `InvalidSession` (a clock
+  change put a session's open at or after its close) and `Inconsistent` (a calendar answered a
+  session for another date, or two sessions overlap). A calendar implementing the old three
+  methods now implements `session_on` and `zone`. The simulated venue still reads only the
+  close: a `SessionCalendarConfig::Daily` needs an open, which a day order does not use yet.
+
 - **`Dividend::known_at` documents a fund's schedule declaration** (`rustrade-data`). Some funds
   publish a year's distribution schedule at once, and a provider may give that date as every
   distribution's declaration date: Alpha Vantage does for SPY and IWM. `known_at` then dates the
@@ -166,7 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `TZDB_VERSION`; `new_york` returns a `&'static TimeZone`), never the host's, so a backtest
     gives the same result on every machine.
     Record `zone::TZDB_VERSION` with your results; `cargo update -p jiff-tzdb` takes a newer one.
-    To use other rules, pass your own `TimeZone`. `DailyClose` compares, hashes and orders by its
+    To use other rules, pass your own `TimeZone`. `DailySession` compares, hashes and orders by its
     zone's IANA name.
   - **Breaking signatures.** `DailyAccrual`, `BorrowFeeModel` and `FinancingModel` take a
     `TimeZone` value instead of a generic zone; `DividendStore::new` and `EarningsStore::new` take
@@ -201,14 +223,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A local time inside a daylight-saving gap now moves forward by the gap's length**
   (`rustrade-instrument`, `rustrade-execution`; **behaviour change**). `calendar::instant_at_local`,
-  which places `DailyClose` closes, `DailyAccrual` cutoffs and `ExpiryAnchor::AtLocalTime` expiries,
-  reads a local time that never happens with the UTC offset in force before the gap, the rule
-  calendars commonly use for a single time. 02:30 on a day New York goes from 02:00 EST to 03:00 EDT
-  is now 03:30 EDT, where it was 03:00 EDT, the first local time after the gap. A time at the very
-  start of a gap (a skipped midnight) and every time outside a gap are placed as before, and a time
-  that happens twice is still taken the first time. A 16:00 New York close never falls in a gap;
-  only a configured time inside one moves. On a day a zone skips whole (Samoa, 2011-12-30), that
-  day's time lands on the next day's, and each caller passes that instant once.
+  which places `DailySession` opens and closes, `DailyAccrual` cutoffs and
+  `ExpiryAnchor::AtLocalTime` expiries, reads a local time that never happens with the UTC offset in
+  force before the gap, the rule calendars commonly use for a single time. 02:30 on a day New York
+  goes from 02:00 EST to 03:00 EDT is now 03:30 EDT, where it was 03:00 EDT, the first local time
+  after the gap. A time at the very start of a gap (a skipped midnight) and every time outside a gap
+  are placed as before, and a time that happens twice is still taken the first time. A 16:00 New
+  York close never falls in a gap; only a configured time inside one moves. On a day a zone skips
+  whole (Samoa, 2011-12-30), that day's time lands on the next day's, and each caller passes that
+  instant once.
 - **A cancel whose outcome is unknown keeps the order in flight and is settled by a lookup**
   (`rustrade`; **behaviour change**). The engine used to put an order back to `Open` on any failed
   cancel. Now a cancel whose answer was lost, or timed out, or said only that the order is not live
@@ -254,6 +277,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decimal string exactly (see Fixed), and the name now says so.
 
 ### Fixed
+
+- **The next session close is found when a clock change moved it onto the next date**
+  (`rustrade-instrument`). `next_close_after` searched from its instant's own local date, so in a
+  zone that skipped a day it could pass over a close that the skip had pushed onto that date:
+  in `Pacific/Apia`, after 10:00 on Saturday 2011-12-31 it answered Monday's close, not the
+  skipped Friday's at 16:00 that Saturday. The search now starts a day earlier.
 
 - **An American option's finite-difference price no longer jumps where the dividend yield
   crosses zero** (`rustrade-pricing`). `FiniteDifferenceModel` solved each step's early-exercise

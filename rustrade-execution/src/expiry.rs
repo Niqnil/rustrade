@@ -506,8 +506,8 @@ impl ExpiryAnchor {
                 };
                 let zone = calendar.zone();
                 let date = zone.to_datetime(expiry).date();
-                let instant = instant_at_local(zone, date, time)
-                    .ok_or(CalendarError::out_of_range(expiry))?;
+                let instant =
+                    instant_at_local(zone, date, time).ok_or(CalendarError::out_of_range(date))?;
                 if instant > expiry {
                     return Err(ExpiryAnchorError::AfterExpiry { instant, expiry });
                 }
@@ -550,7 +550,7 @@ mod tests {
         tz::Offset,
     };
     use rustrade_instrument::{
-        calendar::{DailyClose, SessionDates},
+        calendar::{DailySession, Session, SessionDates},
         zone,
     };
 
@@ -563,11 +563,16 @@ mod tests {
     }
 
     /// 16:00 New York every weekday, with Thanksgiving 2026 a holiday.
-    fn new_york() -> DailyClose {
+    fn new_york() -> DailySession {
         let thanksgiving = Date::new(2026, 11, 26).unwrap();
-        DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york().clone())
-            .with_dates(SessionDates::new([thanksgiving], []).unwrap(), None)
-            .unwrap()
+        DailySession::new(
+            civil::time(9, 30, 0, 0),
+            civil::time(16, 0, 0, 0),
+            zone::new_york().clone(),
+        )
+        .unwrap()
+        .with_dates(SessionDates::new([thanksgiving], []).unwrap(), None)
+        .unwrap()
     }
 
     fn before_close(expiry: Timestamp) -> Result<Timestamp, ExpiryAnchorError> {
@@ -579,7 +584,7 @@ mod tests {
     }
 
     /// [`new_york`], with the day after Thanksgiving 2026 closing early at 13:00.
-    fn new_york_half_day() -> DailyClose {
+    fn new_york_half_day() -> DailySession {
         let date = |d| civil::date(2026, 11, d);
         new_york()
             .with_dates(
@@ -741,15 +746,7 @@ mod tests {
     struct Unavailable;
 
     impl SessionCalendar for Unavailable {
-        fn next_close_after(&self, _: Timestamp) -> Result<Timestamp, CalendarError> {
-            Err(CalendarError::unavailable("down"))
-        }
-
-        fn session_close_on(&self, _: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
-            Err(CalendarError::unavailable("down"))
-        }
-
-        fn closes_early_on(&self, _: Timestamp) -> Result<bool, CalendarError> {
+        fn session_on(&self, _: Date) -> Result<Option<Session>, CalendarError> {
             Err(CalendarError::unavailable("down"))
         }
 
@@ -776,12 +773,8 @@ mod tests {
     struct NoHalfDays;
 
     impl SessionCalendar for NoHalfDays {
-        fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
-            new_york().next_close_after(after)
-        }
-
-        fn session_close_on(&self, instant: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
-            new_york().session_close_on(instant)
+        fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+            new_york().session_on(date)
         }
 
         fn closes_early_on(&self, _: Timestamp) -> Result<bool, CalendarError> {
