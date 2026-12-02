@@ -1,7 +1,7 @@
 //! Reading one par yield curve archive file into [`ParYieldCurve`]s. No I/O.
 
 use super::{ParYieldCurve, Tenor, error::UsTreasuryError};
-use crate::exchange::new_york;
+use crate::exchange::{http::truncate_str, new_york};
 use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use std::{collections::BTreeMap, ops::RangeInclusive, str::FromStr};
@@ -63,9 +63,9 @@ pub(crate) fn parse(
             match column {
                 Column::Date => date = Some(parse_date(cell, source).map_err(decode)?),
                 Column::Tenor(tenor) => {
-                    if let Some(value) = parse_yield(cell)
-                        .map_err(|message| decode(format!("{tenor} yield {cell:?}: {message}")))?
-                    {
+                    if let Some(value) = parse_yield(cell).map_err(|message| {
+                        decode(format!("{tenor} yield {}: {message}", quote(cell)))
+                    })? {
                         yields.push((*tenor, value));
                     }
                 }
@@ -99,6 +99,14 @@ pub(crate) fn parse(
     Ok(curves.into_values().map(|(_, curve)| curve).collect())
 }
 
+/// Bytes of a cell quoted in an error, so the reason after it survives the error's own cap.
+const QUOTED_CELL_BYTES: usize = 64;
+
+/// `cell` quoted for an error, cut to [`QUOTED_CELL_BYTES`].
+fn quote(cell: &str) -> String {
+    format!("{:?}", truncate_str(cell, QUOTED_CELL_BYTES))
+}
+
 /// What a column holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
@@ -129,7 +137,7 @@ fn columns(file: &str, headers: &csv::StringRecord) -> Result<Vec<Column>, UsTre
 
 /// A date as `MM/DD/YYYY` or `M/D/YY`, whose year must be within the file's years.
 fn parse_date(text: &str, source: Source<'_>) -> Result<Date, String> {
-    let fail = |why: &str| format!("date {text:?} {why}");
+    let fail = |why: &str| format!("date {} {why}", quote(text));
     let mut parts = text.split('/');
     let (Some(month), Some(day), Some(year), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -434,6 +442,24 @@ mod tests {
             assert!(
                 matches!(&error, UsTreasuryError::Decode { line: Some(2), message, .. } if message.contains("1 Mo")),
                 "{bad:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_cell_is_cut_in_the_error_so_the_reason_survives() {
+        let cell = "x".repeat(4096);
+        for body in [
+            format!("Date,1 Mo\n12/01/2026,{cell}\n"),
+            format!("Date,1 Mo\n{cell},4.30\n"),
+        ] {
+            let error = read(Y2026, &body).unwrap_err();
+            let UsTreasuryError::Decode { message, .. } = &error else {
+                panic!("{error:?}");
+            };
+            assert!(
+                message.ends_with("not a plain number") || message.ends_with("month/day/year"),
+                "{message}"
             );
         }
     }

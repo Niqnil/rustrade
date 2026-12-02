@@ -43,8 +43,9 @@ pub enum UsTreasuryError {
         column: String,
     },
 
-    /// A file could not be read: a row with the wrong number of cells, a date or yield that does not read, a date outside the file's years, or one date
-    /// twice with different yields. Not transient.
+    /// A file could not be read: a row with the wrong number of cells, a date or yield that does
+    /// not read, a date outside the file's years, or one date twice with different yields. Not
+    /// transient.
     #[error("Treasury's {file} could not be read{}: {message}", line.map(|line| format!(" at line {line}")).unwrap_or_default())]
     Decode {
         /// The file's name.
