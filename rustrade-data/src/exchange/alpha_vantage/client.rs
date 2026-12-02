@@ -6,7 +6,10 @@ use crate::{
     earnings::EarningsRelease,
     exchange::{
         allowance::RequestAllowance,
-        http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, http_base_url, read_body_capped},
+        http::{
+            MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
+            read_body_capped,
+        },
         pacer::Pacer,
     },
 };
@@ -23,8 +26,9 @@ const DEFAULT_REQUESTS_PER_MINUTE: NonZeroU32 = match NonZeroU32::new(50) {
     None => unreachable!(),
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The period [`DEFAULT_REQUESTS_PER_MINUTE`] and
+/// [`AlphaVantageClient::with_requests_per_minute`] count over.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// What the API key is replaced with wherever it would appear in an error.
 const KEY_PLACEHOLDER: &str = "<api key>";
@@ -99,9 +103,7 @@ impl AlphaVantageClient {
                 "the API key is empty or holds whitespace or control characters",
             ));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
+        let http = client_builder()
             // On a followed redirect reqwest sends a `Referer` holding the previous URL, query
             // included, so the `apikey` parameter would reach whatever host the answer named.
             .redirect(reqwest::redirect::Policy::none())
@@ -113,7 +115,7 @@ impl AlphaVantageClient {
             http,
             base_url: DEFAULT_BASE_URL.to_owned(),
             api_key: api_key.to_owned(),
-            pacer: Arc::new(Pacer::new(interval(DEFAULT_REQUESTS_PER_MINUTE))),
+            pacer: Arc::new(Pacer::new(interval(MINUTE, DEFAULT_REQUESTS_PER_MINUTE))),
             allowance: None,
         })
     }
@@ -134,7 +136,7 @@ impl AlphaVantageClient {
     /// fresh pace: clones made before this call keep sharing the old one.
     pub fn with_requests_per_minute(self, rate: NonZeroU32) -> Self {
         Self {
-            pacer: Arc::new(Pacer::new(interval(rate))),
+            pacer: Arc::new(Pacer::new(interval(MINUTE, rate))),
             ..self
         }
     }
@@ -335,11 +337,6 @@ pub(super) fn checked_symbol(symbol: &str) -> Result<&str, AlphaVantageError> {
         return Err(AlphaVantageError::invalid_input("the symbol is empty"));
     }
     Ok(symbol)
-}
-
-/// The time between requests at `rate` a minute.
-fn interval(rate: NonZeroU32) -> Duration {
-    Duration::from_secs(60) / rate.get()
 }
 
 #[cfg(test)]

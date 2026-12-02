@@ -26,6 +26,34 @@ pub(crate) fn http_base_url(text: &str) -> Result<String, String> {
     Ok(text.trim_end_matches('/').to_owned())
 }
 
+/// How long the request-paced REST clients (SEC EDGAR, Alpha Vantage) wait to connect.
+#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long those clients wait between two reads of a response. It restarts with every chunk
+/// received, so it bounds a stalled transfer, not a slow one.
+#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A `reqwest` client builder with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`], for each client to
+/// add its own User-Agent, redirect policy and any total timeout.
+#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+}
+
+/// The time between requests at `rate` requests per `period`, for a
+/// [`Pacer`](super::pacer::Pacer).
+#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+pub(crate) fn interval(
+    period: std::time::Duration,
+    rate: std::num::NonZeroU32,
+) -> std::time::Duration {
+    period / rate.get()
+}
+
 /// Cap for error-path body reads (see [`read_body_capped`]).
 ///
 /// Generous relative to any real diagnostic envelope — so it never truncates a legitimate error or
