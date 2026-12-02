@@ -27,12 +27,13 @@
 //!   before is the value just after at the lower price, interpolated on the grid. A stock worth
 //!   less than the dividend pays what it is worth and falls to zero.
 //! - **Early exercise.** An American option's value is floored at its exercise value at every step
-//!   and just before every ex-dividend instant. Where the exercise region is one interval at the
-//!   in-the-money end, which is every case except a put with `q < r < 0` and a call with
-//!   `r < q < 0`, the floor is applied inside each step's linear solve (the Brennan-Schwartz
-//!   method), which solves the early-exercise problem exactly at each step. In those two cases the
-//!   region can split in two, and the floor is applied after each step, which converges more
-//!   slowly in the time step.
+//!   and just before every ex-dividend instant. Each step solves its early-exercise problem
+//!   exactly: the floor is applied inside the step's linear solve (the Brennan-Schwartz method),
+//!   which is exact when the exercise region is one interval at the in-the-money end. That holds
+//!   in every case except a put with `q < r < 0` and a call with `r < q < 0`, where the region can
+//!   split in two; there the result is corrected by policy iteration, which is exact whatever the
+//!   region's shape. Every case thus gives the same discrete solution, so the price has no seam
+//!   where the case changes.
 //! - **Sensitivities.** Price, delta and gamma come from the grid at the spot. Theta comes from the
 //!   Black-Scholes equation at that point (zero where immediate exercise is optimal). Vega and rho
 //!   bump the volatility and rate on the same grid, so the bump measures the input's effect and
@@ -554,21 +555,19 @@ impl Solver<'_> {
         self.read_spot(&values)
     }
 
-    /// Whether the region where early exercise is optimal is one interval at the in-the-money
-    /// end (possibly empty) at this solve's rate.
+    /// Whether the region where early exercise is optimal can split in two at this solve's rate,
+    /// so that the Brennan-Schwartz floor alone is not exact.
     ///
-    /// It can split in two only when the rate and the yield are both negative and the carry
-    /// favours holding the option deep in the money: a put with `q < r < 0`, or a call with
-    /// `r < q < 0` (the put's case with the rate and the yield swapped, by put-call symmetry).
-    /// The sign of the yield alone does not decide it: with `r >= 0` a put's region is one
-    /// interval whatever the yield, so the exact floor applies on both sides of `q = 0` and the
-    /// price is continuous there.
-    fn exercise_region_is_one_interval(&self) -> bool {
+    /// It can only when the rate and the yield are both negative and the carry favours holding
+    /// the option deep in the money: a put with `q < r < 0`, or a call with `r < q < 0` (the
+    /// put's case with the rate and the yield swapped, by put-call symmetry). Otherwise the region
+    /// is one interval at the in-the-money end, or empty.
+    fn exercise_region_can_split(&self) -> bool {
         let rate = self.rate;
         let dividend_yield = self.problem.dividend_yield;
         match self.problem.kind {
-            OptionKind::Put => !(dividend_yield < rate && rate < 0.0),
-            OptionKind::Call => !(rate < dividend_yield && dividend_yield < 0.0),
+            OptionKind::Put => dividend_yield < rate && rate < 0.0,
+            OptionKind::Call => rate < dividend_yield && dividend_yield < 0.0,
         }
     }
 
@@ -610,30 +609,28 @@ impl Solver<'_> {
                 *exercise = self.exercise_value(exp_y * factor);
             }
         }
-        // Where the region in which exercise is optimal is one interval at the grid's
-        // in-the-money end, the floor is applied exactly inside the solve; where it can split in
-        // two, the floor is applied after.
-        let floor_in_solve = american && self.exercise_region_is_one_interval();
+        let matrix = Tridiagonal {
+            lower: -implicit * to_lower,
+            diagonal: 1.0 + implicit * to_self,
+            upper: -implicit * to_upper,
+        };
+        // The Brennan-Schwartz floor inside the solve is exact where the exercise region is one
+        // interval at the grid's in-the-money end. Where it can split, policy iteration corrects
+        // the result, from the right-hand side kept before the solve overwrites it.
+        let correct = american && self.exercise_region_can_split();
+        if correct {
+            scratch.policy.keep_rhs(rhs);
+        }
         let factorization = &mut scratch.factorization;
-        factorization.refresh(
-            Tridiagonal {
-                lower: -implicit * to_lower,
-                diagonal: 1.0 + implicit * to_self,
-                upper: -implicit * to_upper,
-            },
-            self.problem.kind,
-        );
-        factorization.solve(rhs, floor_in_solve.then_some(&scratch.exercise[1..n]));
+        factorization.refresh(matrix, self.problem.kind);
+        factorization.solve(rhs, american.then_some(&scratch.exercise[1..n]));
+        if correct {
+            scratch.policy.solve(matrix, &scratch.exercise[1..n], rhs);
+        }
 
         values[0] = low;
         values[n] = high;
         values[1..n].copy_from_slice(&rhs[..n - 1]);
-
-        if american && !floor_in_solve {
-            for (value, &exercise) in values.iter_mut().zip(&scratch.exercise) {
-                *value = value.max(exercise);
-            }
-        }
     }
 
     /// Steps back across an ex-dividend instant at `tau`: the value just before is the value just
@@ -754,6 +751,7 @@ const EXERCISE_TOLERANCE: f64 = 1e-12;
 struct Scratch {
     rhs: Vec<f64>,
     factorization: Factorization,
+    policy: PolicyIteration,
     jumped: Vec<f64>,
     exercise: Vec<f64>,
 }
@@ -763,8 +761,98 @@ impl Scratch {
         Self {
             rhs: vec![0.0; n - 1],
             factorization: Factorization::new(n - 1),
+            policy: PolicyIteration::default(),
             jumped: vec![0.0; n + 1],
             exercise: vec![0.0; n + 1],
+        }
+    }
+}
+
+/// Solves one step's early-exercise problem exactly, whatever the shape of the exercise region.
+///
+/// The problem is a linear complementarity problem: find `v` with `v >= floor`, `M v >= rhs`, and
+/// equality in one of the two at every row. Policy iteration guesses which rows are exercised
+/// (`v = floor`) and which hold the equation (`M v = rhs`), solves that linear system, and
+/// re-chooses each row as the one whose constraint is the tighter. For a matrix with a positive
+/// diagonal, non-positive off-diagonals and diagonal dominance, which the fitted operator gives,
+/// it reaches the exact solution in at most one iteration per row, and in practice in one or two
+/// from the Brennan-Schwartz result it starts from.
+///
+/// Its buffers are sized on first use, so a solve that never needs it allocates nothing.
+#[derive(Debug, Default)]
+struct PolicyIteration {
+    /// The right-hand side, kept before the Brennan-Schwartz solve overwrites it.
+    rhs: Vec<f64>,
+    /// Whether each row is exercised under the current policy.
+    exercised: Vec<bool>,
+    /// The forward sweep's coupling of each row to the next.
+    ratios: Vec<f64>,
+}
+
+impl PolicyIteration {
+    /// Keeps `rhs` for the next [`solve`](Self::solve).
+    fn keep_rhs(&mut self, rhs: &[f64]) {
+        self.rhs.clear();
+        self.rhs.extend_from_slice(rhs);
+    }
+
+    /// Replaces `values`, a first guess (the Brennan-Schwartz result), with the exact solution
+    /// for `matrix`, `floor` and the kept right-hand side.
+    fn solve(&mut self, matrix: Tridiagonal, floor: &[f64], values: &mut [f64]) {
+        let len = values.len();
+        debug_assert_eq!(self.rhs.len(), len, "keep_rhs before solve");
+        self.exercised.resize(len, false);
+        self.ratios.resize(len, 0.0);
+        self.choose(matrix, floor, values);
+        // Each iteration exercises a row only where that lowers the solution, so the policy
+        // settles within `len` iterations; the bound only guards against rounding cycling
+        // between two policies that tie.
+        for _ in 0..len {
+            self.solve_policy(matrix, floor, values);
+            if !self.choose(matrix, floor, values) {
+                break;
+            }
+        }
+    }
+
+    /// Chooses each row's constraint for `values`: exercised where `v - floor` is below the
+    /// equation's residual `(M v - rhs)`. Returns whether any row changed.
+    fn choose(&mut self, matrix: Tridiagonal, floor: &[f64], values: &[f64]) -> bool {
+        let len = values.len();
+        let mut changed = false;
+        for row in 0..len {
+            let below = if row > 0 { values[row - 1] } else { 0.0 };
+            let above = if row + 1 < len { values[row + 1] } else { 0.0 };
+            let residual =
+                matrix.lower * below + matrix.diagonal * values[row] + matrix.upper * above
+                    - self.rhs[row];
+            let exercised = values[row] - floor[row] < residual;
+            changed |= exercised != self.exercised[row];
+            self.exercised[row] = exercised;
+        }
+        changed
+    }
+
+    /// Solves the linear system of the current policy into `values` (the Thomas algorithm, with
+    /// an exercised row read as `v = floor`).
+    fn solve_policy(&mut self, matrix: Tridiagonal, floor: &[f64], values: &mut [f64]) {
+        let len = values.len();
+        let mut previous_ratio = 0.0;
+        let mut previous_value = 0.0;
+        for row in 0..len {
+            let (lower, diagonal, upper, target) = if self.exercised[row] {
+                (0.0, 1.0, 0.0, floor[row])
+            } else {
+                (matrix.lower, matrix.diagonal, matrix.upper, self.rhs[row])
+            };
+            let pivot = diagonal - lower * previous_ratio;
+            previous_ratio = upper / pivot;
+            previous_value = (target - lower * previous_value) / pivot;
+            self.ratios[row] = previous_ratio;
+            values[row] = previous_value;
+        }
+        for row in (0..len - 1).rev() {
+            values[row] -= self.ratios[row] * values[row + 1];
         }
     }
 }
@@ -1340,8 +1428,9 @@ mod tests {
     }
 
     #[test]
-    fn a_put_with_a_yield_below_a_negative_rate_floors_after_each_step() {
-        // q < r < 0: the put's exercise region can split, so it is floored after each step.
+    fn a_put_with_a_yield_below_a_negative_rate_keeps_its_early_exercise_value() {
+        // q < r < 0: the put's exercise region can split, and each step is solved by policy
+        // iteration.
         let american =
             OptionInputs::new(Put, American, 100.0, 105.0, 1.0, -0.01).with_dividend_yield(-0.03);
         let european = OptionInputs {
@@ -1360,38 +1449,109 @@ mod tests {
     }
 
     #[test]
-    fn negative_yield_with_a_negative_rate_floors_a_call_after_each_step() {
-        // r < q < 0: the call's exercise region can split. By put-call symmetry the American call
-        // on (S, K, r, q) is worth the American put on (K, S, q, r), the case floored above.
-        let call =
-            OptionInputs::new(Call, American, 105.0, 100.0, 1.0, -0.03).with_dividend_yield(-0.01);
+    fn a_split_exercise_region_is_solved_exactly_for_both_kinds() {
+        // q < r < 0 for the put, r < q < 0 for the call: both regions can split. By put-call
+        // symmetry the American put on (S, K, r, q) is worth the American call on (K, S, q, r).
+        // Here the spot sits at the lower end of the put's exercise band, where the
+        // Brennan-Schwartz floor alone is off by about 1.2e-4 (the call's by about 1.1e-4); with
+        // policy iteration the two grids, centred on different spots, agree to about 2e-5.
         let put =
-            OptionInputs::new(Put, American, 100.0, 105.0, 1.0, -0.01).with_dividend_yield(-0.03);
-        let call_price = model().price(&call, 0.2).unwrap();
-        let put_price = model().price(&put, 0.2).unwrap();
-        // The two grids differ (they centre on different spots) and agree to about 6e-5 when both
-        // floor after each step. Flooring either inside the solve moves it by about 1e-3.
-        assert_close(call_price, put_price, 2e-4, "call vs symmetric put");
+            OptionInputs::new(Put, American, 50.0, 100.0, 1.0, -0.02).with_dividend_yield(-0.04);
+        let call =
+            OptionInputs::new(Call, American, 100.0, 50.0, 1.0, -0.04).with_dividend_yield(-0.02);
+        let put_price = model().price(&put, 0.3).unwrap();
+        let call_price = model().price(&call, 0.3).unwrap();
+        assert_close(put_price, call_price, 5e-5, "put vs symmetric call");
     }
 
     #[test]
-    fn an_american_price_is_continuous_where_the_yield_crosses_zero() {
-        // With a positive rate the exercise region is one interval on both sides of q = 0, so
-        // the same floor applies to both and the price does not jump between them.
-        for (kind, strike, days) in [(Put, 100.0, 30.0), (Put, 90.0, 30.0), (Put, 100.0, 365.0)]
-            .into_iter()
-            .chain([(Call, 100.0, 30.0), (Call, 110.0, 365.0)])
-        {
-            let inputs = |q: f64| {
-                OptionInputs::new(kind, American, 100.0, strike, days / 365.0, 0.04)
-                    .with_dividend_yield(q)
+    fn an_american_price_has_no_seam_where_the_exercise_region_can_start_to_split() {
+        // Each case gives the exact solution of the same discrete problem, so the price does not
+        // jump where the case changes: across q = 0 at a positive rate, across r = 0 for a put
+        // with a negative yield, and across q = 0 for a call with a negative rate.
+        let cases = [
+            (Put, 100.0, 30.0, 0.04, false),
+            (Put, 90.0, 30.0, 0.04, false),
+            (Put, 100.0, 365.0, 0.04, false),
+            (Call, 100.0, 30.0, 0.04, false),
+            (Call, 110.0, 365.0, 0.04, false),
+            (Put, 100.0, 365.0, -0.01, true),
+            (Call, 105.0, 365.0, -0.01, false),
+        ];
+        for (kind, strike, days, other, crosses_rate) in cases {
+            // `other` is the input held fixed: the rate when the yield crosses zero, the yield
+            // when the rate does.
+            let inputs = |x: f64| {
+                let (rate, dividend_yield) = if crosses_rate { (x, other) } else { (other, x) };
+                OptionInputs::new(kind, American, 100.0, strike, days / 365.0, rate)
+                    .with_dividend_yield(dividend_yield)
             };
             let below = model().greeks(&inputs(-1e-12), 0.3).unwrap();
             let at = model().greeks(&inputs(0.0), 0.3).unwrap();
-            let label = format!("{kind} K{strike} {days} d");
+            let label = format!("{kind} K{strike} {days} d, crosses rate {crosses_rate}");
             assert_close(below.price, at.price, 1e-9, &format!("{label} price"));
             assert_close(below.delta, at.delta, 1e-9, &format!("{label} delta"));
             assert_close(below.rho, at.rho, 1e-6, &format!("{label} rho"));
+        }
+    }
+
+    #[test]
+    fn rho_is_smooth_where_its_rate_bumps_straddle_zero() {
+        // At |r| < RATE_BUMP the two bumped solves fall on either side of r = 0, where a put
+        // with a negative yield changes case. Rho there stays in line with rho either side.
+        let rho = |rate: f64| {
+            let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 1.0, rate)
+                .with_dividend_yield(-0.01);
+            model().greeks(&inputs, 0.3).unwrap().rho
+        };
+        let (below, at, above) = (rho(-2e-4), rho(0.0), rho(2e-4));
+        assert_close(at, 0.5 * (below + above), 0.01, "rho at r = 0");
+    }
+
+    #[test]
+    fn policy_iteration_solves_a_problem_whose_exercise_rows_are_in_the_middle() {
+        // Exercise is worth taking only in the middle rows, so the rows either side hold the
+        // equation: the shape the Brennan-Schwartz floor cannot solve from either end.
+        let matrix = Tridiagonal {
+            lower: -1.0,
+            diagonal: 2.5,
+            upper: -1.0,
+        };
+        let floor = [0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0];
+        let rhs = [0.1; 9];
+        let residual = |values: &[f64], row: usize| {
+            let below = if row > 0 { values[row - 1] } else { 0.0 };
+            let above = values.get(row + 1).copied().unwrap_or(0.0);
+            matrix.lower * below + matrix.diagonal * values[row] + matrix.upper * above - rhs[row]
+        };
+        let complementary = |values: &[f64]| {
+            (0..values.len()).all(|row| {
+                let (gap, residual) = (values[row] - floor[row], residual(values, row));
+                gap >= -1e-12 && residual >= -1e-12 && gap.min(residual).abs() <= 1e-12
+            })
+        };
+
+        let mut brennan_schwartz = rhs;
+        let mut factorization = Factorization::new(rhs.len());
+        factorization.refresh(matrix, Put);
+        factorization.solve(&mut brennan_schwartz, Some(&floor));
+        assert!(!complementary(&brennan_schwartz), "{brennan_schwartz:?}");
+
+        // From the Brennan-Schwartz result, and from a guess that exercises nothing at first
+        // and so needs a second iteration.
+        for start in [brennan_schwartz, [10.0; 9]] {
+            let mut values = start;
+            let mut policy = PolicyIteration::default();
+            policy.keep_rhs(&rhs);
+            policy.solve(matrix, &floor, &mut values);
+            assert!(complementary(&values), "from {start:?}: {values:?}");
+            assert_eq!(values[3..6], [5.0; 3]);
+            assert!(
+                values[..3]
+                    .iter()
+                    .chain(&values[6..])
+                    .all(|&value| value > 0.0)
+            );
         }
     }
 
