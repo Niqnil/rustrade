@@ -265,7 +265,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where it can split in two (a put with `q < r < 0`, a call with `r < q < 0`), by policy iteration
   from that result. All cases give the same discrete solution, so price, delta and rho have no
   seam where the case changes, including across a zero rate. Prices at a negative yield change
-  slightly, to the more accurate value.
+  slightly, to the more accurate value. Policy iteration is exact for any time step `dt` with
+  `dt·|r| < 2`, far coarser than the default grid; the model's rustdoc now states how a long time
+  step against a large negative rate limits accuracy in every case.
 - **A Databento candle range ending after 2262 or starting before 1677 no longer panics**
   (`rustrade-data`, `databento` feature). `DatabentoHistorical::fetch_candles` and
   `fetch_candles_stream` handed `DatabentoOhlcvParams::time_range` to the Databento client's own

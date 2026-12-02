@@ -98,6 +98,12 @@ pub enum FiniteDifferenceConfigError {
 /// outweigh vega: the price can then fall slightly as volatility rises, by up to the accuracy
 /// above.
 ///
+/// With a large negative rate the time step limits accuracy too: the error grows quickly with
+/// `dt·|r|`, where `dt` is about `time_to_expiry / time_steps`. A five-year at-the-money put at a
+/// −40% rate, on 400 space steps, prices 3% high with 10 time steps (`dt·|r|` = 0.2), 22% high
+/// with 4, and at more than twice its value with 2. The default time steps keep `dt·|r|` about
+/// 0.01 for a five-year option at that rate.
+///
 /// Results depend on the grid: two models with different settings give slightly different prices
 /// and implied volatilities for the same inputs. Use one configuration everywhere a result must
 /// match, for example in a backtest and live.
@@ -774,11 +780,17 @@ impl Scratch {
 /// equality in one of the two at every row. Policy iteration guesses which rows are exercised
 /// (`v = floor`) and which hold the equation (`M v = rhs`), solves that linear system, and
 /// re-chooses each row as the one whose constraint is the tighter. For a matrix with a positive
-/// diagonal, non-positive off-diagonals and diagonal dominance (what the fitted operator gives at
-/// the volatility and rate the grid was built for, given a time step short enough that
-/// `dt·|r| < 1`), every policy's system is solvable and the iterates fall monotonically, so it
-/// reaches the exact solution in finitely many iterations: one or two from the Brennan-Schwartz
-/// result it starts from, in practice.
+/// diagonal, non-positive off-diagonals and strict diagonal dominance
+/// ([`Tridiagonal::is_dominant_m_matrix`]), every policy's system is solvable and the iterates
+/// fall monotonically, so it reaches the exact solution in finitely many iterations: one or two
+/// from the Brennan-Schwartz result it starts from, in practice. The fitted operator gives such a
+/// matrix at the volatility and rate the grid was built for whenever `dt·|r| < 2`: the implicit
+/// weight is `dt/2` (in a Crank-Nicolson step and in a damped half step alike), so the diagonal
+/// `1 + dt/2·(2D + r)` exceeds the off-diagonals' total `dt·D` while `dt·r > -2`.
+///
+/// At a time step that long against a negative rate, two policies can cycle; the last iterate is
+/// then kept. The price there is far from the exact value whatever the floor does (see the
+/// accuracy notes on [`FiniteDifferenceModel`]).
 ///
 /// Its buffers are sized on first use, so a solve that never needs it allocates nothing.
 #[derive(Debug, Default)]
@@ -806,8 +818,9 @@ impl PolicyIteration {
         self.exercised.resize(len, false);
         self.ratios.resize(len, 0.0);
         self.choose(matrix, floor, values);
-        // The bound guards only against rounding cycling between two policies that tie; the
-        // last iterate is then kept. It has not been seen to bind: one or two iterations settle.
+        // For a dominant M-matrix the bound guards only against rounding cycling between two
+        // policies that tie, and has not been seen to bind: one or two iterations settle. Beyond
+        // it policies can cycle for real. Either way the last iterate is kept.
         let mut settled = false;
         for _ in 0..len {
             self.solve_policy(matrix, floor, values);
@@ -817,8 +830,8 @@ impl PolicyIteration {
             }
         }
         debug_assert!(
-            settled,
-            "policy iteration did not settle in {len} iterations"
+            settled || !matrix.is_dominant_m_matrix(),
+            "policy iteration did not settle in {len} iterations on a dominant M-matrix {matrix:?}"
         );
     }
 
@@ -879,6 +892,15 @@ struct Tridiagonal {
     lower: f64,
     diagonal: f64,
     upper: f64,
+}
+
+impl Tridiagonal {
+    /// Whether the matrix has non-positive off-diagonals and a diagonal larger than their total
+    /// size: an M-matrix, by strict diagonal dominance. Policy iteration then settles in finitely
+    /// many iterations.
+    fn is_dominant_m_matrix(&self) -> bool {
+        self.lower <= 0.0 && self.upper <= 0.0 && self.diagonal > -(self.lower + self.upper)
+    }
 }
 
 /// A [`Tridiagonal`] matrix factored for the Thomas algorithm, in the elimination order of one
@@ -1487,9 +1509,9 @@ mod tests {
             (Put, 101.0, 365.0, -0.01, true),
             (Call, 105.0, 365.0, -0.01, false),
         ];
-        // No strike equals the spot: there the spot sits on a grid node at q = 0, where the
-        // delta read from the grid can step by about 1e-6 for a one-ulp change in its position,
-        // whatever the floor.
+        // Strikes avoid the spot: when the strike equals the spot and q = 0, the spot sits
+        // exactly on a grid node, and the delta read from the grid can step by about 1e-6 for a
+        // one-ulp change in the spot's position.
         for (kind, strike, days, other, crosses_rate) in cases {
             // `other` is the input held fixed: the rate when the yield crosses zero, the yield
             // when the rate does.
@@ -1565,6 +1587,36 @@ mod tests {
                     .all(|&value| value > 0.0)
             );
         }
+    }
+
+    #[test]
+    fn a_time_step_long_against_a_negative_rate_keeps_policy_iterations_last_iterate() {
+        // One step over six years at r = -40% (dt·|r| about 2.5) on 4 space steps: the step's
+        // matrix is no longer an M-matrix, and policy iteration cycles between policies. The
+        // last iterate is kept, in debug builds as in release, and the coarse price is returned.
+        let model = FiniteDifferenceModel::new(4, 1).unwrap();
+        let inputs = OptionInputs::new(Call, American, 49.5039, 283.856, 6.2468, -0.40478)
+            .with_dividend_yield(-0.11441);
+        assert!(model.price(&inputs, 0.8527).unwrap().is_finite());
+    }
+
+    #[test]
+    fn a_dominant_m_matrix_needs_non_positive_off_diagonals_and_a_strictly_larger_diagonal() {
+        let dominant = |lower, diagonal, upper| {
+            Tridiagonal {
+                lower,
+                diagonal,
+                upper,
+            }
+            .is_dominant_m_matrix()
+        };
+        assert!(dominant(-1.0, 2.5, -1.0));
+        assert!(dominant(0.0, 2.5, -1.0));
+        assert!(dominant(-1.0, 2.5, 0.0));
+        assert!(!dominant(-1.0, 2.0, -1.0));
+        assert!(!dominant(-1.0, 1.5, -1.0));
+        assert!(!dominant(0.1, 2.5, -1.0));
+        assert!(!dominant(-1.0, 2.5, 0.1));
     }
 
     #[test]
