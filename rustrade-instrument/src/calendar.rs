@@ -63,6 +63,7 @@ impl Session {
     }
 
     /// This session, marked as closing early: the market's half day.
+    #[must_use = "this returns the marked session and leaves `self` unchanged"]
     pub fn closing_early(self) -> Self {
         Self {
             closes_early: true,
@@ -152,7 +153,7 @@ pub enum SessionError {
 /// # Cost
 /// Each provided method reads [`session_on`](Self::session_on) once per date it looks at: three
 /// dates for [`session_at`](Self::session_at); for the scans after an instant, the dates from the
-/// day before the instant's to the first that answers; and for a range, every date in it and one
+/// day before the instant's to the first session after the instant; and for a range, every date in it and one
 /// either side, however long the range.
 pub trait SessionCalendar: Debug + Send + Sync {
     /// The time zone the calendar dates its sessions in.
@@ -163,13 +164,14 @@ pub trait SessionCalendar: Debug + Send + Sync {
     ///
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say: for example, `date` is outside the dates it
-    /// knows.
+    /// knows ([`CalendarError::out_of_range`]), or its open and close do not form a session
+    /// ([`CalendarError::invalid_session`] with [`Session::new`]'s error).
     fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError>;
 
     /// The most consecutive dates with no session: how far the scans after an instant look
     /// before answering [`CalendarError::NoSessionWithin`].
     ///
-    /// The default, 400, covers any closure an exchange has had. A calendar that knows its own
+    /// The default, 400, is far longer than any major exchange's closure. A calendar that knows its own
     /// bound may answer it.
     fn max_closure_days(&self) -> u32 {
         400
@@ -199,8 +201,9 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// The first session opening strictly after `after`.
     ///
     /// # Errors
-    /// - [`CalendarError::NoSessionWithin`] if none opens within
-    ///   [`max_closure_days`](Self::max_closure_days) of `after`.
+    /// - [`CalendarError::NoSessionWithin`] if none opens within the dates the scan covers: four
+    ///   more than [`max_closure_days`](Self::max_closure_days), from the day before `after`'s
+    ///   date, the count the error reports.
     /// - Any other [`CalendarError`] if the calendar cannot say.
     fn next_session_after(&self, after: Timestamp) -> Result<Session, CalendarError> {
         first_session_after(self, after, |session| session.open > after)
@@ -330,11 +333,14 @@ fn first_session_after<C: SessionCalendar + ?Sized>(
     let date = local_date(calendar.zone(), after);
     let mut label = date.yesterday().unwrap_or(date);
     let days = calendar.max_closure_days().saturating_add(4);
+    let mut previous: Option<Session> = None;
     for _ in 0..days {
-        if let Some(session) = checked_session_on(calendar, label)?
-            && wanted(&session)
-        {
-            return Ok(session);
+        if let Some(session) = checked_session_on(calendar, label)? {
+            check_follows(previous, &session)?;
+            if wanted(&session) {
+                return Ok(session);
+            }
+            previous = Some(session);
         }
         label = label
             .tomorrow()
@@ -364,17 +370,7 @@ fn for_each_session_between<C: SessionCalendar + ?Sized>(
     let mut label = first;
     loop {
         if let Some(session) = checked_session_on(calendar, label)? {
-            if let Some(previous) = previous
-                && previous.close > session.open
-            {
-                return Err(CalendarError::inconsistent(
-                    label,
-                    format!(
-                        "the session on {} closes at {}, after the next opens at {}",
-                        previous.date, previous.close, session.open
-                    ),
-                ));
-            }
+            check_follows(previous, &session)?;
             if session.open < end && session.close > start {
                 visit(session);
             }
@@ -386,6 +382,21 @@ fn for_each_session_between<C: SessionCalendar + ?Sized>(
         label = label
             .tomorrow()
             .map_err(|_| CalendarError::out_of_range(label))?;
+    }
+}
+
+/// Refuses as inconsistent a `session` that opens before `previous`, the session before it,
+/// closes.
+fn check_follows(previous: Option<Session>, session: &Session) -> Result<(), CalendarError> {
+    match previous {
+        Some(previous) if previous.close > session.open => Err(CalendarError::inconsistent(
+            session.date,
+            format!(
+                "the session on {} closes at {}, after the next opens at {}",
+                previous.date, previous.close, session.open
+            ),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -421,7 +432,7 @@ pub enum CalendarError {
     },
     /// The session on `date` could not be formed: a clock change put its open at or after its
     /// close.
-    #[error("the session on {date} is invalid: {source}")]
+    #[error("the session on {date} is invalid")]
     #[non_exhaustive]
     InvalidSession {
         /// The trade date.
@@ -453,6 +464,11 @@ impl CalendarError {
     /// [`CalendarError::OutOfRange`].
     pub fn out_of_range(date: Date) -> Self {
         Self::OutOfRange { date }
+    }
+
+    /// [`CalendarError::InvalidSession`].
+    pub fn invalid_session(date: Date, source: SessionError) -> Self {
+        Self::InvalidSession { date, source }
     }
 
     /// [`CalendarError::Inconsistent`].
@@ -628,10 +644,11 @@ pub enum SessionDatesError {
 /// // Friday 2026-11-13 after the close: the next open and close are Monday's.
 /// assert_eq!(session.next_open_after(utc(13, 22, 0)), Ok(utc(16, 14, 30)));
 /// assert_eq!(session.next_close_after(utc(13, 22, 0)), Ok(utc(16, 21, 0)));
-/// // From Friday noon to Monday noon (New York time), the market trades for 7 hours.
+/// // From Friday noon to Monday noon (New York time), the market trades for 6 h 30 m:
+/// // 12:00–16:00 on Friday and 09:30–12:00 on Monday.
 /// assert_eq!(
 ///     session.trading_time_between(utc(13, 17, 0), utc(16, 17, 0)),
-///     Ok(SignedDuration::from_hours(7))
+///     Ok(SignedDuration::from_mins(390))
 /// );
 ///
 /// // Thanksgiving is a holiday and the day after it closes at 13:00.
@@ -831,7 +848,7 @@ impl SessionCalendar for DailySession {
         let open = instant(open_date, self.open)?;
         let close = instant(date, close_time)?;
         let session = Session::new(date, open, close)
-            .map_err(|source| CalendarError::InvalidSession { date, source })?;
+            .map_err(|source| CalendarError::invalid_session(date, source))?;
         Ok(Some(if self.dates.early_closes.contains(&date) {
             session.closing_early()
         } else {
@@ -2094,6 +2111,11 @@ mod tests {
         ));
         assert!(matches!(
             overlapping.trading_time_between(instant, instant + SignedDuration::from_hours(72)),
+            Err(CalendarError::Inconsistent { .. })
+        ));
+        // The scan after an instant sees the day before's session still open when today's opens.
+        assert!(matches!(
+            overlapping.next_open_after(instant),
             Err(CalendarError::Inconsistent { .. })
         ));
 

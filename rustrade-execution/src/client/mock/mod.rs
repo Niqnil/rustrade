@@ -608,7 +608,10 @@ impl MockExecutionConfig {
 ///   through a market holiday, and past an early close, that its [`SessionDates`] do not list.
 /// - **The open is not used yet**: a [`DailySession`] needs an open time, but the venue reads only
 ///   the close. A day order sent after the close works at once, so it can fill on after-hours
-///   data that the live venue would hold until the next open.
+///   data that the live venue would hold until the next open. The open is still checked: on
+///   every date it must come before the close, so a date where a clock change puts it at or
+///   after the close refuses a day order sent that day, and the day after, since the search for
+///   the next close reads the day before ([`CalendarError::InvalidSession`]).
 /// - **One close per instrument, fixed when the venue is built**: a venue whose instruments close
 ///   at different times (US equity options at 16:00 ET, index options at 16:15 ET) gives each
 ///   class its own with [`MockExecutionConfig::session_close_overrides`]. Refuse a day order
@@ -620,6 +623,7 @@ impl MockExecutionConfig {
 ///
 /// [`SessionDates`]: rustrade_instrument::calendar::SessionDates
 /// [`Session::contains`]: rustrade_instrument::calendar::Session::contains
+/// [`CalendarError::InvalidSession`]: rustrade_instrument::calendar::CalendarError::InvalidSession
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

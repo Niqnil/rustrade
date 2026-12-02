@@ -281,8 +281,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The next session close is found when a clock change moved it onto the next date**
   (`rustrade-instrument`). `next_close_after` searched from its instant's own local date, so in a
   zone that skipped a day it could pass over a close that the skip had pushed onto that date:
-  in `Pacific/Apia`, after 10:00 on Saturday 2011-12-31 it answered Monday's close, not the
-  skipped Friday's at 16:00 that Saturday. The search now starts a day earlier.
+  in `Pacific/Apia`, at any time on Saturday 2011-12-31 before 16:00 it answered Monday's close,
+  not the skipped Friday's at 16:00 that Saturday. The search now starts a day earlier.
 
 - **An American option's finite-difference price no longer jumps where the dividend yield
   crosses zero** (`rustrade-pricing`). `FiniteDifferenceModel` solved each step's early-exercise
