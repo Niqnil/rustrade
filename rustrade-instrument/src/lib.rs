@@ -37,7 +37,7 @@ use derive_more::Constructor;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// This crate's version, as set in its `Cargo.toml` (for example `"0.23.0"`).
+/// This crate's version, as set in its `Cargo.toml`.
 ///
 /// Record it beside anything you store that this crate computed, so you can tell when the library
 /// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
@@ -49,8 +49,8 @@ use std::fmt::{Display, Formatter};
 /// behaviour has changed since.
 ///
 /// ```
-/// let stored_with = rustrade_instrument::VERSION;
-/// assert!(!stored_with.is_empty());
+/// // A doctest builds with this crate's own Cargo.toml values, so both name the same version.
+/// assert_eq!(rustrade_instrument::VERSION, env!("CARGO_PKG_VERSION"));
 /// ```
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

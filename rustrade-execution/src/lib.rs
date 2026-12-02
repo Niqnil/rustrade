@@ -85,7 +85,7 @@ use serde::{Deserialize, Serialize};
 ))]
 use tokio::sync::mpsc;
 
-/// This crate's version, as set in its `Cargo.toml` (for example `"0.23.0"`).
+/// This crate's version, as set in its `Cargo.toml`.
 ///
 /// Record it beside anything you store that this crate computed, so you can tell when the library
 /// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
@@ -97,8 +97,8 @@ use tokio::sync::mpsc;
 /// behaviour has changed since.
 ///
 /// ```
-/// let stored_with = rustrade_execution::VERSION;
-/// assert!(!stored_with.is_empty());
+/// // A doctest builds with this crate's own Cargo.toml values, so both name the same version.
+/// assert_eq!(rustrade_execution::VERSION, env!("CARGO_PKG_VERSION"));
 /// ```
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
