@@ -1,6 +1,9 @@
 //! Errors from the US Treasury integration.
 
-/// Byte cap on a message carried in an error, so a long page cannot flood a log line.
+use crate::exchange::http::truncate_str;
+
+/// Byte cap on text carried in an error (a message, a column header), so a long page or cell
+/// cannot flood a log line.
 pub(crate) const MESSAGE_BYTES: usize = 512;
 
 /// A failed US Treasury request.
@@ -40,8 +43,7 @@ pub enum UsTreasuryError {
         column: String,
     },
 
-    /// A file, or Treasury's list of files, could not be read: a row with the wrong number of
-    /// cells, a date or yield that does not read, a date outside the file's years, or one date
+    /// A file could not be read: a row with the wrong number of cells, a date or yield that does not read, a date outside the file's years, or one date
     /// twice with different yields. Not transient.
     #[error("Treasury's {file} could not be read{}: {message}", line.map(|line| format!(" at line {line}")).unwrap_or_default())]
     Decode {
@@ -90,7 +92,8 @@ pub enum UsTreasuryError {
         message: String,
     },
 
-    /// The caller's arguments were rejected before any request was sent.
+    /// The caller's arguments were rejected before any request was sent, or the HTTP client
+    /// could not be built (its TLS backend failed to start). Not transient.
     #[error("invalid Treasury request: {message}")]
     InvalidInput {
         /// What was wrong with them.
@@ -115,17 +118,28 @@ impl UsTreasuryError {
         }
     }
 
-    pub(crate) fn manifest(message: impl Into<String>) -> Self {
+    /// A [`Self::ManifestChanged`], its message capped at [`MESSAGE_BYTES`].
+    pub(crate) fn manifest(message: impl AsRef<str>) -> Self {
         Self::ManifestChanged {
-            message: message.into(),
+            message: truncate_str(message.as_ref(), MESSAGE_BYTES),
         }
     }
 
-    pub(crate) fn decode(file: &str, line: Option<u64>, message: impl Into<String>) -> Self {
+    /// A [`Self::HeaderChanged`], its column capped at [`MESSAGE_BYTES`].
+    pub(crate) fn header_changed(file: &str, column: &str) -> Self {
+        Self::HeaderChanged {
+            file: file.to_owned(),
+            column: truncate_str(column, MESSAGE_BYTES),
+        }
+    }
+
+    /// A [`Self::Decode`], its message capped at [`MESSAGE_BYTES`]: it can quote a cell, and a
+    /// cell can be as long as the file.
+    pub(crate) fn decode(file: &str, line: Option<u64>, message: impl AsRef<str>) -> Self {
         Self::Decode {
             file: file.to_owned(),
             line,
-            message: message.into(),
+            message: truncate_str(message.as_ref(), MESSAGE_BYTES),
         }
     }
 
@@ -192,10 +206,30 @@ mod tests {
             error.to_string(),
             "Treasury's f.csv could not be read at line 7: bad yield"
         );
-        let error = UsTreasuryError::decode("manifest.json", None, "not JSON");
+        let error = UsTreasuryError::decode("f.csv", None, "not CSV");
         assert_eq!(
             error.to_string(),
-            "Treasury's manifest.json could not be read: not JSON"
+            "Treasury's f.csv could not be read: not CSV"
         );
+    }
+
+    #[test]
+    fn text_from_a_file_is_capped_in_an_error() {
+        let long = "9".repeat(MESSAGE_BYTES * 4);
+        let UsTreasuryError::Decode { message, .. } = UsTreasuryError::decode("f.csv", None, &long)
+        else {
+            unreachable!()
+        };
+        assert_eq!(message.len(), MESSAGE_BYTES);
+        let UsTreasuryError::ManifestChanged { message } = UsTreasuryError::manifest(&long) else {
+            unreachable!()
+        };
+        assert_eq!(message.len(), MESSAGE_BYTES);
+        let UsTreasuryError::HeaderChanged { column, .. } =
+            UsTreasuryError::header_changed("f.csv", &long)
+        else {
+            unreachable!()
+        };
+        assert_eq!(column.len(), MESSAGE_BYTES);
     }
 }

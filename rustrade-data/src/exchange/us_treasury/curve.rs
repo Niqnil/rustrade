@@ -29,7 +29,8 @@ pub struct ParYieldCurve {
     /// York (00:00 New York the next day), or [`observed_at`](Self::observed_at) if earlier. See
     /// ["Point in time"](super#point-in-time).
     pub known_at: Timestamp,
-    /// When the client read the file this curve came from.
+    /// When the client read the file this curve came from. Curves from different files of one
+    /// call differ by the time between those reads.
     pub observed_at: Timestamp,
 }
 
@@ -45,6 +46,9 @@ pub struct DuplicateTenor {
 impl ParYieldCurve {
     /// The curve for `date` with `yields` (tenor, percent), in any order, known at `known_at` and
     /// read at `observed_at`.
+    ///
+    /// The times are not checked against each other: a curve built here should have `known_at`
+    /// no later than `observed_at`, as the client's curves do, and that is the caller's to keep.
     ///
     /// # Errors
     /// [`DuplicateTenor`] if a tenor is given twice.

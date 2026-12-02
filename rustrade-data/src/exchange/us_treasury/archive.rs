@@ -27,6 +27,8 @@ pub(crate) struct Source<'a> {
 /// - **Order:** any; the result is sorted. A date given twice with the same yields is one curve;
 ///   with different yields it is refused.
 /// - Each curve is known at the end of its date in New York, or at `observed_at` if earlier.
+/// - **Every row is checked**, kept or not: a row outside `dates` or `years` that does not read
+///   refuses the file, so a change in the file's format is seen whatever range is asked for.
 ///
 /// # Errors
 /// - [`UsTreasuryError::HeaderChanged`] for a column that is neither the date nor a tenor, a
@@ -43,11 +45,12 @@ pub(crate) fn parse(
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .from_reader(body);
-    let headers = reader
-        .headers()
-        .map_err(|e| UsTreasuryError::decode(file, line_of(&e), format!("header: {e}")))?
-        .clone();
-    let columns = columns(file, &headers)?;
+    let columns = columns(
+        file,
+        reader
+            .headers()
+            .map_err(|e| UsTreasuryError::decode(file, line_of(&e), format!("header: {e}")))?,
+    )?;
     let mut curves: BTreeMap<Date, (u64, ParYieldCurve)> = BTreeMap::new();
     for record in reader.records() {
         let record =
@@ -105,10 +108,7 @@ enum Column {
 
 /// Each header's column: exactly one `Date`, every other a tenor, each tenor once.
 fn columns(file: &str, headers: &csv::StringRecord) -> Result<Vec<Column>, UsTreasuryError> {
-    let changed = |column: &str| UsTreasuryError::HeaderChanged {
-        file: file.to_owned(),
-        column: column.to_owned(),
-    };
+    let changed = |column: &str| UsTreasuryError::header_changed(file, column);
     let mut columns = Vec::with_capacity(headers.len());
     for header in headers {
         let column = if header.eq_ignore_ascii_case("date") {
@@ -308,6 +308,22 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_does_not_read_refuses_the_file_even_outside_the_range() {
+        let in_range = date(1991, 1, 1)..=date(1991, 12, 31);
+        for body in [
+            "Date,1 Mo\n1/2/90,N/A\n1/2/91,6.5\n",
+            "Date,1 Mo\n1/2/90,7.8,1\n1/2/91,6.5\n",
+            "Date,1 Mo\n13/2/90,7.8\n1/2/91,6.5\n",
+        ] {
+            let result = parse(NINETIES, body.as_bytes(), &in_range, &[1991], read_at());
+            assert!(
+                matches!(result, Err(UsTreasuryError::Decode { line: Some(2), .. })),
+                "{body:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_curve_is_known_at_the_end_of_its_new_york_day_or_when_read() {
         let body = "Date,1 Mo\n12/01/2026,4.30\n12/02/2026,4.31\n";
         let curves = read(Y2026, body).unwrap();
@@ -403,19 +419,16 @@ mod tests {
 
     #[test]
     fn yields_are_plain_decimal_numbers() {
-        for good in ["4.30", "8", "0.0", "-0.02", "12."] {
+        for good in ["4.30", "8", "0.0", "-0.02"] {
             let body = format!("Date,1 Mo\n12/01/2026,{good}\n");
-            let ok = read(Y2026, &body);
-            if good == "12." {
-                assert!(ok.is_err(), "{good}");
-            } else {
-                assert_eq!(
-                    ok.unwrap()[0].get(Tenor::MONTH_1),
-                    Some(Decimal::from_str(good).unwrap())
-                );
-            }
+            assert_eq!(
+                read(Y2026, &body).unwrap()[0].get(Tenor::MONTH_1),
+                Some(Decimal::from_str(good).unwrap())
+            );
         }
-        for bad in ["N/A", "4_30", "+4.3", "4.3e1", ".5", "4.3.1", "-", "4,3"] {
+        for bad in [
+            "N/A", "4_30", "+4.3", "4.3e1", ".5", "12.", "4.3.1", "-", "4,3",
+        ] {
             let body = format!("Date,1 Mo\n12/01/2026,\"{bad}\"\n");
             let error = read(Y2026, &body).unwrap_err();
             assert!(

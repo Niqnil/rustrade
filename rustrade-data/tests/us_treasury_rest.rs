@@ -360,3 +360,71 @@ async fn debug_names_the_server() {
     assert!(debug.starts_with("UsTreasuryClient"), "{debug}");
     assert!(debug.contains(&server.uri()), "{debug}");
 }
+
+/// One file serving years on both sides of a narrower one is read first, so its rows come
+/// before the narrower file's: the result is still oldest first.
+#[tokio::test]
+async fn rows_from_overlapping_files_come_back_oldest_first() {
+    let server = MockServer::start().await;
+    mount_manifest(
+        &server,
+        "2026-12-01",
+        &[
+            "par-yield-curve-rates-2020-2023.csv",
+            "par-yield-curve-rates-2021.csv",
+        ],
+    )
+    .await;
+    mount_archive(
+        &server,
+        "par-yield-curve-rates-2020-2023.csv",
+        "date,1 mo\n12/31/2020,0.08\n06/01/2021,9.99\n01/03/2022,0.05\n",
+        1,
+    )
+    .await;
+    mount_archive(
+        &server,
+        "par-yield-curve-rates-2021.csv",
+        "Date,1 Mo\n06/01/2021,0.01\n",
+        1,
+    )
+    .await;
+    let curves = client(&server)
+        .par_yield_curve(date(2020, 12, 31)..=date(2022, 1, 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        dates(&curves),
+        [date(2020, 12, 31), date(2021, 6, 1), date(2022, 1, 3)]
+    );
+    // 2021 comes from the narrower file only.
+    assert_eq!(curves[1].get(Tenor::MONTH_1), Some(dec!(0.01)));
+}
+
+#[tokio::test]
+async fn a_file_over_32_mib_is_too_large_and_not_transient() {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let server = MockServer::start().await;
+    mount_manifest(&server, "2026-12-01", LISTED).await;
+    Mock::given(method("GET"))
+        .and(path(archive_path("par-yield-curve-rates-2026.csv")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b'9'; LIMIT + 1], "text/csv"))
+        .mount(&server)
+        .await;
+    let error = client(&server)
+        .par_yield_curve(date(2026, 12, 1)..=date(2026, 12, 1))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        UsTreasuryError::TooLarge {
+            url: format!(
+                "{}{}",
+                server.uri(),
+                archive_path("par-yield-curve-rates-2026.csv")
+            ),
+            limit: LIMIT,
+        }
+    );
+    assert!(!error.is_transient());
+}

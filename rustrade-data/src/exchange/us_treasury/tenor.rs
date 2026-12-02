@@ -2,7 +2,7 @@
 
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{borrow::Cow, fmt, num::NonZeroU32, str::FromStr};
+use std::{fmt, num::NonZeroU32, str::FromStr};
 
 /// The maturity a par yield is read at, as Treasury labels its columns: `"1 Mo"`, `"1.5 Month"`,
 /// `"30 Yr"`.
@@ -143,10 +143,13 @@ impl FromStr for Tenor {
             .find(|c: char| c.is_alphabetic())
             .ok_or_else(|| error("it names no unit"))?;
         let (amount, unit) = (text[..unit_start].trim(), text[unit_start..].trim());
-        let per_unit = match unit.to_ascii_lowercase().as_str() {
-            "mo" | "month" | "months" => PER_MONTH,
-            "yr" | "year" | "years" => PER_YEAR,
-            _ => return Err(error("its unit is neither months nor years")),
+        let is = |names: &[&str]| names.iter().any(|name| unit.eq_ignore_ascii_case(name));
+        let per_unit = if is(&["mo", "month", "months"]) {
+            PER_MONTH
+        } else if is(&["yr", "year", "years"]) {
+            PER_YEAR
+        } else {
+            return Err(error("its unit is neither months nor years"));
         };
         // `Decimal::from_str` takes more than a plain number (`_` separators, a sign, an
         // exponent), so the text is checked to be digits with at most one inner point first.
@@ -180,7 +183,7 @@ impl Serialize for Tenor {
 
 impl<'de> Deserialize<'de> for Tenor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let label = Cow::<'de, str>::deserialize(deserializer)?;
+        let label = String::deserialize(deserializer)?;
         label.parse().map_err(de::Error::custom)
     }
 }

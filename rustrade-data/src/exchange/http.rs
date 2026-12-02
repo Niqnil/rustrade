@@ -142,13 +142,14 @@ pub(crate) async fn read_body_limited(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>, LimitedBodyError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > limit as u64) {
         return Err(LimitedBodyError::TooLarge);
     }
-    let mut body = Vec::new();
+    // A declared length is at most `limit` here, so it sizes the buffer without trusting the
+    // server beyond the limit; an answer shorter than declared fails in transport.
+    let capacity = declared.and_then(|length| usize::try_from(length).ok());
+    let mut body = Vec::with_capacity(capacity.unwrap_or_default());
     while let Some(chunk) = response
         .chunk()
         .await

@@ -3,7 +3,7 @@
 //! `#[ignore]`d: they reach home.treasury.gov. No key is needed. Run with
 //! `cargo test -p rustrade-data --features us-treasury --test us_treasury_live -- --ignored`.
 //!
-//! Five requests in all. The checks assert the shapes this client relies on, which the mocked
+//! Eight requests in all (a manifest and the files for each of three ranges). The checks assert the shapes this client relies on, which the mocked
 //! tests cannot: that Treasury serves the manifest and files to this client, and that their
 //! formats still read.
 

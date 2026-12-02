@@ -54,7 +54,8 @@ pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 /// `complete` is used, with a warning.
 ///
 /// # Errors
-/// [`UsTreasuryError::ManifestChanged`] if it does not decode, or names no effective date.
+/// [`UsTreasuryError::ManifestChanged`] if it does not decode, names no effective date, or lists
+/// no par yield curve archive.
 pub(crate) fn parse(body: &[u8]) -> Result<Manifest, UsTreasuryError> {
     #[derive(Deserialize)]
     struct Raw {
@@ -78,11 +79,16 @@ pub(crate) fn parse(body: &[u8]) -> Result<Manifest, UsTreasuryError> {
     if raw.complete == Some(false) {
         warn!(%effective_date, "Treasury's list of published files says it is not complete");
     }
-    let archives = raw
+    let archives: Vec<_> = raw
         .artifacts
         .into_iter()
         .filter_map(|artifact| archive(artifact.path))
         .collect();
+    if archives.is_empty() {
+        return Err(UsTreasuryError::manifest(format!(
+            "{MANIFEST_FILE} lists no par yield curve archive"
+        )));
+    }
     Ok(Manifest {
         effective_date,
         archives,
@@ -126,7 +132,11 @@ fn year(text: &str) -> Option<i16> {
     }
 }
 
-/// The archives that serve `dates`, each with the years it is kept for, in ascending year order.
+/// The archives that serve `dates`, each with the years it is kept for.
+///
+/// Archives come in the order of the first year each serves, and each one's years ascend. One
+/// archive can serve years on both sides of a narrower one, so the archives' rows taken in this
+/// order are not in date order: the caller sorts them.
 ///
 /// Each year from 1990 (when the series starts) to the manifest's effective date is served by the
 /// narrowest archive holding it, so a file spanning decades is never fetched for a year a shorter
@@ -264,6 +274,7 @@ mod tests {
             manifest_json(
                 "2026-12-01",
                 &[
+                    "par-yield-curve-rates-2025.csv",
                     "/elsewhere/par-yield-curve-rates-2026.csv",
                     "par-yield-curve-rates-26.csv",
                     "par-yield-curve-rates-2026-2025.csv",
@@ -282,7 +293,8 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        assert_eq!(manifest.archives, []);
+        let taken: Vec<_> = manifest.archives.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(taken, ["par-yield-curve-rates-2025.csv"]);
     }
 
     #[test]
@@ -291,6 +303,9 @@ mod tests {
             "<!doctype html><html>",
             "{}",
             r#"{"effective_date":"12/01/2026","artifacts":[]}"#,
+            // Decodes, but lists no par yield curve archive.
+            r#"{"effective_date":"2026-12-01","artifacts":[]}"#,
+            r#"{"effective_date":"2026-12-01","artifacts":[{"path":"/api/rates/x.json"}]}"#,
         ] {
             assert!(
                 matches!(
@@ -301,8 +316,16 @@ mod tests {
             );
         }
         // Not complete: used anyway.
-        let body = r#"{"complete":false,"effective_date":"2026-12-01","artifacts":[]}"#;
-        assert_eq!(parse(body.as_bytes()).unwrap().archives, []);
+        let mut body: serde_json::Value = serde_json::from_str(&manifest_json(
+            "2026-12-01",
+            &["par-yield-curve-rates-2026.csv"],
+        ))
+        .unwrap();
+        body["complete"] = false.into();
+        assert_eq!(
+            parse(body.to_string().as_bytes()).unwrap().archives.len(),
+            1
+        );
     }
 
     #[test]
@@ -381,5 +404,31 @@ mod tests {
         let covers = plan_cover(&manifest, &(date(2026, 1, 1)..=date(2026, 2, 1))).unwrap();
         assert_eq!(covers.len(), 1);
         assert!(covers[0].archive.path.starts_with("/a/"));
+    }
+
+    #[test]
+    fn a_wide_archive_can_serve_years_on_both_sides_of_a_narrower_one() {
+        let manifest = parse(
+            manifest_json(
+                "2026-12-01",
+                &[
+                    "par-yield-curve-rates-2020-2023.csv",
+                    "par-yield-curve-rates-2021.csv",
+                ],
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let covers = plan_cover(&manifest, &(date(2020, 1, 1)..=date(2022, 12, 31))).unwrap();
+        assert_eq!(
+            names(&covers),
+            [
+                (
+                    "par-yield-curve-rates-2020-2023.csv".to_owned(),
+                    vec![2020, 2022]
+                ),
+                ("par-yield-curve-rates-2021.csv".to_owned(), vec![2021]),
+            ]
+        );
     }
 }

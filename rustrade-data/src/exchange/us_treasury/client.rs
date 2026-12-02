@@ -154,7 +154,8 @@ impl UsTreasuryClient {
                 observed_at,
             )?);
         }
-        // Each year comes from one file, in ascending order, so this only guards that order.
+        // Each year comes from one file, but one file can serve years on both sides of a narrower
+        // one (see `plan_cover`), so the files' rows taken in turn are not in date order.
         curves.sort_by_key(|curve| curve.date);
         Ok(curves)
     }
