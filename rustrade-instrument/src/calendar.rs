@@ -2120,6 +2120,40 @@ mod tests {
     }
 
     #[test]
+    fn sessions_that_touch_tile_time_without_overlapping() {
+        // Each date's session runs from its midnight to the next, closing as the next opens.
+        let around_the_clock = Broken {
+            answer: |date| {
+                let open = TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).unwrap();
+                Some(Session::new(date, open, open + SignedDuration::from_hours(24)).unwrap())
+            },
+        };
+        let start = utc(2026, 11, 24, 6, 0, 0);
+        let end = start + SignedDuration::from_hours(72);
+        assert_eq!(around_the_clock.sessions_between(start, end).unwrap().len(), 4);
+        assert_eq!(
+            around_the_clock.trading_time_between(start, end),
+            Ok(SignedDuration::from_hours(72))
+        );
+    }
+
+    #[test]
+    fn equal_daily_sessions_hash_alike_and_different_ones_apart() {
+        use std::hash::DefaultHasher;
+        let hash = |session: &DailySession| {
+            let mut hasher = DefaultHasher::new();
+            session.hash(&mut hasher);
+            hasher.finish()
+        };
+        let alias = DailySession::new(at(9, 30), at(16, 0), zone::get("US/Eastern").unwrap())
+            .unwrap();
+        assert_eq!(alias, new_york_close());
+        assert_eq!(hash(&alias), hash(&new_york_close()));
+        assert_ne!(hash(&new_york_close()), hash(&thanksgiving_close()));
+        assert_ne!(hash(&new_york_close()), hash(&evening_session()));
+    }
+
+    #[test]
     fn the_ends_of_time_are_errors_or_answers_never_panics() {
         for zone in [
             gmt_minus_14(),
