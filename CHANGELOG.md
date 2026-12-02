@@ -255,6 +255,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An American option's finite-difference price no longer jumps where the dividend yield
+  crosses zero** (`rustrade-pricing`). `FiniteDifferenceModel` solved each step's early-exercise
+  problem exactly only when the yield was non-negative, and floored the values after the step
+  otherwise, which converges more slowly. A put's price therefore differed between a yield of
+  `-1e-12` and `0` (by about 1.5e-4 on a 30-day at-the-money put with the default grid), and a
+  solver for an implied yield, such as a borrow fee, found no root in that gap. Every step is now
+  solved exactly: by the in-solve floor where the early-exercise region is one interval, and,
+  where it can split in two (a put with `q < r < 0`, a call with `r < q < 0`), by policy iteration
+  from that result. All cases give the same discrete solution, so price, delta and rho have no
+  seam where the case changes, including across a zero rate. Prices at a negative yield change
+  slightly, to the more accurate value. Policy iteration solves the discrete problem exactly
+  whenever the step's matrix is an M-matrix, which holds at the volatility the grid is built for
+  for any time step `dt` with `dt·|r| < 2`, far coarser than the default grid. The model's rustdoc
+  now states how a long time step against a large negative rate limits accuracy in every case.
 - **A Databento candle range ending after 2262 or starting before 1677 no longer panics**
   (`rustrade-data`, `databento` feature). `DatabentoHistorical::fetch_candles` and
   `fetch_candles_stream` handed `DatabentoOhlcvParams::time_range` to the Databento client's own
