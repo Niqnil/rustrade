@@ -3107,7 +3107,7 @@ mod tests {
     #[test]
     fn a_session_calendar_in_the_options_lets_the_venue_take_a_day_limit() {
         use jiff::civil;
-        use rustrade_instrument::{calendar::DailyClose, zone};
+        use rustrade_instrument::{calendar::DailySession, zone};
 
         let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
         let day_limit = || OrderRequestOpen {
@@ -3143,7 +3143,12 @@ mod tests {
             "no calendar, no day limit"
         );
 
-        let close = DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york().clone());
+        let close = DailySession::new(
+            civil::time(9, 30, 0, 0),
+            civil::time(16, 0, 0, 0),
+            zone::new_york().clone(),
+        )
+        .unwrap();
         let options = SimVenueOptions::default().with_session_calendar(Arc::new(close));
         let mut venue =
             builder::market_driven_venue(&config(0), options, &instruments, None).unwrap();
@@ -3172,7 +3177,7 @@ mod tests {
             position::PositionReport,
         };
         use rustrade_instrument::{
-            calendar::DailyClose, instrument::name::InstrumentNameExchange, zone,
+            calendar::DailySession, instrument::name::InstrumentNameExchange, zone,
         };
 
         let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
@@ -3180,10 +3185,14 @@ mod tests {
         let accepted: Timestamp = "2026-11-09T15:00:00Z".parse().unwrap();
         let mut config = config(0);
         // 16:00 New York would place it at Monday 21:00 UTC.
-        config.session_close = Some(SessionCalendarConfig::Daily(DailyClose::new(
-            civil::time(16, 0, 0, 0),
-            zone::new_york().clone(),
-        )));
+        config.session_close = Some(SessionCalendarConfig::Daily(
+            DailySession::new(
+                civil::time(9, 30, 0, 0),
+                civil::time(16, 0, 0, 0),
+                zone::new_york().clone(),
+            )
+            .unwrap(),
+        ));
         config.initial_state.instruments = vec![InstrumentAccountSnapshot {
             instrument: InstrumentNameExchange::new("btc_usdt"),
             orders: vec![OrderReport::state_only(Order {
@@ -3222,7 +3231,12 @@ mod tests {
         );
 
         // 12:00 UTC places it at Tuesday noon, the first close after 15:00 Monday.
-        let noon = DailyClose::new(civil::time(12, 0, 0, 0), TimeZone::UTC);
+        let noon = DailySession::new(
+            civil::time(0, 0, 0, 0),
+            civil::time(12, 0, 0, 0),
+            TimeZone::UTC,
+        )
+        .unwrap();
         let options = SimVenueOptions::default().with_session_calendar(Arc::new(noon));
         let venue = builder::market_driven_venue(&config, options, &instruments, None).unwrap();
 

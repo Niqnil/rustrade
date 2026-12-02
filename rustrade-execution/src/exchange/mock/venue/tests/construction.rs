@@ -360,9 +360,11 @@ fn a_session_close_override_no_instrument_matches_is_logged() {
 /// 16:00 New York, every weekday.
 fn new_york_close() -> crate::client::mock::SessionCalendarConfig {
     crate::client::mock::SessionCalendarConfig::Daily(
-        rustrade_instrument::calendar::DailyClose::new(
+        rustrade_instrument::calendar::DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
             Time::new(16, 0, 0, 0).unwrap(),
             rustrade_instrument::zone::new_york().clone(),
-        ),
+        )
+        .unwrap(),
     )
 }

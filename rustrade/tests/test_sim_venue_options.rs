@@ -80,7 +80,7 @@ use rustrade_execution::{
 use rustrade_instrument::{
     Side, Underlying,
     asset::{AssetIndex, ExchangeAsset, name::AssetNameExchange, name::AssetNameInternal},
-    calendar::DailyClose,
+    calendar::DailySession,
     corporate_action::{CorporateActionKind, SplitRatio},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
@@ -591,7 +591,12 @@ async fn a_backtest_call_the_account_cannot_exercise_is_sold_before_expiry() {
 /// New York (EDT) itself, so it is sold at 19:30Z as above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backtest_sell_out_before_the_close_takes_its_calendar_from_the_venue_options() {
-    let close = DailyClose::new(civil::time(16, 0, 0, 0), zone::new_york().clone());
+    let close = DailySession::new(
+        civil::time(9, 30, 0, 0),
+        civil::time(16, 0, 0, 0),
+        zone::new_york().clone(),
+    )
+    .unwrap();
     let result = run_venue(
         OptionKind::Call,
         OptionSettlement::Physical,

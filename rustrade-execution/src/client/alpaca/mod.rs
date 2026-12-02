@@ -6864,18 +6864,19 @@ impl AlpacaClient {
     /// use rustrade_instrument::{
     ///     Underlying,
     ///     asset::name::AssetNameExchange,
-    ///     calendar::DailyClose,
+    ///     calendar::DailySession,
     ///     instrument::kind::InstrumentKindDiscriminant,
     ///     zone,
     /// };
     ///
     /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
     /// let client = AlpacaClient::new(AlpacaConfig::from_env()?);
-    /// // Give it the market's holidays and early closes with `DailyClose::with_dates`.
-    /// let late_close = SessionCalendarConfig::Daily(DailyClose::new(
+    /// // Give it the market's holidays and early closes with `DailySession::with_dates`.
+    /// let late_close = SessionCalendarConfig::Daily(DailySession::new(
+    ///     time(9, 30, 0, 0),
     ///     time(16, 15, 0, 0),
     ///     zone::new_york().clone(),
-    /// ));
+    /// )?);
     /// // The underlyings your option instruments use, spelled as they spell them.
     /// let traded = [AssetNameExchange::new("SPY"), AssetNameExchange::new("AAPL")];
     ///
