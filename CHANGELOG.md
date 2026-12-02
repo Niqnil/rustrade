@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`exchange::us_treasury`: Treasury's daily par yield curve** (`rustrade-data`, new feature
+  `us-treasury`). `UsTreasuryClient::par_yield_curve(dates)` returns a `ParYieldCurve` for every
+  business day Treasury published in the range, from 1990, oldest first: each tenor's yield in
+  percent as published (bond-equivalent, constant maturity Treasury rates), with a tenor Treasury
+  gave no yield for that day absent, never zero. The client reads Treasury's list of published
+  files and fetches only the archive files the range needs, so callers never name a file. A
+  `Tenor` is a length parsed from each column's header ("1 Mo", "1.5 Month", "30 Yr"), so a
+  maturity Treasury adds later reads without a code change, and two labels for one length are one
+  tenor; a column that is not a maturity refuses the file (`UsTreasuryError::HeaderChanged`).
+  Each curve carries `known_at`, the end of its date in New York or its fetch time if earlier.
+  No account or key; the rates are a work of the US federal government. The client sends a
+  `rustrade-data/<version>` User-Agent (Treasury answers a request without one with a 404 page),
+  spaces requests one a second by default, does not follow redirects, and does not retry.
+
 - **`RequestAllowance`: a request allowance shared across clients and programs, and
   `AlphaVantageClient::with_allowance`** (`rustrade-data`; the client behind the `alpha-vantage`
   feature). `exchange::allowance::RequestAllowance::open(path, limit, window)` allows at most
