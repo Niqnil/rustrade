@@ -16,7 +16,8 @@ use std::{
 ///
 /// It keeps every record and answers from those already public at the instant asked about, so a
 /// backtest asks it what a live system would have known at its clock, and a live system asks it
-/// about now.
+/// about now. For a dividend from a fund's schedule declaration, that holds for its ex-date but
+/// not its amount; see ["Point in time"](crate::dividends#point-in-time).
 ///
 /// The store is plain data, [`Send`] and [`Sync`]: a caller sharing one between threads adds its
 /// own lock.
