@@ -461,6 +461,13 @@ mod tests {
                 message.ends_with("not a plain number") || message.ends_with("month/day/year"),
                 "{message}"
             );
+            // The cell's first bytes are quoted, and nothing past the cut.
+            let quoted = format!("\"{}\"", "x".repeat(QUOTED_CELL_BYTES));
+            assert!(message.contains(&quoted), "{message}");
+            assert!(
+                !message.contains(&"x".repeat(QUOTED_CELL_BYTES + 1)),
+                "{message}"
+            );
         }
     }
 
