@@ -145,11 +145,17 @@ pub enum SessionError {
 ///   session, except past the dates the calendar knows, where it answers an error.
 ///
 /// A calendar that knows only a range of dates answers [`CalendarError::OutOfRange`] outside it.
-/// The provided methods also read the date either side of the dates an answer can lie on, in case
-/// a clock change moved a session across local midnight; an `OutOfRange` from one of those dates
-/// counts as no session there, so every answer that lies within the known dates is found. A
-/// session dated outside them is not seen, even one a clock change moved inside. Any other error
-/// from those dates is answered.
+/// - **The day before.** The provided methods also read the date before the first one an answer
+///   can lie on, in case a clock change moved that date's session past local midnight. An
+///   `OutOfRange` there counts as no session, so the first known date answers; a session dated
+///   before the known dates is not seen, even one a clock change moved inside them.
+/// - **The day after.** A session can open the evening before its date, so the date after an
+///   instant, or after a range's end, is one an answer can lie on. It is read only while the last
+///   session seen closes at or before that instant or end, and an `OutOfRange` there is answered.
+///   On the last known date, an instant before that date's close answers, and one after it does
+///   not.
+///
+/// Any other error from these dates is answered.
 ///
 /// The provided methods answer [`CalendarError::Inconsistent`] where they see the first two
 /// broken. [`next_open_after`](Self::next_open_after) and
@@ -158,10 +164,11 @@ pub enum SessionError {
 /// close to the next, and may treat an answer not after the instant given as a broken calendar.
 ///
 /// # Cost
-/// Each provided method reads [`session_on`](Self::session_on) once per date it looks at: three
-/// dates for [`session_at`](Self::session_at); for the scans after an instant, the dates from the
-/// day before the instant's to the first session after the instant; and for a range, every date in it and one
-/// either side, however long the range.
+/// Each provided method reads [`session_on`](Self::session_on) once per date it looks at: two
+/// dates for [`session_at`](Self::session_at), or one when the instant is in its own date's
+/// session; for the scans after an instant, the dates from the day before the instant's to the
+/// first session that opens (or, for [`next_close_after`](Self::next_close_after), closes) after
+/// it; and for a range, every date in it and up to one either side, however long the range.
 pub trait SessionCalendar: Debug + Send + Sync {
     /// The time zone the calendar dates its sessions in.
     fn zone(&self) -> &TimeZone;
@@ -178,8 +185,8 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// The most consecutive dates with no session: how far the scans after an instant look
     /// before answering [`CalendarError::NoSessionWithin`].
     ///
-    /// The default, 400, is far longer than any major exchange's closure. A calendar that knows its own
-    /// bound may answer it.
+    /// The default, 400, is far longer than any major exchange's closure. A calendar that knows
+    /// its own bound may answer it.
     fn max_closure_days(&self) -> u32 {
         400
     }
@@ -191,21 +198,28 @@ pub trait SessionCalendar: Debug + Send + Sync {
     fn session_at(&self, instant: Timestamp) -> Result<Option<Session>, CalendarError> {
         let date = local_date(self.zone(), instant);
         // A session dated `label` lies within the local dates `label - 1 ..= label + 1`, so one
-        // containing `instant` is dated within a day of `instant`'s own date.
-        if let Some(session) = checked_session_on(self, date)?
+        // containing `instant` is dated within a day of `instant`'s own date. Sessions do not
+        // overlap, so the day before's can contain it only if it is before today's open, and the
+        // day after's only if it is at or after today's close.
+        let today = checked_session_on(self, date)?;
+        let (before, after) = match today {
+            Some(session) if session.contains(instant) => return Ok(Some(session)),
+            Some(session) => (instant < session.open, instant >= session.close),
+            None => (true, true),
+        };
+        if before
+            && let Ok(label) = date.yesterday()
+            && let Some(session) = probed_session_on(self, label)?
             && session.contains(instant)
         {
             return Ok(Some(session));
         }
-        for label in [date.yesterday().ok(), date.tomorrow().ok()]
-            .into_iter()
-            .flatten()
+        if after
+            && let Ok(label) = date.tomorrow()
+            && let Some(session) = checked_session_on(self, label)?
+            && session.contains(instant)
         {
-            if let Some(session) = probed_session_on(self, label)?
-                && session.contains(instant)
-            {
-                return Ok(Some(session));
-            }
+            return Ok(Some(session));
         }
         Ok(None)
     }
@@ -389,7 +403,9 @@ fn for_each_session_between<C: SessionCalendar + ?Sized>(
     if start >= end {
         return Ok(());
     }
-    // A session overlapping the range is dated within a day of the range's local dates.
+    // A session overlapping the range is dated within a day of the range's local dates. The end's
+    // own date is read even when `end` is its midnight: that date's session may open the evening
+    // before.
     let zone = calendar.zone();
     let start_date = local_date(zone, start);
     let end_date = local_date(zone, end);
@@ -398,7 +414,12 @@ fn for_each_session_between<C: SessionCalendar + ?Sized>(
     let mut previous: Option<Session> = None;
     let mut label = first;
     loop {
-        let session = if label < start_date || label > end_date {
+        // Past the end's date, a session opens after the last one seen closes, so it overlaps
+        // the range only if that close is before `end`.
+        if label > end_date && previous.is_some_and(|previous| previous.close >= end) {
+            return Ok(());
+        }
+        let session = if label < start_date {
             probed_session_on(calendar, label)?
         } else {
             checked_session_on(calendar, label)?
@@ -2196,6 +2217,75 @@ mod tests {
         assert_eq!(
             calendar.trading_time_between(utc(2026, 11, 15, 15, 0, 0), friday_close),
             Err(CalendarError::out_of_range(date(2026, 11, 15)))
+        );
+        // From the last known close on, Saturday's session might open that evening.
+        assert_eq!(
+            calendar.session_at(friday_close),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+        assert_eq!(
+            calendar.trading_time_between(monday_open, friday_close + minutes(60)),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+        // Saturday 00:00 EST: a range ending at a date's midnight still reads that date.
+        assert_eq!(
+            calendar.sessions_between(monday_open, utc(2026, 11, 21, 5, 0, 0)),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+    }
+
+    /// Sessions opening the evening before their date: past the last known date's close, the
+    /// market may be open in a session dated past the known dates, so that is refused.
+    #[test]
+    fn a_bounded_calendar_of_evening_sessions_refuses_past_its_last_close() {
+        // Monday 2026-11-16 to Wednesday 2026-11-18, 18:00 to 17:00 New York (23:00 to 22:00
+        // UTC).
+        let calendar = Bounded {
+            rule: evening_session(),
+            first: date(2026, 11, 16),
+            last: date(2026, 11, 18),
+        };
+        let wednesday_noon = utc(2026, 11, 18, 17, 0, 0);
+        let wednesday_close = utc(2026, 11, 18, 22, 0, 0);
+        assert_eq!(
+            calendar
+                .session_at(wednesday_noon)
+                .unwrap()
+                .unwrap()
+                .close(),
+            wednesday_close
+        );
+        assert_eq!(
+            calendar.trading_time_between(wednesday_noon, wednesday_close),
+            Ok(SignedDuration::from_hours(5))
+        );
+        // Wednesday 19:00 EST, when Thursday's session would be open.
+        let wednesday_evening = utc(2026, 11, 19, 0, 0, 0);
+        assert_eq!(
+            calendar.session_at(wednesday_evening),
+            Err(CalendarError::out_of_range(date(2026, 11, 19)))
+        );
+        assert_eq!(
+            calendar.trading_time_between(wednesday_noon, wednesday_evening),
+            Err(CalendarError::out_of_range(date(2026, 11, 19)))
+        );
+
+        // On the first known date, Monday's session opened on Sunday, a date not known; from
+        // Monday 00:00 EST to its close is 17 hours.
+        let monday_midnight = utc(2026, 11, 16, 5, 0, 0);
+        let monday_close = utc(2026, 11, 16, 22, 0, 0);
+        assert_eq!(
+            calendar
+                .session_at(monday_midnight)
+                .unwrap()
+                .unwrap()
+                .close(),
+            monday_close
+        );
+        assert_eq!(calendar.next_close_after(monday_midnight), Ok(monday_close));
+        assert_eq!(
+            calendar.trading_time_between(monday_midnight, monday_close),
+            Ok(SignedDuration::from_hours(17))
         );
     }
 

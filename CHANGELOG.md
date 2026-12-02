@@ -115,10 +115,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change put a session's open at or after its close) and `Inconsistent` (a calendar answered a
   session for another date, or two sessions overlap), with an `invalid_session(date, source)`
   constructor. A calendar implementing the old three methods now implements `session_on` and
-  `zone`. A calendar that knows only a range of dates answers `OutOfRange` past it; the scans
-  also read the date either side of an answer's in case a clock change moved a session across
-  midnight, and an `OutOfRange` there counts as no session, so the first and last known dates
-  answer. The simulated venue still reads only the
+  `zone`. A calendar that knows only a range of dates answers `OutOfRange` past it. The scans
+  also read the day before an answer's earliest date, in case a clock change moved that day's
+  session past midnight, and an `OutOfRange` there counts as no session, so the first known date
+  answers. They read the day after only while the last session seen has closed, since a session
+  can open the evening before its date, and an `OutOfRange` there is answered: on the last known
+  date, an instant before its close answers and one after it does not. The simulated venue still reads only the
   close: a `SessionCalendarConfig::Daily` needs an open, which a day order does not use yet.
 
 - **`Dividend::known_at` documents a fund's schedule declaration** (`rustrade-data`). Some funds

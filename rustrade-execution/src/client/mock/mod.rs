@@ -610,8 +610,9 @@ impl MockExecutionConfig {
 ///   the close. A day order sent after the close works at once, so it can fill on after-hours
 ///   data that the live venue would hold until the next open. The open is still checked: on
 ///   every date it must come before the close, so a date where a clock change puts it at or
-///   after the close refuses a day order sent that day, and the day after, since the search for
-///   the next close reads the day before ([`CalendarError::InvalidSession`]).
+///   after the close refuses each day order whose search for the next close reads that date
+///   ([`CalendarError::InvalidSession`]): one sent that day, the day after (the search starts the
+///   day before), or the day before after its close.
 /// - **One close per instrument, fixed when the venue is built**: a venue whose instruments close
 ///   at different times (US equity options at 16:00 ET, index options at 16:15 ET) gives each
 ///   class its own with [`MockExecutionConfig::session_close_overrides`]. Refuse a day order
