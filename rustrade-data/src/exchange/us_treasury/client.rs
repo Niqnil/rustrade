@@ -6,7 +6,11 @@ use super::{
     manifest,
 };
 use crate::exchange::{
-    http::{FileError, client_builder, get_file, http_base_url, interval, truncate_str},
+    http::{
+        client_builder,
+        file::{FileError, get_file},
+        http_base_url, interval, truncate_str,
+    },
     pacer::Pacer,
 };
 use jiff::{Timestamp, civil::Date};
@@ -17,7 +21,7 @@ use std::{num::NonZeroU32, ops::RangeInclusive, sync::Arc, time::Duration};
 pub const DEFAULT_BASE_URL: &str = "https://home.treasury.gov";
 
 /// The User-Agent the client sends. Treasury answers a request without one with a 404 page.
-pub const USER_AGENT: &str = crate::exchange::http::USER_AGENT;
+pub const USER_AGENT: &str = crate::exchange::http::file::USER_AGENT;
 
 /// Where Treasury lists its published rate files.
 const MANIFEST_PATH: &str = "/api/rates/manifest.json";

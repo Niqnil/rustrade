@@ -121,11 +121,12 @@ pub(crate) mod offset_date_time;
 /// exchange [`Connector`] to build [`WsMessage`] subscription payloads.
 pub mod subscription;
 
-/// Internal HTTP helpers shared by the REST-based exchange integrations (Massive, IBKR Flex,
-/// Binance).
+/// Internal HTTP helpers shared by the REST-based exchange integrations: error-path body reads
+/// (Massive, IBKR Flex, Binance and others), the request-paced clients' timeouts and builder, and
+/// the file fetch of the file-reading clients (US Treasury, Cboe).
 ///
-/// Not feature-gated: the Binance surface is always compiled and uses every helper here, so all
-/// three REST clients bound their error-path body reads identically.
+/// Not feature-gated as a whole: the Binance surface is always compiled and uses the error-path
+/// helpers, so every REST client bounds those reads identically. The rest is gated on its users.
 pub(crate) mod http;
 
 /// Default [`Duration`] the [`Connector::SubValidator`] will wait to receive all success responses to actioned

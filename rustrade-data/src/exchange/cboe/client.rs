@@ -7,8 +7,9 @@ use super::{
 };
 use crate::exchange::{
     http::{
-        FileError, USER_AGENT, client_builder, get_file, http_base_url, interval, is_html,
-        truncate_str,
+        client_builder,
+        file::{FileError, USER_AGENT, get_file, is_html},
+        http_base_url, interval, truncate_str,
     },
     pacer::Pacer,
 };
