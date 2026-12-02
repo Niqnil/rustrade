@@ -60,15 +60,19 @@ massive = ["dep:urlencoding", "serde_json/raw_value"]
 thetadata = ["serde_json/raw_value", "reqwest/stream"]
 # SEC EDGAR: past earnings releases from 8-K filings. No account or key; SEC requires a declared
 # User-Agent.
-sec-edgar = []
+sec-edgar = ["_paced-rest"]
 # Alpha Vantage: earnings calendar and earnings history (free key; non-commercial terms).
 # `csv` reads the calendar, which Alpha Vantage serves only as CSV (already in the workspace tree
 # via `databento`'s `dbn`).
-alpha-vantage = ["dep:csv"]
+alpha-vantage = ["dep:csv", "_paced-rest"]
 # US Treasury: the daily par yield curve (constant maturity Treasury rates) from
 # home.treasury.gov. No account or key; a work of the US federal government, so not under
 # copyright. `csv` reads Treasury's archive files.
-us-treasury = ["dep:csv"]
+us-treasury = ["dep:csv", "_paced-rest"]
+# Internal, not for users: the request-paced REST helpers (shared timeouts, client builder,
+# request pacing, base URL check) that the features above share. Each REST feature enables it, so
+# the code gates on this one name; enabling it alone adds no integration.
+_paced-rest = []
 
 [dev-dependencies]
 rustrade-instrument = { workspace = true, features = ["test-utils"] }

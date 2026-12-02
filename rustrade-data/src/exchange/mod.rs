@@ -96,11 +96,7 @@ pub(crate) mod new_york;
 pub mod allowance;
 
 /// Even request spacing, shared by the REST providers whose limits are a request rate.
-#[cfg(any(
-    feature = "sec-edgar",
-    feature = "alpha-vantage",
-    feature = "us-treasury"
-))]
+#[cfg(feature = "_paced-rest")]
 pub(crate) mod pacer;
 
 /// OSI option contract symbols, shared by the providers that spell contracts that way.
