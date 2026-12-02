@@ -17,7 +17,11 @@ pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> String {
 
 /// A configured base URL, checked to be `http` or `https`, without a trailing `/`. The error is a
 /// message for the caller's own error type.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(any(
+    feature = "sec-edgar",
+    feature = "alpha-vantage",
+    feature = "us-treasury"
+))]
 pub(crate) fn http_base_url(text: &str) -> Result<String, String> {
     let parsed = url::Url::parse(text).map_err(|e| format!("base URL {text:?}: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -26,18 +30,31 @@ pub(crate) fn http_base_url(text: &str) -> Result<String, String> {
     Ok(text.trim_end_matches('/').to_owned())
 }
 
-/// How long the request-paced REST clients (SEC EDGAR, Alpha Vantage) wait to connect.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+/// How long the request-paced REST clients (SEC EDGAR, Alpha Vantage, US Treasury) wait to
+/// connect.
+#[cfg(any(
+    feature = "sec-edgar",
+    feature = "alpha-vantage",
+    feature = "us-treasury"
+))]
 pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long those clients wait between two reads of a response. It restarts with every chunk
 /// received, so it bounds a stalled transfer, not a slow one.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(any(
+    feature = "sec-edgar",
+    feature = "alpha-vantage",
+    feature = "us-treasury"
+))]
 pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A `reqwest` client builder with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`], for each client to
 /// add its own User-Agent, redirect policy and any total timeout.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(any(
+    feature = "sec-edgar",
+    feature = "alpha-vantage",
+    feature = "us-treasury"
+))]
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -46,7 +63,11 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
 
 /// The time between requests at `rate` requests per `period`, for a
 /// [`Pacer`](super::pacer::Pacer).
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(any(
+    feature = "sec-edgar",
+    feature = "alpha-vantage",
+    feature = "us-treasury"
+))]
 pub(crate) fn interval(
     period: std::time::Duration,
     rate: std::num::NonZeroU32,
@@ -99,6 +120,46 @@ pub(crate) async fn read_body_capped(
     // actually split a multi-byte character.
     Ok(String::from_utf8(buf)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+/// Why [`read_body_limited`] returned no body.
+#[cfg(feature = "us-treasury")]
+#[derive(Debug)]
+pub(crate) enum LimitedBodyError {
+    /// The body is longer than the limit.
+    TooLarge,
+    /// The transfer failed.
+    Transport(reqwest::Error),
+}
+
+/// Read a whole success body, failing once it passes `limit` bytes instead of cutting it short.
+///
+/// For payloads, unlike [`read_body_capped`]: a CSV cut at a byte budget can still parse, as a
+/// shorter file than the one served, so a body over the limit is an error and never truncated. A
+/// declared `Content-Length` over the limit fails before any byte is read.
+#[cfg(feature = "us-treasury")]
+pub(crate) async fn read_body_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, LimitedBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(LimitedBodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(LimitedBodyError::Transport)?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(LimitedBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -188,5 +249,31 @@ mod tests {
         let oversized = "a".repeat(MAX_ERROR_BODY_DOWNLOAD_BYTES * 4);
         let read = read_capped(oversized, MAX_ERROR_BODY_DOWNLOAD_BYTES).await;
         assert_eq!(read.len(), MAX_ERROR_BODY_DOWNLOAD_BYTES);
+    }
+
+    #[cfg(feature = "us-treasury")]
+    async fn read_limited(body: &'static str, limit: usize) -> Result<Vec<u8>, LimitedBodyError> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let response = reqwest::Client::new()
+            .get(server.uri())
+            .send()
+            .await
+            .unwrap();
+        read_body_limited(response, limit).await
+    }
+
+    #[cfg(feature = "us-treasury")]
+    #[tokio::test]
+    async fn a_payload_at_the_limit_is_read_whole_and_one_byte_over_is_refused() {
+        assert_eq!(read_limited("0123456789", 10).await.unwrap(), b"0123456789");
+        assert!(matches!(
+            read_limited("0123456789", 9).await,
+            Err(LimitedBodyError::TooLarge)
+        ));
+        assert_eq!(read_limited("", 0).await.unwrap(), b"");
     }
 }

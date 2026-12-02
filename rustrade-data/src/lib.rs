@@ -47,7 +47,7 @@
 //! Binance, Bitfinex, BitMEX, Bybit, Coinbase, Gate.io, Kraken and OKX are always available. The
 //! other exchanges and the data providers are each behind a Cargo feature, none enabled by
 //! default: `alpaca`, `alpha-vantage`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet`
-//! adds Parquet export decoding), `massive`, `sec-edgar` and `thetadata`.
+//! adds Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 //!
 //! Some data providers' terms forbid redistributing the data they serve, whatever this crate's
 //! own licence says: Databento, London Strategic Edge, Massive and ThetaData among them, and Alpha

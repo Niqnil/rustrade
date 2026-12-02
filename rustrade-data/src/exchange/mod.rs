@@ -77,12 +77,17 @@ pub mod sec_edgar;
 #[cfg(feature = "alpha-vantage")]
 pub mod alpha_vantage;
 
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "us-treasury")]
+pub mod us_treasury;
+
 /// New York wall-clock times, shared by the providers that report US market times without an
 /// offset.
 #[cfg(any(
     feature = "thetadata",
     feature = "sec-edgar",
-    feature = "alpha-vantage"
+    feature = "alpha-vantage",
+    feature = "us-treasury"
 ))]
 pub(crate) mod new_york;
 
@@ -91,7 +96,11 @@ pub(crate) mod new_york;
 pub mod allowance;
 
 /// Even request spacing, shared by the REST providers whose limits are a request rate.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(any(
+    feature = "sec-edgar",
+    feature = "alpha-vantage",
+    feature = "us-treasury"
+))]
 pub(crate) mod pacer;
 
 /// OSI option contract symbols, shared by the providers that spell contracts that way.

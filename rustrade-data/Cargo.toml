@@ -65,6 +65,10 @@ sec-edgar = []
 # `csv` reads the calendar, which Alpha Vantage serves only as CSV (already in the workspace tree
 # via `databento`'s `dbn`).
 alpha-vantage = ["dep:csv"]
+# US Treasury: the daily par yield curve (constant maturity Treasury rates) from
+# home.treasury.gov. No account or key; a work of the US federal government, so not under
+# copyright. `csv` reads Treasury's archive files.
+us-treasury = ["dep:csv"]
 
 [dev-dependencies]
 rustrade-instrument = { workspace = true, features = ["test-utils"] }
@@ -307,6 +311,14 @@ required-features = ["alpha-vantage"]
 name = "alpha_vantage_live"
 required-features = ["alpha-vantage"]
 
+[[test]]
+name = "us_treasury_rest"
+required-features = ["us-treasury"]
+
+[[test]]
+name = "us_treasury_live"
+required-features = ["us-treasury"]
+
 # Examples that depend on optional features. Without `required-features`,
 # `cargo check --all-targets` (default features) fails to compile them.
 
@@ -373,3 +385,7 @@ required-features = ["alpha-vantage"]
 [[example]]
 name = "alpha_vantage_dividends"
 required-features = ["alpha-vantage"]
+
+[[example]]
+name = "us_treasury_par_yields"
+required-features = ["us-treasury"]
