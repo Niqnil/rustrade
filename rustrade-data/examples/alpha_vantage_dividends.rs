@@ -24,7 +24,9 @@
 //!
 //! - **Amounts are as paid**, not adjusted for later splits.
 //! - **A dividend is known from the end of its declaration date.** Before about 2016 Alpha
-//!   Vantage gives no declaration date, so those dividends are known only from their ex-date.
+//!   Vantage gives no declaration date, so those dividends are known only from their ex-date. For
+//!   a fund that declares a year's schedule at once (SPY, IWM), the declaration date dates the
+//!   ex-date, not the amount, which is public only shortly before the ex-date.
 //! - **Splits have no declaration date**: they are known only once they take effect.
 
 use futures::StreamExt;
