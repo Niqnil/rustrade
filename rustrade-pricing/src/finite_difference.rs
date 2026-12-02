@@ -27,10 +27,12 @@
 //!   before is the value just after at the lower price, interpolated on the grid. A stock worth
 //!   less than the dividend pays what it is worth and falls to zero.
 //! - **Early exercise.** An American option's value is floored at its exercise value at every step
-//!   and just before every ex-dividend instant. With a non-negative yield the exercise region is
-//!   one interval at the in-the-money end, and the floor is applied inside each step's linear
-//!   solve (the Brennan-Schwartz method), which solves the early-exercise problem exactly at each
-//!   step. With a negative yield it is applied after each step.
+//!   and just before every ex-dividend instant. Where the exercise region is one interval at the
+//!   in-the-money end, which is every case except a put with `q < r < 0` and a call with
+//!   `r < q < 0`, the floor is applied inside each step's linear solve (the Brennan-Schwartz
+//!   method), which solves the early-exercise problem exactly at each step. In those two cases the
+//!   region can split in two, and the floor is applied after each step, which converges more
+//!   slowly in the time step.
 //! - **Sensitivities.** Price, delta and gamma come from the grid at the spot. Theta comes from the
 //!   Black-Scholes equation at that point (zero where immediate exercise is optimal). Vega and rho
 //!   bump the volatility and rate on the same grid, so the bump measures the input's effect and
@@ -552,6 +554,24 @@ impl Solver<'_> {
         self.read_spot(&values)
     }
 
+    /// Whether the region where early exercise is optimal is one interval at the in-the-money
+    /// end (possibly empty) at this solve's rate.
+    ///
+    /// It can split in two only when the rate and the yield are both negative and the carry
+    /// favours holding the option deep in the money: a put with `q < r < 0`, or a call with
+    /// `r < q < 0` (the put's case with the rate and the yield swapped, by put-call symmetry).
+    /// The sign of the yield alone does not decide it: with `r >= 0` a put's region is one
+    /// interval whatever the yield, so the exact floor applies on both sides of `q = 0` and the
+    /// price is continuous there.
+    fn exercise_region_is_one_interval(&self) -> bool {
+        let rate = self.rate;
+        let dividend_yield = self.problem.dividend_yield;
+        match self.problem.kind {
+            OptionKind::Put => !(dividend_yield < rate && rate < 0.0),
+            OptionKind::Call => !(rate < dividend_yield && dividend_yield < 0.0),
+        }
+    }
+
     /// One theta-scheme step to `tau` of length `dt` (`theta` 1 is implicit, 0.5 Crank-Nicolson),
     /// with the early-exercise floor.
     fn advance(
@@ -590,10 +610,10 @@ impl Solver<'_> {
                 *exercise = self.exercise_value(exp_y * factor);
             }
         }
-        // With a non-negative yield, the region where exercise is optimal is one interval at the
-        // grid's in-the-money end, and the floor can be applied exactly inside the solve. A
-        // negative yield can split a put's exercise region in two, so it is floored after.
-        let floor_in_solve = american && self.problem.dividend_yield >= 0.0;
+        // Where the region in which exercise is optimal is one interval at the grid's
+        // in-the-money end, the floor is applied exactly inside the solve; where it can split in
+        // two, the floor is applied after.
+        let floor_in_solve = american && self.exercise_region_is_one_interval();
         let factorization = &mut scratch.factorization;
         factorization.refresh(
             Tridiagonal {
@@ -1320,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn negative_yield_floors_after_each_step() {
+    fn a_put_with_a_yield_below_a_negative_rate_floors_after_each_step() {
         // q < r < 0: the put's exercise region can split, so it is floored after each step.
         let american =
             OptionInputs::new(Put, American, 100.0, 105.0, 1.0, -0.01).with_dividend_yield(-0.03);
@@ -1337,6 +1357,42 @@ mod tests {
             "{american_price} vs {european_price}"
         );
         assert!(american_price >= american.intrinsic_value());
+    }
+
+    #[test]
+    fn negative_yield_with_a_negative_rate_floors_a_call_after_each_step() {
+        // r < q < 0: the call's exercise region can split. By put-call symmetry the American call
+        // on (S, K, r, q) is worth the American put on (K, S, q, r), the case floored above.
+        let call =
+            OptionInputs::new(Call, American, 105.0, 100.0, 1.0, -0.03).with_dividend_yield(-0.01);
+        let put =
+            OptionInputs::new(Put, American, 100.0, 105.0, 1.0, -0.01).with_dividend_yield(-0.03);
+        let call_price = model().price(&call, 0.2).unwrap();
+        let put_price = model().price(&put, 0.2).unwrap();
+        // The two grids differ (they centre on different spots) and agree to about 6e-5 when both
+        // floor after each step. Flooring either inside the solve moves it by about 1e-3.
+        assert_close(call_price, put_price, 2e-4, "call vs symmetric put");
+    }
+
+    #[test]
+    fn an_american_price_is_continuous_where_the_yield_crosses_zero() {
+        // With a positive rate the exercise region is one interval on both sides of q = 0, so
+        // the same floor applies to both and the price does not jump between them.
+        for (kind, strike, days) in [(Put, 100.0, 30.0), (Put, 90.0, 30.0), (Put, 100.0, 365.0)]
+            .into_iter()
+            .chain([(Call, 100.0, 30.0), (Call, 110.0, 365.0)])
+        {
+            let inputs = |q: f64| {
+                OptionInputs::new(kind, American, 100.0, strike, days / 365.0, 0.04)
+                    .with_dividend_yield(q)
+            };
+            let below = model().greeks(&inputs(-1e-12), 0.3).unwrap();
+            let at = model().greeks(&inputs(0.0), 0.3).unwrap();
+            let label = format!("{kind} K{strike} {days} d");
+            assert_close(below.price, at.price, 1e-9, &format!("{label} price"));
+            assert_close(below.delta, at.delta, 1e-9, &format!("{label} delta"));
+            assert_close(below.rho, at.rho, 1e-6, &format!("{label} rho"));
+        }
     }
 
     #[test]
