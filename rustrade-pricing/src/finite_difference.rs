@@ -774,9 +774,11 @@ impl Scratch {
 /// equality in one of the two at every row. Policy iteration guesses which rows are exercised
 /// (`v = floor`) and which hold the equation (`M v = rhs`), solves that linear system, and
 /// re-chooses each row as the one whose constraint is the tighter. For a matrix with a positive
-/// diagonal, non-positive off-diagonals and diagonal dominance, which the fitted operator gives,
-/// it reaches the exact solution in at most one iteration per row, and in practice in one or two
-/// from the Brennan-Schwartz result it starts from.
+/// diagonal, non-positive off-diagonals and diagonal dominance (what the fitted operator gives at
+/// the volatility and rate the grid was built for, given a time step short enough that
+/// `dt·|r| < 1`), every policy's system is solvable and the iterates fall monotonically, so it
+/// reaches the exact solution in finitely many iterations: one or two from the Brennan-Schwartz
+/// result it starts from, in practice.
 ///
 /// Its buffers are sized on first use, so a solve that never needs it allocates nothing.
 #[derive(Debug, Default)]
@@ -804,15 +806,20 @@ impl PolicyIteration {
         self.exercised.resize(len, false);
         self.ratios.resize(len, 0.0);
         self.choose(matrix, floor, values);
-        // Each iteration exercises a row only where that lowers the solution, so the policy
-        // settles within `len` iterations; the bound only guards against rounding cycling
-        // between two policies that tie.
+        // The bound guards only against rounding cycling between two policies that tie; the
+        // last iterate is then kept. It has not been seen to bind: one or two iterations settle.
+        let mut settled = false;
         for _ in 0..len {
             self.solve_policy(matrix, floor, values);
             if !self.choose(matrix, floor, values) {
+                settled = true;
                 break;
             }
         }
+        debug_assert!(
+            settled,
+            "policy iteration did not settle in {len} iterations"
+        );
     }
 
     /// Chooses each row's constraint for `values`: exercised where `v - floor` is below the
@@ -1450,18 +1457,20 @@ mod tests {
 
     #[test]
     fn a_split_exercise_region_is_solved_exactly_for_both_kinds() {
-        // q < r < 0 for the put, r < q < 0 for the call: both regions can split. By put-call
-        // symmetry the American put on (S, K, r, q) is worth the American call on (K, S, q, r).
-        // Here the spot sits at the lower end of the put's exercise band, where the
-        // Brennan-Schwartz floor alone is off by about 1.2e-4 (the call's by about 1.1e-4); with
-        // policy iteration the two grids, centred on different spots, agree to about 2e-5.
+        // q < r < 0 for the put, r < q < 0 for the call (the put's case by put-call symmetry):
+        // both regions can split. Here the put's spot sits at the lower end of its exercise
+        // band, where the Brennan-Schwartz floor alone leaves each default-grid price about 1e-4
+        // below a fine grid's; with policy iteration the gap is under 3e-5.
+        let fine = FiniteDifferenceModel::new(1600, 800).unwrap();
         let put =
             OptionInputs::new(Put, American, 50.0, 100.0, 1.0, -0.02).with_dividend_yield(-0.04);
         let call =
             OptionInputs::new(Call, American, 100.0, 50.0, 1.0, -0.04).with_dividend_yield(-0.02);
-        let put_price = model().price(&put, 0.3).unwrap();
-        let call_price = model().price(&call, 0.3).unwrap();
-        assert_close(put_price, call_price, 5e-5, "put vs symmetric call");
+        for (label, inputs) in [("put", put), ("call", call)] {
+            let reference = fine.price(&inputs, 0.3).unwrap();
+            let price = model().price(&inputs, 0.3).unwrap();
+            assert_close(price, reference, 6e-5, label);
+        }
     }
 
     #[test]
@@ -1470,14 +1479,17 @@ mod tests {
         // jump where the case changes: across q = 0 at a positive rate, across r = 0 for a put
         // with a negative yield, and across q = 0 for a call with a negative rate.
         let cases = [
-            (Put, 100.0, 30.0, 0.04, false),
+            (Put, 101.0, 30.0, 0.04, false),
             (Put, 90.0, 30.0, 0.04, false),
-            (Put, 100.0, 365.0, 0.04, false),
-            (Call, 100.0, 30.0, 0.04, false),
+            (Put, 101.0, 365.0, 0.04, false),
+            (Call, 101.0, 30.0, 0.04, false),
             (Call, 110.0, 365.0, 0.04, false),
-            (Put, 100.0, 365.0, -0.01, true),
+            (Put, 101.0, 365.0, -0.01, true),
             (Call, 105.0, 365.0, -0.01, false),
         ];
+        // No strike equals the spot: there the spot sits on a grid node at q = 0, where the
+        // delta read from the grid can step by about 1e-6 for a one-ulp change in its position,
+        // whatever the floor.
         for (kind, strike, days, other, crosses_rate) in cases {
             // `other` is the input held fixed: the rate when the yield crosses zero, the yield
             // when the rate does.
@@ -1505,7 +1517,7 @@ mod tests {
             model().greeks(&inputs, 0.3).unwrap().rho
         };
         let (below, at, above) = (rho(-2e-4), rho(0.0), rho(2e-4));
-        assert_close(at, 0.5 * (below + above), 0.01, "rho at r = 0");
+        assert_close(at, 0.5 * (below + above), 5e-3, "rho at r = 0");
     }
 
     #[test]
