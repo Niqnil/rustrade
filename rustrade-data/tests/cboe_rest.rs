@@ -169,8 +169,8 @@ async fn a_missing_file_is_not_found_whether_403_access_denied_or_404() {
         ResponseTemplate::new(404).set_body_raw("Not Found", "text/plain"),
     )
     .await;
-    let client = client(&server);
-    let error = client.vx_daily(date(2026, 12, 16)).await.unwrap_err();
+    let missing = client(&server);
+    let error = missing.vx_daily(date(2026, 12, 16)).await.unwrap_err();
     assert_eq!(
         error,
         CboeError::NotFound {
@@ -178,8 +178,27 @@ async fn a_missing_file_is_not_found_whether_403_access_denied_or_404() {
         }
     );
     assert!(!error.is_transient());
-    let error = client.index_history(&CboeIndex::VIX).await.unwrap_err();
+    let error = missing.index_history(&CboeIndex::VIX).await.unwrap_err();
     assert!(matches!(error, CboeError::NotFound { .. }), "{error:?}");
+
+    // The index server answers a symbol it has no history for the same way as the futures one.
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        VIX_PATH,
+        ResponseTemplate::new(403).set_body_raw(ACCESS_DENIED, "application/xml"),
+    )
+    .await;
+    let error = client(&server)
+        .index_history(&CboeIndex::VIX)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CboeError::NotFound {
+            url: format!("{}{VIX_PATH}", server.uri())
+        }
+    );
 }
 
 #[tokio::test]

@@ -106,6 +106,9 @@ impl CboeClient {
     ///
     /// The URL must be `http` or `https`; a trailing `/` is ignored. Clones keep sharing the
     /// pace.
+    ///
+    /// # Errors
+    /// [`CboeError::InvalidInput`] if `base_url` is not a valid `http` or `https` URL.
     pub fn with_base_url(self, base_url: &str) -> Result<Self, CboeError> {
         let base_url = http_base_url(base_url).map_err(CboeError::invalid_input)?;
         Ok(Self {

@@ -4,6 +4,7 @@ use super::{
     error::CboeError,
     parse::{self, Header},
 };
+use crate::exchange::{csv_cell::line_of, http::truncate_str};
 use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use std::{fmt, str::FromStr};
 
 /// The most characters an index symbol may have.
 const MAX_SYMBOL_LEN: usize = 16;
+/// The most bytes of refused text a [`ParseCboeIndexError`] keeps.
+const MAX_REFUSED_TEXT_BYTES: usize = 64;
 
 /// A Cboe index symbol, such as `VIX`: ASCII letters and digits, at most 16, kept upper case.
 ///
@@ -50,7 +53,7 @@ impl CboeIndex {
 
 impl fmt::Display for CboeIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.pad(&self.0)
     }
 }
 
@@ -72,7 +75,7 @@ impl FromStr for CboeIndex {
             || !text.bytes().all(|b| b.is_ascii_alphanumeric())
         {
             return Err(ParseCboeIndexError {
-                text: crate::exchange::http::truncate_str(text, 64),
+                text: truncate_str(text, MAX_REFUSED_TEXT_BYTES),
             });
         }
         Ok(Self(SmolStr::new(text.to_ascii_uppercase())))
@@ -199,9 +202,7 @@ pub(crate) fn parse_history(
     };
     let mut days = Vec::new();
     for record in reader.records() {
-        let record = record.map_err(|e| {
-            CboeError::decode(url, crate::exchange::csv_cell::line_of(&e), e.to_string())
-        })?;
+        let record = record.map_err(|e| CboeError::decode(url, line_of(&e), e.to_string()))?;
         let decode = |message: String| CboeError::decode(url, parse::line(&record), message);
         let date = parse::us_date(parse::cell(&record, date_column)).map_err(decode)?;
         let value = |name: &str, column: usize| {
@@ -352,7 +353,10 @@ mod tests {
             assert!(bad.parse::<CboeIndex>().is_err(), "{bad:?}");
         }
         let long = "!".repeat(200);
-        assert_eq!(long.parse::<CboeIndex>().unwrap_err().text.len(), 64);
+        assert_eq!(
+            long.parse::<CboeIndex>().unwrap_err().text.len(),
+            MAX_REFUSED_TEXT_BYTES
+        );
         assert_eq!(
             serde_json::to_string(&CboeIndex::VIX3M).unwrap(),
             "\"VIX3M\""
@@ -365,6 +369,7 @@ mod tests {
         );
         assert!(serde_json::from_str::<CboeIndex>("\"S K\"").is_err());
         assert_eq!(CboeIndex::VIX1Y.to_string(), "VIX1Y");
+        assert_eq!(format!("{:<6}|", CboeIndex::VIX), "VIX   |");
         assert_eq!(CboeIndex::try_from("vix6m").unwrap(), CboeIndex::VIX6M);
     }
 }

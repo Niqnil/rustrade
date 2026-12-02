@@ -410,3 +410,7 @@ required-features = ["alpha-vantage"]
 [[example]]
 name = "us_treasury_par_yields"
 required-features = ["us-treasury"]
+
+[[example]]
+name = "cboe_vix_term_structure"
+required-features = ["cboe"]
