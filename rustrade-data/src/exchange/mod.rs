@@ -95,6 +95,10 @@ pub(crate) mod new_york;
 // make rustdoc resolve them from this module instead.
 pub mod allowance;
 
+/// Strict reading of CSV cells, shared by the providers whose files are read whole.
+#[cfg(feature = "us-treasury")]
+pub(crate) mod csv_cell;
+
 /// Even request spacing, shared by the REST providers whose limits are a request rate.
 #[cfg(feature = "_paced-rest")]
 pub(crate) mod pacer;

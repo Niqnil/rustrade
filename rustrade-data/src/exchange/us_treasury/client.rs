@@ -6,14 +6,11 @@ use super::{
     manifest,
 };
 use crate::exchange::{
-    http::{
-        LimitedBodyError, MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
-        read_body_capped, read_body_limited, truncate_str,
-    },
+    http::{FileError, client_builder, get_file, http_base_url, interval, truncate_str},
     pacer::Pacer,
 };
 use jiff::{Timestamp, civil::Date};
-use reqwest::{StatusCode, header};
+use reqwest::StatusCode;
 use std::{num::NonZeroU32, ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Where Treasury serves its website and rate files.
@@ -164,64 +161,40 @@ impl UsTreasuryClient {
     async fn get(&self, path: &str, fetch: Fetch) -> Result<(Vec<u8>, Timestamp), UsTreasuryError> {
         let url = format!("{}{path}", self.base_url);
         self.pacer.wait().await;
-        let transport = |e: reqwest::Error| UsTreasuryError::Http {
-            message: e.to_string(),
-        };
-        let response = self.http.get(&url).send().await.map_err(transport)?;
-        let status = response.status();
-        if status.is_redirection() {
-            let target = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|location| location.to_str().ok())
-                .unwrap_or("nowhere");
-            return Err(UsTreasuryError::Api {
-                status: status.as_u16(),
-                message: format!("{url} redirects to {}", truncate_str(target, MESSAGE_BYTES)),
-            });
-        }
-        if status == StatusCode::NOT_FOUND {
-            return Err(match fetch {
-                Fetch::Manifest => {
-                    UsTreasuryError::manifest(format!("{url} answered 404 Not Found"))
-                }
-                Fetch::Archive => UsTreasuryError::NotFound { url },
-            });
-        }
-        if !status.is_success() {
-            let body = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES)
-                .await
-                .unwrap_or_default();
-            return Err(UsTreasuryError::Api {
-                status: status.as_u16(),
-                message: truncate_str(&body, MESSAGE_BYTES),
-            });
-        }
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let not_the_file = |content_type: String| UsTreasuryError::UnexpectedContent {
-            url: url.clone(),
-            content_type,
-        };
-        if is_html(&content_type) {
-            return Err(not_the_file(content_type));
-        }
-        let body = read_body_limited(response, MAX_BODY_BYTES)
+        let body = get_file(&self.http, &url, MAX_BODY_BYTES)
             .await
             .map_err(|e| match e {
-                LimitedBodyError::TooLarge => UsTreasuryError::TooLarge {
+                FileError::Transport(e) => UsTreasuryError::Http {
+                    message: e.to_string(),
+                },
+                FileError::Redirect { status, location } => UsTreasuryError::Api {
+                    status,
+                    message: format!(
+                        "{url} redirects to {}",
+                        truncate_str(location.as_deref().unwrap_or("nowhere"), MESSAGE_BYTES)
+                    ),
+                },
+                FileError::Status { status, .. } if status == StatusCode::NOT_FOUND => {
+                    match fetch {
+                        Fetch::Manifest => {
+                            UsTreasuryError::manifest(format!("{url} answered 404 Not Found"))
+                        }
+                        Fetch::Archive => UsTreasuryError::NotFound { url: url.clone() },
+                    }
+                }
+                FileError::Status { status, body, .. } => UsTreasuryError::Api {
+                    status: status.as_u16(),
+                    message: truncate_str(&body, MESSAGE_BYTES),
+                },
+                FileError::Page { content_type } => UsTreasuryError::UnexpectedContent {
+                    url: url.clone(),
+                    content_type,
+                },
+                FileError::TooLarge => UsTreasuryError::TooLarge {
                     url: url.clone(),
                     limit: MAX_BODY_BYTES,
                 },
-                LimitedBodyError::Transport(e) => transport(e),
             })?;
-        if starts_like_markup(&body) {
-            return Err(not_the_file("text/html".to_owned()));
-        }
         Ok((body, Timestamp::now()))
     }
 }
@@ -240,21 +213,6 @@ impl std::fmt::Debug for UsTreasuryClient {
 enum Fetch {
     Manifest,
     Archive,
-}
-
-fn is_html(content_type: &str) -> bool {
-    let media_type = content_type.split(';').next().unwrap_or_default().trim();
-    media_type.eq_ignore_ascii_case("text/html")
-        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
-}
-
-/// Whether `body` opens with `<` after any byte-order mark and white space: a page, not CSV or
-/// JSON.
-fn starts_like_markup(body: &[u8]) -> bool {
-    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-    body.iter()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| *byte == b'<')
 }
 
 #[cfg(test)]
@@ -289,21 +247,5 @@ mod tests {
             USER_AGENT,
             format!("rustrade-data/{}", env!("CARGO_PKG_VERSION"))
         );
-    }
-
-    #[test]
-    fn pages_are_told_apart_by_type_or_by_their_first_byte() {
-        assert!(is_html("text/html; charset=utf-8"));
-        assert!(is_html("TEXT/HTML"));
-        assert!(is_html("application/xhtml+xml"));
-        assert!(!is_html("text/csv"));
-        assert!(!is_html("application/json"));
-        assert!(!is_html(""));
-        assert!(starts_like_markup(b"\xEF\xBB\xBF \n<!doctype html>"));
-        assert!(starts_like_markup(b"<html>"));
-        assert!(!starts_like_markup(b"Date,1 Mo\n"));
-        assert!(!starts_like_markup(b"\xEF\xBB\xBFDate"));
-        assert!(!starts_like_markup(b"  {\"a\":1}"));
-        assert!(!starts_like_markup(b""));
     }
 }

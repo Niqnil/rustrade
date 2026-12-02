@@ -143,6 +143,102 @@ pub(crate) async fn read_body_limited(
     Ok(body)
 }
 
+/// Why [`get_file`] returned no file.
+#[cfg(feature = "us-treasury")]
+#[derive(Debug)]
+pub(crate) enum FileError {
+    /// The request failed in transport, or the body was cut off midway.
+    Transport(reqwest::Error),
+    /// A redirect, which is not followed: a moved file is a change to how it is published.
+    Redirect {
+        status: u16,
+        /// Where it pointed, if it said.
+        location: Option<String>,
+    },
+    /// Any other status that is not a success, with its body read up to
+    /// [`MAX_ERROR_BODY_DOWNLOAD_BYTES`].
+    Status {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+    /// A success whose answer is a page (an error or verification page), not the file: its
+    /// content type is HTML, or its body opens like markup (`content_type` is then `text/html`).
+    Page { content_type: String },
+    /// A success body longer than the limit.
+    TooLarge,
+}
+
+/// The whole body of a successful `GET` of `url`: a CSV or JSON file, read up to `limit` bytes.
+///
+/// Classifies every other answer as a [`FileError`] for the caller to map onto its own error type:
+/// what a status means (a missing file, a refusal) differs by provider.
+#[cfg(feature = "us-treasury")]
+pub(crate) async fn get_file(
+    http: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>, FileError> {
+    use reqwest::header;
+    let response = http.get(url).send().await.map_err(FileError::Transport)?;
+    let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .map(str::to_owned);
+        return Err(FileError::Redirect {
+            status: status.as_u16(),
+            location,
+        });
+    }
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    if !status.is_success() {
+        let body = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES)
+            .await
+            .unwrap_or_default();
+        return Err(FileError::Status { status, body });
+    }
+    if is_html(&content_type) {
+        return Err(FileError::Page { content_type });
+    }
+    let body = read_body_limited(response, limit)
+        .await
+        .map_err(|e| match e {
+            LimitedBodyError::TooLarge => FileError::TooLarge,
+            LimitedBodyError::Transport(e) => FileError::Transport(e),
+        })?;
+    if starts_like_markup(&body) {
+        return Err(FileError::Page {
+            content_type: "text/html".to_owned(),
+        });
+    }
+    Ok(body)
+}
+
+/// Whether a content type is an HTML page.
+#[cfg(feature = "us-treasury")]
+pub(crate) fn is_html(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    media_type.eq_ignore_ascii_case("text/html")
+        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Whether `body` opens with `<` after any byte-order mark and white space: a page, not CSV or
+/// JSON.
+#[cfg(feature = "us-treasury")]
+pub(crate) fn starts_like_markup(body: &[u8]) -> bool {
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    body.iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'<')
+}
+
 #[cfg(test)]
 mod truncate_str_tests {
     use super::*;
@@ -230,6 +326,23 @@ mod tests {
         let oversized = "a".repeat(MAX_ERROR_BODY_DOWNLOAD_BYTES * 4);
         let read = read_capped(oversized, MAX_ERROR_BODY_DOWNLOAD_BYTES).await;
         assert_eq!(read.len(), MAX_ERROR_BODY_DOWNLOAD_BYTES);
+    }
+
+    #[cfg(feature = "us-treasury")]
+    #[test]
+    fn pages_are_told_apart_by_type_or_by_their_first_byte() {
+        assert!(is_html("text/html; charset=utf-8"));
+        assert!(is_html("TEXT/HTML"));
+        assert!(is_html("application/xhtml+xml"));
+        assert!(!is_html("text/csv"));
+        assert!(!is_html("application/json"));
+        assert!(!is_html(""));
+        assert!(starts_like_markup(b"\xEF\xBB\xBF \n<!doctype html>"));
+        assert!(starts_like_markup(b"<html>"));
+        assert!(!starts_like_markup(b"Date,1 Mo\n"));
+        assert!(!starts_like_markup(b"\xEF\xBB\xBFDate"));
+        assert!(!starts_like_markup(b"  {\"a\":1}"));
+        assert!(!starts_like_markup(b""));
     }
 
     #[cfg(feature = "us-treasury")]
