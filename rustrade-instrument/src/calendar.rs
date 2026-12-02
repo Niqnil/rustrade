@@ -150,10 +150,11 @@ pub enum SessionError {
 ///   `OutOfRange` there counts as no session, so the first known date answers; a session dated
 ///   before the known dates is not seen, even one a clock change moved inside them.
 /// - **The day after.** A session can open the evening before its date, so the date after an
-///   instant, or after a range's end, is one an answer can lie on. It is read only while the last
-///   session seen closes at or before that instant or end, and an `OutOfRange` there is answered.
-///   On the last known date, an instant before that date's close answers, and one after it does
-///   not.
+///   instant, or after a range's end, is one an answer can lie on. It is read only when it could
+///   hold the answer: for an instant, when the instant's own date has no session or the instant is
+///   at or after that session's close; for a range, while the last session seen closes before the
+///   end. An `OutOfRange` there is answered. On the last known date, an instant before that
+///   date's close answers, and one at or after it does not.
 ///
 /// Any other error from these dates is answered.
 ///
@@ -164,11 +165,12 @@ pub enum SessionError {
 /// close to the next, and may treat an answer not after the instant given as a broken calendar.
 ///
 /// # Cost
-/// Each provided method reads [`session_on`](Self::session_on) once per date it looks at: two
-/// dates for [`session_at`](Self::session_at), or one when the instant is in its own date's
-/// session; for the scans after an instant, the dates from the day before the instant's to the
-/// first session that opens (or, for [`next_close_after`](Self::next_close_after), closes) after
-/// it; and for a range, every date in it and up to one either side, however long the range.
+/// Each provided method reads [`session_on`](Self::session_on) once per date it looks at: for
+/// [`session_at`](Self::session_at), one when the instant is in its own date's session, two when
+/// it is before or after that session, and three when its own date has none; for the scans after
+/// an instant, the dates from the day before the instant's to the first session that opens (or,
+/// for [`next_close_after`](Self::next_close_after), closes) after it; and for a range, every date
+/// in it and up to one either side, however long the range.
 pub trait SessionCalendar: Debug + Send + Sync {
     /// The time zone the calendar dates its sessions in.
     fn zone(&self) -> &TimeZone;
@@ -2171,6 +2173,8 @@ mod tests {
             date(2026, 11, 20)
         );
         assert_eq!(calendar.session_at(utc(2026, 11, 16, 12, 0, 0)), Ok(None));
+        // Before the last known date's open, its next day is not needed.
+        assert_eq!(calendar.session_at(utc(2026, 11, 20, 12, 0, 0)), Ok(None));
         assert_eq!(
             calendar.next_close_after(utc(2026, 11, 16, 12, 0, 0)),
             Ok(monday.close())

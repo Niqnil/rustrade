@@ -118,10 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `zone`. A calendar that knows only a range of dates answers `OutOfRange` past it. The scans
   also read the day before an answer's earliest date, in case a clock change moved that day's
   session past midnight, and an `OutOfRange` there counts as no session, so the first known date
-  answers. They read the day after only while the last session seen has closed, since a session
-  can open the evening before its date, and an `OutOfRange` there is answered: on the last known
-  date, an instant before its close answers and one after it does not. The simulated venue still reads only the
-  close: a `SessionCalendarConfig::Daily` needs an open, which a day order does not use yet.
+  answers. They read the day after only when it could hold the answer, since a session can open
+  the evening before its date, and an `OutOfRange` there is answered: on the last known date, an
+  instant before its close answers and one at or after it does not. The simulated venue still
+  reads only the close: a `SessionCalendarConfig::Daily` needs an open, which a day order does
+  not use yet.
 
 - **`Dividend::known_at` documents a fund's schedule declaration** (`rustrade-data`). Some funds
   publish a year's distribution schedule at once, and a provider may give that date as every

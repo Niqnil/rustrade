@@ -612,7 +612,8 @@ impl MockExecutionConfig {
 ///   every date it must come before the close, so a date where a clock change puts it at or
 ///   after the close refuses each day order whose search for the next close reads that date
 ///   ([`CalendarError::InvalidSession`]): one sent that day, the day after (the search starts the
-///   day before), or the day before after its close.
+///   day before), or earlier when no close comes between (the day before after its close, or
+///   across days with no session).
 /// - **One close per instrument, fixed when the venue is built**: a venue whose instruments close
 ///   at different times (US equity options at 16:00 ET, index options at 16:15 ET) gives each
 ///   class its own with [`MockExecutionConfig::session_close_overrides`]. Refuse a day order
