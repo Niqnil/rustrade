@@ -2179,9 +2179,23 @@ mod tests {
             calendar.next_close_after(friday_close),
             Err(CalendarError::out_of_range(date(2026, 11, 21)))
         );
+        let saturday = utc(2026, 11, 21, 15, 0, 0);
         assert_eq!(
-            calendar.session_at(utc(2026, 11, 21, 15, 0, 0)),
+            calendar.session_at(saturday),
             Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+        assert_eq!(
+            calendar.next_close_after(saturday),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+        // A range starting or ending on a date past the known ones is refused too.
+        assert_eq!(
+            calendar.sessions_between(monday_open, saturday),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+        assert_eq!(
+            calendar.trading_time_between(utc(2026, 11, 15, 15, 0, 0), friday_close),
+            Err(CalendarError::out_of_range(date(2026, 11, 15)))
         );
     }
 
