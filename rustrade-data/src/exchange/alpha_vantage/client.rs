@@ -247,6 +247,10 @@ impl AlphaVantageClient {
     /// backtest does not see it coming. No record is known later than it was fetched. See
     /// ["Point in time"](crate::dividends#point-in-time).
     ///
+    /// For some funds Alpha Vantage gives the date the year's distribution schedule was published
+    /// as every distribution's declaration date: SPY's 2026 distributions are all declared
+    /// 2026-01-02. Their `known_at` is then months before the amount was public; see that section.
+    ///
     /// Alpha Vantage lists some dividends with an amount of zero and full dates; they pay
     /// nothing, and are skipped and logged at DEBUG. The records keep `symbol` as given.
     ///

@@ -63,6 +63,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`Dividend::known_at` documents a fund's schedule declaration** (`rustrade-data`). Some funds
+  publish a year's distribution schedule at once, and a provider may give that date as every
+  distribution's declaration date: Alpha Vantage does for SPY and IWM. `known_at` then dates the
+  dividend's ex-date, not its amount, which was public only shortly before the ex-date, so using
+  the amount from `known_at` is look-ahead. The module docs, the field docs and
+  `AlphaVantageClient::dividends` now say so; the caller applies its own rule for when the amount
+  is known. No behaviour change.
+
 - **A simulated venue's latency is two configured legs** (`rustrade-execution`, `rustrade`;
   **breaking**). `MockExecutionConfig::latency_ms`, one round trip in milliseconds that each driver
   halved, is replaced by `latency: VenueLatency`, with a `to_venue` and a `from_venue` leg as
