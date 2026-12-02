@@ -2130,7 +2130,10 @@ mod tests {
         };
         let start = utc(2026, 11, 24, 6, 0, 0);
         let end = start + SignedDuration::from_hours(72);
-        assert_eq!(around_the_clock.sessions_between(start, end).unwrap().len(), 4);
+        assert_eq!(
+            around_the_clock.sessions_between(start, end).unwrap().len(),
+            4
+        );
         assert_eq!(
             around_the_clock.trading_time_between(start, end),
             Ok(SignedDuration::from_hours(72))
@@ -2145,8 +2148,8 @@ mod tests {
             session.hash(&mut hasher);
             hasher.finish()
         };
-        let alias = DailySession::new(at(9, 30), at(16, 0), zone::get("US/Eastern").unwrap())
-            .unwrap();
+        let alias =
+            DailySession::new(at(9, 30), at(16, 0), zone::get("US/Eastern").unwrap()).unwrap();
         assert_eq!(alias, new_york_close());
         assert_eq!(hash(&alias), hash(&new_york_close()));
         assert_ne!(hash(&new_york_close()), hash(&thanksgiving_close()));
