@@ -296,25 +296,33 @@ async fn a_redirect_is_not_followed_and_names_its_target() {
 
 #[tokio::test]
 async fn a_server_error_is_transient_and_carries_its_body() {
-    let server = MockServer::start().await;
-    mount(
-        &server,
-        VX_DEC,
-        ResponseTemplate::new(503).set_body_raw("try later", "text/plain"),
-    )
-    .await;
-    let error = client(&server)
-        .vx_daily(date(2026, 12, 16))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error,
-        CboeError::Api {
-            status: 503,
-            message: "try later".to_owned()
-        }
-    );
-    assert!(error.is_transient());
+    // Only a 403 is read for a block page or a missing object: a server error stays one whatever
+    // its body looks like.
+    for (status, body, content_type) in [
+        (503, "try later", "text/plain"),
+        (503, "<html>maintenance</html>", "text/html; charset=utf-8"),
+        (500, ACCESS_DENIED, "application/xml"),
+    ] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            VX_DEC,
+            ResponseTemplate::new(status).set_body_raw(body, content_type),
+        )
+        .await;
+        let error = client(&server)
+            .vx_daily(date(2026, 12, 16))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            CboeError::Api {
+                status,
+                message: body.to_owned()
+            }
+        );
+        assert!(error.is_transient());
+    }
 }
 
 #[tokio::test]
