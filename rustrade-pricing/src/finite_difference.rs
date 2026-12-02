@@ -1590,10 +1590,10 @@ mod tests {
     }
 
     #[test]
-    fn a_time_step_long_against_a_negative_rate_keeps_policy_iterations_last_iterate() {
+    fn a_time_step_long_against_a_negative_rate_prices_without_panicking() {
         // One step over six years at r = -40% (dt·|r| about 2.5) on 4 space steps: the step's
-        // matrix is no longer an M-matrix, and policy iteration cycles between policies. The
-        // last iterate is kept, in debug builds as in release, and the coarse price is returned.
+        // matrix is no longer an M-matrix, and policy iteration does not settle on this input.
+        // The settle check must not fire there, and the coarse price is returned.
         let model = FiniteDifferenceModel::new(4, 1).unwrap();
         let inputs = OptionInputs::new(Call, American, 49.5039, 283.856, 6.2468, -0.40478)
             .with_dividend_yield(-0.11441);
