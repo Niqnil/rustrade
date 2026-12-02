@@ -1,5 +1,7 @@
 //! New York wall-clock times, for the providers that report US market times without an offset.
 
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+use jiff::civil::Date;
 use jiff::{Timestamp, civil::DateTime, tz::AmbiguousOffset};
 use rustrade_instrument::zone;
 
@@ -19,6 +21,15 @@ pub(crate) fn to_utc(local: DateTime) -> Option<Timestamp> {
         }
         AmbiguousOffset::Gap { .. } => None,
     }
+}
+
+/// 00:00 New York on the day after `date`: the end of `date` there. `None` past the last date
+/// [`Timestamp`] can hold.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+pub(crate) fn end_of_day(date: Date) -> Option<Timestamp> {
+    date.tomorrow()
+        .ok()
+        .and_then(|next| to_utc(next.at(0, 0, 0, 0)))
 }
 
 #[cfg(test)]
@@ -56,6 +67,14 @@ mod tests {
             to_utc(local(2026, 11, 1, 1, 30)),
             Some(utc(2026, 11, 1, 5, 30))
         );
+    }
+
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
+    #[test]
+    fn a_day_ends_at_midnight_new_york_on_the_next() {
+        assert_eq!(end_of_day(date(2026, 12, 1)), Some(utc(2026, 12, 2, 5, 0)));
+        assert_eq!(end_of_day(date(2026, 7, 1)), Some(utc(2026, 7, 2, 4, 0)));
+        assert_eq!(end_of_day(jiff::civil::Date::MAX), None);
     }
 
     #[test]

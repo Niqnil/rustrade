@@ -1,10 +1,13 @@
 //! Reading one par yield curve archive file into [`ParYieldCurve`]s. No I/O.
 
 use super::{ParYieldCurve, Tenor, error::UsTreasuryError};
-use crate::exchange::{http::truncate_str, new_york};
+use crate::exchange::{
+    csv_cell::{line_of, plain_decimal, quote},
+    new_york,
+};
 use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
-use std::{collections::BTreeMap, ops::RangeInclusive, str::FromStr};
+use std::{collections::BTreeMap, ops::RangeInclusive};
 use tracing::debug;
 
 /// The file being read: its name, for errors, and the years its name says it holds.
@@ -81,7 +84,9 @@ pub(crate) fn parse(
             debug!(file, %date, "Treasury lists a day with no yields; skipping it");
             continue;
         }
-        let known_at = end_of_day(date).map_err(decode)?.min(observed_at);
+        let known_at = new_york::end_of_day(date)
+            .ok_or_else(|| decode(format!("{date} has no end in New York time")))?
+            .min(observed_at);
         let curve = ParYieldCurve::new(date, yields, known_at, observed_at)
             .map_err(|e| decode(e.to_string()))?;
         match curves.get(&date) {
@@ -97,14 +102,6 @@ pub(crate) fn parse(
         }
     }
     Ok(curves.into_values().map(|(_, curve)| curve).collect())
-}
-
-/// Bytes of a cell quoted in an error, so the reason after it survives the error's own cap.
-const QUOTED_CELL_BYTES: usize = 64;
-
-/// `cell` quoted for an error, cut to [`QUOTED_CELL_BYTES`].
-fn quote(cell: &str) -> String {
-    format!("{:?}", truncate_str(cell, QUOTED_CELL_BYTES))
 }
 
 /// What a column holds.
@@ -183,33 +180,7 @@ fn parse_yield(text: &str) -> Result<Option<Decimal>, &'static str> {
     if text.is_empty() {
         return Ok(None);
     }
-    // `Decimal::from_str` takes more than a plain number (`_` separators, a `+` sign, an
-    // exponent), so the text is checked to be digits with at most one inner point first.
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let (whole, fraction) = unsigned
-        .split_once('.')
-        .map_or((unsigned, None), |(whole, fraction)| {
-            (whole, Some(fraction))
-        });
-    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !all_digits(whole) || !fraction.is_none_or(all_digits) {
-        return Err("not a plain number");
-    }
-    Decimal::from_str(text)
-        .map(Some)
-        .map_err(|_| "out of range")
-}
-
-/// 00:00 New York on the day after `date`, the end of `date` there.
-fn end_of_day(date: Date) -> Result<Timestamp, String> {
-    date.tomorrow()
-        .ok()
-        .and_then(|next| new_york::to_utc(next.at(0, 0, 0, 0)))
-        .ok_or_else(|| format!("{date} has no end in New York time"))
-}
-
-fn line_of(error: &csv::Error) -> Option<u64> {
-    error.position().map(csv::Position::line)
+    plain_decimal(text).map(Some)
 }
 
 #[cfg(test)]
@@ -218,6 +189,7 @@ mod tests {
     use super::*;
     use jiff::civil::date;
     use rust_decimal_macros::dec;
+    use std::str::FromStr;
 
     const NINETIES: Source<'static> = Source {
         name: "par-yield-curve-rates-1990-1999.csv",
@@ -462,10 +434,13 @@ mod tests {
                 "{message}"
             );
             // The cell's first bytes are quoted, and nothing past the cut.
-            let quoted = format!("\"{}\"", "x".repeat(QUOTED_CELL_BYTES));
+            let quoted = format!(
+                "\"{}\"",
+                "x".repeat(crate::exchange::csv_cell::QUOTED_CELL_BYTES)
+            );
             assert!(message.contains(&quoted), "{message}");
             assert!(
-                !message.contains(&"x".repeat(QUOTED_CELL_BYTES + 1)),
+                !message.contains(&"x".repeat(crate::exchange::csv_cell::QUOTED_CELL_BYTES + 1)),
                 "{message}"
             );
         }
