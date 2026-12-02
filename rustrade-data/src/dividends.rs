@@ -40,11 +40,10 @@
 //! declaration date of every distribution in it. The ex-date is public from then, but the amount
 //! only shortly before the ex-date. Alpha Vantage does this for SPY and IWM, whose declaration
 //! dates fall from over two months to more than a year before their ex-dates (as observed in
-//! 2026). For such a record,
-//! `known_at` is when the dividend's date became public, and using its amount from `known_at` is
-//! look-ahead. The record does not say which kind of declaration it holds; a caller that needs to
-//! know when the amount was public applies its own rule, such as treating the amount as a
-//! projection while the ex-date is far off.
+//! 2026). For such a record, `known_at` is when the dividend's date became public, and using its
+//! amount from `known_at` is look-ahead. The record does not say which kind of declaration it
+//! holds; a caller that needs to know when the amount was public applies its own rule, such as
+//! treating the amount as a projection while the ex-date is far off.
 //!
 //! # Amounts
 //! [`amount`](Dividend::amount) is per share as paid, in the currency the stock is quoted in. It
