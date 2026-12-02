@@ -69,6 +69,15 @@ alpha-vantage = ["dep:csv", "_paced-rest"]
 # home.treasury.gov. No account or key; a work of the US federal government, so not under
 # copyright. `csv` reads Treasury's archive files.
 us-treasury = ["dep:csv", "_paced-rest"]
+# Cboe: VIX-family index history and VX futures (expiries and per-contract daily settlements)
+# from Cboe's public files. No account or key.
+#
+# ⚠️ Cboe's website terms allow downloading the data for personal non-commercial use only, and
+# forbid redistributing it or building a product from it without Cboe's consent, whatever this
+# crate's own licence says. See `exchange::cboe` and https://www.cboe.com/terms/
+#
+# `csv` reads Cboe's files.
+cboe = ["dep:csv", "_paced-rest"]
 # Internal, not for users: the request-paced REST helpers (shared timeouts, client builder,
 # request pacing, base URL check) that the features above share. Each REST feature enables it, so
 # the code gates on this one name; enabling it alone adds no integration.
@@ -322,6 +331,14 @@ required-features = ["us-treasury"]
 [[test]]
 name = "us_treasury_live"
 required-features = ["us-treasury"]
+
+[[test]]
+name = "cboe_rest"
+required-features = ["cboe"]
+
+[[test]]
+name = "cboe_live"
+required-features = ["cboe"]
 
 # Examples that depend on optional features. Without `required-features`,
 # `cargo check --all-targets` (default features) fails to compile them.

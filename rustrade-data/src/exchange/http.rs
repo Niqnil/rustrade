@@ -103,7 +103,7 @@ pub(crate) async fn read_body_capped(
 }
 
 /// Why [`read_body_limited`] returned no body.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 #[derive(Debug)]
 pub(crate) enum LimitedBodyError {
     /// The body is longer than the limit.
@@ -117,7 +117,7 @@ pub(crate) enum LimitedBodyError {
 /// For payloads, unlike [`read_body_capped`]: a CSV cut at a byte budget can still parse, as a
 /// shorter file than the one served, so a body over the limit is an error and never truncated. A
 /// declared `Content-Length` over the limit fails before any byte is read.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) async fn read_body_limited(
     mut response: reqwest::Response,
     limit: usize,
@@ -143,8 +143,12 @@ pub(crate) async fn read_body_limited(
     Ok(body)
 }
 
+/// The User-Agent the file-reading clients send: this crate and its version.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+pub(crate) const USER_AGENT: &str = concat!("rustrade-data/", env!("CARGO_PKG_VERSION"));
+
 /// Why [`get_file`] returned no file.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 #[derive(Debug)]
 pub(crate) enum FileError {
     /// The request failed in transport, or the body was cut off midway.
@@ -155,10 +159,11 @@ pub(crate) enum FileError {
         /// Where it pointed, if it said.
         location: Option<String>,
     },
-    /// Any other status that is not a success, with its body read up to
-    /// [`MAX_ERROR_BODY_DOWNLOAD_BYTES`].
+    /// Any other status that is not a success, with the answer's content type and its body read
+    /// up to [`MAX_ERROR_BODY_DOWNLOAD_BYTES`].
     Status {
         status: reqwest::StatusCode,
+        content_type: String,
         body: String,
     },
     /// A success whose answer is a page (an error or verification page), not the file: its
@@ -172,7 +177,7 @@ pub(crate) enum FileError {
 ///
 /// Classifies every other answer as a [`FileError`] for the caller to map onto its own error type:
 /// what a status means (a missing file, a refusal) differs by provider.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) async fn get_file(
     http: &reqwest::Client,
     url: &str,
@@ -202,7 +207,11 @@ pub(crate) async fn get_file(
         let body = read_body_capped(response, MAX_ERROR_BODY_DOWNLOAD_BYTES)
             .await
             .unwrap_or_default();
-        return Err(FileError::Status { status, body });
+        return Err(FileError::Status {
+            status,
+            content_type,
+            body,
+        });
     }
     if is_html(&content_type) {
         return Err(FileError::Page { content_type });
@@ -222,7 +231,7 @@ pub(crate) async fn get_file(
 }
 
 /// Whether a content type is an HTML page.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) fn is_html(content_type: &str) -> bool {
     let media_type = content_type.split(';').next().unwrap_or_default().trim();
     media_type.eq_ignore_ascii_case("text/html")
@@ -231,7 +240,7 @@ pub(crate) fn is_html(content_type: &str) -> bool {
 
 /// Whether `body` opens with `<` after any byte-order mark and white space: a page, not CSV or
 /// JSON.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) fn starts_like_markup(body: &[u8]) -> bool {
     let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
     body.iter()
@@ -328,7 +337,7 @@ mod tests {
         assert_eq!(read.len(), MAX_ERROR_BODY_DOWNLOAD_BYTES);
     }
 
-    #[cfg(feature = "us-treasury")]
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
     #[test]
     fn pages_are_told_apart_by_type_or_by_their_first_byte() {
         assert!(is_html("text/html; charset=utf-8"));
@@ -345,7 +354,7 @@ mod tests {
         assert!(!starts_like_markup(b""));
     }
 
-    #[cfg(feature = "us-treasury")]
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
     async fn read_limited(body: &'static str, limit: usize) -> Result<Vec<u8>, LimitedBodyError> {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -360,7 +369,7 @@ mod tests {
         read_body_limited(response, limit).await
     }
 
-    #[cfg(feature = "us-treasury")]
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
     #[tokio::test]
     async fn a_payload_at_the_limit_is_read_whole_and_one_byte_over_is_refused() {
         assert_eq!(read_limited("0123456789", 10).await.unwrap(), b"0123456789");
@@ -373,7 +382,7 @@ mod tests {
 
     /// Serve `body` as one chunk of a chunked response, which declares no length, so the limit
     /// is checked while reading rather than up front. `wiremock` always sends a length.
-    #[cfg(feature = "us-treasury")]
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
     async fn read_limited_undeclared(
         body: &'static str,
         limit: usize,
@@ -403,7 +412,7 @@ mod tests {
         result
     }
 
-    #[cfg(feature = "us-treasury")]
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
     #[tokio::test]
     async fn an_undeclared_length_is_limited_while_reading() {
         assert_eq!(

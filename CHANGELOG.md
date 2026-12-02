@@ -22,6 +22,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   No account or key; the rates are a work of the US federal government. The client sends a
   `rustrade-data/<version>` User-Agent (Treasury answers a request without one with a 404 page),
   spaces requests one a second by default, does not follow redirects, and does not retry.
+- **`exchange::cboe`: VIX-family index history and VX futures from Cboe** (`rustrade-data`, new
+  feature `cboe`). **⚠️ Cboe's website terms allow its data for personal non-commercial use only:
+  copying or storing it for others, redistributing it, or building a product, service or index
+  from it needs Cboe's written consent** (<https://www.cboe.com/terms/>; see the module docs).
+  `CboeClient::index_history(&CboeIndex::VIX)` returns an index's whole daily history as
+  `IndexDay`s, for the VIX term structure (constants `VIX`, `VIX9D`, `VIX3M`, `VIX6M`, `VIX1Y`) or
+  any index Cboe publishes one for, including close-only histories such as `VVIX`.
+  `vx_expirations()` returns every VX contract, expired and listed, monthly and weekly, with its
+  expiry read from Cboe's final settlement prices and its list of listed contracts, never derived
+  from a rule (which gets holiday-moved expiries wrong). `vx_daily(expiry)` returns one contract's
+  daily rows as `VxDay`s, from 2013. Cboe writes "no value" as zero in its futures files (a day
+  with no trade; every 2013 settlement), so those prices are `None`, never zero. Rows are returned
+  as given, without consistency checks. Each row carries `known_at`: the end of its date in New
+  York for an index, the end of the next day for a VX row (Cboe revises open interest the next
+  day), capped at its fetch time. A missing file (Cboe's file servers answer 403 with an XML
+  `AccessDenied` body) is `CboeError::NotFound`, apart from a refusal by Cboe's website
+  (`CboeError::Blocked`). The client paces requests one a second by default, does not follow
+  redirects, and does not retry.
 
 - **`RequestAllowance`: a request allowance shared across clients and programs, and
   `AlphaVantageClient::with_allowance`** (`rustrade-data`; the client behind the `alpha-vantage`

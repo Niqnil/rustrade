@@ -81,13 +81,18 @@ pub mod alpha_vantage;
 #[cfg(feature = "us-treasury")]
 pub mod us_treasury;
 
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "cboe")]
+pub mod cboe;
+
 /// New York wall-clock times, shared by the providers that report US market times without an
 /// offset.
 #[cfg(any(
     feature = "thetadata",
     feature = "sec-edgar",
     feature = "alpha-vantage",
-    feature = "us-treasury"
+    feature = "us-treasury",
+    feature = "cboe"
 ))]
 pub(crate) mod new_york;
 
@@ -96,7 +101,7 @@ pub(crate) mod new_york;
 pub mod allowance;
 
 /// Strict reading of CSV cells, shared by the providers whose files are read whole.
-#[cfg(feature = "us-treasury")]
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) mod csv_cell;
 
 /// Even request spacing, shared by the REST providers whose limits are a request rate.
