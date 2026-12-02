@@ -144,6 +144,13 @@ pub enum SessionError {
 /// - No more than [`max_closure_days`](Self::max_closure_days) consecutive dates go without a
 ///   session, except past the dates the calendar knows, where it answers an error.
 ///
+/// A calendar that knows only a range of dates answers [`CalendarError::OutOfRange`] outside it.
+/// The provided methods also read the date either side of the dates an answer can lie on, in case
+/// a clock change moved a session across local midnight; an `OutOfRange` from one of those dates
+/// counts as no session there, so every answer that lies within the known dates is found. A
+/// session dated outside them is not seen, even one a clock change moved inside. Any other error
+/// from those dates is answered.
+///
 /// The provided methods answer [`CalendarError::Inconsistent`] where they see the first two
 /// broken. [`next_open_after`](Self::next_open_after) and
 /// [`next_close_after`](Self::next_close_after) answer an instant **strictly after** the one
@@ -185,11 +192,16 @@ pub trait SessionCalendar: Debug + Send + Sync {
         let date = local_date(self.zone(), instant);
         // A session dated `label` lies within the local dates `label - 1 ..= label + 1`, so one
         // containing `instant` is dated within a day of `instant`'s own date.
-        for label in [Some(date), date.yesterday().ok(), date.tomorrow().ok()]
+        if let Some(session) = checked_session_on(self, date)?
+            && session.contains(instant)
+        {
+            return Ok(Some(session));
+        }
+        for label in [date.yesterday().ok(), date.tomorrow().ok()]
             .into_iter()
             .flatten()
         {
-            if let Some(session) = checked_session_on(self, label)?
+            if let Some(session) = probed_session_on(self, label)?
                 && session.contains(instant)
             {
                 return Ok(Some(session));
@@ -319,6 +331,18 @@ fn checked_session_on<C: SessionCalendar + ?Sized>(
     Ok(session)
 }
 
+/// `calendar`'s session on `date`, a date read only in case a clock change moved its session
+/// across local midnight: no session if the calendar does not know the date.
+fn probed_session_on<C: SessionCalendar + ?Sized>(
+    calendar: &C,
+    date: Date,
+) -> Result<Option<Session>, CalendarError> {
+    match checked_session_on(calendar, date) {
+        Err(CalendarError::OutOfRange { .. }) => Ok(None),
+        answer => answer,
+    }
+}
+
 /// The first of `calendar`'s sessions after `after` that `wanted` accepts, where every session
 /// dated two days or more after `after`'s local date is accepted.
 fn first_session_after<C: SessionCalendar + ?Sized>(
@@ -335,7 +359,12 @@ fn first_session_after<C: SessionCalendar + ?Sized>(
     let days = calendar.max_closure_days().saturating_add(4);
     let mut previous: Option<Session> = None;
     for _ in 0..days {
-        if let Some(session) = checked_session_on(calendar, label)? {
+        let session = if label < date {
+            probed_session_on(calendar, label)?
+        } else {
+            checked_session_on(calendar, label)?
+        };
+        if let Some(session) = session {
             check_follows(previous, &session)?;
             if wanted(&session) {
                 return Ok(session);
@@ -362,14 +391,19 @@ fn for_each_session_between<C: SessionCalendar + ?Sized>(
     }
     // A session overlapping the range is dated within a day of the range's local dates.
     let zone = calendar.zone();
-    let first = local_date(zone, start);
-    let first = first.yesterday().unwrap_or(first);
-    let last = local_date(zone, end);
-    let last = last.tomorrow().unwrap_or(last);
+    let start_date = local_date(zone, start);
+    let end_date = local_date(zone, end);
+    let first = start_date.yesterday().unwrap_or(start_date);
+    let last = end_date.tomorrow().unwrap_or(end_date);
     let mut previous: Option<Session> = None;
     let mut label = first;
     loop {
-        if let Some(session) = checked_session_on(calendar, label)? {
+        let session = if label < start_date || label > end_date {
+            probed_session_on(calendar, label)?
+        } else {
+            checked_session_on(calendar, label)?
+        };
+        if let Some(session) = session {
             check_follows(previous, &session)?;
             if session.open < end && session.close > start {
                 visit(session);
@@ -2071,6 +2105,117 @@ mod tests {
         fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
             Ok((self.answer)(date))
         }
+    }
+
+    /// A [`DailySession`] that knows only the dates from `first` to `last`.
+    #[derive(Debug)]
+    struct Bounded {
+        rule: DailySession,
+        first: Date,
+        last: Date,
+    }
+
+    impl SessionCalendar for Bounded {
+        fn zone(&self) -> &TimeZone {
+            self.rule.zone()
+        }
+
+        fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+            if date < self.first || date > self.last {
+                return Err(CalendarError::out_of_range(date));
+            }
+            self.rule.session_on(date)
+        }
+    }
+
+    #[test]
+    fn a_calendar_knowing_a_range_of_dates_answers_on_its_first_and_last() {
+        // Monday 2026-11-16 to Friday 2026-11-20, New York: 09:30 EST = 14:30 UTC.
+        let calendar = Bounded {
+            rule: new_york_close(),
+            first: date(2026, 11, 16),
+            last: date(2026, 11, 20),
+        };
+        let monday_open = utc(2026, 11, 16, 14, 30, 0);
+        let friday_close = utc(2026, 11, 20, 21, 0, 0);
+
+        let monday = calendar.session_at(monday_open).unwrap().unwrap();
+        assert_eq!(monday.date(), date(2026, 11, 16));
+        assert_eq!(
+            calendar
+                .session_at(friday_close - minutes(1))
+                .unwrap()
+                .unwrap()
+                .date(),
+            date(2026, 11, 20)
+        );
+        assert_eq!(calendar.session_at(utc(2026, 11, 16, 12, 0, 0)), Ok(None));
+        assert_eq!(
+            calendar.next_close_after(utc(2026, 11, 16, 12, 0, 0)),
+            Ok(monday.close())
+        );
+        assert_eq!(
+            calendar.next_open_after(utc(2026, 11, 16, 12, 0, 0)),
+            Ok(monday_open)
+        );
+        assert_eq!(
+            calendar.next_close_after(friday_close - minutes(1)),
+            Ok(friday_close)
+        );
+        assert_eq!(
+            calendar.trading_time_between(monday_open, friday_close),
+            Ok(SignedDuration::from_mins(5 * 390))
+        );
+        assert_eq!(
+            calendar
+                .sessions_between(monday_open, friday_close)
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // An answer that lies past the known dates is still refused.
+        assert_eq!(
+            calendar.next_close_after(friday_close),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+        assert_eq!(
+            calendar.session_at(utc(2026, 11, 21, 15, 0, 0)),
+            Err(CalendarError::out_of_range(date(2026, 11, 21)))
+        );
+    }
+
+    /// A calendar that cannot be consulted on the day before an instant's: that error is
+    /// answered, unlike a date it does not know.
+    #[test]
+    fn an_error_other_than_out_of_range_on_a_neighbouring_date_is_answered() {
+        #[derive(Debug)]
+        struct FailsOn(DailySession, Date);
+
+        impl SessionCalendar for FailsOn {
+            fn zone(&self) -> &TimeZone {
+                self.0.zone()
+            }
+
+            fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+                if date == self.1 {
+                    return Err(CalendarError::unavailable("down"));
+                }
+                self.0.session_on(date)
+            }
+        }
+
+        let calendar = FailsOn(new_york_close(), date(2026, 11, 16));
+        // Tuesday 08:00 EST, before its open: both look at Monday.
+        let tuesday_morning = utc(2026, 11, 17, 13, 0, 0);
+        assert_eq!(
+            calendar.next_close_after(tuesday_morning),
+            Err(CalendarError::unavailable("down"))
+        );
+        assert_eq!(
+            calendar.session_at(tuesday_morning),
+            Err(CalendarError::unavailable("down"))
+        );
     }
 
     #[test]

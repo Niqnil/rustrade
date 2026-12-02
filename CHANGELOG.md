@@ -113,8 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than gaining an open it did not state. `CalendarError::OutOfRange` is keyed by date
   (`out_of_range(date)`), and gains `NoSessionWithin`, `InvertedRange`, `InvalidSession` (a clock
   change put a session's open at or after its close) and `Inconsistent` (a calendar answered a
-  session for another date, or two sessions overlap). A calendar implementing the old three
-  methods now implements `session_on` and `zone`. The simulated venue still reads only the
+  session for another date, or two sessions overlap), with an `invalid_session(date, source)`
+  constructor. A calendar implementing the old three methods now implements `session_on` and
+  `zone`. A calendar that knows only a range of dates answers `OutOfRange` past it; the scans
+  also read the date either side of an answer's in case a clock change moved a session across
+  midnight, and an `OutOfRange` there counts as no session, so the first and last known dates
+  answer. The simulated venue still reads only the
   close: a `SessionCalendarConfig::Daily` needs an open, which a day order does not use yet.
 
 - **`Dividend::known_at` documents a fund's schedule declaration** (`rustrade-data`). Some funds
