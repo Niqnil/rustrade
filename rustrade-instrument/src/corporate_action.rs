@@ -7,6 +7,9 @@ use jiff::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+mod split_history;
+pub use split_history::{SplitHistory, SplitHistoryError};
+
 /// A validated stock-split ratio: strictly positive (`> 0`).
 ///
 /// `SplitRatio` makes a degenerate ratio **unconstructible**. Every value is `> 0`, so the engine's
