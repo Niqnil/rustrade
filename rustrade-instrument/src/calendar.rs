@@ -414,9 +414,9 @@ fn for_each_session_between<C: SessionCalendar + ?Sized>(
     let mut previous: Option<Session> = None;
     let mut label = first;
     loop {
-        // Past the end's date, a session opens after the last one seen closes, so it overlaps
-        // the range only if that close is before `end`.
-        if label > end_date && previous.is_some_and(|previous| previous.close >= end) {
+        // Every session still to come opens after the last one seen closes, so none overlaps
+        // the range once that close is at or after `end`.
+        if previous.is_some_and(|previous| previous.close >= end) {
             return Ok(());
         }
         let session = if label < start_date {
