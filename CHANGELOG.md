@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`VERSION`: each crate's version as a constant** (`rustrade`, `rustrade-data`,
+  `rustrade-execution`, `rustrade-instrument`, `rustrade-integration`, `rustrade-pricing`). Store
+  it beside results a crate computed, such as a saved volatility surface, to tell when the library
+  that produced them changed. Your own crate cannot read a dependency's version, so this saves
+  copying it by hand. It changes on every release, and a build from a git checkout between
+  releases reports the last release's version.
+
 - **`exchange::us_treasury`: Treasury's daily par yield curve** (`rustrade-data`, new feature
   `us-treasury`). `UsTreasuryClient::par_yield_curve(dates)` returns a `ParYieldCurve` for every
   business day Treasury published in the range, from 1990, oldest first: each tenor's yield in

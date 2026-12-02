@@ -37,6 +37,23 @@ use derive_more::Constructor;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
+/// This crate's version, as set in its `Cargo.toml` (for example `"0.23.0"`).
+///
+/// Record it beside anything you store that this crate computed, so you can tell when the library
+/// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
+/// dependency's version: `env!("CARGO_PKG_VERSION")` there gives your crate's version, not this
+/// one's.
+///
+/// It changes on every release, including releases that leave this crate's behaviour as it was.
+/// A build from a git checkout between releases reports the last release's version, even where
+/// behaviour has changed since.
+///
+/// ```
+/// let stored_with = rustrade_instrument::VERSION;
+/// assert!(!stored_with.is_empty());
+/// ```
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Defines a global [`ExchangeId`](exchange::ExchangeId) enum covering all exchanges.
 pub mod exchange;
 
