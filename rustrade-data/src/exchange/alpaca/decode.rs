@@ -7,10 +7,12 @@
 //! [`AlpacaDecodeTransformer`] does the rest: it finds each message's instrument and stamps its
 //! event.
 
+use super::channel::AlpacaChannel;
 use crate::{
+    Identifier,
     error::DataError,
     event::MarketEvent,
-    exchange::Connector,
+    exchange::{Connector, ExchangeSub},
     subscription::{Map, SubscriptionKind},
     transformer::ExchangeTransformer,
 };
@@ -259,6 +261,18 @@ where
         .map_err(de::Error::custom)
 }
 
+/// Read a message's `S` (symbol) as the [`SubscriptionId`] of its symbol on `channel`.
+///
+/// The symbol is read as a [`SmolStr`], as the connection reads it to route the message, so a
+/// symbol written with a JSON escape (`"BTC\/USD"`) decodes here as it routes there, wherever `T`
+/// sits in the message. A symbol of up to 23 bytes is held inline, without allocating.
+pub(super) fn symbol_subscription_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    channel: AlpacaChannel,
+) -> Result<SubscriptionId, D::Error> {
+    SmolStr::deserialize(deserializer).map(|symbol| ExchangeSub::from((channel, symbol)).id())
+}
+
 /// A message's field name: `T`, or any other, kept to buffer its value.
 enum Key {
     Tag,
@@ -420,6 +434,67 @@ mod tests {
         both::<AlpacaStatus>(
             "s",
             r#""S":"AAPL","sc":"H","sm":"Trading Halt","rc":"T12","rm":"Halted","t":"2021-02-22T19:15:00Z","z":"C""#,
+        );
+    }
+
+    /// A symbol written with a JSON escape reads as the connection routes it, on every stream,
+    /// with `T` first (read straight from the frame) and later (read from the buffered fields).
+    #[test]
+    fn an_escaped_symbol_reads_as_its_unescaped_subscription_id_on_every_stream() {
+        use crate::exchange::alpaca::{
+            luld::AlpacaLuld, quote::AlpacaQuote, status::AlpacaStatus, trade::AlpacaTrade,
+        };
+
+        fn ids<M: DeserializeOwned>(
+            kind: &'static str,
+            fields: &str,
+            id: impl Fn(&M) -> &SubscriptionId,
+        ) -> [SubscriptionId; 2] {
+            [
+                format!(r#"[{{"T":"{kind}",{fields}}}]"#),
+                format!(r#"[{{{fields},"T":"{kind}"}}]"#),
+            ]
+            .map(|text| {
+                let messages: Vec<M> =
+                    messages_of_kind(&mut serde_json::Deserializer::from_str(&text), kind)
+                        .unwrap_or_else(|error| panic!("{text}: {error}"));
+                assert_eq!(messages.len(), 1, "{text}");
+                id(&messages[0]).clone()
+            })
+        }
+        let expected = |id: &str| [SubscriptionId::from(id), SubscriptionId::from(id)];
+
+        assert_eq!(
+            ids::<AlpacaTrade>(
+                "t",
+                r#""S":"BTC\/USD","i":456,"p":60000.5,"s":0.5,"tks":"B","t":"2026-05-02T14:00:00Z""#,
+                |m| &m.subscription_id,
+            ),
+            expected("trades|BTC/USD"),
+        );
+        assert_eq!(
+            ids::<AlpacaQuote>(
+                "q",
+                r#""S":"BTC\/USD","ap":60000.5,"as":1.0,"bp":60000.0,"bs":2.0,"t":"2026-05-02T14:00:00Z""#,
+                |m| &m.subscription_id,
+            ),
+            expected("quotes|BTC/USD"),
+        );
+        assert_eq!(
+            ids::<AlpacaLuld>(
+                "l",
+                r#""S":"BRK\u002EB","u":3.24,"d":2.65,"i":"B","t":"2023-04-06T13:34:45Z","z":"C""#,
+                |m| &m.subscription_id,
+            ),
+            expected("lulds|BRK.B"),
+        );
+        assert_eq!(
+            ids::<AlpacaStatus>(
+                "s",
+                r#""S":"BRK\u002EB","sc":"H","rc":"T12","t":"2021-02-22T19:15:00Z","z":"C""#,
+                |m| &m.subscription_id,
+            ),
+            expected("statuses|BRK.B"),
         );
     }
 

@@ -39,13 +39,9 @@
 
 use super::{
     channel::AlpacaChannel,
-    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind},
+    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind, symbol_subscription_id},
 };
-use crate::{
-    Identifier,
-    exchange::ExchangeSub,
-    subscription::price_band::{PriceBand, PriceBandUpdate},
-};
+use crate::subscription::price_band::{PriceBand, PriceBandUpdate};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_integration::subscription::SubscriptionId;
@@ -58,8 +54,7 @@ fn de_luld_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionId, D:
 where
     D: Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|symbol| ExchangeSub::from((AlpacaChannel::Lulds, symbol)).id())
+    symbol_subscription_id(deserializer, AlpacaChannel::Lulds)
 }
 
 /// Alpaca Limit Up-Limit Down message.

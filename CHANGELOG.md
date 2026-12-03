@@ -42,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Alpaca streams accept a symbol written with a JSON escape** (`rustrade-data`). The trade,
+  quote, LULD and status decoders read a message's symbol (`S`) only as text borrowed from the
+  frame, so a symbol holding an escape (`"BTC\/USD"`) failed the stream's whole frame, while the
+  shared connection unescapes it and routes the message to that stream. They now read it as the
+  connection does, and yield the message.
+
 - **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**
   (`rustrade-execution`). When a gap past local midnight carried a date's cutoff onto the next
   date, `DailyAccrual::next_boundary` searched from its instant's own date and could pass over it,

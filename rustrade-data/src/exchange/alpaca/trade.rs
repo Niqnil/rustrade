@@ -1,9 +1,10 @@
-use super::{channel::AlpacaChannel, decode::messages_of_kind};
+use super::{
+    channel::AlpacaChannel,
+    decode::{messages_of_kind, symbol_subscription_id},
+};
 use crate::{
-    Identifier,
     error::DataError,
     event::MarketEvent,
-    exchange::ExchangeSub,
     subscription::{Map, trade::PublicTrade},
     transformer::ExchangeTransformer,
 };
@@ -23,8 +24,7 @@ fn de_trade_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionId, D
 where
     D: serde::de::Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|symbol| ExchangeSub::from((AlpacaChannel::Trades, symbol)).id())
+    symbol_subscription_id(deserializer, AlpacaChannel::Trades)
 }
 
 /// Alpaca trade message.
