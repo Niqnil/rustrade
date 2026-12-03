@@ -40,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live hedging engine can itself list one order in two open positions, when a late fill it can no
   longer route opens a position of its own.
 
+- **A starting balance for an asset the instruments do not include is an error, not a panic**
+  (`rustrade`; **breaking**). `EngineStateBuilder::try_build` panicked on a balance whose exchange
+  asset the `IndexedInstruments` do not index, and so did `SystemBuilder::build`, though it
+  returns a `Result`. `try_build` now returns the new `EngineStateBuildError`:
+  `UnknownBalanceAsset` for such a balance, and `Position` wrapping the `PositionSeedError` it
+  returned before for an invalid seed or restored position. `RustradeError::PositionSeed` is
+  renamed `RustradeError::EngineStateBuild` and holds an `EngineStateBuildError`, so
+  `SystemBuilder::build` returns the balance case too. `EngineStateBuilder::build` still panics on
+  either.
+
 ### Fixed
 
 - **Alpaca streams accept a symbol written with a JSON escape** (`rustrade-data`). The trade,

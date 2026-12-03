@@ -24,7 +24,32 @@ use rustrade_instrument::{
     },
 };
 use rustrade_integration::collection::snapshot::Snapshot;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, warn};
+
+/// Why [`EngineStateBuilder::try_build`] refused the builder's data.
+///
+/// `#[non_exhaustive]`: a further check can be added without breaking downstream exhaustive
+/// matches.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
+#[non_exhaustive]
+pub enum EngineStateBuildError {
+    /// A [`PositionSeed`] given to [`EngineStateBuilder::positions`], or a [`PositionCheckpoint`]
+    /// given to [`EngineStateBuilder::restored_positions`], was invalid — see
+    /// [`PositionSeedError`].
+    #[error(transparent)]
+    Position(#[from] PositionSeedError),
+
+    /// A balance given to [`EngineStateBuilder::balances`] names an exchange asset the
+    /// [`IndexedInstruments`] do not index, so the engine has no state to hold it in.
+    #[error(
+        "balance names asset {} on {}, which the indexed instruments do not include",
+        .0.asset,
+        .0.exchange
+    )]
+    UnknownBalanceAsset(ExchangeAsset<AssetNameInternal>),
+}
 
 /// Builder utility for an [`EngineState`] instance.
 #[derive(Debug, Clone)]
@@ -203,8 +228,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// Note the internal implementation uses a `HashMap`, so duplicate
     /// `ExchangeAsset<AssetNameInternal>` keys are overwritten.
     ///
-    /// Each balance must name an exchange asset the [`IndexedInstruments`] index, or
-    /// [`Self::try_build`] and [`Self::build`] panic.
+    /// Each balance must name an exchange asset the [`IndexedInstruments`] index:
+    /// [`Self::try_build`] refuses any other as [`EngineStateBuildError::UnknownBalanceAsset`].
     pub fn balances<BalanceIter, KeyedBalance>(mut self, balances: BalanceIter) -> Self
     where
         BalanceIter: IntoIterator<Item = KeyedBalance>,
@@ -266,10 +291,10 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// If optional data is not provided (eg/ Balances), default values are used (eg/ zero Balance).
     ///
     /// # Panics
-    /// Panics if a [`PositionSeed`] provided via [`Self::positions`], or a [`PositionCheckpoint`]
-    /// provided via [`Self::restored_positions`], is invalid — see [`Self::try_build`], which
-    /// returns that as a [`PositionSeedError`] instead. Also panics, as [`Self::try_build`] does,
-    /// if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not index.
+    /// Panics if a [`PositionSeed`] provided via [`Self::positions`] or a [`PositionCheckpoint`]
+    /// provided via [`Self::restored_positions`] is invalid, or if [`Self::balances`] names an
+    /// exchange asset the [`IndexedInstruments`] do not index — see [`Self::try_build`], which
+    /// returns those as an [`EngineStateBuildError`] instead.
     pub fn build<InstrumentData>(self) -> EngineState<GlobalData, InstrumentData>
     where
         FnInstrumentData: Fn(
@@ -282,26 +307,27 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     }
 
     /// Use the builder data to generate the associated [`EngineState`], returning an error for
-    /// an invalid [`PositionSeed`] or restored [`PositionCheckpoint`] instead of panicking.
+    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`] or balance instead of
+    /// panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
     /// non-positive quantity, targets a slot another seed already filled, names a slot that
     /// does not fit the [`OmsMode`], or names an entering order another seed on its instrument
     /// named — see [`PositionSeedError`]. A restored position is rejected on the same grounds,
     /// except a shared entering order, and also if it names an asset the builder was not given;
-    /// see [`Self::restored_positions`].
+    /// see [`Self::restored_positions`]. Both are returned as [`EngineStateBuildError::Position`].
+    ///
+    /// A balance is rejected as [`EngineStateBuildError::UnknownBalanceAsset`] if it names an
+    /// exchange asset the [`IndexedInstruments`] do not index. Balances are checked before
+    /// positions, so a builder with both kinds of fault reports a balance.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
     /// rounded to one: at WARN when the instrument's spec gives no step, at DEBUG when it has no
     /// spec, as when a backtest runs without specs.
-    ///
-    /// # Panics
-    /// Panics if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not
-    /// index: unlike an invalid position, that is not returned as an error.
     pub fn try_build<InstrumentData>(
         self,
-    ) -> Result<EngineState<GlobalData, InstrumentData>, PositionSeedError>
+    ) -> Result<EngineState<GlobalData, InstrumentData>, EngineStateBuildError>
     where
         FnInstrumentData: Fn(
             &'a Keyed<InstrumentIndex, Instrument<Keyed<ExchangeIndex, ExchangeId>, AssetIndex>>,
@@ -336,13 +362,14 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
         // Update empty AssetStates from provided exchange asset Balances
         let mut assets = generate_empty_indexed_asset_states(instruments, balance_basis);
         for (key, balance) in balances {
-            assets
-                .asset_mut(&key)
-                .update_from_balance(Snapshot(&AssetBalance {
-                    asset: key.asset,
-                    balance,
-                    time_exchange: time_engine_start,
-                }))
+            let Some(state) = assets.0.get_mut(&key) else {
+                return Err(EngineStateBuildError::UnknownBalanceAsset(key));
+            };
+            state.update_from_balance(Snapshot(&AssetBalance {
+                asset: key.asset,
+                balance,
+                time_exchange: time_engine_start,
+            }))
         }
 
         // Key each exchange's ExpiryHandling by its ExchangeIndex, which is what an instrument
@@ -391,7 +418,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             let Some(state) = instruments.0.get_mut(&seed.instrument) else {
                 return Err(PositionSeedError::UnknownInstrument {
                     instrument: seed.instrument,
-                });
+                }
+                .into());
             };
             let contract_size = state.instrument.kind.contract_size();
             let quote = state.instrument.underlying.quote;
@@ -403,7 +431,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             let Some(state) = instruments.0.get_mut(restored.instrument()) else {
                 return Err(PositionSeedError::UnknownInstrument {
                     instrument: restored.instrument().clone(),
-                });
+                }
+                .into());
             };
             let exchange = indexed_instruments
                 .find_exchange(state.instrument.exchange)
@@ -538,7 +567,7 @@ mod tests {
         instruments: &IndexedInstruments,
         oms_mode: OmsMode,
         seeds: Vec<PositionSeed>,
-    ) -> Result<EngineState<(), ()>, PositionSeedError> {
+    ) -> Result<EngineState<(), ()>, EngineStateBuildError> {
         EngineState::builder(instruments, (), |_| ())
             .oms_mode(oms_mode)
             .positions(seeds)
@@ -1163,9 +1192,63 @@ mod tests {
         for (oms_mode, seeds, expected) in cases {
             assert_eq!(
                 try_build(&instruments, oms_mode, seeds).unwrap_err(),
-                expected
+                EngineStateBuildError::Position(expected)
             );
         }
+    }
+
+    fn balance(
+        exchange: ExchangeId,
+        asset: &str,
+    ) -> Keyed<ExchangeAsset<AssetNameInternal>, Balance> {
+        Keyed::new(
+            ExchangeAsset::new(exchange, AssetNameInternal::new(asset)),
+            Balance::new(dec!(2), dec!(1)),
+        )
+    }
+
+    /// A balance for an indexed exchange asset reaches its asset state. One for an asset the
+    /// instruments do not include, on a known exchange or an unknown one, is refused rather than
+    /// panicking, and is checked before the positions.
+    #[test]
+    fn a_balance_for_an_unindexed_asset_is_refused() {
+        let instruments = seed_instruments();
+        let usdt = ExchangeAsset::new(ExchangeId::BinanceSpot, AssetNameInternal::new("usdt"));
+
+        let state: EngineState<(), ()> = EngineState::builder(&instruments, (), |_| ())
+            .balances([balance(ExchangeId::BinanceSpot, "usdt")])
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            state.assets.asset(&usdt).balance.unwrap().value,
+            Balance::new(dec!(2), dec!(1))
+        );
+
+        for (exchange, asset) in [
+            (ExchangeId::BinanceSpot, "eth"),
+            (ExchangeId::Kraken, "usdt"),
+        ] {
+            let refused = EngineState::builder(&instruments, (), |_| ())
+                .balances([balance(exchange, asset)])
+                .positions([long_seed("unknown", dec!(1))])
+                .try_build::<()>()
+                .map(|_| ());
+            assert_eq!(
+                refused,
+                Err(EngineStateBuildError::UnknownBalanceAsset(
+                    ExchangeAsset::new(exchange, AssetNameInternal::new(asset))
+                ))
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to build EngineState: balance names asset eth on")]
+    fn build_panics_on_a_balance_for_an_unindexed_asset() {
+        let instruments = seed_instruments();
+        let _: EngineState<(), ()> = EngineState::builder(&instruments, (), |_| ())
+            .balances([balance(ExchangeId::BinanceSpot, "eth")])
+            .build();
     }
 
     /// An order may open seeded positions on two instruments, as a charge on its loan names its
