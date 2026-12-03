@@ -395,6 +395,12 @@ mod tests {
         ] {
             assert!(read_kind(text, "t").is_err(), "{text}");
         }
+
+        // The error says what was expected, as a log of the failed frame shows it.
+        let error = read_kind(r#"{"T":"t"}"#, "t").unwrap_err().to_string();
+        assert!(error.contains("an array of Alpaca messages"), "{error}");
+        let error = read_kind(r#"["t"]"#, "t").unwrap_err().to_string();
+        assert!(error.contains("an Alpaca message"), "{error}");
     }
 
     #[test]

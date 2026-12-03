@@ -230,4 +230,28 @@ mod tests {
         assert_eq!(trade.taker_side, Some(SmolStr::new("X")));
         assert!(trade.side().is_none());
     }
+
+    #[test]
+    fn a_frame_yields_its_trades_in_order_and_skips_its_other_messages() {
+        let frame: AlpacaTradeMessage = serde_json::from_str(
+            r#"[{"T":"t","S":"AAPL","i":1,"p":150.25,"s":100,"t":"2026-05-02T14:00:00Z"},
+                {"T":"q","S":"AAPL","ap":150.3,"as":1,"bp":150.2,"bs":2,"t":"2026-05-02T14:00:00Z"},
+                {"T":"subscription","trades":["AAPL","MSFT"],"quotes":[]},
+                {"T":"t","S":"MSFT","i":2,"p":410.5,"s":5,"t":"2026-05-02T14:00:01Z"}]"#,
+        )
+        .unwrap();
+
+        let trades: Vec<_> = frame
+            .0
+            .iter()
+            .map(|trade| (trade.subscription_id.as_ref(), trade.id, trade.price))
+            .collect();
+        assert_eq!(
+            trades,
+            vec![
+                ("trades|AAPL", 1, dec!(150.25)),
+                ("trades|MSFT", 2, dec!(410.5))
+            ]
+        );
+    }
 }
