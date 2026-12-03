@@ -94,7 +94,9 @@ impl SplitHistory {
 
     /// The schedule of the stock splits in `actions`, all for one instrument, each taking effect
     /// at midnight UTC on its effective date ([`split_effective_instant`], right for US
-    /// sessions). Actions other than stock splits are skipped.
+    /// sessions). Every action is a stock split today. A kind added later that does not move the
+    /// share basis is to be skipped, and the match on the kind has no catch-all arm, so adding one
+    /// forces that choice here. Every action, skipped or not, must be for the same instrument.
     ///
     /// # Errors
     /// - [`SplitHistoryError::MixedInstruments`] if an action is for another instrument than
@@ -135,8 +137,8 @@ impl SplitHistory {
     /// as-traded price at `at` was divided by to restate it as of `as_of`.
     ///
     /// `1` when no split falls in between, including whenever `as_of <= at`. `None` if the
-    /// product overflows [`Decimal`], or shrinks to zero, which only an implausible run of
-    /// reverse splits can do.
+    /// running product, taken in time order, overflows [`Decimal`], or if it shrinks to zero,
+    /// which only an implausible run of reverse splits can do.
     #[must_use]
     pub fn factor(&self, at: Timestamp, as_of: Timestamp) -> Option<Decimal> {
         // Splits are sorted, so those after `at` and up to `as_of` form one run.
@@ -467,5 +469,10 @@ mod tests {
         let history = SplitHistory::new([(ts("2021-01-01T00:00:00Z"), huge)]).unwrap();
         assert_eq!(history.unadjust_price(Decimal::MAX, at, as_of), None);
         assert_eq!(history.adjust_volume(Decimal::MAX, at, as_of), None);
+
+        // A factor that fits but a quotient that overflows.
+        let history = SplitHistory::new([(ts("2021-01-01T00:00:00Z"), tiny)]).unwrap();
+        assert_eq!(history.adjust_price(Decimal::MAX, at, as_of), None);
+        assert_eq!(history.unadjust_volume(Decimal::MAX, at, as_of), None);
     }
 }
