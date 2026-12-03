@@ -49,6 +49,11 @@ pub enum EngineStateBuildError {
         .0.exchange
     )]
     UnknownBalanceAsset(ExchangeAsset<AssetNameInternal>),
+
+    /// [`EngineStateBuilder::expiry_handling`] names an exchange none of the
+    /// [`IndexedInstruments`] trades on, so the setting would reach no instrument.
+    #[error("expiry handling set for {0}, an exchange none of the instruments trades on")]
+    UnknownExpiryExchange(ExchangeId),
 }
 
 /// Builder utility for an [`EngineState`] instance.
@@ -154,7 +159,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// closed twice, once by the engine and once by the venue.
     ///
     /// Calling this again for the same exchange replaces the earlier setting. An exchange none of
-    /// the instruments trades on is ignored, with a warning at build.
+    /// the instruments trades on is refused by [`Self::try_build`] as
+    /// [`EngineStateBuildError::UnknownExpiryExchange`].
     pub fn expiry_handling(mut self, exchange: ExchangeId, handling: ExpiryHandling) -> Self {
         self.expiry_handling.insert(exchange, handling);
         self
@@ -292,9 +298,10 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     ///
     /// # Panics
     /// Panics if a [`PositionSeed`] provided via [`Self::positions`] or a [`PositionCheckpoint`]
-    /// provided via [`Self::restored_positions`] is invalid, or if [`Self::balances`] names an
-    /// exchange asset the [`IndexedInstruments`] do not index — see [`Self::try_build`], which
-    /// returns those as an [`EngineStateBuildError`] instead.
+    /// provided via [`Self::restored_positions`] is invalid, if [`Self::balances`] names an
+    /// exchange asset the [`IndexedInstruments`] do not index, or if [`Self::expiry_handling`]
+    /// names an exchange none of them trades on — see [`Self::try_build`], which returns those as
+    /// an [`EngineStateBuildError`] instead.
     pub fn build<InstrumentData>(self) -> EngineState<GlobalData, InstrumentData>
     where
         FnInstrumentData: Fn(
@@ -307,8 +314,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     }
 
     /// Use the builder data to generate the associated [`EngineState`], returning an error for
-    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`] or balance instead of
-    /// panicking.
+    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`], balance or expiry handling
+    /// instead of panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
     /// non-positive quantity, targets a slot another seed already filled, names a slot that
@@ -318,9 +325,14 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// see [`Self::restored_positions`]. Both are returned as [`EngineStateBuildError::Position`].
     ///
     /// A balance is rejected as [`EngineStateBuildError::UnknownBalanceAsset`] if it names an
-    /// exchange asset the [`IndexedInstruments`] do not index. Only one is reported: with several,
-    /// which one is unspecified. Balances are checked before positions, so a builder with both
-    /// kinds of fault reports a balance.
+    /// exchange asset the [`IndexedInstruments`] do not index, and an
+    /// [`expiry_handling`](Self::expiry_handling) as
+    /// [`EngineStateBuildError::UnknownExpiryExchange`] if it names an exchange none of them
+    /// trades on.
+    ///
+    /// Only the first fault found is reported. Balances are checked first, then expiry handling,
+    /// then positions; among several faulty balances, or several unknown expiry exchanges, which
+    /// one is reported is unspecified.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
@@ -374,24 +386,17 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
         }
 
         // Key each exchange's ExpiryHandling by its ExchangeIndex, which is what an instrument
-        // state carries. An exchange outside the index has no instrument to apply it to.
-        let expiry_handling: FnvHashMap<ExchangeIndex, ExpiryHandling> = expiry_handling
+        // state carries. An exchange outside the index has no instrument to apply it to, so it is
+        // refused rather than leaving the instruments the caller meant on the default.
+        let expiry_handling = expiry_handling
             .into_iter()
-            .filter_map(
-                |(exchange, handling)| match instruments.find_exchange_index(exchange) {
-                    Ok(index) => Some((index, handling)),
-                    Err(_) => {
-                        warn!(
-                            %exchange,
-                            ?handling,
-                            "EngineStateBuilder::expiry_handling names an exchange no instrument \
-                             trades on — ignored"
-                        );
-                        None
-                    }
-                },
-            )
-            .collect();
+            .map(|(exchange, handling)| {
+                instruments
+                    .find_exchange_index(exchange)
+                    .map(|index| (index, handling))
+                    .map_err(|_| EngineStateBuildError::UnknownExpiryExchange(exchange))
+            })
+            .collect::<Result<FnvHashMap<ExchangeIndex, ExpiryHandling>, _>>()?;
 
         log_unavailable_quantity_steps(instruments);
 
@@ -608,13 +613,12 @@ mod tests {
     }
 
     /// [`EngineStateBuilder::expiry_handling`] reaches every instrument of the named exchange and
-    /// no other; an exchange no instrument trades on is ignored.
+    /// no other.
     #[test]
     fn expiry_handling_reaches_only_the_named_exchanges_instruments() {
         let instruments = seed_instruments();
         let state: EngineState<(), ()> = EngineState::builder(&instruments, (), |_| ())
             .expiry_handling(ExchangeId::BinanceFuturesUsd, ExpiryHandling::Venue)
-            .expiry_handling(ExchangeId::Kraken, ExpiryHandling::Venue)
             .build();
 
         let handling = |name: &str| {
@@ -627,6 +631,35 @@ mod tests {
         assert_eq!(
             handling(SPOT),
             ExpiryHandling::Engine(LongOptionExpiry::Exercise)
+        );
+    }
+
+    /// Expiry handling for an exchange no instrument trades on is refused rather than ignored,
+    /// after the balances and before the positions.
+    #[test]
+    fn expiry_handling_for_an_exchange_no_instrument_trades_on_is_refused() {
+        let instruments = seed_instruments();
+        let build = |balances: Vec<Keyed<ExchangeAsset<AssetNameInternal>, Balance>>| {
+            EngineState::builder(&instruments, (), |_| ())
+                .balances(balances)
+                .expiry_handling(ExchangeId::BinanceFuturesUsd, ExpiryHandling::Venue)
+                .expiry_handling(ExchangeId::Kraken, ExpiryHandling::Venue)
+                .positions([long_seed("unknown", dec!(1))])
+                .try_build::<()>()
+                .map(|_| ())
+        };
+
+        assert_eq!(
+            build(vec![]),
+            Err(EngineStateBuildError::UnknownExpiryExchange(
+                ExchangeId::Kraken
+            ))
+        );
+        assert_eq!(
+            build(vec![balance(ExchangeId::BinanceSpot, "eth")]),
+            Err(EngineStateBuildError::UnknownBalanceAsset(
+                ExchangeAsset::new(ExchangeId::BinanceSpot, AssetNameInternal::new("eth"))
+            ))
         );
     }
 

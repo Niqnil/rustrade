@@ -118,8 +118,9 @@ pub enum RustradeError {
         limit: usize,
     },
 
-    /// The data given for the engine's starting state was invalid, such as a position seed or a
-    /// balance for an asset the instruments do not include — see [`EngineStateBuildError`].
+    /// The data given for the engine's starting state was invalid, such as a position seed, a
+    /// balance for an asset the instruments do not include, or expiry handling for an exchange
+    /// none of them trades on — see [`EngineStateBuildError`].
     ///
     /// # Appended deliberately
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
