@@ -31,6 +31,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads it: 18–27% less time per message, measured on stock trade frames. What is routed where
   is unchanged.
 
+- **Hyperliquid streams decode a book or trade frame in about half the time** (`rustrade-data`).
+  `HyperliquidBookMessage` and `HyperliquidMessage` named the frame's kind in `channel` and were
+  read through a serde internally tagged enum, which copies the whole `data` field (every book
+  level, every trade) into a buffer before reading it from that copy. They now read `channel`
+  first, as Hyperliquid writes it, decode `data` straight from the frame or skip a frame of
+  another channel as they read it, and buffer `data` only when it comes before `channel`. Per
+  frame: 45% and 55% less time on a book of 1 and 20 levels a side, 39% and 47% on 1 and 10
+  trades. What each stream yields from a frame Hyperliquid sends is unchanged. One form the
+  derive accepted is now refused: a frame written as an array (`["l2Book", {..}]`) instead of an
+  object, which Hyperliquid does not send.
+
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new
   `PositionSeedError::DuplicateOrder`, inside `EngineStateBuildError::Position` (see the entry
@@ -72,8 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `de_str_f64_epoch_ms_as_timestamp`), along with `de_str_decimal_epoch_s_as_timestamp`, read the
   string only as text borrowed from the input. So a value written with a JSON escape (`"45\u0030"`)
   failed, and so did every value read from a `serde_json::Value` or from a reader. They now parse
-  the string in place, still without copying it, whether it is borrowed, unescaped or owned. A
-  value that is not a string is refused as before.
+  the string in place, still without copying it, whether it is borrowed, unescaped or owned, and
+  a string borrowed from the input decodes as fast as before. A value that is not a string is
+  refused as before.
 
 - **Alpaca streams accept a symbol written with a JSON escape** (`rustrade-data`). The trade,
   quote, LULD and status decoders read a message's symbol (`S`) only as text borrowed from the
