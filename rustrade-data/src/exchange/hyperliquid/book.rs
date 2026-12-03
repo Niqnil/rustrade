@@ -1,4 +1,4 @@
-use super::HyperliquidChannel;
+use super::{HyperliquidChannel, decode::channel_data};
 use crate::{
     Identifier,
     books::{Level, OrderBook, OrderBookTimes},
@@ -10,7 +10,7 @@ use crate::{
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_integration::{serde::de::de_str, subscription::SubscriptionId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::SmolStr;
 
 /// Hyperliquid L2 order book WebSocket message.
@@ -29,14 +29,22 @@ use smol_str::SmolStr;
 ///     }
 /// }
 /// ```
-#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+///
+/// Decoding reads `channel` first, as Hyperliquid writes it, and decodes `data` straight from
+/// the frame, skipping the `data` of any other channel as it reads it; a frame of any other
+/// channel is [`Self::Other`].
+#[derive(Clone, PartialEq, Debug, Serialize)]
 #[serde(tag = "channel", rename_all = "camelCase")]
 pub enum HyperliquidBookMessage {
-    L2Book {
-        data: HyperliquidL2BookData,
-    },
-    #[serde(other)]
+    L2Book { data: HyperliquidL2BookData },
     Other,
+}
+
+impl<'de> Deserialize<'de> for HyperliquidBookMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        channel_data(deserializer, HyperliquidChannel::L2Book.as_ref())
+            .map(|data| data.map_or(Self::Other, |data| Self::L2Book { data }))
+    }
 }
 
 /// L2 order book data from Hyperliquid.
@@ -200,6 +208,49 @@ mod tests {
         assert_eq!(data.levels.len(), 2);
         assert_eq!(data.levels[0].len(), 2);
         assert_eq!(data.levels[1].len(), 2);
+    }
+
+    #[test]
+    fn test_de_book_message_by_channel() {
+        let data = r#"{"coin":"BTC","time":1704067200000,"levels":[[{"px":"45000.0","sz":"1.5","n":3}],[]]}"#;
+        let want = HyperliquidBookMessage::L2Book {
+            data: HyperliquidL2BookData {
+                coin: SmolStr::new_static("BTC"),
+                time: 1704067200000,
+                levels: vec![
+                    vec![HyperliquidBookLevel {
+                        px: dec!(45000.0),
+                        sz: dec!(1.5),
+                        n: 3,
+                    }],
+                    vec![],
+                ],
+            },
+        };
+        for frame in [
+            format!(r#"{{"channel":"l2Book","data":{data}}}"#),
+            format!(r#"{{"data":{data},"channel":"l2Book"}}"#),
+        ] {
+            let message: HyperliquidBookMessage = serde_json::from_str(&frame).unwrap();
+            assert_eq!(message, want, "{frame}");
+        }
+        let round_trip = serde_json::to_string(&want).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HyperliquidBookMessage>(&round_trip).unwrap(),
+            want
+        );
+
+        // A frame of another channel, such as trades on a shared socket, is `Other`.
+        for frame in [
+            r#"{"channel":"trades","data":[{"coin":"BTC","side":"A","px":"1","sz":"1","time":1,"tid":1}]}"#,
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe"}}"#,
+            r#"{"channel":"pong"}"#,
+        ] {
+            let message: HyperliquidBookMessage = serde_json::from_str(frame).unwrap();
+            assert_eq!(message, HyperliquidBookMessage::Other, "{frame}");
+            let book: HyperliquidL2Book = serde_json::from_str(frame).unwrap();
+            assert!(book.data.is_none() && book.id().is_none(), "{frame}");
+        }
     }
 
     #[test]

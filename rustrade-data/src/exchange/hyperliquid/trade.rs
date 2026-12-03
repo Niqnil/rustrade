@@ -1,4 +1,4 @@
-use super::HyperliquidChannel;
+use super::{HyperliquidChannel, decode::channel_data};
 use crate::{
     Identifier,
     error::DataError,
@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 
 /// Hyperliquid trades WebSocket message.
@@ -32,14 +32,22 @@ use smol_str::{SmolStr, format_smolstr};
 ///     ]
 /// }
 /// ```
-#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+///
+/// Decoding reads `channel` first, as Hyperliquid writes it, and decodes `data` straight from
+/// the frame, skipping the `data` of any other channel as it reads it; a frame of any other
+/// channel is [`Self::Other`].
+#[derive(Clone, PartialEq, Debug, Serialize)]
 #[serde(tag = "channel", rename_all = "camelCase")]
 pub enum HyperliquidMessage {
-    Trades {
-        data: Vec<HyperliquidTradeData>,
-    },
-    #[serde(other)]
+    Trades { data: Vec<HyperliquidTradeData> },
     Other,
+}
+
+impl<'de> Deserialize<'de> for HyperliquidMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        channel_data(deserializer, HyperliquidChannel::Trades.as_ref())
+            .map(|data| data.map_or(Self::Other, |data| Self::Trades { data }))
+    }
 }
 
 /// Single trade data from Hyperliquid.
@@ -206,6 +214,45 @@ mod tests {
 
         let trade: HyperliquidTrade = serde_json::from_str(input).unwrap();
         assert_eq!(trade.trades.len(), 2);
+    }
+
+    #[test]
+    fn test_de_trade_message_by_channel() {
+        let data = r#"[{"coin":"ETH","side":"B","px":"3000.0","sz":"1.0","time":1704067200000,"hash":"0x1","tid":1}]"#;
+        let want = HyperliquidMessage::Trades {
+            data: vec![HyperliquidTradeData {
+                coin: SmolStr::new_static("ETH"),
+                side: SmolStr::new_static("B"),
+                px: dec!(3000.0),
+                sz: dec!(1.0),
+                time: 1704067200000,
+                tid: 1,
+            }],
+        };
+        for frame in [
+            format!(r#"{{"channel":"trades","data":{data}}}"#),
+            format!(r#"{{"data":{data},"channel":"trades"}}"#),
+        ] {
+            let message: HyperliquidMessage = serde_json::from_str(&frame).unwrap();
+            assert_eq!(message, want, "{frame}");
+        }
+        let round_trip = serde_json::to_string(&want).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HyperliquidMessage>(&round_trip).unwrap(),
+            want
+        );
+
+        // A frame of another channel, such as a book on a shared socket, is `Other`.
+        for frame in [
+            r#"{"channel":"l2Book","data":{"coin":"ETH","time":1,"levels":[[],[]]}}"#,
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe"}}"#,
+            r#"{"channel":"pong"}"#,
+        ] {
+            let message: HyperliquidMessage = serde_json::from_str(frame).unwrap();
+            assert_eq!(message, HyperliquidMessage::Other, "{frame}");
+            let trade: HyperliquidTrade = serde_json::from_str(frame).unwrap();
+            assert!(trade.trades.is_empty() && trade.id().is_none(), "{frame}");
+        }
     }
 
     fn make_trade(side: &str) -> HyperliquidTradeData {
