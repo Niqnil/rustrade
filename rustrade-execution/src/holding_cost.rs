@@ -368,12 +368,16 @@ impl DailyAccrual {
 
     /// The first cutoff strictly after `after`.
     ///
+    /// The search starts at the local date before `after`'s: a daylight-saving gap that runs past
+    /// local midnight places that date's cutoff on `after`'s date, possibly still ahead of it.
+    ///
     /// # Panics
     /// If an [`AccrualDays::Settlement`] calendar has no business day within ten years of
     /// `after`: a calendar that never settles is a mis-specified fixture. And if the cutoff falls
     /// beyond the last instant a [`Timestamp`] holds, in the year 9999.
     pub fn next_boundary(&self, after: Timestamp) -> Timestamp {
-        let mut date = self.zone.to_datetime(after).date();
+        let local = self.zone.to_datetime(after).date();
+        let mut date = local.yesterday().unwrap_or(local);
 
         for _ in 0..CUTOFF_SEARCH_DAYS {
             if self.has_cutoff(date) {
@@ -398,11 +402,17 @@ impl DailyAccrual {
     }
 
     /// How many days the charge at `boundary`, one of this accrual's cutoffs, covers.
+    ///
+    /// Under [`AccrualDays::Settlement`] the days are counted from the date whose cutoff
+    /// `boundary` is. That is `boundary`'s own local date, unless a daylight-saving gap past
+    /// local midnight moved the previous date's cutoff onto it. Samoa skipped Friday 2011-12-30
+    /// whole, so that Friday's 16:00 cutoff fell at 16:00 on Saturday the 31st, and with a
+    /// weekday calendar and no lag it charges Friday to Monday: 3 days.
     pub fn days(&self, boundary: Timestamp) -> u32 {
         match &self.days {
             AccrualDays::Calendar => 1,
             AccrualDays::Settlement { calendar, lag } => {
-                let date = self.zone.to_datetime(boundary).date();
+                let date = self.cutoff_date(boundary);
                 let settles = add_business_days(calendar.as_ref(), date, *lag);
                 let next_settles = add_business_days(
                     calendar.as_ref(),
@@ -419,6 +429,21 @@ impl DailyAccrual {
         match &self.days {
             AccrualDays::Calendar => true,
             AccrualDays::Settlement { calendar, .. } => calendar.is_business_day(date),
+        }
+    }
+
+    /// The local date whose cutoff `boundary` is: `boundary`'s own date, or the date before when
+    /// that date has a cutoff and a gap moved it to `boundary`.
+    fn cutoff_date(&self, boundary: Timestamp) -> Date {
+        let local = self.zone.to_datetime(boundary).date();
+        match local.yesterday() {
+            Ok(previous)
+                if self.has_cutoff(previous)
+                    && instant_at_local(&self.zone, previous, self.cutoff) == Some(boundary) =>
+            {
+                previous
+            }
+            _ => local,
         }
     }
 
@@ -929,6 +954,29 @@ mod tests {
                 utc("2012-01-01T02:00:00Z"),
             ]
         );
+    }
+
+    /// Samoa's skipped Friday 2011-12-30 is a business day of a weekday calendar, and its 16:00
+    /// cutoff fell at 16:00 on Saturday the 31st. From earlier that Saturday the next cutoff is
+    /// Friday's, not Monday's, and it charges Friday to Monday.
+    #[test]
+    fn a_skipped_business_day_is_charged_from_its_own_date() {
+        let accrual = DailyAccrual::new(
+            cutoff(16),
+            zone::get("Pacific/Apia").unwrap(),
+            settlement(0, &[]),
+            DayCount::Act360,
+        );
+        let friday = utc("2011-12-31T02:00:00Z"); // 16:00 +14:00 on Saturday the 31st
+
+        // 15:00 on Saturday, local time: the Friday's cutoff is still ahead.
+        assert_eq!(accrual.next_boundary(utc("2011-12-31T01:00:00Z")), friday);
+        assert_eq!(accrual.next_boundary(utc("2011-12-30T02:00:00Z")), friday);
+        assert_eq!(accrual.days(friday), 3, "Friday, Saturday and Sunday");
+        // Thursday's charge is untouched: Thursday to Friday.
+        assert_eq!(accrual.days(utc("2011-12-30T02:00:00Z")), 1);
+        // Then Monday's.
+        assert_eq!(accrual.next_boundary(friday), utc("2012-01-02T02:00:00Z"));
     }
 
     /// 01:30 happens twice in New York on 2026-11-01; the cutoff is the first, in daylight time.
