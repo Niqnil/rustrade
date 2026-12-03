@@ -25,10 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cubic through the four nearest grid nodes, so the stencil switched as the spot crossed a node and
   delta stepped by about 1e-6 for a one-ulp change in the spot. It now reads price, delta and gamma
   from a natural cubic spline through every node, which keeps all three continuous in the spot. On
-  exact option values the read's error is also smaller (delta's about ten times, gamma's three to
-  four). Prices and vega and rho change in about the ninth significant digit, delta in the sixth,
-  gamma and theta in the fourth, so results pinned to the bit change once. The exercise-region
-  shortcut is unchanged.
+  exact option values the read's error is also smaller (delta's about ten times, gamma's two and a
+  half to four). Prices and vega and rho change in about the ninth significant digit, delta in the
+  sixth, gamma and theta in the fourth, so results pinned to the bit change once. The
+  exercise-region shortcut is unchanged.
 
 ## [0.24.0] - 2026-12-03
 

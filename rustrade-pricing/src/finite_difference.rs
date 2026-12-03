@@ -683,8 +683,10 @@ impl Solver<'_> {
         // value and first two derivatives are continuous across nodes, so price, delta and gamma
         // move smoothly as the spot crosses one; a cubic through only the four nearest nodes
         // switched stencil there, and delta stepped. Zero curvature at the grid's edges is wrong
-        // for the option, but the error it starts shrinks by about 3.7 times a node inward, so
-        // at the spot, far inside, it is lost below rounding.
+        // for the option, but the error it starts shrinks by about 3.7 times a node inward. The
+        // spot is about a third of the grid from either edge, so on the default grid it is lost
+        // below rounding there; on a grid of a few dozen steps some remains, but such a grid is
+        // far from converged anyway.
         let position = (y_spot - grid.y_min) / grid.dy;
         let node = index_below(position).min(n - 1);
         let u = position - node as f64;
@@ -1002,6 +1004,8 @@ impl Factorization {
 fn natural_spline_curvatures(values: &[f64]) -> Vec<f64> {
     let n = values.len() - 1;
     let mut curvature = vec![0.0; n + 1];
+    // No inside row: the spline is the straight line through the nodes. This also keeps the
+    // back-substitution's `n - 1` from underflowing.
     if n < 2 {
         return curvature;
     }
@@ -2059,9 +2063,9 @@ mod tests {
     #[test]
     fn the_spot_is_read_exactly_from_a_cubic() {
         // The read is a natural spline, whose zero end curvature a cubic does not have, but the
-        // error that starts at the edges is lost long before the spot, so values on a cubic in y
-        // give back its value and derivatives there. A strike off the spot and a yield keep the
-        // spot between nodes.
+        // error that starts at the edges is lost long before the default grid's spot, so values on
+        // a cubic in y give back its value and derivatives there. A strike off the spot and a
+        // yield keep the spot between nodes.
         let inputs =
             OptionInputs::new(Call, European, 100.0, 94.7, 0.5, 0.04).with_dividend_yield(0.01);
         with_solver(&inputs, 0.2, |solver| {
@@ -2152,6 +2156,33 @@ mod tests {
             );
             assert_close(above.gamma, below.gamma, 1e-9, "gamma");
         });
+    }
+
+    #[test]
+    fn natural_spline_curvatures_solve_the_spline_equations() {
+        // Solved by hand from `m[i-1] + 4·m[i] + m[i+1] = 6·(v[i-1] - 2·v[i] + v[i+1])` with zero
+        // ends. Four nodes have two inside rows, so the back-substitution runs.
+        let close = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} vs {want:?}");
+            }
+        };
+        close(natural_spline_curvatures(&[2.0]), &[0.0]);
+        close(natural_spline_curvatures(&[2.0, 5.0]), &[0.0, 0.0]);
+        close(
+            natural_spline_curvatures(&[0.0, 1.0, 0.0]),
+            &[0.0, -3.0, 0.0],
+        );
+        close(
+            natural_spline_curvatures(&[0.0, 1.0, 0.0, 0.0]),
+            &[0.0, -3.6, 2.4, 0.0],
+        );
+        // A straight line has no curvature.
+        close(
+            natural_spline_curvatures(&[1.0, 3.0, 5.0, 7.0, 9.0]),
+            &[0.0; 5],
+        );
     }
 
     #[test]
