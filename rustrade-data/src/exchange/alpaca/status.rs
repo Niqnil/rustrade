@@ -49,13 +49,9 @@
 
 use super::{
     channel::AlpacaChannel,
-    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind},
+    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind, symbol_subscription_id},
 };
-use crate::{
-    Identifier,
-    exchange::ExchangeSub,
-    subscription::trading_status::{HaltReason, TradingState, TradingStatus},
-};
+use crate::subscription::trading_status::{HaltReason, TradingState, TradingStatus};
 use fnv::FnvHashSet;
 use jiff::Timestamp;
 use rustrade_integration::subscription::SubscriptionId;
@@ -68,8 +64,7 @@ fn de_status_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionId, 
 where
     D: Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|symbol| ExchangeSub::from((AlpacaChannel::Statuses, symbol)).id())
+    symbol_subscription_id(deserializer, AlpacaChannel::Statuses)
 }
 
 /// Alpaca trading status message.
