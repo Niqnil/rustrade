@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**
+  (`rustrade-execution`). When a gap past local midnight carried a date's cutoff onto the next
+  date, `DailyAccrual::next_boundary` searched from its instant's own date and could pass over it,
+  and `DailyAccrual::days` counted settlement days from the date the cutoff landed on, not the
+  date it belongs to. In `Pacific/Apia`, which skipped Friday 2011-12-30, an
+  `AccrualDays::Settlement` accrual on a weekday calendar now finds that Friday's cutoff (at 16:00
+  on Saturday the 31st) from Saturday morning, and charges it Friday to Monday, 3 days. On a
+  calendar that also trades on Saturdays, Friday's and Saturday's cutoffs fall on that same
+  instant, and the one charge covers both dates, Friday to Monday.
+  `SessionCalendar::session_close_on` documents that it answers by its instant's own date in that
+  case.
+
 ## [0.24.0] - 2026-12-03
 
 ### Added
