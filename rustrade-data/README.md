@@ -76,6 +76,7 @@ Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 | **Alpha Vantage** | `AlphaVantageClient::new(api_key)` | Spot (Equities) | Earnings releases (coming and past), cash dividends, stock splits (REST, not a subscription) |
 | **SEC EDGAR** | `SecEdgarClient::new(user_agent)` | Spot (Equities) | Earnings releases (past; REST, not a subscription) |
 | **Cboe** (public files) | `CboeClient::new()` | Indices, Future (VX) | VIX-family index history, VX expiries and daily settlements (REST, not a subscription) |
+| **US Treasury** (public files) | `UsTreasuryClient::new()` | — | Daily par yield curve, from 1990 (REST, not a subscription) |
 | **ThetaData** (REST, via a running Theta Terminal) | `ThetaDataClient::new()` | Option, Spot (Equities), indices | Quotes, Candles, open interest, end-of-day, snapshots (historical; not a subscription) |
 
 > **⚠️ London Strategic Edge data is NOT redistributable, and organisations need a licence.**
