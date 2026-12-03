@@ -246,7 +246,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     ///
     /// Validated by [`Self::try_build`] like a [`PositionSeed`]: an unknown instrument or asset, a
     /// slot another restored position or seed already filled, or a non-netting slot under
-    /// [`OmsMode::Netting`], is refused. Repeated calls append.
+    /// [`OmsMode::Netting`], is refused. Unlike seeds, a restored position may list an entering
+    /// order that another restored position or a seed lists, as a live hedging engine can leave
+    /// it; see [`PositionSeedError::DuplicateOrder`]. Repeated calls append.
     pub fn restored_positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionCheckpoint>,
@@ -278,8 +280,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// an invalid [`PositionSeed`] instead of panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
-    /// non-positive quantity, targets a slot another seed already filled, or names a slot that
-    /// does not fit the [`OmsMode`] — see [`PositionSeedError`].
+    /// non-positive quantity, targets a slot another seed already filled, names a slot that
+    /// does not fit the [`OmsMode`], or names an entering order another seed on its instrument
+    /// named — see [`PositionSeedError`].
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
@@ -1127,6 +1130,23 @@ mod tests {
                     position_id: PositionId::new("a"),
                 },
             ),
+            (
+                OmsMode::Hedging,
+                vec![
+                    long_seed(SPOT, dec!(1))
+                        .with_position_id(PositionId::new("a"))
+                        .with_orders_enter(["x", "shared"].map(OrderId::new)),
+                    long_seed(SPOT, dec!(2))
+                        .with_position_id(PositionId::new("b"))
+                        .with_orders_enter(["y", "shared"].map(OrderId::new)),
+                ],
+                PositionSeedError::DuplicateOrder {
+                    instrument: spot.clone(),
+                    order_id: OrderId::new("shared"),
+                    position_id: PositionId::new("b"),
+                    other_position_id: PositionId::new("a"),
+                },
+            ),
         ];
 
         for (oms_mode, seeds, expected) in cases {
@@ -1135,6 +1155,42 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// An order may open seeded positions on two instruments, as a charge on its loan names its
+    /// instrument; and two hedging seeds on one instrument may name different orders.
+    #[test]
+    fn an_order_may_open_seeds_on_two_instruments() {
+        let instruments = seed_instruments();
+        let state = try_build(
+            &instruments,
+            OmsMode::Hedging,
+            vec![
+                long_seed(SPOT, dec!(1))
+                    .with_position_id(PositionId::new("a"))
+                    .with_orders_enter([OrderId::new("shared")]),
+                long_seed(PERP, dec!(1))
+                    .with_position_id(PositionId::new("a"))
+                    .with_orders_enter([OrderId::new("shared")]),
+                long_seed(SPOT, dec!(1))
+                    .with_position_id(PositionId::new("b"))
+                    .with_orders_enter([OrderId::new("other")]),
+            ],
+        )
+        .unwrap();
+
+        let positions = |name: &str| {
+            &state
+                .instruments
+                .instrument(&InstrumentNameInternal::new(name))
+                .position
+                .positions
+        };
+        assert_eq!(positions(SPOT).len(), 2);
+        assert_eq!(
+            positions(PERP)[&PositionId::new("a")].orders_enter,
+            [OrderId::new("shared")]
+        );
     }
 
     #[test]
