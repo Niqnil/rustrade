@@ -1046,8 +1046,8 @@ mod tests {
         let thursday = utc("2026-03-13T04:45:00Z"); // 23:45 EST, shown as 00:45 EDT on Friday
         let friday = utc("2026-03-14T03:45:00Z"); // 23:45 EDT on Friday
 
-        // 00:10 EDT on Friday.
-        assert_eq!(accrual.next_boundary(utc("2026-03-13T04:10:00Z")), thursday);
+        // 00:35 EDT on Friday, after the gap.
+        assert_eq!(accrual.next_boundary(utc("2026-03-13T04:35:00Z")), thursday);
         assert_eq!(accrual.days(thursday), 1, "Thursday to Friday");
         assert_eq!(accrual.next_boundary(thursday), friday);
         assert_eq!(accrual.days(friday), 3, "Friday to Monday");
