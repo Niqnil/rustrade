@@ -852,9 +852,11 @@ mod tests {
                 .contains_key(&PositionId::new("slot"))
         );
     }
+
     /// A live hedging engine can list one order in two open positions (a late fill it can no
     /// longer route opens one of its own), so a checkpoint holding that is restored, unlike seeds
-    /// sharing an order.
+    /// sharing an order. A seed sharing an order with a restored position is accepted too: seeds
+    /// are checked before any position is restored.
     #[test]
     fn restored_hedging_positions_may_share_an_entering_order() {
         let instruments = instruments();
@@ -881,5 +883,26 @@ mod tests {
                 [OrderId::new("o1"), OrderId::new("o2")]
             );
         }
+
+        let mut restored = saved[0].clone();
+        restored.position_id = PositionId::new("restored");
+        let seed = PositionSeed::new(SPOT, Side::Buy, dec!(1), dec!(50_000), time(900))
+            .with_position_id(PositionId::new("seeded"))
+            .with_orders_enter([OrderId::new("o1")]);
+        let mixed = EngineState::builder(&instruments, (), |_| ())
+            .oms_mode(OmsMode::Hedging)
+            .positions([seed])
+            .restored_positions([restored])
+            .try_build::<()>()
+            .unwrap();
+        assert_eq!(
+            mixed
+                .instruments
+                .instrument(&spot())
+                .position
+                .positions
+                .len(),
+            2
+        );
     }
 }

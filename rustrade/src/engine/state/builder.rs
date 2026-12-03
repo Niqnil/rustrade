@@ -246,7 +246,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     ///
     /// Validated by [`Self::try_build`] like a [`PositionSeed`]: an unknown instrument or asset, a
     /// slot another restored position or seed already filled, or a non-netting slot under
-    /// [`OmsMode::Netting`], is refused. Repeated calls append.
+    /// [`OmsMode::Netting`], is refused. Unlike seeds, a restored position may list an entering
+    /// order that another restored position or a seed lists, as a live hedging engine can leave
+    /// it; see [`PositionSeedError::DuplicateOrder`]. Repeated calls append.
     pub fn restored_positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionCheckpoint>,

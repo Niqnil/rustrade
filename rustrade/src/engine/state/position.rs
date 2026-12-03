@@ -728,6 +728,10 @@ impl PositionSeed {
     ///
     /// `quote` is the fee asset of the entry and exit fees, and `contract_size` the instrument's
     /// multiplier. On error `manager` is unchanged.
+    ///
+    /// An entering order that a position already in `manager` lists is refused as
+    /// [`PositionSeedError::DuplicateOrder`], so `manager` must hold only earlier seeds: call it
+    /// before any position is restored or built from fills, which may share an order.
     pub(crate) fn seed_into(
         self,
         manager: &mut PositionManager,

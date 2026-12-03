@@ -5659,9 +5659,10 @@ mod tests {
         );
     }
 
-    /// One order listed in two open hedging positions, as a live engine can leave it (a late fill
-    /// it can no longer route opens a position of its own) and a checkpoint restores it: a charge
-    /// on the order's loan is left out as `SeveralOpen`. Seeds sharing an order are refused.
+    /// One order listed in two open hedging positions, a state a live engine can reach (a late
+    /// fill it can no longer route opens a position of its own): a charge on the order's loan is
+    /// left out as `SeveralOpen`. Seeds sharing an order are refused, so the second position is
+    /// placed directly.
     #[test]
     fn a_charge_on_the_loan_of_an_order_in_two_hedging_positions_is_left_out() {
         let mut state = instrument_state(OmsMode::Hedging);
@@ -5684,11 +5685,11 @@ mod tests {
             seed("b").seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE),
             Err(crate::engine::state::position::PositionSeedError::DuplicateOrder { .. })
         ));
-        let restored = state.position.positions[&PositionId::new("a")].clone();
+        let second_open = state.position.positions[&PositionId::new("a")].clone();
         state
             .position
             .positions
-            .insert(PositionId::new("b"), restored);
+            .insert(PositionId::new("b"), second_open);
 
         let (update, warnings) = count_warnings(|| {
             state.update_from_cash_flow(&lent_by(
