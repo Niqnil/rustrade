@@ -244,7 +244,11 @@ mod tests {
     #[test]
     fn test_a_frame_that_is_not_an_object_fails() {
         for frame in [r#"["wanted",{"x":7}]"#, r#""wanted""#, "null", "7"] {
-            assert!(decode(frame).is_err(), "{frame}");
+            let error = error(frame);
+            assert!(
+                error.contains("expected a Hyperliquid message: an object with a `channel` field"),
+                "{frame}: {error}"
+            );
         }
     }
 }
