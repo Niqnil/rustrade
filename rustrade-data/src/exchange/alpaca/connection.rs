@@ -240,6 +240,16 @@ impl Handshake<FnvHashSet<Slot>> for Awaiting {
     }
 }
 
+/// Reads `frame` as the shared Alpaca connection reads each frame it receives, with no stream
+/// attached, so nothing is delivered: the routing parse alone.
+///
+/// For this crate's benchmarks, which time it against a stream's own parse of the same frame. Not
+/// part of the public API: it may change or go without notice.
+#[doc(hidden)]
+pub fn read_unrouted(frame: &WsMessage) {
+    let _ = Alpaca::read(&mut Registry::default(), frame);
+}
+
 impl Protocol for Alpaca {
     const NAME: &'static str = "Alpaca";
     // Alpaca caps connections per feed, and each feed has an endpoint of its own.

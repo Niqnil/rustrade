@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A benchmark of shared-socket routing** (`rustrade-data`, `benches/shared_routing`). It times
+  the Alpaca, Massive and London Strategic Edge shared connections' read of a frame, which runs
+  in one task for every stream on the socket, next to a stream's own parse of the same frame. It
+  needs the `alpaca`, `lse` and `massive` features.
+
 ### Changed
+
+- **The Massive shared connection routes a trade faster** (`rustrade-data`). It read the field
+  that names a forex quote's pair, which on a stock, option or crypto trade is the price, through
+  a reader that buffered every number before discarding it. It now skips a non-string value as it
+  reads it: 18–27% less time per message, measured on stock trade frames. What is routed where
+  is unchanged.
 
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new

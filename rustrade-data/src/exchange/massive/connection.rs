@@ -72,7 +72,10 @@ use rustrade_integration::{
     protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
     subscription::SubscriptionId,
 };
-use serde::{Deserialize, Deserializer};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::json;
 use smol_str::{SmolStr, format_smolstr};
 use std::{
@@ -263,6 +266,16 @@ impl Handshake<Slot> for Confirmations {
             other => other,
         }
     }
+}
+
+/// Reads `frame` as the shared Massive connection reads each frame it receives, with no stream
+/// attached, so nothing is delivered: the routing parse alone.
+///
+/// For this crate's benchmarks, which time it against a stream's own parse of the same frame. Not
+/// part of the public API: it may change or go without notice.
+#[doc(hidden)]
+pub fn read_unrouted(frame: &WsMessage) {
+    let _ = Massive::read(&mut Registry::default(), frame);
 }
 
 impl Protocol for Massive {
@@ -460,21 +473,63 @@ impl Envelope {
 }
 
 /// A string, or nothing if the field holds anything else.
+///
+/// Read with a visitor rather than an untagged enum, which would buffer the value before trying
+/// each variant. `p` is a number on every stock, option and crypto trade, so that buffering ran
+/// once per market data message.
 fn text_only<'de, D>(deserializer: D) -> Result<Option<SmolStr>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum TextOrOther {
-        Text(SmolStr),
-        Other(serde::de::IgnoredAny),
+    deserializer.deserialize_any(TextOnly)
+}
+
+/// Visits any value serde_json reads, keeping it only if it is a string.
+///
+/// It handles what serde_json's `deserialize_any` produces: a string, a bool, an integer that fits
+/// 64 bits, a float, null, an array or an object. Any other kind of value is an error.
+struct TextOnly;
+
+impl<'de> Visitor<'de> for TextOnly {
+    type Value = Option<SmolStr>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
     }
 
-    Ok(match Option::<TextOrOther>::deserialize(deserializer)? {
-        Some(TextOrOther::Text(text)) => Some(text),
-        Some(TextOrOther::Other(_)) | None => None,
-    })
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(Some(SmolStr::new(text)))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
 }
 
 /// What a status message amounts to.
@@ -737,6 +792,37 @@ mod tests {
         assert_eq!(received(&mut stocks), vec![vec![stock]]);
         assert_eq!(received(&mut forex), vec![vec![fx]]);
         assert_eq!(received(&mut aggregates), vec![vec![bar]]);
+    }
+
+    /// `p` is a market only when it is a string; any other value, however nested, is skipped and
+    /// leaves the rest of the envelope readable.
+    #[test]
+    fn only_a_string_p_is_read_as_a_market() {
+        let cases = [
+            (json!("EUR/USD"), Some("EUR/USD")),
+            (json!(82857.53), None),
+            (json!(150), None),
+            (json!(-3), None),
+            (json!(18_446_744_073_709_551_615_u64), None),
+            (json!(true), None),
+            (Value::Null, None),
+            (json!([1, "a", [2, {"b": null}]]), None),
+            (json!({"pair": "EUR/USD", "nested": [1, 2]}), None),
+        ];
+
+        for (p, expected) in cases {
+            let text = json!({"ev": "XT", "p": p, "sym": "AFTER"}).to_string();
+            let envelope = serde_json::from_str::<Envelope>(&text).unwrap();
+            assert_eq!(envelope.p.as_deref(), expected, "p = {p}");
+            assert_eq!(envelope.event, "XT", "p = {p}");
+            assert_eq!(envelope.sym.as_deref(), Some("AFTER"), "p = {p}");
+        }
+
+        let missing = serde_json::from_str::<Envelope>(r#"{"ev":"XT"}"#).unwrap();
+        assert_eq!(missing.p, None);
+        // An escape in the raw text is read through, as the provider may escape any character.
+        let escaped = serde_json::from_str::<Envelope>(r#"{"ev":"C","p":"EUR\/USD"}"#).unwrap();
+        assert_eq!(escaped.p.as_deref(), Some("EUR/USD"));
     }
 
     #[test]
