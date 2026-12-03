@@ -684,9 +684,9 @@ impl Solver<'_> {
         // move smoothly as the spot crosses one; a cubic through only the four nearest nodes
         // switched stencil there, and delta stepped. Zero curvature at the grid's edges is wrong
         // for the option, but the error it starts shrinks by about 3.7 times a node inward. The
-        // spot is about a third of the grid from either edge, so on the default grid it is lost
-        // below rounding there; on a grid of a few dozen steps some remains, but such a grid is
-        // far from converged anyway.
+        // spot is at least a seventh of the grid from either edge (a third without dividends), so
+        // on the default grid it is lost below rounding there; on a grid of a few dozen steps some
+        // remains, but such a grid is far from converged anyway.
         let position = (y_spot - grid.y_min) / grid.dy;
         let node = index_below(position).min(n - 1);
         let u = position - node as f64;
@@ -2177,6 +2177,12 @@ mod tests {
         close(
             natural_spline_curvatures(&[0.0, 1.0, 0.0, 0.0]),
             &[0.0, -3.6, 2.4, 0.0],
+        );
+        // Three inside rows: `m1 = m3 = 18/7` and `m2 = -30/7`, so the back-substitution carries a
+        // nonzero value over more than one step.
+        close(
+            natural_spline_curvatures(&[0.0, 0.0, 1.0, 0.0, 0.0]),
+            &[0.0, 18.0 / 7.0, -30.0 / 7.0, 18.0 / 7.0, 0.0],
         );
         // A straight line has no curvature.
         close(
