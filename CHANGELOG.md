@@ -38,9 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first, as Hyperliquid writes it, decode `data` straight from the frame or skip a frame of
   another channel as they read it, and buffer `data` only when it comes before `channel`. Per
   frame: 45% and 55% less time on a book of 1 and 20 levels a side, 39% and 47% on 1 and 10
-  trades. What each stream yields from a frame Hyperliquid sends is unchanged. One form the
-  derive accepted is now refused: a frame written as an array (`["l2Book", {..}]`) instead of an
-  object, which Hyperliquid does not send.
+  trades. What each stream yields from a frame Hyperliquid sends is unchanged. Three forms the
+  derive accepted, none of which Hyperliquid sends, are now refused: a frame written as an array
+  (`["l2Book", {..}]`) instead of an object, a `channel` given as a number (a variant index), and
+  a repeated `data` in a frame of another channel.
 
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new

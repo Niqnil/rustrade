@@ -28,8 +28,8 @@ where
 /// unescaped or owned. Reading it as `&str` instead fails on the last two.
 ///
 /// A string borrowed from the input is parsed after the deserializer returns it, as a plain `&str`
-/// read would be. Parsing it inside the visitor, as the other two must be, measured about 6%
-/// slower over a book of 40 levels: the parsed value then travels back through the deserializer.
+/// read would be, rather than inside the visitor, as the other two must be: parsed there, the
+/// value would travel back through the deserializer's result, which measured slower.
 fn parse_str<'de, D, T, E>(
     deserializer: D,
     parse: impl Fn(&str) -> Result<T, E>,
@@ -87,7 +87,7 @@ where
     serde::de::Deserialize::deserialize(deserializer).and_then(epoch_ms_as_timestamp)
 }
 
-/// Deserialise a &str "u64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
+/// Deserialise a string "u64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
 /// A value past the latest instant a `Timestamp` can hold is refused with an error.
 pub fn de_str_u64_epoch_ms_as_timestamp<'de, D>(
@@ -99,7 +99,7 @@ where
     de_str(deserializer).and_then(epoch_ms_as_timestamp)
 }
 
-/// Deserialise a &str "f64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
+/// Deserialise a string "f64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
 /// The fraction of a millisecond is dropped. A negative, non-finite or out-of-range value is
 /// refused with an error.
@@ -123,7 +123,7 @@ where
     })
 }
 
-/// Deserialise a &str decimal seconds value, such as `"1661978265.280067"`, as a [`Timestamp`](jiff::Timestamp).
+/// Deserialise a string decimal seconds value, such as `"1661978265.280067"`, as a [`Timestamp`](jiff::Timestamp).
 ///
 /// The string must be ASCII digits with an optional fractional part (`"1661978265"`,
 /// `"1661978265.5"`); a sign, an exponent or surrounding whitespace is refused. The decimal is

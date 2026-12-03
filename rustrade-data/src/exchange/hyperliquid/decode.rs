@@ -2,10 +2,9 @@
 
 use serde::{
     Deserialize, Deserializer,
-    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+    de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::Value;
-use smol_str::SmolStr;
 use std::{fmt, marker::PhantomData};
 
 /// The `data` of a Hyperliquid frame `{"channel": .., "data": ..}` if its channel is `channel`,
@@ -13,11 +12,12 @@ use std::{fmt, marker::PhantomData};
 ///
 /// Hyperliquid writes `channel` first, so `data` is read straight into `T`, with no copy of it;
 /// the `data` of another channel is skipped as it is read. A `data` that comes before `channel`
-/// is buffered first, so the order of the fields never changes the result. Other fields are
-/// ignored.
+/// is buffered first, as a [`Value`], so the order of the fields never changes the result; that
+/// buffer needs a self-describing format such as JSON. Other fields are ignored.
 ///
 /// The frame fails if it is not an object, if `channel` is missing or not a string, if `channel`
-/// or `data` is repeated, or if `channel` is `channel` and `data` is missing or is not a `T`.
+/// or `data` is repeated (on a frame of any channel), or if the frame is of the channel asked for
+/// and its `data` is missing or is not a `T`.
 pub(super) fn channel_data<'de, D, T>(deserializer: D, channel: &str) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -56,9 +56,7 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for ChannelData<'_, T> {
                     if wanted.is_some() {
                         return Err(de::Error::duplicate_field("channel"));
                     }
-                    // A channel name is a short string, held inline, so reading it allocates
-                    // nothing.
-                    let is_wanted = map.next_value::<SmolStr>()? == self.channel;
+                    let is_wanted = map.next_value_seed(ChannelIs(self.channel))?;
                     wanted = Some(is_wanted);
                     if let Some(value) = buffered.take()
                         && is_wanted
@@ -92,6 +90,30 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for ChannelData<'_, T> {
                 .map(Some)
                 .ok_or_else(|| de::Error::missing_field("data")),
         }
+    }
+}
+
+/// Reads a frame's `channel` and says whether it is the one given, comparing the name where the
+/// deserializer holds it, so reading it builds no string whatever its length.
+struct ChannelIs<'a>(&'a str);
+
+impl<'de> DeserializeSeed<'de> for ChannelIs<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for ChannelIs<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a channel name")
+    }
+
+    fn visit_str<E: de::Error>(self, channel: &str) -> Result<bool, E> {
+        Ok(channel == self.0)
     }
 }
 
@@ -167,11 +189,13 @@ mod tests {
     }
 
     #[test]
-    fn test_a_channel_name_is_read_unescaped() {
+    fn test_an_escaped_channel_name_is_read_unescaped() {
+        // `\u0074` is `t`, so the deserializer unescapes the name before it is compared.
         assert_eq!(
-            decode(r#"{"channel":"wanted","data":{"x":7}}"#),
+            decode(r#"{"channel":"wan\u0074ed","data":{"x":7}}"#),
             Ok(Some(Data { x: 7 }))
         );
+        assert_eq!(decode(r#"{"channel":"o\u0074her","data":5}"#), Ok(None));
     }
 
     #[test]
@@ -196,7 +220,11 @@ mod tests {
             r#"{"channel":null,"data":{"x":7}}"#,
             r#"{"data":{"x":7},"channel":{"name":"wanted"}}"#,
         ] {
-            assert!(error(frame).contains("invalid type"), "{frame}");
+            let error = error(frame);
+            assert!(
+                error.contains("invalid type") && error.contains("expected a channel name"),
+                "{frame}: {error}"
+            );
         }
     }
 

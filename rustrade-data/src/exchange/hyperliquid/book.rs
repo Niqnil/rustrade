@@ -234,11 +234,15 @@ mod tests {
             let message: HyperliquidBookMessage = serde_json::from_str(&frame).unwrap();
             assert_eq!(message, want, "{frame}");
         }
-        let round_trip = serde_json::to_string(&want).unwrap();
-        assert_eq!(
-            serde_json::from_str::<HyperliquidBookMessage>(&round_trip).unwrap(),
-            want
-        );
+        // The derived `Serialize` writes the channel name the hand-written `Deserialize` reads.
+        for message in [want, HyperliquidBookMessage::Other] {
+            let round_trip = serde_json::to_string(&message).unwrap();
+            assert_eq!(
+                serde_json::from_str::<HyperliquidBookMessage>(&round_trip).unwrap(),
+                message,
+                "{round_trip}"
+            );
+        }
 
         // A frame of another channel, such as trades on a shared socket, is `Other`.
         for frame in [
