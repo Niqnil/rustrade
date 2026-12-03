@@ -3,7 +3,7 @@
 //!
 //! [`SpotMarginConfig::with_borrow_price_window`]: crate::margin::SpotMarginConfig::with_borrow_price_window
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -26,9 +26,9 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub(super) struct PriceWindow {
     /// Strictly rising prices, each with the instant it was recorded.
-    lows: VecDeque<(DateTime<Utc>, Decimal)>,
+    lows: VecDeque<(Timestamp, Decimal)>,
     /// Strictly falling prices, each with the instant it was recorded.
-    highs: VecDeque<(DateTime<Utc>, Decimal)>,
+    highs: VecDeque<(Timestamp, Decimal)>,
 }
 
 impl PriceWindow {
@@ -39,10 +39,10 @@ impl PriceWindow {
     /// `high`.
     pub(super) fn record(
         &mut self,
-        time: DateTime<Utc>,
+        time: Timestamp,
         low: Decimal,
         high: Decimal,
-        since: DateTime<Utc>,
+        since: Timestamp,
     ) {
         debug_assert!(low <= high, "a low of {low} above the high of {high}");
         debug_assert!(
@@ -70,7 +70,7 @@ impl PriceWindow {
     /// `None` if a price does not fit a [`Decimal`]. `ratio` is positive, so each queue keeps its
     /// order.
     pub(super) fn rescaled(&self, ratio: Decimal) -> Option<Self> {
-        let rescale = |queue: &VecDeque<(DateTime<Utc>, Decimal)>| {
+        let rescale = |queue: &VecDeque<(Timestamp, Decimal)>| {
             queue
                 .iter()
                 .map(|(time, price)| price.checked_div(ratio).map(|price| (*time, price)))
@@ -83,12 +83,12 @@ impl PriceWindow {
     }
 
     /// The lowest price recorded at or after `since`, or `None` if none was.
-    pub(super) fn low(&self, since: DateTime<Utc>) -> Option<Decimal> {
+    pub(super) fn low(&self, since: Timestamp) -> Option<Decimal> {
         first_since(&self.lows, since)
     }
 
     /// The highest price recorded at or after `since`, or `None` if none was.
-    pub(super) fn high(&self, since: DateTime<Utc>) -> Option<Decimal> {
+    pub(super) fn high(&self, since: Timestamp) -> Option<Decimal> {
         first_since(&self.highs, since)
     }
 }
@@ -98,10 +98,7 @@ impl PriceWindow {
 /// A binary search rather than a pop, since a valuation reads the venue without changing it. The
 /// entries it passes over have fallen out of the window since the instrument's last
 /// [`record`](PriceWindow::record), which may be long ago for an instrument no longer observed.
-fn first_since(
-    queue: &VecDeque<(DateTime<Utc>, Decimal)>,
-    since: DateTime<Utc>,
-) -> Option<Decimal> {
+fn first_since(queue: &VecDeque<(Timestamp, Decimal)>, since: Timestamp) -> Option<Decimal> {
     // Recorded in time order, so the entries before `since` are a prefix.
     let first = queue.partition_point(|(recorded, _)| *recorded < since);
     queue.get(first).map(|(_, price)| *price)
@@ -111,11 +108,11 @@ fn first_since(
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use std::str::FromStr;
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::UNIX_EPOCH + TimeDelta::seconds(seconds)
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds)
     }
 
     fn d(value: &str) -> Decimal {
@@ -181,7 +178,7 @@ mod tests {
             let mut window = PriceWindow::default();
             for (index, (time, price)) in prices.iter().enumerate() {
                 let now = at(*time);
-                let since = now - TimeDelta::seconds(span);
+                let since = now - SignedDuration::from_secs(span);
                 window.record(now, d(price), d(price), since);
 
                 let inside = prices[..=index]

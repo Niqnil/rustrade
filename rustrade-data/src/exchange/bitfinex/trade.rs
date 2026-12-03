@@ -2,10 +2,10 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
-use rustrade_integration::serde::de::{datetime_utc_from_epoch_duration, extract_next};
+use rustrade_integration::serde::de::{extract_next, timestamp_from_epoch_duration};
 use serde::Serialize;
 use smol_str::format_smolstr;
 
@@ -38,7 +38,7 @@ use smol_str::format_smolstr;
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug, Serialize)]
 pub struct BitfinexTrade {
     pub id: u64,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub side: Side,
     pub price: Decimal,
     pub amount: Decimal,
@@ -50,7 +50,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BitfinexTrade)>
     fn from((exchange_id, instrument, trade): (ExchangeId, InstrumentKey, BitfinexTrade)) -> Self {
         Self(vec![Ok(MarketEvent {
             time_exchange: trade.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange: exchange_id,
             instrument,
             kind: PublicTrade {
@@ -100,9 +100,12 @@ impl<'de> serde::Deserialize<'de> for BitfinexTrade {
 
                 Ok(BitfinexTrade {
                     id,
-                    time: datetime_utc_from_epoch_duration(std::time::Duration::from_millis(
+                    time: timestamp_from_epoch_duration(std::time::Duration::from_millis(
                         time_millis,
-                    )),
+                    ))
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(format!("time out of range: {time_millis} ms"))
+                    })?,
                     price,
                     amount: amount.abs(),
                     side,

@@ -19,8 +19,8 @@ use crate::{
     },
     transformer::ExchangeTransformer,
 };
-use chrono::{DateTime, Utc};
 use futures_util::future::try_join_all;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Transformer, error::SocketError, protocol::websocket::WsMessage, subscription::SubscriptionId,
@@ -304,9 +304,9 @@ pub struct BinanceSpotOrderBookL2Update {
     pub subscription_id: SubscriptionId,
     #[serde(
         alias = "E",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     #[serde(alias = "U")]
     pub first_update_id: u64,
     #[serde(alias = "u")]
@@ -333,7 +333,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceSpotOrderBookL2Updat
             BinanceSpotOrderBookL2Update,
         ),
     ) -> Self {
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
         Self(vec![Ok(MarketEvent {
             time_exchange: update.time_exchange,
             time_received,
@@ -367,8 +367,8 @@ mod tests {
         // converted book exposes `time_exchange == "E"`, `time_engine == None`, and a
         // populated `time_received`. Applying a later diff advances `time_exchange`
         // (never resets it to `None`).
-        let e0 = DateTime::from_timestamp_millis(1671656397761).unwrap();
-        let e1 = DateTime::from_timestamp_millis(1671656397800).unwrap();
+        let e0 = Timestamp::from_millisecond(1671656397761).unwrap();
+        let e1 = Timestamp::from_millisecond(1671656397800).unwrap();
 
         let update = |last_update_id, time_exchange| BinanceSpotOrderBookL2Update {
             subscription_id: SubscriptionId::from("@depth@100ms|ETHUSDT"),
@@ -430,7 +430,7 @@ mod tests {
             serde_json::from_str::<BinanceSpotOrderBookL2Update>(input).unwrap(),
             BinanceSpotOrderBookL2Update {
                 subscription_id: SubscriptionId::from("@depth@100ms|ETHUSDT"),
-                time_exchange: DateTime::from_timestamp_millis(1671656397761).unwrap(),
+                time_exchange: Timestamp::from_millisecond(1671656397761).unwrap(),
                 first_update_id: 22611425143,
                 last_update_id: 22611425151,
                 bids: vec![

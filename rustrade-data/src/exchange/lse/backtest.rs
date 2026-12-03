@@ -14,8 +14,8 @@ use crate::{
     subscription::candle::{Candle, CandleInterval},
 };
 use async_stream::try_stream;
-use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use rustrade_instrument::{
     exchange::ExchangeId, index::IndexedInstruments, instrument::InstrumentIndex,
 };
@@ -176,8 +176,8 @@ pub fn replay_candles(
     client: Arc<LseClient>,
     sources: Vec<LseCandleSource>,
     interval: CandleInterval,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> impl Stream<Item = Result<MarketStreamEvent<InstrumentIndex, DataKind>, DataError>> + Send + 'static
 {
     merge_time_sorted(sources.into_iter().map(move |source| {
@@ -209,8 +209,8 @@ fn owned_candles(
     market: LseMarketCode,
     symbol: SmolStr,
     interval: CandleInterval,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> impl Stream<Item = Result<Candle, DataError>> + Send + 'static {
     try_stream! {
         let rest = market::rest_symbol_for(market, &symbol).map_err(DataError::from)?;
@@ -235,7 +235,7 @@ mod tests {
     /// `(instrument index, time_exchange)` of each replayed candle.
     fn observed(
         events: &[Result<MarketStreamEvent<InstrumentIndex, DataKind>, DataError>],
-    ) -> Vec<(usize, DateTime<Utc>)> {
+    ) -> Vec<(usize, Timestamp)> {
         events
             .iter()
             .map(|event| match event {

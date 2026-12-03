@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics acceptable
 
-use chrono::{DateTime, Days, TimeDelta, Utc};
 use fnv::FnvHashMap;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -102,15 +102,18 @@ use std::{
     time::Duration,
 };
 
-const STARTING_TIMESTAMP: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+const STARTING_TIMESTAMP: Timestamp = Timestamp::MIN;
 const RISK_FREE_RETURN: Decimal = dec!(0.05);
 const STARTING_BALANCE_USDT: Balance = Balance::new(dec!(40_000.0), dec!(40_000.0));
 const STARTING_BALANCE_BTC: Balance = Balance::new(dec!(1.0), dec!(1.0));
 const STARTING_BALANCE_ETH: Balance = Balance::new(dec!(10.0), dec!(10.0));
 const QUOTE_FEES_PERCENT: f64 = 0.1; // 10%
 
-fn time_plus_days(base: DateTime<Utc>, plus: u64) -> DateTime<Utc> {
-    base.checked_add_days(Days::new(plus)).unwrap()
+fn time_plus_days(base: Timestamp, plus: u64) -> Timestamp {
+    base.checked_add(SignedDuration::from_hours(
+        24 * i64::try_from(plus).unwrap(),
+    ))
+    .unwrap()
 }
 
 // Asset indices after alphabetical sorting: btc(0), eth(1), usdt(2)
@@ -770,10 +773,10 @@ fn test_engine_process_engine_event_with_audit() {
     // Trading duration should be ~5 days (timestamps derived from STARTING_TIMESTAMP,
     // but engine processing introduces nanosecond-level drift)
     let duration = trading_summary.trading_duration();
-    let five_days = TimeDelta::days(5);
+    let five_days = SignedDuration::from_hours(24 * 5);
     let drift = (five_days - duration).abs();
     assert!(
-        drift < TimeDelta::milliseconds(1),
+        drift < SignedDuration::from_millis(1),
         "Expected ~5 days (within 1ms), got {:?} (drift: {:?})",
         duration,
         drift
@@ -1405,9 +1408,7 @@ fn build_option_engine_with_strategy<Strategy>(
     oms_mode: OmsMode,
     strategy: Strategy,
 ) -> TestEngine<Strategy> {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
     let instruments = IndexedInstruments::builder()
         // index 0 (after sort): Option — "binance_btc_call_50k" < "binance_spot_btc_usd"
@@ -1624,16 +1625,16 @@ fn test_contract_expiry_advances_clock_to_expiry() {
     let mut engine = build_option_engine(TradingState::Disabled, execution_tx);
 
     // The option's expiry, matching `build_option_engine`. The clock starts at
-    // `STARTING_TIMESTAMP` (MIN_UTC), far before this, so a genuine forward advance is exercised.
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    // `STARTING_TIMESTAMP` (`Timestamp::MIN`), far before this, so a genuine forward advance is
+    // exercised.
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
     // ITM call: spot (index 1) above strike (50_000) → settlement produces a closing fill.
     send_spot_price(&mut engine, 1, dec!(55_000));
     open_option_position(&mut engine, dec!(1), dec!(2_000));
 
-    // Pre-expiry the clock reflects only the ~MIN_UTC market/open events, nowhere near 2030.
+    // Pre-expiry the clock reflects only the `Timestamp::MIN` market/open events, nowhere near
+    // 2030.
     assert!(
         engine.time() < expiry,
         "precondition: clock has not yet advanced to expiry"
@@ -1647,16 +1648,16 @@ fn test_contract_expiry_advances_clock_to_expiry() {
     // impossible by construction — `HistoricalClock::time()` adds the sub-second wall-clock delta
     // since the advance — so a tight forward bound is the honest assertion (mirrors the
     // `CorporateAction` clock test).
-    let fill_drift = exited[0].time_exit.signed_duration_since(expiry);
+    let fill_drift = exited[0].time_exit.duration_since(expiry);
     assert!(
-        fill_drift >= TimeDelta::zero() && fill_drift < TimeDelta::seconds(1),
+        fill_drift >= SignedDuration::ZERO && fill_drift < SignedDuration::from_secs(1),
         "settlement fill stamped at ~expiry (drift {fill_drift})"
     );
 
     // The engine clock itself advanced to ~expiry (monotonic; no look-ahead beyond the expiry).
-    let clock_drift = engine.time().signed_duration_since(expiry);
+    let clock_drift = engine.time().duration_since(expiry);
     assert!(
-        clock_drift >= TimeDelta::zero() && clock_drift < TimeDelta::seconds(1),
+        clock_drift >= SignedDuration::ZERO && clock_drift < SignedDuration::from_secs(1),
         "clock advanced to ~expiry (drift {clock_drift})"
     );
 }
@@ -2643,7 +2644,7 @@ fn test_command_send_open_requests_duplicate_cid_rejected_before_send() {
     recorded.state.position_id = Some(PositionId::new("other-position"));
     engine
         .state
-        .record_in_flight_open(&recorded, DateTime::<Utc>::MIN_UTC);
+        .record_in_flight_open(&recorded, Timestamp::MIN);
     assert_eq!(tracked_quantity(&engine), dec!(1));
     assert!(
         !engine
@@ -3697,9 +3698,7 @@ fn test_strategy_requests_unknown_instrument_rejected_before_send() {
 /// option — needs no separate underlying instrument to do so.
 #[test]
 fn test_contract_expiry_future_settles_at_own_last_price() {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
     let (execution_tx, _execution_rx) = mpsc_unbounded();
     let mut engine = build_single_kind_engine(
         InstrumentKind::Future(FutureContract {
@@ -4334,9 +4333,9 @@ fn test_corporate_action_injected_mid_stream_clock_and_outputs() {
     // guarantee. An exact `==` is impossible by construction (the wall-clock term is nondeterministic,
     // the same drift the audit-replica parity tests output-mirror around); a tight bound is the
     // honest assertion. `context.time` is captured the same way during `audit()`.
-    let drift = engine.time().signed_duration_since(effective_time);
+    let drift = engine.time().duration_since(effective_time);
     assert!(
-        drift >= TimeDelta::zero() && drift < TimeDelta::seconds(1),
+        drift >= SignedDuration::ZERO && drift < SignedDuration::from_secs(1),
         "clock advanced to ~effective_time (drift {drift})"
     );
 
@@ -5371,9 +5370,7 @@ fn build_two_option_engine(
     trading_state: TradingState,
     execution_tx: UnboundedTx<ExecutionRequest>,
 ) -> TestEngine {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
     let instruments = IndexedInstruments::builder()
         // index 0: old option — the identity held across the split.
@@ -5674,9 +5671,7 @@ fn build_put_option_engine(
     trading_state: TradingState,
     execution_tx: UnboundedTx<ExecutionRequest>,
 ) -> TestEngine {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
     let instruments = IndexedInstruments::builder()
         .add_instrument(Instrument::new(
@@ -5865,9 +5860,7 @@ fn build_option_spot_engine_with_oms(
     execution_tx: UnboundedTx<ExecutionRequest>,
     oms_mode: OmsMode,
 ) -> TestEngine {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
     let instruments = IndexedInstruments::builder()
         .add_instrument(Instrument::new(
@@ -7481,9 +7474,7 @@ fn build_ambiguous_underlying_engine(
     trading_state: TradingState,
     execution_tx: UnboundedTx<ExecutionRequest>,
 ) -> TestEngine {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
     let instruments = IndexedInstruments::builder()
         .add_instrument(Instrument::new(
@@ -8922,7 +8913,7 @@ fn test_venue_checkpoint_is_answered_with_the_engine_positions() {
             balances: vec![],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     );
     let venue_checkpoint = SimulatedVenue::new(&config, FnvHashMap::default()).checkpoint();
     let before = engine.state.clone();
@@ -9164,10 +9155,10 @@ fn test_in_flight_deadline_reflags_once_after_restore() {
 /// A live-like clock whose wall time and instant the test sets apart, so its wall time can step
 /// the way a host's clock can while its instant moves steadily on.
 #[derive(Debug, Clone)]
-struct SteppingClock(Arc<Mutex<(DateTime<Utc>, EngineInstant)>>);
+struct SteppingClock(Arc<Mutex<(Timestamp, EngineInstant)>>);
 
 impl SteppingClock {
-    fn set(&self, time: DateTime<Utc>, instant_secs: u64) {
+    fn set(&self, time: Timestamp, instant_secs: u64) {
         *self.0.lock().unwrap() = (
             time,
             EngineInstant::from_elapsed(Duration::from_secs(instant_secs)),
@@ -9176,7 +9167,7 @@ impl SteppingClock {
 }
 
 impl EngineClock for SteppingClock {
-    fn time(&self) -> DateTime<Utc> {
+    fn time(&self) -> Timestamp {
         self.0.lock().unwrap().0
     }
 
@@ -9223,7 +9214,7 @@ fn test_in_flight_deadline_runs_on_the_instant_through_wall_clock_steps() {
 
     // The wall clock steps back an hour, five seconds on: a wall-time deadline would be an hour
     // and ten seconds away.
-    clock.set(sent - TimeDelta::hours(1), 5);
+    clock.set(sent - SignedDuration::from_hours(1), 5);
     let audit = process_with_audit(&mut engine, market_event_trade(0, 0, dec!(50_000)));
     assert!(in_flight_overdue(audit).is_empty());
 
@@ -9837,9 +9828,7 @@ fn test_contract_expiry_lapse_hedging_without_price_settles_nothing() {
 /// `Lapse` concerns options only: a long future still settles at its own last price.
 #[test]
 fn test_contract_expiry_lapse_leaves_a_future_at_its_last_price() {
-    let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expiry = "2030-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
     let (execution_tx, _execution_rx) = mpsc_unbounded();
     let mut engine = build_single_kind_engine(
         InstrumentKind::Future(FutureContract {

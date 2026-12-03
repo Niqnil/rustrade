@@ -77,32 +77,56 @@ pub mod sec_edgar;
 #[cfg(feature = "alpha-vantage")]
 pub mod alpha_vantage;
 
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "us-treasury")]
+pub mod us_treasury;
+
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "cboe")]
+pub mod cboe;
+
 /// New York wall-clock times, shared by the providers that report US market times without an
 /// offset.
 #[cfg(any(
     feature = "thetadata",
     feature = "sec-edgar",
-    feature = "alpha-vantage"
+    feature = "alpha-vantage",
+    feature = "us-treasury",
+    feature = "cboe"
 ))]
 pub(crate) mod new_york;
 
+// Documented by its own inner docs, whose links resolve in the module: an outer doc here would
+// make rustdoc resolve them from this module instead.
+pub mod allowance;
+
+/// Strict reading of CSV cells, shared by the providers whose files are read whole.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+pub(crate) mod csv_cell;
+
 /// Even request spacing, shared by the REST providers whose limits are a request rate.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(feature = "_paced-rest")]
 pub(crate) mod pacer;
 
 /// OSI option contract symbols, shared by the providers that spell contracts that way.
 #[cfg(any(feature = "lse", feature = "massive"))]
 pub(crate) mod osi;
 
+/// Conversions between the `time` crate's `OffsetDateTime`, which the IBKR and Databento client
+/// libraries use, and this crate's timestamps.
+#[cfg(any(feature = "ibkr", feature = "databento"))]
+pub(crate) mod offset_date_time;
+
 /// Defines the generic [`ExchangeSub`] containing a market and channel combination used by an
 /// exchange [`Connector`] to build [`WsMessage`] subscription payloads.
 pub mod subscription;
 
-/// Internal HTTP helpers shared by the REST-based exchange integrations (Massive, IBKR Flex,
-/// Binance).
+/// Internal HTTP helpers shared by the REST-based exchange integrations: error-path body reads
+/// (Massive, IBKR Flex, Binance and others), the request-paced clients' timeouts and builder, and
+/// the file fetch of the file-reading clients (US Treasury, Cboe).
 ///
-/// Not feature-gated: the Binance surface is always compiled and uses every helper here, so all
-/// three REST clients bound their error-path body reads identically.
+/// Not feature-gated as a whole: the Binance surface is always compiled and uses the error-path
+/// helpers, so every REST client bounds those reads identically. The rest is gated on its users.
 pub(crate) mod http;
 
 /// Default [`Duration`] the [`Connector::SubValidator`] will wait to receive all success responses to actioned

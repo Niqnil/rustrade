@@ -10,8 +10,8 @@ use crate::{
     },
     statistic::summary::asset::BalanceBasis,
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
+use jiff::Timestamp;
 use rustrade_execution::balance::{AssetBalance, Balance};
 use rustrade_instrument::{
     Keyed,
@@ -31,7 +31,7 @@ use tracing::{debug, warn};
 pub struct EngineStateBuilder<'a, GlobalData, FnInstrumentData> {
     instruments: &'a IndexedInstruments,
     trading_state: Option<TradingState>,
-    time_engine_start: Option<DateTime<Utc>>,
+    time_engine_start: Option<Timestamp>,
     global: GlobalData,
     balances: FnvHashMap<ExchangeAsset<AssetNameInternal>, Balance>,
     instrument_data_init: FnInstrumentData,
@@ -150,8 +150,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// Providing this is useful for back-test scenarios where the time should be seeded with a
     /// "historical" clock time (eg/ from first historical `MarketEvent`).
     ///
-    /// Defaults to `Utc::now`
-    pub fn time_engine_start(self, value: DateTime<Utc>) -> Self {
+    /// Defaults to `Timestamp::now`
+    pub fn time_engine_start(self, value: Timestamp) -> Self {
         Self {
             time_engine_start: Some(value),
             ..self
@@ -310,8 +310,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
 
         // Default if not provided
         let time_engine_start = time_engine_start.unwrap_or_else(|| {
-            debug!("EngineStateBuilder using Utc::now as time_engine_start default");
-            Utc::now()
+            debug!("EngineStateBuilder using Timestamp::now as time_engine_start default");
+            Timestamp::now()
         });
         let trading = trading_state.unwrap_or_default();
 
@@ -506,8 +506,8 @@ mod tests {
             .build()
     }
 
-    fn time(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn time(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn long_seed(instrument: &str, quantity_abs: Decimal) -> PositionSeed {
@@ -554,8 +554,8 @@ mod tests {
         // selected on the builder must surface on the generated summary.
         let mut generator = TradingSummaryGenerator::init(
             Decimal::ZERO,
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
+            Timestamp::MIN,
             &state.instruments,
             &state.assets,
         );
@@ -786,13 +786,14 @@ mod tests {
         assert_eq!(position.pnl_realised, dec!(0.25));
     }
 
-    /// A seed serialised without `fees_enter` or `carry` still deserialises, with both zero.
+    /// A seed serialised without `fees_enter`, `carry` or `orders_enter` still deserialises, with
+    /// zeros and no orders.
     #[test]
-    fn seed_without_fees_enter_or_carry_deserialises_with_zeros() {
+    fn seed_without_fees_enter_carry_or_orders_enter_deserialises_with_defaults() {
         let seed = long_seed(SPOT, dec!(0.5));
         let mut json = serde_json::to_value(&seed).unwrap();
         let fields = json.as_object_mut().unwrap();
-        for field in ["fees_enter", "carry"] {
+        for field in ["fees_enter", "carry", "orders_enter"] {
             fields
                 .remove(field)
                 .unwrap_or_else(|| panic!("a serialised seed holds {field}"));
@@ -802,7 +803,64 @@ mod tests {
 
         assert_eq!(deserialised.fees_enter, Decimal::ZERO);
         assert_eq!(deserialised.carry, Decimal::ZERO);
+        assert!(deserialised.orders_enter.is_empty());
         assert_eq!(deserialised, seed);
+    }
+
+    /// A seed naming orders survives a serde round trip with them.
+    #[test]
+    fn seed_with_orders_enter_round_trips_through_serde() {
+        let seed = long_seed(SPOT, dec!(0.5)).with_orders_enter(["a", "b"].map(OrderId::new));
+
+        let json = serde_json::to_value(&seed).unwrap();
+        let deserialised: PositionSeed = serde_json::from_value(json).unwrap();
+
+        assert_eq!(deserialised.orders_enter, ["a", "b"].map(OrderId::new));
+        assert_eq!(deserialised, seed);
+    }
+
+    /// The seeded orders reach the position's `orders_enter`, each once, in the order first given;
+    /// a later call replaces an earlier one. The seed itself keeps what it was given, as a
+    /// deserialised one would.
+    #[test]
+    fn seeded_orders_enter_reach_the_position_each_once_in_order() {
+        let instruments = seed_instruments();
+        let seed = long_seed(SPOT, dec!(0.5))
+            .with_orders_enter([OrderId::new("stale")])
+            .with_orders_enter(["b", "a", "b", "c", "a"].map(OrderId::new));
+        assert_eq!(
+            seed.orders_enter,
+            ["b", "a", "b", "c", "a"].map(OrderId::new)
+        );
+
+        let state = try_build(&instruments, OmsMode::Netting, vec![seed]).unwrap();
+
+        let spot = state
+            .instruments
+            .instrument(&InstrumentNameInternal::new(SPOT));
+        let position = &spot.position.positions[&PositionId::NETTING];
+        assert_eq!(position.orders_enter, ["b", "a", "c"].map(OrderId::new));
+    }
+
+    /// A seed given no orders names none.
+    #[test]
+    fn a_seed_names_no_order_by_default() {
+        let instruments = seed_instruments();
+        let state = try_build(
+            &instruments,
+            OmsMode::Netting,
+            vec![long_seed(SPOT, dec!(0.5))],
+        )
+        .unwrap();
+
+        let spot = state
+            .instruments
+            .instrument(&InstrumentNameInternal::new(SPOT));
+        assert!(
+            spot.position.positions[&PositionId::NETTING]
+                .orders_enter
+                .is_empty()
+        );
     }
 
     /// Seeded carry starts the position's carry, apart from realised PnL, and reaches the exit

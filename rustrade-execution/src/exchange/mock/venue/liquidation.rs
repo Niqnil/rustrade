@@ -16,7 +16,7 @@ use crate::{
     order::id::StrategyId,
     trade::{TimeSource, Trade, TradeOrigin},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rustrade_instrument::{
     Side, asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange,
@@ -104,7 +104,7 @@ impl SimulatedVenue {
     /// when it is due, onto `events`. Nothing without a configured liquidation.
     pub(super) fn check_margin(
         &mut self,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let Some(config) = self.spot_margin.as_ref() else {
@@ -177,7 +177,7 @@ impl SimulatedVenue {
         liquidation: &SpotMarginLiquidation,
         valuation: &AssetNameExchange,
         level: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         if !self.liquidation.under_way {
@@ -246,7 +246,7 @@ impl SimulatedVenue {
         &mut self,
         valuation: &AssetNameExchange,
         mut need: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let mut held = self
@@ -273,7 +273,7 @@ impl SimulatedVenue {
         &mut self,
         asset: &AssetNameExchange,
         valuation: &AssetNameExchange,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let owed = self.owed_of(asset);
@@ -297,7 +297,7 @@ impl SimulatedVenue {
         fee: Decimal,
         rate: Decimal,
         repaid: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let short = fee - self.account.free(valuation);
@@ -437,7 +437,7 @@ impl SimulatedVenue {
         &mut self,
         leg: &Leg,
         want: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> Decimal {
         let budget = self.account.free(&leg.pay);
@@ -674,7 +674,7 @@ impl SimulatedVenue {
         &self,
         kind: NoticeKind,
         margin_level: Option<Decimal>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> UnindexedAccountEvent {
         self.build_account_event(AccountEventKind::Notice(AccountNotice::new(
             kind,

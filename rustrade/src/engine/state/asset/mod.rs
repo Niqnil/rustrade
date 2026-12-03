@@ -3,9 +3,9 @@ use crate::{
     engine::state::asset::filter::AssetFilter,
     statistic::summary::asset::{BalanceBasis, TearSheetAssetGenerator},
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
 use itertools::Either;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_execution::{
     MarginDebtUpdate,
@@ -121,7 +121,7 @@ pub struct AssetState {
     ///
     /// The timestamp is that of the holdings (`total`/`free`). Its
     /// [`margin`](Balance::margin) is ordered apart, by [`debt_time`](Self::debt_time). It is
-    /// [`DateTime::<Utc>::MIN_UTC`] while only debt has been stated (see
+    /// [`Timestamp::MIN`] while only debt has been stated (see
     /// [`apply_margin_debt`](Self::apply_margin_debt)).
     pub balance: Option<Timed<Balance>>,
 
@@ -136,7 +136,7 @@ pub struct AssetState {
     /// change is ordered against earlier debt only, and a newer holdings update neither blocks it
     /// nor is blocked by it.
     #[serde(default)]
-    pub debt_time: Option<DateTime<Utc>>,
+    pub debt_time: Option<Timestamp>,
 }
 
 impl AssetState {
@@ -189,7 +189,7 @@ impl AssetState {
     /// (`total`/`free`) as they are.
     ///
     /// An asset with no balance yet gets one holding nothing, stamped at
-    /// [`DateTime::<Utc>::MIN_UTC`] because no holdings were stated: the first balance snapshot or
+    /// [`Timestamp::MIN`] because no holdings were stated: the first balance snapshot or
     /// update replaces them, whatever its time, and keeps this debt unless it states a newer one.
     /// The drawdown statistics are fed from that first statement of holdings on.
     ///
@@ -208,15 +208,12 @@ impl AssetState {
         self.debt_time = Some(update.time_exchange);
 
         let balance = self.balance.get_or_insert_with(|| {
-            Timed::new(
-                Balance::new(Decimal::ZERO, Decimal::ZERO),
-                DateTime::<Utc>::MIN_UTC,
-            )
+            Timed::new(Balance::new(Decimal::ZERO, Decimal::ZERO), Timestamp::MIN)
         });
         balance.value.margin = Some(update.debt);
         // At the holdings' time, which never goes back, as the drawdown generator requires; not
         // before any holdings are stated, or the drawdown would start from a balance never held.
-        if balance.time != DateTime::<Utc>::MIN_UTC {
+        if balance.time != Timestamp::MIN {
             self.statistics
                 .update_from_balance_parts(balance.value, balance.time);
         }
@@ -262,7 +259,7 @@ impl AssetState {
 /// The asset's balance as held, stamped with its holdings' time.
 ///
 /// An asset whose balance only a debt update has stated reads as holding nothing at
-/// [`DateTime::<Utc>::MIN_UTC`], with that debt (see [`AssetState::apply_margin_debt`]), so any
+/// [`Timestamp::MIN`], with that debt (see [`AssetState::apply_margin_debt`]), so any
 /// statement of its holdings supersedes it. An asset with no balance at all reads as holding
 /// nothing, now.
 impl From<&AssetState> for AssetBalance<AssetNameExchange> {
@@ -275,7 +272,7 @@ impl From<&AssetState> for AssetBalance<AssetNameExchange> {
         } = value;
 
         let (balance, time_exchange) = match balance {
-            None => (Balance::default(), Utc::now()),
+            None => (Balance::default(), Timestamp::now()),
             Some(balance) => (balance.value, balance.time),
         };
 
@@ -292,7 +289,7 @@ impl From<&AssetState> for AssetBalance<AssetNameExchange> {
 /// Each asset's [`TearSheetAssetGenerator`] is seeded with `basis`, the session-wide
 /// [`BalanceBasis`] policy (gross vs net-asset) selected once at engine-state construction.
 ///
-/// Note that the `time_exchange` is set to `DateTime::<Utc>::MIN_UTC`
+/// Note that the `time_exchange` is set to `Timestamp::MIN`
 pub fn generate_empty_indexed_asset_states(
     instruments: &IndexedInstruments,
     basis: BalanceBasis,
@@ -327,7 +324,7 @@ pub fn generate_empty_indexed_asset_states(
 mod tests {
     use super::*;
     use crate::test_utils::asset_state;
-    use chrono::{DateTime, TimeZone, Utc};
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use rustrade_execution::balance::{BalanceUpdate, MarginDetails};
@@ -351,19 +348,19 @@ mod tests {
                 name_exchange: AssetNameExchange::new("btc"),
             },
             balance: Balance::new(dec!(1100.0), dec!(1100.0)),
-            time_exchange: DateTime::<Utc>::MIN_UTC,
+            time_exchange: Timestamp::MIN,
         });
 
         state.update_from_balance(snapshot.as_ref());
 
-        let expected = asset_state("btc", 1100.0, 1100.0, DateTime::<Utc>::MIN_UTC);
+        let expected = asset_state("btc", 1100.0, 1100.0, Timestamp::MIN);
 
         assert_eq!(state, expected)
     }
 
     #[test]
     fn test_update_from_balance_with_more_recent_snapshot() {
-        let mut state = asset_state("btc", 1000.0, 1000.0, DateTime::<Utc>::MIN_UTC);
+        let mut state = asset_state("btc", 1000.0, 1000.0, Timestamp::MIN);
 
         let snapshot = Snapshot(AssetBalance {
             asset: Asset {
@@ -371,12 +368,12 @@ mod tests {
                 name_exchange: AssetNameExchange::new("xbt"),
             },
             balance: Balance::new(dec!(1100.0), dec!(1100.0)),
-            time_exchange: DateTime::<Utc>::MAX_UTC,
+            time_exchange: Timestamp::MAX,
         });
 
         state.update_from_balance(snapshot.as_ref());
 
-        let expected = asset_state("btc", 1100.0, 1100.0, DateTime::<Utc>::MAX_UTC);
+        let expected = asset_state("btc", 1100.0, 1100.0, Timestamp::MAX);
 
         assert_eq!(state, expected)
     }
@@ -384,7 +381,7 @@ mod tests {
     #[test]
     fn test_update_from_balance_with_equal_timestamp() {
         // Test case: Verify state updates when snapshot has equal timestamp
-        let time = Utc.timestamp_opt(1000, 0).unwrap();
+        let time = Timestamp::from_second(1000).unwrap();
 
         let mut state = asset_state("btc", 1000.0, 900.0, time);
 
@@ -411,8 +408,8 @@ mod tests {
         let btc_key = ExchangeAsset::new(ExchangeId::BinanceSpot, AssetNameInternal::new("btc"));
         let usdt_key = ExchangeAsset::new(ExchangeId::BinanceSpot, AssetNameInternal::new("usdt"));
 
-        let btc_state = asset_state("btc", 1.0, 0.5, DateTime::<Utc>::MIN_UTC);
-        let usdt_state = asset_state("usdt", 1000.0, 1000.0, DateTime::<Utc>::MIN_UTC);
+        let btc_state = asset_state("btc", 1.0, 0.5, Timestamp::MIN);
+        let usdt_state = asset_state("usdt", 1000.0, 1000.0, Timestamp::MIN);
 
         let original = AssetStates(
             [
@@ -441,8 +438,8 @@ mod tests {
 
     #[test]
     fn test_asset_states_wire_format_is_a_sequence_of_key_state_pairs() {
-        let btc_state = asset_state("btc", 1.0, 0.5, DateTime::<Utc>::MIN_UTC);
-        let usdt_state = asset_state("usdt", 1000.0, 1000.0, DateTime::<Utc>::MIN_UTC);
+        let btc_state = asset_state("btc", 1.0, 0.5, Timestamp::MIN);
+        let usdt_state = asset_state("usdt", 1000.0, 1000.0, Timestamp::MIN);
         let states = AssetStates(
             [
                 (
@@ -474,8 +471,7 @@ mod tests {
 
     #[test]
     fn test_asset_states_deserialise_rejects_a_repeated_exchange_asset() {
-        let state =
-            serde_json::to_value(asset_state("btc", 1.0, 0.5, DateTime::<Utc>::MIN_UTC)).unwrap();
+        let state = serde_json::to_value(asset_state("btc", 1.0, 0.5, Timestamp::MIN)).unwrap();
         let key = serde_json::json!({"exchange": "binance_spot", "asset": "btc"});
         let json = serde_json::json!([[key.clone(), state.clone()], [key, state]]);
 
@@ -487,7 +483,7 @@ mod tests {
 
     #[test]
     fn test_update_from_balance_with_stale_snapshot() {
-        let mut state = asset_state("btc", 1000.0, 900.0, DateTime::<Utc>::MAX_UTC);
+        let mut state = asset_state("btc", 1000.0, 900.0, Timestamp::MAX);
 
         let snapshot = Snapshot(AssetBalance {
             asset: Asset {
@@ -495,12 +491,12 @@ mod tests {
                 name_exchange: AssetNameExchange::new("xbt"),
             },
             balance: Balance::new(dec!(1000.0), dec!(800.0)),
-            time_exchange: DateTime::<Utc>::MIN_UTC,
+            time_exchange: Timestamp::MIN,
         });
 
         state.update_from_balance(snapshot.as_ref());
 
-        let expected = asset_state("btc", 1000.0, 900.0, DateTime::<Utc>::MAX_UTC);
+        let expected = asset_state("btc", 1000.0, 900.0, Timestamp::MAX);
 
         assert_eq!(state, expected)
     }
@@ -508,7 +504,7 @@ mod tests {
     fn btc_balance_update(
         free: f64,
         locked: f64,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> AssetBalanceUpdate<AssetNameExchange> {
         AssetBalanceUpdate {
             asset: AssetNameExchange::new("btc"),
@@ -523,7 +519,7 @@ mod tests {
     #[test]
     fn test_apply_balance_update_preserves_margin_debt() {
         // Seed a margin balance carrying debt via a full snapshot...
-        let time = Utc.timestamp_opt(1000, 0).unwrap();
+        let time = Timestamp::from_second(1000).unwrap();
         let mut state = asset_state("btc", 0.0, 0.0, time);
         let seed = Snapshot(AssetBalance {
             asset: Asset {
@@ -536,7 +532,7 @@ mod tests {
         state.update_from_balance(seed.as_ref());
 
         // ...then apply a WS partial (free/locked only) that must NOT clobber the debt.
-        let later = Utc.timestamp_opt(2000, 0).unwrap();
+        let later = Timestamp::from_second(2000).unwrap();
         let update = btc_balance_update(1.0, 0.5, later);
         state.apply_balance_update(Snapshot(&update));
 
@@ -551,14 +547,14 @@ mod tests {
         assert_eq!(balance.net_asset(), dec!(-0.01)); // 1.5 total - 1.5 borrowed - 0.01 interest
     }
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn btc_debt(
         borrowed: Decimal,
         interest: Decimal,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> MarginDebtUpdate<AssetNameExchange, AssetNameExchange> {
         MarginDebtUpdate::new(
             AssetNameExchange::new("btc"),
@@ -573,7 +569,7 @@ mod tests {
     fn btc_margin_snapshot(
         total: Decimal,
         borrowed: Decimal,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         AssetBalance {
             asset: AssetNameExchange::new("btc"),
@@ -704,7 +700,7 @@ mod tests {
         state.apply_margin_debt(&btc_debt(dec!(0.00006), dec!(0.00000002), at(2000)));
 
         let balance = state.balance.unwrap();
-        assert_eq!(balance.time, DateTime::<Utc>::MIN_UTC);
+        assert_eq!(balance.time, Timestamp::MIN);
         assert_eq!(balance.value.total, dec!(0));
         assert_eq!(balance.value.free, dec!(0));
         assert_eq!(
@@ -785,7 +781,7 @@ mod tests {
     #[test]
     fn test_apply_balance_update_cold_start_has_no_margin() {
         // First-ever event is a WS partial → margin is None (debt unknown until a snapshot).
-        let time = Utc.timestamp_opt(1000, 0).unwrap();
+        let time = Timestamp::from_second(1000).unwrap();
         let mut state = AssetState {
             asset: Asset {
                 name_internal: AssetNameInternal::new("btc"),
@@ -809,7 +805,7 @@ mod tests {
     fn test_apply_balance_update_equal_timestamp_is_applied() {
         // Mirrors update_from_balance: an update with a timestamp equal to the current state is
         // applied (the gate only rejects strictly-older updates).
-        let time = Utc.timestamp_opt(1000, 0).unwrap();
+        let time = Timestamp::from_second(1000).unwrap();
         let mut state = asset_state("btc", 1000.0, 900.0, time);
 
         let update = btc_balance_update(1.5, 0.5, time);
@@ -822,10 +818,10 @@ mod tests {
 
     #[test]
     fn test_apply_balance_update_ignores_stale() {
-        let time = Utc.timestamp_opt(2000, 0).unwrap();
+        let time = Timestamp::from_second(2000).unwrap();
         let mut state = asset_state("btc", 1000.0, 900.0, time);
 
-        let stale = btc_balance_update(1.0, 0.0, Utc.timestamp_opt(1000, 0).unwrap());
+        let stale = btc_balance_update(1.0, 0.0, Timestamp::from_second(1000).unwrap());
         state.apply_balance_update(Snapshot(&stale));
 
         // Unchanged: stale update older than current state is ignored.

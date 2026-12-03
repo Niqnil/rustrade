@@ -1,6 +1,6 @@
 //! The time an IBKR client stamps its order reports with.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -17,18 +17,18 @@ use std::sync::Arc;
 /// Shared by clones, like the rest of the client's state.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OrderClock {
-    last: Arc<Mutex<Option<DateTime<Utc>>>>,
+    last: Arc<Mutex<Option<Timestamp>>>,
 }
 
 impl OrderClock {
     /// The time to stamp a report made now with.
-    pub(crate) fn now(&self) -> DateTime<Utc> {
-        self.stamp(Utc::now())
+    pub(crate) fn now(&self) -> Timestamp {
+        self.stamp(Timestamp::now())
     }
 
     /// A clock that has already given `stamp`, so that none it gives is earlier.
     #[cfg(test)]
-    pub(crate) fn stamped_at(stamp: DateTime<Utc>) -> Self {
+    pub(crate) fn stamped_at(stamp: Timestamp) -> Self {
         Self {
             last: Arc::new(Mutex::new(Some(stamp))),
         }
@@ -36,7 +36,7 @@ impl OrderClock {
 
     /// The stamp for a report made when the wall clock reads `wall`: `wall`, or the latest stamp
     /// given if that is later.
-    fn stamp(&self, wall: DateTime<Utc>) -> DateTime<Utc> {
+    fn stamp(&self, wall: Timestamp) -> Timestamp {
         let mut last = self.last.lock();
         let stamp = last.map_or(wall, |last| last.max(wall));
         *last = Some(stamp);
@@ -47,15 +47,15 @@ impl OrderClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     /// A stamp follows the wall clock forward, and holds at the latest stamp while the clock
     /// reads earlier, across clones.
     #[test]
     fn a_stamp_never_goes_back() {
         let clock = OrderClock::default();
-        let t0 = DateTime::<Utc>::UNIX_EPOCH + TimeDelta::days(20_000);
-        let second = |n| t0 + TimeDelta::seconds(n);
+        let t0 = Timestamp::UNIX_EPOCH + SignedDuration::from_hours(24 * 20_000);
+        let second = |n| t0 + SignedDuration::from_secs(n);
 
         assert_eq!(clock.stamp(second(10)), second(10));
         assert_eq!(clock.stamp(second(12)), second(12));
@@ -67,8 +67,8 @@ mod tests {
     #[test]
     fn now_reads_the_wall_clock() {
         let clock = OrderClock::default();
-        let before = Utc::now();
+        let before = Timestamp::now();
         let stamp = clock.now();
-        assert!((before..=Utc::now()).contains(&stamp));
+        assert!((before..=Timestamp::now()).contains(&stamp));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-data"
-version = "0.23.0"
+version = "0.24.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,7 +21,7 @@ default = []
 ibkr = ["dep:ibapi", "dep:time", "dep:quick-xml", "rustrade-instrument/ibkr"]
 hyperliquid = ["dep:hyperliquid_rust_sdk", "rustrade-instrument/hyperliquid"]
 alpaca = ["serde_json/raw_value"]
-databento = ["dep:databento"]
+databento = ["dep:databento", "dep:time"]
 # London Strategic Edge. No extra dependencies today; the feature exists so the integration is
 # opt-in from the start, matching every other provider in this crate.
 #
@@ -55,18 +55,33 @@ massive = ["dep:urlencoding", "serde_json/raw_value"]
 # ⚠️ The data this integration retrieves is NOT redistributable, whatever this crate's own licence
 # says. See `exchange::thetadata` and https://www.thetadata.net/terms-and-conditions
 #
-# `chrono-tz` converts ThetaData's New York wall-clock times to UTC (already in the workspace tree
-# via `rustrade-execution`). `serde_json/raw_value` reads each price's decimal text exactly, and
+# `serde_json/raw_value` reads each price's decimal text exactly, and
 # `reqwest/stream` decodes a response line by line instead of buffering it.
-thetadata = ["dep:chrono-tz", "serde_json/raw_value", "reqwest/stream"]
+thetadata = ["serde_json/raw_value", "reqwest/stream"]
 # SEC EDGAR: past earnings releases from 8-K filings. No account or key; SEC requires a declared
-# User-Agent. `chrono-tz` converts EDGAR's New York acceptance times to UTC (already in the
-# workspace tree via `rustrade-execution`).
-sec-edgar = ["dep:chrono-tz"]
+# User-Agent.
+sec-edgar = ["_paced-rest"]
 # Alpha Vantage: earnings calendar and earnings history (free key; non-commercial terms).
-# `chrono-tz` places its session-bound times in New York; `csv` reads the calendar, which Alpha
-# Vantage serves only as CSV (already in the workspace tree via `databento`'s `dbn`).
-alpha-vantage = ["dep:chrono-tz", "dep:csv"]
+# `csv` reads the calendar, which Alpha Vantage serves only as CSV (already in the workspace tree
+# via `databento`'s `dbn`).
+alpha-vantage = ["dep:csv", "_paced-rest"]
+# US Treasury: the daily par yield curve (constant maturity Treasury rates) from
+# home.treasury.gov. No account or key; a work of the US federal government, so not under
+# copyright. `csv` reads Treasury's archive files.
+us-treasury = ["dep:csv", "_paced-rest"]
+# Cboe: VIX-family index history and VX futures (expiries and per-contract daily settlements)
+# from Cboe's public files. No account or key.
+#
+# ⚠️ Cboe's website terms allow downloading the data for personal non-commercial use only, and
+# forbid redistributing it or building a product from it without Cboe's consent, whatever this
+# crate's own licence says. See `exchange::cboe` and https://www.cboe.com/terms/
+#
+# `csv` reads Cboe's files.
+cboe = ["dep:csv", "_paced-rest"]
+# Internal, not for users: the request-paced REST helpers (shared timeouts, client builder,
+# request pacing, base URL check) that the features above share. Each REST feature enables it, so
+# the code gates on this one name; enabling it alone adds no integration.
+_paced-rest = []
 
 [dev-dependencies]
 rustrade-instrument = { workspace = true, features = ["test-utils"] }
@@ -87,6 +102,7 @@ hex = { workspace = true }  # Encodes that digest as the provider does
 # `wiremock` cannot serve this: the flow is a stateful conversation on a long-lived connection, not
 # a request/response exchange. Already in the tree via `rustrade-integration`'s `protocol` feature.
 tokio-tungstenite = { workspace = true }
+criterion = { workspace = true }  # Times timestamp decoding per wire format (benches/decode)
 
 [dependencies]
 # Rustrade Ecosystem
@@ -155,7 +171,7 @@ rust_decimal = { workspace = true, features = ["serde-with-str", "serde-with-flo
 smol_str = { workspace = true, features = ["serde"] }
 
 # Misc
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true }
 derive_more = { workspace = true }
 itertools = { workspace = true }
 vecmap-rs = { workspace = true }
@@ -173,14 +189,18 @@ hyperliquid_rust_sdk = { version = "0.6", optional = true }
 
 # Databento (optional, behind "databento" feature)
 # Note: databento re-exports dbn, so we don't need a separate dbn dependency.
-# `chrono` enables `DateTimeRange: From<(DateTime<Utc>, DateTime<Utc>)>`, so the
-# candle historical path can build `GetRangeParams` from a chrono range without a
-# manual chrono->time conversion (chrono is already a core dependency).
-databento = { version = "0.64", optional = true, features = ["chrono"] }
+# Its optional calendar-time conversion feature is left off: that conversion panics outside
+# 1677-2262, so the candle path converts its range to `time::OffsetDateTime` itself
+# (`exchange::offset_date_time`).
+databento = { version = "0.65", optional = true }
 
 # Massive (optional, behind "massive" feature)
 urlencoding = { version = "2.1", optional = true }
-chrono-tz = { workspace = true, optional = true }
+
+[[bench]]
+name = "decode"
+path = "benches/decode/mod.rs"
+harness = false
 
 # Integration tests whose contents are entirely feature-gated. Without `required-features`, the
 # target still builds with the feature off and libtest reports "0 passed" -- a green run that
@@ -304,6 +324,22 @@ required-features = ["alpha-vantage"]
 name = "alpha_vantage_live"
 required-features = ["alpha-vantage"]
 
+[[test]]
+name = "us_treasury_rest"
+required-features = ["us-treasury"]
+
+[[test]]
+name = "us_treasury_live"
+required-features = ["us-treasury"]
+
+[[test]]
+name = "cboe_rest"
+required-features = ["cboe"]
+
+[[test]]
+name = "cboe_live"
+required-features = ["cboe"]
+
 # Examples that depend on optional features. Without `required-features`,
 # `cargo check --all-targets` (default features) fails to compile them.
 
@@ -370,3 +406,11 @@ required-features = ["alpha-vantage"]
 [[example]]
 name = "alpha_vantage_dividends"
 required-features = ["alpha-vantage"]
+
+[[example]]
+name = "us_treasury_par_yields"
+required-features = ["us-treasury"]
+
+[[example]]
+name = "cboe_vix_term_structure"
+required-features = ["cboe"]

@@ -7,15 +7,15 @@
 //! `ExecutionBuilder::add_paper`, its `ExecutionManager`, and requests sent on the execution
 //! channel, all on tokio's paused clock with a `TokioClock`. The reference run steps the
 //! market-driven `SimulatedVenue` a backtest uses through the same script by hand, booking each
-//! request half the latency after it was sent, as `SimRunner` does.
+//! request its `to_venue` leg after it was sent, as `SimRunner` does.
 //!
 //! The script covers a limit order resting and then filled by the market, a market order whose
 //! price moves while it is on its way to the venue, and an order expiring at its deadline with no
 //! market event or request to move the clock. Both runs must book the same fills and the same
 //! expiry, at the same instants.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -76,12 +76,12 @@ const LATENCY_MS: u64 = 100;
 
 /// The session's start. Everything in the script is an offset from it, in milliseconds, late
 /// enough that the manager has finished opening the account before the first event.
-fn start() -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()
+fn start() -> Timestamp {
+    Timestamp::from_second(1_700_000_000).unwrap()
 }
 
-fn at(offset_ms: i64) -> DateTime<Utc> {
-    start() + TimeDelta::milliseconds(offset_ms)
+fn at(offset_ms: i64) -> Timestamp {
+    start() + SignedDuration::from_millis(offset_ms)
 }
 
 /// One scripted input, at its offset from the start.
@@ -179,7 +179,9 @@ fn config() -> MockExecutionConfig {
             balances: vec![funded("btc", dec!(10)), funded("usdt", dec!(100_000))],
             instruments: vec![],
         },
-        LATENCY_MS,
+        rustrade_execution::client::mock::VenueLatency::round_trip(
+            std::time::Duration::from_millis(LATENCY_MS),
+        ),
     )
     .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
         0.001
@@ -191,7 +193,7 @@ fn config() -> MockExecutionConfig {
 enum Booked {
     Fill {
         order: OrderId,
-        time: DateTime<Utc>,
+        time: Timestamp,
         side: Side,
         price: Decimal,
         quantity: Decimal,
@@ -199,7 +201,7 @@ enum Booked {
     },
     Expired {
         cid: ClientOrderId,
-        time: DateTime<Utc>,
+        time: Timestamp,
     },
 }
 
@@ -282,9 +284,11 @@ async fn paper_run() -> Vec<Booked> {
 }
 
 /// The reference run: the backtest's market-driven venue, stepped through the same script by
-/// hand, each request booked half the latency after it was sent.
+/// hand, each request booked its `to_venue` leg after it was sent.
 fn backtest_run() -> Vec<Booked> {
-    let (name, mut venue) = backtest_venue(&config());
+    let config = config();
+    let to_venue_ms = i64::try_from(config.latency.to_venue.as_millis()).unwrap();
+    let (name, mut venue) = backtest_venue(&config);
 
     // What the venue owes, in the order it falls due.
     enum Input {
@@ -299,10 +303,7 @@ fn backtest_run() -> Vec<Booked> {
                 offset_ms,
                 Input::Market(observe(&mut state, &trade_event(offset_ms, price))),
             ),
-            Step::Order(request, cid) => (
-                offset_ms + (LATENCY_MS / 2) as i64,
-                Input::Book(*request, cid),
-            ),
+            Step::Order(request, cid) => (offset_ms + to_venue_ms, Input::Book(*request, cid)),
         })
         .collect::<Vec<_>>();
     inputs.sort_by_key(|(offset_ms, _)| *offset_ms);
@@ -414,7 +415,7 @@ fn paper_build_with(
     instruments: &IndexedInstruments,
     config: MockExecutionConfig,
     options: PaperOptions,
-    clock_start: DateTime<Utc>,
+    clock_start: Timestamp,
 ) -> (ExecutionBuild, PaperVenue, MarketTx) {
     let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
     let (tap, feed) = PaperMarketFeed::tap(market_rx);

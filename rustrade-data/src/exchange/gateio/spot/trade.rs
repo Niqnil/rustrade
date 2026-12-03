@@ -5,7 +5,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
@@ -36,9 +36,9 @@ pub struct GateioSpotTradeInner {
     pub market: String,
     #[serde(
         rename = "create_time_ms",
-        deserialize_with = "rustrade_integration::serde::de::de_str_f64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_str_f64_epoch_ms_as_timestamp"
     )]
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub id: u64,
     #[serde(deserialize_with = "rustrade_integration::serde::de::de_str")]
     pub price: Decimal,
@@ -67,7 +67,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, GateioSpotTrade)>
     ) -> Self {
         Self(vec![Ok(MarketEvent {
             time_exchange: trade.data.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange: exchange_id,
             instrument,
             kind: PublicTrade {

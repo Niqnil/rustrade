@@ -74,8 +74,8 @@ use crate::{
     shortability::Shortability,
     trade::TradesRead,
 };
-use chrono::{DateTime, Utc};
 use futures::{Stream, stream::BoxStream};
+use jiff::Timestamp;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
@@ -101,6 +101,11 @@ pub(crate) mod order_recovery;
 // An estimate of a venue's clock from the times it stamps on its events. Always compiled: the
 // execution manager's fill recovery uses it whatever the client.
 pub mod venue_clock;
+
+// Settling a request whose outcome is unknown by looking its order up. Always compiled: the
+// execution manager settles opens, amends and cancels with it whatever the client, and a caller
+// that sends cancels itself settles them with `settle_cancel`.
+pub mod unknown_outcome;
 
 // The account streams' reconnect budget. Gated on the clients that use it.
 #[cfg(any(feature = "alpaca", feature = "binance"))]
@@ -260,7 +265,7 @@ impl<'a> ClientInstrument<'a> {
 ///   settlement fill is handled as [`InstrumentState::update_from_trade`] describes.
 ///
 /// ```
-/// use chrono::{DateTime, Utc};
+/// use jiff::Timestamp;
 /// use futures::{Stream, StreamExt, stream::BoxStream};
 /// use rustrade_execution::{
 ///     AccountEventKind, UnindexedAccountEvent, UnindexedAccountSnapshot,
@@ -355,8 +360,8 @@ impl<'a> ClientInstrument<'a> {
 ///
 ///     async fn fetch_trades(
 ///         &self,
-///         start: DateTime<Utc>,
-///         end: DateTime<Utc>,
+///         start: Timestamp,
+///         end: Timestamp,
 ///         instruments: &[InstrumentNameExchange],
 ///     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
 ///         let mut read = self.inner.fetch_trades(start, end, instruments).await?;
@@ -970,8 +975,8 @@ where
     /// Use `fees.fees_quote` for quote-equivalent value when available.
     fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> impl Future<
         Output = Result<
@@ -1356,7 +1361,7 @@ mod tests {
         let (request_tx, _request_rx) = tokio::sync::mpsc::unbounded_channel();
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -1384,7 +1389,7 @@ mod tests {
         // no faithful projection onto it. Kept in step with the projection in
         // `generate_mock_exchange_instruments`, which panics on a kind it cannot project.
         assert_eq!(
-            <MockExecution<fn() -> DateTime<Utc>> as ExecutionClient>::SUPPORTED_KINDS,
+            <MockExecution<fn() -> Timestamp> as ExecutionClient>::SUPPORTED_KINDS,
             &[
                 InstrumentKindDiscriminant::Spot,
                 InstrumentKindDiscriminant::Cfd,
@@ -1459,10 +1464,11 @@ mod tests {
     }
 
     /// Answers `fetch_ended_orders` and `fetch_open_orders` with fixed lists, whatever is asked.
+    /// Shared with the lookup tests in `unknown_outcome`.
     #[derive(Debug, Clone, Default)]
-    struct ListingClient {
-        ended: Vec<UnindexedInactiveOrder>,
-        open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
+    pub(super) struct ListingClient {
+        pub(super) ended: Vec<UnindexedInactiveOrder>,
+        pub(super) open: Vec<Order<ExchangeId, InstrumentNameExchange, Open>>,
     }
 
     impl ExecutionClient for ListingClient {
@@ -1522,8 +1528,8 @@ mod tests {
 
         async fn fetch_trades(
             &self,
-            _: DateTime<Utc>,
-            _: DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
             _: &[InstrumentNameExchange],
         ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
         {
@@ -1541,7 +1547,7 @@ mod tests {
     }
 
     /// An order under `cid` on `instrument`, as a venue lists it: with no strategy.
-    fn listed<State>(
+    pub(super) fn listed<State>(
         instrument: &str,
         cid: &str,
         quantity: rust_decimal::Decimal,
@@ -1563,18 +1569,18 @@ mod tests {
         }
     }
 
-    fn open_state() -> Open {
+    pub(super) fn open_state() -> Open {
         Open::new(
             crate::order::id::VenueOrderId::Assigned(crate::order::id::OrderId::new("v")),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             rust_decimal::Decimal::ZERO,
         )
     }
 
-    fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
+    pub(super) fn cancelled_state() -> crate::order::state::UnindexedInactiveOrderState {
         crate::order::state::InactiveOrderState::Cancelled(crate::order::state::Cancelled::new(
             crate::order::id::OrderId::new("v"),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
             None,
         ))
     }

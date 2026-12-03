@@ -10,12 +10,12 @@
 //! ```ignore
 //! use rustrade_data::exchange::binance::historical::BinanceHistoricalClient;
 //! use rustrade_data::subscription::candle::CandleInterval;
-//! use chrono::{Duration, Utc};
+//! use jiff::{SignedDuration, Timestamp};
 //! use futures::StreamExt;
 //!
 //! let client = BinanceHistoricalClient::spot();
-//! let end = Utc::now();
-//! let start = end - Duration::days(1);
+//! let end = Timestamp::now();
+//! let start = end - SignedDuration::from_hours(24);
 //!
 //! let mut stream = client.fetch_candles("BTCUSDT", CandleInterval::Min1, start, end);
 //! while let Some(candle) = stream.next().await {
@@ -64,8 +64,8 @@ use crate::subscription::candle::{
     Candle, CandleInterval, close_time_from_open, open_time_from_close,
 };
 use async_stream::try_stream;
-use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use reqwest::{Client, StatusCode};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -266,8 +266,8 @@ impl BinanceHistoricalClient {
         &'a self,
         symbol: &'a str,
         interval: CandleInterval,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> impl Stream<Item = Result<Candle, BinanceDataError>> + 'a {
         try_stream! {
             // An inverted range is a caller error, not an empty result: Binance
@@ -290,7 +290,7 @@ impl BinanceHistoricalClient {
             // boundary candle would have an unrepresentable open and so cannot
             // exist, making the un-widened bound already correct.
             let request_start = open_time_from_close(start, step).unwrap_or(start);
-            let mut start_ms = request_start.timestamp_millis();
+            let mut start_ms = request_start.as_millisecond();
             // Mirror the lower bound: `endTime` is an open-time filter too, and the
             // last wanted candle (`close_time == end`) opens at `end − interval`.
             // Narrowing the upper bound the same way keeps `endTime` an honest
@@ -300,7 +300,7 @@ impl BinanceHistoricalClient {
             // un-narrowed bound only requests at most one extra page and never
             // admits an out-of-range candle.
             let request_end = open_time_from_close(end, step).unwrap_or(end);
-            let end_ms = request_end.timestamp_millis();
+            let end_ms = request_end.as_millisecond();
             let limit = self.surface.page_limit();
 
             loop {
@@ -334,7 +334,7 @@ impl BinanceHistoricalClient {
                 // open_of_last + interval (keyed off open-time, consistent with
                 // path ii). Overflow ⇒ no further representable candles ⇒ stop.
                 let Some(next_open) = close_time_from_open(
-                    DateTime::from_timestamp_millis(last_open_ms)
+                    Timestamp::from_millisecond(last_open_ms).ok()
                         .ok_or_else(|| BinanceDataError::Deserialize {
                             message: format!("open_time {last_open_ms} out of range"),
                             payload: String::new(),
@@ -343,7 +343,7 @@ impl BinanceHistoricalClient {
                 ) else {
                     break;
                 };
-                start_ms = next_open.timestamp_millis();
+                start_ms = next_open.as_millisecond();
                 if start_ms > end_ms {
                     break;
                 }
@@ -368,8 +368,8 @@ impl BinanceHistoricalClient {
         &self,
         symbol: &str,
         interval: CandleInterval,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<Vec<Candle>, BinanceDataError> {
         let mut stream = std::pin::pin!(self.fetch_candles(symbol, interval, start, end));
         let mut candles = Vec::new();
@@ -507,12 +507,12 @@ impl BinanceKlineRow {
     /// `close_time = close_time_from_open(openTime, interval.step)` — the exclusive
     /// period-end boundary, **not** the wire `closeTime` (`period-end − 1ms`).
     fn into_candle(self, interval: CandleInterval) -> Result<Candle, BinanceDataError> {
-        let open_time = DateTime::from_timestamp_millis(self.open_time_ms).ok_or_else(|| {
-            BinanceDataError::Deserialize {
+        let open_time = Timestamp::from_millisecond(self.open_time_ms)
+            .ok()
+            .ok_or_else(|| BinanceDataError::Deserialize {
                 message: format!("open_time {} out of representable range", self.open_time_ms),
                 payload: String::new(),
-            }
-        })?;
+            })?;
 
         let close_time = close_time_from_open(open_time, interval.to_step()).ok_or_else(|| {
             BinanceDataError::Deserialize {
@@ -615,6 +615,7 @@ fn parse_decimal<E: serde::de::Error>(raw: &str) -> Result<Decimal, E> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -647,7 +648,7 @@ mod tests {
         let json = r#"[1780908960000,"1","2","0.5","1.5","10",1780909019999,"0",42]"#;
         let row: BinanceKlineRow = serde_json::from_str(json).unwrap();
         let candle = row.into_candle(CandleInterval::Min1).unwrap();
-        assert_eq!(candle.close_time.timestamp_millis(), 1_780_909_020_000);
+        assert_eq!(candle.close_time.as_millisecond(), 1_780_909_020_000);
         assert_eq!(candle.open, dec!(1));
         assert_eq!(candle.high, dec!(2));
         assert_eq!(candle.low, dec!(0.5));
@@ -666,7 +667,7 @@ mod tests {
         // A genuine venue-reported zero, so `Some(0)` — not an absent value.
         assert_eq!(candle.volume, Some(Decimal::ZERO));
         assert_eq!(candle.trade_count, Some(0));
-        assert_eq!(candle.close_time.timestamp_millis(), 1_780_909_047_000);
+        assert_eq!(candle.close_time.as_millisecond(), 1_780_909_047_000);
     }
 
     #[test]
@@ -728,8 +729,8 @@ mod tests {
     async fn inverted_range_is_invalid_input_not_empty() {
         // An inverted range must surface as an observable client-side error
         // before any network I/O — not a silently-empty result.
-        let end = DateTime::from_timestamp_millis(1_780_908_960_000).unwrap();
-        let start = end + chrono::Duration::hours(1);
+        let end = Timestamp::from_millisecond(1_780_908_960_000).unwrap();
+        let start = end + SignedDuration::from_hours(1);
         let err = BinanceHistoricalClient::spot()
             .collect_candles("BTCUSDT", CandleInterval::Min1, start, end)
             .await
@@ -816,8 +817,8 @@ mod tests {
         format!("[{}]", rows.join(","))
     }
 
-    fn ms(millis: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(millis).unwrap()
+    fn ms(millis: i64) -> Timestamp {
+        Timestamp::from_millisecond(millis).unwrap()
     }
 
     const MIN_MS: i64 = 60_000;
@@ -852,7 +853,7 @@ mod tests {
         for w in candles.windows(2) {
             assert_eq!(
                 w[1].close_time - w[0].close_time,
-                chrono::Duration::milliseconds(MIN_MS),
+                SignedDuration::from_millis(MIN_MS),
                 "close_time must advance by exactly one interval — no gap, no duplicate at the seam",
             );
         }

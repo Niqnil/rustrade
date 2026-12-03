@@ -15,7 +15,7 @@ use crate::{
     error::RustradeError,
     shutdown::Shutdown,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_instrument::{
@@ -125,10 +125,11 @@ pub type StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind> = <Si
 /// [`MarketOrderTiming::NextBar`]: rustrade_execution::fill::MarketOrderTiming::NextBar
 ///
 /// # Latency
-/// With a non-zero `latency_ms`, a request reaches its venue `to_venue` after it was sent, and its
-/// result reaches the `Engine` `from_venue` later, as on [`SimRunner`](super::SimRunner). A step or
-/// settle only runs what is due by its instant, so a delayed fill lands in the first step whose
-/// instant reaches it, before that step's market data.
+/// With a non-zero [`latency`](rustrade_execution::client::mock::MockExecutionConfig::latency), a
+/// request reaches its venue `to_venue` after it was sent, and its result reaches the `Engine`
+/// `from_venue` later, as on [`SimRunner`](super::SimRunner). A step or settle only runs what is
+/// due by its instant, so a delayed fill lands in the first step whose instant reaches it, before
+/// that step's market data.
 ///
 /// # A market order on an instrument with no event at this instant
 /// A venue keeps each instrument's last market. By default, a market order on an instrument with
@@ -178,9 +179,9 @@ where
 {
     core: SimCore<MarketKind>,
     /// The clock's instant when this stepper was built, which the first step may not precede.
-    session_start: DateTime<Utc>,
+    session_start: Timestamp,
     /// The instant of the most recent step.
-    instant: Option<DateTime<Utc>>,
+    instant: Option<Timestamp>,
     /// Whether the `Engine` passed to the first call has been checked against this stepper.
     checked: bool,
     ended: Option<Ended>,
@@ -220,15 +221,12 @@ pub enum SimStepError {
     /// A step's instant is not after the previous step's, or is before the session start.
     #[error("a step at {time} is not after the previous instant {previous}")]
     NotLater {
-        time: DateTime<Utc>,
-        previous: DateTime<Utc>,
+        time: Timestamp,
+        previous: Timestamp,
     },
     /// An event passed to a step is stamped at another instant.
     #[error("an event stamped {found} was passed to the step at {time}")]
-    OffInstant {
-        time: DateTime<Utc>,
-        found: DateTime<Utc>,
-    },
+    OffInstant { time: Timestamp, found: Timestamp },
     /// The simulation is misconfigured in a way that would otherwise drop or misplace an event,
     /// such as a key absent from a venue's own index.
     #[error("{0}")]
@@ -253,7 +251,7 @@ pub enum SimStepError {
 #[derive(Debug, Clone, Copy)]
 enum Until {
     /// Up to and including this instant.
-    Instant(DateTime<Utc>),
+    Instant(Timestamp),
     /// Until nothing is left.
     Drained,
 }
@@ -304,7 +302,7 @@ where
     }
 
     /// The instant of the most recent step, or `None` before the first.
-    pub fn instant(&self) -> Option<DateTime<Utc>> {
+    pub fn instant(&self) -> Option<Timestamp> {
         self.instant
     }
 
@@ -327,7 +325,7 @@ where
     pub fn step<GlobalData, InstrumentData, Strategy, Risk>(
         &mut self,
         engine: &mut SimEngine<GlobalData, InstrumentData, Strategy, Risk>,
-        time: DateTime<Utc>,
+        time: Timestamp,
         events: impl IntoIterator<Item = EngineEvent<MarketKind>>,
     ) -> Result<Vec<StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind>>, RustradeError>
     where
@@ -379,8 +377,8 @@ where
     /// - [`SimStepError::WrongEngine`] if `engine` was not built with this stepper's clock, and
     ///   [`SimStepError::StartMismatch`] if its positions on the venues' instruments differ from
     ///   the venues' [`SimStart`](super::SimStart). Both are checked on the first call only.
-    /// - [`RustradeError::SimFeedbackLoop`] if the `Engine` keeps trading on its own fills with no
-    ///   simulated time passing — see [`with_feedback_limit`](Self::with_feedback_limit).
+    /// - [`RustradeError::SimFeedbackLoop`] if the `Engine` keeps trading on its own fills faster
+    ///   than the source supplies events — see [`with_feedback_limit`](Self::with_feedback_limit).
     /// - [`SimStepError::EngineStopped`] if the `Engine` reports a terminal audit.
     /// - [`SimStepError::Misconfigured`] if a venue produces an event its index cannot translate,
     ///   or a simulated instant overflows.
@@ -587,7 +585,7 @@ where
 }
 
 /// The instant an event states it belongs to, for the events that state one.
-fn stamp<MarketKind>(event: &EngineEvent<MarketKind>) -> Option<DateTime<Utc>> {
+fn stamp<MarketKind>(event: &EngineEvent<MarketKind>) -> Option<Timestamp> {
     match event {
         EngineEvent::Market(MarketStreamEvent::Item(event)) => Some(event.time_exchange),
         EngineEvent::CorporateAction { effective_time, .. } => Some(*effective_time),

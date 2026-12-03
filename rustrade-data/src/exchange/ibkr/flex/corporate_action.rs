@@ -23,7 +23,7 @@
 //! The parser returns **every** reorg row faithfully (forward/reverse splits, spin-offs, dividends,
 //! mergers, …); selecting which rows matter (e.g. only `FS`/`RS`) is the caller's job.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -34,7 +34,7 @@ use super::{IbkrFlexError, finish_parse_error, nonempty};
 /// A single corporate-action row from an IBKR Flex statement, surfaced verbatim.
 ///
 /// Every field mirrors a Flex `<CorporateAction>` attribute with no interpretation applied beyond
-/// type coercion (string → `Decimal`/`NaiveDate`) and treating absent/empty attributes as `None`.
+/// type coercion (string → `Decimal`/`Date`) and treating absent/empty attributes as `None`.
 ///
 /// This is a **reconciliation** record, not a split-ratio source, and three limitations follow from
 /// that:
@@ -90,7 +90,7 @@ pub struct IbkrFlexCorporateAction {
     /// This is **not** the market execution date of the corporate action — a Flex statement is
     /// post-hoc, so `report_date` is typically a trading day (or more) *after* the event took effect
     /// in the market. Do not treat it as an effective date for engine injection.
-    pub report_date: Option<NaiveDate>,
+    pub report_date: Option<Date>,
     /// Raw `dateTime` attribute, surfaced as-is.
     ///
     /// The Flex date/time format is query-configuration-dependent — it can be `"2025-01-15;000000"`
@@ -391,8 +391,8 @@ fn quantity_delta_or_warn(value: Option<String>, symbol: Option<&str>) -> Decima
 }
 
 /// Best-effort parse a `YYYY-MM-DD` attribute, yielding `None` if absent, empty, or malformed.
-fn opt_date(value: Option<String>) -> Option<NaiveDate> {
-    nonempty(value).and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok())
+fn opt_date(value: Option<String>) -> Option<Date> {
+    nonempty(value).and_then(|v| Date::strptime("%Y-%m-%d", &v).ok())
 }
 
 #[cfg(test)]
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(tsla.cusip.as_deref(), Some("88160R101"));
         assert_eq!(tsla.isin.as_deref(), Some("US88160R1014"));
         assert_eq!(tsla.asset_category.as_deref(), Some("STK"));
-        assert_eq!(tsla.report_date, NaiveDate::from_ymd_opt(2025, 1, 15));
+        assert_eq!(tsla.report_date, Some(jiff::civil::date(2025, 1, 15)));
         // `dateTime` kept raw in the `date;time` format this query emitted.
         assert_eq!(tsla.date_time.as_deref(), Some("2025-01-15;000000"));
 

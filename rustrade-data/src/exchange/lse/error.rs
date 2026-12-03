@@ -1,5 +1,5 @@
 use crate::subscription::candle::CandleInterval;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use smol_str::SmolStr;
 use std::time::Duration;
 use thiserror::Error;
@@ -91,12 +91,12 @@ pub enum LseError {
 
     /// A candle's period-end boundary is not representable.
     ///
-    /// `close_time == open_time + interval` can overflow the representable [`DateTime<Utc>`]
+    /// `close_time == open_time + interval` can overflow the representable [`Timestamp`]
     /// range. Surfaced rather than clamped: a silently substituted boundary would be a
     /// plausible-looking wrong timestamp on a real candle.
     #[error("candle boundary overflow: open time {open} + {interval} is not representable")]
     TimestampOverflow {
-        open: DateTime<Utc>,
+        open: Timestamp,
         interval: CandleInterval,
     },
 
@@ -112,9 +112,9 @@ pub enum LseError {
     )]
     UnexpectedCandleRange {
         symbol: String,
-        open: DateTime<Utc>,
-        window_start: DateTime<Utc>,
-        window_end: DateTime<Utc>,
+        open: Timestamp,
+        window_start: Timestamp,
+        window_end: Timestamp,
     },
 
     /// Candles stepped **backwards**, or repeated a period, within a fetch.
@@ -129,8 +129,8 @@ pub enum LseError {
     )]
     NonMonotonicCandles {
         symbol: String,
-        previous_open: DateTime<Utc>,
-        open: DateTime<Utc>,
+        previous_open: Timestamp,
+        open: Timestamp,
     },
 
     /// Two consecutive candles are spaced closer together than the interval they were asked for.
@@ -174,11 +174,11 @@ pub enum LseError {
     UnexpectedCandleResolution {
         symbol: String,
         interval: CandleInterval,
-        previous_open: DateTime<Utc>,
-        open: DateTime<Utc>,
-        // `chrono::TimeDelta`, not the `std::time::Duration` imported above: the spacing is a
-        // difference between two instants and the type that produces it is chrono's.
-        actual: chrono::TimeDelta,
+        previous_open: Timestamp,
+        open: Timestamp,
+        // `SignedDuration`, not the `std::time::Duration` imported above: the spacing is a
+        // difference between two instants, and the type that produces it is `SignedDuration`.
+        actual: SignedDuration,
     },
 
     /// An option print came back outside the window or underlying it was requested for.
@@ -317,11 +317,11 @@ pub enum LseError {
     ///   legitimately share a close.
     #[error("export timestamps are not ascending: {found} follows {previous}")]
     NonMonotonicTimestamps {
-        previous: DateTime<Utc>,
-        found: DateTime<Utc>,
+        previous: Timestamp,
+        found: Timestamp,
     },
 
-    /// A row's timestamp is outside the representable [`DateTime<Utc>`] range.
+    /// A row's timestamp is outside the representable [`Timestamp`] range.
     #[error("export timestamp {value} ({unit} since the Unix epoch) is not representable")]
     TimestampNotRepresentable { value: i64, unit: &'static str },
 
@@ -803,8 +803,8 @@ mod tests {
                 kind: "quote".to_owned(),
             },
             LseError::NonMonotonicTimestamps {
-                previous: DateTime::UNIX_EPOCH,
-                found: DateTime::UNIX_EPOCH,
+                previous: Timestamp::UNIX_EPOCH,
+                found: Timestamp::UNIX_EPOCH,
             },
         ];
 

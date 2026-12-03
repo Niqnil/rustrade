@@ -46,13 +46,14 @@
 //! ## Exchanges and data providers
 //! Binance, Bitfinex, BitMEX, Bybit, Coinbase, Gate.io, Kraken and OKX are always available. The
 //! other exchanges and the data providers are each behind a Cargo feature, none enabled by
-//! default: `alpaca`, `alpha-vantage`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet`
-//! adds Parquet export decoding), `massive`, `sec-edgar` and `thetadata`.
+//! default: `alpaca`, `alpha-vantage`, `cboe`, `databento`, `hyperliquid`, `ibkr`, `lse`
+//! (`lse-parquet` adds Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and
+//! `us-treasury`.
 //!
 //! Some data providers' terms forbid redistributing the data they serve, whatever this crate's
 //! own licence says: Databento, London Strategic Edge, Massive and ThetaData among them, and Alpha
-//! Vantage's free terms are non-commercial. Their module docs give the terms; check any other
-//! provider's own terms before passing its data on.
+//! Vantage's free terms and Cboe's website terms are non-commercial. Their module docs give the
+//! terms; check any other provider's own terms before passing its data on.
 //!
 //! ## User API
 //! - [`StreamBuilder`](streams::builder::StreamBuilder) for initialising [`MarketStream`]s of specific data kinds.
@@ -197,6 +198,23 @@ use rustrade_integration::stream::ExchangeStream;
 use std::{collections::VecDeque, future::Future};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
+
+/// This crate's version, as set in its `Cargo.toml`.
+///
+/// Record it beside anything you store that this crate computed, so you can tell when the library
+/// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
+/// dependency's version: `env!("CARGO_PKG_VERSION")` there gives your crate's version, not this
+/// one's.
+///
+/// It changes on every release, including releases that leave this crate's behaviour as it was.
+/// A build from a git checkout between releases reports the last release's version, even where
+/// behaviour has changed since.
+///
+/// ```
+/// // A doctest builds with this crate's own Cargo.toml values, so both name the same version.
+/// assert_eq!(rustrade_data::VERSION, env!("CARGO_PKG_VERSION"));
+/// ```
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// All [`Error`](std::error::Error)s this crate generates.
 pub mod error;

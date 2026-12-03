@@ -52,7 +52,7 @@ fn holding(
     AssetBalance::new(
         asset,
         Balance::new_margin(d(amount), d(amount), d(borrowed), Decimal::ZERO),
-        Utc::now(),
+        Timestamp::now(),
     )
 }
 

@@ -4,7 +4,6 @@ use crate::{
     protocol::http::{BuildStrategy, HttpParser, rest::RestRequest},
 };
 use bytes::Bytes;
-use chrono::Utc;
 use std::borrow::Cow;
 
 /// Configurable REST client capable of executing signed [`RestRequest`]s. Use this when
@@ -100,7 +99,7 @@ where
         // Construct Http request duration Metric
         // timestamps are post-1970 (positive)
         #[allow(clippy::cast_sign_loss)]
-        let time = Utc::now().timestamp_millis() as u64;
+        let time = jiff::Timestamp::now().as_millisecond() as u64;
         let mut latency = Metric {
             name: "http_request_duration",
             time,

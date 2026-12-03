@@ -139,7 +139,7 @@ mod tests {
             report::{OrderReport, ReportedTerms},
         },
     };
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::{
         Side, exchange::ExchangeId, instrument::name::InstrumentNameExchange,
@@ -169,7 +169,7 @@ mod tests {
     fn open(filled: Decimal) -> Open {
         Open {
             id: VenueOrderId::Assigned(OrderId::new("1")),
-            time_exchange: DateTime::UNIX_EPOCH,
+            time_exchange: Timestamp::UNIX_EPOCH,
             filled_quantity: filled,
         }
     }
@@ -181,7 +181,7 @@ mod tests {
             (
                 OrderState::inactive(Cancelled::new(
                     OrderId::new("1"),
-                    DateTime::UNIX_EPOCH,
+                    Timestamp::UNIX_EPOCH,
                     Some(dec!(0.5)),
                 )),
                 Some(dec!(1.5)),
@@ -189,7 +189,7 @@ mod tests {
             (
                 OrderState::inactive(Cancelled::new(
                     OrderId::new("1"),
-                    DateTime::UNIX_EPOCH,
+                    Timestamp::UNIX_EPOCH,
                     None,
                 )),
                 None,
@@ -197,7 +197,7 @@ mod tests {
             (
                 OrderState::fully_filled(Filled::new(
                     OrderId::new("1"),
-                    DateTime::UNIX_EPOCH,
+                    Timestamp::UNIX_EPOCH,
                     dec!(2),
                     None,
                 )),

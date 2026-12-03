@@ -1,7 +1,14 @@
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use derive_more::Constructor;
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+    tz::Offset,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+
+mod split_history;
+pub use split_history::{SplitHistory, SplitHistoryError};
 
 /// A validated stock-split ratio: strictly positive (`> 0`).
 ///
@@ -290,9 +297,11 @@ pub enum SplitAdjustmentKind {
     NonStandard,
 }
 
-/// Resolve a **stock split**'s *effective date* (a calendar `NaiveDate` market fact) to the exact
-/// `DateTime<Utc>` instant at which the adjustment takes effect: **midnight (00:00) UTC** on that
-/// date.
+/// Resolve a **stock split**'s *effective date* (a calendar [`Date`] market fact) to the exact
+/// [`Timestamp`] at which the adjustment takes effect: **midnight (00:00) UTC** on that date.
+///
+/// `None` if that instant is outside [`Timestamp`]'s range: only for 9999-12-31 and dates on or
+/// before -9999-01-02.
 ///
 /// # Why midnight UTC
 ///
@@ -307,13 +316,15 @@ pub enum SplitAdjustmentKind {
 /// # When to override
 ///
 /// Exchanges whose sessions are not naturally bracketed by midnight UTC (non-UTC venues) may need
-/// a different resolution. Callers owning that context should construct the `DateTime<Utc>`
+/// a different resolution. Callers owning that context should construct the [`Timestamp`]
 /// themselves rather than relying on this default.
 ///
 /// This instant doubles as the **sort key** when interleaving a corporate-action event into a
 /// time-ordered backtest replay stream.
-pub fn split_effective_instant(date: NaiveDate) -> DateTime<Utc> {
-    date.and_time(NaiveTime::MIN).and_utc()
+pub fn split_effective_instant(date: Date) -> Option<Timestamp> {
+    Offset::UTC
+        .to_timestamp(date.to_datetime(Time::midnight()))
+        .ok()
 }
 
 /// A corporate-action market fact **bound to a specific instrument**, as yielded by a PULL
@@ -327,7 +338,7 @@ pub fn split_effective_instant(date: NaiveDate) -> DateTime<Utc> {
 /// This is a *fact*, not an engine event: it carries **no rounding policy** (the source does not
 /// know the account/broker) and **no resolved `effective_time` instant**. `effective_date` is the
 /// calendar date the action takes effect (the market fact; `None` if the source omits it);
-/// resolving it to the `DateTime<Utc>` the engine stamps is the caller's job via
+/// resolving it to the [`Timestamp`] the engine stamps is the caller's job via
 /// [`split_effective_instant`].
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Constructor, Deserialize, Serialize,
@@ -350,24 +361,23 @@ pub struct CorporateAction<K> {
     pub kind: CorporateActionKind,
     /// The calendar date the action takes effect, if the source supplies one. Resolve it to the
     /// engine's stamping instant with [`split_effective_instant`].
-    pub effective_date: Option<NaiveDate>,
+    pub effective_date: Option<Date>,
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::Datelike;
 
     #[test]
     fn split_effective_instant_is_midnight_utc_on_the_date() {
-        let date = NaiveDate::from_ymd_opt(2026, 6, 22).unwrap();
-        let instant = split_effective_instant(date);
+        let date = jiff::civil::date(2026, 6, 22);
+        let instant = split_effective_instant(date).unwrap();
 
-        assert_eq!(instant.date_naive(), date);
-        assert_eq!(instant.time(), NaiveTime::MIN);
-        assert_eq!(instant.naive_utc().year(), 2026);
-        assert_eq!(instant.to_rfc3339(), "2026-06-22T00:00:00+00:00");
+        assert_eq!(instant.to_string(), "2026-06-22T00:00:00Z");
+        // The last date's midnight is past the last instant.
+        assert_eq!(split_effective_instant(Date::MAX), None);
+        assert!(split_effective_instant(Date::MAX.yesterday().unwrap()).is_some());
     }
 
     #[test]
@@ -536,7 +546,7 @@ mod tests {
     #[test]
     fn corporate_action_descriptor_is_generic_over_the_key() {
         let kind = split_kind_with(Decimal::from(4));
-        let date = NaiveDate::from_ymd_opt(2020, 8, 31);
+        let date = Some(jiff::civil::date(2020, 8, 31));
 
         // Source boundary: keyed by an unresolved provider symbol.
         let sourced = CorporateAction::new("AAPL", kind.clone(), date);

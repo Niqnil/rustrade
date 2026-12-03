@@ -1,4 +1,4 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
@@ -59,7 +59,7 @@ pub struct FeeInput {
     pub prior_filled: Decimal,
     /// When the fill happened, on the venue's clock. A [`DatedFeeModel`] charges the schedule in
     /// effect at this time.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// The fill's order's whole quantity, in contracts, as the order stands when this fill
     /// happens: not the fill's own quantity. Its sign is ignored. When known, it is at least
     /// `prior_filled + quantity`.
@@ -81,7 +81,7 @@ impl FeeInput {
         price: Decimal,
         quantity: Decimal,
         contract_size: Decimal,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> Self {
         Self {
             side,
@@ -664,7 +664,7 @@ impl FeeComponent {
 /// [`FeeModelOverrides`].
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use rust_decimal_macros::dec;
 /// use rustrade_execution::fee::{
 ///     CompositeFeeModel, FeeBasis, FeeComponent, FeeInput, FeeModel, PriceBand, PriceBands,
@@ -686,12 +686,12 @@ impl FeeComponent {
 /// .expect("no component has a minimum above its maximum");
 ///
 /// // 5 contracts at a $0.95 premium, of a 5-contract order: the lower band, no commission.
-/// let small = FeeInput::new(Side::Buy, dec!(0.95), dec!(5), dec!(100), Utc::now())
+/// let small = FeeInput::new(Side::Buy, dec!(0.95), dec!(5), dec!(100), Timestamp::now())
 ///     .with_order_quantity(dec!(5));
 /// assert_eq!(index_options.compute_fee(&small), dec!(2.50));
 ///
 /// // 10 contracts at a $1.00 premium, of a 10-contract order: the upper band, and the commission.
-/// let large = FeeInput::new(Side::Buy, dec!(1.00), dec!(10), dec!(100), Utc::now())
+/// let large = FeeInput::new(Side::Buy, dec!(1.00), dec!(10), dec!(100), Timestamp::now())
 ///     .with_order_quantity(dec!(10));
 /// assert_eq!(index_options.compute_fee(&large), dec!(12.50));
 /// ```
@@ -723,7 +723,7 @@ impl FeeComponent {
 /// expiry (it does not model early assignment).
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use rust_decimal_macros::dec;
 /// use rustrade_execution::fee::{
 ///     CompositeFeeModel, FeeBasis, FeeComponent, FeeInput, FeeModel, Liquidity, PriceBand,
@@ -747,7 +747,7 @@ impl FeeComponent {
 /// let commission_only = CompositeFeeModel::new(vec![commission.clone()])
 ///     .expect("no component has a minimum above its maximum");
 /// let order = |premium, contracts| {
-///     FeeInput::new(Side::Buy, premium, contracts, dec!(100), Utc::now())
+///     FeeInput::new(Side::Buy, premium, contracts, dec!(100), Timestamp::now())
 ///         .with_order_quantity(contracts)
 /// };
 /// assert_eq!(commission_only.compute_fee(&order(dec!(2), dec!(1))), dec!(1.00));
@@ -757,9 +757,9 @@ impl FeeComponent {
 ///
 /// // The minimum is per order, not per fill: 3 contracts at $2 filled as 1, then 2, pay
 /// // 3 × $0.65 in all, as one fill of 3 would.
-/// let first = FeeInput::new(Side::Buy, dec!(2), dec!(1), dec!(100), Utc::now())
+/// let first = FeeInput::new(Side::Buy, dec!(2), dec!(1), dec!(100), Timestamp::now())
 ///     .with_order_quantity(dec!(3));
-/// let second = FeeInput::new(Side::Buy, dec!(2), dec!(2), dec!(100), Utc::now())
+/// let second = FeeInput::new(Side::Buy, dec!(2), dec!(2), dec!(100), Timestamp::now())
 ///     .with_prior_filled(dec!(1))
 ///     .with_order_quantity(dec!(3));
 /// assert_eq!(commission_only.compute_fee(&first), dec!(1.00));
@@ -786,7 +786,7 @@ impl FeeComponent {
 /// // A taker sale of 10 contracts at a $1.20 premium: $6.50 commission, $2.00 exchange fee,
 /// // $0.05 regulatory fee, $0.25 clearing, $0.02472 SEC fee on $1,200 of sales, and $0.003
 /// // audit trail fee.
-/// let sale = FeeInput::new(Side::Sell, dec!(1.20), dec!(10), dec!(100), Utc::now())
+/// let sale = FeeInput::new(Side::Sell, dec!(1.20), dec!(10), dec!(100), Timestamp::now())
 ///     .with_order_quantity(dec!(10));
 /// assert_eq!(ibkr_options.compute_fee(&sale), dec!(8.82772));
 /// ```
@@ -879,7 +879,7 @@ impl FeeModel for CompositeFeeModel {
 /// The rates here are illustrative.
 ///
 /// ```
-/// use chrono::{TimeZone, Utc};
+/// use jiff::Timestamp;
 /// use rust_decimal_macros::dec;
 /// use rustrade_execution::fee::{
 ///     DatedFeeModel, FeeChange, FeeModelConfig, PerContractFeeModel,
@@ -891,18 +891,18 @@ impl FeeModel for CompositeFeeModel {
 /// let schedule = DatedFeeModel::new(
 ///     per_contract(dec!(0.70)),
 ///     vec![FeeChange::new(
-///         Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
+///         "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap(),
 ///         per_contract(dec!(0.65)),
 ///     )],
 /// )
 /// .expect("one change, and no dated model inside");
 ///
 /// assert_eq!(
-///     schedule.model_at(Utc.with_ymd_and_hms(2024, 12, 31, 23, 59, 59).unwrap()),
+///     schedule.model_at("2024-12-31T23:59:59Z".parse::<Timestamp>().unwrap()),
 ///     &per_contract(dec!(0.70)),
 /// );
 /// assert_eq!(
-///     schedule.model_at(Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap()),
+///     schedule.model_at("2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap()),
 ///     &per_contract(dec!(0.65)),
 /// );
 /// ```
@@ -918,14 +918,14 @@ pub struct DatedFeeModel {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct FeeChange {
     /// The instant the model takes effect, inclusive.
-    pub from: DateTime<Utc>,
+    pub from: Timestamp,
     /// The whole schedule in effect from then.
     pub model: FeeModelConfig,
 }
 
 impl FeeChange {
     /// `model`, in effect from `from`.
-    pub fn new(from: DateTime<Utc>, model: FeeModelConfig) -> Self {
+    pub fn new(from: Timestamp, model: FeeModelConfig) -> Self {
         Self { from, model }
     }
 }
@@ -960,7 +960,7 @@ impl DatedFeeModel {
 
     /// The model in effect at `time`: the last change whose time is at or before it, else
     /// [`initial`](Self::initial).
-    pub fn model_at(&self, time: DateTime<Utc>) -> &FeeModelConfig {
+    pub fn model_at(&self, time: Timestamp) -> &FeeModelConfig {
         let in_effect = self.changes.partition_point(|change| change.from <= time);
         match in_effect
             .checked_sub(1)
@@ -1049,18 +1049,14 @@ pub enum FeeModelError {
     },
     /// The change at `index` of a [`DatedFeeModel`] takes effect at `from`, which is not after
     /// `previous`, the time of the change before it.
-    #[error(
-        "fee change {index}: effective from {}, which is not after {}",
-        .from.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        .previous.to_rfc3339_opts(SecondsFormat::AutoSi, true)
-    )]
+    #[error("fee change {index}: effective from {from}, which is not after {previous}")]
     ChangesNotIncreasing {
         /// The change's position in the list.
         index: usize,
         /// The time of the change before it.
-        previous: DateTime<Utc>,
+        previous: Timestamp,
         /// Its own time.
-        from: DateTime<Utc>,
+        from: Timestamp,
     },
     /// A [`DatedFeeModel`] holds another dated model: as its initial model when `index` is
     /// `None`, else as the model of the change at `index`.
@@ -1309,8 +1305,8 @@ mod tests {
     }
 
     /// A fixed fill time, for models that do not depend on it.
-    fn t0() -> DateTime<Utc> {
-        DateTime::UNIX_EPOCH
+    fn t0() -> Timestamp {
+        Timestamp::UNIX_EPOCH
     }
 
     /// A buy that is its order's first fill.
@@ -1862,8 +1858,8 @@ mod tests {
 
     // --- DatedFeeModel ------------------------------------------------------------------------
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::new(1_700_000_000 + seconds, 0).unwrap()
     }
 
     fn per_contract(commission: &str) -> FeeModelConfig {

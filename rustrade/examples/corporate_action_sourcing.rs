@@ -29,8 +29,8 @@
 //! so the mechanics still run offline. Every path flows through the same trait-generic
 //! [`collect_splits`].
 
-use chrono::NaiveDate;
 use futures::{Stream, StreamExt};
+use jiff::civil::date;
 use rust_decimal_macros::dec;
 use rustrade::{CorporateActionKind, EngineEvent, SplitRoundingPolicy, split_effective_instant};
 // `CorporateAction` (the reference-data record) and `InstrumentIndex` are not re-exported at the
@@ -45,7 +45,7 @@ async fn main() {
     // A reference-data query: these symbols, splits effective on/after 2020-01-01.
     let filter = CorporateActionFilter::new(
         vec![SmolStr::new("AAPL"), SmolStr::new("NVDA")],
-        NaiveDate::from_ymd_opt(2020, 1, 1),
+        Some(date(2020, 1, 1)),
         None,
     );
 
@@ -144,7 +144,7 @@ fn build_event(action: &CorporateAction<SmolStr>) -> Option<EngineEvent> {
         // (c) the broker rounding policy — a fractional-share broker here.
         policy: SplitRoundingPolicy::Fractional,
         // (d) effective *date* → effective *instant* (midnight UTC; also the backtest merge key).
-        effective_time: split_effective_instant(effective_date),
+        effective_time: split_effective_instant(effective_date)?,
     })
 }
 
@@ -175,14 +175,14 @@ impl StockSplitSource for DemoSplitSource {
                 SmolStr::new("AAPL"),
                 CorporateActionKind::stock_split(dec!(4), dec!(1))
                     .expect("4-for-1 is a valid split"),
-                NaiveDate::from_ymd_opt(2020, 8, 31),
+                Some(date(2020, 8, 31)),
             )),
             // NVIDIA 10-for-1, 2024-06-10.
             Ok(CorporateAction::new(
                 SmolStr::new("NVDA"),
                 CorporateActionKind::stock_split(dec!(10), dec!(1))
                     .expect("10-for-1 is a valid split"),
-                NaiveDate::from_ymd_opt(2024, 6, 10),
+                Some(date(2024, 6, 10)),
             )),
         ])
     }

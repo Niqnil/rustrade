@@ -21,6 +21,7 @@
 // failed assertion, which is the desired behavior in test code.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -55,10 +56,7 @@ fn btcusdt() -> InstrumentNameExchange {
 
 /// A client order id unique to this run.
 fn cid(prefix: &str) -> ClientOrderId {
-    ClientOrderId::new(format!(
-        "{prefix}-{}",
-        chrono::Utc::now().timestamp_millis()
-    ))
+    ClientOrderId::new(format!("{prefix}-{}", Timestamp::now().as_millisecond()))
 }
 
 fn key<'a>(

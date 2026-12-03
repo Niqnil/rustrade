@@ -5,7 +5,7 @@
 use super::super::pagination::PaginationGuard;
 use super::{AlpacaOptionsClient, AlpacaOptionsError};
 use crate::subscription::greeks::OptionGreeks;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ impl AlpacaOptionFeed {
 pub struct AlpacaOptionQuote {
     /// Quote timestamp.
     #[serde(rename = "t")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Ask exchange code.
     #[serde(rename = "ax")]
     pub ask_exchange: String,
@@ -72,7 +72,7 @@ pub struct AlpacaOptionQuote {
 pub struct AlpacaOptionTrade {
     /// Trade timestamp.
     #[serde(rename = "t")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Exchange code.
     #[serde(rename = "x")]
     pub exchange: String,

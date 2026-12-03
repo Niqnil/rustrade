@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Benchmark code: panics acceptable
 
-use chrono::{DateTime, Utc};
 use criterion::{Criterion, Throughput};
 use futures::StreamExt;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade::{
     backtest,
@@ -84,7 +84,7 @@ const CONFIG: &str = r#"
     "executions": [
       {
         "mocked_exchange": "binance_spot",
-        "latency_ms": 100,
+        "latency": { "to_venue": "50ms", "from_venue": "50ms" },
         "fee_model": { "Percentage": { "rate": "0.05" } },
         "initial_state": {
           "exchange": "binance_spot",
@@ -715,7 +715,7 @@ fn args_constant_seam(
 
     let market_events = Arc::new(market_data_from_file(FILE_PATH_MARKET_DATA_INDEXED));
     let market_data = MarketDataInMemory::new(Arc::clone(&market_events));
-    let time_engine_start = DateTime::<Utc>::from_str("2025-03-25T23:07:00.773674205Z").unwrap();
+    let time_engine_start = Timestamp::from_str("2025-03-25T23:07:00.773674205Z").unwrap();
 
     let engine_state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {
         DefaultInstrumentMarketData::default()
@@ -913,21 +913,25 @@ impl InFlightRequestRecorder for LoseMoneyInstrumentData {
     fn record_in_flight_cancel(
         &mut self,
         _: &OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 
+    /// The trade has now been sent as an order, so it must not be sent again. Without this, every
+    /// fill the order produces would be answered with another order on each instrument, which
+    /// grows the orders in flight without bound and is abandoned as a `SimFeedbackLoop`.
     fn record_in_flight_open(
         &mut self,
         _: &OrderRequestOpen<ExchangeIndex, InstrumentIndex>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
+        self.last_trade = None;
     }
 
     fn record_in_flight_amend(
         &mut self,
         _: &OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
-        _: DateTime<Utc>,
+        _: Timestamp,
     ) {
     }
 }
@@ -948,7 +952,7 @@ fn args_constant(
     // Initialise MarketData
     let market_events = market_data_from_file(FILE_PATH_MARKET_DATA_INDEXED);
     let market_data = MarketDataInMemory::new(Arc::new(market_events));
-    let time_engine_start = DateTime::<Utc>::from_str("2025-03-25T23:07:00.773674205Z").unwrap();
+    let time_engine_start = Timestamp::from_str("2025-03-25T23:07:00.773674205Z").unwrap();
 
     // Construct EngineState
     let engine_state = EngineStateBuilder::new(&instruments, DefaultGlobalData, |_| {

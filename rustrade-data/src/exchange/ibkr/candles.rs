@@ -18,8 +18,8 @@
 //! trades it adds. The end of a bar is measured on IB's clock, estimated from IB's server time;
 //! see [`IbkrMarketStream`](crate::exchange::ibkr::IbkrMarketStream) § "Candles".
 
-use chrono::{DateTime, TimeDelta, Utc};
 use ibapi::market_data::historical::{BarSize, Duration, WhatToShow};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// How long after a bar's end it is emitted when IB has sent no closing update for it.
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 /// IB sends a bar's closing update shortly after its end, and none when the bar's last seconds
 /// had no trades. That update is expected about half a second after the bar's end; until a live
 /// check measures it, this leaves a wide margin.
-pub const BAR_SETTLE: TimeDelta = TimeDelta::seconds(2);
+pub const BAR_SETTLE: SignedDuration = SignedDuration::from_secs(2);
 
 /// The length of a live candle.
 ///
@@ -65,8 +65,8 @@ pub enum IbkrLiveBarSize {
 
 impl IbkrLiveBarSize {
     /// The length of one bar.
-    pub fn duration(self) -> TimeDelta {
-        TimeDelta::seconds(self.seconds())
+    pub fn duration(self) -> SignedDuration {
+        SignedDuration::from_secs(self.seconds())
     }
 
     fn seconds(self) -> i64 {
@@ -86,11 +86,12 @@ impl IbkrLiveBarSize {
     }
 
     /// The open of the bar `time` falls in: `time` floored to a multiple of the bar's length.
-    pub(super) fn bar_open(self, time: DateTime<Utc>) -> DateTime<Utc> {
-        let seconds = time.timestamp();
+    pub(super) fn bar_open(self, time: Timestamp) -> Timestamp {
+        // `as_second` truncates toward zero; step back one for a negative sub-second part.
+        let seconds = time.as_second() - i64::from(time.subsec_nanosecond() < 0);
         let floored = seconds - seconds.rem_euclid(self.seconds());
         // A whole second at or before `time`, so within the range `time` is in.
-        DateTime::from_timestamp(floored, 0).unwrap_or(time)
+        Timestamp::new(floored, 0).ok().unwrap_or(time)
     }
 }
 
@@ -174,7 +175,7 @@ pub struct IbkrCandleRequest {
     /// how far back a request may reach for each bar size; a `since` past that is refused by IB,
     /// which ends the subscription.
     #[serde(default)]
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
 }
 
 fn default_regular_trading_hours_only() -> bool {
@@ -201,17 +202,17 @@ impl IbkrCandleRequest {
     }
 
     /// Start with the first candle opening at or after `since`; see [`since`](Self::since).
-    pub fn with_since(mut self, since: DateTime<Utc>) -> Self {
+    pub fn with_since(mut self, since: Timestamp) -> Self {
         self.since = Some(since);
         self
     }
 
     /// Why the request cannot be made at `now`, if it cannot.
-    pub(super) fn refusal(&self, now: DateTime<Utc>) -> Option<String> {
+    pub(super) fn refusal(&self, now: Timestamp) -> Option<String> {
         let since = self.since?;
         let latest = now
-            .checked_add_signed(self.bar_size.duration())
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            .checked_add(self.bar_size.duration())
+            .unwrap_or(Timestamp::MAX);
         (since > latest)
             .then(|| format!("candle `since` {since} is later than one bar from now ({now})"))
     }
@@ -226,15 +227,15 @@ impl IbkrCandleRequest {
 /// short; one more day covers a span starting partway through a session. The bars before
 /// `first_open` are dropped on arrival.
 pub(super) fn history_duration(
-    first_open: DateTime<Utc>,
-    now: DateTime<Utc>,
+    first_open: Timestamp,
+    now: Timestamp,
     bar_size: IbkrLiveBarSize,
 ) -> Duration {
     const SECONDS_PER_DAY: i64 = 86_400;
     let bar = bar_size.seconds();
     let span = now
-        .signed_duration_since(first_open)
-        .num_seconds()
+        .duration_since(first_open)
+        .as_secs()
         .saturating_add(bar)
         .max(2 * bar);
     if span <= SECONDS_PER_DAY {
@@ -253,8 +254,8 @@ pub(super) fn history_duration(
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> Timestamp {
+        s.parse::<Timestamp>().unwrap()
     }
 
     const ALL: [IbkrLiveBarSize; 11] = [
@@ -288,7 +289,11 @@ mod tests {
         ];
         for (size, (bar_size, seconds)) in ALL.into_iter().zip(expected) {
             assert_eq!(BarSize::from(size), bar_size);
-            assert_eq!(size.duration(), TimeDelta::seconds(seconds), "{size:?}");
+            assert_eq!(
+                size.duration(),
+                SignedDuration::from_secs(seconds),
+                "{size:?}"
+            );
         }
     }
 
@@ -335,6 +340,11 @@ mod tests {
         assert_eq!(
             IbkrLiveBarSize::Min1.bar_open(at("1969-12-31T23:59:30Z")),
             at("1969-12-31T23:59:00Z")
+        );
+        // Half a second before the epoch is in the bar that opened 5 s before it, not at it.
+        assert_eq!(
+            IbkrLiveBarSize::Sec5.bar_open(at("1969-12-31T23:59:59.5Z")),
+            at("1969-12-31T23:59:55Z")
         );
     }
 

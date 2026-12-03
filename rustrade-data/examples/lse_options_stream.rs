@@ -48,8 +48,9 @@
 //!   the same key would need a second connection to that socket, which a free key is refused.
 //! - **No resumption.** A reconnect leaves a gap: the provider replays nothing on this channel.
 
-use chrono::{Datelike, Duration, NaiveTime, Utc, Weekday};
 use futures::StreamExt;
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp, civil::Weekday};
 use rustrade_data::{
     exchange::lse::{
         LseOptions, client::LseClient, live::LseSubscriber, options::LseOptionContract,
@@ -122,7 +123,9 @@ fn instrument(contract: &LseOptionContract) -> MarketDataInstrument {
         MarketDataInstrumentKind::Option(MarketDataOptionContract {
             kind: contract.kind,
             exercise: OptionExercise::American,
-            expiry: contract.expiry.and_hms_opt(20, 0, 0).unwrap().and_utc(),
+            expiry: Offset::UTC
+                .to_timestamp(contract.expiry.at(20, 0, 0, 0))
+                .unwrap(),
             strike: contract.strike,
         }),
     ))
@@ -132,25 +135,26 @@ fn instrument(contract: &LseOptionContract) -> MarketDataInstrument {
 /// shut — in a minute of the previous weekday's session.
 async fn busiest_spy_contracts(client: &LseClient, count: usize) -> Vec<LseOptionContract> {
     // A range ending within a minute of now is refused: the provider can serve it incomplete.
-    let end = Utc::now() - Duration::seconds(90);
+    let end = Timestamp::now() - SignedDuration::from_secs(90);
     let mut prints = client
-        .collect_option_flow(Some("SPY"), end - Duration::minutes(1), end)
+        .collect_option_flow(Some("SPY"), end - SignedDuration::from_mins(1), end)
         .await
         .expect("option flow");
 
     if prints.is_empty() {
         info!("no SPY prints in the last settled minute - the market is shut, so expect none live");
 
-        let mut day = Utc::now().date_naive() - Duration::days(1);
-        while matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
-            day -= Duration::days(1);
+        let mut day =
+            Offset::UTC.to_datetime(Timestamp::now()).date() - SignedDuration::from_hours(24);
+        while matches!(day.weekday(), Weekday::Saturday | Weekday::Sunday) {
+            day -= SignedDuration::from_hours(24);
         }
-        let start = day
-            .and_time(NaiveTime::from_hms_opt(15, 0, 0).unwrap())
-            .and_utc();
+        let start = Offset::UTC
+            .to_timestamp(day.to_datetime(jiff::civil::time(15, 0, 0, 0)))
+            .unwrap();
 
         prints = client
-            .collect_option_flow(Some("SPY"), start, start + Duration::minutes(1))
+            .collect_option_flow(Some("SPY"), start, start + SignedDuration::from_mins(1))
             .await
             .expect("option flow");
     }

@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::engine::state::{
@@ -48,7 +48,7 @@ use rustrade_instrument::{
 };
 
 const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
-const TIME: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+const TIME: Timestamp = Timestamp::MIN;
 
 /// Enough of both assets that a random fill is never refused for want of balance, so every fill
 /// in a sequence trades.
@@ -126,7 +126,7 @@ fn venue(fee_model: FeeModelConfig, spot_fee_asset: SpotFeeAsset) -> SimulatedVe
             balances: vec![funded(base(), INITIAL_BASE), funded(quote(), INITIAL_QUOTE)],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(fee_model)
     .with_spot_fee_asset(spot_fee_asset);

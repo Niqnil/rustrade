@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::engine::state::{
@@ -48,7 +48,7 @@ use rustrade_instrument::{
 use rustrade_integration::collection::snapshot::Snapshot;
 
 const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
-const TIME: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+const TIME: Timestamp = Timestamp::MIN;
 
 type Engine = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 
@@ -72,7 +72,7 @@ fn venue(amend: AmendConfig) -> SimulatedVenue {
             balances: vec![funded("btc", dec!(10)), funded("usdt", dec!(1_000_000))],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_amend(amend);
     let spot = Instrument {

@@ -15,9 +15,9 @@ use crate::{
     exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity},
     expiry::{ExpiryAnchor, ExpirySellOut, LapseDeadline, SellOutAffordability},
 };
-use chrono::TimeZone as _;
+use jiff::civil::{self, Date};
 use rustrade_instrument::{
-    calendar::DailyClose,
+    calendar::DailySession,
     instrument::kind::option::{OptionKind, OptionSettlement},
 };
 use std::time::Duration;
@@ -296,10 +296,14 @@ fn a_deadline_before_the_close_is_placed_under_the_session_calendar() {
     let mut venue = holding_calls("1", |config| {
         // The session closes at the expiry itself, 22:15 UTC on a Tuesday, so the deadline ten
         // seconds before it is at `time(90)`.
-        config.session_close = Some(SessionCalendarConfig::Daily(DailyClose::new(
-            chrono::NaiveTime::from_hms_opt(22, 15, 0).unwrap(),
-            chrono_tz::UTC,
-        )));
+        config.session_close = Some(SessionCalendarConfig::Daily(
+            DailySession::new(
+                Time::new(0, 0, 0, 0).unwrap(),
+                Time::new(22, 15, 0, 0).unwrap(),
+                jiff::tz::TimeZone::UTC,
+            )
+            .unwrap(),
+        ));
         config.lapse_deadline = Some(LapseDeadline::new(ExpiryAnchor::BeforeClose(
             Duration::from_secs(10),
         )));
@@ -377,8 +381,8 @@ fn an_instruction_against_an_unplaced_deadline_panics() {
 
 /// Thursday 2023-11-16 22:00 New York, 03:00 UTC on the Friday: an expiry whose UTC date is the
 /// day after its New York date.
-fn evening_expiry() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2023, 11, 17, 3, 0, 0).unwrap()
+fn evening_expiry() -> Timestamp {
+    "2023-11-17T03:00:00Z".parse::<Timestamp>().unwrap()
 }
 
 /// Lapse instructions taken only on the expiry day, until an hour before the expiry.
@@ -388,10 +392,14 @@ fn expiry_day_window() -> LapseDeadline {
 
 /// New York's 16:00 close: the expiry day is dated in its zone.
 fn new_york_close() -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-        chrono_tz::America::New_York,
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(16, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    )
 }
 
 /// [`driven_instruments`], with the call expiring at [`evening_expiry`].
@@ -421,8 +429,8 @@ fn evening_venue(configure: impl FnOnce(&mut MockExecutionConfig)) -> SimulatedV
 }
 
 /// The expiry day in New York.
-fn thursday() -> chrono::NaiveDate {
-    chrono::NaiveDate::from_ymd_opt(2023, 11, 16).unwrap()
+fn thursday() -> Date {
+    Date::new(2023, 11, 16).unwrap()
 }
 
 /// Refused on any day before the expiry day, dated in the calendar's zone, not UTC's; taken
@@ -443,7 +451,7 @@ fn a_window_held_to_the_expiry_day_takes_instructions_only_on_it() {
     );
 
     // 23:59:59 on the Wednesday in New York, already the Thursday in UTC.
-    let wednesday_night = Utc.with_ymd_and_hms(2023, 11, 16, 4, 59, 59).unwrap();
+    let wednesday_night = "2023-11-16T04:59:59Z".parse::<Timestamp>().unwrap();
     feed(&mut venue, "120", "20", wednesday_night);
     assert_eq!(
         refusal(&mut venue, lapse()),
@@ -457,11 +465,11 @@ fn a_window_held_to_the_expiry_day_takes_instructions_only_on_it() {
         &mut venue,
         "120",
         "20",
-        wednesday_night + chrono::TimeDelta::seconds(1),
+        wednesday_night + SignedDuration::from_secs(1),
     );
     instruct_lapse(&mut venue);
 
-    let deadline = evening_expiry() - chrono::TimeDelta::hours(1);
+    let deadline = evening_expiry() - SignedDuration::from_hours(1);
     feed(&mut venue, "120", "20", deadline);
     assert_eq!(
         refusal(&mut venue, lapse()),
@@ -482,7 +490,7 @@ fn a_window_held_to_the_expiry_day_takes_instructions_only_on_it() {
 /// day, 14:30 on one closing early at 13:00. Taken until the deadline, refused from it, on each.
 #[test]
 fn a_deadline_at_a_local_time_moves_to_its_early_close_time_on_an_early_close_day() {
-    let at = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+    let at = |h, m| civil::time(h, m, 0, 0);
     let deadline_anchor = ExpiryAnchor::AtLocalTime {
         time: at(17, 15),
         early_close: Some(at(14, 30)),
@@ -501,12 +509,12 @@ fn a_deadline_at_a_local_time_moves_to_its_early_close_time_on_an_early_close_da
     for (calendar, deadline, label) in [
         (
             regular,
-            Utc.with_ymd_and_hms(2023, 11, 16, 22, 15, 0).unwrap(),
+            "2023-11-16T22:15:00Z".parse::<Timestamp>().unwrap(),
             "regular",
         ),
         (
             early,
-            Utc.with_ymd_and_hms(2023, 11, 16, 19, 30, 0).unwrap(),
+            "2023-11-16T19:30:00Z".parse::<Timestamp>().unwrap(),
             "early close",
         ),
     ] {
@@ -521,7 +529,7 @@ fn a_deadline_at_a_local_time_moves_to_its_early_close_time_on_an_early_close_da
             &mut venue,
             "120",
             "20",
-            deadline - chrono::TimeDelta::seconds(1),
+            deadline - SignedDuration::from_secs(1),
         );
         instruct_lapse(&mut venue);
         feed(&mut venue, "120", "20", deadline);
@@ -551,7 +559,7 @@ fn the_day_is_judged_before_the_position() {
         &mut venue,
         "100",
         "1.5",
-        Utc.with_ymd_and_hms(2023, 11, 16, 15, 0, 0).unwrap(),
+        "2023-11-16T15:00:00Z".parse::<Timestamp>().unwrap(),
     );
     assert_eq!(refusal(&mut venue, lapse()), ExerciseRefusal::NoPosition);
 }
@@ -593,10 +601,14 @@ fn a_calendar_given_later_dates_the_window() {
     config.lapse_deadline = Some(expiry_day_window());
     let mut venue = SimulatedVenue::try_new_market_driven(&config, evening_instruments())
         .expect("built without a calendar, for one given later")
-        .with_session_calendar(Arc::new(DailyClose::new(
-            chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            chrono_tz::America::New_York,
-        )))
+        .with_session_calendar(Arc::new(
+            DailySession::new(
+                Time::new(9, 30, 0, 0).unwrap(),
+                Time::new(16, 0, 0, 0).unwrap(),
+                rustrade_instrument::zone::new_york().clone(),
+            )
+            .unwrap(),
+        ))
         .expect("the calendar places the window");
     advance(&mut venue, time(1));
     feed(&mut venue, "100", "1.5", time(2));

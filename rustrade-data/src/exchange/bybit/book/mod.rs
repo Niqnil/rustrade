@@ -3,7 +3,7 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::book::OrderBookEvent,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BybitOrderBookMessage)>
     fn from(
         (exchange, instrument, message): (ExchangeId, InstrumentKey, BybitOrderBookMessage),
     ) -> Self {
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
         // Bybit's `ts` broadcast time feeds both the book's `time_exchange` and the
         // `MarketEvent` envelope's `time_exchange` below — bind once so the shared
         // source is explicit.

@@ -9,7 +9,7 @@ use crate::{margin::SpotMarginLiquidation, notice::NoticeKind};
 fn window_config(
     balances: Vec<AssetBalance<AssetNameExchange>>,
     max_leverage: &str,
-    window: Option<TimeDelta>,
+    window: Option<SignedDuration>,
     configure: impl FnOnce(SpotMarginConfig) -> SpotMarginConfig,
 ) -> MockExecutionConfig {
     let mut spot_margin =
@@ -22,8 +22,8 @@ fn window_config(
 }
 
 /// An hour, which every test's prices fall within unless it says otherwise.
-fn hour() -> Option<TimeDelta> {
-    Some(TimeDelta::hours(1))
+fn hour() -> Option<SignedDuration> {
+    Some(SignedDuration::from_hours(1))
 }
 
 /// `amount` of `asset` held, `borrowed` of it owed, no interest.
@@ -35,7 +35,7 @@ fn holding(
     AssetBalance::new(
         asset,
         Balance::new_margin(d(amount), d(amount), d(borrowed), Decimal::ZERO),
-        Utc::now(),
+        Timestamp::now(),
     )
 }
 
@@ -58,7 +58,7 @@ fn borrowable_now(venue: &SimulatedVenue, side: Side) -> Decimal {
 }
 
 /// 0.1 BTC and 1 ETH at 5x, BTC counted at 99.9 % and ETH at 95 %: Binance's worked example.
-fn binances_example(window: Option<TimeDelta>) -> SimulatedVenue {
+fn binances_example(window: Option<SignedDuration>) -> SimulatedVenue {
     let config = window_config(
         vec![
             funded(base(), d("0.1")),
@@ -135,7 +135,7 @@ fn a_price_older_than_the_window_no_longer_counts() {
     let config = window_config(
         vec![funded(base(), d("1")), funded(quote(), Decimal::ZERO)],
         "3",
-        Some(TimeDelta::minutes(1)),
+        Some(SignedDuration::from_mins(1)),
         |config| config,
     );
     let mut venue = SimulatedVenue::new_market_driven(&config, btc_and_eth_instruments());

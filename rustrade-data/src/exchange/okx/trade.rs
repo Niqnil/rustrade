@@ -4,7 +4,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::trade::PublicTrade,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
@@ -94,9 +94,9 @@ pub struct OkxTrade {
     pub side: Side,
     #[serde(
         rename = "ts",
-        deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_str_u64_epoch_ms_as_timestamp"
     )]
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
 }
 
 impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, OkxTrades)>
@@ -109,7 +109,7 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, OkxTrades)>
             .map(|trade| {
                 Ok(MarketEvent {
                     time_exchange: trade.time,
-                    time_received: Utc::now(),
+                    time_received: Timestamp::now(),
                     exchange,
                     instrument: instrument.clone(),
                     kind: PublicTrade {
@@ -143,15 +143,14 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
 
     mod de {
         use super::*;
         use rust_decimal_macros::dec;
-        use rustrade_integration::{
-            error::SocketError, serde::de::datetime_utc_from_epoch_duration,
-        };
+        use rustrade_integration::{error::SocketError, serde::de::timestamp_from_epoch_duration};
         use std::time::Duration;
 
         #[test]
@@ -183,7 +182,8 @@ mod tests {
                     price: dec!(42219.9),
                     amount: dec!(0.12060306),
                     side: Side::Buy,
-                    time: datetime_utc_from_epoch_duration(Duration::from_millis(1630048897897)),
+                    time: timestamp_from_epoch_duration(Duration::from_millis(1630048897897))
+                        .unwrap(),
                 }],
             });
 

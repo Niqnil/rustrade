@@ -75,7 +75,7 @@ async fn main() {
             for candle in candles.iter().take(10) {
                 info!(
                     "{:^12} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>12} {:>8}",
-                    candle.close_time.format("%Y-%m-%d"),
+                    candle.close_time.strftime("%Y-%m-%d"),
                     candle.open,
                     candle.high,
                     candle.low,

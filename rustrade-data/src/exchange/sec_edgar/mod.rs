@@ -60,7 +60,7 @@
 //! ```no_run
 //! # #[cfg(feature = "sec-edgar")]
 //! # async fn example() -> Result<(), rustrade_data::exchange::sec_edgar::SecEdgarError> {
-//! use chrono::NaiveDate;
+//! use jiff::civil::Date;
 //! use rustrade_data::exchange::sec_edgar::SecEdgarClient;
 //!
 //! let client = SecEdgarClient::new("Sample Company Name admin@example.com")?;
@@ -72,8 +72,8 @@
 //!     .earnings_releases(
 //!         apple.cik,
 //!         "AAPL",
-//!         NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-//!         NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+//!         jiff::civil::date(2024, 1, 1),
+//!         jiff::civil::date(2025, 12, 31),
 //!     )
 //!     .await?;
 //! for release in &releases {

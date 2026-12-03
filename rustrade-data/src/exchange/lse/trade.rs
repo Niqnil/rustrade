@@ -5,7 +5,7 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::trade::PublicTrade,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use smol_str::SmolStr;
@@ -63,7 +63,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, LseMessage)>
 
         Self(vec![Ok(MarketEvent {
             time_exchange: tick.time_exchange,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange,
             instrument,
             kind: PublicTrade {
@@ -89,7 +89,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, LseMessage)>
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
 
     fn tick_json(ts: &str, price: &str, volume: &str) -> String {
@@ -121,9 +121,7 @@ mod tests {
         assert_eq!(events[0].instrument, 1);
         assert_eq!(
             events[0].time_exchange,
-            "2026-01-02T09:37:24.760146Z"
-                .parse::<DateTime<Utc>>()
-                .unwrap()
+            "2026-01-02T09:37:24.760146Z".parse::<Timestamp>().unwrap()
         );
         assert_eq!(events[0].kind.price, dec!(42000.5));
         assert_eq!(events[0].kind.amount, dec!(0.00155));

@@ -1,5 +1,5 @@
 use crate::engine::state::EngineState;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_execution::order::request::{OrderRequestAmend, OrderRequestCancel, OrderRequestOpen};
 use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
 use tracing::error;
@@ -15,7 +15,7 @@ pub trait InFlightRequestRecorder<ExchangeKey = ExchangeIndex, InstrumentKey = I
     fn record_in_flight_cancels<'a>(
         &mut self,
         requests: impl IntoIterator<Item = &'a OrderRequestCancel<ExchangeKey, InstrumentKey>>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) where
         ExchangeKey: 'a,
         InstrumentKey: 'a,
@@ -28,7 +28,7 @@ pub trait InFlightRequestRecorder<ExchangeKey = ExchangeIndex, InstrumentKey = I
     fn record_in_flight_opens<'a>(
         &mut self,
         requests: impl IntoIterator<Item = &'a OrderRequestOpen<ExchangeKey, InstrumentKey>>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) where
         ExchangeKey: 'a,
         InstrumentKey: 'a,
@@ -41,7 +41,7 @@ pub trait InFlightRequestRecorder<ExchangeKey = ExchangeIndex, InstrumentKey = I
     fn record_in_flight_cancel(
         &mut self,
         request: &OrderRequestCancel<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     );
 
     /// Record `request` as an order whose open is in flight.
@@ -54,7 +54,7 @@ pub trait InFlightRequestRecorder<ExchangeKey = ExchangeIndex, InstrumentKey = I
     fn record_in_flight_open(
         &mut self,
         request: &OrderRequestOpen<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     );
 
     /// Record `request` as an amend in flight for the order it names.
@@ -65,7 +65,7 @@ pub trait InFlightRequestRecorder<ExchangeKey = ExchangeIndex, InstrumentKey = I
     fn record_in_flight_amend(
         &mut self,
         request: &OrderRequestAmend<ExchangeKey, InstrumentKey>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     );
 }
 
@@ -89,7 +89,7 @@ where
     fn record_in_flight_cancel(
         &mut self,
         request: &OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         let instrument_state = self
             .instruments
@@ -106,7 +106,7 @@ where
     fn record_in_flight_open(
         &mut self,
         request: &OrderRequestOpen<ExchangeIndex, InstrumentIndex>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         let instrument_state = self
             .instruments
@@ -146,7 +146,7 @@ where
     fn record_in_flight_amend(
         &mut self,
         request: &OrderRequestAmend<ExchangeIndex, InstrumentIndex>,
-        time_sent: DateTime<Utc>,
+        time_sent: Timestamp,
     ) {
         let instrument_state = self
             .instruments

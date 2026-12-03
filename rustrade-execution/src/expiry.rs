@@ -1,7 +1,7 @@
 //! How an option position settles at expiry, what a simulated venue sells before it, and when it
 //! stops taking orders that open a position in it.
 
-use chrono::{DateTime, NaiveTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp, civil::Time};
 use rust_decimal::Decimal;
 use rustrade_instrument::calendar::{CalendarError, SessionCalendar, instant_at_local};
 use serde::{Deserialize, Serialize};
@@ -417,10 +417,10 @@ pub enum ExpiryAnchor {
     /// Needs a calendar, as [`BeforeClose`](Self::BeforeClose) does.
     AtLocalTime {
         /// The local time of day on a regular session's date.
-        time: NaiveTime,
+        time: Time,
         /// The local time of day on an early-close date. `None` keeps `time` on those dates too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        early_close: Option<NaiveTime>,
+        early_close: Option<Time>,
     },
 }
 
@@ -436,7 +436,7 @@ pub enum ExpiryAnchorError {
     #[error("the expiry {expiry} falls on a date with no session")]
     NoSession {
         /// The option's expiry.
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
     },
     /// The session close on the expiry's date is after the expiry, so a rule anchored before the
     /// close could apply after the option has settled. The expiry is likely stamped before the
@@ -444,9 +444,9 @@ pub enum ExpiryAnchorError {
     #[error("the session close {close} on the expiry's date is after the expiry {expiry}")]
     CloseAfterExpiry {
         /// The close of the session on the expiry's date.
-        close: DateTime<Utc>,
+        close: Timestamp,
         /// The option's expiry.
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
     },
     /// An [`ExpiryAnchor::AtLocalTime`] places its instant after the expiry, so the rule would
     /// apply after the option has settled. The expiry is likely stamped at the close while the
@@ -455,9 +455,9 @@ pub enum ExpiryAnchorError {
     #[error("the anchor places {instant}, after the expiry {expiry}")]
     AfterExpiry {
         /// The instant the anchor placed.
-        instant: DateTime<Utc>,
+        instant: Timestamp,
         /// The option's expiry.
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
     },
     /// The option's session calendar could not answer.
     #[error(transparent)]
@@ -466,7 +466,7 @@ pub enum ExpiryAnchorError {
 
 impl ExpiryAnchor {
     /// The instant this anchor places for an option expiring at `expiry`, whose session calendar,
-    /// if it has one, is `calendar`. An offset reaching before the earliest instant a [`DateTime`]
+    /// if it has one, is `calendar`. An offset reaching before the earliest instant a [`Timestamp`]
     /// holds is clamped to it.
     ///
     /// # Errors
@@ -484,9 +484,9 @@ impl ExpiryAnchor {
     /// instant it places is after `expiry`. One equal to it is accepted, as above.
     pub fn instant(
         &self,
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
         calendar: Option<&dyn SessionCalendar>,
-    ) -> Result<DateTime<Utc>, ExpiryAnchorError> {
+    ) -> Result<Timestamp, ExpiryAnchorError> {
         match *self {
             Self::BeforeExpiry(offset) => Ok(before(expiry, offset)),
             Self::BeforeClose(offset) => {
@@ -505,9 +505,9 @@ impl ExpiryAnchor {
                     _ => time,
                 };
                 let zone = calendar.zone();
-                let date = expiry.with_timezone(&zone).date_naive();
-                let instant = instant_at_local(&zone, date, time)
-                    .ok_or(CalendarError::out_of_range(expiry))?;
+                let date = zone.to_datetime(expiry).date();
+                let instant =
+                    instant_at_local(zone, date, time).ok_or(CalendarError::out_of_range(date))?;
                 if instant > expiry {
                     return Err(ExpiryAnchorError::AfterExpiry { instant, expiry });
                 }
@@ -527,57 +527,65 @@ fn required(
 /// The close of the session on the date `expiry` falls on, or
 /// [`ExpiryAnchorError::NoSession`] if that date has none.
 fn session_close(
-    expiry: DateTime<Utc>,
+    expiry: Timestamp,
     calendar: &dyn SessionCalendar,
-) -> Result<DateTime<Utc>, ExpiryAnchorError> {
+) -> Result<Timestamp, ExpiryAnchorError> {
     calendar
         .session_close_on(expiry)?
         .ok_or(ExpiryAnchorError::NoSession { expiry })
 }
 
-/// `offset` before `reference`, clamped to the earliest instant a [`DateTime`] holds.
-fn before(reference: DateTime<Utc>, offset: Duration) -> DateTime<Utc> {
-    let offset = TimeDelta::from_std(offset).unwrap_or(TimeDelta::MAX);
-    reference
-        .checked_sub_signed(offset)
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+/// `offset` before `reference`, clamped to the earliest instant a [`Timestamp`] holds.
+fn before(reference: Timestamp, offset: Duration) -> Timestamp {
+    let offset = SignedDuration::try_from(offset).unwrap_or(SignedDuration::MAX);
+    reference.checked_sub(offset).unwrap_or(Timestamp::MIN)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: a failed unwrap is a failed test.
 mod tests {
     use super::*;
-    use chrono::{NaiveDate, NaiveTime, TimeZone};
-    use rustrade_instrument::calendar::{DailyClose, SessionDates};
+    use jiff::{
+        civil::{self, Date, Time},
+        tz::Offset,
+    };
+    use rustrade_instrument::{
+        calendar::{DailySession, Session, SessionDates},
+        zone,
+    };
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
+        Offset::UTC
+            .to_timestamp(civil::date(y, m, d).at(h, min, s, 0))
+            .unwrap()
     }
 
     /// 16:00 New York every weekday, with Thanksgiving 2026 a holiday.
-    fn new_york() -> DailyClose {
-        let thanksgiving = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
-        DailyClose::new(
-            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            chrono_tz::America::New_York,
+    fn new_york() -> DailySession {
+        let thanksgiving = Date::new(2026, 11, 26).unwrap();
+        DailySession::new(
+            civil::time(9, 30, 0, 0),
+            civil::time(16, 0, 0, 0),
+            zone::new_york().clone(),
         )
+        .unwrap()
         .with_dates(SessionDates::new([thanksgiving], []).unwrap(), None)
         .unwrap()
     }
 
-    fn before_close(expiry: DateTime<Utc>) -> Result<DateTime<Utc>, ExpiryAnchorError> {
+    fn before_close(expiry: Timestamp) -> Result<Timestamp, ExpiryAnchorError> {
         ExpiryAnchor::BeforeClose(HOUR).instant(expiry, Some(&new_york()))
     }
 
-    fn at(h: u32, m: u32) -> NaiveTime {
-        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    fn at(h: i8, m: i8) -> Time {
+        civil::time(h, m, 0, 0)
     }
 
     /// [`new_york`], with the day after Thanksgiving 2026 closing early at 13:00.
-    fn new_york_half_day() -> DailyClose {
-        let date = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+    fn new_york_half_day() -> DailySession {
+        let date = |d| civil::date(2026, 11, d);
         new_york()
             .with_dates(
                 SessionDates::new([date(26)], [date(27)]).unwrap(),
@@ -588,8 +596,8 @@ mod tests {
 
     /// Alpaca's do-not-exercise deadline: 17:15 New York, 14:30 on an early-close day.
     const DNE: ExpiryAnchor = ExpiryAnchor::AtLocalTime {
-        time: NaiveTime::from_hms_opt(17, 15, 0).unwrap(),
-        early_close: Some(NaiveTime::from_hms_opt(14, 30, 0).unwrap()),
+        time: civil::time(17, 15, 0, 0),
+        early_close: Some(civil::time(14, 30, 0, 0)),
     };
 
     /// Expiries stamped at 18:00 New York, after either deadline.
@@ -738,23 +746,13 @@ mod tests {
     struct Unavailable;
 
     impl SessionCalendar for Unavailable {
-        fn next_close_after(&self, _: DateTime<Utc>) -> Result<DateTime<Utc>, CalendarError> {
+        fn session_on(&self, _: Date) -> Result<Option<Session>, CalendarError> {
             Err(CalendarError::unavailable("down"))
         }
 
-        fn session_close_on(
-            &self,
-            _: DateTime<Utc>,
-        ) -> Result<Option<DateTime<Utc>>, CalendarError> {
-            Err(CalendarError::unavailable("down"))
-        }
-
-        fn closes_early_on(&self, _: DateTime<Utc>) -> Result<bool, CalendarError> {
-            Err(CalendarError::unavailable("down"))
-        }
-
-        fn zone(&self) -> rustrade_instrument::calendar::Tz {
-            chrono_tz::UTC
+        fn zone(&self) -> &jiff::tz::TimeZone {
+            static UTC: jiff::tz::TimeZone = jiff::tz::TimeZone::UTC;
+            &UTC
         }
     }
 
@@ -775,23 +773,16 @@ mod tests {
     struct NoHalfDays;
 
     impl SessionCalendar for NoHalfDays {
-        fn next_close_after(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>, CalendarError> {
-            new_york().next_close_after(after)
+        fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+            new_york().session_on(date)
         }
 
-        fn session_close_on(
-            &self,
-            instant: DateTime<Utc>,
-        ) -> Result<Option<DateTime<Utc>>, CalendarError> {
-            new_york().session_close_on(instant)
-        }
-
-        fn closes_early_on(&self, _: DateTime<Utc>) -> Result<bool, CalendarError> {
+        fn closes_early_on(&self, _: Timestamp) -> Result<bool, CalendarError> {
             Err(CalendarError::unavailable("no half days"))
         }
 
-        fn zone(&self) -> rustrade_instrument::calendar::Tz {
-            chrono_tz::America::New_York
+        fn zone(&self) -> &jiff::tz::TimeZone {
+            rustrade_instrument::zone::new_york()
         }
     }
 
@@ -832,7 +823,7 @@ mod tests {
         for offset in [Duration::MAX, Duration::from_secs(i64::MAX as u64 / 1_000)] {
             assert_eq!(
                 ExpiryAnchor::BeforeExpiry(offset).instant(expiry, None),
-                Ok(DateTime::<Utc>::MIN_UTC)
+                Ok(Timestamp::MIN)
             );
         }
     }

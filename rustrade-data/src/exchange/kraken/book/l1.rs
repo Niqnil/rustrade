@@ -8,7 +8,7 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::book::OrderBookL1,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ pub struct KrakenTicker {
         deserialize_with = "rust_decimal::serde::float::deserialize"
     )]
     pub best_ask_amount: Decimal,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl KrakenChannelData for KrakenTicker {
@@ -67,7 +67,7 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, KrakenOrderBookL1)>
     ) -> Self {
         match book {
             KrakenOrderBookL1::Data(book) => {
-                let time_received = Utc::now();
+                let time_received = Timestamp::now();
                 book.data
                     .into_iter()
                     .map(|ticker| {
@@ -99,16 +99,18 @@ impl<InstrumentKey: Clone> From<(ExchangeId, InstrumentKey, KrakenOrderBookL1)>
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::SignedDuration;
+
     use rust_decimal_macros::dec;
     use rustrade_integration::subscription::SubscriptionId;
 
     const TICKER: &str = r#"{"channel":"ticker","type":"update","data":[{"symbol":"BTC/USD","bid":5698.4,"bid_qty":1.01234567,"ask":5700.0,"ask_qty":0.98765432,"last":5699.1,"volume":1234.5,"vwap":5650.2,"low":5600.0,"high":5710.0,"change":12.3,"change_pct":0.22,"timestamp":"2018-11-12T21:14:59.545897Z"}]}"#;
 
-    fn time() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2018, 11, 12, 21, 14, 59)
+    fn time() -> Timestamp {
+        "2018-11-12T21:14:59Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .checked_add_signed(chrono::Duration::microseconds(545_897))
+            .checked_add(SignedDuration::from_micros(545_897))
             .unwrap()
     }
 

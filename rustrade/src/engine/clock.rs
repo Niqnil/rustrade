@@ -1,5 +1,5 @@
 use crate::{EngineEvent, engine::Processor, execution::AccountStreamEvent};
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::streams::consumer::MarketStreamEvent;
 use rustrade_execution::AccountEventKind;
 use seqlock::{RawInstant, SeqLockInstant};
@@ -40,7 +40,7 @@ mod sync {
 /// deadline. For a live clock the two differ: wall time can step back or jump forward when the
 /// host's clock is set, and a duration measured across such a step comes out wrong.
 pub trait EngineClock {
-    fn time(&self) -> DateTime<Utc>;
+    fn time(&self) -> Timestamp;
 
     /// A reading of the clock's monotonic time, for measuring how long something takes.
     ///
@@ -68,7 +68,7 @@ pub trait EngineClock {
     /// [`TimeExchange`] path in [`Processor::process`] and do not use this method.
     ///
     /// The default implementation is a no-op, correct for clocks that derive time externally
-    /// (e.g. [`LiveClock`], which reads `Utc::now()`). [`HistoricalClock`] overrides it.
+    /// (e.g. [`LiveClock`], which reads `Timestamp::now()`). [`HistoricalClock`] overrides it.
     ///
     /// # Implementors
     /// If your [`time`](Self::time) is derived from the timestamps of processed events (like
@@ -76,7 +76,7 @@ pub trait EngineClock {
     /// method. The default no-op would otherwise silently prevent payload-timeless events such as
     /// [`EngineEvent::ContractExpiry`] from advancing your clock to their derived instant —
     /// reproducing the stale-stamp bug this method exists to fix.
-    fn advance_to(&self, _time: DateTime<Utc>) {}
+    fn advance_to(&self, _time: Timestamp) {}
 }
 
 /// A reading of an [`EngineClock`]'s monotonic time: see [`EngineClock::instant`].
@@ -105,13 +105,11 @@ impl EngineInstant {
     }
 
     /// The reading of a clock whose monotonic time is its time: the time since
-    /// [`DateTime::<Utc>::MIN_UTC`]. What [`EngineClock::instant`] returns by default.
-    fn from_time(time: DateTime<Utc>) -> Self {
-        // `MIN_UTC` is the earliest `DateTime`, so the difference is never negative.
+    /// [`Timestamp::MIN`]. What [`EngineClock::instant`] returns by default.
+    fn from_time(time: Timestamp) -> Self {
+        // `MIN` is the earliest `Timestamp`, so the difference is never negative.
         Self::from_elapsed(
-            time.signed_duration_since(DateTime::<Utc>::MIN_UTC)
-                .to_std()
-                .unwrap_or_default(),
+            Duration::try_from(time.duration_since(Timestamp::MIN)).unwrap_or_default(),
         )
     }
 
@@ -155,10 +153,10 @@ const fn nanos(duration: Duration) -> i128 {
 /// candles and other windowed data it is the period **end** (`close_time`); see
 /// [`rustrade_data::event::MarketEvent::time_exchange`] for the full contract.
 pub trait TimeExchange {
-    fn time_exchange(&self) -> Option<DateTime<Utc>>;
+    fn time_exchange(&self) -> Option<Timestamp>;
 }
 
-/// Live `Clock` using `Utc::now()`.
+/// Live `Clock` using `Timestamp::now()`.
 ///
 /// Its [`time`](EngineClock::time) follows the host's wall clock, unadjusted. That clock can step
 /// back or jump forward: an NTP step, a manual change, a virtual machine resumed after a pause. So
@@ -174,8 +172,8 @@ pub trait TimeExchange {
 pub struct LiveClock;
 
 impl EngineClock for LiveClock {
-    fn time(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn time(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     /// The time since the process first read a `LiveClock`'s instant.
@@ -203,17 +201,17 @@ impl<Event> Processor<&Event> for LiveClock {
 /// at all.
 ///
 /// It never moves backwards, but after it is created it follows tokio's monotonic clock rather
-/// than the system clock, so it drifts from `Utc::now()` by however the system clock is adjusted
-/// later. Live trading wants [`LiveClock`].
+/// than the system clock, so it drifts from `Timestamp::now()` by however the system clock is
+/// adjusted later. Live trading wants [`LiveClock`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct TokioClock {
-    anchor_time: DateTime<Utc>,
+    anchor_time: Timestamp,
     anchor_instant: tokio::time::Instant,
 }
 
 impl TokioClock {
     /// A clock reading `time` now, and moving on with tokio's clock from here.
-    pub fn starting_at(time: DateTime<Utc>) -> Self {
+    pub fn starting_at(time: Timestamp) -> Self {
         Self {
             anchor_time: time,
             anchor_instant: tokio::time::Instant::now(),
@@ -222,13 +220,13 @@ impl TokioClock {
 }
 
 impl EngineClock for TokioClock {
-    /// Saturates at [`DateTime::<Utc>::MAX_UTC`] rather than overflowing, which would take some
-    /// hundreds of thousands of years.
-    fn time(&self) -> DateTime<Utc> {
-        chrono::TimeDelta::from_std(self.anchor_instant.elapsed())
+    /// Saturates at [`Timestamp::MAX`] rather than overflowing, which takes a start within the
+    /// time elapsed of the end of that range.
+    fn time(&self) -> Timestamp {
+        SignedDuration::try_from(self.anchor_instant.elapsed())
             .ok()
-            .and_then(|elapsed| self.anchor_time.checked_add_signed(elapsed))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .and_then(|elapsed| self.anchor_time.checked_add(elapsed).ok())
+            .unwrap_or(Timestamp::MAX)
     }
 
     /// The [`tokio::time::Instant`] time elapsed since the clock was created, so paused time
@@ -275,8 +273,8 @@ impl<Event> Processor<&Event> for TokioClock {
 ///   waits only as a read does.
 /// - Monotonic: whatever order advances on several threads arrive in, the clock ends at the
 ///   latest instant any of them was given, and a reader never sees it move backwards.
-/// - Every `DateTime<Utc>` is held exactly, from [`DateTime::<Utc>::MIN_UTC`] to
-///   [`DateTime::<Utc>::MAX_UTC`], leap seconds and nanoseconds included.
+/// - Every `Timestamp` is held exactly, from [`Timestamp::MIN`] to [`Timestamp::MAX`],
+///   nanoseconds included.
 #[derive(Clone)]
 pub struct HistoricalClock {
     inner: Arc<SeqLockInstant>,
@@ -292,7 +290,7 @@ impl Debug for HistoricalClock {
 
 impl HistoricalClock {
     /// Construct a new `HistoricalClock` using the provided `last_exchange_time` as a seed.
-    pub fn new(last_exchange_time: DateTime<Utc>) -> Self {
+    pub fn new(last_exchange_time: Timestamp) -> Self {
         Self {
             inner: Arc::new(SeqLockInstant::new(last_exchange_time)),
         }
@@ -305,11 +303,11 @@ impl HistoricalClock {
 }
 
 impl EngineClock for HistoricalClock {
-    fn time(&self) -> DateTime<Utc> {
+    fn time(&self) -> Timestamp {
         self.inner.load()
     }
 
-    fn advance_to(&self, time: DateTime<Utc>) {
+    fn advance_to(&self, time: Timestamp) {
         // Monotonic: an earlier or equal `time` leaves the clock where it is.
         self.inner.advance(time.into());
     }
@@ -329,7 +327,7 @@ where
 
         // Decided and stored at once, so that another clone's concurrent advance cannot fall
         // between the comparison and the store. Logged after, outside the store. Compared as raw
-        // instants: the held instant is rebuilt as a `DateTime` only to be logged.
+        // instants: the held instant is rebuilt as a `Timestamp` only to be logged.
         let time_event = RawInstant::from(time_event_exchange);
         let held = self.inner.advance(time_event);
 
@@ -337,18 +335,18 @@ where
         if time_event >= held {
             debug!(
                 ?event,
-                time_exchange_last_current = ?held.to_datetime(),
+                time_exchange_last_current = ?held.to_timestamp(),
                 time_update = ?time_event_exchange,
                 "HistoricalClock updating based on input event time_exchange"
             );
             return;
         };
-        let time_exchange_last = held.to_datetime();
+        let time_exchange_last = held.to_timestamp();
 
         // Input event is older, so log at varying degrees of severity
         let time_diff_secs = time_event_exchange
-            .signed_duration_since(time_exchange_last)
-            .num_seconds()
+            .duration_since(time_exchange_last)
+            .as_secs()
             .abs();
 
         if time_diff_secs < 1 {
@@ -380,7 +378,7 @@ where
 }
 
 impl<MarketEventKind: Debug> TimeExchange for EngineEvent<MarketEventKind> {
-    fn time_exchange(&self) -> Option<DateTime<Utc>> {
+    fn time_exchange(&self) -> Option<Timestamp> {
         match self {
             Self::Market(MarketStreamEvent::Item(event)) => Some(event.time_exchange),
             Self::Account(AccountStreamEvent::Item(event)) => match &event.kind {
@@ -430,7 +428,7 @@ impl<MarketEventKind: Debug> TimeExchange for EngineEvent<MarketEventKind> {
 mod tests {
     use super::*;
     use crate::engine::state::position::SplitRoundingPolicy;
-    use chrono::TimeDelta;
+    use jiff::{civil, tz::Offset};
     use rust_decimal::Decimal;
     use rustrade_data::event::MarketEvent;
     use rustrade_instrument::{
@@ -439,7 +437,7 @@ mod tests {
         instrument::InstrumentIndex,
     };
 
-    fn market_event(time_exchange: DateTime<Utc>) -> EngineEvent<()> {
+    fn market_event(time_exchange: Timestamp) -> EngineEvent<()> {
         EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
             time_exchange,
             time_received: Default::default(),
@@ -454,18 +452,18 @@ mod tests {
         #[derive(Debug)]
         struct TestCase {
             name: &'static str,
-            time_initial: DateTime<Utc>,
+            time_initial: Timestamp,
             input_events: Vec<EngineEvent<()>>,
-            expected_time_exchange_last: DateTime<Utc>,
+            expected_time_exchange_last: Timestamp,
         }
 
         // Create a fixed initial time to use as a base
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
 
         // Util for adding time
         let plus_ms = |ms: i64| {
             time_base
-                .checked_add_signed(TimeDelta::milliseconds(ms))
+                .checked_add(SignedDuration::from_millis(ms))
                 .unwrap()
         };
 
@@ -562,7 +560,7 @@ mod tests {
     /// interpolated between events.
     #[test]
     fn test_historical_clock_time_does_not_advance_with_wall_clock() {
-        let time_base = DateTime::<Utc>::MIN_UTC;
+        let time_base = Timestamp::MIN;
         let clock = HistoricalClock::new(time_base);
 
         let time_1 = clock.time();
@@ -581,17 +579,17 @@ mod tests {
         // An event is the only thing that advances it.
         let mut clock = clock;
         clock.process(&market_event(
-            time_base.checked_add_signed(TimeDelta::seconds(7)).unwrap(),
+            time_base.checked_add(SignedDuration::from_secs(7)).unwrap(),
         ));
 
         assert_eq!(
             clock.time(),
-            time_base.checked_add_signed(TimeDelta::seconds(7)).unwrap(),
+            time_base.checked_add(SignedDuration::from_secs(7)).unwrap(),
             "processing an event advances the clock to that event's time_exchange"
         );
     }
 
-    fn corporate_action_event(effective_time: DateTime<Utc>) -> EngineEvent<()> {
+    fn corporate_action_event(effective_time: Timestamp) -> EngineEvent<()> {
         EngineEvent::CorporateAction {
             id: "test-split".into(),
             instrument: InstrumentIndex::new(0),
@@ -605,15 +603,11 @@ mod tests {
 
     #[test]
     fn test_corporate_action_advances_clock_to_effective_time() {
-        use chrono::{NaiveDate, NaiveTime};
-
         // Midnight UTC of the effective date, plus two intraday market events on that date.
-        let effective = NaiveDate::from_ymd_opt(2026, 6, 22)
-            .unwrap()
-            .and_time(NaiveTime::MIN)
-            .and_utc();
-        let intraday_open = effective + TimeDelta::hours(13) + TimeDelta::minutes(30);
-        let intraday_later = intraday_open + TimeDelta::hours(2);
+        let effective: Timestamp = "2026-06-22T00:00:00Z".parse().unwrap();
+        let intraday_open =
+            effective + SignedDuration::from_hours(13) + SignedDuration::from_mins(30);
+        let intraday_later = intraday_open + SignedDuration::from_hours(2);
 
         // The event reports its `effective_time` as its exchange time.
         assert_eq!(
@@ -624,7 +618,7 @@ mod tests {
 
         // In-order: the midnight split precedes that day's intraday events — the clock
         // advances to the split, then monotonically through the intraday prints.
-        let mut clock = HistoricalClock::new(effective - TimeDelta::days(1));
+        let mut clock = HistoricalClock::new(effective - SignedDuration::from_hours(24));
         clock.process(&corporate_action_event(effective));
         assert_eq!(clock.time(), effective);
         clock.process(&market_event(intraday_open));
@@ -645,8 +639,8 @@ mod tests {
 
     #[test]
     fn test_historical_clock_advance_to_is_monotonic() {
-        let base = DateTime::<Utc>::MIN_UTC;
-        let later = base + TimeDelta::days(365);
+        let base = Timestamp::MIN;
+        let later = base + SignedDuration::from_hours(24 * 365);
 
         // Advancing forward moves time_exchange_last to the target (the ContractExpiry use-case:
         // jump the clock to a far-future contract expiry before stamping the settlement fill).
@@ -661,25 +655,21 @@ mod tests {
         assert_eq!(clock.time(), later);
     }
 
-    /// Every `DateTime<Utc>` round-trips through the clock exactly: the extremes, which builders
-    /// seed it with, and a leap second, whose nanoseconds exceed one second.
+    /// Every `Timestamp` round-trips through the clock exactly: the extremes, which builders seed
+    /// it with, and instants before 1970, whose sub-second part `Timestamp` gives a negative sign.
     #[test]
     fn historical_clock_holds_every_instant_exactly() {
-        use chrono::NaiveDate;
-
-        let leap_second = NaiveDate::from_ymd_opt(2016, 12, 31)
-            .unwrap()
-            .and_hms_nano_opt(23, 59, 59, 1_500_000_000)
-            .unwrap()
-            .and_utc();
-        let sub_microsecond = DateTime::<Utc>::from_timestamp(-1, 999_999_999).unwrap();
+        let before_epoch = Timestamp::new(-1, -500_000_000).unwrap();
+        let sub_microsecond = Timestamp::new(-1, 999_999_999).unwrap();
+        let second_before_the_end = Timestamp::MAX - SignedDuration::from_secs(1);
 
         for time in [
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MAX_UTC,
-            DateTime::<Utc>::UNIX_EPOCH,
-            leap_second,
+            Timestamp::MIN,
+            Timestamp::MAX,
+            Timestamp::UNIX_EPOCH,
+            before_epoch,
             sub_microsecond,
+            second_before_the_end,
         ] {
             assert_eq!(
                 HistoricalClock::new(time).time(),
@@ -687,47 +677,48 @@ mod tests {
                 "seeded with {time:?}"
             );
 
-            let clock = HistoricalClock::new(DateTime::<Utc>::MIN_UTC);
+            let clock = HistoricalClock::new(Timestamp::MIN);
             clock.advance_to(time);
             assert_eq!(clock.time(), time, "advanced to {time:?}");
 
-            let mut clock = HistoricalClock::new(DateTime::<Utc>::MIN_UTC);
+            let mut clock = HistoricalClock::new(Timestamp::MIN);
             clock.process(&market_event(time));
             assert_eq!(clock.time(), time, "processed an event at {time:?}");
         }
     }
 
     /// The seqlock compares instants as seconds then nanoseconds, which must order them exactly as
-    /// `DateTime<Utc>` does, around a leap second and at both ends of the range too.
+    /// `Timestamp` does, either side of the epoch, where `Timestamp` gives the nanoseconds the
+    /// sign of the seconds, and at both ends of the range too.
     #[test]
-    fn raw_instants_order_as_their_datetimes() {
-        use chrono::NaiveDate;
-
+    fn raw_instants_order_as_their_timestamps() {
         let at = |h, m, s, nanos| {
-            NaiveDate::from_ymd_opt(2016, 12, 31)
+            Offset::UTC
+                .to_timestamp(civil::date(2016, 12, 31).at(h, m, s, nanos))
                 .unwrap()
-                .and_hms_nano_opt(h, m, s, nanos)
-                .unwrap()
-                .and_utc()
         };
         let times = [
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC + TimeDelta::nanoseconds(1),
-            DateTime::<Utc>::from_timestamp(-1, 999_999_999).unwrap(),
-            DateTime::<Utc>::UNIX_EPOCH,
+            Timestamp::MIN,
+            Timestamp::MIN + SignedDuration::from_nanos(1),
+            Timestamp::from_second(-3).unwrap(),
+            Timestamp::new(-3, 1).unwrap(),
+            Timestamp::new(-2, -500_000_000).unwrap(),
+            Timestamp::new(-1, -999_999_999).unwrap(),
+            Timestamp::from_second(-1).unwrap(),
+            Timestamp::new(-1, 999_999_999).unwrap(),
+            Timestamp::UNIX_EPOCH,
+            Timestamp::new(0, 1).unwrap(),
+            Timestamp::new(0, 999_999_999).unwrap(),
             at(23, 59, 58, 999_999_999),
             at(23, 59, 59, 0),
             at(23, 59, 59, 999_999_999),
-            // The leap second.
-            at(23, 59, 59, 1_000_000_000),
-            at(23, 59, 59, 1_999_999_999),
-            at(0, 0, 0, 0) + TimeDelta::days(1),
-            DateTime::<Utc>::MAX_UTC - TimeDelta::nanoseconds(1),
-            DateTime::<Utc>::MAX_UTC,
+            at(0, 0, 0, 0) + SignedDuration::from_hours(24),
+            Timestamp::MAX - SignedDuration::from_nanos(1),
+            Timestamp::MAX,
         ];
 
         for a in times {
-            assert_eq!(RawInstant::from(a).to_datetime(), a, "{a:?} round trip");
+            assert_eq!(RawInstant::from(a).to_timestamp(), a, "{a:?} round trip");
             for b in times {
                 assert_eq!(
                     RawInstant::from(a).cmp(&RawInstant::from(b)),
@@ -742,15 +733,15 @@ mod tests {
     /// instant, and an event at the current instant leaves it there.
     #[test]
     fn historical_clock_never_moves_backwards() {
-        let max = DateTime::<Utc>::MAX_UTC;
-        let earlier = max - TimeDelta::nanoseconds(1);
+        let max = Timestamp::MAX;
+        let earlier = max - SignedDuration::from_nanos(1);
 
         let mut clock = HistoricalClock::new(max);
         clock.advance_to(earlier);
         assert_eq!(clock.time(), max);
         clock.process(&market_event(earlier));
         assert_eq!(clock.time(), max);
-        clock.process(&market_event(DateTime::<Utc>::MIN_UTC));
+        clock.process(&market_event(Timestamp::MIN));
         assert_eq!(clock.time(), max);
 
         // An event at the current instant is accepted, and changes nothing.
@@ -769,17 +760,29 @@ mod tests {
     fn historical_clock_logs_an_older_event_by_how_late_it_is() {
         use tracing::Level;
 
-        let base = DateTime::<Utc>::UNIX_EPOCH + TimeDelta::days(1);
+        let base = Timestamp::UNIX_EPOCH + SignedDuration::from_hours(24);
         let cases = [
-            ("a minute later", TimeDelta::seconds(60), Level::DEBUG),
-            ("at the same instant", TimeDelta::zero(), Level::DEBUG),
             (
-                "half a second older",
-                -TimeDelta::milliseconds(500),
+                "a minute later",
+                SignedDuration::from_secs(60),
                 Level::DEBUG,
             ),
-            ("10 seconds older", -TimeDelta::seconds(10), Level::WARN),
-            ("a minute older", -TimeDelta::seconds(60), Level::ERROR),
+            ("at the same instant", SignedDuration::ZERO, Level::DEBUG),
+            (
+                "half a second older",
+                -SignedDuration::from_millis(500),
+                Level::DEBUG,
+            ),
+            (
+                "10 seconds older",
+                -SignedDuration::from_secs(10),
+                Level::WARN,
+            ),
+            (
+                "a minute older",
+                -SignedDuration::from_secs(60),
+                Level::ERROR,
+            ),
         ];
 
         for (name, offset, expected) in cases {
@@ -799,7 +802,7 @@ mod tests {
     /// `Debug` shows the instant held, as the clock's only state.
     #[test]
     fn historical_clock_debug_shows_its_instant() {
-        let clock = HistoricalClock::new(DateTime::<Utc>::UNIX_EPOCH);
+        let clock = HistoricalClock::new(Timestamp::UNIX_EPOCH);
         assert_eq!(
             format!("{clock:?}"),
             "HistoricalClock { time_exchange_last: 1970-01-01T00:00:00Z }"
@@ -810,7 +813,7 @@ mod tests {
     /// A clock built separately with the same seed does not.
     #[test]
     fn historical_clock_clones_share_one_instant() {
-        let base = DateTime::<Utc>::UNIX_EPOCH;
+        let base = Timestamp::UNIX_EPOCH;
         let mut clock = HistoricalClock::new(base);
         let clone = clock.clone();
         let separate = HistoricalClock::new(base);
@@ -819,11 +822,11 @@ mod tests {
         assert!(clone.is_shared_with(&clock));
         assert!(!clock.is_shared_with(&separate));
 
-        clone.advance_to(base + TimeDelta::seconds(1));
-        assert_eq!(clock.time(), base + TimeDelta::seconds(1));
+        clone.advance_to(base + SignedDuration::from_secs(1));
+        assert_eq!(clock.time(), base + SignedDuration::from_secs(1));
 
-        clock.process(&market_event(base + TimeDelta::seconds(2)));
-        assert_eq!(clone.time(), base + TimeDelta::seconds(2));
+        clock.process(&market_event(base + SignedDuration::from_secs(2)));
+        assert_eq!(clone.time(), base + SignedDuration::from_secs(2));
 
         assert_eq!(separate.time(), base);
     }
@@ -837,10 +840,10 @@ mod tests {
         const STEPS: i64 = if cfg!(miri) { 20 } else { 2_000 };
         const WRITERS: i64 = 4;
 
-        let base = DateTime::<Utc>::UNIX_EPOCH;
+        let base = Timestamp::UNIX_EPOCH;
         // Writer `w` stores `base + (step * WRITERS + w)` seconds and as many nanoseconds, so a
         // read mixing two writes' seconds and nanoseconds does not have this shape.
-        let instant = |n: i64| base + TimeDelta::seconds(n) + TimeDelta::nanoseconds(n);
+        let instant = |n: i64| base + SignedDuration::from_secs(n) + SignedDuration::from_nanos(n);
         let clock = HistoricalClock::new(base);
 
         std::thread::scope(|scope| {
@@ -864,10 +867,10 @@ mod tests {
                 for _ in 0..STEPS * WRITERS {
                     let time = reader.time();
                     assert!(time >= previous, "{time:?} read after {previous:?}");
-                    let elapsed = time - base;
+                    let elapsed = time.duration_since(base);
                     assert_eq!(
-                        elapsed.subsec_nanos() as i64,
-                        elapsed.num_seconds(),
+                        i64::from(elapsed.subsec_nanos()),
+                        elapsed.as_secs(),
                         "{time:?} mixes two writes"
                     );
                     previous = time;
@@ -888,7 +891,7 @@ mod tests {
         };
         use rustrade_instrument::{asset::AssetIndex, exchange::ExchangeIndex};
 
-        let time = DateTime::<Utc>::MIN_UTC + TimeDelta::hours(1);
+        let time = Timestamp::MIN + SignedDuration::from_hours(1);
         let event: EngineEvent<()> =
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent::new(
                 ExchangeIndex(0),
@@ -924,7 +927,7 @@ mod tests {
         };
         use rustrade_instrument::{asset::AssetIndex, exchange::ExchangeIndex};
 
-        let time = DateTime::<Utc>::MIN_UTC + TimeDelta::hours(1);
+        let time = Timestamp::MIN + SignedDuration::from_hours(1);
         let open = Open::new(OrderId::new("1").into(), time, Decimal::ZERO);
         let event: EngineEvent<()> =
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent::new(
@@ -962,7 +965,7 @@ mod tests {
         };
         use rustrade_instrument::{asset::AssetIndex, exchange::ExchangeIndex};
 
-        let time = DateTime::<Utc>::MIN_UTC + TimeDelta::hours(1);
+        let time = Timestamp::MIN + SignedDuration::from_hours(1);
         let event: EngineEvent<()> =
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent::new(
                 ExchangeIndex(0),
@@ -992,7 +995,7 @@ mod tests {
         };
         use rustrade_instrument::{asset::AssetIndex, exchange::ExchangeIndex};
 
-        let time = DateTime::<Utc>::MIN_UTC + TimeDelta::hours(1);
+        let time = Timestamp::MIN + SignedDuration::from_hours(1);
         let event: EngineEvent<()> =
             EngineEvent::Account(AccountStreamEvent::Item(AccountEvent::new(
                 ExchangeIndex(0),
@@ -1012,19 +1015,19 @@ mod tests {
     /// A `TokioClock` reads its start, then moves exactly as far as tokio's clock does.
     #[tokio::test(start_paused = true)]
     async fn a_tokio_clock_moves_with_tokios_clock() {
-        let start = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let start = Timestamp::from_second(1_700_000_000).unwrap();
         let clock = TokioClock::starting_at(start);
         assert_eq!(clock.time(), start);
 
         tokio::time::advance(std::time::Duration::from_millis(1_500)).await;
-        assert_eq!(clock.time(), start + chrono::TimeDelta::milliseconds(1_500));
+        assert_eq!(clock.time(), start + SignedDuration::from_millis(1_500));
     }
 
     /// A `TokioClock`'s instant counts tokio's time from the clock's creation, so paused time
     /// controls deadlines as it does stamps.
     #[tokio::test(start_paused = true)]
     async fn a_tokio_clocks_instant_moves_with_tokios_clock() {
-        let clock = TokioClock::starting_at(DateTime::<Utc>::UNIX_EPOCH);
+        let clock = TokioClock::starting_at(Timestamp::UNIX_EPOCH);
         let copy = clock;
         assert_eq!(clock.instant(), EngineInstant::from_elapsed(Duration::ZERO));
 
@@ -1055,17 +1058,17 @@ mod tests {
     /// A `HistoricalClock`'s instant is its time, so it moves with the events and never back.
     #[test]
     fn a_historical_clocks_instant_is_its_time() {
-        let base = DateTime::<Utc>::MIN_UTC;
+        let base = Timestamp::MIN;
         let clock = HistoricalClock::new(base);
         assert_eq!(clock.instant(), EngineInstant::from_elapsed(Duration::ZERO));
 
-        clock.advance_to(base + TimeDelta::days(1));
+        clock.advance_to(base + SignedDuration::from_hours(24));
         let day = Duration::from_secs(24 * 60 * 60);
         assert_eq!(clock.instant(), EngineInstant::from_elapsed(day));
         clock.advance_to(base);
         assert_eq!(clock.instant(), EngineInstant::from_elapsed(day));
 
-        let latest = HistoricalClock::new(DateTime::<Utc>::MAX_UTC).instant();
+        let latest = HistoricalClock::new(Timestamp::MAX).instant();
         assert!(latest > clock.instant(), "the whole range maps in order");
     }
 

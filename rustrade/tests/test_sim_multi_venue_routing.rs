@@ -5,7 +5,7 @@
 //! Two exchanges list an instrument under the same exchange-native name, so a venue that matched
 //! events by name alone would trade on the other exchange's prices.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -66,8 +66,8 @@ type TestEngine = SimEngine<
     DefaultRiskManager<State>,
 >;
 
-fn at(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs, 0).unwrap()
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs).unwrap()
 }
 
 fn config(exchange: ExchangeId) -> MockExecutionConfig {
@@ -78,7 +78,7 @@ fn config(exchange: ExchangeId) -> MockExecutionConfig {
             balances: vec![],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
 }
 

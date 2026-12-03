@@ -91,6 +91,7 @@ use ibapi::{
     contracts::{Contract, SecurityType},
     market_data::historical::{BarSize, WhatToShow},
 };
+use jiff::tz::Offset;
 use rustrade_data::{
     error::DataError,
     event::{DataKind, MarketEvent},
@@ -246,7 +247,7 @@ async fn test_historical_daily_bars() {
     for candle in candles.iter().take(5) {
         println!(
             "  {} O:{:.2} H:{:.2} L:{:.2} C:{:.2} V:{:?} T:{:?}",
-            candle.close_time.format("%Y-%m-%d"),
+            candle.close_time.strftime("%Y-%m-%d"),
             candle.open,
             candle.high,
             candle.low,
@@ -334,12 +335,9 @@ async fn test_historical_hourly_bars() {
         let second_time = candles[1].close_time;
         let diff = second_time - first_time;
 
-        println!(
-            "Time between first two bars: {} seconds",
-            diff.num_seconds()
-        );
+        println!("Time between first two bars: {} seconds", diff.as_secs());
         assert!(
-            diff.num_seconds() > 0,
+            diff.as_secs() > 0,
             "Candles should be chronologically ordered"
         );
     }
@@ -417,7 +415,7 @@ async fn test_historical_midpoint_data() {
         let first = &candles[0];
         println!(
             "  First midpoint: {} C:{:.2}",
-            first.close_time.format("%Y-%m-%d"),
+            first.close_time.strftime("%Y-%m-%d"),
             first.close
         );
         assert_eq!(
@@ -596,7 +594,7 @@ async fn test_historical_ticks_bid_ask() {
             let ask = l1.best_ask.as_ref().map(|a| format!("{:.2}", a.price));
             println!(
                 "  L1: time={} bid={:?} ask={:?}",
-                l1.last_update_time.format("%H:%M:%S"),
+                l1.last_update_time.strftime("%H:%M:%S"),
                 bid,
                 ask
             );
@@ -625,8 +623,6 @@ async fn test_historical_ticks_bid_ask() {
 #[tokio::test]
 #[ignore]
 async fn test_historical_ticks_with_time_range() {
-    use time::macros::datetime;
-
     init_logging();
 
     let url = format!("127.0.0.1:{}", test_port());
@@ -641,7 +637,7 @@ async fn test_historical_ticks_with_time_range() {
     // Request ticks from a specific time (adjust date as needed for testing)
     let request = HistoricalTickRequest {
         contract,
-        start: Some(datetime!(2024-01-15 14:30 UTC)),
+        start: Some("2024-01-15T14:30:00Z".parse().unwrap()),
         end: None,
         number_of_ticks: 50,
         regular_trading_hours_only: true,
@@ -1227,7 +1223,7 @@ async fn resolve_aapl_calls_near_the_money(
     client: &IbkrHistoricalData,
     count: usize,
 ) -> Vec<Contract> {
-    use chrono::{Datelike, Duration as ChronoDuration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal::prelude::ToPrimitive;
 
     // `fut_fop_exchange` must be empty to get every exchange's parameters; a
@@ -1251,7 +1247,7 @@ async fn resolve_aapl_calls_near_the_money(
 
     // Earliest expiration at least ~2 weeks out: avoids about-to-expire
     // contracts while staying on a standard, well-populated series.
-    let cutoff = Utc::now().date_naive() + ChronoDuration::days(14);
+    let cutoff = Offset::UTC.to_datetime(Timestamp::now()).date() + SignedDuration::from_hours(336);
     let expiration = chain
         .expirations
         .iter()

@@ -114,6 +114,7 @@ pub use flex::{
 use crate::{
     error::DataError,
     event::{DataKind, MarketEvent},
+    exchange::offset_date_time::utc_from_offset,
     streams::{
         consumer::{
             MarketStreamOptions, MarketStreamResult, StreamKey, market_stream_events,
@@ -127,7 +128,6 @@ use crate::{
 };
 use bar_assembler::{BarAssembler, Output, ResumePoint};
 use candles::{BAR_SETTLE, IbkrCandleRequest};
-use chrono::{DateTime, Utc};
 use depth::DepthAggregator;
 use futures::{
     Stream, StreamExt,
@@ -146,6 +146,7 @@ use ibapi::{
     },
     subscriptions::SubscriptionItem,
 };
+use jiff::Timestamp;
 use quotes::QuoteAggregator;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -495,7 +496,7 @@ where
         if subscriptions.is_empty() {
             return Err(DataError::SubscriptionsEmpty);
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         if let Some((instrument, reason)) = subscriptions
             .iter()
             .find_map(|s| Some((&s.instrument, s.kind.refusal(now)?)))
@@ -664,7 +665,7 @@ impl Shared {
         &self,
         index: usize,
         request: &IbkrCandleRequest,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> ResumePoint {
         *self.candle_resume.lock().entry(index).or_insert_with(|| {
             ResumePoint::From(
@@ -682,7 +683,7 @@ struct Envelope<K> {
     item: Result<MarketEvent<K, DataKind>, DataError>,
     /// For a candle: its subscription's index and its open, which become that subscription's
     /// resume point ([`Shared::candle_resume`]) once the stream yields it.
-    delivers: Option<(usize, DateTime<Utc>)>,
+    delivers: Option<(usize, Timestamp)>,
 }
 
 impl<K> From<Result<MarketEvent<K, DataKind>, DataError>> for Envelope<K> {
@@ -755,11 +756,7 @@ impl QuoteTicks {
     }
 
     /// The event `tick`, received at `now`, makes, with its exchange time, if it makes one.
-    fn update(
-        &mut self,
-        tick: &TickTypes,
-        now: DateTime<Utc>,
-    ) -> Option<(DateTime<Utc>, DataKind)> {
+    fn update(&mut self, tick: &TickTypes, now: Timestamp) -> Option<(Timestamp, DataKind)> {
         // The quote aggregator reads no generic tick, so a generic tick is only ever a status.
         if let TickTypes::Generic(generic) = tick {
             // IB's tick carries no time of its own.
@@ -1128,7 +1125,7 @@ where
                         break;
                     }
                 };
-                let now = Utc::now();
+                let now = Timestamp::now();
                 if let Some((time_exchange, kind)) = ticks.update(&tick, now)
                     && worker.send(time_exchange, now, kind).is_break()
                 {
@@ -1183,7 +1180,7 @@ where
                 // into the OrderBook) matches the MarketEvent envelope's.
                 // Consumers should NOT interpret the MarketEvent's
                 // time_exchange as a real venue timestamp for depth events.
-                let now = Utc::now();
+                let now = Timestamp::now();
                 if let Some(book_event) = aggregator.update(&depth, now)
                     && worker
                         .send(now, now, DataKind::OrderBook(book_event))
@@ -1218,7 +1215,7 @@ where
                         break;
                     }
                 };
-                let now = Utc::now();
+                let now = Timestamp::now();
                 let public_trade = match trades::from_ib_trade(&trade) {
                     Some(t) => t,
                     None => continue, // Skip invalid trades (NaN/Inf price or size)
@@ -1268,7 +1265,7 @@ where
                     }
                 };
                 if let Some(greeks) = aggregator.update(&tick) {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     if worker
                         .send(now, now, DataKind::OptionGreeks(greeks))
                         .is_break()
@@ -1408,10 +1405,9 @@ struct CandleJob {
 }
 
 /// IB's server time to the millisecond, as a sample for the [`IbClock`].
-fn server_time(client: &Client) -> Result<DateTime<Utc>, String> {
+fn server_time(client: &Client) -> Result<Timestamp, String> {
     let time = client.server_time_millis().map_err(|e| e.to_string())?;
-    DateTime::from_timestamp(time.unix_timestamp(), time.nanosecond())
-        .ok_or_else(|| format!("IB server time {time} out of range"))
+    utc_from_offset(time).ok_or_else(|| format!("IB server time {time} out of range"))
 }
 
 impl<K> Worker<K>
@@ -1432,7 +1428,7 @@ where
         mut assembler: BarAssembler<ibapi::market_data::historical::Bar>,
         index: usize,
         bar_size: BarSize,
-        ib_now: impl Fn() -> DateTime<Utc>,
+        ib_now: impl Fn() -> Timestamp,
         resync: impl Fn(),
     ) {
         let mut out = Vec::new();
@@ -1441,9 +1437,7 @@ where
             let wait = assembler
                 .next_deadline()
                 .map_or(CANDLE_IDLE_WAIT, |deadline| {
-                    deadline
-                        .signed_duration_since(ib_now())
-                        .to_std()
+                    std::time::Duration::try_from(deadline.duration_since(ib_now()))
                         .unwrap_or(std::time::Duration::ZERO)
                         .min(CANDLE_IDLE_WAIT)
                 });
@@ -1649,8 +1643,8 @@ where
     /// Send an event for this subscription; `Break` once the stream has been dropped.
     fn send(
         &self,
-        time_exchange: DateTime<Utc>,
-        time_received: DateTime<Utc>,
+        time_exchange: Timestamp,
+        time_received: Timestamp,
         kind: DataKind,
     ) -> ControlFlow<()> {
         self.send_envelope(time_exchange, time_received, kind, None)
@@ -1658,10 +1652,10 @@ where
 
     fn send_envelope(
         &self,
-        time_exchange: DateTime<Utc>,
-        time_received: DateTime<Utc>,
+        time_exchange: Timestamp,
+        time_received: Timestamp,
         kind: DataKind,
-        delivers: Option<(usize, DateTime<Utc>)>,
+        delivers: Option<(usize, Timestamp)>,
     ) -> ControlFlow<()> {
         let event = MarketEvent {
             time_exchange,
@@ -1698,7 +1692,7 @@ where
                         let kind = DataKind::Candle(candle);
                         let delivers = Some((index, open));
                         if self
-                            .send_envelope(close_time, Utc::now(), kind, delivers)
+                            .send_envelope(close_time, Timestamp::now(), kind, delivers)
                             .is_break()
                         {
                             return ControlFlow::Break(());
@@ -1720,7 +1714,7 @@ where
     fn dated(
         &self,
         bar: ibapi::market_data::historical::Bar,
-    ) -> Option<(DateTime<Utc>, ibapi::market_data::historical::Bar)> {
+    ) -> Option<(Timestamp, ibapi::market_data::historical::Bar)> {
         match historical::bar_open_time(&bar) {
             Ok(open) => Some((open, bar)),
             Err(error) => {
@@ -1911,6 +1905,7 @@ pub(crate) fn decimal_from_f64(value: f64) -> Option<Decimal> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
     use rustrade_instrument::ibkr::ContractsByName;
 
     mod quote_ticks {
@@ -1936,8 +1931,8 @@ mod tests {
             })
         }
 
-        fn at(seconds: i64) -> DateTime<Utc> {
-            DateTime::from_timestamp(seconds, 0).unwrap()
+        fn at(seconds: i64) -> Timestamp {
+            Timestamp::new(seconds, 0).ok().unwrap()
         }
 
         #[test]
@@ -2691,7 +2686,7 @@ mod tests {
         worker
             .spawn(move |worker| {
                 assert_ne!(std::thread::current().id(), caller);
-                let now = Utc::now();
+                let now = Timestamp::now();
                 let _ = worker.send(now, now, DataKind::OrderBookL1(Default::default()));
             })
             .unwrap();
@@ -2804,15 +2799,15 @@ mod tests {
     }
 
     /// 14:30 UTC on 2026-11-23 plus `seconds`.
-    fn t(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_795_444_200 + seconds, 0).unwrap()
+    fn t(seconds: i64) -> Timestamp {
+        Timestamp::new(1_795_444_200 + seconds, 0).ok().unwrap()
     }
 
     /// An intraday ibapi bar opening at `open`, closing at `close`.
-    fn ib_bar(open: DateTime<Utc>, close: f64) -> ibapi::market_data::historical::Bar {
+    fn ib_bar(open: Timestamp, close: f64) -> ibapi::market_data::historical::Bar {
         ibapi::market_data::historical::Bar {
             date: ibapi::market_data::historical::BarTimestamp::DateTime(
-                time::OffsetDateTime::from_unix_timestamp(open.timestamp()).unwrap(),
+                time::OffsetDateTime::from_unix_timestamp(open.as_second()).unwrap(),
             ),
             open: 100.0,
             high: 101.0,
@@ -2833,7 +2828,7 @@ mod tests {
 
     #[test]
     fn the_fixed_time_is_1430_utc() {
-        assert_eq!(t(0).to_rfc3339(), "2026-11-23T14:30:00+00:00");
+        assert_eq!(t(0).to_string(), "2026-11-23T14:30:00Z");
     }
 
     #[test]
@@ -3035,11 +3030,11 @@ mod tests {
         /// Whether the look is a wait ([`BarFeed::next_within`]) rather than a queued item.
         waits: bool,
         /// IB's time once the look returns.
-        at: DateTime<Utc>,
+        at: Timestamp,
         next: Next,
     }
 
-    fn queued(at: DateTime<Utc>, next: Next) -> Look {
+    fn queued(at: Timestamp, next: Next) -> Look {
         Look {
             waits: false,
             at,
@@ -3047,7 +3042,7 @@ mod tests {
         }
     }
 
-    fn waited(at: DateTime<Utc>, next: Next) -> Look {
+    fn waited(at: Timestamp, next: Next) -> Look {
         Look {
             waits: true,
             at,
@@ -3059,13 +3054,13 @@ mod tests {
     /// records each wait it is asked for.
     struct ScriptedFeed {
         script: std::cell::RefCell<std::collections::VecDeque<Look>>,
-        clock: std::cell::Cell<DateTime<Utc>>,
+        clock: std::cell::Cell<Timestamp>,
         waits: std::cell::RefCell<Vec<std::time::Duration>>,
         looks: std::cell::Cell<usize>,
     }
 
     impl ScriptedFeed {
-        fn new(start: DateTime<Utc>, script: Vec<Look>) -> Self {
+        fn new(start: Timestamp, script: Vec<Look>) -> Self {
             Self {
                 script: std::cell::RefCell::new(script.into()),
                 clock: std::cell::Cell::new(start),
@@ -3093,7 +3088,7 @@ mod tests {
         /// Run `worker`'s candle loop for one-minute bars of subscription 4 from `resume` on this
         /// feed.
         fn run(&self, worker: &Worker<()>, resume: ResumePoint) {
-            let assembler = BarAssembler::new(chrono::TimeDelta::minutes(1), BAR_SETTLE, resume);
+            let assembler = BarAssembler::new(SignedDuration::from_mins(1), BAR_SETTLE, resume);
             worker.run_candles(self, assembler, 4, BarSize::Min, || self.clock.get(), || {});
         }
     }
@@ -3140,7 +3135,7 @@ mod tests {
     }
 
     /// The candles a worker sent, by open and close price; panics on an error item.
-    fn candles_sent(rx: &mut Items) -> Vec<(DateTime<Utc>, Decimal)> {
+    fn candles_sent(rx: &mut Items) -> Vec<(Timestamp, Decimal)> {
         let mut candles = Vec::new();
         while let Ok(envelope) = rx.0.try_recv() {
             let (index, open) = envelope.delivers.expect("a candle");
@@ -3424,7 +3419,7 @@ mod tests {
         let candles = IbkrSubscription::candles(
             (),
             InstrumentNameExchange::new("MSFT"),
-            min1_trades().with_since(Utc::now() + chrono::TimeDelta::hours(1)),
+            min1_trades().with_since(Timestamp::now() + SignedDuration::from_hours(1)),
         );
         for (subscription, instrument, needle) in [
             (depth, "AAPL", "got 0"),

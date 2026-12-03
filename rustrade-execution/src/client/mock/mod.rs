@@ -27,14 +27,14 @@ use crate::{
     slippage::SlippageConfig,
     trade::TradesRead,
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
 use futures::{StreamExt, stream::BoxStream};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
-    calendar::{DailyClose, SessionCalendar},
+    calendar::{DailySession, SessionCalendar},
     corporate_action::{CorporateActionKind, SplitRoundingPolicy},
     exchange::ExchangeId,
     instrument::{
@@ -47,6 +47,7 @@ use smol_str::SmolStr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
@@ -73,16 +74,13 @@ pub struct MockExecutionConfig {
     pub mocked_exchange: ExchangeId,
     /// The account the venue starts with: its balances, positions and resting orders.
     pub initial_state: UnindexedAccountSnapshot,
-    /// The round trip, in milliseconds, of a request to the venue and its response back.
+    /// How long a request takes to reach the venue, and the venue's answer to come back. See
+    /// [`VenueLatency`].
     ///
     /// It is applied by the driver that carries requests to the venue, not by the venue itself;
-    /// each driver documents how it splits the round trip (see
-    /// [`MockExchange`](crate::exchange::mock::MockExchange)). At `0` the venue books a request at
-    /// the instant it is sent, which no live venue does: a strategy can learn to trade on prices it
-    /// could not have reached in time. Set it to the latency measured against the live venue. A
-    /// driver that splits it into two equal halves rounds each down to a whole millisecond, so an
-    /// odd value shortens that driver's round trip by one millisecond.
-    pub latency_ms: u64,
+    /// each driver documents how it applies the two legs (see
+    /// [`MockExchange`](crate::exchange::mock::MockExchange)).
+    pub latency: VenueLatency,
     /// Fee model used by the mock exchange to compute trading fees, for every instrument no entry
     /// of [`fee_model_overrides`](Self::fee_model_overrides) matches.
     ///
@@ -284,21 +282,99 @@ pub struct MockExecutionConfig {
     pub order_rules: BTreeMap<InstrumentNameExchange, OrderRules>,
 }
 
+/// How long a request takes to reach a simulated venue, and how long the venue's answer takes to
+/// come back: the two legs of a round trip, set separately.
+///
+/// - `to_venue` runs from the request being sent to the venue acting on it. It is the window in
+///   which the market can move away from an order that has not arrived yet, or fill an order whose
+///   cancel is still on its way, so it changes prices and fills, not only timing.
+/// - `from_venue` runs from the venue acting to its answer (a response, a fill, an expiry) reaching
+///   the client. A fill nothing requested, such as a resting order crossed by the market, pays this
+///   leg alone.
+///
+/// Live venues are often asymmetric, the way in more than the way back, and the way in grows under
+/// load. Set each leg to what was measured against the live venue: from the client's send time to
+/// the venue's own timestamp on its answer, and from that timestamp to the answer's arrival. Those
+/// two need synchronised clocks; with only a round trip measured on one clock,
+/// [`round_trip`](Self::round_trip) splits it evenly.
+///
+/// A leg of zero means the venue acts at the instant a request is sent, or the client learns of
+/// it at the instant it happens, which no live venue does: a strategy can learn to trade on prices
+/// it could not have reached in time.
+///
+/// # Known limitations
+/// - Each leg is fixed. Real latency varies and rises when the market is busy, which is when fills
+///   and cancels race, so a fixed value suits testing strategy logic and accounting better than
+///   estimating fill rates against other participants.
+/// - Every request pays the same `to_venue`: a cancel is not faster or slower than a new order.
+/// - Market data has no leg here. Data replayed at the venue's own timestamps reaches the strategy
+///   with no delay; data replayed at the times it was recorded as received already carries the
+///   recorder's delay, so adding to it would count that delay twice.
+///
+/// # Limits
+/// A `VenueLatency` holds any leg, but each driver refuses one it cannot run:
+/// - A [`MockExchange`](crate::exchange::mock::MockExchange), which waits each leg in real time,
+///   takes legs of up to [`MAX_LATENCY_LEG`](crate::exchange::mock::MockExchange::MAX_LATENCY_LEG)
+///   (a day). Its constructors panic on a longer one; check first with
+///   [`latency_fits`](crate::exchange::mock::MockExchange::latency_fits).
+/// - The `rustrade` crate's backtest venues (`SimExecutionBuilder::add_venue`) return an error for
+///   a leg longer than the whole range of a [`jiff::Timestamp`].
+///
+/// # Serialisation
+/// Each leg is written as an ISO 8601 duration (`"PT0.02S"`). Reading also accepts the friendly
+/// form (`"20ms"`) and refuses a negative duration.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+pub struct VenueLatency {
+    /// From a request being sent to the venue acting on it.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::required")]
+    pub to_venue: Duration,
+    /// From the venue acting to its answer reaching the client.
+    #[serde(with = "jiff::fmt::serde::unsigned_duration::required")]
+    pub from_venue: Duration,
+}
+
+impl VenueLatency {
+    /// No delay on either leg. Unlike any live venue; see the type's documentation.
+    pub const ZERO: Self = Self::new(Duration::ZERO, Duration::ZERO);
+
+    /// A request reaches the venue `to_venue` after it is sent, and the venue's answer comes back
+    /// `from_venue` after the venue acts.
+    pub const fn new(to_venue: Duration, from_venue: Duration) -> Self {
+        Self {
+            to_venue,
+            from_venue,
+        }
+    }
+
+    /// A round trip of `total`, split evenly between the two legs to the nanosecond. An odd
+    /// nanosecond goes to `from_venue`, so the legs always add up to `total` exactly.
+    pub fn round_trip(total: Duration) -> Self {
+        let to_venue = total / 2;
+        Self::new(to_venue, total - to_venue)
+    }
+
+    /// The whole round trip, `to_venue` plus `from_venue`, saturating at [`Duration::MAX`].
+    pub fn total(&self) -> Duration {
+        self.to_venue.saturating_add(self.from_venue)
+    }
+}
+
 impl MockExecutionConfig {
     /// A venue standing in for `mocked_exchange`, starting with the account `initial_state`, with
-    /// a round trip of `latency_ms` milliseconds (see [`latency_ms`](Self::latency_ms)).
+    /// the request and answer delays of `latency` (see [`latency`](Self::latency)).
     ///
     /// Every other setting takes its default, named in its field's documentation. Change one with
     /// its `with_*` method.
     pub fn new(
         mocked_exchange: ExchangeId,
         initial_state: UnindexedAccountSnapshot,
-        latency_ms: u64,
+        latency: VenueLatency,
     ) -> Self {
         Self {
             mocked_exchange,
             initial_state,
-            latency_ms,
+            latency,
             fee_model: FeeModelConfig::default(),
             fill_model: SimFillConfig::default(),
             spot_fee_asset: SpotFeeAsset::default(),
@@ -522,43 +598,55 @@ impl MockExecutionConfig {
 ///
 /// A day limit order the venue accepts expires at the first instant after the next close (see
 /// [`SessionCalendar::next_close_after`]), as a [`TimeInForce::GoodTillDate`] order expires at
-/// its `expiry`. Something trading at the close itself can still fill it. An order sent after
-/// the close, on a weekend or before the open is accepted and expires at the next close, so one
-/// sent after Friday's close expires at Monday's.
+/// its `expiry`. Something trading at the close itself can still fill it, though the session, as
+/// [`Session::contains`] reads it, ends just before the close. An order sent after the close, on a
+/// weekend or before the open is accepted and expires at the next close, so one sent after
+/// Friday's close expires at Monday's.
 ///
 /// # Known limitations
 /// - **Holidays and early closes only as listed** in [`Daily`](Self::Daily): a day order lives
 ///   through a market holiday, and past an early close, that its [`SessionDates`] do not list.
-///
-/// [`SessionDates`]: rustrade_instrument::calendar::SessionDates
-/// - **No open time**: a day order sent after the close works at once, so it can fill on
-///   after-hours data that the live venue would hold until the next open.
+/// - **The open is not used yet**: a [`DailySession`] needs an open time, but the venue reads only
+///   the close. A day order sent after the close works at once, so it can fill on after-hours
+///   data that the live venue would hold until the next open. The open is still checked: on
+///   every date it must come before the close, so a date where a clock change puts it at or
+///   after the close refuses each day order whose search for the next close reads that date
+///   ([`CalendarError::InvalidSession`]): one sent that day, the day after (the search starts the
+///   day before), or earlier when no close comes between (the day before after its close, or
+///   across days with no session).
 /// - **One close per instrument, fixed when the venue is built**: a venue whose instruments close
 ///   at different times (US equity options at 16:00 ET, index options at 16:15 ET) gives each
 ///   class its own with [`MockExecutionConfig::session_close_overrides`]. Refuse a day order
 ///   where the live venue refuses one with [`MockExecutionConfig::time_in_force`].
 ///
 /// `#[non_exhaustive]`, so other sources of a close can be added without breaking a caller. Not
-/// `Copy`, since a [`DailyClose`] holds its holiday and early-close dates; `Ord` and `Hash` are
+/// `Copy`, since a [`DailySession`] holds its holiday and early-close dates; `Ord` and `Hash` are
 /// what [`MockExecutionConfig`] requires.
+///
+/// [`SessionDates`]: rustrade_instrument::calendar::SessionDates
+/// [`Session::contains`]: rustrade_instrument::calendar::Session::contains
+/// [`CalendarError::InvalidSession`]: rustrade_instrument::calendar::CalendarError::InvalidSession
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionCalendarConfig {
-    /// One close time in a time zone, every weekday: see [`DailyClose`].
+    /// One session in a time zone, every weekday: see [`DailySession`]. The venue reads its
+    /// close; the open is required but not yet used.
     ///
     /// ```
-    /// use chrono::NaiveTime;
+    /// use jiff::civil::time;
     /// use rustrade_execution::client::mock::SessionCalendarConfig;
-    /// use rustrade_instrument::calendar::{DailyClose, Tz};
+    /// use rustrade_instrument::{calendar::DailySession, zone};
     ///
     /// // US equity options close at 16:00 New York time.
-    /// let close = SessionCalendarConfig::Daily(DailyClose::new(
-    ///     NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-    ///     "America/New_York".parse::<Tz>().unwrap(),
-    /// ));
+    /// let close = SessionCalendarConfig::Daily(DailySession::new(
+    ///     time(9, 30, 0, 0),
+    ///     time(16, 0, 0, 0),
+    ///     zone::new_york().clone(),
+    /// )
+    /// .unwrap());
     /// ```
-    Daily(DailyClose),
+    Daily(DailySession),
 }
 
 /// Session closes for some instruments, each in place of a venue's
@@ -948,16 +1036,16 @@ where
 
 impl<FnTime> MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc>,
+    FnTime: Fn() -> Timestamp,
 {
-    pub fn time_request(&self) -> DateTime<Utc> {
+    pub fn time_request(&self) -> Timestamp {
         (self.clock)()
     }
 }
 
 impl<FnTime> ExecutionClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     const EXCHANGE: ExchangeId = ExchangeId::Mock;
 
@@ -1240,8 +1328,8 @@ where
     /// complete.
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         let (response_tx, response_rx) = oneshot::channel();
@@ -1277,7 +1365,7 @@ where
 /// arrival, in the response to its open request, so it never reports `OpenFailed`.
 impl<FnTime> OrderStatusClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     async fn fetch_ended_orders(
         &self,
@@ -1312,7 +1400,7 @@ where
 /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for every one.
 impl<FnTime> BorrowCapacityClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     async fn fetch_borrow_capacity(
         &self,
@@ -1347,7 +1435,7 @@ where
 pub async fn request_borrow_capacity(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
     instrument: &InstrumentNameExchange,
     side: Side,
 ) -> Result<BorrowCapacity, UnindexedClientError> {
@@ -1376,7 +1464,7 @@ pub async fn request_borrow_capacity(
 /// of an accepted instruction is accepted again.
 impl<FnTime> OptionExerciseClient for MockExecution<FnTime>
 where
-    FnTime: Fn() -> DateTime<Utc> + Clone + Send + Sync,
+    FnTime: Fn() -> Timestamp + Clone + Send + Sync,
 {
     async fn instruct_exercise(
         &self,
@@ -1414,7 +1502,7 @@ where
 pub async fn request_exercise_instruction(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
     instrument: &InstrumentNameExchange,
     instruction: ExerciseInstruction,
 ) -> Result<ExerciseAck, UnindexedClientError> {
@@ -1454,7 +1542,7 @@ pub async fn request_exercise_instruction(
 pub async fn request_checkpoint(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
 ) -> Result<u64, UnindexedClientError> {
     let offline =
         || UnindexedClientError::Connectivity(ConnectivityError::ExchangeOffline(mocked_exchange));
@@ -1480,7 +1568,7 @@ pub async fn request_checkpoint(
 pub async fn request_corporate_action(
     request_tx: &mpsc::UnboundedSender<MockExchangeRequest>,
     mocked_exchange: ExchangeId,
-    time_request: DateTime<Utc>,
+    time_request: Timestamp,
     id: SmolStr,
     instrument: InstrumentNameExchange,
     kind: CorporateActionKind,
@@ -1507,6 +1595,7 @@ pub async fn request_corporate_action(
 mod tests {
     use super::*;
     use crate::{AccountEventKind, balance::Balance, expiry::ExpiryAnchor};
+    use jiff::SignedDuration;
     use rust_decimal::Decimal;
     use rustrade_integration::collection::snapshot::Snapshot;
 
@@ -1536,7 +1625,7 @@ mod tests {
                 balances: vec![],
                 instruments: vec![],
             },
-            0,
+            VenueLatency::ZERO,
         );
         let mut json = serde_json::to_value(&config).unwrap();
         json.as_object_mut().unwrap().remove("split");
@@ -1616,11 +1705,15 @@ mod tests {
 
     #[test]
     fn a_new_config_holds_the_defaults_a_stored_config_reads_with() {
-        let built = MockExecutionConfig::new(ExchangeId::Mock, empty_snapshot(), 40);
+        let built = MockExecutionConfig::new(
+            ExchangeId::Mock,
+            empty_snapshot(),
+            VenueLatency::new(Duration::from_millis(30), Duration::from_millis(10)),
+        );
         let read: MockExecutionConfig = serde_json::from_value(serde_json::json!({
             "mocked_exchange": serde_json::to_value(ExchangeId::Mock).unwrap(),
             "initial_state": serde_json::to_value(empty_snapshot()).unwrap(),
-            "latency_ms": 40,
+            "latency": {"to_venue": "PT0.03S", "from_venue": "10ms"},
         }))
         .unwrap();
         assert_eq!(built, read);
@@ -1633,6 +1726,73 @@ mod tests {
             serde_json::from_value::<MockExecutionConfig>(missing_latency).is_err(),
             "a stored config must state its latency"
         );
+
+        let round_trip_in_milliseconds = serde_json::json!({
+            "mocked_exchange": serde_json::to_value(ExchangeId::Mock).unwrap(),
+            "initial_state": serde_json::to_value(empty_snapshot()).unwrap(),
+            "latency_ms": 40,
+        });
+        assert!(
+            serde_json::from_value::<MockExecutionConfig>(round_trip_in_milliseconds).is_err(),
+            "a config stored with the old round trip must not load with some latency in its place"
+        );
+    }
+
+    #[test]
+    fn venue_latency_writes_iso_durations_and_reads_both_forms() {
+        let latency = VenueLatency::new(Duration::from_millis(20), Duration::from_micros(1500));
+        let json = serde_json::to_value(latency).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"to_venue": "PT0.02S", "from_venue": "PT0.0015S"})
+        );
+        assert_eq!(
+            serde_json::from_value::<VenueLatency>(json).unwrap(),
+            latency
+        );
+        assert_eq!(
+            serde_json::from_value::<VenueLatency>(
+                serde_json::json!({"to_venue": "20ms", "from_venue": "1.5ms"})
+            )
+            .unwrap(),
+            latency
+        );
+    }
+
+    #[test]
+    fn venue_latency_refuses_a_negative_leg() {
+        let negative = serde_json::json!({"to_venue": "-PT0.02S", "from_venue": "PT0.02S"});
+        assert!(serde_json::from_value::<VenueLatency>(negative).is_err());
+    }
+
+    #[test]
+    fn a_round_trip_splits_evenly_and_keeps_its_odd_nanosecond() {
+        let even = VenueLatency::round_trip(Duration::from_millis(40));
+        assert_eq!(even.to_venue, Duration::from_millis(20));
+        assert_eq!(even.from_venue, Duration::from_millis(20));
+
+        // 1 ms was a zero round trip when each leg was a whole number of milliseconds.
+        let one_ms = VenueLatency::round_trip(Duration::from_millis(1));
+        assert_eq!(one_ms.to_venue, Duration::from_micros(500));
+        assert_eq!(one_ms.from_venue, Duration::from_micros(500));
+
+        let odd = VenueLatency::round_trip(Duration::from_nanos(3));
+        assert_eq!(odd.to_venue, Duration::from_nanos(1));
+        assert_eq!(odd.from_venue, Duration::from_nanos(2));
+        assert_eq!(odd.total(), Duration::from_nanos(3));
+    }
+
+    #[test]
+    fn total_adds_the_legs_and_saturates() {
+        assert_eq!(
+            VenueLatency::new(Duration::from_millis(30), Duration::from_millis(5)).total(),
+            Duration::from_millis(35)
+        );
+        assert_eq!(
+            VenueLatency::new(Duration::MAX, Duration::from_nanos(1)).total(),
+            Duration::MAX
+        );
+        assert_eq!(VenueLatency::ZERO.total(), Duration::ZERO);
     }
 
     #[test]
@@ -1642,7 +1802,7 @@ mod tests {
             fill::{BidAskFillModel, NextBarPrice},
             margin::MarginEffect,
         };
-        use chrono::NaiveTime;
+        use jiff::civil::Time;
         use rust_decimal_macros::dec;
         use std::time::Duration;
 
@@ -1665,16 +1825,24 @@ mod tests {
             InstrumentKindDiscriminant::Option,
             &[TimeInForceKind::GoodUntilEndOfDay],
         );
-        let session_close = SessionCalendarConfig::Daily(DailyClose::new(
-            NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-            "America/New_York".parse().unwrap(),
-        ));
+        let session_close = SessionCalendarConfig::Daily(
+            DailySession::new(
+                Time::new(9, 30, 0, 0).unwrap(),
+                Time::new(16, 0, 0, 0).unwrap(),
+                rustrade_instrument::zone::new_york().clone(),
+            )
+            .unwrap(),
+        );
         let session_close_overrides = SessionCloseOverrides::new().with_kind(
             InstrumentKindDiscriminant::Option,
-            SessionCalendarConfig::Daily(DailyClose::new(
-                NaiveTime::from_hms_opt(16, 15, 0).unwrap(),
-                "America/New_York".parse().unwrap(),
-            )),
+            SessionCalendarConfig::Daily(
+                DailySession::new(
+                    Time::new(9, 30, 0, 0).unwrap(),
+                    Time::new(16, 15, 0, 0).unwrap(),
+                    rustrade_instrument::zone::new_york().clone(),
+                )
+                .unwrap(),
+            ),
         );
         let expiry_sell_out =
             ExpirySellOut::new(ExpiryAnchor::BeforeClose(Duration::from_secs(3600)));
@@ -1683,29 +1851,36 @@ mod tests {
         let lapse_deadline =
             LapseDeadline::new(ExpiryAnchor::BeforeClose(Duration::from_secs(3600)));
 
-        let config = MockExecutionConfig::new(ExchangeId::Mock, empty_snapshot(), 40)
-            .with_fee_model(fee_model.clone())
-            .with_fill_model(SimFillConfig::BidAsk(BidAskFillModel))
-            .with_spot_fee_asset(SpotFeeAsset::Received)
-            .with_slippage(slippage)
-            .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
-            .with_stale_market(stale_market)
-            .with_spot_margin(spot_margin.clone())
-            .with_fee_asset(fee_asset.clone())
-            .with_long_option_expiry(LongOptionExpiry::Lapse)
-            .with_short_put_collateral(ShortPutCollateral::StrikeLessPremium)
-            .with_amend(AmendConfig::NONE)
-            .with_time_in_force(time_in_force.clone())
-            .with_session_close(session_close.clone())
-            .with_session_close_overrides(session_close_overrides.clone())
-            .with_fee_model_overrides(fee_model_overrides.clone())
-            .with_expiry_sell_out(expiry_sell_out)
-            .with_expiry_day_cutoff(expiry_day_cutoff)
-            .with_lapse_deadline(lapse_deadline);
+        let config = MockExecutionConfig::new(
+            ExchangeId::Mock,
+            empty_snapshot(),
+            VenueLatency::round_trip(Duration::from_millis(40)),
+        )
+        .with_fee_model(fee_model.clone())
+        .with_fill_model(SimFillConfig::BidAsk(BidAskFillModel))
+        .with_spot_fee_asset(SpotFeeAsset::Received)
+        .with_slippage(slippage)
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_stale_market(stale_market)
+        .with_spot_margin(spot_margin.clone())
+        .with_fee_asset(fee_asset.clone())
+        .with_long_option_expiry(LongOptionExpiry::Lapse)
+        .with_short_put_collateral(ShortPutCollateral::StrikeLessPremium)
+        .with_amend(AmendConfig::NONE)
+        .with_time_in_force(time_in_force.clone())
+        .with_session_close(session_close.clone())
+        .with_session_close_overrides(session_close_overrides.clone())
+        .with_fee_model_overrides(fee_model_overrides.clone())
+        .with_expiry_sell_out(expiry_sell_out)
+        .with_expiry_day_cutoff(expiry_day_cutoff)
+        .with_lapse_deadline(lapse_deadline);
 
         assert_eq!(config.mocked_exchange, ExchangeId::Mock);
         assert_eq!(config.initial_state, empty_snapshot());
-        assert_eq!(config.latency_ms, 40);
+        assert_eq!(
+            config.latency,
+            VenueLatency::round_trip(Duration::from_millis(40))
+        );
         assert_eq!(config.fee_model, fee_model);
         assert_eq!(config.fill_model, SimFillConfig::BidAsk(BidAskFillModel));
         assert_eq!(config.spot_fee_asset, SpotFeeAsset::Received);
@@ -1741,7 +1916,7 @@ mod tests {
                 balances: Vec::new(),
                 instruments: Vec::new(),
             },
-            0,
+            VenueLatency::ZERO,
         )
         .with_amend(AmendConfig::NONE);
         let mut json = serde_json::to_value(&config).unwrap();
@@ -1766,7 +1941,7 @@ mod tests {
             AccountEventKind::BalanceSnapshot(Snapshot::new(AssetBalance {
                 asset: AssetNameExchange::new("btc"),
                 balance: Balance::new(Decimal::ONE, Decimal::ONE),
-                time_exchange: Utc::now(),
+                time_exchange: Timestamp::now(),
             })),
         )
     }
@@ -1785,13 +1960,13 @@ mod tests {
         let (request_tx, mut request_rx) = mpsc::unbounded_channel();
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
         );
-        let start = Utc::now() - chrono::TimeDelta::hours(1);
-        let end = Utc::now();
+        let start = Timestamp::now() - SignedDuration::from_hours(1);
+        let end = Timestamp::now();
 
         let trade = move |instrument: &str| {
             Trade::new(
@@ -1841,7 +2016,7 @@ mod tests {
         let (_event_tx, event_rx) = broadcast::channel::<UnindexedAccountEvent>(1);
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -1885,7 +2060,7 @@ mod tests {
         let (_event_tx, event_rx) = broadcast::channel::<UnindexedAccountEvent>(1);
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -1928,7 +2103,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .fetch_trades(Utc::now(), Utc::now(), instruments)
+                .fetch_trades(Timestamp::now(), Timestamp::now(), instruments)
                 .await
                 .unwrap_err(),
             ClientError::Api(refusal())
@@ -1951,14 +2126,14 @@ mod tests {
             response_tx.send(7).expect("the caller awaits the answer");
         });
 
-        let id = request_checkpoint(&request_tx, ExchangeId::Mock, Utc::now()).await;
+        let id = request_checkpoint(&request_tx, ExchangeId::Mock, Timestamp::now()).await;
         // Checked before joining the exchange's task, which waits for a request until one comes.
         assert_eq!(id.unwrap(), 7);
         exchange.await.unwrap();
 
         // The exchange's task has ended and dropped its receiver.
         assert!(matches!(
-            request_checkpoint(&request_tx, ExchangeId::Mock, Utc::now()).await,
+            request_checkpoint(&request_tx, ExchangeId::Mock, Timestamp::now()).await,
             Err(UnindexedClientError::Connectivity(
                 ConnectivityError::ExchangeOffline(ExchangeId::Mock)
             ))
@@ -1976,7 +2151,7 @@ mod tests {
         // directly (the `ExecutionClient::new(config)` trait method is shadowed here).
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,
@@ -2017,7 +2192,7 @@ mod tests {
         let (request_tx, _request_rx) = mpsc::unbounded_channel();
         let client = MockExecution::new(
             ExchangeId::Mock,
-            Utc::now,
+            Timestamp::now,
             request_tx,
             event_rx,
             AmendSupport::NONE,

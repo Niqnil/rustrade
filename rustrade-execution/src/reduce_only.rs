@@ -370,7 +370,7 @@ mod tests {
     use super::*;
     use crate::{order::id::StrategyId, trade::AssetFees};
     use ReduceOnly::{No, Position, PositionAndFreeBase};
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::Side;
     use rustrade_instrument::asset::QuoteAsset;
@@ -404,7 +404,7 @@ mod tests {
             venue(venue_id),
             (),
             StrategyId::new("s"),
-            DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
             Side::Sell,
             dec!(1),
             dec!(1),

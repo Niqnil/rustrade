@@ -29,14 +29,14 @@
 //!
 //! ```ignore
 //! use rustrade_data::exchange::ibkr::historical::{IbkrHistoricalData, HistoricalTickRequest};
-//! use time::macros::datetime;
+//! use jiff::Timestamp;
 //!
 //! let client = IbkrHistoricalData::connect("127.0.0.1:4002", 102)?;
 //! let contract = ibapi::contracts::Contract::stock("AAPL").build();
 //!
 //! let request = HistoricalTickRequest {
 //!     contract,
-//!     start: Some(datetime!(2024-01-15 14:30 UTC)),
+//!     start: Some("2024-01-15T14:30:00Z".parse::<Timestamp>()?),
 //!     end: None,
 //!     number_of_ticks: 100,
 //!     regular_trading_hours_only: true,
@@ -61,13 +61,13 @@ use super::options::{OptionChainEntry, OptionGreeks};
 use crate::{
     books::Level,
     error::DataError,
+    exchange::offset_date_time::{offset_from_utc, utc_from_offset},
     subscription::{
         book::OrderBookL1,
         candle::{Candle, IntervalStep, close_time_from_open},
         trade::PublicTrade,
     },
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ibapi::{
     client::blocking::Client,
     contracts::{Contract, OptionChain, SecurityType},
@@ -77,6 +77,7 @@ use ibapi::{
     },
     subscriptions::{Subscription, SubscriptionItem},
 };
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use smol_str::format_smolstr;
 use std::{
@@ -332,7 +333,7 @@ impl IbkrHistoricalData {
                 .duration(request.duration)
                 .trading_hours(trading_hours);
             if let Some(end_date) = request.end_date {
-                builder = builder.ending(end_date);
+                builder = builder.ending(offset_from_utc(end_date));
             }
             let historical_data = builder
                 .fetch()
@@ -433,10 +434,10 @@ impl IbkrHistoricalData {
                 .historical_ticks(&request.contract, request.number_of_ticks)
                 .trading_hours(trading_hours);
             if let Some(start) = request.start {
-                builder = builder.starting(start);
+                builder = builder.starting(offset_from_utc(start));
             }
             if let Some(end) = request.end {
-                builder = builder.ending(end);
+                builder = builder.ending(offset_from_utc(end));
             }
             let subscription = builder
                 .trade()
@@ -554,10 +555,10 @@ impl IbkrHistoricalData {
                 .historical_ticks(&request.contract, request.number_of_ticks)
                 .trading_hours(trading_hours);
             if let Some(start) = request.start {
-                builder = builder.starting(start);
+                builder = builder.starting(offset_from_utc(start));
             }
             if let Some(end) = request.end {
-                builder = builder.ending(end);
+                builder = builder.ending(offset_from_utc(end));
             }
             let ignore_size = if ignore_size {
                 IgnoreSize::Yes
@@ -957,9 +958,7 @@ pub struct HistoricalRequest {
     /// End date/time for the data range.
     ///
     /// Pass `None` to use the current time.
-    ///
-    /// Requires the `time` crate for constructing `OffsetDateTime` values.
-    pub end_date: Option<OffsetDateTime>,
+    pub end_date: Option<Timestamp>,
 
     /// Duration of data to fetch (e.g., `30.days()`, `1.years()`).
     ///
@@ -1021,12 +1020,12 @@ pub struct HistoricalTickRequest {
     /// Start time for the tick range (fetch forward from here).
     ///
     /// Either `start` or `end` must be specified.
-    pub start: Option<OffsetDateTime>,
+    pub start: Option<Timestamp>,
 
     /// End time for the tick range (fetch backward to here).
     ///
     /// Either `start` or `end` must be specified.
-    pub end: Option<OffsetDateTime>,
+    pub end: Option<Timestamp>,
 
     /// Maximum number of ticks to return (max 1000).
     pub number_of_ticks: i32,
@@ -1043,7 +1042,7 @@ impl HistoricalTickRequest {
         Self {
             contract,
             start: None,
-            end: Some(OffsetDateTime::now_utc()),
+            end: Some(Timestamp::now()),
             number_of_ticks: count.min(1000),
             regular_trading_hours_only: true,
         }
@@ -1442,15 +1441,14 @@ fn tick_last_to_public_trade(tick: &TickLast, seq: usize) -> Option<PublicTrade>
 
 /// Parse timestamp from a historical tick, preserving sub-second precision.
 ///
-/// Returns `None` if the Unix timestamp is out of `DateTime<Utc>` range.
+/// Returns `None` if the Unix timestamp is out of `Timestamp` range.
 /// Callers should drop the tick rather than substitute a fabricated time
 /// (which would corrupt chronological ordering).
-fn parse_tick_timestamp(timestamp: OffsetDateTime) -> Option<DateTime<Utc>> {
-    let unix_secs = timestamp.unix_timestamp();
-    let dt = DateTime::from_timestamp(unix_secs, timestamp.nanosecond());
+fn parse_tick_timestamp(timestamp: OffsetDateTime) -> Option<Timestamp> {
+    let dt = utc_from_offset(timestamp);
     if dt.is_none() {
         warn!(
-            unix_timestamp = unix_secs,
+            unix_timestamp = timestamp.unix_timestamp(),
             "Invalid tick timestamp from IB, skipping tick"
         );
     }
@@ -1539,27 +1537,27 @@ fn tick_bid_ask_to_order_book_l1(tick: &TickBidAsk) -> Option<OrderBookL1> {
 /// `Feb 1 00:00 UTC`).
 fn bar_size_to_step(bar_size: BarSize) -> IntervalStep {
     match bar_size {
-        BarSize::Sec => IntervalStep::Fixed(ChronoDuration::seconds(1)),
-        BarSize::Sec5 => IntervalStep::Fixed(ChronoDuration::seconds(5)),
-        BarSize::Sec10 => IntervalStep::Fixed(ChronoDuration::seconds(10)),
-        BarSize::Sec15 => IntervalStep::Fixed(ChronoDuration::seconds(15)),
-        BarSize::Sec30 => IntervalStep::Fixed(ChronoDuration::seconds(30)),
-        BarSize::Min => IntervalStep::Fixed(ChronoDuration::minutes(1)),
-        BarSize::Min2 => IntervalStep::Fixed(ChronoDuration::minutes(2)),
-        BarSize::Min3 => IntervalStep::Fixed(ChronoDuration::minutes(3)),
-        BarSize::Min4 => IntervalStep::Fixed(ChronoDuration::minutes(4)),
-        BarSize::Min5 => IntervalStep::Fixed(ChronoDuration::minutes(5)),
-        BarSize::Min10 => IntervalStep::Fixed(ChronoDuration::minutes(10)),
-        BarSize::Min15 => IntervalStep::Fixed(ChronoDuration::minutes(15)),
-        BarSize::Min20 => IntervalStep::Fixed(ChronoDuration::minutes(20)),
-        BarSize::Min30 => IntervalStep::Fixed(ChronoDuration::minutes(30)),
-        BarSize::Hour => IntervalStep::Fixed(ChronoDuration::hours(1)),
-        BarSize::Hour2 => IntervalStep::Fixed(ChronoDuration::hours(2)),
-        BarSize::Hour3 => IntervalStep::Fixed(ChronoDuration::hours(3)),
-        BarSize::Hour4 => IntervalStep::Fixed(ChronoDuration::hours(4)),
-        BarSize::Hour8 => IntervalStep::Fixed(ChronoDuration::hours(8)),
-        BarSize::Day => IntervalStep::Fixed(ChronoDuration::days(1)),
-        BarSize::Week => IntervalStep::Fixed(ChronoDuration::weeks(1)),
+        BarSize::Sec => IntervalStep::Fixed(SignedDuration::from_secs(1)),
+        BarSize::Sec5 => IntervalStep::Fixed(SignedDuration::from_secs(5)),
+        BarSize::Sec10 => IntervalStep::Fixed(SignedDuration::from_secs(10)),
+        BarSize::Sec15 => IntervalStep::Fixed(SignedDuration::from_secs(15)),
+        BarSize::Sec30 => IntervalStep::Fixed(SignedDuration::from_secs(30)),
+        BarSize::Min => IntervalStep::Fixed(SignedDuration::from_mins(1)),
+        BarSize::Min2 => IntervalStep::Fixed(SignedDuration::from_mins(2)),
+        BarSize::Min3 => IntervalStep::Fixed(SignedDuration::from_mins(3)),
+        BarSize::Min4 => IntervalStep::Fixed(SignedDuration::from_mins(4)),
+        BarSize::Min5 => IntervalStep::Fixed(SignedDuration::from_mins(5)),
+        BarSize::Min10 => IntervalStep::Fixed(SignedDuration::from_mins(10)),
+        BarSize::Min15 => IntervalStep::Fixed(SignedDuration::from_mins(15)),
+        BarSize::Min20 => IntervalStep::Fixed(SignedDuration::from_mins(20)),
+        BarSize::Min30 => IntervalStep::Fixed(SignedDuration::from_mins(30)),
+        BarSize::Hour => IntervalStep::Fixed(SignedDuration::from_hours(1)),
+        BarSize::Hour2 => IntervalStep::Fixed(SignedDuration::from_hours(2)),
+        BarSize::Hour3 => IntervalStep::Fixed(SignedDuration::from_hours(3)),
+        BarSize::Hour4 => IntervalStep::Fixed(SignedDuration::from_hours(4)),
+        BarSize::Hour8 => IntervalStep::Fixed(SignedDuration::from_hours(8)),
+        BarSize::Day => IntervalStep::Fixed(SignedDuration::from_hours(24)),
+        BarSize::Week => IntervalStep::Fixed(SignedDuration::from_hours(168)),
         BarSize::Month => IntervalStep::Months(1),
     }
 }
@@ -1569,18 +1567,18 @@ fn bar_size_to_step(bar_size: BarSize) -> IntervalStep {
 ///
 /// # Errors
 ///
-/// `Err(DataError::Socket(...))` if the instant is outside the [`DateTime<Utc>`] range.
+/// `Err(DataError::Socket(...))` if the instant is outside the [`Timestamp`] range.
 pub(super) fn bar_open_time(
     bar: &ibapi::market_data::historical::Bar,
-) -> Result<DateTime<Utc>, DataError> {
+) -> Result<Timestamp, DataError> {
     use ibapi::market_data::historical::BarTimestamp;
 
-    let (secs, nanos) = match bar.date {
-        BarTimestamp::DateTime(dt) => (dt.unix_timestamp(), dt.nanosecond()),
-        BarTimestamp::Date(d) => (d.midnight().assume_utc().unix_timestamp(), 0),
+    let open = match bar.date {
+        BarTimestamp::DateTime(dt) => dt,
+        BarTimestamp::Date(d) => d.midnight().assume_utc(),
     };
-    DateTime::from_timestamp(secs, nanos)
-        .ok_or_else(|| DataError::Socket(format!("IB timestamp {secs} out of DateTime<Utc> range")))
+    utc_from_offset(open)
+        .ok_or_else(|| DataError::Socket(format!("IB timestamp {open} out of Timestamp range")))
 }
 
 /// Convert an ibapi `Bar` to a rustrade [`Candle`].
@@ -1606,7 +1604,7 @@ pub(super) fn bar_open_time(
 /// # Errors
 ///
 /// Returns `Err(DataError::Socket(...))` if the open timestamp or the computed
-/// `close_time` falls outside the representable [`DateTime<Utc>`] range, or if any
+/// `close_time` falls outside the representable [`Timestamp`] range, or if any
 /// price/volume value cannot be converted to `Decimal` (e.g. NaN/Infinity).
 pub(super) fn bar_to_candle(
     bar: &ibapi::market_data::historical::Bar,
@@ -1666,8 +1664,13 @@ pub(super) fn bar_to_candle(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use chrono::{Datelike, Timelike};
+
     use time::macros::datetime;
+
+    /// The UTC calendar date and time of an instant.
+    fn utc(instant: Timestamp) -> jiff::civil::DateTime {
+        jiff::tz::Offset::UTC.to_datetime(instant)
+    }
 
     /// Build an ibapi `Bar` at the given `BarTimestamp` with placeholder OHLCV.
     fn bar_at(
@@ -1760,9 +1763,9 @@ mod tests {
         // close_time is the exclusive boundary: open + 1 hour.
         assert_eq!(
             candle.close_time,
-            DateTime::from_timestamp(open.unix_timestamp(), 0).unwrap() + ChronoDuration::hours(1)
+            Timestamp::new(open.unix_timestamp(), 0).unwrap() + SignedDuration::from_hours(1)
         );
-        assert_eq!(candle.close_time.hour(), 17);
+        assert_eq!(utc(candle.close_time).hour(), 17);
     }
 
     #[test]
@@ -1792,10 +1795,9 @@ mod tests {
 
         assert_eq!(
             candle.close_time,
-            DateTime::from_timestamp(open.unix_timestamp(), 0).unwrap()
-                + ChronoDuration::minutes(4)
+            Timestamp::new(open.unix_timestamp(), 0).unwrap() + SignedDuration::from_mins(4)
         );
-        assert_eq!(candle.close_time.minute(), 4);
+        assert_eq!(utc(candle.close_time).minute(), 4);
     }
 
     #[test]
@@ -1807,12 +1809,12 @@ mod tests {
         let bar = bar_at(BarTimestamp::Date(date!(2024 - 01 - 15)));
         let candle = bar_to_candle(&bar, BarSize::Day).unwrap();
 
-        assert_eq!(candle.close_time.year(), 2024);
-        assert_eq!(candle.close_time.month(), 1);
-        assert_eq!(candle.close_time.day(), 16);
-        assert_eq!(candle.close_time.hour(), 0);
+        assert_eq!(utc(candle.close_time).year(), 2024);
+        assert_eq!(utc(candle.close_time).month(), 1);
+        assert_eq!(utc(candle.close_time).day(), 16);
+        assert_eq!(utc(candle.close_time).hour(), 0);
         // close_time.date() no longer equals the bar's own date (it shifted +1 day).
-        assert_ne!(candle.close_time.day(), 15);
+        assert_ne!(utc(candle.close_time).day(), 15);
     }
 
     #[test]
@@ -1824,8 +1826,8 @@ mod tests {
         let bar = bar_at(BarTimestamp::Date(date!(2024 - 01 - 31)));
         let candle = bar_to_candle(&bar, BarSize::Day).unwrap();
 
-        assert_eq!(candle.close_time.month(), 2);
-        assert_eq!(candle.close_time.day(), 1);
+        assert_eq!(utc(candle.close_time).month(), 2);
+        assert_eq!(utc(candle.close_time).day(), 1);
     }
 
     #[test]
@@ -1837,9 +1839,9 @@ mod tests {
         let bar = bar_at(BarTimestamp::Date(date!(2024 - 01 - 01)));
         let candle = bar_to_candle(&bar, BarSize::Month).unwrap();
 
-        assert_eq!(candle.close_time.year(), 2024);
-        assert_eq!(candle.close_time.month(), 2);
-        assert_eq!(candle.close_time.day(), 1);
+        assert_eq!(utc(candle.close_time).year(), 2024);
+        assert_eq!(utc(candle.close_time).month(), 2);
+        assert_eq!(utc(candle.close_time).day(), 1);
         // Overflow / out-of-range boundary is surfaced as DataError, never a
         // silent fallback — covered directly by the helper's unit tests
         // (`close_time_from_open` returns None → DataError here).
@@ -2073,7 +2075,7 @@ mod tests {
         assert_eq!(bid.amount, dec!(500));
         assert_eq!(ask.price, dec!(150.05));
         assert_eq!(ask.amount, dec!(300));
-        assert_eq!(l1.last_update_time.timestamp(), 1700000000);
+        assert_eq!(l1.last_update_time.as_second(), 1700000000);
     }
 
     #[test]
@@ -2090,8 +2092,8 @@ mod tests {
         let ts = time::OffsetDateTime::from_unix_timestamp(1700000000).unwrap();
         let dt = parse_tick_timestamp(ts).unwrap();
 
-        assert_eq!(dt.timestamp(), 1700000000);
-        assert_eq!(dt.timestamp_subsec_nanos(), 0);
+        assert_eq!(dt.as_second(), 1700000000);
+        assert_eq!(dt.subsec_nanosecond(), 0);
     }
 
     #[test]
@@ -2100,8 +2102,8 @@ mod tests {
             time::OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).unwrap();
         let dt = parse_tick_timestamp(ts).unwrap();
 
-        assert_eq!(dt.timestamp(), 1700000000);
-        assert_eq!(dt.timestamp_subsec_nanos(), 123_456_789);
+        assert_eq!(dt.as_second(), 1700000000);
+        assert_eq!(dt.subsec_nanosecond(), 123_456_789);
     }
 
     // ========================================================================

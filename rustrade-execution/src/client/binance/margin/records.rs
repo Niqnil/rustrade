@@ -21,9 +21,9 @@ use binance_sdk::margin_trading::rest_api::{
     GetForceLiquidationRecordParams, GetForceLiquidationRecordResponseRowsInner,
     GetInterestHistoryParams, GetInterestHistoryResponseRowsInner,
 };
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use fnv::FnvHashSet;
 use futures::{StreamExt as _, TryStreamExt as _};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side, asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange,
@@ -34,16 +34,16 @@ use std::{future::Future, str::FromStr};
 use tracing::{debug, warn};
 
 /// How far back Binance serves interest history.
-const INTEREST_LOOKBACK: TimeDelta = TimeDelta::days(90);
+const INTEREST_LOOKBACK: SignedDuration = SignedDuration::from_hours(2160);
 
 /// Kept clear of [`INTEREST_LOOKBACK`]'s edge, so that a start at the edge is not refused for any
 /// skew between the local clock and Binance's.
-const INTEREST_LOOKBACK_MARGIN: TimeDelta = TimeDelta::minutes(1);
+const INTEREST_LOOKBACK_MARGIN: SignedDuration = SignedDuration::from_mins(1);
 
 /// Where an interest read asked to start at `start` at `now` starts instead, because Binance no
 /// longer serves charges that old: a minute inside [`INTEREST_LOOKBACK`]. `None` when it serves
 /// `start`.
-fn interest_held_since(start: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+fn interest_held_since(start: Timestamp, now: Timestamp) -> Option<Timestamp> {
     let held_since = now - INTEREST_LOOKBACK + INTEREST_LOOKBACK_MARGIN;
     (start < held_since).then_some(held_since)
 }
@@ -89,7 +89,7 @@ pub struct MarginForcedLiquidation {
     /// The average price of the filled quantity. `None` when nothing filled.
     pub avg_price: Option<Decimal>,
     /// When Binance last updated the order.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 }
 
 impl BinanceMargin {
@@ -222,11 +222,11 @@ impl BinanceMargin {
     /// charges. Nothing is returned from a read that failed part way.
     pub async fn fetch_margin_interest(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<CashFlowsRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError>
     {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let held_since = interest_held_since(start, now);
         if let Some(held_since) = held_since {
             debug!(
@@ -241,7 +241,7 @@ impl BinanceMargin {
         if start > end {
             return Ok(CashFlowsRead::complete(Vec::new()).with_held_since(held_since));
         }
-        let (start_ms, end_ms) = (start.timestamp_millis(), end.timestamp_millis());
+        let (start_ms, end_ms) = (start.as_millisecond(), end.as_millisecond());
 
         let rows = self
             .read_each_account(|pair| self.interest_rows(pair, start_ms, end_ms))
@@ -320,14 +320,14 @@ impl BinanceMargin {
     /// Nothing is returned from a read that failed part way.
     pub async fn fetch_forced_liquidations(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<Vec<MarginForcedLiquidation>, UnindexedClientError> {
-        let end = end.min(Utc::now());
+        let end = end.min(Timestamp::now());
         if start > end {
             return Ok(Vec::new());
         }
-        let (start_ms, end_ms) = (start.timestamp_millis(), end.timestamp_millis());
+        let (start_ms, end_ms) = (start.as_millisecond(), end.as_millisecond());
 
         let is_isolated = self.config.is_isolated;
         let rows = self
@@ -546,7 +546,7 @@ fn interest_timing(r#type: &str) -> InterestTiming {
 }
 
 /// The length of an hourly charge's period.
-const INTEREST_HOUR: TimeDelta = TimeDelta::hours(1);
+const INTEREST_HOUR: SignedDuration = SignedDuration::from_hours(1);
 
 /// The period of an `interestHistory` row of `type` `r#type` stamped at `time`: the hour from
 /// `time` for an hourly charge, which Binance stamps at the start of its hour. `None` for another
@@ -554,7 +554,7 @@ const INTEREST_HOUR: TimeDelta = TimeDelta::hours(1);
 /// stamp is not on the hour, since then the stamp is not what this assumes.
 fn interest_period(
     r#type: Option<&str>,
-    time: DateTime<Utc>,
+    time: Timestamp,
     tx_id: Option<i64>,
 ) -> Option<CashFlowPeriod> {
     let hourly = matches!(
@@ -565,8 +565,8 @@ fn interest_period(
         return None;
     }
     if time
-        .timestamp_millis()
-        .rem_euclid(INTEREST_HOUR.num_milliseconds())
+        .as_millisecond()
+        .rem_euclid(INTEREST_HOUR.as_secs() * 1_000)
         != 0
     {
         warn!(
@@ -698,7 +698,7 @@ fn convert_interest(
     };
     let Some(time_exchange) = row
         .interest_accured_time
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
     else {
         warn!(
             ?tx_id,
@@ -779,7 +779,7 @@ fn convert_forced_liquidation(
     };
     let Some(time_exchange) = row
         .updated_time
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
     else {
         warn!(
             order_id,
@@ -807,7 +807,7 @@ fn convert_forced_liquidation(
 mod tests {
     use super::{super::tests::margin_client_at, *};
     use crate::error::ApiError;
-    use chrono::DurationRound;
+    use jiff::{RoundMode, TimestampRound, Unit};
     use rust_decimal_macros::dec;
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -819,9 +819,9 @@ mod tests {
     const INTEREST_PATH: &str = "/sapi/v1/margin/interestHistory";
     const LIQUIDATION_PATH: &str = "/sapi/v1/margin/forceLiquidationRec";
 
-    fn interest_row(tx_id: i64, time: DateTime<Utc>, isolated: Option<&str>) -> Value {
+    fn interest_row(tx_id: i64, time: Timestamp, isolated: Option<&str>) -> Value {
         let mut row = json!({
-            "txId": tx_id, "interestAccuredTime": time.timestamp_millis(), "asset": "USDT",
+            "txId": tx_id, "interestAccuredTime": time.as_millisecond(), "asset": "USDT",
             "rawAsset": "USDT", "principal": "1000", "interest": "0.0125",
             "interestRate": "0.0000125", "type": "PERIODIC",
         });
@@ -835,13 +835,13 @@ mod tests {
         order_id: i64,
         side: &str,
         filled: &str,
-        time: DateTime<Utc>,
+        time: Timestamp,
         is_isolated: bool,
     ) -> Value {
         json!({
             "avgPrice": "60000", "executedQty": filled, "orderId": order_id, "price": "59000",
             "qty": "0.5", "side": side, "symbol": "BTCUSDT", "timeInForce": "GTC",
-            "isIsolated": is_isolated, "updatedTime": time.timestamp_millis(),
+            "isIsolated": is_isolated, "updatedTime": time.as_millisecond(),
         })
     }
 
@@ -886,12 +886,12 @@ mod tests {
     #[tokio::test]
     async fn interest_is_read_window_by_window_as_negative_flows_oldest_first_once_each() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let start = now - TimeDelta::days(40);
-        let boundary = start + TimeDelta::milliseconds(INTEREST_WINDOW_MS);
-        let mut no_interest = interest_row(9, now - TimeDelta::days(2), None);
+        let now = Timestamp::now();
+        let start = now - SignedDuration::from_hours(960);
+        let boundary = start + SignedDuration::from_millis(INTEREST_WINDOW_MS);
+        let mut no_interest = interest_row(9, now - SignedDuration::from_hours(48), None);
         no_interest.as_object_mut().unwrap().remove("interest");
-        let mut bad_rate = interest_row(3, now - TimeDelta::days(3), None);
+        let mut bad_rate = interest_row(3, now - SignedDuration::from_hours(72), None);
         bad_rate["interestRate"] = json!("n/a");
         // Every window answers with the same rows: one stamped on the windows' boundary, one
         // outside the span, and one that cannot be a flow.
@@ -899,19 +899,19 @@ mod tests {
             &server,
             INTEREST_PATH,
             page(vec![
-                interest_row(2, now - TimeDelta::days(1), None),
+                interest_row(2, now - SignedDuration::from_hours(24), None),
                 no_interest,
                 bad_rate,
                 interest_row(4, boundary, None),
-                interest_row(1, now - TimeDelta::days(35), None),
-                interest_row(0, now - TimeDelta::days(50), None),
+                interest_row(1, now - SignedDuration::from_hours(840), None),
+                interest_row(0, now - SignedDuration::from_hours(1200), None),
             ]),
         )
         .await;
         let client = margin_client_at(&server, false);
 
         let read = client
-            .fetch_margin_interest(start, now + TimeDelta::days(5))
+            .fetch_margin_interest(start, now + SignedDuration::from_hours(120))
             .await
             .unwrap();
         assert_eq!((read.resume, read.held_since), (None, None));
@@ -945,11 +945,11 @@ mod tests {
         let [first, second] = queries.as_slice() else {
             panic!("two windows: {queries:?}");
         };
-        assert_eq!(millis(first, "startTime"), start.timestamp_millis());
-        assert_eq!(millis(first, "endTime"), boundary.timestamp_millis());
-        assert_eq!(millis(second, "startTime"), boundary.timestamp_millis());
+        assert_eq!(millis(first, "startTime"), start.as_millisecond());
+        assert_eq!(millis(first, "endTime"), boundary.as_millisecond());
+        assert_eq!(millis(second, "startTime"), boundary.as_millisecond());
         assert!(
-            millis(second, "endTime") <= Utc::now().timestamp_millis(),
+            millis(second, "endTime") <= Timestamp::now().as_millisecond(),
             "read up to the local clock, not `end`"
         );
         for query in [first, second] {
@@ -978,7 +978,7 @@ mod tests {
 
     #[test]
     fn an_hourly_charge_has_the_hour_from_its_stamp_as_its_period() {
-        let hour = Utc.with_ymd_and_hms(2026, 10, 22, 9, 0, 0).unwrap();
+        let hour = "2026-10-22T09:00:00Z".parse::<Timestamp>().unwrap();
         for r#type in [
             "PERIODIC",
             "PERIODIC_CONVERTED",
@@ -987,7 +987,7 @@ mod tests {
         ] {
             assert_eq!(
                 interest_period(Some(r#type), hour, Some(1)),
-                CashFlowPeriod::new(hour, hour + TimeDelta::hours(1)),
+                CashFlowPeriod::new(hour, hour + SignedDuration::from_hours(1)),
                 "{type}"
             );
         }
@@ -995,11 +995,14 @@ mod tests {
 
     #[test]
     fn a_charge_of_another_type_or_off_the_hour_has_no_period() {
-        let hour = Utc.with_ymd_and_hms(2026, 10, 22, 9, 0, 0).unwrap();
+        let hour = "2026-10-22T09:00:00Z".parse::<Timestamp>().unwrap();
         for r#type in [Some("PORTFOLIO"), Some("ON_LIQUIDATION"), None] {
             assert_eq!(interest_period(r#type, hour, Some(1)), None, "{type:?}");
         }
-        for off in [TimeDelta::milliseconds(1), TimeDelta::minutes(31)] {
+        for off in [
+            SignedDuration::from_millis(1),
+            SignedDuration::from_mins(31),
+        ] {
             assert_eq!(
                 interest_period(Some("ON_BORROW"), hour + off, Some(1)),
                 None,
@@ -1011,16 +1014,15 @@ mod tests {
     #[tokio::test]
     async fn a_charge_on_borrow_read_from_binance_has_its_hour_as_its_period() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        // An hour divides a day, so truncating to one cannot fail.
-        let hour = now.duration_trunc(TimeDelta::hours(1)).unwrap() - TimeDelta::hours(2);
+        let now = Timestamp::now();
+        let hour = start_of_hour(now) - SignedDuration::from_hours(2);
         let mut row = interest_row(1, hour, None);
         row["type"] = json!("ON_BORROW");
         mount(&server, INTEREST_PATH, page(vec![row])).await;
         let client = margin_client_at(&server, false);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1029,21 +1031,21 @@ mod tests {
         assert_eq!(flows[0].time_exchange, hour);
         assert_eq!(
             flows[0].period,
-            CashFlowPeriod::new(hour, hour + TimeDelta::hours(1))
+            CashFlowPeriod::new(hour, hour + SignedDuration::from_hours(1))
         );
     }
 
     #[tokio::test]
     async fn a_charge_on_borrow_has_its_timing() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let mut row = interest_row(1, now - TimeDelta::hours(1), None);
+        let now = Timestamp::now();
+        let mut row = interest_row(1, now - SignedDuration::from_hours(1), None);
         row["type"] = json!("ON_BORROW");
         mount(&server, INTEREST_PATH, page(vec![row])).await;
         let client = margin_client_at(&server, false);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1062,8 +1064,8 @@ mod tests {
     #[tokio::test]
     async fn a_charge_converted_into_bnb_is_in_bnb() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let mut row = interest_row(1, now - TimeDelta::hours(1), None);
+        let now = Timestamp::now();
+        let mut row = interest_row(1, now - SignedDuration::from_hours(1), None);
         row["asset"] = json!("BNB");
         row["principal"] = json!("0");
         row["interest"] = json!("0.00002");
@@ -1072,7 +1074,7 @@ mod tests {
         let client = margin_client_at(&server, false);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1098,7 +1100,7 @@ mod tests {
         pair: &str,
         asset: &str,
         amount: Decimal,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> crate::margin::OrderLoan {
         crate::margin::OrderLoan::new(
             InstrumentNameExchange::new(pair),
@@ -1112,13 +1114,7 @@ mod tests {
     }
 
     /// `interest_row` of `type` `kind` on a loan of `principal` of `asset`.
-    fn charge_row(
-        tx_id: i64,
-        hour: DateTime<Utc>,
-        kind: &str,
-        asset: &str,
-        principal: &str,
-    ) -> Value {
+    fn charge_row(tx_id: i64, hour: Timestamp, kind: &str, asset: &str, principal: &str) -> Value {
         let mut row = interest_row(tx_id, hour, None);
         row["type"] = json!(kind);
         row["asset"] = json!(asset);
@@ -1126,14 +1122,20 @@ mod tests {
         row
     }
 
-    /// An hour that ended at least an hour before now.
-    fn past_hour() -> (DateTime<Utc>, DateTime<Utc>) {
-        let now = Utc::now();
-        // An hour divides a day, so truncating to one cannot fail.
-        (
-            now.duration_trunc(TimeDelta::hours(1)).unwrap() - TimeDelta::hours(2),
-            now,
+    /// The start of the UTC hour `time` falls in.
+    fn start_of_hour(time: Timestamp) -> Timestamp {
+        time.round(
+            TimestampRound::new()
+                .smallest(Unit::Hour)
+                .mode(RoundMode::Trunc),
         )
+        .unwrap()
+    }
+
+    /// An hour that ended at least an hour before now.
+    fn past_hour() -> (Timestamp, Timestamp) {
+        let now = Timestamp::now();
+        (start_of_hour(now) - SignedDuration::from_hours(2), now)
     }
 
     /// A cross `ON_BORROW` charge is linked to the held loan of its asset and principal taken in
@@ -1161,13 +1163,13 @@ mod tests {
             "BTCUSDT",
             "USDT",
             dec!(6.23292076),
-            hour + TimeDelta::minutes(5),
+            hour + SignedDuration::from_mins(5),
         );
         client.recall_loans([loan.clone()]);
 
         for _ in 0..2 {
             let flows = client
-                .fetch_margin_interest(now - TimeDelta::days(1), now)
+                .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
                 .await
                 .unwrap()
                 .flows;
@@ -1210,20 +1212,26 @@ mod tests {
                 "BTCUSDT",
                 "USDT",
                 dec!(6),
-                hour + TimeDelta::minutes(5),
+                hour + SignedDuration::from_mins(5),
             ),
             held_loan(
                 "12",
                 "ETHUSDT",
                 "USDT",
                 dec!(6),
-                hour + TimeDelta::minutes(6),
+                hour + SignedDuration::from_mins(6),
             ),
-            held_loan("13", "BTCUSDT", "USDT", dec!(7), hour + TimeDelta::hours(1)),
+            held_loan(
+                "13",
+                "BTCUSDT",
+                "USDT",
+                dec!(7),
+                hour + SignedDuration::from_hours(1),
+            ),
         ]);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1251,7 +1259,7 @@ mod tests {
         ]);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1266,14 +1274,14 @@ mod tests {
     #[tokio::test]
     async fn a_charge_without_a_type_has_no_timing() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let mut row = interest_row(1, now - TimeDelta::hours(1), None);
+        let now = Timestamp::now();
+        let mut row = interest_row(1, now - SignedDuration::from_hours(1), None);
         row.as_object_mut().unwrap().remove("type");
         mount(&server, INTEREST_PATH, page(vec![row])).await;
         let client = margin_client_at(&server, false);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1290,22 +1298,22 @@ mod tests {
     #[tokio::test]
     async fn a_charge_repeated_with_its_id_is_kept_once() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let mut corrected = interest_row(1, now - TimeDelta::hours(1), None);
+        let now = Timestamp::now();
+        let mut corrected = interest_row(1, now - SignedDuration::from_hours(1), None);
         corrected["interest"] = json!("0.02");
         mount(
             &server,
             INTEREST_PATH,
             page(vec![
                 corrected,
-                interest_row(1, now - TimeDelta::hours(1), None),
+                interest_row(1, now - SignedDuration::from_hours(1), None),
             ]),
         )
         .await;
         let client = margin_client_at(&server, false);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1320,9 +1328,10 @@ mod tests {
     async fn a_span_of_one_instant_is_read_in_one_request() {
         let server = MockServer::start().await;
         // In whole milliseconds, as Binance stamps a charge, so the charge is inside the span.
-        let at =
-            DateTime::from_timestamp_millis((Utc::now() - TimeDelta::hours(1)).timestamp_millis())
-                .unwrap();
+        let at = Timestamp::from_millisecond(
+            (Timestamp::now() - SignedDuration::from_hours(1)).as_millisecond(),
+        )
+        .unwrap();
         mount(
             &server,
             INTEREST_PATH,
@@ -1338,15 +1347,15 @@ mod tests {
         let [query] = queries.as_slice() else {
             panic!("one request: {queries:?}");
         };
-        assert_eq!(millis(query, "startTime"), at.timestamp_millis());
-        assert_eq!(millis(query, "endTime"), at.timestamp_millis());
+        assert_eq!(millis(query, "startTime"), at.as_millisecond());
+        assert_eq!(millis(query, "endTime"), at.as_millisecond());
     }
 
     #[tokio::test]
     async fn a_full_page_reads_the_next() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let time = now - TimeDelta::hours(1);
+        let now = Timestamp::now();
+        let time = now - SignedDuration::from_hours(1);
         let full = (0..100).map(|id| interest_row(id, time, None)).collect();
         mount_page(&server, INTEREST_PATH, "1", page(full)).await;
         mount_page(
@@ -1359,7 +1368,7 @@ mod tests {
         let client = margin_client_at(&server, false);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1371,15 +1380,15 @@ mod tests {
     #[tokio::test]
     async fn a_query_still_full_after_the_most_pages_fails() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let time = now - TimeDelta::hours(1);
+        let now = Timestamp::now();
+        let time = now - SignedDuration::from_hours(1);
         // As were Binance to ignore the page asked for.
         let full = (0..100).map(|id| interest_row(id, time, None)).collect();
         mount(&server, INTEREST_PATH, page(full)).await;
         let client = margin_client_at(&server, false);
 
         let result = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await;
 
         assert!(
@@ -1395,21 +1404,21 @@ mod tests {
     #[tokio::test]
     async fn isolated_interest_is_read_per_pair_and_attributed_to_it() {
         let server = MockServer::start().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         mount(
             &server,
             INTEREST_PATH,
             page(vec![
-                interest_row(2, now - TimeDelta::hours(1), Some("BTCUSDT")),
+                interest_row(2, now - SignedDuration::from_hours(1), Some("BTCUSDT")),
                 // Binance names the pair on an isolated row; one that does not keeps the pair read.
-                interest_row(1, now - TimeDelta::hours(2), None),
+                interest_row(1, now - SignedDuration::from_hours(2), None),
             ]),
         )
         .await;
         let client = margin_client_at(&server, true);
 
         let flows = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap()
             .flows;
@@ -1431,27 +1440,26 @@ mod tests {
         let server = MockServer::start().await;
         mount(&server, INTEREST_PATH, page(Vec::new())).await;
         let client = margin_client_at(&server, false);
-        let before = Utc::now();
+        let before = Timestamp::now();
 
         let read = client
-            .fetch_margin_interest(before - TimeDelta::days(200), before)
+            .fetch_margin_interest(before - SignedDuration::from_hours(4800), before)
             .await
             .unwrap();
-        let after = Utc::now();
+        let after = Timestamp::now();
 
         assert!(read.flows.is_empty());
         let queries = queries(&server).await;
         let first = millis(&queries[0], "startTime");
-        let horizon = |now: DateTime<Utc>| {
-            (now - INTEREST_LOOKBACK + INTEREST_LOOKBACK_MARGIN).timestamp_millis()
-        };
+        let horizon =
+            |now: Timestamp| (now - INTEREST_LOOKBACK + INTEREST_LOOKBACK_MARGIN).as_millisecond();
         assert!(
             (horizon(before)..=horizon(after)).contains(&first),
             "{first}"
         );
         assert_eq!(
             read.held_since
-                .map(|held_since| held_since.timestamp_millis()),
+                .map(|held_since| held_since.as_millisecond()),
             Some(first),
             "held_since is where the read started"
         );
@@ -1460,13 +1468,13 @@ mod tests {
 
     #[test]
     fn interest_is_held_since_a_minute_inside_ninety_days_only_for_an_older_start() {
-        let now = Utc.with_ymd_and_hms(2026, 10, 25, 12, 0, 0).unwrap();
-        let held_since = now - TimeDelta::days(90) + TimeDelta::minutes(1);
-        let before = held_since - TimeDelta::milliseconds(1);
+        let now = "2026-10-25T12:00:00Z".parse::<Timestamp>().unwrap();
+        let held_since = now - SignedDuration::from_hours(2160) + SignedDuration::from_mins(1);
+        let before = held_since - SignedDuration::from_millis(1);
 
         assert_eq!(interest_held_since(before, now), Some(held_since));
         assert_eq!(
-            interest_held_since(now - TimeDelta::days(90), now),
+            interest_held_since(now - SignedDuration::from_hours(2160), now),
             Some(held_since),
             "a request for the last 90 days misses its first minute"
         );
@@ -1478,10 +1486,10 @@ mod tests {
     async fn interest_entirely_older_than_binance_serves_reads_nothing_and_says_so() {
         let server = MockServer::start().await;
         let client = margin_client_at(&server, false);
-        let end = Utc::now() - TimeDelta::days(100);
+        let end = Timestamp::now() - SignedDuration::from_hours(2400);
 
         let read = client
-            .fetch_margin_interest(end - TimeDelta::days(1), end)
+            .fetch_margin_interest(end - SignedDuration::from_hours(24), end)
             .await
             .unwrap();
 
@@ -1498,14 +1506,17 @@ mod tests {
     async fn an_empty_span_reads_nothing() {
         let server = MockServer::start().await;
         let client = margin_client_at(&server, false);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let interest = client
-            .fetch_margin_interest(now, now - TimeDelta::hours(1))
+            .fetch_margin_interest(now, now - SignedDuration::from_hours(1))
             .await
             .unwrap();
         let liquidations = client
-            .fetch_forced_liquidations(now + TimeDelta::hours(1), now + TimeDelta::hours(2))
+            .fetch_forced_liquidations(
+                now + SignedDuration::from_hours(1),
+                now + SignedDuration::from_hours(2),
+            )
             .await
             .unwrap();
 
@@ -1522,13 +1533,13 @@ mod tests {
         mount(&server, INTEREST_PATH, refused.clone()).await;
         mount(&server, LIQUIDATION_PATH, refused).await;
         let client = margin_client_at(&server, false);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let interest = client
-            .fetch_margin_interest(now - TimeDelta::days(1), now)
+            .fetch_margin_interest(now - SignedDuration::from_hours(24), now)
             .await;
         let liquidations = client
-            .fetch_forced_liquidations(now - TimeDelta::days(1), now)
+            .fetch_forced_liquidations(now - SignedDuration::from_hours(24), now)
             .await;
 
         assert!(
@@ -1551,7 +1562,7 @@ mod tests {
     async fn forced_liquidations_of_the_clients_account_are_read_oldest_first_once_each() {
         for is_isolated in [false, true] {
             let server = MockServer::start().await;
-            let now = Utc::now();
+            let now = Timestamp::now();
             let row = |order_id, side, filled, time| {
                 liquidation_row(order_id, side, filled, time, is_isolated)
             };
@@ -1561,20 +1572,20 @@ mod tests {
                 &server,
                 LIQUIDATION_PATH,
                 page(vec![
-                    row(2, "SELL", "0.5", now - TimeDelta::hours(1)),
-                    row(2, "SELL", "0.5", now - TimeDelta::hours(1)),
+                    row(2, "SELL", "0.5", now - SignedDuration::from_hours(1)),
+                    row(2, "SELL", "0.5", now - SignedDuration::from_hours(1)),
                     no_order_id,
                     // Marked isolated: not the cross account's, but the isolated pair's.
                     liquidation_row(8, "SELL", "0.5", now, true),
-                    row(1, "BUY", "0", now - TimeDelta::hours(2)),
-                    row(0, "BUY", "0.5", now - TimeDelta::days(3)),
+                    row(1, "BUY", "0", now - SignedDuration::from_hours(2)),
+                    row(0, "BUY", "0.5", now - SignedDuration::from_hours(72)),
                 ]),
             )
             .await;
             let client = margin_client_at(&server, is_isolated);
 
             let liquidations = client
-                .fetch_forced_liquidations(now - TimeDelta::days(1), now)
+                .fetch_forced_liquidations(now - SignedDuration::from_hours(24), now)
                 .await
                 .unwrap();
 
@@ -1599,9 +1610,10 @@ mod tests {
                     quantity: Some(dec!(0.5)),
                     filled_quantity: dec!(0.5),
                     avg_price: Some(dec!(60000)),
-                    time_exchange: Utc
-                        .timestamp_millis_opt((now - TimeDelta::hours(1)).timestamp_millis())
-                        .unwrap(),
+                    time_exchange: Timestamp::from_millisecond(
+                        (now - SignedDuration::from_hours(1)).as_millisecond()
+                    )
+                    .unwrap(),
                 }
             );
 
@@ -1620,8 +1632,8 @@ mod tests {
     #[tokio::test]
     async fn a_full_page_of_forced_liquidations_reads_the_next() {
         let server = MockServer::start().await;
-        let now = Utc::now();
-        let time = now - TimeDelta::hours(1);
+        let now = Timestamp::now();
+        let time = now - SignedDuration::from_hours(1);
         let full = (0..100)
             .map(|id| liquidation_row(id, "SELL", "0.5", time, false))
             .collect();
@@ -1636,7 +1648,7 @@ mod tests {
         let client = margin_client_at(&server, false);
 
         let liquidations = client
-            .fetch_forced_liquidations(now - TimeDelta::days(1), now)
+            .fetch_forced_liquidations(now - SignedDuration::from_hours(24), now)
             .await
             .unwrap();
 

@@ -14,9 +14,9 @@
 //! The difference between the two is the valuation's cost per tick. The id's suffix is
 //! `<instruments>i_<held>h`.
 
-use chrono::{DateTime, Utc};
 use criterion::{BenchmarkId, Criterion};
 use fnv::FnvHashMap;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -65,8 +65,8 @@ const SIZES: [(usize, usize); 9] = [
 
 const PRICE: Decimal = dec!(100);
 
-fn at(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs, 0).unwrap()
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs).unwrap()
 }
 
 fn usdt() -> AssetNameExchange {
@@ -136,7 +136,7 @@ fn venue(instruments: usize, held: usize, liquidation: bool) -> SimulatedVenue {
             balances,
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_spot_margin(spot_margin);
     let map: FnvHashMap<_, _> = (0..instruments).map(|i| (name(i), spot(i))).collect();

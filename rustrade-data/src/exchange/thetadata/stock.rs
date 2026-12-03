@@ -6,8 +6,8 @@ use super::{
     model::{Bar, EndOfDay, Interval, OhlcSnapshot, Quote, Row, SymbolQuote},
     option::Listing,
 };
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::Stream;
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 
@@ -19,7 +19,7 @@ use smol_str::SmolStr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct IndexPrice {
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub price: Decimal,
 }
 
@@ -28,7 +28,7 @@ pub struct IndexPrice {
 #[non_exhaustive]
 pub struct IndexPriceSnapshot {
     pub symbol: SmolStr,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     pub price: Decimal,
 }
 
@@ -47,7 +47,7 @@ impl ThetaDataClient {
         &self,
         listing: Listing,
         symbol: &str,
-    ) -> impl Stream<Item = Result<NaiveDate, ThetaDataError>> + Send + use<> {
+    ) -> impl Stream<Item = Result<Date, ThetaDataError>> + Send + use<> {
         self.rows(
             format!("stock/list/dates/{}", listing.as_str()),
             vec![("symbol", symbol.to_owned())],
@@ -59,8 +59,8 @@ impl ThetaDataClient {
     pub fn stock_ohlc_history(
         &self,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<Bar, ThetaDataError>> + Send + use<> {
@@ -72,8 +72,8 @@ impl ThetaDataClient {
     pub fn stock_quote_history(
         &self,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<Quote, ThetaDataError>> + Send + use<> {
@@ -92,8 +92,8 @@ impl ThetaDataClient {
     pub fn stock_end_of_day_history(
         &self,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
     ) -> impl Stream<Item = Result<EndOfDay, ThetaDataError>> + Send + use<> {
         self.end_of_day_history("stock/history/eod", symbol, start, end)
     }
@@ -140,7 +140,7 @@ impl ThetaDataClient {
     pub fn index_dates(
         &self,
         symbol: &str,
-    ) -> impl Stream<Item = Result<NaiveDate, ThetaDataError>> + Send + use<> {
+    ) -> impl Stream<Item = Result<Date, ThetaDataError>> + Send + use<> {
         self.rows(
             "index/list/dates".into(),
             vec![("symbol", symbol.to_owned())],
@@ -152,8 +152,8 @@ impl ThetaDataClient {
     pub fn index_price_history(
         &self,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<IndexPrice, ThetaDataError>> + Send + use<> {
@@ -178,8 +178,8 @@ impl ThetaDataClient {
     pub fn index_ohlc_history(
         &self,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<Bar, ThetaDataError>> + Send + use<> {
@@ -190,8 +190,8 @@ impl ThetaDataClient {
     pub fn index_end_of_day_history(
         &self,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
     ) -> impl Stream<Item = Result<EndOfDay, ThetaDataError>> + Send + use<> {
         self.end_of_day_history("index/history/eod", symbol, start, end)
     }
@@ -219,8 +219,8 @@ impl ThetaDataClient {
         &self,
         path: &'static str,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
         interval: Interval,
         window: Option<TimeWindow>,
     ) -> impl Stream<Item = Result<Bar, ThetaDataError>> + Send + use<> {
@@ -231,7 +231,7 @@ impl ThetaDataClient {
             if interval == Interval::Tick {
                 Err(ThetaDataError::invalid_input("OHLC bars need an interval, not ticks"))?;
             }
-            let length = interval.duration().unwrap_or(TimeDelta::zero());
+            let length = interval.duration().unwrap_or(SignedDuration::ZERO);
             let rows = client.ranged_rows(
                 path.into(),
                 params,
@@ -249,8 +249,8 @@ impl ThetaDataClient {
         &self,
         path: &'static str,
         symbol: &str,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
     ) -> impl Stream<Item = Result<EndOfDay, ThetaDataError>> + Send + use<> {
         self.ranged_rows(
             path.into(),

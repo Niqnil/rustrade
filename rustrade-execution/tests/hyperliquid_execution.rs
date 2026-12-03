@@ -32,6 +32,7 @@
 #![cfg(feature = "hyperliquid")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal_macros::dec;
 use rustrade_execution::{
     client::{
@@ -299,11 +300,11 @@ async fn test_fetch_trades() {
         .await
         .expect("Failed to connect");
 
-    let since = chrono::Utc::now() - chrono::Duration::days(7);
+    let since = Timestamp::now() - SignedDuration::from_hours(168);
     let instruments: Vec<InstrumentNameExchange> = vec![];
 
     let result = client
-        .fetch_trades(since, chrono::Utc::now(), &instruments)
+        .fetch_trades(since, Timestamp::now(), &instruments)
         .await;
 
     assert!(result.is_ok(), "fetch_trades failed: {:?}", result.err());
@@ -315,7 +316,7 @@ async fn test_fetch_trades() {
     for trade in trades.iter().take(10) {
         println!(
             "  {} {:?} {} {} @ {} (fee: {})",
-            trade.time_exchange.format("%Y-%m-%d %H:%M:%S"),
+            trade.time_exchange.strftime("%Y-%m-%d %H:%M:%S"),
             trade.side,
             trade.quantity,
             trade.instrument,
@@ -338,8 +339,8 @@ async fn test_fetch_trades_to_an_end_past_the_venues_clock() {
         .await
         .expect("Failed to connect");
 
-    let now = chrono::Utc::now();
-    let since = now - chrono::Duration::days(7);
+    let now = Timestamp::now();
+    let since = now - SignedDuration::from_hours(168);
     let instruments: Vec<InstrumentNameExchange> = vec![];
 
     let to_now = client
@@ -347,7 +348,7 @@ async fn test_fetch_trades_to_an_end_past_the_venues_clock() {
         .await
         .expect("a read ending now");
     let ahead = client
-        .fetch_trades(since, now + chrono::Duration::hours(1), &instruments)
+        .fetch_trades(since, now + SignedDuration::from_hours(1), &instruments)
         .await
         .expect("a read ending an hour ahead");
 
@@ -683,8 +684,7 @@ async fn test_stop_order_requires_uuid_cid() {
     let strategy = StrategyId::new("test-strategy");
 
     // Use a non-UUID cid - should be rejected
-    let non_uuid_cid =
-        ClientOrderId::new(format!("test-{}", chrono::Utc::now().timestamp_millis()));
+    let non_uuid_cid = ClientOrderId::new(format!("test-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::HyperliquidPerp,

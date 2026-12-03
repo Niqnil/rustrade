@@ -30,9 +30,9 @@
 //! [`CorporateAction`](rustrade_instrument::corporate_action::CorporateAction) descriptor via its
 //! own adapter.
 
-use chrono::NaiveDate;
 use derive_more::Constructor;
 use futures::Stream;
+use jiff::civil::Date;
 use smol_str::SmolStr;
 
 #[doc(inline)]
@@ -59,9 +59,9 @@ pub struct CorporateActionFilter {
     /// Provider ticker symbols to fetch; empty means no symbol restriction.
     pub symbols: Vec<SmolStr>,
     /// Inclusive lower bound on the action's effective date, if any.
-    pub start: Option<NaiveDate>,
+    pub start: Option<Date>,
     /// Inclusive upper bound on the action's effective date, if any.
-    pub end: Option<NaiveDate>,
+    pub end: Option<Date>,
 }
 
 /// A source of **stock-split** corporate actions, fetched by symbol + effective-date range.

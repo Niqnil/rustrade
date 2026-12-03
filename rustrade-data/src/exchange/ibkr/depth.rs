@@ -8,8 +8,8 @@ use crate::{
     books::{Asks, Bids, Level, OrderBook, OrderBookSide, OrderBookTimes},
     subscription::book::OrderBookEvent,
 };
-use chrono::{DateTime, Utc};
 use ibapi::market_data::realtime::{MarketDepth, MarketDepths};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 
 use super::decimal_from_f64;
@@ -51,7 +51,7 @@ impl DepthAggregator {
     pub fn update(
         &mut self,
         depth: &MarketDepths,
-        time_received: DateTime<Utc>,
+        time_received: Timestamp,
     ) -> Option<OrderBookEvent> {
         match depth {
             MarketDepths::MarketDepth(d) => self.process_depth(d, time_received),
@@ -68,7 +68,7 @@ impl DepthAggregator {
     fn process_depth(
         &mut self,
         depth: &MarketDepth,
-        time_received: DateTime<Utc>,
+        time_received: Timestamp,
     ) -> Option<OrderBookEvent> {
         // Skip levels with invalid price (e.g., NaN, Inf, DBL_MAX sentinel)
         // Note: depth.position (IB's position-based addressing) is ignored;
@@ -123,7 +123,7 @@ impl DepthAggregator {
             .upsert_single(level, |existing| existing.price.cmp(&level.price));
     }
 
-    fn to_order_book(&self, time_received: DateTime<Utc>) -> OrderBook {
+    fn to_order_book(&self, time_received: Timestamp) -> OrderBook {
         OrderBook::from_sides(
             self.sequence,
             // IB market-depth carries no venue timestamp: engine/exchange times are
@@ -155,7 +155,7 @@ impl DepthAggregator {
     /// immediately, rather than waiting for the next depth row, is what closes the
     /// window in which a downstream consumer still holds levels the venue has
     /// already thrown away.
-    pub fn on_venue_reset(&mut self, time_received: DateTime<Utc>) -> OrderBookEvent {
+    pub fn on_venue_reset(&mut self, time_received: Timestamp) -> OrderBookEvent {
         self.bids = OrderBookSide::default();
         self.asks = OrderBookSide::default();
         self.sequence += 1;
@@ -193,8 +193,8 @@ mod tests {
     }
 
     /// Fixed local-ingestion time for deterministic assertions.
-    fn tr() -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(1_700_000_000_000).unwrap()
+    fn tr() -> Timestamp {
+        Timestamp::from_millisecond(1_700_000_000_000).unwrap()
     }
 
     #[test]

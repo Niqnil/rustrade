@@ -16,7 +16,6 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{TimeZone, Utc};
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::error::LseError;
 use rustrade_data::exchange::lse::export::{
@@ -47,8 +46,8 @@ fn request() -> LseExportRequest {
         "TEST",
         LseExportData::Candles(CandleInterval::Min1),
         LseWindow::Times {
-            from: Utc.with_ymd_and_hms(2026, 11, 25, 15, 0, 0).unwrap(),
-            to: Utc.with_ymd_and_hms(2026, 11, 25, 16, 0, 0).unwrap(),
+            from: "2026-11-25T15:00:00Z".parse::<jiff::Timestamp>().unwrap(),
+            to: "2026-11-25T16:00:00Z".parse::<jiff::Timestamp>().unwrap(),
         },
     )
 }

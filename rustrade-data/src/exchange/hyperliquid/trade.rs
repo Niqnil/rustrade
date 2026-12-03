@@ -6,7 +6,7 @@ use crate::{
     exchange::ExchangeSub,
     subscription::trade::PublicTrade,
 };
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
@@ -114,7 +114,7 @@ where
     fn from(
         (exchange_id, instrument, trade_msg): (ExchangeId, InstrumentKey, HyperliquidTrade),
     ) -> Self {
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
         let events = trade_msg
             .trades
             .into_iter()
@@ -132,10 +132,8 @@ where
                     }
                 };
 
-                let time_exchange = Utc
-                    .timestamp_millis_opt(trade.time as i64)
-                    .single()
-                    .ok_or_else(|| {
+                let time_exchange =
+                    Timestamp::from_millisecond(trade.time as i64).map_err(|_| {
                         DataError::Socket(format!(
                             "Hyperliquid trade timestamp {} out of range",
                             trade.time

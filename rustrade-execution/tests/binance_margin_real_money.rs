@@ -80,8 +80,8 @@ use binance_sdk::{
         },
     },
 };
-use chrono::{DurationRound, TimeDelta, Utc};
 use futures::{FutureExt, SinkExt, StreamExt};
+use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -632,7 +632,7 @@ async fn submit(
 ) -> (ClientOrderId, MarginPlacement) {
     let cid = ClientOrderId::new(format!(
         "rt-live-{tag}-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     let placement = client
         .open_margin_order(OrderEvent {
@@ -854,7 +854,14 @@ async fn on_borrow_principal(
     };
     // Binance stamps the charge at the start of the hour the loan is made in, on its clock: a
     // minute's margin covers the two clocks differing.
-    let since = Utc::now().duration_trunc(TimeDelta::hours(1)).unwrap() - TimeDelta::minutes(1);
+    let since = Timestamp::now()
+        .round(
+            TimestampRound::new()
+                .smallest(Unit::Hour)
+                .mode(RoundMode::Trunc),
+        )
+        .unwrap()
+        - SignedDuration::from_mins(1);
     let (cid, id, borrowed) = place(
         client,
         &instrument,
@@ -883,7 +890,7 @@ async fn on_borrow_principal(
     let deadline = tokio::time::Instant::now() + ON_BORROW_WAIT;
     let charges = loop {
         let read = client
-            .fetch_margin_interest(since, Utc::now())
+            .fetch_margin_interest(since, Timestamp::now())
             .await
             .expect("the interest history reads");
         let charges: Vec<_> = read

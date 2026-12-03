@@ -5,8 +5,8 @@ use super::{
     error::ThetaDataError,
     model::Row,
 };
-use chrono::{NaiveDate, NaiveTime};
 use futures::{Stream, StreamExt};
+use jiff::civil::{Date, Time};
 use rust_decimal::Decimal;
 
 /// An interest-rate series ThetaData serves.
@@ -53,7 +53,7 @@ impl InterestRateSeries {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct InterestRate {
-    pub date: NaiveDate,
+    pub date: Date,
     /// The rate in percent, as published: `3.91` is 3.91%.
     pub rate_percent: Decimal,
 }
@@ -88,15 +88,15 @@ pub enum MarketDayKind {
 #[non_exhaustive]
 pub struct MarketDay {
     pub kind: MarketDayKind,
-    pub open: Option<NaiveTime>,
-    pub close: Option<NaiveTime>,
+    pub open: Option<Time>,
+    pub close: Option<Time>,
 }
 
 /// A day the market is closed or closes early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct MarketHoliday {
-    pub date: NaiveDate,
+    pub date: Date,
     pub day: MarketDay,
 }
 
@@ -121,8 +121,8 @@ impl ThetaDataClient {
     pub fn interest_rate_history(
         &self,
         series: InterestRateSeries,
-        start: NaiveDate,
-        end: NaiveDate,
+        start: Date,
+        end: Date,
     ) -> impl Stream<Item = Result<InterestRate, ThetaDataError>> + Send + use<> {
         self.ranged_rows(
             "interest_rate/history/eod".into(),
@@ -146,7 +146,7 @@ impl ThetaDataClient {
 
     /// The market schedule on `date`, from 2012 through the end of next year (value plan), or
     /// `None` for a date ThetaData has no schedule for.
-    pub async fn market_day(&self, date: NaiveDate) -> Result<Option<MarketDay>, ThetaDataError> {
+    pub async fn market_day(&self, date: Date) -> Result<Option<MarketDay>, ThetaDataError> {
         self.single_row(
             "calendar/on_date",
             vec![("date", super::time::format_date(date))],
@@ -202,8 +202,8 @@ mod tests {
             day,
             MarketDay {
                 kind: MarketDayKind::EarlyClose,
-                open: NaiveTime::from_hms_opt(9, 30, 0),
-                close: NaiveTime::from_hms_opt(13, 0, 0),
+                open: Some(jiff::civil::time(9, 30, 0, 0)),
+                close: Some(jiff::civil::time(13, 0, 0, 0)),
             }
         );
         let day = decode_market_day(
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn a_rate_converts_from_percent() {
         let rate = InterestRate {
-            date: NaiveDate::from_ymd_opt(2025, 11, 5).unwrap(),
+            date: jiff::civil::date(2025, 11, 5),
             rate_percent: dec!(3.91),
         };
         assert_eq!(rate.rate(), dec!(0.0391));

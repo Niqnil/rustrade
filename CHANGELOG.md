@@ -7,6 +7,360 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-03
+
+### Added
+
+- **`SplitHistory`: convert prices and volumes between as-traded and split-adjusted**
+  (`rustrade-instrument`, `corporate_action`). Built once from one instrument's splits
+  (`from_actions`, each effective at midnight UTC on its date, or `new` with explicit instants), it
+  gives the factor a bar at `at` was restated by when its history was adjusted as of `as_of`: the
+  product of the ratios of the splits with `at < effective <= as_of`. `unadjust_price` and
+  `unadjust_volume` recover as-traded values from a split-adjusted history, and `adjust_price` and
+  `adjust_volume` go the other way. Results are unrounded `Decimal`s, so round prices to the tick
+  yourself. Building refuses a split without an effective date, two splits on one date, and actions
+  for more than one instrument (`SplitHistoryError`).
+
+- **`VERSION`: each crate's version as a constant** (`rustrade`, `rustrade-data`,
+  `rustrade-execution`, `rustrade-instrument`, `rustrade-integration`, `rustrade-pricing`). Store
+  it beside results a crate computed, such as a saved volatility surface, to tell when the library
+  that produced them changed. Your own crate cannot read a dependency's version, so this saves
+  copying it by hand. It changes on every release, and a build from a git checkout between
+  releases reports the last release's version.
+
+- **`exchange::us_treasury`: Treasury's daily par yield curve** (`rustrade-data`, new feature
+  `us-treasury`). `UsTreasuryClient::par_yield_curve(dates)` returns a `ParYieldCurve` for every
+  business day Treasury published in the range, from 1990, oldest first: each tenor's yield in
+  percent as published (bond-equivalent, constant maturity Treasury rates), with a tenor Treasury
+  gave no yield for that day absent, never zero. The client reads Treasury's list of published
+  files and fetches only the archive files the range needs, so callers never name a file. A
+  `Tenor` is a length parsed from each column's header ("1 Mo", "1.5 Month", "30 Yr"), so a
+  maturity Treasury adds later reads without a code change, and two labels for one length are one
+  tenor; a column that is not a maturity refuses the file (`UsTreasuryError::HeaderChanged`).
+  Each curve carries `known_at`, the end of its date in New York or its fetch time if earlier.
+  No account or key; the rates are a work of the US federal government. The client sends a
+  `rustrade-data/<version>` User-Agent (Treasury answers a request without one with a 404 page),
+  spaces requests one a second by default, does not follow redirects, and does not retry.
+- **`exchange::cboe`: VIX-family index history and VX futures from Cboe** (`rustrade-data`, new
+  feature `cboe`). **⚠️ Cboe's website terms allow its data for personal non-commercial use only:
+  copying or storing it for others, redistributing it, or building a product, service or index
+  from it needs Cboe's written consent** (<https://www.cboe.com/terms/>; see the module docs).
+  `CboeClient::index_history(&CboeIndex::VIX)` returns an index's whole daily history as
+  `IndexDay`s, for the VIX term structure (constants `VIX`, `VIX9D`, `VIX3M`, `VIX6M`, `VIX1Y`) or
+  any index Cboe publishes one for, including close-only histories such as `VVIX`.
+  `vx_expirations()` returns every VX contract, expired and listed, monthly and weekly, with its
+  expiry read from Cboe's final settlement prices and its list of listed contracts, never derived
+  from a rule (which gets holiday-moved expiries wrong). `vx_daily(expiry)` returns one contract's
+  daily rows as `VxDay`s, from 2013. Cboe writes "no value" as zero in its futures files (a day
+  with no trade; every 2013 settlement), so those prices are `None`, never zero. Rows are returned
+  as given, without consistency checks. Each row carries `known_at`: the end of its date in New
+  York for an index, the end of the next day for a VX row (Cboe revises open interest the next
+  day), capped at its fetch time. A missing file (Cboe's file servers answer 403 with an XML
+  `AccessDenied` body) is `CboeError::NotFound`, apart from a refusal by Cboe's website
+  (`CboeError::Blocked`). The client paces requests one a second by default, does not follow
+  redirects, and does not retry.
+
+- **`RequestAllowance`: a request allowance shared across clients and programs, and
+  `AlphaVantageClient::with_allowance`** (`rustrade-data`; the client behind the `alpha-vantage`
+  feature). `exchange::allowance::RequestAllowance::open(path, limit, window)` allows at most
+  `limit` requests in any rolling `window`, counted in a file at a path the caller names. Every
+  allowance that opens the file shares the count, in one program or several on the same machine,
+  and across restarts. `try_acquire` records a request just before it is sent, and the request
+  counts whatever its answer. When there is no room it refuses with `AllowanceError::Exhausted`,
+  which says when the next request is allowed. `remaining` and `next_free` read the count. Given
+  one, `AlphaVantageClient` counts every request it sends (for a free key, 25 in 24 hours) and fails
+  a request without sending it with the new `AlphaVantageError::Allowance`. A client without an
+  allowance is unchanged. The file is guarded by an advisory lock on `<path>.lock`, with the file
+  replaced whole on each change. A damaged file, or one opened with a window other than the one it
+  records, is an error, never read past. Same machine and local file systems only, in a directory
+  only the programs sharing the file can write. The count only approximates the provider's, which
+  may reset on its own schedule, and requests made with the key outside the file are not seen.
+
+- **`PositionSeed::with_orders_enter`: name the orders behind a seeded position** (`rustrade`).
+  A seeded position named no order, so a charge on a loan its opening order took (`CashFlow::loan`,
+  such as a Binance `ON_BORROW` charge linked after `BinanceMargin::recall_loans`) was
+  `CarryUpdate::LoanOfOtherOrder` and never reached its carry. The orders given here become the
+  position's `orders_enter`, each once, so such a charge is applied whenever it is stamped, as
+  for a position built from those orders' fills. Because it is applied even when stamped before
+  the seed's `time_enter`, carry seeded with `with_carry` or `with_carry_base` must leave those
+  charges out. The new `orders_enter` field is `#[serde(default)]`, so a seed saved before it in
+  a self-describing format such as JSON still loads, and `from_venue_position` leaves it empty.
+
+- **Timestamp decoding benchmark** (`rustrade-data`, benches only). The new `decode` benchmark
+  times reading each timestamp wire format the integrations accept, alone and inside a whole
+  trade frame: RFC 3339 with 0, 3, 6 and 9 fractional digits, integer epoch milliseconds, and
+  epoch milliseconds sent as strings, integer or decimal. It also times the public reader of
+  decimal epoch seconds sent as a string, which no built-in integration uses today, and writing
+  one timestamp as RFC 3339. The frames are synthetic, in the documented shapes of Binance, OKX,
+  Gate.io and Kraken trade messages.
+
+- **`settle_cancel`: settle a cancel whose outcome is unknown by looking the order up**
+  (`rustrade-execution`, `client::unknown_outcome`). For a caller that sends cancels itself,
+  outside an `ExecutionManager`. It takes the cancel's answer and returns a `CancelSettlement`:
+  `Cancelled`, `EndProven` (the answer says how the order ended), or `Refused` for an answer that
+  settles the cancel by itself; for one that leaves unknown whether the order still works (a lost
+  answer, or the new `ApiError::OrderNotLive`), the order is looked up by its client order id
+  under an `UnknownOutcomeLookup`, giving `Ended` (with its fills), `StillLive` (the cancel not
+  made) or `Unresolved`. An order the lookups cannot settle is never taken as cancelled.
+  `look_up_cancel` is the lookup alone, returning a `CancelLookup`, and `look_up_order` the loop
+  both are built on, public for settling other requests (its `LookupStep` and `LookupEnd` are
+  `#[non_exhaustive]`). New `OrderError::is_cancel_outcome_unknown` and
+  `OrderError::proves_order_ended` classify a cancel's answer.
+- **`ApiError::OrderNotLive` and `OrderError::CancelRefused(CancelRefusal::NotApplied)`**
+  (`rustrade-execution`; **breaking** for exhaustive matches, both enums are `#[non_exhaustive]`).
+  `OrderNotLive` is a cancel answered "the order is not live" without saying whether it was
+  cancelled, filled or expired, or never placed. `CancelRefused(NotApplied)` is a cancel a lookup
+  concluded was not made: the venue went on listing the order live.
+
+### Changed
+
+- **The session calendar knows when sessions open, and how much trading time lies in a range**
+  (`rustrade-instrument`, `rustrade-execution`, `rustrade`; **breaking**). `SessionCalendar` now
+  answers from one required method, `session_on(date)`, which gives that trade date's `Session`:
+  its date, open and close instants, and whether it closes early. A session is half-open, `[open,
+  close)`. Built on it, and overridable: `session_at(instant)` (`None` between sessions),
+  `next_session_after` and `next_open_after` (strictly after), `next_close_after`,
+  `sessions_between(start, end)`, `trading_time_between(start, end) -> SignedDuration` (the time
+  inside sessions, negated for a range given backwards), and the existing `session_close_on` and
+  `closes_early_on`. `max_closure_days` bounds the scans after an instant (400 dates by default).
+  `DailyClose` is renamed `DailySession` and takes an open time:
+  `DailySession::new(open, close, zone)` returns a `Result` (`DailySessionError`, formerly
+  `DailyCloseError`, which gains `ZeroLengthSession` and `EarlyCloseNotAfterOpen`). An open later
+  than the close opens the session the evening before its trade date, as a futures session
+  does; the session belongs to the date it closes on, so a holiday removes it whole. Serialised,
+  `open` is required, so a `{close, zone}` config written before this change fails to load rather
+  than gaining an open it did not state. `CalendarError::OutOfRange` is keyed by date
+  (`out_of_range(date)`), and gains `NoSessionWithin`, `InvertedRange`, `InvalidSession` (a clock
+  change put a session's open at or after its close) and `Inconsistent` (a calendar answered a
+  session for another date, or two sessions overlap), with an `invalid_session(date, source)`
+  constructor. A calendar implementing the old three methods now implements `session_on` and
+  `zone`. A calendar that knows only a range of dates answers `OutOfRange` past it. The scans
+  also read the day before an answer's earliest date, in case a clock change moved that day's
+  session past midnight, and an `OutOfRange` there counts as no session, so the first known date
+  answers. They read the day after only when it could hold the answer, since a session can open
+  the evening before its date, and an `OutOfRange` there is answered: on the last known date, an
+  instant before its close answers and one at or after it does not. The simulated venue still
+  reads only the close: a `SessionCalendarConfig::Daily` needs an open, which a day order does
+  not use yet.
+
+- **`Dividend::known_at` documents a fund's schedule declaration** (`rustrade-data`). Some funds
+  publish a year's distribution schedule at once, and a provider may give that date as every
+  distribution's declaration date: Alpha Vantage does for SPY and IWM. `known_at` then dates the
+  dividend's ex-date, not its amount, which was public only shortly before the ex-date, so using
+  the amount from `known_at` is look-ahead. The `dividends` module and field docs, `DividendStore`,
+  the Alpha Vantage module docs, `AlphaVantageClient::dividends` and the dividends example now say
+  so; the caller applies its own rule for when the amount is known. No behaviour change.
+
+- **A simulated venue's latency is two configured legs** (`rustrade-execution`, `rustrade`;
+  **breaking**). `MockExecutionConfig::latency_ms`, one round trip in milliseconds that each driver
+  halved, is replaced by `latency: VenueLatency`, with a `to_venue` and a `from_venue` leg as
+  `std::time::Duration`s. Live venues are often slower one way than the other, and the way in is
+  the leg that decides prices and cancel races, so the two are now set separately.
+  - Build one with `VenueLatency::new(to_venue, from_venue)`, or with
+    `VenueLatency::round_trip(total)` from a round trip measured on one clock. That splits at the
+    nanosecond, with any odd nanosecond on `from_venue`, so the legs always add up to `total`. The
+    old halving rounded each leg down to a whole millisecond, so an odd `latency_ms` lost a
+    millisecond and a `latency_ms` of 1 was a zero round trip. `VenueLatency::ZERO` sets none.
+  - `MockExecutionConfig::new(mocked_exchange, initial_state, latency)` takes a `VenueLatency`, and
+    `MockExchange::new_market_driven` takes one in place of `latency_ms`.
+  - In a stored config, write `"latency": {"to_venue": "PT0.05S", "from_venue": "PT0.05S"}`.
+    Durations are written in ISO 8601, and reading also accepts the friendly form (`"50ms"`). A
+    negative leg is refused, and a config stored with `latency_ms` no longer loads. To reproduce an
+    old backtest's results, set each leg to half its `latency_ms`, rounded down to a whole
+    millisecond.
+  - A leg longer than the simulated clock's whole range (`jiff::Timestamp::MIN` to `MAX`) is an
+    error from `SimExecutionBuilder::add_venue`. A `MockExchange` drives legs of up to a day
+    (`MockExchange::MAX_LATENCY_LEG`, well inside tokio's timers): `ExecutionBuilder::add_mock` and
+    `add_paper` return an error for a longer one, and the driver's constructors panic. Its
+    `latency_ms` field is replaced by a `latency()` getter, so a leg cannot be changed past that
+    check once the driver is built.
+  - Unchanged: each leg is a fixed delay, every request pays the same `to_venue`, and market data
+    has no leg of its own. `VenueLatency`'s rustdoc says what that leaves out.
+
+- **All crates move from `chrono` and `chrono-tz` to `jiff`** (every crate; **breaking**). Instants
+  are `jiff::Timestamp`, intervals and windows `jiff::SignedDuration`, calendar fields
+  `jiff::civil::{Date, Time}`, and zones `jiff::tz::TimeZone`. No workspace crate depends on
+  `chrono` or `chrono-tz` any more; a caller that used `chrono` through our types depends on `jiff`
+  instead. Our manifests require jiff 1.0.3 or later, because 1.0.2 refused epoch milliseconds and
+  microseconds in the last second of its range, so `epoch_millis` could not read the millisecond
+  holding `Timestamp::MAX`. Migration:
+
+  | chrono | jiff |
+  |---|---|
+  | `DateTime<Utc>` | `Timestamp` |
+  | `TimeDelta` | `SignedDuration` |
+  | `NaiveDate`, `NaiveTime` | `civil::Date`, `civil::Time` |
+  | `chrono_tz::Tz` | `TimeZone` (a value, not `Copy`) |
+  | `DateTime::MIN_UTC`, `MAX_UTC` | `Timestamp::MIN`, `Timestamp::MAX` |
+  | `Utc::now()` | `Timestamp::now()` |
+  | `to_rfc3339()` | `to_string()` |
+
+  - **Range.** jiff's years run from -9999 to 9999, where chrono's ran to ±262,143. A conversion
+    that could leave the range now returns `None` or an error instead of a value:
+    `split_effective_instant` returns an `Option`, `OptionChainError::ExpirationOutOfRange` is new,
+    ThetaData's and Massive's `to_market_data_contract` return an `Option`, and the Databento
+    request builder is infallible (an instant always fits, so the old year-9999 refusal is gone).
+    A saved snapshot holding chrono's minimum instant (`-262143-01-01T00:00:00Z`) no longer loads:
+    jiff reads years from -9999 only, and our "never stated" sentinel is `Timestamp::MIN`.
+  - **Serialised and printed times.** An instant is written as RFC 3339 with the shortest
+    fraction (`.1Z`, not `.100Z`; `Z`, not `+00:00`), and strings written before still read.
+    `Display` and `Debug` of an instant are RFC 3339 and of a duration ISO 8601 (`PT2H`), which
+    changes log lines and error messages. `Timestamp` writes epoch milliseconds truncating toward
+    zero where chrono floored; the two differ only before 1970. Instrument expiries
+    (`epoch_millis`), Alpaca's request bounds, candle bucketing and Hyperliquid's fill spans keep
+    flooring.
+  - **Time zones come from the bundled database.** Zone names resolve through `jiff`'s compiled-in
+    tz database (`rustrade_instrument::zone`: `get`, `new_york`, `name`, `serde_name`,
+    `TZDB_VERSION`; `new_york` returns a `&'static TimeZone`), never the host's, so a backtest
+    gives the same result on every machine.
+    Record `zone::TZDB_VERSION` with your results; `cargo update -p jiff-tzdb` takes a newer one.
+    To use other rules, pass your own `TimeZone`. `DailySession` compares, hashes and orders by its
+    zone's IANA name.
+  - **Breaking signatures.** `DailyAccrual`, `BorrowFeeModel` and `FinancingModel` take a
+    `TimeZone` value instead of a generic zone; `DividendStore::new` and `EarningsStore::new` take
+    a `TimeZone`, and `zone()` returns `&TimeZone`, as does `SessionCalendar::zone`;
+    `IbkrClient::session_zone` returns `Option<&TimeZone>`; `PeriodicMarginInterest::new` and
+    `FundingModel::new` take a `SignedDuration`; `SettlementCalendar::is_business_day` and
+    `HolidayCalendar::new` take `civil::Date`, `ExpiryAnchor::AtLocalTime` a `civil::Time`;
+    `year_fraction` takes `Timestamp`; the IBKR historical request bounds are `Option<Timestamp>`;
+    `aggregate_candles`' base interval and the interval fields of its errors are `SignedDuration`; a
+    borrow price window above `i64::MAX` milliseconds is refused; Hyperliquid's
+    `HistoricalRequest::hourly` and `daily` panic when `days` reaches past `Timestamp::MIN`
+    (documented).
+  - **Renamed.** The `*_as_datetime_utc` deserialisers in `rustrade-integration` are
+    `*_as_timestamp`, `datetime_utc_from_epoch_duration` is `timestamp_from_epoch_duration`, and
+    Hyperliquid's `millis_to_datetime` (`rustrade-execution`) is `millis_to_timestamp`.
+  - **A local time inside a daylight-saving gap or fold** follows jiff's `compatible` rule, which
+    is the rule the earlier gap entry in this section describes.
+  - **Engine clock.** The seqlock clock keeps its protocol; its raw instant stores seconds rounded
+    down and nanoseconds in `0..1e9`, so a pre-1970 instant orders correctly.
+  - **Behaviour that stays.** LSE `from` and `to` bounds keep their 0/3/6/9-digit spelling.
+
+- **ThetaData open interest history is fetched in longer spans** (`rustrade-data`, `thetadata`
+  feature). `option_open_interest_history` now sends up to 31 days per request for a whole chain
+  (`Expiration::All`), so a calendar month's range is one request, and up to 365 days for a single
+  expiration, ThetaData's limit for it. Both were 28 days. A whole chain fetched over several days
+  in one request was checked to return the same rows as one request per day.
+- **ThetaData option end-of-day history covers up to 365 days per request** (`rustrade-data`,
+  `thetadata` feature). `option_end_of_day_history` sent up to 28 days per request; it now sends up
+  to 365, for one expiration and for a whole chain alike, so a long range takes fewer requests. The
+  Terminal was observed to accept up to 365 days between the start and end dates and to refuse
+  more.
+
+- **A local time inside a daylight-saving gap now moves forward by the gap's length**
+  (`rustrade-instrument`, `rustrade-execution`; **behaviour change**). `calendar::instant_at_local`,
+  which places `DailySession` opens and closes, `DailyAccrual` cutoffs and
+  `ExpiryAnchor::AtLocalTime` expiries, reads a local time that never happens with the UTC offset in
+  force before the gap, the rule calendars commonly use for a single time. 02:30 on a day New York
+  goes from 02:00 EST to 03:00 EDT is now 03:30 EDT, where it was 03:00 EDT, the first local time
+  after the gap. A time at the very start of a gap (a skipped midnight) and every time outside a gap
+  are placed as before, and a time that happens twice is still taken the first time. A 16:00 New
+  York close never falls in a gap; only a configured time inside one moves. On a day a zone skips
+  whole (Samoa, 2011-12-30), that day's time lands on the next day's, and each caller passes that
+  instant once.
+- **A cancel whose outcome is unknown keeps the order in flight and is settled by a lookup**
+  (`rustrade`; **behaviour change**). The engine used to put an order back to `Open` on any failed
+  cancel. Now a cancel whose answer was lost, or timed out, or said only that the order is not live
+  keeps the order `CancelInFlight`. The `ExecutionManager` looks the order up by its client order id
+  under its `UnknownOutcomeLookup`, as it does for opens and amends, and answers the cancel again:
+  the order's end, fills included, retires it; the venue still listing it live past the grace
+  period refuses the cancel (`CancelRefused(NotApplied)`) and puts it back to `Open`; lookups that
+  run out leave it in flight for the in-flight deadline to flag (`InFlightOverdue`). A caller that
+  re-cancelled on seeing `Open` should watch `InFlightOverdue` instead: a second cancel of an order
+  in flight is ignored, and an order left in flight stays `CancelInFlight` until the account stream
+  reports how it ended (a live listing only refreshes it). With lookups off
+  (`UnknownOutcomeLookup::with_attempts(0)`) every such cancel stays in flight that way. A cancel
+  answered with how the order ended (`OrderAlreadyCancelled`, `OrderAlreadyFullyFilled`,
+  `OrderAlreadyExpired`) now retires the order instead of restoring it; its fills still arrive as
+  trades and are booked to its position. A definite refusal still restores `Open`. A
+  `CancelThenOpen` group waits for the settlement of a cancel left unknown before deciding its
+  opens, and a cancel the lookup finds cancelled counts as made. A native cancel-replace looks its
+  cancel up too, while its open is answered by the venue's own answer, since the venue placed or
+  dropped it with the cancel. `InFlightDeadlines::deadline_for` now counts the lookups twice, as it
+  counts `request_timeout`, to cover a group's open waiting on its cancel's lookups; for every
+  other request the deadline is that much looser than it needs to be. The simulated venue always
+  says how an order ended, so backtests never start such a lookup.
+- **Binance `-2011` and `-2013`, and Hyperliquid's "Order was never placed, already canceled, or
+  filled.", map to `ApiError::OrderNotLive`** (`rustrade-execution`, `binance` and `hyperliquid`
+  features; **breaking**). Binance mapped them to `OrderAlreadyCancelled`, though the order may have
+  filled; Hyperliquid's was a plain `OrderRejected`. Code matching `-2011` as
+  `OrderAlreadyCancelled` should match `OrderNotLive` and look the order up (`settle_cancel`).
+- **`UnknownOutcomeLookup` moves to `rustrade-execution`** (`client::unknown_outcome`), so a caller
+  holding only a client can use it. It is re-exported at `rustrade::execution::unknown_outcome`, so
+  existing imports still work.
+- **`binance-sdk` 78.1.0 → 78.3.0** (`rustrade-execution`, `binance` feature, #1100). The SDK adds a
+  stock options module and a portfolio-margin endpoint, behind features the clients don't enable.
+  Its spot, margin and common modules are unchanged, so the requests the clients send are too.
+- **`databento` 0.64.0 → 0.65.0** (`rustrade-data`, `databento` feature, #1102). It moves to DBN
+  0.74.0, which fixes reading a record shorter than its type requires: the decoder returns an
+  error where it could read past the record's end or panic. No change to this crate's API.
+- **`timestamp_from_epoch_duration` (formerly `datetime_utc_from_epoch_duration`) returns an
+  `Option`** (`rustrade-integration`; **breaking**). It panicked when the instant was past the
+  latest one it could hold; it now returns `None`. Callers that pass a known-good duration can
+  `unwrap` it; callers reading venue input should map `None` to an error.
+- **`de_str_f64_epoch_s_as_datetime_utc` is renamed `de_str_decimal_epoch_s_as_timestamp`**
+  (`rustrade-integration`; **breaking**). It no longer parses through an `f64`: it reads a strict
+  decimal string exactly (see Fixed), and the name now says so.
+
+### Fixed
+
+- **The next session close is found when a clock change moved it onto the next date**
+  (`rustrade-instrument`). `next_close_after` searched from its instant's own local date, so in a
+  zone that skipped a day it could pass over a close that the skip had pushed onto that date:
+  in `Pacific/Apia`, at any time on Saturday 2011-12-31 before 16:00 it answered Monday's close,
+  not the skipped Friday's at 16:00 that Saturday. The search now starts a day earlier.
+
+- **An American option's finite-difference price no longer jumps where the dividend yield
+  crosses zero** (`rustrade-pricing`). `FiniteDifferenceModel` solved each step's early-exercise
+  problem exactly only when the yield was non-negative, and floored the values after the step
+  otherwise, which converges more slowly. A put's price therefore differed between a yield of
+  `-1e-12` and `0` (by about 1.5e-4 on a 30-day at-the-money put with the default grid), and a
+  solver for an implied yield, such as a borrow fee, found no root in that gap. Every step is now
+  solved exactly: by the in-solve floor where the early-exercise region is one interval, and,
+  where it can split in two (a put with `q < r < 0`, a call with `r < q < 0`), by policy iteration
+  from that result. All cases give the same discrete solution, so price, delta and rho have no
+  seam where the case changes, including across a zero rate. Prices at a negative yield change
+  slightly, to the more accurate value. Policy iteration solves the discrete problem exactly
+  whenever the step's matrix is an M-matrix, which holds at the volatility the grid is built for
+  for any time step `dt` with `dt·|r| < 2`, far coarser than the default grid. The model's rustdoc
+  now states how a long time step against a large negative rate limits accuracy in every case.
+- **A Databento candle range ending after 2262 or starting before 1677 no longer panics**
+  (`rustrade-data`, `databento` feature). `DatabentoHistorical::fetch_candles` and
+  `fetch_candles_stream` handed `DatabentoOhlcvParams::time_range` to the Databento client's own
+  conversion, which panics outside the nanosecond range of an `i64`. The range is now converted
+  here, to the nanosecond, and is sent to Databento whatever its years (a range ending at the
+  latest instant panicked before). The Databento client's `chrono` feature is no longer enabled:
+  a project that uses its `DateTimeRange` conversions from `chrono` types directly must enable it
+  itself.
+- **`SimFeedbackLoop` names the cause it can actually have** (`rustrade`). Its message said
+  simulated time was not advancing and advised a non-zero `latency_ms`. But the run is abandoned
+  whenever `limit` account events fall between two source events, so it also fires at a non-zero
+  latency: when a strategy answers each fill with several orders, or trades on its own fills through
+  a long gap in the data. Raising the latency does not help there. The message and rustdoc now say
+  that the strategy is trading on its own fills faster than the source supplies events, and that a
+  venue latency of zero both ways is a zero round trip. Behaviour is unchanged; a new test pins the
+  non-zero-latency case.
+- **An Okx future or option expiring around New Year is named with the right year**
+  (`rustrade-data`). The market name took the expiry's year from its ISO 8601 week-based year, which
+  differs from the calendar year for a few days around New Year: a contract expiring 2024-12-30 was
+  named `BTC-USD-251230`, and one expiring 2027-01-01 `BTC-USD-260101`. The subscription then named
+  a contract that does not exist, or a different one. The name now uses the calendar year of the UTC
+  expiry date.
+- **An epoch timestamp past the latest instant the readers can hold
+  (`9999-12-30T22:00:00.999999999Z`) is a deserialisation error, not a panic**
+  (`rustrade-integration`, `rustrade-data`). The epoch readers in `rustrade_integration::serde::de`
+  (now `de_u64_epoch_ms_as_timestamp`, `de_str_u64_epoch_ms_as_timestamp`,
+  `de_str_f64_epoch_ms_as_timestamp` and `de_str_decimal_epoch_s_as_timestamp`) and the Bitfinex
+  trade reader panicked on such a value, for example a corrupt `u64` milliseconds field or
+  `"1e30"` milliseconds in a string, taking the stream down with them. Each now returns an error
+  for that message.
+- **Decimal epoch seconds are read exactly** (`rustrade-integration`; **behaviour change**). The
+  reader now named `de_str_decimal_epoch_s_as_timestamp` (see Changed) parsed the string as an
+  `f64`, whose precision near today's timestamps is about a quarter of a microsecond, so
+  `"1661978265.280067"` read as `.280066`. It now reads the digits directly, keeping every
+  fractional digit to the nanosecond and dropping any past the ninth. A sign or an exponent, which
+  the `f64` parse accepted, is now refused.
+
 ## [0.23.0] - 2026-11-29
 
 ### Added

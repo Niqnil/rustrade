@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use futures::Stream;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Generic `DataStream`.
@@ -77,13 +77,13 @@ pub struct Live;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 pub struct Historical {
     /// Start timestamp of the historical data range.
-    pub start: DateTime<Utc>,
+    pub start: Timestamp,
 
     /// Optional end timestamp of the historical data range.
     ///
     /// If `None`, the stream continues until the present or until all available historical
     /// data is consumed.
-    pub end: Option<DateTime<Utc>>,
+    pub end: Option<Timestamp>,
 }
 
 #[cfg(test)]
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn test_data_args_historical() {
-        let start = Utc::now();
+        let start = Timestamp::now();
         let historical = Historical { start, end: None };
         let args = DataArgs::historical(historical, vec!["sub"], "cfg");
         assert_eq!(args.mode.start, start);

@@ -6,8 +6,8 @@ Integration library for streaming public market data from exchanges and data pro
 
 Binance, Bitfinex, Bitmex, Bybit, Coinbase, Gate.io, Kraken and OKX are always available. The other
 exchanges and the data providers are each behind a Cargo feature, none enabled by default:
-`alpaca`, `alpha-vantage`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet` adds Parquet
-export decoding), `massive`, `sec-edgar` and `thetadata`.
+`alpaca`, `alpha-vantage`, `cboe`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet` adds
+Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 
 | Exchange | Constructor | InstrumentKinds | SubscriptionKinds |
 |:--------:|:-----------:|:---------------:|:-----------------:|
@@ -75,6 +75,8 @@ export decoding), `massive`, `sec-edgar` and `thetadata`.
 | **LSE history** | `LseClient::from_env()` | — | Candles, option prints, chains and Greeks, verified exports, macroeconomic series (REST, not a subscription) |
 | **Alpha Vantage** | `AlphaVantageClient::new(api_key)` | Spot (Equities) | Earnings releases (coming and past), cash dividends, stock splits (REST, not a subscription) |
 | **SEC EDGAR** | `SecEdgarClient::new(user_agent)` | Spot (Equities) | Earnings releases (past; REST, not a subscription) |
+| **Cboe** (public files) | `CboeClient::new()` | Indices, Future (VX) | VIX-family index history, VX expiries and daily settlements (REST, not a subscription) |
+| **US Treasury** (public files) | `UsTreasuryClient::new()` | — | Daily par yield curve, from 1990 (REST, not a subscription) |
 | **ThetaData** (REST, via a running Theta Terminal) | `ThetaDataClient::new()` | Option, Spot (Equities), indices | Quotes, Candles, open interest, end-of-day, snapshots (historical; not a subscription) |
 
 > **⚠️ London Strategic Edge data is NOT redistributable, and organisations need a licence.**
@@ -100,5 +102,11 @@ export decoding), `massive`, `sec-edgar` and `thetadata`.
 > personal, non-commercial use only, and its terms forbid reproducing, distributing or publishing
 > it. Do not commit retrieved data, publish it as fixtures or example datasets, or re-serve it.
 > Terms: <https://www.thetadata.net/terms-and-conditions>
+
+> **⚠️ Cboe data is for personal, non-commercial use.** Cboe's website terms allow one copy for
+> your personal non-commercial use; copying or storing it for others, redistributing it, or
+> building a product, service or index from it needs Cboe's written consent. Do not commit
+> retrieved data, publish it as fixtures or example datasets, or re-serve it.
+> Terms: <https://www.cboe.com/terms/>
 
 See the [workspace README](../README.md) for documentation, examples, and contributing guidelines.

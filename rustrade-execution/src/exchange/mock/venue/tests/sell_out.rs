@@ -24,8 +24,9 @@ use crate::{
     margin::SpotMarginLiquidation,
     slippage::SlippageConfig,
 };
+use jiff::tz::{Offset, TimeZone};
 use rustrade_instrument::{
-    calendar::{DailyClose, SessionDates},
+    calendar::{DailySession, SessionDates},
     instrument::{
         kind::{
             InstrumentKindDiscriminant,
@@ -37,7 +38,7 @@ use rustrade_instrument::{
 use std::time::Duration;
 
 /// Ten seconds before [`expiry`]: when [`sell_out`] checks.
-fn check() -> DateTime<Utc> {
+fn check() -> Timestamp {
     time(90)
 }
 
@@ -916,7 +917,14 @@ fn before_close() -> ExpirySellOut {
 
 /// A close every day at [`time`]`(seconds)`'s time of day, in UTC. [`expiry`] falls on that date.
 fn closing_at(seconds: i64) -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(time(seconds).time(), chrono_tz::UTC))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::midnight(),
+            Offset::UTC.to_datetime(time(seconds)).time(),
+            TimeZone::UTC,
+        )
+        .unwrap(),
+    )
 }
 
 /// The option's sell-out cannot be placed, for `source`.
@@ -958,12 +966,17 @@ fn a_sell_out_before_the_close_checks_before_the_options_own_close() {
 
 #[test]
 fn a_sell_out_the_calendar_cannot_place_is_refused_at_build() {
-    let holiday = DailyClose::new(time(80).time(), chrono_tz::UTC)
-        .with_dates(
-            SessionDates::new([expiry().date_naive()], []).unwrap(),
-            None,
-        )
-        .unwrap();
+    let holiday = DailySession::new(
+        Time::midnight(),
+        Offset::UTC.to_datetime(time(80)).time(),
+        TimeZone::UTC,
+    )
+    .unwrap()
+    .with_dates(
+        SessionDates::new([Offset::UTC.to_datetime(expiry()).date()], []).unwrap(),
+        None,
+    )
+    .unwrap();
     for (close, source) in [
         (
             SessionCalendarConfig::Daily(holiday),

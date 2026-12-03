@@ -44,8 +44,8 @@ use crate::{
         on_trading_disabled::OnTradingDisabled,
     },
 };
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::{event::MarketEvent, streams::consumer::MarketStreamEvent};
 use rustrade_execution::{
@@ -165,7 +165,7 @@ pub struct Engine<Clock, State, ExecutionTxs, Strategy, Risk> {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct EngineMeta {
     /// [`EngineClock`] start timestamp of the current [`Engine`] `run`.
-    pub time_start: DateTime<Utc>,
+    pub time_start: Timestamp,
     /// Monotonically increasing [`Sequence`] associated with the number of events processed.
     pub sequence: Sequence,
 
@@ -896,7 +896,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
         self.clock.advance_to(expiry);
 
         // Engine clock time for all synthetic trades in this expiry batch.
-        // Using self.time() (not Utc::now()) keeps backtests deterministic.
+        // Using self.time() (not Timestamp::now()) keeps backtests deterministic.
         let engine_time = self.time();
 
         let mut exited = Vec::with_capacity(settlements.len());
@@ -922,7 +922,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
             let trade_tag = format!(
                 "expiry-settlement-{}-{}",
                 pos_id,
-                engine_time.timestamp_micros()
+                engine_time.as_microsecond()
             );
             // Use the instrument's quote asset for fee tracking (amount is zero)
             let quote_asset = instrument_state.instrument.underlying.quote;
@@ -1006,8 +1006,8 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     ///
     /// Note this is clock-kind dependent: under `HistoricalClock` (backtest) the clock is advanced
     /// to `effective_time`, so outputs carry it; under `LiveClock` the clock is **not** advanceable
-    /// and outputs are stamped at `Utc::now()`, not `effective_time` (correct for live — the
-    /// adjustment happens now — but worth noting if you compare live and replayed stamps).
+    /// and outputs are stamped at `Timestamp::now()`, not `effective_time` (correct for live —
+    /// the adjustment happens now — but worth noting if you compare live and replayed stamps).
     ///
     /// # Algorithm
     /// 0. Rejects a `key` this engine was not built with, mutating nothing and recording no `id`,
@@ -1760,7 +1760,7 @@ where
     }
 
     /// Return `Engine` clock time.
-    pub fn time(&self) -> DateTime<Utc> {
+    pub fn time(&self) -> Timestamp {
         self.clock.time()
     }
 
@@ -2257,7 +2257,7 @@ impl ExpirySettlement {
     ///
     /// Matches every [`InstrumentKind`] explicitly, so a new kind must decide here whether and how
     /// it settles rather than fall through to a default.
-    fn of(instrument: &Instrument<ExchangeIndex, AssetIndex>) -> Option<(DateTime<Utc>, Self)> {
+    fn of(instrument: &Instrument<ExchangeIndex, AssetIndex>) -> Option<(Timestamp, Self)> {
         match &instrument.kind {
             InstrumentKind::Option(contract) => Some((
                 contract.expiry,

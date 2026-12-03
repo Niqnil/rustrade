@@ -11,7 +11,7 @@
 //! `update_from_account_stream`; and `route_to_base` answers only when exactly one held instrument
 //! on the exchange has the flow's asset as its base.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -70,8 +70,8 @@ type State = EngineState<DefaultGlobalData, DefaultInstrumentMarketData>;
 type TestEngine =
     Engine<HistoricalClock, State, MultiExchangeTxMap, Answers, DefaultRiskManager<State>>;
 
-fn at(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs, 0).unwrap()
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(secs).unwrap()
 }
 
 fn instruments() -> IndexedInstruments {

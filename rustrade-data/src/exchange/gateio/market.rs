@@ -1,9 +1,6 @@
 use super::Gateio;
 use crate::{Identifier, instrument::MarketInstrumentData, subscription::Subscription};
-use chrono::{
-    DateTime, Utc,
-    format::{DelayedFormat, StrftimeItems},
-};
+use jiff::{Timestamp, tz::Offset};
 use rustrade_instrument::{
     Keyed,
     instrument::{
@@ -80,11 +77,11 @@ fn gateio_market(instrument: &MarketDataInstrument) -> GateioMarket {
     )
 }
 
-/// Format the expiry `DateTime<Utc>` to be Gateio API compatible.
+/// Format the expiry `Timestamp` to be Gateio API compatible.
 ///
 /// eg/ "20241231" (31st of December 2024)
 ///
 /// See docs: <https://www.gate.io/docs/developers/options/ws/en/#public-contract-trades-channel>
-fn format_expiry<'a>(expiry: DateTime<Utc>) -> DelayedFormat<StrftimeItems<'a>> {
-    expiry.date_naive().format("%Y%m%d")
+fn format_expiry(expiry: Timestamp) -> impl std::fmt::Display {
+    Offset::UTC.to_datetime(expiry).strftime("%Y%m%d")
 }

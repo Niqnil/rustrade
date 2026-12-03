@@ -715,6 +715,7 @@ impl AccountEventIndexer {
             UnindexedApiError::OrderAlreadyCancelled => ApiError::OrderAlreadyCancelled,
             UnindexedApiError::OrderAlreadyFullyFilled => ApiError::OrderAlreadyFullyFilled,
             UnindexedApiError::OrderAlreadyExpired => ApiError::OrderAlreadyExpired,
+            UnindexedApiError::OrderNotLive(message) => ApiError::OrderNotLive(message),
             UnindexedApiError::DuplicateClientOrderId(message) => {
                 ApiError::DuplicateClientOrderId(message)
             }
@@ -812,6 +813,7 @@ impl AccountEventIndexer {
                 reason,
             },
             UnindexedOrderError::AmendRefused(refusal) => OrderError::AmendRefused(refusal),
+            UnindexedOrderError::CancelRefused(refusal) => OrderError::CancelRefused(refusal),
         }
     }
 
@@ -1009,7 +1011,7 @@ mod tests {
         error::StreamTerminationReason, fill_recovery::FillRecoveryFailure,
         map::generate_execution_instrument_map,
     };
-    use chrono::{DateTime, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use rustrade_instrument::{index::IndexedInstruments, test_utils};
 
     #[test]
@@ -1023,7 +1025,7 @@ mod tests {
                         AssetBalance::new(
                             AssetNameExchange::new(asset),
                             crate::balance::Balance::new(Decimal::ONE, Decimal::ONE),
-                            DateTime::<Utc>::MIN_UTC,
+                            Timestamp::MIN,
                         )
                     })
                     .to_vec(),
@@ -1071,7 +1073,7 @@ mod tests {
                 vec![AssetBalance::new(
                     AssetNameExchange::new("bnb"),
                     crate::balance::Balance::new(Decimal::ONE, Decimal::ONE),
-                    DateTime::<Utc>::MIN_UTC,
+                    Timestamp::MIN,
                 )],
                 vec![
                     instrument("ETHUSDT"),
@@ -1193,7 +1195,7 @@ mod tests {
             AccountEventKind::BalanceStreamUpdate(Snapshot(AssetBalanceUpdate::new(
                 AssetNameExchange::new(asset),
                 crate::balance::BalanceUpdate::new(rust_decimal::Decimal::ONE, Default::default()),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
             ))),
         )
     }
@@ -1215,7 +1217,7 @@ mod tests {
             AccountEventKind::BalanceSnapshot(Snapshot(AssetBalance::new(
                 AssetNameExchange::new("bnb"),
                 crate::balance::Balance::new(Default::default(), Default::default()),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
             ))),
         );
         assert!(matches!(
@@ -1234,7 +1236,7 @@ mod tests {
                 asset: AssetNameExchange::new("bnb"),
                 amount: rust_decimal::Decimal::ONE,
                 instrument: None,
-                time_exchange: DateTime::<Utc>::MIN_UTC,
+                time_exchange: Timestamp::MIN,
                 id: None,
                 period: None,
                 loan: None,
@@ -1267,7 +1269,7 @@ mod tests {
                     AssetBalance::new(
                         AssetNameExchange::new(asset),
                         crate::balance::Balance::new(Decimal::ONE, Decimal::ONE),
-                        DateTime::<Utc>::MIN_UTC,
+                        Timestamp::MIN,
                     ),
                 )),
             )
@@ -1373,8 +1375,8 @@ mod tests {
     #[test]
     fn account_event_indexes_a_fill_recovery_give_up_by_its_instruments() {
         let indexer = binance_indexer();
-        let start = DateTime::<Utc>::MIN_UTC;
-        let end = DateTime::<Utc>::MAX_UTC;
+        let start = Timestamp::MIN;
+        let end = Timestamp::MAX;
         let give_up = |scope| {
             UnindexedAccountEvent::new(
                 ExchangeId::BinanceSpot,
@@ -1434,7 +1436,7 @@ mod tests {
     fn account_event_indexes_an_order_deadline() {
         use crate::order::id::{ClientOrderId, StrategyId};
         let indexer = binance_indexer();
-        let deadline = DateTime::<Utc>::MIN_UTC;
+        let deadline = Timestamp::MIN;
         let event = |instrument: &str| {
             UnindexedAccountEvent::new(
                 ExchangeId::BinanceSpot,
@@ -1490,7 +1492,7 @@ mod tests {
         use rustrade_instrument::Side;
 
         let indexer = binance_indexer();
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let amended = |instrument: &str, kind| {
             UnindexedAccountEvent::new(
                 ExchangeId::BinanceSpot,
@@ -1593,7 +1595,7 @@ mod tests {
                 OrderId::new("ord-1"),
                 InstrumentNameExchange::new("BTC_USDT"),
                 StrategyId::unknown(),
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
                 Side::Buy,
                 dec!(50000),
                 dec!(0.01),
@@ -1801,8 +1803,8 @@ mod tests {
         use rust_decimal_macros::dec;
 
         let indexer = binance_indexer();
-        let time = DateTime::<Utc>::MIN_UTC;
-        let period = CashFlowPeriod::new(time, time + chrono::Duration::hours(1));
+        let time = Timestamp::MIN;
+        let period = CashFlowPeriod::new(time, time + SignedDuration::from_hours(1));
         let kind = CashFlowKind::Funding {
             rate: Some(dec!(0.0001)),
             position_quantity: Some(dec!(-2)),
@@ -1877,7 +1879,7 @@ mod tests {
         use smol_str::SmolStr;
 
         let indexer = binance_indexer();
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let notice = |instrument: Option<&str>| {
             UnindexedAccountEvent::new(
                 ExchangeId::BinanceSpot,
@@ -1934,7 +1936,7 @@ mod tests {
         use smol_str::SmolStr;
 
         let indexer = binance_indexer();
-        let time = DateTime::<Utc>::MIN_UTC;
+        let time = Timestamp::MIN;
         let debt = MarginDetails::new(dec!(0.5), dec!(0.01));
         let update = |asset: &str, instrument: Option<&str>| {
             UnindexedAccountEvent::new(

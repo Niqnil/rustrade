@@ -13,7 +13,7 @@
 //! placed with [`VenueClock::span_start`] and [`VenueClock::span_end`], from the [`HostMoment`]s
 //! that bound it on this host.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -72,27 +72,27 @@ pub struct VenueClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMoment {
     /// This host's wall-clock time at the moment.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// The same moment on tokio's clock.
     pub instant: Instant,
 }
 
 impl HostMoment {
     /// The moment this host's wall clock read `time` and tokio's clock read `instant`.
-    pub const fn new(time: DateTime<Utc>, instant: Instant) -> Self {
+    pub const fn new(time: Timestamp, instant: Instant) -> Self {
         Self { time, instant }
     }
 
-    /// Now, by [`Utc::now`] and [`Instant::now`].
+    /// Now, by [`Timestamp::now`] and [`Instant::now`].
     pub fn now() -> Self {
-        Self::new(Utc::now(), Instant::now())
+        Self::new(Timestamp::now(), Instant::now())
     }
 }
 
 /// A time the venue stamped and the moment its event arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Sample {
-    stamp: DateTime<Utc>,
+    stamp: Timestamp,
     received: Instant,
 }
 
@@ -106,7 +106,7 @@ impl VenueClock {
     ///
     /// Kept when it bounds the venue's time at `received` later than the sample held, and
     /// otherwise dropped.
-    pub fn observe(&mut self, stamp: DateTime<Utc>, received: Instant) {
+    pub fn observe(&mut self, stamp: Timestamp, received: Instant) {
         if self
             .earliest_at(received)
             .is_none_or(|earliest| stamp > earliest)
@@ -128,19 +128,19 @@ impl VenueClock {
     ///
     /// Counts from the sample on tokio's clock, less the drift allowance, so the venue's clock
     /// reads this or later at `at`. `at` may be before the sample.
-    pub fn earliest_at(&self, at: Instant) -> Option<DateTime<Utc>> {
+    pub fn earliest_at(&self, at: Instant) -> Option<Timestamp> {
         let Sample { stamp, received } = self.sample?;
         Some(if at >= received {
             let elapsed = at - received;
             to_delta(elapsed - elapsed / DRIFT_DIVISOR)
-                .and_then(|delta| stamp.checked_add_signed(delta))
-                // Beyond chrono's range: the sample's own stamp is still a bound.
+                .and_then(|delta| stamp.checked_add(delta).ok())
+                // Beyond the range of a `Timestamp`: the sample's own stamp is still a bound.
                 .unwrap_or(stamp)
         } else {
             let before = received - at;
             to_delta(before.saturating_add(before / DRIFT_DIVISOR))
-                .and_then(|delta| stamp.checked_sub_signed(delta))
-                .unwrap_or(DateTime::<Utc>::MIN_UTC)
+                .and_then(|delta| stamp.checked_sub(delta).ok())
+                .unwrap_or(Timestamp::MIN)
         })
     }
 
@@ -150,9 +150,9 @@ impl VenueClock {
     /// An upper bound: it is the true lead plus the delay of the sample held and the drift
     /// allowed for since. A large negative value says the venue's clock is ahead, or that a stamp
     /// was (see the type's known limitations).
-    pub fn host_lead(&self, host_time: DateTime<Utc>, at: Instant) -> Option<TimeDelta> {
+    pub fn host_lead(&self, host_time: Timestamp, at: Instant) -> Option<SignedDuration> {
         self.earliest_at(at)
-            .map(|earliest| host_time.signed_duration_since(earliest))
+            .map(|earliest| host_time.duration_since(earliest))
     }
 
     /// Where a read of what the venue stamped from `moment` on starts: the earliest the venue's
@@ -163,7 +163,7 @@ impl VenueClock {
     /// A host clock ahead of the venue's does not make the start late, and one behind it costs a
     /// read that starts that much earlier. Less a caller's own margin, for the delay between an
     /// event and its arrival, this is where a read of what was missed after `moment` begins.
-    pub fn span_start(&self, moment: HostMoment) -> Option<DateTime<Utc>> {
+    pub fn span_start(&self, moment: HostMoment) -> Option<Timestamp> {
         self.earliest_at(moment.instant)
             .map(|venue| venue.min(moment.time))
     }
@@ -175,18 +175,18 @@ impl VenueClock {
     /// So neither a host clock behind the venue's nor one stepped back since `since` ends the read
     /// early. The venue's clock can still read later than this, as an estimate is a lower bound:
     /// add a margin for that.
-    pub fn span_end(&self, since: HostMoment, now: HostMoment) -> DateTime<Utc> {
+    pub fn span_end(&self, since: HostMoment, now: HostMoment) -> Timestamp {
         let counted_on = to_delta(now.instant.saturating_duration_since(since.instant))
-            .and_then(|delta| since.time.checked_add_signed(delta))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            .and_then(|delta| since.time.checked_add(delta).ok())
+            .unwrap_or(Timestamp::MAX);
         let venue = self.earliest_at(now.instant).unwrap_or(now.time);
         venue.max(now.time).max(counted_on)
     }
 }
 
-/// `duration` as a [`TimeDelta`], or `None` beyond its range.
-fn to_delta(duration: Duration) -> Option<TimeDelta> {
-    TimeDelta::from_std(duration).ok()
+/// `duration` as a [`SignedDuration`], or `None` beyond its range.
+fn to_delta(duration: Duration) -> Option<SignedDuration> {
+    SignedDuration::try_from(duration).ok()
 }
 
 #[cfg(test)]
@@ -194,8 +194,8 @@ fn to_delta(duration: Duration) -> Option<TimeDelta> {
 mod tests {
     use super::*;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::new(1_800_000_000 + secs, 0).unwrap()
     }
 
     fn secs(secs: u64) -> Duration {
@@ -356,7 +356,13 @@ mod tests {
         let mut clock = VenueClock::new();
         clock.observe(at(100), base);
 
-        assert_eq!(clock.host_lead(at(160), base), Some(TimeDelta::seconds(60)));
-        assert_eq!(clock.host_lead(at(40), base), Some(TimeDelta::seconds(-60)));
+        assert_eq!(
+            clock.host_lead(at(160), base),
+            Some(SignedDuration::from_secs(60))
+        );
+        assert_eq!(
+            clock.host_lead(at(40), base),
+            Some(SignedDuration::from_secs(-60))
+        );
     }
 }

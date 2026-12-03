@@ -37,7 +37,7 @@
 //! [`EarningsStore`] answers from such records the next and the previous release of a symbol as
 //! of any instant, from the records public by then.
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -58,17 +58,17 @@ pub struct EarningsRelease {
     /// it. Issuers with 52- or 53-week years end their periods on a weekday near a month end; some
     /// providers give that day, and others round it to the month end.
     /// [`key`](Self::key) names the period by the nearest month end, which both agree on.
-    pub fiscal_period_end: NaiveDate,
+    pub fiscal_period_end: Date,
     /// The release's date in the local time of the issuer's listing exchange (New York for US
     /// issuers). It can fall on a day without a session.
-    pub date: NaiveDate,
+    pub date: Date,
     /// When in the trading day the release came, or is expected to come.
     pub timing: ReleaseTiming,
     /// How certain the date is.
     pub status: ReleaseStatus,
     /// The earliest instant this record's content is known to have been public. See
     /// ["Point in time"](self#point-in-time).
-    pub known_at: DateTime<Utc>,
+    pub known_at: Timestamp,
     /// Where the record came from.
     pub source: ReleaseSource,
 }
@@ -78,16 +78,16 @@ impl EarningsRelease {
     /// `fiscal_period_end`, reported by `source`.
     ///
     /// ```
-    /// use chrono::{NaiveDate, TimeZone, Utc};
+    /// use jiff::Timestamp;
     /// use rustrade_data::earnings::{
     ///     EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus, ReleaseTiming,
     /// };
     ///
-    /// let known_at = Utc.with_ymd_and_hms(2026, 1, 28, 21, 30, 0).unwrap();
+    /// let known_at = "2026-01-28T21:30:00Z".parse::<jiff::Timestamp>().unwrap();
     /// let release = EarningsRelease::new(
     ///     "XYZ",
-    ///     NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
-    ///     NaiveDate::from_ymd_opt(2026, 1, 28).unwrap(),
+    ///     jiff::civil::date(2025, 12, 31),
+    ///     jiff::civil::date(2026, 1, 28),
     ///     ReleaseTiming::AfterClose,
     ///     ReleaseStatus::Reported,
     ///     known_at,
@@ -97,11 +97,11 @@ impl EarningsRelease {
     /// ```
     pub fn new(
         symbol: impl Into<SmolStr>,
-        fiscal_period_end: NaiveDate,
-        date: NaiveDate,
+        fiscal_period_end: Date,
+        date: Date,
         timing: ReleaseTiming,
         status: ReleaseStatus,
-        known_at: DateTime<Utc>,
+        known_at: Timestamp,
         source: ReleaseSource,
     ) -> Self {
         Self {
@@ -129,13 +129,13 @@ impl EarningsRelease {
 #[serde(from = "KeyFields")]
 pub struct EarningsKey {
     symbol: SmolStr,
-    period: NaiveDate,
+    period: Date,
 }
 
 impl EarningsKey {
     /// The release of `symbol`'s results for the fiscal period whose last day is
     /// `fiscal_period_end`, exact or already rounded to a month end.
-    pub fn new(symbol: impl Into<SmolStr>, fiscal_period_end: NaiveDate) -> Self {
+    pub fn new(symbol: impl Into<SmolStr>, fiscal_period_end: Date) -> Self {
         Self {
             symbol: symbol.into(),
             period: nearest_month_end(fiscal_period_end),
@@ -148,7 +148,7 @@ impl EarningsKey {
     }
 
     /// The month end nearest the fiscal period's last day, which names the period.
-    pub fn period(&self) -> NaiveDate {
+    pub fn period(&self) -> Date {
         self.period
     }
 }
@@ -158,7 +158,7 @@ impl EarningsKey {
 #[derive(Deserialize)]
 struct KeyFields {
     symbol: SmolStr,
-    period: NaiveDate,
+    period: Date,
 }
 
 impl From<KeyFields> for EarningsKey {
@@ -176,22 +176,18 @@ impl From<KeyFields> for EarningsKey {
 /// these, and the month end itself, map to the same month end:
 ///
 /// ```
-/// use chrono::NaiveDate;
 /// use rustrade_data::earnings::nearest_month_end;
 ///
-/// let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+/// let day = jiff::civil::date;
 /// assert_eq!(nearest_month_end(day(2026, 9, 26)), day(2026, 9, 30)); // a Saturday, 4 days early
 /// assert_eq!(nearest_month_end(day(2019, 9, 1)), day(2019, 8, 31)); // a Sunday, 1 day late
 /// assert_eq!(nearest_month_end(day(2026, 9, 30)), day(2026, 9, 30));
 /// ```
-pub fn nearest_month_end(date: NaiveDate) -> NaiveDate {
-    let first_of_month = date.with_day(1).unwrap_or(date);
-    let previous_end = first_of_month.pred_opt().unwrap_or(first_of_month);
-    let own_end = first_of_month
-        .checked_add_months(Months::new(1))
-        .and_then(|next_first| next_first.pred_opt())
-        .unwrap_or(date);
-    if own_end - date <= date - previous_end {
+pub fn nearest_month_end(date: Date) -> Date {
+    let first_of_month = date.first_of_month();
+    let previous_end = first_of_month.yesterday().unwrap_or(first_of_month);
+    let own_end = date.last_of_month();
+    if (own_end - date).get_days() <= (date - previous_end).get_days() {
         own_end
     } else {
         previous_end
@@ -248,15 +244,15 @@ pub struct ReleaseSource {
     /// filing's accession number).
     pub record_id: Option<SmolStr>,
     /// When the provider last changed the record, where it says.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     /// When this library fetched the record.
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 impl ReleaseSource {
     /// A record from `provider`, fetched at `observed_at`, with no record identifier or update
     /// time.
-    pub fn new(provider: EarningsProvider, observed_at: DateTime<Utc>) -> Self {
+    pub fn new(provider: EarningsProvider, observed_at: Timestamp) -> Self {
         Self {
             provider,
             record_id: None,
@@ -274,7 +270,7 @@ impl ReleaseSource {
     }
 
     /// With the time the provider last changed the record.
-    pub fn with_updated_at(self, updated_at: DateTime<Utc>) -> Self {
+    pub fn with_updated_at(self, updated_at: Timestamp) -> Self {
         Self {
             updated_at: Some(updated_at),
             ..self
@@ -298,13 +294,12 @@ pub enum EarningsProvider {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn release(period_end: NaiveDate, known_at: DateTime<Utc>) -> EarningsRelease {
+    fn release(period_end: Date, known_at: Timestamp) -> EarningsRelease {
         EarningsRelease::new(
             "XYZ",
             period_end,
-            NaiveDate::from_ymd_opt(2026, 1, 28).unwrap(),
+            jiff::civil::date(2026, 1, 28),
             ReleaseTiming::AfterClose,
             ReleaseStatus::Confirmed,
             known_at,
@@ -314,14 +309,14 @@ mod tests {
 
     #[test]
     fn an_exact_period_end_and_its_month_end_make_the_same_key() {
-        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let day = jiff::civil::date;
         let exact = release(
             day(2026, 9, 26),
-            Utc.with_ymd_and_hms(2026, 10, 30, 0, 0, 0).unwrap(),
+            "2026-10-30T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
         );
         let rounded = release(
             day(2026, 9, 30),
-            Utc.with_ymd_and_hms(2026, 10, 31, 0, 0, 0).unwrap(),
+            "2026-10-31T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
         );
         assert_eq!(exact.key(), rounded.key());
         assert_eq!(exact.key().period(), day(2026, 9, 30));
@@ -330,7 +325,7 @@ mod tests {
 
     #[test]
     fn the_nearest_month_end_rounds_either_way_and_across_a_year() {
-        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let day = jiff::civil::date;
         let cases = [
             (day(2026, 9, 26), day(2026, 9, 30)),
             (day(2026, 9, 24), day(2026, 9, 30)),
@@ -340,6 +335,13 @@ mod tests {
             (day(2026, 2, 28), day(2026, 2, 28)),
             (day(2024, 2, 29), day(2024, 2, 29)),
             (day(2024, 3, 2), day(2024, 2, 29)),
+            (day(2024, 2, 26), day(2024, 2, 29)),
+            // February's length moves its midpoint. 15 Feb 2024 is 15 days after 31 Jan and 14
+            // before 29 Feb, so it rounds to 29 Feb; 14 Feb is 14 and 15, so it rounds back to
+            // 31 Jan. In 2023, 14 Feb is 14 from each end, a tie that goes to its own month.
+            (day(2024, 2, 15), day(2024, 2, 29)),
+            (day(2024, 2, 14), day(2024, 1, 31)),
+            (day(2023, 2, 14), day(2023, 2, 28)),
             (day(2026, 3, 1), day(2026, 2, 28)),
             // The middle of a month: 14 days after the previous end, 16 before its own.
             (day(2026, 4, 14), day(2026, 3, 31)),
@@ -356,18 +358,15 @@ mod tests {
     fn a_deserialized_key_is_normalised() {
         let key: EarningsKey =
             serde_json::from_str(r#"{"symbol":"XYZ","period":"2026-09-26"}"#).unwrap();
-        assert_eq!(
-            key,
-            EarningsKey::new("XYZ", NaiveDate::from_ymd_opt(2026, 9, 30).unwrap())
-        );
+        assert_eq!(key, EarningsKey::new("XYZ", jiff::civil::date(2026, 9, 30)));
         let json = serde_json::to_string(&key).unwrap();
         assert_eq!(json, r#"{"symbol":"XYZ","period":"2026-09-30"}"#);
     }
 
     #[test]
     fn a_source_starts_without_an_id_or_update_time_and_takes_each_on_its_own() {
-        let observed_at = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
-        let updated_at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let observed_at = "2026-01-02T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let updated_at = "2026-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let source = ReleaseSource::new(EarningsProvider::SecEdgar, observed_at);
         assert_eq!(
             (source.provider, source.record_id.clone(), source.updated_at),
@@ -387,24 +386,24 @@ mod tests {
 
     #[test]
     fn the_key_is_the_symbol_and_the_period_end_whatever_the_date_or_known_at() {
-        let period_end = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+        let period_end = jiff::civil::date(2025, 12, 31);
         let first = release(
             period_end,
-            Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap(),
+            "2026-01-02T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
         );
         let mut moved = release(
             period_end,
-            Utc.with_ymd_and_hms(2026, 1, 9, 0, 0, 0).unwrap(),
+            "2026-01-09T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
         );
-        moved.date = NaiveDate::from_ymd_opt(2026, 1, 29).unwrap();
+        moved.date = jiff::civil::date(2026, 1, 29);
         assert_eq!(first.key(), moved.key());
         assert_eq!(first.key(), EarningsKey::new("XYZ", period_end));
         assert_eq!(first.key().symbol(), "XYZ");
         assert_eq!(first.key().period(), period_end);
 
         let next_quarter = release(
-            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
-            Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap(),
+            jiff::civil::date(2026, 3, 31),
+            "2026-01-02T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
         );
         assert_ne!(first.key(), next_quarter.key());
     }

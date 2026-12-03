@@ -130,12 +130,27 @@ impl<'de> serde::Deserialize<'de> for BitfinexMessage {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::Side;
-    use rustrade_integration::{error::SocketError, serde::de::datetime_utc_from_epoch_duration};
+    use rustrade_integration::{error::SocketError, serde::de::timestamp_from_epoch_duration};
     use std::time::Duration;
+
+    #[test]
+    fn a_trade_time_past_the_latest_datetime_is_an_error_not_a_panic() {
+        let trade = |time_ms: &str| {
+            serde_json::from_str::<BitfinexMessage>(&format!(
+                r#"[420191,"te",[1225484398,{time_ms},0.08980641,19027.02807752]]"#
+            ))
+        };
+        let last_ms = Timestamp::MAX.as_millisecond();
+        assert!(trade(&last_ms.to_string()).is_ok());
+        assert!(trade(&(last_ms + 1).to_string()).is_err());
+        assert!(trade(&u64::MAX.to_string()).is_err());
+    }
 
     #[test]
     fn test_de_bitfinex_message() {
@@ -156,9 +171,8 @@ mod tests {
                     channel_id: 420191,
                     payload: BitfinexPayload::Trade(BitfinexTrade {
                         id: 1225484398,
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
-                            1665452200022,
-                        )),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1665452200022))
+                            .unwrap(),
                         side: Side::Sell,
                         price: dec!(19027.02807752),
                         amount: dec!(0.08980641),
@@ -172,9 +186,8 @@ mod tests {
                     channel_id: 420191,
                     payload: BitfinexPayload::Trade(BitfinexTrade {
                         id: 1225484398,
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
-                            1665452200022,
-                        )),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1665452200022))
+                            .unwrap(),
                         side: Side::Buy,
                         price: dec!(19027.02807752),
                         amount: dec!(0.08980641),

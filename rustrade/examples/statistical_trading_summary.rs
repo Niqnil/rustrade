@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Example code: panics acceptable for demonstration
 
-use chrono::{DateTime, Days, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instruments = indexed_instruments();
 
     // Set initial timestamp to seed Instrument TearSheets
-    let time_now = Utc::now();
+    let time_now = Timestamp::now();
 
     // Construct EngineState from IndexedInstruments and hard-coded exchange asset Balances
     let state = EngineState::builder(&instruments, DefaultGlobalData, |_| {
@@ -110,19 +110,23 @@ fn indexed_instruments() -> IndexedInstruments {
         .build()
 }
 
-fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> {
+fn generate_synthetic_updates(base_time: Timestamp) -> Vec<ContrivedEvents> {
     vec![
         // Update 1: minus 1000 usdt (ie/ executed a Side::Buy MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(9000.0), dec!(9000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(1)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24))
+                .unwrap(),
         })),
         // Update 2: plus 3000 usdt (ie/ executed a Side::Sell MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(12_000.0), dec!(12_000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(2)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 2))
+                .unwrap(),
         })),
         // Update 3: PositionExited
         ContrivedEvents::Position(PositionExited {
@@ -145,21 +149,29 @@ fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> 
                 fees: dec!(0.0),
                 fees_quote: Some(dec!(0.0)),
             },
-            time_enter: base_time.checked_add_days(Days::new(1)).unwrap(),
-            time_exit: base_time.checked_add_days(Days::new(2)).unwrap(),
+            time_enter: base_time
+                .checked_add(SignedDuration::from_hours(24))
+                .unwrap(),
+            time_exit: base_time
+                .checked_add(SignedDuration::from_hours(24 * 2))
+                .unwrap(),
             trades: vec![TradeId(SmolStr::new("1")), TradeId(SmolStr::new("2"))],
         }),
         // Update 4: minus 2000 usdt (ie/ executed a Side::Buy MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(10_000.0), dec!(10_000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(2)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 2))
+                .unwrap(),
         })),
         // Update 5: plus 3000 usdt (ie/ executed a Side::Sell MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(13_000.0), dec!(13_000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(3)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 3))
+                .unwrap(),
         })),
         // Update 6: PositionExited
         ContrivedEvents::Position(PositionExited {
@@ -174,21 +186,29 @@ fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> 
             carry_assets: Default::default(),
             price_exit: None,
             fees_exit: AssetFees::default(),
-            time_enter: base_time.checked_add_days(Days::new(2)).unwrap(),
-            time_exit: base_time.checked_add_days(Days::new(3)).unwrap(),
+            time_enter: base_time
+                .checked_add(SignedDuration::from_hours(24 * 2))
+                .unwrap(),
+            time_exit: base_time
+                .checked_add(SignedDuration::from_hours(24 * 3))
+                .unwrap(),
             trades: vec![TradeId(SmolStr::new("3")), TradeId(SmolStr::new("4"))],
         }),
         // Update 7: minus 5000 usdt (ie/ executed a Side::Buy MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(8000.0), dec!(8000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(4)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 4))
+                .unwrap(),
         })),
         // Update 8: plus 3000 usdt (ie/ executed a Side::Sell MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(11_000.0), dec!(11_000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(5)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 5))
+                .unwrap(),
         })),
         // Update 9: PositionExited
         ContrivedEvents::Position(PositionExited {
@@ -203,27 +223,37 @@ fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> 
             carry_assets: Default::default(),
             price_exit: None,
             fees_exit: AssetFees::default(),
-            time_enter: base_time.checked_add_days(Days::new(4)).unwrap(),
-            time_exit: base_time.checked_add_days(Days::new(5)).unwrap(),
+            time_enter: base_time
+                .checked_add(SignedDuration::from_hours(24 * 4))
+                .unwrap(),
+            time_exit: base_time
+                .checked_add(SignedDuration::from_hours(24 * 5))
+                .unwrap(),
             trades: vec![TradeId(SmolStr::new("5")), TradeId(SmolStr::new("6"))],
         }),
         // Update 10: minus 5000 usdt (ie/ executed a Side::Buy MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(6000.0), dec!(6000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(6)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 6))
+                .unwrap(),
         })),
         // Update 11: minus 1000 usdt (ie/ executed a Side::Buy MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(5000.0), dec!(5000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(7)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 7))
+                .unwrap(),
         })),
         // Update 12: plus 5000 usdt (ie/ executed a Side::Sell MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(10_000.0), dec!(10_000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(8)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 8))
+                .unwrap(),
         })),
         // Update 13: PositionExited
         ContrivedEvents::Position(PositionExited {
@@ -238,8 +268,12 @@ fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> 
             carry_assets: Default::default(),
             price_exit: None,
             fees_exit: AssetFees::default(),
-            time_enter: base_time.checked_add_days(Days::new(6)).unwrap(),
-            time_exit: base_time.checked_add_days(Days::new(8)).unwrap(),
+            time_enter: base_time
+                .checked_add(SignedDuration::from_hours(24 * 6))
+                .unwrap(),
+            time_exit: base_time
+                .checked_add(SignedDuration::from_hours(24 * 8))
+                .unwrap(),
             trades: vec![
                 TradeId(SmolStr::new("7")),
                 TradeId(SmolStr::new("8")),
@@ -250,13 +284,17 @@ fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> 
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(7000.0), dec!(7000.0)),
-            time_exchange: base_time.checked_add_days(Days::new(10)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 10))
+                .unwrap(),
         })),
         // Update 15: plus 3500 usdt (ie/ executed a Side::Sell MARKET order with no fees)
         ContrivedEvents::Balance(Snapshot::new(AssetBalance {
             asset: AssetIndex(2), // usdt
             balance: Balance::new(dec!(10_500.0), dec!(10_500.0)),
-            time_exchange: base_time.checked_add_days(Days::new(11)).unwrap(),
+            time_exchange: base_time
+                .checked_add(SignedDuration::from_hours(24 * 11))
+                .unwrap(),
         })),
         // Update 16: PositionExited
         ContrivedEvents::Position(PositionExited {
@@ -271,8 +309,12 @@ fn generate_synthetic_updates(base_time: DateTime<Utc>) -> Vec<ContrivedEvents> 
             carry_assets: Default::default(),
             price_exit: None,
             fees_exit: AssetFees::default(),
-            time_enter: base_time.checked_add_days(Days::new(10)).unwrap(),
-            time_exit: base_time.checked_add_days(Days::new(11)).unwrap(),
+            time_enter: base_time
+                .checked_add(SignedDuration::from_hours(24 * 10))
+                .unwrap(),
+            time_exit: base_time
+                .checked_add(SignedDuration::from_hours(24 * 11))
+                .unwrap(),
             trades: vec![TradeId(SmolStr::new("10")), TradeId(SmolStr::new("11"))],
         }),
     ]

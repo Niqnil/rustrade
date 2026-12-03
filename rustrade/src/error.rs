@@ -5,7 +5,7 @@ use crate::{
         sim::{SimStartError, SimStepError},
     },
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_data::error::DataError;
 use rustrade_instrument::{exchange::ExchangeId, index::error::IndexError};
 use serde::{Deserialize, Serialize};
@@ -66,16 +66,26 @@ pub enum RustradeError {
     )]
     BacktestAllOrdersRejected { rejected: usize, reason: String },
 
-    /// A simulated run delivered `limit` account events without once drawing on its source, so the
-    /// strategy is trading on its own fills faster than simulated time advances.
+    /// A simulated run delivered `limit` account events without once drawing on its source or
+    /// reaching a venue deadline, so the strategy is trading on its own fills faster than the
+    /// source supplies events.
     ///
     /// # What this diagnoses
-    /// A strategy that opens an order in response to its own fill, against a venue whose simulated
-    /// round trip is **zero**, forms a zero-delay feedback cycle: the response is stamped at the
-    /// very instant of the request that provoked it, so it outranks every later source event, the
-    /// simulated clock never advances, and the market source is never drawn again. No
-    /// discrete-event simulator can resolve such a cycle by scheduling alone — there is no instant
-    /// at which to place the response that is both "after its cause" and "before the next input".
+    /// The budget counts account events between source events, so it reports two kinds of cycle:
+    ///
+    /// - **Zero-delay.** A strategy that opens an order in response to its own fill, against a
+    ///   venue whose simulated round trip is zero, has each response stamped at the very instant of
+    ///   the request that provoked it. It outranks every later source event, the simulated clock
+    ///   never advances, and the market source is never drawn again. No discrete-event simulator
+    ///   can resolve such a cycle by scheduling alone: there is no instant at which to place the
+    ///   response that is both "after its cause" and "before the next input". The round trip is
+    ///   zero when both legs of the venue's
+    ///   [`latency`](rustrade_execution::client::mock::MockExecutionConfig::latency) are zero.
+    /// - **Running ahead of the source.** At a non-zero round trip simulated time does advance from
+    ///   fill to fill, but the run is still abandoned once `limit` account events fall before the
+    ///   next source event. A strategy that answers each fill with more than one order multiplies
+    ///   the orders in flight with every round trip, and one that trades on its own fills through a
+    ///   long gap in the data keeps going until the gap ends.
     ///
     /// The asynchronous execution path does not report this. It masks the cycle by racing: an
     /// unpaced market stream on another task runs ahead of the engine, so the strategy's own fills
@@ -83,9 +93,11 @@ pub enum RustradeError {
     /// [`SimRunner`] exists to remove, which is why removing it makes this configuration visible.
     ///
     /// # Fixing it
-    /// Give the venue a non-zero `latency_ms`, or stop the strategy generating orders in response
-    /// to its own account events. Raising [`SimRunner::with_feedback_limit`] only delays the
-    /// report; a true zero-delay cycle has no limit at which it terminates.
+    /// Stop the strategy generating orders in response to its own account events. A non-zero
+    /// round trip (either latency leg above zero) ends only the zero-delay kind. Raising
+    /// [`SimRunner::with_feedback_limit`] is right only when the burst is genuine, such as a tick
+    /// crossing thousands of resting orders at once; for a zero-delay cycle it only delays the
+    /// report, as no limit ends one.
     ///
     /// # Appended deliberately
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
@@ -94,14 +106,15 @@ pub enum RustradeError {
     /// [`SimRunner::with_feedback_limit`]: crate::execution::sim::SimRunner::with_feedback_limit
     #[error(
         "simulated feedback loop on {exchange} at {time}: {limit} account events were delivered \
-         with no intervening source event or venue deadline, so simulated time is not advancing. \
-         A strategy trading \
-         on its own fills at zero simulated latency is a zero-delay cycle; give the venue a \
-         non-zero latency_ms, or stop generating orders from its own account events"
+         with no source event or venue deadline in between. Usually the strategy is trading on its \
+         own fills faster than the source supplies events: stop generating orders from its own \
+         account events (a venue latency of zero both ways is a zero round trip, which no limit \
+         ends). \
+         If one tick genuinely filled that many resting orders, raise the limit"
     )]
     SimFeedbackLoop {
         exchange: ExchangeId,
-        time: DateTime<Utc>,
+        time: Timestamp,
         limit: usize,
     },
 

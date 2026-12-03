@@ -1,6 +1,6 @@
 use crate::order::OrderKey;
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
 use serde::{Deserialize, Serialize};
 
@@ -23,5 +23,5 @@ pub struct OrderDeadline<ExchangeKey = ExchangeIndex, InstrumentKey = Instrument
     /// the timer fired, at or after the instant the open was sent plus its `cancel_after`. In a
     /// simulation, it is that instant exactly, or the open's arrival at the venue if the
     /// `cancel_after` is shorter than the trip there.
-    pub deadline: DateTime<Utc>,
+    pub deadline: Timestamp,
 }

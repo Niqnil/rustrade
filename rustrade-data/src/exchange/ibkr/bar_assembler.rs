@@ -5,20 +5,20 @@
 //! next timer is due ([`BarAssembler::next_deadline`]), and calls [`BarAssembler::on_tick`] then.
 //! The rules are in [`candles`](crate::exchange::ibkr::candles) § "When a bar is complete".
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Which bars a subscription emits: those after the last one it delivered, or from its start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResumePoint {
     /// Bars opening at or after this time: the subscription's start, before any bar is delivered.
-    From(DateTime<Utc>),
+    From(Timestamp),
     /// Bars opening after this time: the open of the last bar delivered.
-    After(DateTime<Utc>),
+    After(Timestamp),
 }
 
 impl ResumePoint {
     /// Whether the bar opening at `open` is still to be emitted.
-    fn admits(self, open: DateTime<Utc>) -> bool {
+    fn admits(self, open: Timestamp) -> bool {
         match self {
             Self::From(start) => open >= start,
             Self::After(last) => open > last,
@@ -26,7 +26,7 @@ impl ResumePoint {
     }
 
     /// The open of the first bar a request must reach back to, for bars `step` long.
-    pub(super) fn first_open(self, step: TimeDelta) -> DateTime<Utc> {
+    pub(super) fn first_open(self, step: SignedDuration) -> Timestamp {
         match self {
             Self::From(start) => start,
             Self::After(last) => add_or_max(last, step),
@@ -38,10 +38,10 @@ impl ResumePoint {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Output<B> {
     /// A completed bar, to emit.
-    Final { open: DateTime<Utc>, bar: B },
+    Final { open: Timestamp, bar: B },
     /// An update for a bar already emitted, or for one older than the bar forming, which is
     /// dropped: the bar went out without what it adds.
-    Late { open: DateTime<Utc> },
+    Late { open: Timestamp },
 }
 
 /// Turns one keepUpToDate subscription's history batch and updates into completed bars, each
@@ -55,18 +55,18 @@ pub(super) enum Output<B> {
 #[derive(Debug)]
 pub(super) struct BarAssembler<B> {
     /// The length of a bar.
-    step: TimeDelta,
+    step: SignedDuration,
     /// How long after a bar's end the timer emits it.
-    settle: TimeDelta,
+    settle: SignedDuration,
     resume: ResumePoint,
     /// The bar forming: its open and its latest version.
-    pending: Option<(DateTime<Utc>, B)>,
+    pending: Option<(Timestamp, B)>,
 }
 
 impl<B> BarAssembler<B> {
     /// An assembler for bars `step` long, emitting those `resume` admits, with the timer `settle`
     /// after a bar's end.
-    pub(super) fn new(step: TimeDelta, settle: TimeDelta, resume: ResumePoint) -> Self {
+    pub(super) fn new(step: SignedDuration, settle: SignedDuration, resume: ResumePoint) -> Self {
         Self {
             step,
             settle,
@@ -83,8 +83,8 @@ impl<B> BarAssembler<B> {
     /// than needed on purpose.
     pub(super) fn on_history(
         &mut self,
-        bars: impl IntoIterator<Item = (DateTime<Utc>, B)>,
-        now: DateTime<Utc>,
+        bars: impl IntoIterator<Item = (Timestamp, B)>,
+        now: Timestamp,
         out: &mut Vec<Output<B>>,
     ) {
         for (open, bar) in bars {
@@ -98,9 +98,9 @@ impl<B> BarAssembler<B> {
     /// Take an update of the bar opening at `open`, arriving at IB time `now`.
     pub(super) fn on_update(
         &mut self,
-        open: DateTime<Utc>,
+        open: Timestamp,
         bar: B,
-        now: DateTime<Utc>,
+        now: Timestamp,
         out: &mut Vec<Output<B>>,
     ) {
         if self.resume.admits(open) {
@@ -122,14 +122,14 @@ impl<B> BarAssembler<B> {
     }
 
     /// Emit the bar forming if its timer is due at IB time `now`.
-    pub(super) fn on_tick(&mut self, now: DateTime<Utc>, out: &mut Vec<Output<B>>) {
+    pub(super) fn on_tick(&mut self, now: Timestamp, out: &mut Vec<Output<B>>) {
         if self.next_deadline().is_some_and(|deadline| now >= deadline) {
             self.emit_pending(out);
         }
     }
 
     /// When the timer emits the bar forming, in IB time, if a bar is forming.
-    pub(super) fn next_deadline(&self) -> Option<DateTime<Utc>> {
+    pub(super) fn next_deadline(&self) -> Option<Timestamp> {
         self.pending
             .as_ref()
             .map(|(open, _)| add_or_max(add_or_max(*open, self.step), self.settle))
@@ -137,7 +137,7 @@ impl<B> BarAssembler<B> {
 
     /// The version of the bar opening at `open` the resume point admits, against the bar forming:
     /// a later bar completes it, the same bar replaces it, an earlier one is late.
-    fn take(&mut self, open: DateTime<Utc>, bar: B, out: &mut Vec<Output<B>>) {
+    fn take(&mut self, open: Timestamp, bar: B, out: &mut Vec<Output<B>>) {
         match self.pending.as_ref().map(|(pending, _)| *pending) {
             Some(pending) if open < pending => out.push(Output::Late { open }),
             Some(pending) if open > pending => {
@@ -157,9 +157,8 @@ impl<B> BarAssembler<B> {
 }
 
 /// `time + delta`, or the latest representable time past it.
-fn add_or_max(time: DateTime<Utc>, delta: TimeDelta) -> DateTime<Utc> {
-    time.checked_add_signed(delta)
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+fn add_or_max(time: Timestamp, delta: SignedDuration) -> Timestamp {
+    time.checked_add(delta).unwrap_or(Timestamp::MAX)
 }
 
 #[cfg(test)]
@@ -168,27 +167,24 @@ fn add_or_max(time: DateTime<Utc>, delta: TimeDelta) -> DateTime<Utc> {
 mod tests {
     use super::*;
 
-    const STEP: TimeDelta = TimeDelta::seconds(60);
-    const SETTLE: TimeDelta = TimeDelta::seconds(2);
+    const STEP: SignedDuration = SignedDuration::from_secs(60);
+    const SETTLE: SignedDuration = SignedDuration::from_secs(2);
 
     /// 14:30 UTC plus `seconds`.
-    fn t(seconds: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-23T14:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + TimeDelta::seconds(seconds)
+    fn t(seconds: i64) -> Timestamp {
+        "2026-11-23T14:30:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_secs(seconds)
     }
 
     /// 14:30 UTC plus `millis` milliseconds.
-    fn t_ms(millis: i64) -> DateTime<Utc> {
-        t(0) + TimeDelta::milliseconds(millis)
+    fn t_ms(millis: i64) -> Timestamp {
+        t(0) + SignedDuration::from_millis(millis)
     }
 
     fn assembler(resume: ResumePoint) -> BarAssembler<&'static str> {
         BarAssembler::new(STEP, SETTLE, resume)
     }
 
-    fn finals(out: &[Output<&'static str>]) -> Vec<(DateTime<Utc>, &'static str)> {
+    fn finals(out: &[Output<&'static str>]) -> Vec<(Timestamp, &'static str)> {
         out.iter()
             .filter_map(|o| match o {
                 Output::Final { open, bar } => Some((*open, *bar)),
@@ -428,10 +424,10 @@ mod tests {
 
     #[test]
     fn a_deadline_past_the_last_time_saturates() {
-        let mut a = assembler(ResumePoint::From(DateTime::<Utc>::MIN_UTC));
+        let mut a = assembler(ResumePoint::From(Timestamp::MIN));
         let mut out = Vec::new();
-        a.on_update(DateTime::<Utc>::MAX_UTC, "z", t(0), &mut out);
-        assert_eq!(a.next_deadline(), Some(DateTime::<Utc>::MAX_UTC));
+        a.on_update(Timestamp::MAX, "z", t(0), &mut out);
+        assert_eq!(a.next_deadline(), Some(Timestamp::MAX));
         assert!(out.is_empty(), "{out:?}");
     }
 
@@ -473,11 +469,11 @@ mod tests {
             }
             a.on_history(history.iter().map(|&b| (t(b * 60), (b, 0))), now, &mut out);
             let mut checked = 0;
-            let mut last_open: Option<DateTime<Utc>> = None;
+            let mut last_open: Option<Timestamp> = None;
             for step in 0..rng.below(40) {
                 if rng.below(2) == 0 {
                     let bar = rng.below(6);
-                    now += TimeDelta::seconds(rng.below(40));
+                    now += SignedDuration::from_secs(rng.below(40));
                     if a.resume.admits(t(bar * 60))
                         && a.pending.as_ref().is_none_or(|(p, _)| t(bar * 60) >= *p)
                     {
@@ -485,7 +481,7 @@ mod tests {
                     }
                     a.on_update(t(bar * 60), (bar, step + 1), now, &mut out);
                 } else {
-                    now += TimeDelta::seconds(rng.below(90));
+                    now += SignedDuration::from_secs(rng.below(90));
                     a.on_tick(now, &mut out);
                 }
                 for o in &out[checked..] {

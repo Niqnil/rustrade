@@ -105,8 +105,8 @@ impl<'a> ExecutionBuilder<'a> {
     ///
     /// The exchange gets no in-flight deadline (see [`ExecutionBuild::in_flight_deadlines`]): the
     /// engine measures one on its own clock, which in a backtest is simulated time, while the
-    /// mock's `latency_ms` is real time. To check a mock run on a live clock, as in paper trading,
-    /// set one with
+    /// mock's [`latency`](MockExecutionConfig::latency) is real time. To check a mock run on a live
+    /// clock, as in paper trading, set one with
     /// [`SystemBuilder::in_flight_deadline`](crate::system::builder::SystemBuilder::in_flight_deadline),
     /// or with [`InFlightDeadlines::insert`] before [`Engine::new`](crate::engine::Engine::new).
     ///
@@ -116,7 +116,8 @@ impl<'a> ExecutionBuilder<'a> {
     /// [`MockExecution::SUPPORTED_KINDS`]. `MockExchange` models no funding or futures contract
     /// chain, so a `Perpetual` or `Future` has no faithful projection. This is rejected
     /// here, at build time, rather than at first order — an unbacktestable instrument set is a
-    /// configuration error, and deferring it would surface as a rejected order mid-run.
+    /// configuration error, and deferring it would surface as a rejected order mid-run. Also if a
+    /// latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
     ///
     /// # Panics
     /// Panics if an instrument references a settlement asset absent from the index, which
@@ -146,6 +147,7 @@ impl<'a> ExecutionBuilder<'a> {
         const ACCOUNT_STREAM_CAPACITY: usize = 256;
         const DUMMY_EXECUTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
+        check_latency_fits(&config)?;
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = broadcast::channel(ACCOUNT_STREAM_CAPACITY);
 
@@ -231,6 +233,7 @@ impl<'a> ExecutionBuilder<'a> {
     ///   [`EngineCheckpoint::check_positions_agree`](crate::engine::state::position::EngineCheckpoint::check_positions_agree)),
     ///   or one [`SimulatedVenue::from_snapshot`](rustrade_execution::exchange::mock::SimulatedVenue::from_snapshot)
     ///   refuses.
+    /// - a latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
     /// - Any of [`add_mock`](Self::add_mock)'s and
     ///   [`SimExecutionBuilder::add_venue_with_options`]'s errors apply.
     ///
@@ -248,6 +251,7 @@ impl<'a> ExecutionBuilder<'a> {
         const DUMMY_EXECUTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
         let exchange = config.mocked_exchange;
+        check_latency_fits(&config)?;
         if matches!(config.market_order_timing, MarketOrderTiming::NextBar(_)) {
             return Err(RustradeError::ExecutionBuilder(format!(
                 "paper venue {exchange} cannot use MarketOrderTiming::NextBar: a live feed cannot \
@@ -325,7 +329,7 @@ impl<'a> ExecutionBuilder<'a> {
         let market = paper_market(this.instruments, exchange, feed)?;
         let mock_exchange = MockExchange::new_market_driven(
             venue,
-            config.latency_ms,
+            config.latency,
             request_rx,
             event_tx,
             market,
@@ -666,6 +670,21 @@ impl IntoIterator for ExecutionHandles {
     }
 }
 
+/// Refuses a latency leg too long for a [`MockExchange`] to drive, which its constructors would
+/// otherwise panic on.
+fn check_latency_fits(config: &MockExecutionConfig) -> Result<(), RustradeError> {
+    if MockExchange::latency_fits(config.latency) {
+        Ok(())
+    } else {
+        Err(RustradeError::ExecutionBuilder(format!(
+            "mock venue {} given a latency leg longer than {:?}: {:?}",
+            config.mocked_exchange,
+            MockExchange::MAX_LATENCY_LEG,
+            config.latency
+        )))
+    }
+}
+
 /// Project indexed instruments onto the `MockExchange`'s own instrument representation.
 ///
 /// # Supported [`InstrumentKind`]s
@@ -982,7 +1001,7 @@ where
 mod tests {
     use super::*;
     use crate::engine::clock::HistoricalClock;
-    use chrono::{DateTime, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal_macros::dec;
     use rustrade_execution::{AccountSnapshot, client::mock::MockExecutionConfig};
     use rustrade_instrument::{
@@ -1002,7 +1021,7 @@ mod tests {
     /// A venue that only ever prices the fixture instrument.
     const DATA_VENUE: ExchangeId = ExchangeId::LseEquities;
 
-    fn at(raw: &str) -> DateTime<Utc> {
+    fn at(raw: &str) -> Timestamp {
         raw.parse().unwrap()
     }
 
@@ -1059,7 +1078,7 @@ mod tests {
                 balances: vec![],
                 instruments: vec![],
             },
-            0,
+            rustrade_execution::client::mock::VenueLatency::ZERO,
         )
     }
 
@@ -1370,7 +1389,7 @@ mod tests {
 
     #[test]
     fn a_mock_venue_reads_missed_fills_on_the_engine_clock() {
-        let seed = DateTime::<Utc>::from_timestamp(1_600_000_000, 0).unwrap();
+        let seed = Timestamp::from_second(1_600_000_000).unwrap();
         let options = mock_account_stream_options(HistoricalClock::new(seed));
         assert_eq!(options.clock.now(), seed);
         assert_eq!(
@@ -1417,6 +1436,49 @@ mod tests {
         assert!(message.contains("NextBar"), "{message}");
     }
 
+    /// A latency leg longer than a `MockExchange` drives is a returned error from both builders,
+    /// not a panic from the driver's constructor; a leg of exactly the limit is accepted.
+    #[test]
+    fn add_mock_and_add_paper_refuse_a_latency_leg_longer_than_the_driver_takes() {
+        use rustrade_execution::client::mock::VenueLatency;
+        let instruments = instruments(InstrumentKind::Spot);
+        let limit = MockExchange::MAX_LATENCY_LEG;
+        let too_long = |latency| {
+            let mut config = mock_config();
+            config.latency = latency;
+            config
+        };
+
+        for latency in [
+            VenueLatency::new(limit + Duration::from_nanos(1), Duration::ZERO),
+            VenueLatency::new(Duration::ZERO, limit + Duration::from_nanos(1)),
+        ] {
+            let message = builder_error(ExecutionBuilder::new(&instruments).add_mock(
+                too_long(latency),
+                HistoricalClock::new(at("2025-03-24T22:00:00Z")),
+            ));
+            assert!(message.contains("latency leg"), "{message}");
+
+            let message = builder_error(ExecutionBuilder::new(&instruments).add_paper(
+                too_long(latency),
+                PaperOptions::default(),
+                HistoricalClock::new(at("2025-03-24T22:00:00Z")),
+                &paper_feed(),
+            ));
+            assert!(message.contains("latency leg"), "{message}");
+        }
+
+        assert!(
+            ExecutionBuilder::new(&instruments)
+                .add_mock(
+                    too_long(VenueLatency::new(limit, limit)),
+                    HistoricalClock::new(at("2025-03-24T22:00:00Z")),
+                )
+                .is_ok(),
+            "a leg of exactly the limit is accepted"
+        );
+    }
+
     #[test]
     fn add_paper_refuses_an_account_stream_with_no_capacity() {
         let instruments = instruments(InstrumentKind::Spot);
@@ -1435,7 +1497,7 @@ mod tests {
     fn add_paper_refuses_margin_interest_on_a_cash_account() {
         let instruments = instruments(InstrumentKind::Spot);
         let interest = rustrade_execution::PeriodicMarginInterest::new(
-            chrono::TimeDelta::hours(1),
+            SignedDuration::from_hours(1),
             rustrade_execution::holding_cost::DayCount::Act365,
         );
         let options = PaperOptions::default().with_venue(
@@ -1490,7 +1552,7 @@ mod tests {
         let (ours, other) = (index_on(EXCHANGE), index_on(ExchangeId::BinanceSpot));
 
         let trade = |seconds: i64, instrument, price| {
-            let time = at("2025-03-24T22:00:00Z") + chrono::TimeDelta::seconds(seconds);
+            let time = at("2025-03-24T22:00:00Z") + SignedDuration::from_secs(seconds);
             reconnect::Event::Item(MarketEvent {
                 time_exchange: time,
                 time_received: time,

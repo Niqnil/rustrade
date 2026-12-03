@@ -567,7 +567,8 @@ impl LseClient {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{NaiveDate, TimeZone, Utc};
+    use jiff::SignedDuration;
+    use jiff::Timestamp;
 
     fn request() -> LseExportRequest {
         LseExportRequest::new(
@@ -575,8 +576,8 @@ mod tests {
             "AAPL",
             LseExportData::Candles(CandleInterval::Min1),
             LseWindow::Times {
-                from: Utc.with_ymd_and_hms(2026, 11, 25, 15, 0, 0).unwrap(),
-                to: Utc.with_ymd_and_hms(2026, 11, 25, 16, 0, 0).unwrap(),
+                from: "2026-11-25T15:00:00Z".parse::<jiff::Timestamp>().unwrap(),
+                to: "2026-11-25T16:00:00Z".parse::<jiff::Timestamp>().unwrap(),
             },
         )
     }
@@ -644,12 +645,12 @@ mod tests {
     fn a_timestamp_bound_keeps_its_nanoseconds_and_a_date_window_sends_dates() {
         let mut slice = request();
         slice.window = LseWindow::Times {
-            from: Utc
-                .with_ymd_and_hms(2026, 11, 25, 15, 0, 0)
+            from: "2026-11-25T15:00:00Z"
+                .parse::<Timestamp>()
                 .unwrap()
-                .checked_add_signed(chrono::TimeDelta::nanoseconds(123_456_789))
+                .checked_add(SignedDuration::from_nanos(123_456_789))
                 .unwrap(),
-            to: Utc.with_ymd_and_hms(2026, 11, 25, 15, 1, 0).unwrap(),
+            to: "2026-11-25T15:01:00Z".parse::<jiff::Timestamp>().unwrap(),
         };
         let query = slice.query().unwrap();
         assert_eq!(query_value(&query, "from"), "2026-11-25 15:00:00.123456789");
@@ -657,8 +658,8 @@ mod tests {
 
         let mut daily = request();
         daily.window = LseWindow::Dates {
-            from: NaiveDate::from_ymd_opt(2026, 11, 17).unwrap(),
-            to: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            from: jiff::civil::date(2026, 11, 17),
+            to: jiff::civil::date(2026, 11, 25),
         };
         let query = daily.query().unwrap();
         assert_eq!(query_value(&query, "from"), "2026-11-17");
@@ -669,8 +670,8 @@ mod tests {
     fn an_inverted_window_is_refused_before_anything_is_sent() {
         let mut inverted = request();
         inverted.window = LseWindow::Dates {
-            from: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
-            to: NaiveDate::from_ymd_opt(2026, 11, 24).unwrap(),
+            from: jiff::civil::date(2026, 11, 25),
+            to: jiff::civil::date(2026, 11, 24),
         };
 
         assert!(matches!(
@@ -681,7 +682,7 @@ mod tests {
 
     #[test]
     fn a_one_day_window_is_not_inverted() {
-        let day = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let day = jiff::civil::date(2026, 11, 25);
         let mut single = request();
         single.window = LseWindow::Dates { from: day, to: day };
 

@@ -451,6 +451,7 @@ mod tests {
         report::{OrderReport, Replaces},
         state::{Cancelled, Open},
     };
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::{
         Side, exchange::ExchangeId, instrument::name::InstrumentNameExchange,
@@ -494,7 +495,7 @@ mod tests {
     fn open(cid: &str, id: &str, filled: Decimal, replaces: Option<&str>) -> UnindexedAccountEvent {
         let state = OrderState::active(Open::new(
             VenueOrderId::Assigned(OrderId::new(id)),
-            chrono::DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
             filled,
         ));
         order_event(cid, state, replaces)
@@ -503,7 +504,7 @@ mod tests {
     fn ended(cid: &str, id: &str) -> UnindexedAccountEvent {
         let state = OrderState::inactive(Cancelled::new(
             OrderId::new(id),
-            chrono::DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
             Some(Decimal::ZERO),
         ));
         order_event(cid, state, None)
@@ -943,7 +944,7 @@ mod tests {
         tracker.process(pending_replace(Decimal::ZERO), Vec::new(), now);
         let state = OrderState::inactive(Cancelled::new(
             OrderId::new("new"),
-            chrono::DateTime::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
             Some(Decimal::ZERO),
         ));
 

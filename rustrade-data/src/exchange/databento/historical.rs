@@ -28,15 +28,16 @@ use super::transformer::{
 };
 use crate::error::DataError;
 use crate::event::MarketEvent;
+use crate::exchange::offset_date_time::offset_from_utc;
 use crate::subscription::candle::{Candle, CandleInterval};
 use crate::subscription::{quote::Quote, trade::PublicTrade};
-use chrono::{DateTime, Utc};
 use databento::HistoricalClient;
 use databento::dbn::decode::DynDecoder;
 use databento::dbn::enums::VersionUpgradePolicy;
 use databento::dbn::{self, RType, Schema, decode::DecodeRecord};
 use databento::historical::timeseries::GetRangeParams;
 use futures::Stream;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use std::path::Path;
 use tracing::{debug, info};
@@ -136,7 +137,7 @@ impl DatabentoHistorical {
                 Ok((time_exchange, trade)) => {
                     trades.push(MarketEvent {
                         time_exchange,
-                        time_received: Utc::now(),
+                        time_received: Timestamp::now(),
                         exchange,
                         instrument: instrument.clone(),
                         kind: trade,
@@ -196,7 +197,7 @@ impl DatabentoHistorical {
                 Ok((time_exchange, quote)) => {
                     quotes.push(MarketEvent {
                         time_exchange,
-                        time_received: Utc::now(),
+                        time_received: Timestamp::now(),
                         exchange,
                         instrument: instrument.clone(),
                         kind: quote,
@@ -243,12 +244,11 @@ impl DatabentoHistorical {
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedInterval`] if `params.interval` is not one
-    /// of Databento's native intervals (`1s`/`1m`/`1h`/`1d`); [`DataError::Databento`]
-    /// if the request fails, a record fails to decode, a price field carries the
-    /// `UNDEF_PRICE` sentinel, or a candle's `close_time` overflows. A conversion
-    /// failure is **propagated**, never silently skipped (native OHLCV bars have no
-    /// skippable-malformed mode).
+    /// Returns [`DataError::UnsupportedInterval`] if `params.interval` is not one of Databento's
+    /// native intervals (`1s`/`1m`/`1h`/`1d`); [`DataError::Databento`] if the request fails, a record fails to decode, a price field carries the
+    /// `UNDEF_PRICE` sentinel, or a candle's `close_time` overflows. A conversion failure is
+    /// **propagated**, never silently skipped (native OHLCV bars have no skippable-malformed
+    /// mode).
     pub async fn fetch_candles<K: Clone>(
         &mut self,
         params: &DatabentoOhlcvParams,
@@ -278,7 +278,7 @@ impl DatabentoHistorical {
             let (time_exchange, candle) = dbn_ohlcv_to_candle(record, params.interval)?;
             candles.push(MarketEvent {
                 time_exchange,
-                time_received: Utc::now(),
+                time_received: Timestamp::now(),
                 exchange,
                 instrument: instrument.clone(),
                 kind: candle,
@@ -299,14 +299,13 @@ impl DatabentoHistorical {
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::UnsupportedInterval`] up front if `params.interval` is
-    /// unsupported, or [`DataError::Databento`] if the initial `get_range` request
-    /// fails. Per-item errors are yielded as `Err` items: a DBN decode failure (the
-    /// decoder is then in an unspecified state — drop the stream), an rtype/schema
-    /// contract violation (`assert_ohlcv_rtype_matches`; the stream keeps polling
-    /// but every record is likely to fail the same way — drop the stream), or a
-    /// candle conversion failure (an `UNDEF_PRICE` sentinel or `close_time`
-    /// overflow — surfaced, never skipped).
+    /// Returns [`DataError::UnsupportedInterval`] up front if `params.interval` is unsupported, or
+    /// [`DataError::Databento`] if the initial `get_range` request fails. Per-item
+    /// errors are yielded as `Err` items: a DBN decode failure (the decoder is then in an
+    /// unspecified state — drop the stream), an rtype/schema contract violation
+    /// (`assert_ohlcv_rtype_matches`; the stream keeps polling but every record is likely to fail
+    /// the same way — drop the stream), or a candle conversion failure (an `UNDEF_PRICE` sentinel
+    /// or `close_time` overflow — surfaced, never skipped).
     pub async fn fetch_candles_stream<K: Clone + Send + 'static>(
         &mut self,
         params: &DatabentoOhlcvParams,
@@ -343,7 +342,7 @@ impl DatabentoHistorical {
                         let event = dbn_ohlcv_to_candle(record, state.interval).map(
                             |(time_exchange, candle)| MarketEvent {
                                 time_exchange,
-                                time_received: Utc::now(),
+                                time_received: Timestamp::now(),
                                 exchange: state.exchange,
                                 instrument: state.instrument.clone(),
                                 kind: candle,
@@ -412,7 +411,7 @@ impl DatabentoHistorical {
                             Ok((time_exchange, trade)) => {
                                 let event = MarketEvent {
                                     time_exchange,
-                                    time_received: Utc::now(),
+                                    time_received: Timestamp::now(),
                                     exchange: state.exchange,
                                     instrument: state.instrument.clone(),
                                     kind: trade,
@@ -486,7 +485,7 @@ impl DatabentoHistorical {
                             Ok((time_exchange, quote)) => {
                                 let event = MarketEvent {
                                     time_exchange,
-                                    time_received: Utc::now(),
+                                    time_received: Timestamp::now(),
                                     exchange: state.exchange,
                                     instrument: state.instrument.clone(),
                                     kind: quote,
@@ -528,7 +527,7 @@ impl DatabentoHistorical {
 /// load-bearing for each candle's `close_time`, so letting a caller supply it
 /// independently of the interval would be a footgun.
 ///
-/// All fields use standard/`chrono` types so consumers need not depend on the
+/// All fields use standard and `jiff` types so consumers need not depend on the
 /// `databento` or `time` crates to build a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabentoOhlcvParams {
@@ -541,7 +540,7 @@ pub struct DatabentoOhlcvParams {
     /// inverted or empty range is not validated here and surfaces as a
     /// [`DataError::Databento`] from the API call. See
     /// [`DatabentoHistorical::fetch_candles`].
-    pub time_range: (DateTime<Utc>, DateTime<Utc>),
+    pub time_range: (Timestamp, Timestamp),
     /// Candle interval/resolution. Must be one of Databento's native intervals
     /// (`Sec1`/`Min1`/`Hour1`/`Day1`), else the fetch returns
     /// [`DataError::UnsupportedInterval`].
@@ -550,13 +549,15 @@ pub struct DatabentoOhlcvParams {
 
 /// Build a [`GetRangeParams`] for an OHLCV query from typed params + derived schema.
 fn build_ohlcv_get_range(params: &DatabentoOhlcvParams, schema: Schema) -> GetRangeParams {
+    let (start, end) = params.time_range;
+    let range = (offset_from_utc(start), offset_from_utc(end));
     GetRangeParams::builder()
         // `.dataset()` takes `impl ToString` and stringifies internally, so pass
         // `&str` to avoid an extra `String` allocation from a redundant `.clone()`.
         .dataset(params.dataset.as_str())
         .symbols(params.symbols.clone())
         .schema(schema)
-        .date_time_range(params.time_range)
+        .date_time_range(range)
         .build()
 }
 
@@ -796,6 +797,37 @@ mod tests {
         let get_range = build_ohlcv_get_range(&params, Schema::Ohlcv1M);
         assert_eq!(get_range.schema, Schema::Ohlcv1M);
         assert_eq!(get_range.dataset, "GLBX.MDP3");
+        assert_eq!(
+            (
+                get_range.date_time_range.start,
+                get_range.date_time_range.end
+            ),
+            (
+                time::macros::datetime!(2024-01-01 00:00 UTC),
+                time::macros::datetime!(2024-01-02 00:00 UTC)
+            )
+        );
+    }
+
+    /// The Databento client's own conversion from a calendar-time crate's instant panics outside
+    /// 1677-2262, so a range there must not reach it: the bounds are converted here instead.
+    #[test]
+    fn a_time_range_beyond_2262_is_sent() {
+        let params = DatabentoOhlcvParams {
+            dataset: "GLBX.MDP3".to_string(),
+            symbols: vec!["ESM5".to_string()],
+            time_range: (
+                "2024-01-01T00:00:00Z".parse().unwrap(),
+                "2300-01-01T00:00:00Z".parse().unwrap(),
+            ),
+            interval: CandleInterval::Min1,
+        };
+
+        let get_range = build_ohlcv_get_range(&params, Schema::Ohlcv1M);
+        assert_eq!(
+            get_range.date_time_range.end,
+            time::macros::datetime!(2300-01-01 00:00 UTC)
+        );
     }
 
     #[test]

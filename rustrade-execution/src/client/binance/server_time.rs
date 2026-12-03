@@ -14,8 +14,8 @@
 use crate::client::binance::shared::RedirectRefused;
 use crate::client::venue_clock::{HostMoment, VenueClock};
 use binance_sdk::{common::config::TimestampProvider, spot::rest_api::RestApi};
-use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::BoxFuture;
+use jiff::{SignedDuration, Timestamp};
 use std::{
     sync::{
         Arc,
@@ -38,7 +38,7 @@ pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How far this host's clock may lead or trail Binance's before a read warns: Binance refuses a
 /// request stamped this far ahead of its clock.
-const LEAD_WARN: TimeDelta = TimeDelta::seconds(1);
+const LEAD_WARN: SignedDuration = SignedDuration::from_secs(1);
 
 /// How much further this host's wall clock may have gone than its monotonic clock since the last
 /// read before a request waits for a new one: a suspend of the host, or a forward step of its wall
@@ -46,7 +46,7 @@ const LEAD_WARN: TimeDelta = TimeDelta::seconds(1);
 /// the wall clock (up to 500 ppm, 1.8 s an hour) can also reach it, but only after half an hour
 /// or more without a read, which the refresh a request starts normally prevents while requests
 /// keep arriving; after a longer idle, the next request waits for a read, as after a suspend.
-const PAUSE_ALLOWANCE: TimeDelta = TimeDelta::seconds(1);
+const PAUSE_ALLOWANCE: SignedDuration = SignedDuration::from_secs(1);
 
 /// Serde default for each Binance config's `server_time_sync`: on.
 pub(crate) const fn default_server_time_sync() -> bool {
@@ -99,14 +99,14 @@ impl SigningClock {
     }
 
     /// Now, on Binance's clock as estimated, or on this host's before any read has succeeded.
-    fn stamp(&self) -> DateTime<Utc> {
+    fn stamp(&self) -> Timestamp {
         let venue = self.estimate.lock().clock.earliest_at(Instant::now());
-        venue.unwrap_or_else(Utc::now)
+        venue.unwrap_or_else(Timestamp::now)
     }
 
     /// A clock whose one read answered `stamp`, arriving at `received`.
     #[cfg(test)]
-    pub(crate) fn sampled(stamp: DateTime<Utc>, received: Instant) -> Self {
+    pub(crate) fn sampled(stamp: Timestamp, received: Instant) -> Self {
         let clock = Self::default();
         clock.estimate.lock().clock.observe(stamp, received);
         clock
@@ -119,7 +119,7 @@ impl SigningClock {
 
     fn stamp_ms(&self) -> u64 {
         // A time before the epoch cannot be stamped; 0 is refused like any stale stamp.
-        u64::try_from(self.stamp().timestamp_millis()).unwrap_or(0)
+        u64::try_from(self.stamp().as_millisecond()).unwrap_or(0)
     }
 }
 
@@ -182,12 +182,12 @@ impl ServerTime {
             return;
         };
         let monotonic = asked.instant.saturating_duration_since(last.instant);
-        let wall = asked.time.signed_duration_since(last.time);
-        let paused =
-            TimeDelta::from_std(monotonic).map_or(TimeDelta::zero(), |monotonic| wall - monotonic);
+        let wall = asked.time.duration_since(last.time);
+        let paused = SignedDuration::try_from(monotonic)
+            .map_or(SignedDuration::ZERO, |monotonic| wall - monotonic);
         if paused > PAUSE_ALLOWANCE {
             debug!(
-                paused_ms = paused.num_milliseconds(),
+                paused_ms = paused.as_millis(),
                 "This host's wall clock has gone further than its monotonic clock since the last \
                  Binance server time read; reading it again before the request"
             );
@@ -209,33 +209,33 @@ impl ServerTime {
 
     /// The most this host's clock leads Binance's now, from the reads so far (see
     /// [`VenueClock::host_lead`]); negative when it trails. `None` before a read has succeeded.
-    pub(crate) fn host_lead(&self) -> Option<TimeDelta> {
+    pub(crate) fn host_lead(&self) -> Option<SignedDuration> {
         self.inner
             .clock
             .estimate
             .lock()
             .clock
-            .host_lead(Utc::now(), Instant::now())
+            .host_lead(Timestamp::now(), Instant::now())
     }
 
     /// How far behind Binance's true time a request signed by [`trailing_host`]'s clock can be
     /// stamped, for a test's lower bound. The server time is in whole milliseconds, so up to 1 ms
     /// is truncated. The estimate dates that server time to the moment its answer is received, so
-    /// the task scheduling and polling between the server time's `Utc::now()` and that moment also
+    /// the task scheduling and polling between the server time's `Timestamp::now()` and that moment also
     /// put the stamp behind: a few µs on an idle host, more under load, so 50 ms is allowed for
     /// them. The clock's drift allowance takes off a little more, negligible over a test. Every one
     /// of these makes the stamp earlier, never later.
     ///
     /// [`trailing_host`]: Self::trailing_host
     #[cfg(test)]
-    pub(crate) const TRAILING_HOST_BEHIND: TimeDelta = TimeDelta::milliseconds(1 + 50);
+    pub(crate) const TRAILING_HOST_BEHIND: SignedDuration = SignedDuration::from_millis(1 + 50);
 
     /// A clock read, at once, from a server whose time is always `lead` behind this host's.
     #[cfg(test)]
-    pub(crate) fn trailing_host(lead: TimeDelta) -> Self {
-        let lead_ms = lead.num_milliseconds();
-        let read: ReadServerTime =
-            Arc::new(move || Box::pin(async move { Ok(Utc::now().timestamp_millis() - lead_ms) }));
+    pub(crate) fn trailing_host(lead: SignedDuration) -> Self {
+        let read: ReadServerTime = Arc::new(move || {
+            Box::pin(async move { Ok((Timestamp::now() - lead).as_millisecond()) })
+        });
         Self::new(SigningClock::default(), read)
     }
 
@@ -309,7 +309,7 @@ impl ServerTime {
                 return;
             }
         };
-        let Some(server_time) = DateTime::<Utc>::from_timestamp_millis(millis) else {
+        let Ok(server_time) = Timestamp::from_millisecond(millis) else {
             drop(estimate);
             warn!(millis, "Binance server time is out of range; ignored");
             return;
@@ -319,9 +319,9 @@ impl ServerTime {
         }
         // Stamped before the answer arrived, so a bound on Binance's clock at its arrival.
         estimate.clock.observe(server_time, received);
-        let lead = estimate.clock.host_lead(Utc::now(), received);
+        let lead = estimate.clock.host_lead(Timestamp::now(), received);
         drop(estimate);
-        let host_lead_ms = lead.map(|lead| lead.num_milliseconds());
+        let host_lead_ms = lead.map(|lead| lead.as_millis());
         let round_trip_ms = round_trip.as_millis();
         if lead.is_some_and(clocks_apart) {
             warn!(
@@ -338,7 +338,7 @@ impl ServerTime {
 
 /// Whether a host clock leading Binance's by `lead` (trailing when negative) is far enough off it
 /// for a read to warn: as far as Binance refuses a stamp ahead of its clock.
-fn clocks_apart(lead: TimeDelta) -> bool {
+fn clocks_apart(lead: SignedDuration) -> bool {
     lead.abs() >= LEAD_WARN
 }
 
@@ -411,8 +411,8 @@ mod tests {
     #[test]
     fn the_resync_interval_and_warning_threshold_are_as_documented() {
         assert_eq!(RESYNC_AFTER, Duration::from_secs(300));
-        assert_eq!(LEAD_WARN, TimeDelta::seconds(1));
-        assert_eq!(PAUSE_ALLOWANCE, TimeDelta::seconds(1));
+        assert_eq!(LEAD_WARN, SignedDuration::from_secs(1));
+        assert_eq!(PAUSE_ALLOWANCE, SignedDuration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -446,11 +446,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn before_a_read_the_stamp_is_this_hosts_clock() {
         let clock = SigningClock::default();
-        let before = Utc::now().timestamp_millis();
+        let before = Timestamp::now().as_millisecond();
 
         let stamp = i64::try_from(clock.stamp_ms()).unwrap();
 
-        assert!(stamp >= before && stamp <= Utc::now().timestamp_millis());
+        assert!(stamp >= before && stamp <= Timestamp::now().as_millisecond());
     }
 
     #[tokio::test(start_paused = true)]
@@ -483,9 +483,9 @@ mod tests {
         assert_eq!(server_time.host_lead(), None);
         // Still this host's clock: read the bounds either side of the stamp, so a millisecond
         // passing between the reads cannot fail the check.
-        let before = Utc::now().timestamp_millis();
+        let before = Timestamp::now().as_millisecond();
         let stamp = i64::try_from(clock.stamp_ms()).unwrap();
-        assert!(stamp >= before && stamp <= Utc::now().timestamp_millis());
+        assert!(stamp >= before && stamp <= Timestamp::now().as_millisecond());
     }
 
     #[tokio::test(start_paused = true)]
@@ -584,7 +584,7 @@ mod tests {
         let last = server_time.last_read().unwrap();
         let after = |wall_ms: i64| {
             HostMoment::new(
-                last.time + TimeDelta::milliseconds(wall_ms),
+                last.time + SignedDuration::from_millis(wall_ms),
                 last.instant + Duration::from_secs(1),
             )
         };
@@ -640,14 +640,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_host_lead_compares_this_hosts_clock_with_the_estimate() {
         let clock = SigningClock::default();
-        let host_ms = Utc::now().timestamp_millis();
+        let host_ms = Timestamp::now().as_millisecond();
         let read: ReadServerTime = Arc::new(move || Box::pin(async move { Ok(host_ms - 2_000) }));
         let server_time = ServerTime::new(clock, read);
 
         server_time.ready().await;
 
         let lead = server_time.host_lead().unwrap();
-        assert!(lead >= TimeDelta::seconds(2) && lead < TimeDelta::seconds(3));
+        assert!(lead >= SignedDuration::from_secs(2) && lead < SignedDuration::from_secs(3));
     }
 
     /// A server time answer with a redirect is refused, not read as an unreadable time.
@@ -726,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn a_signed_request_is_stamped_on_the_server_time_read_before_it() {
         let server = MockServer::start().await;
-        let server_ms = Utc::now().timestamp_millis() - 3_600_000;
+        let server_ms = Timestamp::now().as_millisecond() - 3_600_000;
         mount_server_time(&server, server_ms).await;
         Mock::given(method("GET"))
             .and(path("/api/v3/account"))
@@ -744,7 +744,7 @@ mod tests {
             (server_ms..server_ms + 5_000).contains(&stamp),
             "stamped {stamp}, server time read {server_ms}"
         );
-        assert!(tracker.host_clock_lead().unwrap() > TimeDelta::minutes(59));
+        assert!(tracker.host_clock_lead().unwrap() > SignedDuration::from_mins(59));
     }
 
     /// A `-1021` reads the server time again before the error returns, so a retry is stamped on
@@ -752,7 +752,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_timestamp_reads_the_server_time_again_before_the_error_returns() {
         let server = MockServer::start().await;
-        mount_server_time(&server, Utc::now().timestamp_millis()).await;
+        mount_server_time(&server, Timestamp::now().as_millisecond()).await;
         Mock::given(method("GET"))
             .and(path("/api/v3/account"))
             .respond_with(ResponseTemplate::new(400).set_body_json(json!({
@@ -773,7 +773,7 @@ mod tests {
     #[tokio::test]
     async fn another_refusal_does_not_read_the_server_time_again() {
         let server = MockServer::start().await;
-        mount_server_time(&server, Utc::now().timestamp_millis()).await;
+        mount_server_time(&server, Timestamp::now().as_millisecond()).await;
         Mock::given(method("GET"))
             .and(path("/api/v3/account"))
             .respond_with(ResponseTemplate::new(400).set_body_json(json!({
@@ -795,7 +795,7 @@ mod tests {
         let read: ReadServerTime = Arc::new(move || {
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok(Utc::now().timestamp_millis() - behind_ms)
+                Ok(Timestamp::now().as_millisecond() - behind_ms)
             })
         });
         ServerTime::new(SigningClock::default(), read)
@@ -811,7 +811,7 @@ mod tests {
             (-1_000, true),
         ] {
             assert_eq!(
-                clocks_apart(TimeDelta::milliseconds(lead_ms)),
+                clocks_apart(SignedDuration::from_millis(lead_ms)),
                 apart,
                 "{lead_ms} ms"
             );
@@ -853,7 +853,7 @@ mod tests {
 
         let signing = tracker.signing_clock().unwrap();
         assert!(signing.venue().earliest_at(Instant::now()).is_some());
-        assert!(tracker.host_clock_lead().unwrap().abs() < TimeDelta::seconds(1));
+        assert!(tracker.host_clock_lead().unwrap().abs() < SignedDuration::from_secs(1));
         assert!(
             RateLimitTracker::new(WeightPool::Spot)
                 .signing_clock()

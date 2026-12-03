@@ -82,7 +82,7 @@ where
             .map(|ExchangeSub { channel, market }| {
                 WsMessage::text(
                     json!({
-                        "time": chrono::Utc::now().timestamp_millis(),
+                        "time": jiff::Timestamp::now().as_millisecond(),
                         "channel": channel.as_ref(),
                         "event": "subscribe",
                         "payload": [market.as_ref()]

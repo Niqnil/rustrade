@@ -40,7 +40,7 @@ use crate::exchange::lse::export::LseExportData;
 use crate::exchange::lse::historical::{CandleRow, CandleSeries};
 use crate::subscription::candle::CandleInterval;
 use crate::subscription::trade::PublicTrade;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parquet::basic::{ConvertedType, LogicalType, Repetition, TimeUnit, Type as PhysicalType};
 use parquet::column::reader::ColumnReaderImpl;
 use parquet::data_type::{ByteArrayType, DataType, DoubleType, Int32Type, Int64Type};
@@ -88,12 +88,12 @@ impl TimestampUnit {
         }
     }
 
-    fn to_time(self, value: i64) -> Result<DateTime<Utc>, LseError> {
+    fn to_time(self, value: i64) -> Result<Timestamp, LseError> {
         let time = match self {
-            Self::Millis => DateTime::from_timestamp_millis(value),
-            Self::Micros => DateTime::from_timestamp_micros(value),
+            Self::Millis => Timestamp::from_millisecond(value).ok(),
+            Self::Micros => Timestamp::from_microsecond(value).ok(),
             // Every `i64` of nanoseconds is a representable instant.
-            Self::Nanos => Some(DateTime::from_timestamp_nanos(value)),
+            Self::Nanos => Timestamp::from_nanosecond(i128::from(value)).ok(),
         };
         time.ok_or(LseError::TimestampNotRepresentable {
             value,
@@ -782,7 +782,7 @@ pub struct LseExportRows {
     /// The candle checks, for a candle file.
     candles: Option<CandleSeries>,
     /// The last trade's time, for the ordering check.
-    previous_trade: Option<DateTime<Utc>>,
+    previous_trade: Option<Timestamp>,
     decimal: DecimalText,
     /// Set once any error has been yielded.
     failed: bool,
@@ -803,7 +803,7 @@ impl std::fmt::Debug for LseExportRows {
 }
 
 impl Iterator for LseExportRows {
-    type Item = Result<(DateTime<Utc>, DataKind), LseError>;
+    type Item = Result<(Timestamp, DataKind), LseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
@@ -839,7 +839,7 @@ impl std::iter::FusedIterator for LseExportRows {}
 impl LseExportRows {
     /// Decode the next row, advancing through batches and row groups as they run out. `Ok(None)`
     /// means the file is exhausted.
-    fn read_next(&mut self) -> Result<Option<(DateTime<Utc>, DataKind)>, LseError> {
+    fn read_next(&mut self) -> Result<Option<(Timestamp, DataKind)>, LseError> {
         loop {
             let Some(cursor) = self.cursor.as_mut() else {
                 if self.group >= self.reader.num_row_groups() {
@@ -889,7 +889,7 @@ fn decode_candle(
     row: usize,
     series: &mut CandleSeries,
     decimal: &mut DecimalText,
-) -> Result<(DateTime<Utc>, DataKind), LseError> {
+) -> Result<(Timestamp, DataKind), LseError> {
     // Every column is read before any check, so the cursors stay in step even on an error.
     let time = columns.time.next_value(row)?.copied();
     let open = columns.open.next_value(row)?.copied();
@@ -925,10 +925,9 @@ fn decode_candle(
         .transpose()?;
     let session = date
         .map(|days| {
-            DateTime::UNIX_EPOCH
-                .date_naive()
-                .checked_add_signed(TimeDelta::days(i64::from(days)))
-                .ok_or_else(|| LseError::Deserialize {
+            jiff::civil::date(1970, 1, 1)
+                .checked_add(SignedDuration::from_hours(24 * i64::from(days)))
+                .map_err(|_| LseError::Deserialize {
                     message: format!("column date: {days} days from the epoch is not a date"),
                 })
         })
@@ -954,9 +953,9 @@ fn decode_trade(
     columns: &mut TradeCursor,
     plan: &TradeColumns,
     row: usize,
-    previous: &mut Option<DateTime<Utc>>,
+    previous: &mut Option<Timestamp>,
     decimal: &mut DecimalText,
-) -> Result<(DateTime<Utc>, DataKind), LseError> {
+) -> Result<(Timestamp, DataKind), LseError> {
     let time = columns.time.next_value(row)?.copied();
     let price = columns.price.next_value(row)?.copied();
     let size = columns.size.next_value(row)?.copied();
@@ -1025,6 +1024,8 @@ impl std::iter::FusedIterator for LseExportEvents {}
 mod tests {
     use super::*;
     use crate::subscription::candle::Candle;
+    use jiff::civil::DateTime;
+    use jiff::tz::Offset;
     use parquet::data_type::ByteArray;
     use parquet::file::properties::WriterProperties;
     use parquet::file::writer::SerializedFileWriter;
@@ -1133,14 +1134,14 @@ mod tests {
         file
     }
 
-    fn at(text: &str) -> DateTime<Utc> {
-        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+    fn at(text: &str) -> Timestamp {
+        Offset::UTC
+            .to_timestamp(DateTime::strptime("%Y-%m-%d %H:%M:%S", text).unwrap())
             .unwrap()
-            .and_utc()
     }
 
     fn ms(text: &str) -> i64 {
-        at(text).timestamp_millis()
+        at(text).as_millisecond()
     }
 
     fn some(values: &[f64]) -> Values {
@@ -1164,11 +1165,11 @@ mod tests {
     fn rows(
         file: &tempfile::NamedTempFile,
         data: LseExportData,
-    ) -> Vec<Result<(DateTime<Utc>, DataKind), LseError>> {
+    ) -> Vec<Result<(Timestamp, DataKind), LseError>> {
         read_export_rows(file.path(), data).unwrap().collect()
     }
 
-    fn candle(row: &Result<(DateTime<Utc>, DataKind), LseError>) -> (DateTime<Utc>, Candle) {
+    fn candle(row: &Result<(Timestamp, DataKind), LseError>) -> (Timestamp, Candle) {
         match row {
             Ok((time, DataKind::Candle(candle))) => (*time, *candle),
             other => panic!("candle expected, got {other:?}"),
@@ -1329,7 +1330,7 @@ mod tests {
 
     #[test]
     fn trades_keep_nanoseconds_and_ties_and_are_sized_in_units() {
-        let base = at("2026-11-25 15:00:00").timestamp_nanos_opt().unwrap();
+        let base = i64::try_from(at("2026-11-25 15:00:00").as_nanosecond()).unwrap();
         let file = write(
             TRADE_SCHEMA,
             vec![vec![
@@ -1350,7 +1351,10 @@ mod tests {
             })
             .collect();
         assert_eq!(decoded.len(), 3);
-        assert_eq!(decoded[0].0, DateTime::from_timestamp_nanos(base + 1));
+        assert_eq!(
+            decoded[0].0,
+            Timestamp::from_nanosecond(i128::from(base + 1)).unwrap()
+        );
         assert_eq!(decoded[0].0, decoded[1].0);
         assert_eq!(decoded[1].1.amount, Decimal::from_str("0.5").unwrap());
         assert_eq!(decoded[2].1.price, Decimal::from_str("277.8").unwrap());
@@ -1360,7 +1364,7 @@ mod tests {
 
     #[test]
     fn a_trade_stepping_back_or_of_another_kind_is_refused() {
-        let base = at("2026-11-25 15:00:00").timestamp_nanos_opt().unwrap();
+        let base = i64::try_from(at("2026-11-25 15:00:00").as_nanosecond()).unwrap();
         let backwards = write(
             TRADE_SCHEMA,
             vec![vec![
@@ -1401,7 +1405,7 @@ mod tests {
         let trades = write(
             TRADE_SCHEMA,
             vec![vec![
-                Values::I64(vec![instant.timestamp_nanos_opt().unwrap()]),
+                Values::I64(vec![i64::try_from(instant.as_nanosecond()).unwrap()]),
                 some(&[1.0]),
                 some(&[1.0]),
                 Values::Text(vec!["trade"]),
@@ -1410,7 +1414,7 @@ mod tests {
 
         assert_eq!(
             candle(&rows(&candles, MIN1)[0]).0,
-            instant + TimeDelta::minutes(1)
+            instant + SignedDuration::from_mins(1)
         );
         assert_eq!(
             rows(&trades, LseExportData::TradeSlice)[0]
@@ -1557,7 +1561,7 @@ mod tests {
         assert_eq!(time, at("2026-11-18 22:04:00"));
         assert_eq!(bar.trade_count, Some(u64::MAX));
 
-        let base = at("2026-11-25 15:00:00").timestamp_micros();
+        let base = at("2026-11-25 15:00:00").as_microsecond();
         let trades = write(
             "message schema {
                 REQUIRED INT64 time (TIMESTAMP_MICROS);
@@ -1574,7 +1578,7 @@ mod tests {
         let decoded = rows(&trades, LseExportData::TradeSlice);
         assert_eq!(
             decoded[0].as_ref().unwrap().0,
-            DateTime::from_timestamp_micros(base + 3).unwrap()
+            Timestamp::from_microsecond(base + 3).unwrap()
         );
     }
 

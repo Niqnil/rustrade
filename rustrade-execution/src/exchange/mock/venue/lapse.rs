@@ -6,38 +6,38 @@ use crate::{
     error::{ApiError, ExerciseRefusal, UnindexedApiError},
     exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity},
 };
-use chrono::{DateTime, NaiveDate, Utc};
-use rustrade_instrument::{calendar::Tz, instrument::name::InstrumentNameExchange};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use rustrade_instrument::instrument::name::InstrumentNameExchange;
 
 /// Where the venue's [`LapseDeadline`](crate::expiry::LapseDeadline) places for one option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LapseWindow {
     /// The instant from which the option takes no lapse instruction.
-    pub(super) deadline: DateTime<Utc>,
+    pub(super) deadline: Timestamp,
     /// The only day the option takes one on, under
     /// [`expiry_day_only`](crate::expiry::LapseDeadline::expiry_day_only).
     pub(super) expiry_day: Option<ExpiryDay>,
 }
 
 /// An option's expiry day: the date its expiry instant falls on in its session calendar's zone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExpiryDay {
-    date: NaiveDate,
-    zone: Tz,
+    date: Date,
+    zone: TimeZone,
 }
 
 impl ExpiryDay {
     /// The day `expiry` falls on in `zone`.
-    pub(super) fn of(expiry: DateTime<Utc>, zone: Tz) -> Self {
+    pub(super) fn of(expiry: Timestamp, zone: TimeZone) -> Self {
         Self {
-            date: expiry.with_timezone(&zone).date_naive(),
+            date: zone.to_datetime(expiry).date(),
             zone,
         }
     }
 
     /// Whether `instant` falls on this day, in its zone.
-    fn contains(&self, instant: DateTime<Utc>) -> bool {
-        instant.with_timezone(&self.zone).date_naive() == self.date
+    fn contains(&self, instant: Timestamp) -> bool {
+        self.zone.to_datetime(instant).date() == self.date
     }
 }
 
@@ -114,7 +114,7 @@ impl SimulatedVenue {
             });
         }
         self.assert_rule_placed(ExpiryRule::LapseDeadline, instrument);
-        if let Some(&LapseWindow {
+        if let Some(LapseWindow {
             deadline,
             expiry_day,
         }) = self.lapse_deadlines.get(instrument)
@@ -126,8 +126,10 @@ impl SimulatedVenue {
                     expiry_day: day.date,
                 });
             }
-            if now >= deadline {
-                return refuse(ExerciseRefusal::PastDeadline { deadline });
+            if now >= *deadline {
+                return refuse(ExerciseRefusal::PastDeadline {
+                    deadline: *deadline,
+                });
             }
         }
 

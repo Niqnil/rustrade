@@ -19,8 +19,8 @@ use crate::{
     },
     transformer::ExchangeTransformer,
 };
-use chrono::{DateTime, Utc};
 use futures_util::future::try_join_all;
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Transformer, error::SocketError, protocol::websocket::WsMessage, subscription::SubscriptionId,
@@ -313,14 +313,14 @@ pub struct BinanceFuturesOrderBookL2Update {
     pub subscription_id: SubscriptionId,
     #[serde(
         alias = "E",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     #[serde(
         alias = "T",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
-    pub time_engine: DateTime<Utc>,
+    pub time_engine: Timestamp,
     #[serde(alias = "U")]
     pub first_update_id: u64,
     #[serde(alias = "u")]
@@ -349,7 +349,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceFuturesOrderBookL2Up
             BinanceFuturesOrderBookL2Update,
         ),
     ) -> Self {
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
         Self(vec![Ok(MarketEvent {
             time_exchange: update.time_exchange,
             time_received,
@@ -382,8 +382,8 @@ mod tests {
         // Futures diffs carry BOTH "E" (broadcast) and "T" (matching-engine) time.
         // This is one of only two sites where both are `Some` and differ, so it
         // guards `OrderBookTimes` field ordering: a transposition would swap them.
-        let e = DateTime::from_timestamp_millis(1571889248277).unwrap(); // "E"
-        let t = DateTime::from_timestamp_millis(1571889248276).unwrap(); // "T"
+        let e = Timestamp::from_millisecond(1571889248277).unwrap(); // "E"
+        let t = Timestamp::from_millisecond(1571889248276).unwrap(); // "T"
         assert_ne!(e, t);
 
         let update = BinanceFuturesOrderBookL2Update {
@@ -442,8 +442,8 @@ mod tests {
             serde_json::from_str::<BinanceFuturesOrderBookL2Update>(input).unwrap(),
             BinanceFuturesOrderBookL2Update {
                 subscription_id: SubscriptionId::from("@depth@100ms|BTCUSDT"),
-                time_exchange: DateTime::from_timestamp_millis(1571889248277).unwrap(),
-                time_engine: DateTime::from_timestamp_millis(1571889248276).unwrap(),
+                time_exchange: Timestamp::from_millisecond(1571889248277).unwrap(),
+                time_engine: Timestamp::from_millisecond(1571889248276).unwrap(),
                 first_update_id: 157,
                 last_update_id: 160,
                 prev_last_update_id: 149,

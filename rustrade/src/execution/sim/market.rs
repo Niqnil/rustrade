@@ -200,14 +200,14 @@ impl VenueMarketUpdate for DataKind {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_data::{books::Level, subscription::book::OrderBookL1};
 
     fn book(bid: Option<Level>, ask: Option<Level>) -> DefaultInstrumentMarketData {
         DefaultInstrumentMarketData {
             l1: OrderBookL1 {
-                last_update_time: DateTime::<Utc>::MIN_UTC,
+                last_update_time: Timestamp::MIN,
                 best_bid: bid,
                 best_ask: ask,
             },
@@ -284,8 +284,8 @@ mod tests {
         }
     }
 
-    fn instant(seconds: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+    fn instant(seconds: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + seconds).unwrap()
     }
 
     fn trade(price: Decimal) -> DataKind {
@@ -435,8 +435,8 @@ mod tests {
     #[test]
     fn a_kind_without_bars_reports_no_bar() {
         let event = MarketEvent {
-            time_exchange: DateTime::<Utc>::MIN_UTC,
-            time_received: DateTime::<Utc>::MIN_UTC,
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
             exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
             instrument: InstrumentIndex::new(0),
             kind: LastPrice(dec!(100)),
@@ -454,8 +454,8 @@ mod tests {
     #[test]
     fn a_kind_that_says_nothing_about_freshness_is_always_fresh() {
         let event = MarketEvent {
-            time_exchange: DateTime::<Utc>::MIN_UTC,
-            time_received: DateTime::<Utc>::MIN_UTC,
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
             exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
             instrument: InstrumentIndex::new(0),
             kind: LastPrice(dec!(100)),

@@ -7,7 +7,7 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{NaiveDate, TimeZone, Utc};
+use jiff::{Timestamp, civil::Date};
 use rustrade_data::{
     earnings::{EarningsProvider, ReleaseStatus, ReleaseTiming},
     exchange::sec_edgar::{Cik, CompanyTicker, SecEdgarClient, SecEdgarError},
@@ -21,8 +21,8 @@ use wiremock::{
 const USER_AGENT: &str = "Test Suite tests@example.com";
 const CIK: Cik = Cik::new(1234);
 
-fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+fn date(y: i16, m: i8, d: i8) -> Date {
+    jiff::civil::date(y, m, d)
 }
 
 async fn client(server: &MockServer) -> SecEdgarClient {
@@ -171,13 +171,13 @@ async fn each_period_gets_its_latest_results_8k_dated_by_its_header() {
     mount_header(&server, "0000001234-26-000001", "20260105090000", 0).await;
     mount_header(&server, "0000001234-26-000007", "20260702090000", 0).await;
 
-    let before = Utc::now();
+    let before = Timestamp::now();
     let releases = client(&server)
         .await
         .earnings_releases(CIK, "XYZ", date(2026, 1, 1), date(2026, 12, 31))
         .await
         .unwrap();
-    let after = Utc::now();
+    let after = Timestamp::now();
 
     let summary: Vec<_> = releases
         .iter()
@@ -190,19 +190,19 @@ async fn each_period_gets_its_latest_results_8k_dated_by_its_header() {
                 date(2025, 12, 31),
                 date(2026, 1, 28),
                 ReleaseTiming::AfterClose,
-                Utc.with_ymd_and_hms(2026, 1, 28, 21, 30, 5).unwrap(),
+                "2026-01-28T21:30:05Z".parse::<jiff::Timestamp>().unwrap(),
             ),
             (
                 date(2026, 3, 31),
                 date(2026, 4, 22),
                 ReleaseTiming::DuringSession,
-                Utc.with_ymd_and_hms(2026, 4, 22, 16, 0, 0).unwrap(),
+                "2026-04-22T16:00:00Z".parse::<jiff::Timestamp>().unwrap(),
             ),
             (
                 date(2026, 6, 30),
                 date(2026, 7, 14),
                 ReleaseTiming::BeforeOpen,
-                Utc.with_ymd_and_hms(2026, 7, 14, 10, 30, 38).unwrap(),
+                "2026-07-14T10:30:38Z".parse::<jiff::Timestamp>().unwrap(),
             ),
         ]
     );

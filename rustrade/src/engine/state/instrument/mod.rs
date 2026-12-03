@@ -17,9 +17,9 @@ use crate::{
     },
     statistic::summary::instrument::TearSheetGenerator,
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
 use itertools::Either;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_data::event::MarketEvent;
 use rustrade_execution::{
@@ -1881,8 +1881,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   ([`TearSheetGenerator::time_engine_start`]), and at DEBUG when it is older: a venue whose
     ///   stream opens by replaying recent flows, as Hyperliquid's does, sends ones that predate the
     ///   session. The session start is the `time_engine_start` given to the
-    ///   [`EngineStateBuilder`](crate::engine::state::builder::EngineStateBuilder), `Utc::now` by
-    ///   default; a run over historical flows should set it, or its flows all log at DEBUG.
+    ///   [`EngineStateBuilder`](crate::engine::state::builder::EngineStateBuilder),
+    ///   `Timestamp::now` by default; a run over historical flows should set it, or its flows all
+    ///   log at DEBUG.
     /// - A flow that names the loan it is the charge on ([`CashFlow::loan`]), whenever it is
     ///   stamped: applied, as below, to the open position that the order that took the loan opened
     ///   or added to (it is in
@@ -1894,8 +1895,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   traded yet, as one resting on the book, or traded only into an earlier position, or only
     ///   reduced this one. Logged at WARN when the flow is no older than the session start, and
     ///   at DEBUG when it is older, as for [`NoOpenPosition`](CarryUpdate::NoOpenPosition). A
-    ///   position seeded with [`PositionSeed`](super::position::PositionSeed) names no order, so a
-    ///   charge on a loan taken before the seed is not applied to it.
+    ///   position seeded with [`PositionSeed`](super::position::PositionSeed) names only the
+    ///   orders given to
+    ///   [`PositionSeed::with_orders_enter`](super::position::PositionSeed::with_orders_enter),
+    ///   and its seeded carry ([`with_carry`](super::position::PositionSeed::with_carry),
+    ///   [`with_carry_base`](super::position::PositionSeed::with_carry_base)) must leave out the
+    ///   charges on their loans, which are applied whenever stamped.
     /// - [`SeveralOpen`](CarryUpdate::SeveralOpen) for a flow that names no loan under
     ///   [`OmsMode::Hedging`]: the venue charges the instrument, not a slot, so which position the
     ///   flow belongs to is unknown. WARN.
@@ -3082,7 +3087,7 @@ where
 /// Generates an indexed [`InstrumentStates`]. Uses default values for
 pub fn generate_indexed_instrument_states<'a, FnPosMan, FnOrders, FnInsData, InstrumentData>(
     instruments: &'a IndexedInstruments,
-    time_engine_start: DateTime<Utc>,
+    time_engine_start: Timestamp,
     position_manager_init: FnPosMan,
     orders_init: FnOrders,
     instrument_data_init: FnInsData,
@@ -3212,6 +3217,7 @@ fn on_borrow_period<AssetKey, InstrumentKey>(
 mod tests {
     use super::*;
     use crate::engine::state::{EngineState, order::in_flight_recorder::InFlightRequestRecorder};
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         cash_flow::CashFlowLoan,
@@ -3234,10 +3240,10 @@ mod tests {
     };
 
     /// When a test's in-flight request was sent; no test here depends on its value.
-    const TIME_SENT: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+    const TIME_SENT: Timestamp = Timestamp::MIN;
 
     const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
-    const TIME: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
+    const TIME: Timestamp = Timestamp::MIN;
 
     /// The single instrument every test here trades, as an owned [`InstrumentState`] in the
     /// requested [`OmsMode`].
@@ -5112,15 +5118,15 @@ mod tests {
     }
 
     /// `seconds` after [`TIME`], the session start and the harness fills' time.
-    fn after(seconds: i64) -> DateTime<Utc> {
-        TIME + chrono::TimeDelta::seconds(seconds)
+    fn after(seconds: i64) -> Timestamp {
+        TIME + SignedDuration::from_secs(seconds)
     }
 
     /// A funding payment for the harness instrument, in `asset`, posted at `time`.
     fn funding(
         asset: AssetIndex,
         amount: Decimal,
-        time: DateTime<Utc>,
+        time: Timestamp,
     ) -> CashFlow<AssetIndex, InstrumentIndex> {
         CashFlow::new(
             rustrade_execution::cash_flow::CashFlowKind::Funding {
@@ -5207,7 +5213,7 @@ mod tests {
     fn interest(
         asset: AssetIndex,
         timing: InterestTiming,
-        time: DateTime<Utc>,
+        time: Timestamp,
         period: Option<CashFlowPeriod>,
     ) -> CashFlow<AssetIndex, InstrumentIndex> {
         CashFlow::new(
@@ -5550,7 +5556,7 @@ mod tests {
         assert_eq!(netting_carry(&state), dec!(-0.25));
     }
 
-    /// A seeded position names no order, so a charge on a loan is not given to it.
+    /// A seeded position given no orders names none, so a charge on a loan is not given to it.
     #[test]
     fn a_charge_on_a_loan_is_not_given_to_a_seeded_position() {
         let mut state = instrument_state(OmsMode::Netting);
@@ -5573,6 +5579,116 @@ mod tests {
 
         assert_eq!(update, CarryUpdate::LoanOfOtherOrder);
         assert_eq!(netting_carry(&state), Decimal::ZERO);
+    }
+
+    /// A charge on the loan of an order given to `PositionSeed::with_orders_enter` is the seeded
+    /// position's whenever it is stamped, even before the seed's `time_enter`, as for a position
+    /// built from that order's fill; it adds to the seeded carry. A charge on another order's
+    /// loan is still left out.
+    #[test]
+    fn a_charge_on_the_loan_of_a_seeded_order_is_applied_whenever_stamped() {
+        let mut state = instrument_state(OmsMode::Netting);
+        let quote = state.instrument.underlying.quote;
+        crate::engine::state::position::PositionSeed::new(
+            "btc_usdt",
+            Side::Sell,
+            dec!(1),
+            dec!(100),
+            after(1800),
+        )
+        .with_carry(dec!(-1))
+        .with_orders_enter([OrderId::new("opened"), OrderId::new("added")])
+        .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
+        .unwrap();
+
+        for (case, order, flow) in [
+            (
+                "the opening order's charge, stamped at the start of its hour, before the seed",
+                "opened",
+                interest(quote, InterestTiming::OnBorrow, after(0), hour_from(0)),
+            ),
+            (
+                "an adding order's charge, stamped after the seed",
+                "added",
+                interest(quote, InterestTiming::OnBorrow, after(3600), None),
+            ),
+        ] {
+            let (update, warnings) =
+                count_warnings(|| state.update_from_cash_flow(&lent_by(flow, order, 0)));
+            assert_eq!(update, CarryUpdate::Applied, "{case}");
+            assert_eq!(warnings, 0, "{case}");
+        }
+        assert_eq!(netting_carry(&state), dec!(-1.5));
+
+        let update = state.update_from_cash_flow(&lent_by(
+            interest(quote, InterestTiming::OnBorrow, after(0), hour_from(0)),
+            "another",
+            0,
+        ));
+        assert_eq!(update, CarryUpdate::LoanOfOtherOrder);
+        assert_eq!(netting_carry(&state), dec!(-1.5));
+    }
+
+    /// A seeded order that fills again into the seeded position, as one resting at the seed may,
+    /// is not listed twice.
+    #[test]
+    fn a_seeded_order_that_fills_again_is_listed_once() {
+        let mut state = instrument_state(OmsMode::Netting);
+        let quote = state.instrument.underlying.quote;
+        crate::engine::state::position::PositionSeed::new(
+            "btc_usdt",
+            Side::Sell,
+            dec!(1),
+            dec!(100),
+            after(1800),
+        )
+        .with_orders_enter([OrderId::new("resting")])
+        .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
+        .unwrap();
+        assert_eq!(
+            state.position.positions[&PositionId::NETTING].orders_enter,
+            [OrderId::new("resting")]
+        );
+
+        assert!(fill_after(&mut state, "resting", Side::Sell, dec!(1), 3600).is_none());
+        assert!(fill_after(&mut state, "other", Side::Sell, dec!(1), 3700).is_none());
+
+        assert_eq!(
+            state.position.positions[&PositionId::NETTING].orders_enter,
+            ["resting", "other"].map(OrderId::new)
+        );
+    }
+
+    /// The same order given to two hedging seeds on one instrument is not refused, as the
+    /// builder's rustdoc says, and a charge on its loan is then left out as `SeveralOpen`.
+    #[test]
+    fn a_charge_on_the_loan_of_an_order_given_to_two_hedging_seeds_is_left_out() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let quote = state.instrument.underlying.quote;
+        for slot in ["a", "b"] {
+            crate::engine::state::position::PositionSeed::new(
+                "btc_usdt",
+                Side::Sell,
+                dec!(1),
+                dec!(100),
+                after(1800),
+            )
+            .with_position_id(PositionId::new(slot))
+            .with_orders_enter([OrderId::new("both")])
+            .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
+            .unwrap();
+        }
+
+        let (update, warnings) = count_warnings(|| {
+            state.update_from_cash_flow(&lent_by(
+                interest(quote, InterestTiming::OnBorrow, after(3600), None),
+                "both",
+                0,
+            ))
+        });
+
+        assert_eq!(update, CarryUpdate::SeveralOpen);
+        assert_eq!(warnings, 1);
     }
 
     #[test]
@@ -6038,7 +6154,7 @@ mod tests {
 
         let before = state.tear_sheet.clone();
         let mut free = fill_charging(Side::Buy, Decimal::ZERO, quote, Decimal::ZERO);
-        free.time_exchange = TIME + chrono::TimeDelta::days(1);
+        free.time_exchange = TIME + SignedDuration::from_hours(24);
         let (_, warnings) = count_warnings(|| state.update_from_trade(&free));
         assert_eq!(warnings, 1);
         assert_eq!(state.tear_sheet, before);
@@ -6164,7 +6280,7 @@ mod tests {
             DatedFeeModel::new(
                 per_contract(dec!(1)),
                 vec![FeeChange::new(
-                    TIME + chrono::TimeDelta::seconds(1),
+                    TIME + SignedDuration::from_secs(1),
                     per_contract(dec!(3)),
                 )],
             )
@@ -6181,7 +6297,7 @@ mod tests {
 
         let mut after = fill(OrderId::new("b"), Side::Buy, dec!(1));
         after.id = TradeId::new("b1");
-        after.time_exchange = TIME + chrono::TimeDelta::seconds(1);
+        after.time_exchange = TIME + SignedDuration::from_secs(1);
         let _ = state.update_from_trade(&after);
         assert_eq!(fees(&state), dec!(4), "from the change");
     }

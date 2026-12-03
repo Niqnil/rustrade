@@ -5,7 +5,7 @@
 //! strike in thousandths as eight digits. The standard pads the root to six characters with spaces;
 //! neither provider does, and neither does anything here.
 
-use chrono::NaiveDate;
+use jiff::{civil::Date, tz::Offset};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rustrade_instrument::instrument::{
     kind::option::OptionKind, market_data::kind::MarketDataOptionContract,
@@ -48,7 +48,7 @@ pub(crate) fn symbol(root: &str, contract: &MarketDataOptionContract) -> Option<
     Some(format_smolstr!(
         "{}{}{right}{thousandths:08}",
         root.to_uppercase_smolstr(),
-        contract.expiry.date_naive().format("%y%m%d"),
+        Offset::UTC.to_datetime(contract.expiry).strftime("%y%m%d"),
     ))
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn root(symbol: &str) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Parsed<'a> {
     pub(crate) root: &'a str,
-    pub(crate) expiry: NaiveDate,
+    pub(crate) expiry: Date,
     pub(crate) kind: OptionKind,
     pub(crate) strike: Decimal,
 }
@@ -94,8 +94,10 @@ pub(crate) fn parse(symbol: &str) -> Option<Parsed<'_>> {
     let suffix = &symbol[root.len()..];
     let number = |range: std::ops::Range<usize>| suffix[range].parse::<u32>().ok();
 
-    let year = 2000 + i32::try_from(number(0..2)?).ok()?;
-    let expiry = NaiveDate::from_ymd_opt(year, number(2..4)?, number(4..6)?)?;
+    let year = 2000 + i16::try_from(number(0..2)?).ok()?;
+    let month = i8::try_from(number(2..4)?).ok()?;
+    let day = i8::try_from(number(4..6)?).ok()?;
+    let expiry = Date::new(year, month, day).ok()?;
     let kind = match suffix.as_bytes()[6] {
         b'C' => OptionKind::Call,
         _ => OptionKind::Put,
@@ -114,7 +116,7 @@ pub(crate) fn parse(symbol: &str) -> Option<Parsed<'_>> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_instrument::instrument::kind::option::OptionExercise;
 
@@ -122,7 +124,7 @@ mod tests {
         MarketDataOptionContract {
             kind,
             exercise: OptionExercise::American,
-            expiry: expiry.parse::<DateTime<Utc>>().unwrap(),
+            expiry: expiry.parse::<Timestamp>().unwrap(),
             strike,
         }
     }
@@ -191,7 +193,7 @@ mod tests {
     fn a_symbol_is_read_back_into_its_parts_exactly() {
         let put = parse("SPY261130P00505000").unwrap();
         assert_eq!(put.root, "SPY");
-        assert_eq!(put.expiry, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        assert_eq!(put.expiry, jiff::civil::date(2026, 11, 30));
         assert_eq!(put.kind, OptionKind::Put);
         // Normalised, so it prints and serialises as `505` rather than `505.000`.
         assert_eq!(put.strike.to_string(), "505");
@@ -230,7 +232,9 @@ mod tests {
             let contract = MarketDataOptionContract {
                 kind: parsed.kind,
                 exercise: OptionExercise::American,
-                expiry: parsed.expiry.and_hms_opt(20, 0, 0).unwrap().and_utc(),
+                expiry: Offset::UTC
+                    .to_timestamp(parsed.expiry.at(20, 0, 0, 0))
+                    .unwrap(),
                 strike: parsed.strike,
             };
 

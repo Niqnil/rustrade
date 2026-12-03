@@ -47,6 +47,7 @@
 // Test code: unwrap/expect panics are the correct failure mode for test assertions
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -383,8 +384,8 @@ async fn test_fetch_trades_and_cash_flows() {
     init_logging();
 
     let client = AlpacaClient::new(test_config());
-    let end = chrono::Utc::now();
-    let start = end - chrono::TimeDelta::days(30);
+    let end = Timestamp::now();
+    let start = end - SignedDuration::from_hours(720);
 
     let trades = client
         .fetch_trades(start, end, &[])
@@ -427,8 +428,8 @@ async fn test_fetch_option_events() {
     init_logging();
 
     let client = AlpacaClient::new(test_config());
-    let end = chrono::Utc::now();
-    let start = end - chrono::TimeDelta::days(30);
+    let end = Timestamp::now();
+    let start = end - SignedDuration::from_hours(720);
 
     let read = client
         .fetch_option_events(start, end)
@@ -469,10 +470,7 @@ async fn paper_get(path: &str) -> (reqwest::StatusCode, serde_json::Value) {
 
 /// The symbol of a listed SPY call expiring on `expiry` (any day from `expiry` on when `from_on`),
 /// which the account holds no position in; `None` when Alpaca lists none.
-async fn unheld_spy_call(
-    expiry: chrono::NaiveDate,
-    from_on: bool,
-) -> Option<InstrumentNameExchange> {
+async fn unheld_spy_call(expiry: Date, from_on: bool) -> Option<InstrumentNameExchange> {
     let dates = if from_on {
         format!("expiration_date_gte={expiry}")
     } else {
@@ -510,22 +508,23 @@ async fn unheld_spy_call(
 #[tokio::test]
 #[ignore]
 async fn test_instruct_exercise_without_a_position() {
-    use chrono_tz::America::New_York;
     use rustrade_execution::{
         client::OptionExerciseClient,
         error::{ApiError, ClientError, ExerciseRefusal},
         exercise::{ExerciseInstruction, ExerciseQuantity},
     };
+    use rustrade_instrument::zone;
 
     init_logging();
     let client = AlpacaClient::new(test_config());
     let lapse = ExerciseInstruction::Lapse {
         contracts: ExerciseQuantity::WholePosition,
     };
-    let now = chrono::Utc::now();
-    let today = now.with_timezone(&New_York).date_naive();
+    let now = Timestamp::now();
+    let new_york = zone::new_york();
+    let today = new_york.to_datetime(now).date();
 
-    let later = unheld_spy_call(today + chrono::TimeDelta::days(1), true)
+    let later = unheld_spy_call(today.tomorrow().unwrap(), true)
         .await
         .expect("a listed SPY call expiring after today, not held");
     let not_today = client.instruct_exercise(&later, lapse).await;
@@ -538,7 +537,7 @@ async fn test_instruct_exercise_without_a_position() {
     assert!(
         later
             .name()
-            .contains(&expiry_day.format("%y%m%d").to_string()),
+            .contains(&expiry_day.strftime("%y%m%d").to_string()),
         "{expiry_day} is {later}'s expiry"
     );
 
@@ -563,9 +562,10 @@ async fn test_instruct_exercise_without_a_position() {
     match on_the_day.expect_err("refused") {
         ClientError::Api(ApiError::ExerciseRefused(ExerciseRefusal::NoPosition)) => {}
         ClientError::Api(ApiError::ExerciseRefused(ExerciseRefusal::PastDeadline { deadline })) => {
-            println!("Deadline: {}", deadline.with_timezone(&New_York));
-            assert!(deadline <= chrono::Utc::now(), "the deadline has passed");
-            assert_eq!(deadline.with_timezone(&New_York).date_naive(), today);
+            let deadline_in_new_york = new_york.to_datetime(deadline);
+            println!("Deadline: {deadline_in_new_york}");
+            assert!(deadline <= Timestamp::now(), "the deadline has passed");
+            assert_eq!(deadline_in_new_york.date(), today);
         }
         other => panic!("expected NoPosition or PastDeadline for {expiring}, got {other:?}"),
     }
@@ -586,10 +586,7 @@ async fn test_place_and_cancel_limit_order() {
 
     let instrument = spy_instrument();
     let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!(
-        "test-order-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("test-order-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
@@ -678,10 +675,7 @@ async fn assert_snapshot_lists_the_order_then_drops_it(
 ) {
     let client = AlpacaClient::new(test_config());
     let instruments = [instrument.clone()];
-    let cid = ClientOrderId::new(format!(
-        "test-listed-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let cid = ClientOrderId::new(format!("test-listed-{}", Timestamp::now().as_millisecond()));
     let key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
         instrument: &instrument,
@@ -841,10 +835,7 @@ async fn reports_of_a_resting_order(
         .account_stream(&[], &instruments)
         .await
         .expect("account_stream failed");
-    let cid = ClientOrderId::new(format!(
-        "test-terms-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let cid = ClientOrderId::new(format!("test-terms-{}", Timestamp::now().as_millisecond()));
     let key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
         instrument,
@@ -995,7 +986,7 @@ async fn assert_a_replaced_order_is_followed(
         .expect("account_stream failed");
     let old_cid = ClientOrderId::new(format!(
         "test-replace-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
     let key = |cid: &ClientOrderId| OrderKey {
         exchange: ExchangeId::AlpacaBroker,
@@ -1242,10 +1233,7 @@ async fn test_place_crypto_limit_order() {
 
     let instrument = btc_instrument();
     let strategy = StrategyId::new("test-crypto");
-    let order_cid = ClientOrderId::new(format!(
-        "test-btc-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("test-btc-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
@@ -1392,10 +1380,8 @@ async fn test_account_stream_with_order() {
 
     let instrument = spy_instrument();
     let strategy = StrategyId::new("test-stream");
-    let order_cid = ClientOrderId::new(format!(
-        "stream-test-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid =
+        ClientOrderId::new(format!("stream-test-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
@@ -1504,10 +1490,7 @@ async fn test_place_and_cancel_stop_order() {
 
     let instrument = spy_instrument();
     let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!(
-        "test-stop-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("test-stop-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
@@ -1595,10 +1578,7 @@ async fn test_place_and_cancel_trailing_stop_order() {
 
     let instrument = spy_instrument();
     let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!(
-        "test-trail-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let order_cid = ClientOrderId::new(format!("test-trail-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::AlpacaBroker,
@@ -1695,7 +1675,7 @@ async fn test_place_and_cancel_bracket_order_with_stop() {
     let strategy = StrategyId::new("test-bracket");
     let order_cid = ClientOrderId::new(format!(
         "test-bracket-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
 
     // Bracket order with stop-loss as a simple stop order
@@ -1808,7 +1788,7 @@ async fn test_place_and_cancel_bracket_order_with_stop_limit() {
     let strategy = StrategyId::new("test-bracket-sl");
     let order_cid = ClientOrderId::new(format!(
         "test-bracket-sl-{}",
-        chrono::Utc::now().timestamp_millis()
+        Timestamp::now().as_millisecond()
     ));
 
     // Bracket order with stop-loss as a stop-limit order

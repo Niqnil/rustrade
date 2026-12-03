@@ -192,16 +192,21 @@ is a *missed* mutant: behaviour that no test pins.
 Only the mutated crate's own tests run against each mutant. A mutant in `rustrade-execution`
 that only a test in `rustrade` would catch is therefore reported as missed.
 
-CI's `cargo mutants` job runs it on the lines each PR changes. The job is informational, so
-it stays green when a mutant is missed. It is split into shards that each test a share of the
-mutants. Each shard's job summary lists the mutants it missed, and the first few are also
-annotated on their lines in the PR's diff (GitHub caps how many annotations a job shows). For
-each one, either:
+CI's `cargo mutants` job runs it on the lines each PR into `develop` changes. The job is
+informational, so it stays green when a mutant is missed. It is split into shards that each test a
+share of the mutants. Each shard's job summary lists the mutants it missed, and the first few are
+also annotated on their lines in the PR's diff (GitHub caps how many annotations a job shows). Its
+log ends with the same counts, also for a shard stopped before it tested all its mutants. For each
+missed mutant, either:
 
 - **add a test that fails on the mutant**, or
 - **explain in the PR why it is equivalent**: the change cannot alter anything observable, for
   example `<` against `<=` where the two operands can never be equal, or
 - **name the test in another crate that catches it**.
+
+The job does not run on a PR into `main`, which is the release PR (`develop` into `main`). Its diff
+is the whole release cycle, thousands of mutants, more than the shards can test in their time, and
+each of them was already tested on the PR into `develop` that brought it in.
 
 To run the same check locally, on your committed changes:
 
@@ -315,11 +320,17 @@ We use a **two-PR flow** so `develop` and `main` stay in sync — the version bu
    GitHub Release is created for it.
 
    Publishing uses crates.io [Trusted Publishing](https://crates.io/docs/trusted-publishing): the
-   workflow holds no crates.io token. Each crate's **Settings → Trusted Publishing** lists a GitHub
-   publisher with owner `Niqnil`, repository `rustrade`, workflow `publish.yml` and environment
-   `release`. The `release` environment (**Settings → Environments**) only deploys from tags
-   matching `v*`. A crate missing that publisher fails the release when its turn comes, after the
-   crates before it in the publish order are already out; add it and re-run.
+   workflow stores no crates.io token. It exchanges its OIDC identity for a token that lasts
+   30 minutes, and no long-lived token exists, so there is nothing to rotate or expire. A failed
+   release is therefore not an expired token. (Only a new crate's first publish, done by hand,
+   uses an API token; see below.)
+
+   Each crate's **Settings → Trusted Publishing** lists a GitHub publisher with owner `Niqnil`,
+   repository `rustrade`, workflow `publish.yml` and environment `release`. The entry and the
+   workflow must agree: removing or editing the entry, or renaming `publish.yml`, the environment
+   or the repository, breaks publishing. The `release` environment (**Settings → Environments**)
+   only deploys from tags matching `v*`. A crate missing that publisher fails the release when its
+   turn comes, after the crates before it in the publish order are already out; add it and re-run.
 
    **A new crate** cannot publish this way until it exists on crates.io. Publish its first version
    by hand with a short-lived API token scoped to `publish-new`, revoke the token, then add the

@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::asset::{SameAsset, name::AssetNameExchange};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub struct AssetBalance<AssetKey> {
     /// state can be older than the read, never newer. Erring early costs little: a stream event
     /// from between the stamp and the read that arrives after the balance applies over it, and
     /// restates what the balance already held, or older holdings until the next event.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 }
 
 /// Per-asset margin debt detail for venues that report borrowing on a per-asset basis
@@ -278,7 +278,7 @@ pub struct AssetBalanceUpdate<AssetKey> {
     /// Partial `free`/`locked` payload delivered by the WS stream.
     pub update: BalanceUpdate,
     /// Exchange-reported timestamp of the update.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 }
 
 #[cfg(test)]

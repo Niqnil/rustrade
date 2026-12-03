@@ -22,14 +22,14 @@
 //! use rustrade_data::exchange::alpaca::options::{
 //!     AlpacaOptionsClient, AlpacaOptionContractQuery, AlpacaOptionFeed,
 //! };
-//! use chrono::NaiveDate;
+//! use jiff::civil::Date;
 //!
 //! let client = AlpacaOptionsClient::from_env()?;
 //!
 //! // Discover AAPL options expiring in next 30 days
 //! let query = AlpacaOptionContractQuery::new(vec!["AAPL".into()])
-//!     .expiration_gte(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-//!     .expiration_lte(NaiveDate::from_ymd_opt(2024, 1, 31).unwrap());
+//!     .expiration_gte(jiff::civil::date(2024, 1, 1))
+//!     .expiration_lte(jiff::civil::date(2024, 1, 31));
 //!
 //! let contracts = client.fetch_contracts(&query).await?;
 //!

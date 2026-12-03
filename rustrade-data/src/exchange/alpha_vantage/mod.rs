@@ -17,6 +17,9 @@
 //!
 //! A free key allows 25 requests a day across all four. Each read is one request per company,
 //! so dividends and splits for a pool of 100 companies take 200 requests, eight days' allowance.
+//! To count them across clients and programs sharing a key, give the client a
+//! [`RequestAllowance`](crate::exchange::allowance::RequestAllowance)
+//! ([`AlphaVantageClient::with_allowance`]).
 //!
 //! # Data use
 //! Alpha Vantage's terms of service (<https://www.alphavantage.co/terms_of_service/>) grant the
@@ -40,8 +43,10 @@
 //!   session bound (see [`AlphaVantageClient::earnings_history`]), never earlier than it was
 //!   public; its exact time is not known. One whose bound has not passed is known when fetched.
 //! - **Dividend amounts are as paid**, not adjusted for later splits. A dividend is known at the
-//!   end of its declaration date, or, with none given, only from its ex-date. Alpha Vantage gives
-//!   no currency and does not mark a dividend as regular or special.
+//!   end of its declaration date, or, with none given, only from its ex-date. For some funds the
+//!   declaration date is the year's schedule, which dates the ex-date but not the amount (see
+//!   ["Point in time"](crate::dividends#point-in-time)). Alpha Vantage gives no currency and
+//!   does not mark a dividend as regular or special.
 //! - **Splits carry no declaration date**, so they are known only once they take effect.
 //! - **An unknown symbol reads as one with no dividends or splits**: Alpha Vantage answers both
 //!   with an empty list. Its earnings history, by contrast, tells an unknown symbol apart

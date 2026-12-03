@@ -7,8 +7,8 @@
 //! the consumer's.
 
 use crate::order::id::{ClientOrderId, OrderId};
-use chrono::{DateTime, Utc};
 use derive_more::From;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -63,7 +63,7 @@ pub struct CashFlow<AssetKey, InstrumentKey> {
     /// The time the venue stamps the flow with: when it posted the flow, unless its producer
     /// documents otherwise. A venue may stamp a charge at the start of the period it is for, as
     /// Binance stamps its margin interest; such a producer also sets [`period`](Self::period).
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// The venue's identifier for the flow, when it gives one. See [`CashFlowId`].
     pub id: Option<CashFlowId>,
     /// The period the flow is for, when its producer knows it, such as the charging period a
@@ -103,7 +103,7 @@ impl<AssetKey, InstrumentKey> CashFlow<AssetKey, InstrumentKey> {
         asset: AssetKey,
         amount: Decimal,
         instrument: Option<InstrumentKey>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         id: Option<CashFlowId>,
     ) -> Self {
         Self {
@@ -140,7 +140,7 @@ impl<AssetKey, InstrumentKey> CashFlow<AssetKey, InstrumentKey> {
 #[non_exhaustive]
 pub struct CashFlowLoan {
     /// When the venue lent: its time for accepting the order that borrowed.
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
     /// The venue's id for the order that borrowed, as its [`Trade`](crate::trade::Trade)s carry
     /// it in [`order_id`](crate::trade::Trade::order_id).
     pub order_id: OrderId,
@@ -150,7 +150,7 @@ pub struct CashFlowLoan {
 
 impl CashFlowLoan {
     /// The loan taken at `time` by the order with venue id `order_id` and client id `cid`.
-    pub fn new(time: DateTime<Utc>, order_id: OrderId, cid: ClientOrderId) -> Self {
+    pub fn new(time: Timestamp, order_id: OrderId, cid: ClientOrderId) -> Self {
         Self {
             time,
             order_id,
@@ -166,28 +166,28 @@ impl CashFlowLoan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "CashFlowPeriodFields")]
 pub struct CashFlowPeriod {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 }
 
 impl CashFlowPeriod {
     /// The period from `start` to `end`, or `None` when `end` is not after `start`.
-    pub fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Option<Self> {
+    pub fn new(start: Timestamp, end: Timestamp) -> Option<Self> {
         (start < end).then_some(Self { start, end })
     }
 
     /// When the period starts: the first instant in it.
-    pub fn start(&self) -> DateTime<Utc> {
+    pub fn start(&self) -> Timestamp {
         self.start
     }
 
     /// When the period ends: the first instant after it.
-    pub fn end(&self) -> DateTime<Utc> {
+    pub fn end(&self) -> Timestamp {
         self.end
     }
 
     /// Whether `time` is in the period.
-    pub fn contains(&self, time: DateTime<Utc>) -> bool {
+    pub fn contains(&self, time: Timestamp) -> bool {
         (self.start..self.end).contains(&time)
     }
 }
@@ -195,8 +195,8 @@ impl CashFlowPeriod {
 /// The serialised form of a [`CashFlowPeriod`], before its order is checked.
 #[derive(Deserialize)]
 struct CashFlowPeriodFields {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 }
 
 impl TryFrom<CashFlowPeriodFields> for CashFlowPeriod {
@@ -333,7 +333,7 @@ pub struct CashFlowsRead<AssetKey, InstrumentKey> {
     /// The flows read, in the span.
     pub flows: Vec<CashFlow<AssetKey, InstrumentKey>>,
     /// Where to read on from, or `None` when the read reached the span's end.
-    pub resume: Option<DateTime<Utc>>,
+    pub resume: Option<Timestamp>,
     /// The earliest moment the read covers, when the span starts before it; flows before it may
     /// exist but cannot be read. It is after the span's end when none of the span can be read.
     /// `None` when the venue's limit is not known to cut into the span, which is no claim that
@@ -344,16 +344,13 @@ pub struct CashFlowsRead<AssetKey, InstrumentKey> {
     /// venue holds, not what it held. The limit cuts into the span from its start, so only the
     /// first read of a span can report it; a caller reading on from `resume` has nothing to learn
     /// from a later read's.
-    pub held_since: Option<DateTime<Utc>>,
+    pub held_since: Option<Timestamp>,
 }
 
 impl<AssetKey, InstrumentKey> CashFlowsRead<AssetKey, InstrumentKey> {
     /// A read that stopped at `resume` (`None`: it reached the span's end), with no venue limit
     /// cutting into the span.
-    pub fn new(
-        flows: Vec<CashFlow<AssetKey, InstrumentKey>>,
-        resume: Option<DateTime<Utc>>,
-    ) -> Self {
+    pub fn new(flows: Vec<CashFlow<AssetKey, InstrumentKey>>, resume: Option<Timestamp>) -> Self {
         Self {
             flows,
             resume,
@@ -367,7 +364,7 @@ impl<AssetKey, InstrumentKey> CashFlowsRead<AssetKey, InstrumentKey> {
     }
 
     /// Sets [`held_since`](Self::held_since).
-    pub fn with_held_since(mut self, held_since: Option<DateTime<Utc>>) -> Self {
+    pub fn with_held_since(mut self, held_since: Option<Timestamp>) -> Self {
         self.held_since = held_since;
         self
     }
@@ -377,10 +374,10 @@ impl<AssetKey, InstrumentKey> CashFlowsRead<AssetKey, InstrumentKey> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::SignedDuration;
 
-    fn at(hour: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 2, hour, 0, 0).unwrap()
+    fn at(hour: u32) -> Timestamp {
+        format!("2026-11-02T{hour:02}:00:00Z").parse().unwrap()
     }
 
     #[test]
@@ -395,7 +392,7 @@ mod tests {
     fn a_period_holds_its_start_and_not_its_end() {
         let period = CashFlowPeriod::new(at(10), at(11)).unwrap();
         assert!(period.contains(at(10)));
-        assert!(period.contains(at(10) + chrono::Duration::minutes(59)));
+        assert!(period.contains(at(10) + SignedDuration::from_mins(59)));
         assert!(!period.contains(at(11)));
         assert!(!period.contains(at(9)));
     }

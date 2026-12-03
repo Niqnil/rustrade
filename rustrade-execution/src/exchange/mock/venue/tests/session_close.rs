@@ -6,34 +6,44 @@ use crate::{
     client::mock::{SessionCalendarConfig, SessionCloseOverrides},
     order::amend::{AmendPatch, AmendTarget, RequestAmend},
 };
-use rustrade_instrument::calendar::{CalendarError, DailyClose, SessionCalendar};
+use jiff::{
+    civil::{self, Date},
+    tz::{Offset, TimeZone},
+};
+use rustrade_instrument::calendar::{CalendarError, DailySession, Session, SessionCalendar};
 use std::time::Duration;
 
 /// 16:00 New York, every weekday.
 fn new_york_close() -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-        chrono_tz::America::New_York,
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(16, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    )
 }
 
-fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
-    chrono::TimeZone::with_ymd_and_hms(&Utc, y, m, d, h, min, s).unwrap()
+fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
+    Offset::UTC
+        .to_timestamp(civil::date(y, m, d).at(h, min, s, 0))
+        .unwrap()
 }
 
 /// Tuesday 2026-11-10, 10:00 in New York (EST).
-fn tuesday_morning() -> DateTime<Utc> {
+fn tuesday_morning() -> Timestamp {
     utc(2026, 11, 10, 15, 0, 0)
 }
 
 /// Tuesday 2026-11-10's close, 16:00 EST.
-fn tuesday_close() -> DateTime<Utc> {
+fn tuesday_close() -> Timestamp {
     utc(2026, 11, 10, 21, 0, 0)
 }
 
 /// The first instant after `close`: when a day order of that session expires.
-fn just_after(close: DateTime<Utc>) -> DateTime<Utc> {
-    close + TimeDelta::nanoseconds(1)
+fn just_after(close: Timestamp) -> Timestamp {
+    close + SignedDuration::from_nanos(1)
 }
 
 fn day() -> TimeInForce {
@@ -44,7 +54,7 @@ fn day_config() -> MockExecutionConfig {
     spot_config("10", "1000000", FeeModelConfig::default()).with_session_close(new_york_close())
 }
 
-fn quote_book(venue: &mut SimulatedVenue, bid: &str, ask: &str, at: DateTime<Utc>) {
+fn quote_book(venue: &mut SimulatedVenue, bid: &str, ask: &str, at: Timestamp) {
     assert!(
         venue
             .apply_market(
@@ -58,14 +68,14 @@ fn quote_book(venue: &mut SimulatedVenue, bid: &str, ask: &str, at: DateTime<Utc
 }
 
 /// A venue with a 16:00 New York close, at `now`, quoting 49000/49100.
-fn day_venue_at(now: DateTime<Utc>) -> SimulatedVenue {
+fn day_venue_at(now: Timestamp) -> SimulatedVenue {
     let mut venue = SimulatedVenue::new_market_driven(&day_config(), spot_instruments());
     advance(&mut venue, now);
     quote_book(&mut venue, "49000", "49100", now);
     venue
 }
 
-fn deadline_of(venue: &SimulatedVenue, name: &str) -> Option<DateTime<Utc>> {
+fn deadline_of(venue: &SimulatedVenue, name: &str) -> Option<Timestamp> {
     venue
         .account
         .orders()
@@ -292,7 +302,7 @@ fn an_amend_does_not_move_a_day_orders_deadline() {
     let mut venue = day_venue_at(tuesday_morning());
     let _ = venue.open_order(limit_request("day", Side::Buy, "1", "48000", day()));
     // Wednesday: an amend after the close would be too late, so amend just before it.
-    advance(&mut venue, tuesday_close() - TimeDelta::minutes(1));
+    advance(&mut venue, tuesday_close() - SignedDuration::from_mins(1));
 
     let order = venue
         .account
@@ -335,7 +345,7 @@ fn an_amend_does_not_move_a_day_orders_deadline() {
     assert_eq!(resting.price, Some(d("47000")));
     assert_eq!(
         resting.state.time_exchange,
-        tuesday_close() - TimeDelta::minutes(1)
+        tuesday_close() - SignedDuration::from_mins(1)
     );
     assert_eq!(
         deadline_of(&venue, "day"),
@@ -356,7 +366,7 @@ fn a_held_day_order_keeps_its_deadline_when_released_and_expires_held() {
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
     advance(&mut venue, tuesday_morning());
     quote_book(&mut venue, "49000", "49100", tuesday_morning());
-    let stale = tuesday_morning() + TimeDelta::minutes(1);
+    let stale = tuesday_morning() + SignedDuration::from_mins(1);
     advance(&mut venue, stale);
 
     let _ = venue.open_order(limit_request("released", Side::Buy, "1", "48000", day()));
@@ -385,7 +395,7 @@ fn a_held_day_order_keeps_its_deadline_when_released_and_expires_held() {
     let _ = venue.apply_market(
         &instrument_name(),
         MarketObservation::new(book("49000", "49100")),
-        stale + TimeDelta::minutes(1),
+        stale + SignedDuration::from_mins(1),
     );
 
     assert!(
@@ -438,7 +448,7 @@ fn a_restored_day_order_keeps_its_deadline_whatever_the_calendar() {
 /// A day order seeded in `initial_state`: a config with that seeded order.
 fn seeded_day_config(
     session_close: Option<SessionCalendarConfig>,
-    accepted: DateTime<Utc>,
+    accepted: Timestamp,
 ) -> MockExecutionConfig {
     seeded_config(session_close, accepted, day())
 }
@@ -446,7 +456,7 @@ fn seeded_day_config(
 /// [`seeded_day_config`], with the seeded order working under `time_in_force`.
 fn seeded_config(
     session_close: Option<SessionCalendarConfig>,
-    accepted: DateTime<Utc>,
+    accepted: Timestamp,
     time_in_force: TimeInForce,
 ) -> MockExecutionConfig {
     let mut config = spot_config("10", "1000000", FeeModelConfig::default());
@@ -518,20 +528,13 @@ fn a_seeded_day_order_expires_at_the_close_after_its_acceptance() {
 struct Unavailable;
 
 impl SessionCalendar for Unavailable {
-    fn next_close_after(&self, _: DateTime<Utc>) -> Result<DateTime<Utc>, CalendarError> {
+    fn session_on(&self, _: Date) -> Result<Option<Session>, CalendarError> {
         Err(CalendarError::unavailable("down for maintenance"))
     }
 
-    fn session_close_on(&self, _: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, CalendarError> {
-        Err(CalendarError::unavailable("down for maintenance"))
-    }
-
-    fn closes_early_on(&self, _: DateTime<Utc>) -> Result<bool, CalendarError> {
-        Err(CalendarError::unavailable("down for maintenance"))
-    }
-
-    fn zone(&self) -> chrono_tz::Tz {
-        chrono_tz::UTC
+    fn zone(&self) -> &TimeZone {
+        static UTC: TimeZone = TimeZone::UTC;
+        &UTC
     }
 }
 
@@ -574,25 +577,27 @@ fn a_seeded_day_order_the_calendar_cannot_answer_for_is_an_error() {
     );
 }
 
-/// A calendar answering the instant it was asked from, not one after it.
+/// A calendar answering the instant it was asked from, not one after it: it overrides the
+/// provided scan with a broken one.
 #[derive(Debug)]
 struct Stuck;
 
 impl SessionCalendar for Stuck {
-    fn next_close_after(&self, after: DateTime<Utc>) -> Result<DateTime<Utc>, CalendarError> {
+    fn session_on(&self, _: Date) -> Result<Option<Session>, CalendarError> {
+        Ok(None)
+    }
+
+    fn next_close_after(&self, after: Timestamp) -> Result<Timestamp, CalendarError> {
         Ok(after)
     }
 
-    fn session_close_on(&self, at: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, CalendarError> {
+    fn session_close_on(&self, at: Timestamp) -> Result<Option<Timestamp>, CalendarError> {
         Ok(Some(at))
     }
 
-    fn closes_early_on(&self, _: DateTime<Utc>) -> Result<bool, CalendarError> {
-        Ok(false)
-    }
-
-    fn zone(&self) -> chrono_tz::Tz {
-        chrono_tz::UTC
+    fn zone(&self) -> &TimeZone {
+        static UTC: TimeZone = TimeZone::UTC;
+        &UTC
     }
 }
 
@@ -625,14 +630,18 @@ fn a_day_market_order_needs_no_session_close() {
 
 /// 16:15 New York, every weekday: a class of instrument that closes after the rest.
 fn late_close() -> SessionCalendarConfig {
-    SessionCalendarConfig::Daily(DailyClose::new(
-        NaiveTime::from_hms_opt(16, 15, 0).unwrap(),
-        chrono_tz::America::New_York,
-    ))
+    SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(16, 15, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    )
 }
 
 /// Tuesday 2026-11-10's late close, 16:15 EST.
-fn tuesday_late_close() -> DateTime<Utc> {
+fn tuesday_late_close() -> Timestamp {
     utc(2026, 11, 10, 21, 15, 0)
 }
 
@@ -702,10 +711,14 @@ fn an_attached_calendar_replaces_the_venues_close_but_not_an_override() {
     let mut config = seeded_day_config(None, monday);
     config.session_close_overrides =
         SessionCloseOverrides::new().with_name(instrument_name(), late_close());
-    let noon = SessionCalendarConfig::Daily(DailyClose::new(
-        NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
-        chrono_tz::America::New_York,
-    ));
+    let noon = SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(12, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    );
 
     // The seeded order takes its instrument's close when the venue is built.
     let venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
@@ -777,10 +790,14 @@ fn an_attached_calendar_closes_the_instruments_no_override_matches() {
     let config = day_config().with_session_close_overrides(
         SessionCloseOverrides::new().with_kind(InstrumentKindDiscriminant::Option, late_close()),
     );
-    let noon = SessionCalendarConfig::Daily(DailyClose::new(
-        NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
-        chrono_tz::America::New_York,
-    ));
+    let noon = SessionCalendarConfig::Daily(
+        DailySession::new(
+            Time::new(9, 30, 0, 0).unwrap(),
+            Time::new(12, 0, 0, 0).unwrap(),
+            rustrade_instrument::zone::new_york().clone(),
+        )
+        .unwrap(),
+    );
     let mut venue = venue_from(&config)
         .with_session_calendar(noon.calendar())
         .unwrap();

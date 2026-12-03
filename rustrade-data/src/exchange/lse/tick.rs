@@ -2,7 +2,7 @@
 
 use super::mapper::subscription_id;
 use crate::Identifier;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_integration::subscription::SubscriptionId;
 use serde::{
@@ -89,10 +89,10 @@ pub struct LseTick {
     /// # The spelling varies by market, on one connection
     /// Every `ts` is an RFC 3339 string, but the markets disagree on the details:
     /// - **Separator:** `T`, or a space (`2026-01-02 09:37:21.690159+00:00`, gold among others).
-    ///   [`DateTime::parse_from_rfc3339`] **accepts** the space: RFC 3339 §5.6 permits it by
-    ///   prior agreement, and `chrono` implements that lenience. It is a lenience rather than a
+    ///   [`Timestamp`]'s parser **accepts** the space: RFC 3339 §5.6 permits it by prior
+    ///   agreement, and `jiff` implements that lenience. It is a lenience rather than a
     ///   guarantee, so `a_space_separated_timestamp_decodes_to_the_same_instant_as_the_t_form`
-    ///   pins it: a future `chrono` that tightened the grammar would fail the build rather than
+    ///   pins it: a future `jiff` that tightened the grammar would fail the build rather than
     ///   silently drop those markets.
     /// - **Fraction:** none (UK and Canadian equities, option contracts), six digits (US equities,
     ///   crypto, futures, commodities) or nine (the major forex pairs and European equities).
@@ -102,7 +102,7 @@ pub struct LseTick {
     /// A string carrying no UTC offset is rejected rather than guessed at, as is a number: a
     /// mis-parsed timestamp is a silently misdated market event.
     #[serde(rename = "ts", deserialize_with = "de_timestamp")]
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 
     /// The tick price. Equal to [`bid`](Self::bid) on every non-option sample taken, and the traded
     /// premium on an option contract; see the type-level note,
@@ -216,7 +216,7 @@ where
 ///
 /// A visitor rather than an owned string, so the per-tick path allocates nothing: a `ts` is longer
 /// than a `SmolStr` holds inline.
-fn de_timestamp<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
+fn de_timestamp<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -226,7 +226,7 @@ where
 struct TimestampVisitor;
 
 impl Visitor<'_> for TimestampVisitor {
-    type Value = DateTime<Utc>;
+    type Value = Timestamp;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -237,8 +237,8 @@ impl Visitor<'_> for TimestampVisitor {
     where
         E: de::Error,
     {
-        DateTime::parse_from_rfc3339(value)
-            .map(|parsed| parsed.with_timezone(&Utc))
+        value
+            .parse::<Timestamp>()
             .map_err(|_| E::invalid_value(Unexpected::Str(value), &self))
     }
 }
@@ -259,11 +259,11 @@ mod tests {
         "ts":"2026-01-02 09:37:21.690159+00:00","price":4000.1,"bid":4000.1,"ask":4000.4,
         "volume":1.0}"#;
 
-    fn at(spelling: &str) -> DateTime<Utc> {
-        spelling.parse::<DateTime<Utc>>().unwrap()
+    fn at(spelling: &str) -> Timestamp {
+        spelling.parse::<Timestamp>().unwrap()
     }
 
-    fn ts_of(frame: &str) -> DateTime<Utc> {
+    fn ts_of(frame: &str) -> Timestamp {
         serde_json::from_str::<LseTick>(frame)
             .unwrap()
             .time_exchange
@@ -298,7 +298,7 @@ mod tests {
         let decoded = ts_of(&frame);
 
         assert_eq!(decoded, at("2026-01-02T09:37:24.760146123Z"));
-        assert_eq!(decoded.timestamp_subsec_nanos(), 760_146_123);
+        assert_eq!(decoded.subsec_nanosecond(), 760_146_123);
     }
 
     #[test]

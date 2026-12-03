@@ -34,7 +34,7 @@ pub mod request;
 // Documented by its own inner doc comment, which rustdoc would merge with an outer one here.
 mod order_deadlines;
 
-/// Settles an open request whose outcome is unknown, by looking the order up at the venue.
+/// Settles an open or an amend whose outcome is unknown, by looking the order up at the venue.
 pub mod unknown_outcome;
 
 /// Deterministic, synchronous driver for simulated venues, used in place of the task-and-channel

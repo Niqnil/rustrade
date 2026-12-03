@@ -5,7 +5,10 @@ use crate::{
     dividends::{Dividend, DividendProvenance, DividendProvider},
     exchange::new_york,
 };
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::str::FromStr;
@@ -46,7 +49,7 @@ struct Row {
 pub(crate) fn dividends(
     body: &str,
     symbol: &str,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Result<Vec<Dividend>, AlphaVantageError> {
     let response: Dividends = serde_json::from_str(body)
         .map_err(|e| AlphaVantageError::decode(format!("dividends: {e}")))?;
@@ -69,7 +72,7 @@ pub(crate) fn dividends(
             );
         }
         let known_at = match declaration_date {
-            Some(declared) => midnight(declared.succ_opt().ok_or_else(|| {
+            Some(declared) => midnight(declared.tomorrow().map_err(|_| {
                 AlphaVantageError::decode(format!("declaration_date {declared} has no next day"))
             })?)?,
             None => midnight(ex_date)?,
@@ -93,7 +96,7 @@ pub(crate) fn dividends(
 }
 
 /// A date Alpha Vantage may leave out: `"None"`, empty or absent is `None`.
-fn optional_date(text: Option<&str>, field: &str) -> Result<Option<NaiveDate>, AlphaVantageError> {
+fn optional_date(text: Option<&str>, field: &str) -> Result<Option<Date>, AlphaVantageError> {
     match text.map(str::trim) {
         None | Some("") | Some(NO_DATE) => Ok(None),
         Some(text) => records::date(text, field).map(Some),
@@ -111,9 +114,9 @@ fn amount(text: &str) -> Result<Decimal, AlphaVantageError> {
 }
 
 /// The instant `date` starts in New York.
-fn midnight(date: NaiveDate) -> Result<DateTime<Utc>, AlphaVantageError> {
+fn midnight(date: Date) -> Result<Timestamp, AlphaVantageError> {
     // Midnight never falls in the hour New York skips for daylight saving (02:00).
-    let local = date.and_time(NaiveTime::MIN);
+    let local = date.to_datetime(Time::midnight());
     new_york::to_utc(local)
         .ok_or_else(|| AlphaVantageError::decode(format!("{local} does not exist in New York")))
 }
@@ -122,23 +125,23 @@ fn midnight(date: NaiveDate) -> Result<DateTime<Utc>, AlphaVantageError> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use rust_decimal_macros::dec;
     use rustrade_instrument::test_utils::logs::capture;
     use tracing::Level;
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i16, m: i8, d: i8) -> Date {
+        jiff::civil::date(y, m, d)
     }
 
     /// 00:00 New York on the given day.
-    fn ny_midnight(y: i32, m: u32, d: u32) -> DateTime<Utc> {
-        new_york::to_utc(day(y, m, d).and_time(NaiveTime::MIN)).unwrap()
+    fn ny_midnight(y: i16, m: i8, d: i8) -> Timestamp {
+        new_york::to_utc(day(y, m, d).to_datetime(Time::midnight())).unwrap()
     }
 
-    fn observed() -> DateTime<Utc> {
+    fn observed() -> Timestamp {
         // 2026-11-24 07:00 New York.
-        Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap()
+        "2026-11-24T12:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     /// Synthetic rows in Alpha Vantage's shape, newest first as it sends them.

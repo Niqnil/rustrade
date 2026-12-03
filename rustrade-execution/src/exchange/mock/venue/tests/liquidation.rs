@@ -518,7 +518,7 @@ fn moving_the_clock_liquidates_an_account_that_owes_the_valuation_asset() {
         vec![AssetBalance::new(
             quote(),
             Balance::new_margin(d("1000"), d("1000"), d("1000"), Decimal::ZERO),
-            Utc::now(),
+            Timestamp::now(),
         )],
         liquidation("1.1", "0.02"),
     );
@@ -551,7 +551,7 @@ fn a_debt_the_venue_cannot_value_is_not_checked() {
             AssetBalance::new(
                 base(),
                 Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("1"), Decimal::ZERO),
-                Utc::now(),
+                Timestamp::now(),
             ),
             funded(quote(), d("1")),
         ],
@@ -639,7 +639,7 @@ fn a_debt_in_a_pairs_quote_is_bought_back_by_selling_the_valuation_asset_as_its_
             AssetBalance::new(
                 quote(),
                 Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("9500"), Decimal::ZERO),
-                Utc::now(),
+                Timestamp::now(),
             ),
         ],
         FeeModelConfig::default(),
@@ -975,7 +975,7 @@ fn a_leg_whose_fee_takes_all_it_delivers_is_not_traded() {
             AssetBalance::new(
                 quote(),
                 Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("11000"), Decimal::ZERO),
-                Utc::now(),
+                Timestamp::now(),
             ),
         ],
         liquidation("1.1", "0.02"),
@@ -1010,7 +1010,7 @@ fn held_and_resting_orders_are_all_cancelled_in_client_order_id_order() {
             AssetBalance::new(
                 base(),
                 Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("1"), Decimal::ZERO),
-                Utc::now(),
+                Timestamp::now(),
             ),
             funded(quote(), d("20000")),
         ],
@@ -1065,7 +1065,7 @@ fn a_dust_debt_that_values_at_zero_is_not_liquidated() {
                     d("0.00000000000000000001"),
                     Decimal::ZERO,
                 ),
-                Utc::now(),
+                Timestamp::now(),
             ),
             funded(quote(), d("1")),
         ],
@@ -1131,7 +1131,7 @@ fn while_a_liquidation_is_under_way_a_held_order_whose_fill_needs_a_loan_is_canc
             AssetBalance::new(
                 base(),
                 Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("1"), Decimal::ZERO),
-                Utc::now(),
+                Timestamp::now(),
             ),
             funded(quote(), d("20000")),
         ],

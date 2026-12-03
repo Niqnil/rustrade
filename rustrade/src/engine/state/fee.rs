@@ -250,7 +250,7 @@ mod tests {
             EngineState, global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
         },
     };
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         AccountEvent, AccountEventKind,
@@ -366,8 +366,8 @@ mod tests {
         }
     }
 
-    fn time(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap()
+    fn time(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn bnb() -> ExchangeAsset<Asset> {

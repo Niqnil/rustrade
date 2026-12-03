@@ -27,8 +27,8 @@
 //! [`IbkrHistoricalData::calculate_theoretical_greeks`]: super::historical::IbkrHistoricalData::calculate_theoretical_greeks
 //! [`IbkrHistoricalData::calculate_implied_volatility`]: super::historical::IbkrHistoricalData::calculate_implied_volatility
 
-use chrono::NaiveDate;
 use ibapi::contracts::{OptionChain, OptionComputation};
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use rustrade_instrument::{exchange::ExchangeId, instrument::market_data::OptionChainDescriptor};
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ pub struct OptionChainEntry {
     /// Exchange where this option series trades.
     pub exchange: String,
     /// Available expiration dates.
-    pub expirations: Vec<NaiveDate>,
+    pub expirations: Vec<Date>,
     /// Available strike prices.
     pub strikes: Vec<Decimal>,
 }
@@ -89,7 +89,7 @@ impl OptionChainEntry {
             expirations: chain
                 .expirations
                 .iter()
-                .filter_map(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
+                .filter_map(|s| Date::strptime("%Y%m%d", s).ok())
                 .collect(),
             strikes: chain
                 .strikes
@@ -182,14 +182,8 @@ mod tests {
         assert_eq!(entry.multiplier, "100");
         assert_eq!(entry.exchange, "SMART");
         assert_eq!(entry.expirations.len(), 2);
-        assert_eq!(
-            entry.expirations[0],
-            NaiveDate::from_ymd_opt(2024, 1, 19).unwrap()
-        );
-        assert_eq!(
-            entry.expirations[1],
-            NaiveDate::from_ymd_opt(2024, 2, 16).unwrap()
-        );
+        assert_eq!(entry.expirations[0], jiff::civil::date(2024, 1, 19));
+        assert_eq!(entry.expirations[1], jiff::civil::date(2024, 2, 16));
         assert_eq!(entry.strikes.len(), 5);
     }
 
@@ -223,8 +217,8 @@ mod tests {
             multiplier: "100".to_string(),
             exchange: "SMART".to_string(),
             expirations: vec![
-                NaiveDate::from_ymd_opt(2024, 1, 19).unwrap(),
-                NaiveDate::from_ymd_opt(2024, 2, 16).unwrap(),
+                jiff::civil::date(2024, 1, 19),
+                jiff::civil::date(2024, 2, 16),
             ],
             strikes: vec![dec!(145), dec!(150), dec!(155)],
         };

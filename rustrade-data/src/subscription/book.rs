@@ -1,7 +1,7 @@
 use super::SubscriptionKind;
 use crate::books::{Level, OrderBook, mid_price, volume_weighted_mid_price};
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_macro::{DeSubKind, SerSubKind};
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,7 @@ pub struct OrderBookL1 {
     /// it against a coarser instant, such as a candle's `close_time`, is sound while the gap stays
     /// well above the skew. `DefaultInstrumentMarketData::price` in the `rustrade` crate does
     /// exactly that, and documents where the margin runs out.
-    pub last_update_time: DateTime<Utc>,
+    pub last_update_time: Timestamp,
     pub best_bid: Option<Level>,
     pub best_ask: Option<Level>,
 }

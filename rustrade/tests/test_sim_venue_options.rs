@@ -17,8 +17,8 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, NaiveTime, Utc};
 use fnv::FnvHashMap;
+use jiff::{Timestamp, civil};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -80,7 +80,7 @@ use rustrade_execution::{
 use rustrade_instrument::{
     Side, Underlying,
     asset::{AssetIndex, ExchangeAsset, name::AssetNameExchange, name::AssetNameInternal},
-    calendar::{DailyClose, Tz},
+    calendar::DailySession,
     corporate_action::{CorporateActionKind, SplitRatio},
     exchange::{ExchangeId, ExchangeIndex},
     index::IndexedInstruments,
@@ -92,6 +92,7 @@ use rustrade_instrument::{
         },
         quote::InstrumentQuoteAsset,
     },
+    zone,
 };
 
 const EXCHANGE: ExchangeId = ExchangeId::Simulated;
@@ -102,11 +103,11 @@ const CALL: &str = "simulated_spy_c100";
 /// What the account starts with, in USD: enough for the premium and a delivery at the strike.
 const FUNDING: Decimal = dec!(20_000);
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 
-fn expiry() -> DateTime<Utc> {
+fn expiry() -> Timestamp {
     ts("2025-03-25T20:00:00Z")
 }
 
@@ -127,7 +128,7 @@ fn mock_config(balances: Vec<AssetBalance<AssetNameExchange>>) -> MockExecutionC
             balances,
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
 }
 
@@ -367,7 +368,7 @@ async fn run_split(
     spy_at_expiry: Decimal,
     usd: Decimal,
     sell_out: Option<ExpirySellOut>,
-    split: Option<(DateTime<Utc>, Decimal)>,
+    split: Option<(Timestamp, Decimal)>,
 ) -> BacktestResult<Daily, BacktestState> {
     run_venue(
         kind,
@@ -391,7 +392,7 @@ async fn run_venue(
     spy_at_expiry: Decimal,
     usd: Decimal,
     sell_out: Option<ExpirySellOut>,
-    split: Option<(DateTime<Utc>, Decimal)>,
+    split: Option<(Timestamp, Decimal)>,
     venue_options: SimVenueOptions,
 ) -> BacktestResult<Daily, BacktestState> {
     let instruments = instruments_of(kind, settlement);
@@ -590,10 +591,12 @@ async fn a_backtest_call_the_account_cannot_exercise_is_sold_before_expiry() {
 /// New York (EDT) itself, so it is sold at 19:30Z as above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backtest_sell_out_before_the_close_takes_its_calendar_from_the_venue_options() {
-    let close = DailyClose::new(
-        NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
-        "America/New_York".parse::<Tz>().unwrap(),
-    );
+    let close = DailySession::new(
+        civil::time(9, 30, 0, 0),
+        civil::time(16, 0, 0, 0),
+        zone::new_york().clone(),
+    )
+    .unwrap();
     let result = run_venue(
         OptionKind::Call,
         OptionSettlement::Physical,

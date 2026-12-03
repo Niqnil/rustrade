@@ -19,7 +19,7 @@ use crate::{
         time::TimeInterval,
     },
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_execution::order::id::PositionId;
 use serde::{Deserialize, Serialize};
@@ -284,10 +284,10 @@ pub struct TearSheet<Interval> {
 #[derive(Debug, Clone, PartialEq, PartialOrd, Deserialize, Serialize)]
 pub struct TearSheetGenerator {
     /// Trading session start time defined by the [`Engine`](crate::engine::Engine) clock.
-    pub time_engine_start: DateTime<Utc>,
+    pub time_engine_start: Timestamp,
 
     /// Trading session end time defined by the [`Engine`](crate::engine::Engine) clock.
-    pub time_engine_now: DateTime<Utc>,
+    pub time_engine_now: Timestamp,
 
     pub pnl_returns: PnLReturns,
     pub pnl_drawdown: DrawdownGenerator,
@@ -368,7 +368,7 @@ pub struct TearSheetGenerator {
 
 impl TearSheetGenerator {
     /// Initialise a [`TearSheetGenerator`] with an initial timestamp.
-    pub fn init(time_engine_start: DateTime<Utc>) -> Self {
+    pub fn init(time_engine_start: Timestamp) -> Self {
         Self {
             time_engine_start,
             time_engine_now: time_engine_start,
@@ -550,13 +550,13 @@ impl TearSheetGenerator {
     /// quote equivalent, positive = paid; `time` is the fill's.
     ///
     /// See [`TearSheet::fees_unattributed`].
-    pub fn record_fee_unattributed(&mut self, fee: Decimal, time: DateTime<Utc>) {
+    pub fn record_fee_unattributed(&mut self, fee: Decimal, time: Timestamp) {
         self.pnl_returns.update_from_fee_unattributed(fee);
         self.record_pnl_at(time);
     }
 
     /// Advance the clock to `time`, and feed the drawdowns the PnL total as it now stands.
-    fn record_pnl_at(&mut self, time: DateTime<Utc>) {
+    fn record_pnl_at(&mut self, time: Timestamp) {
         self.time_engine_now = time;
 
         if let Some(next_drawdown) = self
@@ -582,8 +582,8 @@ impl TearSheetGenerator {
     {
         let trading_period = self
             .time_engine_now
-            .signed_duration_since(self.time_engine_start)
-            .max(TimeDelta::seconds(1));
+            .duration_since(self.time_engine_start)
+            .max(SignedDuration::from_secs(1));
 
         let sharpe_ratio = SharpeRatio::calculate(
             risk_free_return,
@@ -665,8 +665,8 @@ impl TearSheetGenerator {
         }
     }
 
-    /// Reset the internal state, using a new starting `DateTime<Utc>` as seed.
-    pub fn reset(&mut self, time_engine_start: DateTime<Utc>) {
+    /// Reset the internal state, using a new starting `Timestamp` as seed.
+    pub fn reset(&mut self, time_engine_start: Timestamp) {
         *self = Self::init(time_engine_start);
     }
 }
@@ -680,8 +680,8 @@ mod tests {
 
     #[test]
     fn a_tear_sheet_serialised_before_fees_unattributed_loads_with_zero() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
-        generator.record_fee_unattributed(dec!(2), DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
+        generator.record_fee_unattributed(dec!(2), Timestamp::MIN);
         let mut value = serde_json::to_value(generator.generate(Decimal::ZERO, Annual365)).unwrap();
         value
             .as_object_mut()
@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_tear_sheet_serialised_before_dust_loads_with_zero() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_dust(dec!(0.009), dec!(0.9));
         let mut value = serde_json::to_value(generator.generate(Decimal::ZERO, Annual365)).unwrap();
         let fields = value.as_object_mut().unwrap();
@@ -715,7 +715,7 @@ mod tests {
     /// value, with no quantity.
     #[test]
     fn a_tear_sheet_with_the_dust_written_off_loads_it_as_the_value() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_dust(dec!(0.009), dec!(0.9));
         let mut value = serde_json::to_value(generator.generate(Decimal::ZERO, Annual365)).unwrap();
         let fields = value.as_object_mut().unwrap();
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn a_tear_sheet_serialised_before_fills_fee_unconverted_loads_with_zero() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_fee_unconverted();
         let mut value = serde_json::to_value(generator.generate(Decimal::ZERO, Annual365)).unwrap();
         assert_eq!(value["fills_fee_unconverted"], 1);
@@ -748,7 +748,7 @@ mod tests {
 
     #[test]
     fn a_tear_sheet_serialised_before_reduce_only_excess_loads_with_zero() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_reduce_only_capped(dec!(49));
         let mut value = serde_json::to_value(generator.generate(Decimal::ZERO, Annual365)).unwrap();
         let fields = value.as_object_mut().unwrap();
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_tear_sheet_serialised_before_free_base_traded_loads_with_zero() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_free_base_traded(dec!(0.5));
         let mut value = serde_json::to_value(generator.generate(Decimal::ZERO, Annual365)).unwrap();
         let fields = value.as_object_mut().unwrap();
@@ -782,7 +782,7 @@ mod tests {
     /// still counted, apart from the reduce-only fills cut.
     #[test]
     fn free_base_traded_holds_its_last_good_total_on_overflow() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_free_base_traded(Decimal::MAX);
 
         generator.record_fill_free_base_traded(Decimal::ONE);
@@ -804,7 +804,7 @@ mod tests {
     /// still counted.
     #[test]
     fn reduce_only_excess_holds_its_last_good_total_on_overflow() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_reduce_only_capped(Decimal::MAX);
 
         generator.record_fill_reduce_only_capped(Decimal::ONE);
@@ -823,7 +823,7 @@ mod tests {
     #[test]
     fn dust_holds_its_last_good_totals_on_overflow() {
         for (quantity, value) in [(Decimal::ONE, Decimal::MAX), (Decimal::MAX, Decimal::ONE)] {
-            let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+            let mut generator = TearSheetGenerator::init(Timestamp::MIN);
             generator.record_fill_dust(quantity, value);
 
             generator.record_fill_dust(Decimal::ONE, Decimal::ONE);
@@ -842,7 +842,7 @@ mod tests {
     /// Dust totals are signed: a short's owed dust takes from a long's held dust.
     #[test]
     fn dust_totals_are_signed() {
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.record_fill_dust(dec!(0.009), dec!(0.9));
         generator.record_fill_dust(dec!(-0.001), dec!(-0.11));
 

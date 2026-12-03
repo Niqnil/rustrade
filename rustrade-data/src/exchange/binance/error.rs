@@ -49,7 +49,7 @@ pub enum BinanceDataError {
 
     /// Client-side input validation failed before any request was made
     /// (e.g. empty symbol, or a candle whose `close_time` overflows the
-    /// representable `DateTime<Utc>` range).
+    /// representable `Timestamp` range).
     InvalidInput { message: String },
 }
 

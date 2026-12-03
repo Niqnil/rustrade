@@ -11,15 +11,15 @@
 //!     historical::{HyperliquidHistoricalData, HistoricalRequest},
 //! };
 //! use rustrade_data::subscription::candle::CandleInterval;
-//! use chrono::{Duration, Utc};
+//! use jiff::{SignedDuration, Timestamp};
 //!
 //! let client = HyperliquidHistoricalData::new(Network::Mainnet).await?;
 //!
 //! let request = HistoricalRequest {
 //!     coin: "BTC".to_string(),
 //!     interval: CandleInterval::Hour1,
-//!     start_time: Utc::now() - Duration::days(7),
-//!     end_time: Utc::now(),
+//!     start_time: Timestamp::now() - SignedDuration::from_hours(168),
+//!     end_time: Timestamp::now(),
 //! };
 //!
 //! let candles = client.fetch_candles(request).await?;
@@ -30,8 +30,8 @@ use crate::{
     error::DataError,
     subscription::candle::{Candle, CandleInterval, close_time_from_open, open_time_from_close},
 };
-use chrono::{DateTime, TimeZone, Utc};
 use hyperliquid_rust_sdk::{BaseUrl, InfoClient};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use tracing::debug;
@@ -134,9 +134,9 @@ impl HyperliquidHistoricalData {
             open_time_from_close(request.start_time, step).unwrap_or(request.start_time);
 
         #[allow(clippy::cast_sign_loss)] // Timestamps after 1970 are always positive
-        let start_ms = request_start.timestamp_millis() as u64;
+        let start_ms = request_start.as_millisecond() as u64;
         #[allow(clippy::cast_sign_loss)] // Timestamps after 1970 are always positive
-        let end_ms = request.end_time.timestamp_millis() as u64;
+        let end_ms = request.end_time.as_millisecond() as u64;
 
         let response = self
             .client
@@ -175,17 +175,21 @@ pub struct HistoricalRequest {
     pub interval: CandleInterval,
 
     /// Start time for the data range (inclusive).
-    pub start_time: DateTime<Utc>,
+    pub start_time: Timestamp,
 
     /// End time for the data range (inclusive).
-    pub end_time: DateTime<Utc>,
+    pub end_time: Timestamp,
 }
 
 impl HistoricalRequest {
     /// Create a request for hourly candles over the last N days.
+    ///
+    /// # Panics
+    /// If `days` reaches back past the earliest instant a [`Timestamp`] holds (about 7.3 million
+    /// days before now).
     pub fn hourly(coin: impl Into<String>, days: i64) -> Self {
-        let end_time = Utc::now();
-        let start_time = end_time - chrono::Duration::days(days);
+        let end_time = Timestamp::now();
+        let start_time = end_time - SignedDuration::from_hours(days) * 24;
         Self {
             coin: coin.into(),
             interval: CandleInterval::Hour1,
@@ -195,9 +199,13 @@ impl HistoricalRequest {
     }
 
     /// Create a request for daily candles over the last N days.
+    ///
+    /// # Panics
+    /// If `days` reaches back past the earliest instant a [`Timestamp`] holds (about 7.3 million
+    /// days before now).
     pub fn daily(coin: impl Into<String>, days: i64) -> Self {
-        let end_time = Utc::now();
-        let start_time = end_time - chrono::Duration::days(days);
+        let end_time = Timestamp::now();
+        let start_time = end_time - SignedDuration::from_hours(days) * 24;
         Self {
             coin: coin.into(),
             interval: CandleInterval::Day1,
@@ -261,15 +269,12 @@ fn sdk_candle_to_candle(
     sdk: &hyperliquid_rust_sdk::CandlesSnapshotResponse,
     interval: CandleInterval,
 ) -> Result<Candle, DataError> {
-    let open_time = Utc
-        .timestamp_millis_opt(sdk.time_open as i64)
-        .single()
-        .ok_or_else(|| {
-            DataError::Socket(format!(
-                "Hyperliquid open timestamp {} out of range",
-                sdk.time_open
-            ))
-        })?;
+    let open_time = Timestamp::from_millisecond(sdk.time_open as i64).map_err(|_| {
+        DataError::Socket(format!(
+            "Hyperliquid open timestamp {} out of range",
+            sdk.time_open
+        ))
+    })?;
 
     let close_time = close_time_from_open(open_time, interval.to_step()).ok_or_else(|| {
         DataError::Socket(format!(
@@ -395,7 +400,7 @@ mod tests {
         let candle = sdk_candle_to_candle(&sdk_candle, CandleInterval::Hour1).unwrap();
 
         // Normalised boundary: exactly time_open + 1h, NOT the raw −1ms value.
-        assert_eq!(candle.close_time.timestamp_millis(), 1_704_070_800_000);
+        assert_eq!(candle.close_time.as_millisecond(), 1_704_070_800_000);
         assert_eq!(candle.open, dec!(45000.5));
         assert_eq!(candle.high, dec!(45500.0));
         assert_eq!(candle.low, dec!(44800.0));
@@ -424,6 +429,6 @@ mod tests {
         let candle = sdk_candle_to_candle(&sdk_candle, CandleInterval::Month1).unwrap();
 
         // 2024-02-01 00:00:00 UTC.
-        assert_eq!(candle.close_time.timestamp_millis(), 1_706_745_600_000);
+        assert_eq!(candle.close_time.as_millisecond(), 1_706_745_600_000);
     }
 }

@@ -7,8 +7,8 @@
 //! [`AccountEventKind::FillRecoveryGaveUp`](crate::AccountEventKind::FillRecoveryGaveUp), carrying
 //! a [`FillRecoveryGap`].
 
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -43,9 +43,9 @@ pub struct FillRecoveryGap<InstrumentKey> {
     /// Which instruments' fills the span covers.
     pub scope: FillRecoveryScope<InstrumentKey>,
     /// The first moment of the span, inclusive.
-    pub start: DateTime<Utc>,
+    pub start: Timestamp,
     /// The last moment of the span, inclusive.
-    pub end: DateTime<Utc>,
+    pub end: Timestamp,
     /// How many times the span was read before it was given up: 1 when the venue does not retry
     /// it. Retries within one read, such as after a rate limit, are not counted. For a
     /// [`Processing`](FillRecoveryFailure::Processing) gap, how many times the client tried to
@@ -109,7 +109,7 @@ pub enum FillRecoveryFailure {
     #[error("the venue holds fills only from {held_since}")]
     VenueRetention {
         /// The earliest moment the venue still holds fills from.
-        held_since: DateTime<Utc>,
+        held_since: Timestamp,
     },
 
     /// The span reaches back further than the recovery's configured maximum span. The gap is the

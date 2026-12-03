@@ -242,7 +242,6 @@ use crate::{
     trade::{Trade, TradeOrigin, TradesRead},
 };
 use account::{BalanceAggregator, PositionAggregator};
-use chrono::{DateTime, Utc};
 use clock::OrderClock;
 pub use connect::{ConnectOutcome, ContractSkipReason, IbkrConnectError, SkippedContract};
 use contract::ResolveContractError;
@@ -258,6 +257,7 @@ use ibapi::{
     },
     client::blocking::Client,
 };
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 pub use order::{BracketOrderRequest, BracketOrderResult};
 use order::{
     OrderContext, OrderIdMap, OrderMappingError, PendingCancels, build_ib_bracket_with_oca,
@@ -653,7 +653,7 @@ fn resolve_execution(
     execution: &ibapi::orders::ExecutionData,
     scope: ExecutionScope,
     contracts: &ContractRegistry,
-    time: Option<DateTime<Utc>>,
+    time: Option<Timestamp>,
 ) -> Option<ResolvedExecution> {
     let ib_order_id = execution.execution.order_id;
     let con_id = execution.contract.contract_id;
@@ -1051,7 +1051,7 @@ struct OrderUpdateReader {
     scope: ExecutionScope,
     contracts: ContractRegistry,
     /// The gateway's time zone, for a good-till-date that names none.
-    session_zone: Option<chrono_tz::Tz>,
+    session_zone: Option<TimeZone>,
     order_ids: OrderIdMap,
     pending_cancels: PendingCancels,
     exec_buffer: ExecutionBuffer,
@@ -1212,8 +1212,10 @@ impl OrderUpdateReader {
                         );
                         continue;
                     }
-                    let time =
-                        execution::parse_ib_timestamp(&exec.execution.time, self.session_zone);
+                    let time = execution::parse_ib_timestamp(
+                        &exec.execution.time,
+                        self.session_zone.as_ref(),
+                    );
                     // IB stamped it, whoever the execution is for: it samples the stream's clock,
                     // which places fill recovery's span on IB's clock.
                     if let Some(time) = time {
@@ -1307,7 +1309,7 @@ impl OrderUpdateReader {
             );
             return;
         }
-        let stated = match held.with_terms_of(&data.order, self.session_zone) {
+        let stated = match held.with_terms_of(&data.order, self.session_zone.as_ref()) {
             Ok(stated) => stated,
             Err(reason) => {
                 warn!(
@@ -1560,7 +1562,7 @@ pub struct IbkrClient {
     earlier_completions: ended_orders::EarlierCompletions,
     /// The gateway's time zone from the connection handshake: see
     /// [`session_zone`](Self::session_zone).
-    session_zone: Option<chrono_tz::Tz>,
+    session_zone: Option<TimeZone>,
     /// Stamps the order reports this client times itself: statuses, placement and cancel answers,
     /// and open-order listings (see [`OrderClock`]). An ended order is reported on the time IB
     /// gives for its completion, when it gives one.
@@ -1800,8 +1802,8 @@ impl IbkrClient {
     /// connect, or not a tz database name: such a time is then not read, and a fill with one is
     /// stamped with this host's time ([`TimeSource::Host`](crate::trade::TimeSource::Host)). Such
     /// a good-till-date is read as UTC, with a `warn!`, so that its order can still be listed.
-    pub fn session_zone(&self) -> Option<chrono_tz::Tz> {
-        self.session_zone
+    pub fn session_zone(&self) -> Option<&TimeZone> {
+        self.session_zone.as_ref()
     }
 
     /// Get the number of pending executions awaiting commission reports.
@@ -2442,7 +2444,7 @@ fn failed_bracket(
     [parent_ib_id, tp_ib_id, sl_ib_id]: [i32; 3],
     failure: BracketFailure,
     order_ids: &OrderIdMap,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> BracketOrderResult {
     let BracketFailure { error, unresolved } = failure;
     if !unresolved.is_empty() {
@@ -2784,7 +2786,7 @@ impl ExecutionClient for IbkrClient {
         let order_ids = self.order_ids.clone();
         let listings = self.listings.clone();
         let clock = self.clock.clone();
-        let session_zone = self.session_zone;
+        let session_zone = self.session_zone.clone();
         let orders_future = tokio::task::spawn_blocking(move || {
             let listing = listings.open_orders(&client)?;
             Ok::<_, UnindexedClientError>(open_orders_from_listing(
@@ -2792,7 +2794,7 @@ impl ExecutionClient for IbkrClient {
                 client.client_id(),
                 &contracts,
                 &order_ids,
-                session_zone,
+                session_zone.as_ref(),
                 clock.now(),
             ))
         });
@@ -2831,7 +2833,7 @@ impl ExecutionClient for IbkrClient {
         // An instrument with open orders is attributed by contract ID too, so its position is
         // reported along with them.
         let reported = positions.into_reports(
-            Utc::now(),
+            Timestamp::now(),
             requested
                 .iter()
                 .chain(orders.instruments())
@@ -3041,7 +3043,7 @@ impl ExecutionClient for IbkrClient {
         let mut reader = OrderUpdateReader {
             scope,
             contracts: self.contracts.clone(),
-            session_zone: self.session_zone,
+            session_zone: self.session_zone.clone(),
             order_ids: self.order_ids.clone(),
             pending_cancels: self.pending_cancels.clone(),
             exec_buffer: self.execution_buffer.clone(),
@@ -3070,7 +3072,7 @@ impl ExecutionClient for IbkrClient {
             listings: self.listings.clone(),
             earlier_completions: self.earlier_completions.clone(),
             clock: self.clock.clone(),
-            session_zone: self.session_zone,
+            session_zone: self.session_zone.clone(),
             sink: sink.clone(),
             runtime: tokio::runtime::Handle::current(),
             scope,
@@ -3498,7 +3500,7 @@ impl ExecutionClient for IbkrClient {
 
         tokio::task::spawn_blocking(move || {
             // The balances' time: the summary describes the account no earlier than this.
-            let sent = Utc::now();
+            let sent = Timestamp::now();
             // IB's reqAccountSummary expects a group name ("All" for all linked accounts),
             // not an account ID. Using account ID causes error 321 "Unified group name is invalid".
             let sub = client
@@ -3563,7 +3565,7 @@ impl ExecutionClient for IbkrClient {
         let order_ids = self.order_ids.clone();
         let listings = self.listings.clone();
         let clock = self.clock.clone();
-        let session_zone = self.session_zone;
+        let session_zone = self.session_zone.clone();
         let instruments_filter = instruments_filter(instruments);
 
         let listed = tokio::task::spawn_blocking(move || {
@@ -3573,7 +3575,7 @@ impl ExecutionClient for IbkrClient {
                 client.client_id(),
                 &contracts,
                 &order_ids,
-                session_zone,
+                session_zone.as_ref(),
                 clock.now(),
             );
             if let Some(filter) = &instruments_filter {
@@ -3628,19 +3630,19 @@ impl ExecutionClient for IbkrClient {
     /// `TradeAmended` on [`ExecutionClient::account_stream`] names.
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         check_instruments(&self.contracts, instruments)?;
         if start > end {
             return Ok(TradesRead::complete(Vec::new()));
         }
-        let held_since = execution::executions_held_since(start, Utc::now());
+        let held_since = execution::executions_held_since(start, Timestamp::now());
         let client = self.client.clone();
         let contracts = self.contracts.clone();
         let scope = self.execution_scope();
-        let session_zone = self.session_zone;
+        let session_zone = self.session_zone.clone();
         let instruments_filter = instruments_filter(instruments);
 
         tokio::task::spawn_blocking(move || {
@@ -3666,7 +3668,7 @@ impl ExecutionClient for IbkrClient {
                 listing,
                 scope,
                 &contracts,
-                session_zone,
+                session_zone.as_ref(),
                 start..=end,
                 instruments_filter.as_ref(),
             );
@@ -3698,8 +3700,8 @@ fn trades_from_executions(
     listing: impl IntoIterator<Item = ibapi::orders::Executions>,
     scope: ExecutionScope,
     contracts: &ContractRegistry,
-    session_zone: Option<chrono_tz::Tz>,
-    span: std::ops::RangeInclusive<DateTime<Utc>>,
+    session_zone: Option<&TimeZone>,
+    span: std::ops::RangeInclusive<Timestamp>,
     instruments: Option<&HashSet<InstrumentNameExchange>>,
 ) -> Vec<Trade<AssetNameExchange, InstrumentNameExchange>> {
     use ibapi::orders::Executions;
@@ -3805,8 +3807,8 @@ fn open_orders_from_listing(
     api_client_id: i32,
     contracts: &ContractRegistry,
     order_ids: &OrderIdMap,
-    session_zone: Option<chrono_tz::Tz>,
-    now: DateTime<Utc>,
+    session_zone: Option<&TimeZone>,
+    now: Timestamp,
 ) -> Vec<ListedOpenOrder> {
     use ibapi::orders::Orders;
 
@@ -3865,8 +3867,8 @@ fn open_order_from_listing(
     status: Option<&ibapi::orders::OrderStatus>,
     contracts: &ContractRegistry,
     order_ids: &OrderIdMap,
-    session_zone: Option<chrono_tz::Tz>,
-    now: DateTime<Utc>,
+    session_zone: Option<&TimeZone>,
+    now: Timestamp,
 ) -> Option<ListedOpenOrder> {
     let ib_id = data.order_id;
     let instrument = contracts.get_name_by_con_id(data.contract.contract_id)?;
@@ -4097,13 +4099,13 @@ fn adopt_listed_order(
 /// How long after a good-till-date order's expiry a cancellation is still read as the expiry,
 /// rather than as a cancellation before it: IB's clock and this host's differ, and the status
 /// takes time to arrive.
-const GTD_EXPIRY_TOLERANCE: chrono::Duration = chrono::Duration::seconds(5);
+const GTD_EXPIRY_TOLERANCE: SignedDuration = SignedDuration::from_secs(5);
 
 /// Whether an order IB reports `Cancelled` at `at` expired rather than was cancelled: a cancel of
 /// it was not requested through this client (`user_cancel`), and it is a day order, or a
 /// good-till-date order at or past its expiry, give or take [`GTD_EXPIRY_TOLERANCE`]. An order of
 /// any other time in force was cancelled by the broker or the exchange.
-fn cancelled_at_expiry(user_cancel: bool, time_in_force: &TimeInForce, at: DateTime<Utc>) -> bool {
+fn cancelled_at_expiry(user_cancel: bool, time_in_force: &TimeInForce, at: Timestamp) -> bool {
     !user_cancel
         && match time_in_force {
             TimeInForce::GoodUntilEndOfDay => true,
@@ -4162,7 +4164,7 @@ fn make_order_from_status(
     client_id: ClientOrderId,
     ctx: &OrderContext,
     pending_cancels: &PendingCancels,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>
 {
     use ibapi::orders::OrderStatusKind;
@@ -4324,7 +4326,7 @@ impl OrderStatusClient for IbkrClient {
         let pending_cancels = self.pending_cancels.clone();
         let earlier_completions = self.earlier_completions.clone();
         let clock = self.clock.clone();
-        let session_zone = self.session_zone;
+        let session_zone = self.session_zone.clone();
         tokio::task::spawn_blocking(move || {
             let reader = ended_orders::EndedOrderReader::new(
                 &client,
@@ -4953,7 +4955,7 @@ mod order_status_tests {
             ClientOrderId::new("cid-1"),
             &ctx(),
             &PendingCancels::new(),
-            Utc::now(),
+            Timestamp::now(),
         );
 
         assert!(
@@ -4979,7 +4981,7 @@ mod order_status_tests {
                 ClientOrderId::new("cid-1"),
                 &ctx(),
                 &PendingCancels::new(),
-                Utc::now(),
+                Timestamp::now(),
             )
             .state
         };
@@ -5009,7 +5011,7 @@ mod order_status_tests {
     /// One cancelled before its expiry was cancelled.
     #[test]
     fn a_good_till_date_order_cancelled_at_its_expiry_expired() {
-        let cancelled_at = |expiry: DateTime<Utc>| {
+        let cancelled_at = |expiry: Timestamp| {
             let ctx = OrderContext {
                 time_in_force: TimeInForce::GoodTillDate { expiry },
                 ..ctx()
@@ -5024,23 +5026,23 @@ mod order_status_tests {
                 ClientOrderId::new("cid-1"),
                 &ctx,
                 &PendingCancels::new(),
-                Utc::now(),
+                Timestamp::now(),
             )
             .state
         };
         use crate::order::state::InactiveOrderState;
 
         assert!(matches!(
-            cancelled_at(Utc::now() - chrono::Duration::minutes(1)),
+            cancelled_at(Timestamp::now() - SignedDuration::from_mins(1)),
             OrderState::Inactive(InactiveOrderState::Expired(_))
         ));
         // IB's clock may run ahead of this host's.
         assert!(matches!(
-            cancelled_at(Utc::now() + chrono::Duration::seconds(2)),
+            cancelled_at(Timestamp::now() + SignedDuration::from_secs(2)),
             OrderState::Inactive(InactiveOrderState::Expired(_))
         ));
         assert!(matches!(
-            cancelled_at(Utc::now() + chrono::Duration::hours(1)),
+            cancelled_at(Timestamp::now() + SignedDuration::from_hours(1)),
             OrderState::Inactive(InactiveOrderState::Cancelled(_))
         ));
     }
@@ -5062,7 +5064,7 @@ mod order_status_tests {
             ClientOrderId::new("cid-1"),
             &ctx(),
             &pending,
-            Utc::now(),
+            Timestamp::now(),
         );
 
         assert!(
@@ -5165,7 +5167,7 @@ mod order_status_tests {
                 unresolved: vec![11],
             },
             &order_ids,
-            Utc::now(),
+            Timestamp::now(),
         );
 
         assert!(matches!(result.parent.state, OrderState::Inactive(_)));
@@ -5204,7 +5206,7 @@ mod order_status_tests {
                 unresolved: Vec::new(),
             },
             &order_ids,
-            Utc::now(),
+            Timestamp::now(),
         );
 
         for leg in [&result.parent, &result.take_profit, &result.stop_loss] {
@@ -5223,6 +5225,7 @@ mod order_reader_tests {
     use crate::client::dedup::new_dedup_cache;
     use crate::trade::TradeId;
     use ibapi::orders::{OrderStatus, OrderUpdate};
+    use rustrade_instrument::zone;
     use std::cell::Cell;
 
     /// API client `api_client_id`'s own executions alone.
@@ -5936,7 +5939,7 @@ mod order_reader_tests {
                 Ok(SubscriptionItem::Data(AccountSummaryResult::End)),
             ])
             .unwrap()
-            .to_balances(Utc::now());
+            .to_balances(Timestamp::now());
             assert_eq!(balances.len(), 1, "{balances:?}");
             let cut_short = read(vec![summary()]);
             assert!(
@@ -6037,7 +6040,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
-                Utc::now(),
+                Timestamp::now(),
             );
 
             assert_eq!(listed_orders.len(), 2, "{listed_orders:?}");
@@ -6106,7 +6109,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
-                Utc::now(),
+                Timestamp::now(),
             );
 
             assert_eq!(listed_orders.len(), 1, "{listed_orders:?}");
@@ -6150,7 +6153,7 @@ mod order_reader_tests {
                 &contracts(),
                 &OrderIdMap::new(),
                 None,
-                Utc::now(),
+                Timestamp::now(),
             );
             assert_eq!(orders.len(), 1, "{orders:?}");
             assert!(orders[0].order.is_none());
@@ -6168,7 +6171,6 @@ mod order_reader_tests {
         /// has it read in the session's zone, as IB reads it.
         #[test]
         fn a_listed_good_till_date_without_a_zone_is_read_in_the_sessions() {
-            use chrono::TimeZone as _;
             let good_till_date = ibapi::orders::Order {
                 tif: ibapi::orders::TimeInForce::GoodTillDate,
                 good_till_date: "20261009 16:00:00".to_owned(),
@@ -6183,8 +6185,8 @@ mod order_reader_tests {
                 API_CLIENT,
                 &contracts(),
                 &OrderIdMap::new(),
-                Some(chrono_tz::Asia::Singapore),
-                Utc::now(),
+                Some(&zone::get("Asia/Singapore").unwrap()),
+                Timestamp::now(),
             );
 
             let [listed] = orders.as_slice() else {
@@ -6193,7 +6195,7 @@ mod order_reader_tests {
             assert_eq!(
                 listed.order.as_ref().unwrap().time_in_force,
                 crate::order::TimeInForce::GoodTillDate {
-                    expiry: chrono::Utc.with_ymd_and_hms(2026, 10, 9, 8, 0, 0).unwrap()
+                    expiry: "2026-10-09T08:00:00Z".parse::<Timestamp>().unwrap()
                 }
             );
         }
@@ -6212,7 +6214,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
-                Utc::now(),
+                Timestamp::now(),
             );
 
             assert_eq!(listed.len(), 1, "{listed:?}");
@@ -6259,7 +6261,7 @@ mod order_reader_tests {
                 &contracts(),
                 &order_ids,
                 None,
-                Utc::now(),
+                Timestamp::now(),
             );
 
             let order = listed[0].order.as_ref().unwrap();
@@ -6353,7 +6355,7 @@ mod order_reader_tests {
                 &contracts,
                 &OrderIdMap::new(),
                 None,
-                Utc::now(),
+                Timestamp::now(),
             );
 
             let mut orders = SnapshotOrders::new(Some(listed_orders));
@@ -6405,7 +6407,7 @@ mod order_reader_tests {
         /// order id, with the fee of its commission report, or an unknown fee without one.
         #[test]
         fn trades_carry_their_ib_order_id_and_commission() {
-            let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+            let at = |s: &str| s.parse::<Timestamp>().unwrap();
             let trades = trades_from_executions(
                 [
                     executed(API_CLIENT, 7, "paired", "20261007 10:00:02 UTC"),
@@ -6489,7 +6491,8 @@ mod order_reader_tests {
             // A read selects by time, so an execution whose time does not read is skipped:
             // in a zone that is not a tz database name, or naming none without a session zone.
             // With the session's zone, one naming none is read in it.
-            let untimed = |session_zone| {
+            let singapore = zone::get("Asia/Singapore").unwrap();
+            let untimed = |session_zone: Option<&TimeZone>| {
                 trades_from_executions(
                     [
                         executed(API_CLIENT, 7, "unknown-zone", "20261007 10:00:00 Nowhere"),
@@ -6509,7 +6512,7 @@ mod order_reader_tests {
             };
             assert_eq!(untimed(None), []);
             assert_eq!(
-                untimed(Some(chrono_tz::Asia::Singapore)),
+                untimed(Some(&singapore)),
                 [("no-zone".to_string(), at("2026-10-07T10:00:00Z"))]
             );
         }

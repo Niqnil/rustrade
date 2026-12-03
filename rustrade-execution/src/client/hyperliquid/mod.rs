@@ -281,12 +281,11 @@ use crate::{
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
 use carried::{CarriedFills, carry_into_open};
-use chrono::{DateTime, Utc};
 use common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter,
-    OpenOrderListing, UnknownCoins, cancel_outcome, cid_to_cloid, classify_order, cloid_to_cid,
-    millis_to_datetime, open_order_to_order, parse_decimal, parse_side, placement_state,
-    span_millis, user_fills_by_time, warn_unknown_coins,
+    OpenOrderListing, UnknownCoins, cancel_outcome, cancel_refusal, cid_to_cloid, classify_order,
+    cloid_to_cid, millis_to_timestamp, open_order_to_order, parse_decimal, parse_side,
+    placement_state, span_millis, user_fills_by_time, warn_unknown_coins,
 };
 pub use config::{HyperliquidConfig, HyperliquidConfigError, Network};
 pub use error::HyperliquidConnectError;
@@ -296,6 +295,7 @@ use fnv::FnvHashSet;
 use funding::{funding_cash_flow, send_fundings};
 use futures::{StreamExt, stream::BoxStream};
 use hyperliquid_rust_sdk::{ExchangeClient, InfoClient, Message, Subscription};
+use jiff::Timestamp;
 use order_recovery::{
     ReconnectWatch, fetch_order_record, listed_cids, lookup_of, remember_open, remember_snapshot,
     send_fills, send_observed, spawn_order_checks, status_from_record, unreadable_record,
@@ -539,13 +539,13 @@ impl ExecutionClient for HyperliquidClient {
         let dexes = &*self.dexes;
 
         // The balances' time: the reads describe the account no earlier than this.
-        let sent = Utc::now();
+        let sent = Timestamp::now();
         let (mode, states, open_orders) = tokio::try_join!(
             account_mode(info_client, address),
             dex_states(info_client, address, dexes),
             perp_account::open_orders(info_client, address, dexes),
         )?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut balances =
             perp_account::snapshot_balances(info_client, address, dexes, mode, &states, sent)
                 .await?;
@@ -1089,7 +1089,7 @@ impl ExecutionClient for HyperliquidClient {
                     },
                     state: Ok(Cancelled::new(
                         cancelled_id.clone(),
-                        Utc::now(),
+                        Timestamp::now(),
                         None, // Cancel response doesn't include filled quantity
                     )),
                 }
@@ -1104,9 +1104,7 @@ impl ExecutionClient for HyperliquidClient {
                         strategy: request.key.strategy.clone(),
                         cid: request.key.cid.clone(),
                     },
-                    state: Err(UnindexedOrderError::Rejected(
-                        crate::error::ApiError::OrderRejected(reason),
-                    )),
+                    state: Err(UnindexedOrderError::Rejected(cancel_refusal(reason))),
                 }
             }
         }
@@ -1319,8 +1317,8 @@ impl ExecutionClient for HyperliquidClient {
     /// [`account_snapshot`](HyperliquidClient#method.account_snapshot).
     async fn fetch_trades(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<TradesRead<AssetNameExchange, InstrumentNameExchange>, UnindexedClientError> {
         self.check_instruments(instruments)?;
@@ -1357,7 +1355,7 @@ impl ExecutionClient for HyperliquidClient {
             };
             let fee = parse_decimal(&fill.fee, "fee").unwrap_or(Decimal::ZERO);
 
-            let Some(time_exchange) = millis_to_datetime(fill.time) else {
+            let Some(time_exchange) = millis_to_timestamp(fill.time) else {
                 warn!(time = fill.time, "Invalid fill timestamp, skipping");
                 continue;
             };
@@ -1494,7 +1492,7 @@ async fn perp_listed_cids(
 /// size establishes nothing, so it must not read as flat.
 fn perp_position_report(
     position: &hyperliquid_rust_sdk::PositionData,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> PositionReport {
     let Some(quantity) = parse_decimal(&position.szi, "szi") else {
         return PositionReport::Unreported;
@@ -1548,7 +1546,7 @@ fn fill_to_account_event(
     let price = parse_decimal(&fill.px, "fill.px")?;
     let quantity = parse_decimal(&fill.sz, "fill.sz")?;
     let fee = parse_decimal(&fill.fee, "fill.fee").unwrap_or(Decimal::ZERO);
-    let time_exchange = millis_to_datetime(fill.time)?;
+    let time_exchange = millis_to_timestamp(fill.time)?;
     let order_id = OrderId(format_smolstr!("{}", fill.oid));
 
     let trade = Trade {
@@ -1599,6 +1597,7 @@ mod tests {
     use super::*;
     use crate::client::dedup::{dedup_key_from_event, is_duplicate};
     use crate::order::{OrderKind, TimeInForce};
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
     use rustrade_integration::collection::snapshot::Snapshot;
     use std::collections::HashMap;
@@ -1902,9 +1901,9 @@ mod tests {
             let server =
                 perp_account::tests::balance_server_answering_after(mode, ANSWER_DELAY).await;
             let client = client_against(&server, HashMap::new()).await;
-            let before = Utc::now();
+            let before = Timestamp::now();
             let snapshot = client.account_snapshot(&[], &[]).await.unwrap();
-            let after = Utc::now();
+            let after = Timestamp::now();
             assert!(!snapshot.balances.is_empty(), "{mode}");
             for balance in snapshot.balances {
                 assert!(
@@ -2548,7 +2547,7 @@ mod tests {
             let id = VenueOrderId::Assigned(OrderId::new("7"));
             let open = Open {
                 id: id.clone(),
-                time_exchange: Utc::now(),
+                time_exchange: Timestamp::now(),
                 filled_quantity: Decimal::ZERO,
             };
             client
@@ -2580,17 +2579,22 @@ mod tests {
         }
 
         /// An order that filled before the cancel arrived is answered this way, so it must not be
-        /// reported cancelled, and stays held live until the account stream or a lookup ends it.
+        /// reported cancelled, nor refused: it is not live, which only a lookup settles. It stays
+        /// held live until the account stream or a lookup ends it.
         #[tokio::test]
-        async fn an_error_status_is_a_rejected_cancel_and_the_order_stays_live() {
+        async fn an_error_status_saying_the_order_is_not_live_is_not_a_cancel_and_the_order_stays_live()
+         {
             let (response, live) = cancel_answered(cancel_answer(serde_json::json!([
                 {"error": CANCEL_NOT_APPLIED}
             ])))
             .await;
-            let Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(reason))) =
+            let Err(UnindexedOrderError::Rejected(ApiError::OrderNotLive(reason))) =
                 &response.state
             else {
-                panic!("expected a rejected cancel, got {:?}", response.state);
+                panic!(
+                    "expected a cancel of an order not live, got {:?}",
+                    response.state
+                );
             };
             assert_eq!(reason, CANCEL_NOT_APPLIED);
             assert!(live, "the order is still held live");
@@ -2773,8 +2777,8 @@ mod tests {
                 let open = client.fetch_open_orders(&instruments).await;
                 let trades = client
                     .fetch_trades(
-                        Utc::now() - chrono::Duration::hours(1),
-                        Utc::now(),
+                        Timestamp::now() - SignedDuration::from_hours(1),
+                        Timestamp::now(),
                         &instruments,
                     )
                     .await;
@@ -2807,7 +2811,7 @@ mod tests {
 
     #[test]
     fn perp_position_report_is_open_flat_or_unreported() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let open = perp_position_report(&perp_position("-0.01"), now);
         let position = open.open().unwrap();
         // Funding paid since open is positive on Hyperliquid and negative as carry.

@@ -10,7 +10,8 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Datelike, NaiveDate, TimeDelta, Weekday};
+use jiff::civil::{Date, Weekday};
+use jiff::tz::Offset;
 use rustrade_data::{
     earnings::{EarningsProvider, ReleaseStatus, ReleaseTiming},
     exchange::sec_edgar::{Cik, SecEdgarClient, SecEdgarError},
@@ -22,8 +23,8 @@ fn client() -> SecEdgarClient {
     SecEdgarClient::new(&user_agent).unwrap()
 }
 
-fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+fn date(y: i16, m: i8, d: i8) -> Date {
+    jiff::civil::date(y, m, d)
 }
 
 #[tokio::test]
@@ -52,10 +53,7 @@ async fn two_years_of_a_large_issuer_are_eight_releases_one_per_quarter() {
     assert_eq!(releases.len(), 8, "{releases:#?}");
     for pair in releases.windows(2) {
         let gap = pair[1].fiscal_period_end - pair[0].fiscal_period_end;
-        assert!(
-            (TimeDelta::days(80)..=TimeDelta::days(100)).contains(&gap),
-            "{pair:#?}"
-        );
+        assert!((80..=100).contains(&gap.get_days()), "{pair:#?}");
     }
     for release in &releases {
         assert_eq!(release.symbol, "AAPL");
@@ -66,15 +64,15 @@ async fn two_years_of_a_large_issuer_are_eight_releases_one_per_quarter() {
         // Apple's periods end on a Saturday; the release follows within about five weeks.
         assert_eq!(
             release.fiscal_period_end.weekday(),
-            Weekday::Sat,
+            Weekday::Saturday,
             "{release:#?}"
         );
         let lead = release.date - release.fiscal_period_end;
-        assert!(
-            (TimeDelta::days(20)..=TimeDelta::days(45)).contains(&lead),
-            "{release:#?}"
+        assert!((20..=45).contains(&lead.get_days()), "{release:#?}");
+        assert_eq!(
+            Offset::UTC.to_datetime(release.known_at).date(),
+            release.date
         );
-        assert_eq!(release.known_at.date_naive(), release.date);
         assert!(release.known_at <= release.source.observed_at);
     }
 }

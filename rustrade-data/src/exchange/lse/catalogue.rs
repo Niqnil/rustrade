@@ -12,7 +12,7 @@
 use crate::exchange::lse::client::LseClient;
 use crate::exchange::lse::error::LseError;
 use crate::exchange::lse::market::LseMarketCode;
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -145,7 +145,7 @@ pub struct LsePair {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LseSplit {
     /// The effective date.
-    pub date: NaiveDate,
+    pub date: Date,
     /// What prices before it are multiplied by (`0.5` for a two-for-one split).
     pub price_factor: f64,
     /// What volumes before it are multiplied by (`2.0` for a two-for-one split).

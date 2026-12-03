@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::engine::state::{
@@ -54,11 +54,11 @@ use rustrade_instrument::{
 
 const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
 /// The run's start, on a whole hour, so interest boundaries fall on the hour from it.
-const TIME: DateTime<Utc> = DateTime::UNIX_EPOCH;
+const TIME: Timestamp = Timestamp::UNIX_EPOCH;
 
 /// How far the clock moves before each fill: not a divisor of an hour, so fills land at
 /// different points of the hour and some fall between boundaries the clock crosses.
-const STEP: TimeDelta = TimeDelta::minutes(25);
+const STEP: SignedDuration = SignedDuration::from_mins(25);
 
 /// No base, so the first sell borrows, and enough quote that leverage 3 lends every random sell.
 const INITIAL_QUOTE: Decimal = dec!(100_000_000);
@@ -112,7 +112,7 @@ fn funded(asset: AssetNameExchange, amount: Decimal) -> AssetBalance<AssetNameEx
 /// Hourly interest on base loans at 87.6% a year, exactly 0.01% an hour, so every charge on the
 /// quantities traded is exact.
 fn hourly_interest() -> PeriodicMarginInterest {
-    PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
+    PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
         .with_rates(base(), RateSeries::constant(dec!(0.876)))
 }
 
@@ -127,7 +127,7 @@ fn venue(spot_fee_asset: SpotFeeAsset) -> SimulatedVenue {
             ],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(FeeModelConfig::Percentage(PercentageFeeModel::new(dec!(
         0.001
@@ -422,7 +422,7 @@ fn a_liquidation_flattens_the_engine_position_and_leaves_its_balances_the_venues
             balances: vec![funded(base(), Decimal::ZERO), funded(quote(), dec!(10000))],
             instruments: vec![],
         },
-        0,
+        rustrade_execution::client::mock::VenueLatency::ZERO,
     )
     .with_fee_model(template.fee_model.clone())
     .with_spot_fee_asset(SpotFeeAsset::Received)

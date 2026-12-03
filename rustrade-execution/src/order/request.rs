@@ -557,9 +557,16 @@ impl<ExchangeKey, InstrumentKey> CancelThenOpen<ExchangeKey, InstrumentKey> {
 /// What a [`CancelThenOpen`] group does with its opens when one of its cancels fails.
 ///
 /// A cancel fails when its answer is any error: the order already filled, already cancelled or
-/// expired, not found, a rejection, or a timeout. The likeliest failure is that the order has
-/// already filled, which is exactly when sending an exit or a replacement is wrong, hence the
-/// default.
+/// expired, not found, or a rejection. The likeliest failure is that the order has already filled,
+/// which is exactly when sending an exit or a replacement is wrong, hence the default.
+///
+/// An answer that leaves unknown whether the order still works (a lost answer or a timeout, or
+/// the venue saying only that the order is not live: see
+/// [`OrderError::is_cancel_outcome_unknown`](crate::error::OrderError::is_cancel_outcome_unknown))
+/// does not decide the group at once. The engine's execution manager looks the order up, and the
+/// group waits for that settlement: the cancel succeeded if the venue lists the order cancelled,
+/// whoever cancelled it, and failed if it lists it filled, expired or rejected, still live, or the
+/// lookups cannot settle it.
 ///
 /// Deliberately exhaustive: a new policy is a breaking change, so no code that sequences a group
 /// falls back to one it was not written for.

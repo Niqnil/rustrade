@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Example code: panics acceptable for demonstration
 
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
 use reqwest::{RequestBuilder, StatusCode};
 use rustrade_instrument::asset::name::AssetNameInternal;
 use rustrade_integration::{
@@ -23,7 +23,7 @@ struct FtxSigner {
 // Configuration required to sign every Ftx `RestRequest`
 struct FtxSignConfig<'a> {
     api_key: &'a str,
-    time: DateTime<Utc>,
+    time: Timestamp,
     method: reqwest::Method,
     path: Cow<'static, str>,
 }
@@ -44,7 +44,7 @@ impl Signer for FtxSigner {
     {
         Ok(FtxSignConfig {
             api_key: self.api_key.as_str(),
-            time: Utc::now(),
+            time: Timestamp::now(),
             method: Request::method(),
             path: request.path(),
         })
@@ -67,7 +67,7 @@ impl Signer for FtxSigner {
         // Add Ftx required Headers & build reqwest::Request
         builder
             .header("FTX-KEY", config.api_key)
-            .header("FTX-TS", &config.time.timestamp_millis().to_string())
+            .header("FTX-TS", &config.time.as_millisecond().to_string())
             .header("FTX-SIGN", &signature)
             .build()
             .map_err(SocketError::from)

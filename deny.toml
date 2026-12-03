@@ -73,13 +73,23 @@ ignore = [
     { id = "RUSTSEC-2026-0404", reason = "unsound warning on zstd-safe 5.0.2, an unenabled optional dep (zip -> zstd 0.11); never compiled in this workspace" },
     { id = "RUSTSEC-2026-0406", reason = "unsound warning on zstd-safe 5.0.2, an unenabled optional dep (zip -> zstd 0.11); never compiled in this workspace" },
 
-    # chrono and chrono-tz unmaintained (informational, dated 2026-09-14; no vulnerability). Both
-    # are direct dependencies, and chrono's `DateTime<Utc>` is in every crate's public API, so
-    # replacing them is a breaking change of its own, tracked in #975. Ignored by id, so a real
-    # vulnerability advisory against either crate still fails CI. Drop these entries when #975
-    # lands.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; direct dependency in the public API; migration tracked in #975" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; direct dependency; migration tracked in #975" },
+    # chrono unmaintained (informational, dated 2026-09-14; no vulnerability). No workspace crate
+    # depends on it any more: it stays in the lockfile only through third-party crates (ethers and
+    # hyperliquid_rust_sdk, the parquet reader and others), so there is nothing here to replace.
+    # Ignored by id, so a real vulnerability advisory against chrono still fails CI. Drop this entry
+    # when `cargo tree -i chrono --workspace --all-features --target all` finds no path.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive only (ethers, hyperliquid_rust_sdk, parquet and others), no direct dependency in this workspace" },
+
+    # curve25519-dalek 4.1.3, transitive via binance-sdk -> ed25519-dalek 2.x (no direct control;
+    # the fix is in >=5.1.0, which ed25519-dalek 2.x cannot take). The advisory affects only the
+    # AVX-512 backend, which 4.x compiles only on a nightly compiler; rust-toolchain.toml pins a
+    # stable release. binance-sdk only signs with Ed25519 (a fixed-basepoint multiplication, not
+    # an attacker-chosen point); the advisory's worst case for ed25519-dalek is a valid signature
+    # failing to verify. Ignored by id, not by version, so it would also hide the advisory for an
+    # affected copy built on nightly or a 5.0.x copy entering the tree: re-check it on any
+    # curve25519-dalek or ed25519-dalek change, and drop it when binance-sdk moves to a patched
+    # curve25519-dalek.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend only (nightly-only in 4.x); transitive via binance-sdk -> ed25519-dalek, which only signs" },
 
     # hyperliquid_rust_sdk transitive dependencies (no direct control)
     { id = "RUSTSEC-2025-0057", reason = "fxhash unmaintained; transitive via hyperliquid_rust_sdk" },

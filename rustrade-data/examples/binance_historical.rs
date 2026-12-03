@@ -9,8 +9,8 @@
 // Example binary: panics are acceptable for demonstration code.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{Duration, Utc};
 use futures::{StreamExt, pin_mut};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::exchange::binance::BinanceHistoricalClient;
 use rustrade_data::subscription::candle::CandleInterval;
 use tracing::info;
@@ -19,7 +19,7 @@ use tracing::info;
 async fn main() {
     init_logging();
 
-    let end = Utc::now();
+    let end = Timestamp::now();
 
     // --- Spot: stream the last hour of 1m BTCUSDT candles -------------------
     let spot = BinanceHistoricalClient::spot();
@@ -28,7 +28,7 @@ async fn main() {
     let stream = spot.fetch_candles(
         "BTCUSDT",
         CandleInterval::Min1,
-        end - Duration::hours(1),
+        end - SignedDuration::from_hours(1),
         end,
     );
     pin_mut!(stream);
@@ -60,7 +60,7 @@ async fn main() {
         .collect_candles(
             "BTCUSDT",
             CandleInterval::Sec1,
-            end - Duration::minutes(5),
+            end - SignedDuration::from_mins(5),
             end,
         )
         .await

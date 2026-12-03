@@ -9,10 +9,10 @@ use crate::{
     balance::{AssetBalance, Balance},
     error::UnindexedClientError,
 };
-use chrono::{DateTime, Utc};
 use ethers::types::H160;
 use futures::future::try_join_all;
 use hyperliquid_rust_sdk::{InfoClient, UserStateResponse, UserTokenBalance};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::asset::name::AssetNameExchange;
 use smol_str::format_smolstr;
@@ -110,7 +110,7 @@ pub(super) async fn snapshot_balances(
     dexes: &PerpDexes,
     mode: AccountMode,
     states: &[(Option<&str>, UserStateResponse)],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
     Ok(match mode {
         AccountMode::PerDex => per_dex_balances(states, dexes, now),
@@ -128,7 +128,7 @@ pub(super) async fn fetch_balances(
     dexes: &PerpDexes,
 ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
     // The balances' time: the reads describe the account no earlier than this.
-    let sent = Utc::now();
+    let sent = Timestamp::now();
     Ok(match account_mode(info_client, address).await? {
         AccountMode::PerDex => {
             per_dex_balances(&dex_states(info_client, address, dexes).await?, dexes, sent)
@@ -148,7 +148,7 @@ pub(super) async fn fetch_balances(
 pub(super) fn per_dex_balances(
     states: &[(Option<&str>, UserStateResponse)],
     dexes: &PerpDexes,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
     states
         .iter()
@@ -175,7 +175,7 @@ pub(super) fn per_dex_balances(
 pub(super) fn unified_balances(
     spot: &[UserTokenBalance],
     dexes: &PerpDexes,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<AssetBalance<AssetNameExchange>> {
     let collaterals = dexes.collaterals();
     let mut balances = spot_balances(
@@ -320,7 +320,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(
-            summary(&per_dex_balances(&states, &dexes, Utc::now())),
+            summary(&per_dex_balances(&states, &dexes, Timestamp::now())),
             [
                 ("USDC".to_owned(), dec!(1), dec!(1)),
                 ("flx:USDH".to_owned(), dec!(3), dec!(3)),
@@ -408,11 +408,11 @@ pub(super) mod tests {
         for mode in ["unifiedAccount", "default"] {
             let server = balance_server_answering_after(mode, ANSWER_DELAY).await;
             let info_client = info_client_against(server.uri()).await;
-            let before = Utc::now();
+            let before = Timestamp::now();
             let balances = fetch_balances(&info_client, H160::zero(), &dexes)
                 .await
                 .unwrap();
-            let after = Utc::now();
+            let after = Timestamp::now();
             assert!(!balances.is_empty(), "{mode}");
             for balance in balances {
                 assert!(
@@ -499,7 +499,7 @@ pub(super) mod tests {
             (Some("flx"), state("10.0", "12.0")),
         ];
         assert_eq!(
-            summary(&per_dex_balances(&states, &dexes, Utc::now())),
+            summary(&per_dex_balances(&states, &dexes, Timestamp::now())),
             [
                 ("USDC".to_owned(), dec!(100), dec!(70)),
                 ("flx:USDH".to_owned(), dec!(10), dec!(0)),
@@ -514,7 +514,7 @@ pub(super) mod tests {
         // HYPE is not a collateral; USDH is not held.
         let spot = [token("USDC", "998.99", "5.31"), token("HYPE", "2.0", "0.0")];
         assert_eq!(
-            summary(&unified_balances(&spot, &dexes, Utc::now())),
+            summary(&unified_balances(&spot, &dexes, Timestamp::now())),
             [
                 ("USDC".to_owned(), dec!(998.99), dec!(993.68)),
                 ("USDH".to_owned(), dec!(0), dec!(0)),

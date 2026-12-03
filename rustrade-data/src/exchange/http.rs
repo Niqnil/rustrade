@@ -17,13 +17,41 @@ pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> String {
 
 /// A configured base URL, checked to be `http` or `https`, without a trailing `/`. The error is a
 /// message for the caller's own error type.
-#[cfg(any(feature = "sec-edgar", feature = "alpha-vantage"))]
+#[cfg(feature = "_paced-rest")]
 pub(crate) fn http_base_url(text: &str) -> Result<String, String> {
     let parsed = url::Url::parse(text).map_err(|e| format!("base URL {text:?}: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!("base URL {text:?} is not http or https"));
     }
     Ok(text.trim_end_matches('/').to_owned())
+}
+
+/// How long the request-paced REST clients wait to connect.
+#[cfg(feature = "_paced-rest")]
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long those clients wait between two reads of a response. It restarts with every chunk
+/// received, so it bounds a stalled transfer, not a slow one.
+#[cfg(feature = "_paced-rest")]
+pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A `reqwest` client builder with [`CONNECT_TIMEOUT`] and [`READ_TIMEOUT`], for each client to
+/// add its own User-Agent, redirect policy and any total timeout.
+#[cfg(feature = "_paced-rest")]
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+}
+
+/// The time between requests at `rate` requests per `period`, for a
+/// [`Pacer`](super::pacer::Pacer).
+#[cfg(feature = "_paced-rest")]
+pub(crate) fn interval(
+    period: std::time::Duration,
+    rate: std::num::NonZeroU32,
+) -> std::time::Duration {
+    period / rate.get()
 }
 
 /// Cap for error-path body reads (see [`read_body_capped`]).
@@ -72,6 +100,11 @@ pub(crate) async fn read_body_capped(
     Ok(String::from_utf8(buf)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
+
+/// Fetching a whole file (CSV or JSON) for the file-reading clients, and classifying every other
+/// answer.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+pub(crate) mod file;
 
 #[cfg(test)]
 mod truncate_str_tests {

@@ -2,31 +2,33 @@ use crate::{
     order::id::{ClientOrderId, OrderId, StrategyId},
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin},
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use chrono_tz::Tz;
-use fnv::FnvHashMap;
+use fnv::{FnvHashMap, FnvHashSet};
 use ibapi::orders::{CommissionReport, Execution, ExecutionData, ExecutionFilter, ExecutionSide};
+use jiff::{
+    Timestamp,
+    civil::{self, Date, Time},
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
-    Side, asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange,
+    Side, asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange, zone,
 };
 use smol_str::{SmolStr, format_smolstr};
 use std::{cell::RefCell, collections::hash_map::Entry, sync::Arc, time::Duration};
 use tracing::{debug, warn};
 
-// Thread-local cache of the zones IB's times name, as resolved, or `None` for a name that is not a
-// tz database name, so that one is warned of once per thread rather than on every time. IB names
-// the gateway host's zone, so a gateway's times usually name one.
+// Thread-local set of the zone names IB's times named that are not tz database names, so that one
+// is warned of once per thread rather than on every time. IB names the gateway host's zone, so a
+// gateway's times usually name one. Names that do resolve need no cache here: the compiled-in
+// database keeps the zones it has parsed.
 //
-// Note: This cache is per-thread. In the dedicated `ibkr-order-stream` thread
-// spawned by `account_stream`, the cache is fully effective. In `spawn_blocking`
+// Note: This set is per-thread. In the dedicated `ibkr-order-stream` thread
+// spawned by `account_stream`, it is fully effective. In `spawn_blocking`
 // contexts (e.g., `fetch_trades`), Tokio's thread pool means each pool thread
-// maintains its own cache — still beneficial but less effective than a single
-// dedicated thread.
+// keeps its own, so a name can be warned of once on each thread.
 thread_local! {
-    static TZ_CACHE: RefCell<FnvHashMap<SmolStr, Option<Tz>>> =
-        RefCell::new(FnvHashMap::default());
+    static UNKNOWN_ZONES: RefCell<FnvHashSet<SmolStr>> = RefCell::new(FnvHashSet::default());
 }
 
 /// Buffers IB executions until their commission reports arrive.
@@ -50,7 +52,7 @@ struct PendingExecution {
     resolved: ResolvedExecution,
     /// This host's time when the execution was buffered, which ages it in
     /// [`ExecutionBuffer::clear_stale`] when its own time does not read.
-    buffered_at: DateTime<Utc>,
+    buffered_at: Timestamp,
 }
 
 /// Which API clients' executions this client reports, and how it tells its own from theirs.
@@ -101,7 +103,7 @@ pub(super) struct ResolvedExecution {
     pub(super) origin: TradeOrigin,
     /// The execution's time, read by [`parse_ib_timestamp`] in the gateway's session zone, or
     /// `None` where it does not read.
-    pub(super) time: Option<DateTime<Utc>>,
+    pub(super) time: Option<Timestamp>,
 }
 
 impl ExecutionBuffer {
@@ -120,7 +122,7 @@ impl ExecutionBuffer {
             PendingExecution {
                 execution,
                 resolved,
-                buffered_at: Utc::now(),
+                buffered_at: Timestamp::now(),
             },
         );
 
@@ -204,14 +206,14 @@ impl ExecutionBuffer {
     /// periodically to prevent unbounded growth if commission reports are
     /// delayed or lost.
     pub fn clear_stale(&self, max_age: std::time::Duration) -> usize {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut inner = self.inner.lock();
         let before = inner.pending.len();
 
         let max_age_secs = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
         inner.pending.retain(|_, pending| {
             let time = pending.resolved.time.unwrap_or(pending.buffered_at);
-            now.signed_duration_since(time).num_seconds() < max_age_secs
+            now.duration_since(time).as_secs() < max_age_secs
         });
 
         before - inner.pending.len()
@@ -401,7 +403,7 @@ fn trade_with_fees(
         Some(time) => (time, TimeSource::Venue),
         None => {
             warn!(exec_id = %exec.execution_id, time = %exec.time, "IBKR execution time unreadable, using now");
-            (Utc::now(), TimeSource::Host)
+            (Timestamp::now(), TimeSource::Host)
         }
     };
     Trade {
@@ -477,7 +479,7 @@ pub fn try_decimal_or_warn(value: f64, field_name: impl std::fmt::Display) -> Op
 ///   in a skipped hour, as clocks go forward, never showed on a clock, and is `None`.
 /// - Anything else that does not read as one of these forms is `None`, including the `-` form
 ///   followed by a zone.
-pub fn parse_ib_timestamp(s: &str, session_zone: Option<Tz>) -> Option<DateTime<Utc>> {
+pub fn parse_ib_timestamp(s: &str, session_zone: Option<&TimeZone>) -> Option<Timestamp> {
     let s = s.trim();
     let (date, rest) = s
         .split_once(char::is_whitespace)
@@ -485,63 +487,71 @@ pub fn parse_ib_timestamp(s: &str, session_zone: Option<Tz>) -> Option<DateTime<
     if let Some((date, time)) = date.split_once('-') {
         return rest
             .is_empty()
-            .then(|| naive_ib_time(date, time))
+            .then(|| civil_ib_time(date, time))
             .flatten()
-            .map(|naive| naive.and_utc());
+            .and_then(|civil| Offset::UTC.to_timestamp(civil).ok());
     }
     let (time, zone) = rest
         .split_once(char::is_whitespace)
         .map_or((rest, None), |(time, zone)| (time, Some(zone.trim())));
-    let naive = naive_ib_time(date, time)?;
+    let civil = civil_ib_time(date, time)?;
+    let resolved;
     let zone = match zone {
-        Some(name) => resolve_zone(name)?,
+        Some(name) => {
+            resolved = resolve_zone(name)?;
+            &resolved
+        }
         None => session_zone?,
     };
-    zone.from_local_datetime(&naive)
-        .earliest()
-        .map(|time| time.with_timezone(&Utc))
+    // A reading in a skipped hour names no instant; in a repeated one, the earlier.
+    let ambiguous = zone.to_ambiguous_timestamp(civil);
+    match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { .. } | AmbiguousOffset::Fold { .. } => {
+            ambiguous.earlier().ok()
+        }
+        AmbiguousOffset::Gap { .. } => None,
+    }
 }
 
 /// `date` (`YYYYMMDD`) and `time` (`HH:MM:SS`) as a wall-clock reading.
-fn naive_ib_time(date: &str, time: &str) -> Option<NaiveDateTime> {
-    Some(NaiveDateTime::new(
-        NaiveDate::parse_from_str(date, "%Y%m%d").ok()?,
-        NaiveTime::parse_from_str(time, "%H:%M:%S").ok()?,
-    ))
+fn civil_ib_time(date: &str, time: &str) -> Option<civil::DateTime> {
+    let date = Date::strptime("%Y%m%d", date).ok()?;
+    let time = Time::strptime("%H:%M:%S", time).ok()?;
+    Some(date.to_datetime(time))
 }
 
 /// The tz database zone `name` names, or `None`, with a `warn!` the first time on this thread.
-fn resolve_zone(name: &str) -> Option<Tz> {
-    if let Some(zone) = TZ_CACHE.with(|cache| cache.borrow().get(name).copied()) {
-        return zone;
+fn resolve_zone(name: &str) -> Option<TimeZone> {
+    // A name already found unknown on this thread costs a set probe, not a database lookup.
+    if UNKNOWN_ZONES.with(|names| names.borrow().contains(name)) {
+        return None;
     }
-    let zone = name.parse::<Tz>().ok();
-    if zone.is_none() {
+    let zone = zone::get(name).ok();
+    if zone.is_none() && UNKNOWN_ZONES.with(|names| names.borrow_mut().insert(SmolStr::new(name))) {
         warn!(
             timezone = name,
             "Unknown time zone in IB times; not reading them"
         );
     }
-    TZ_CACHE.with(|cache| cache.borrow_mut().insert(SmolStr::new(name), zone));
     zone
 }
 
-/// The gateway's zone, as `ibapi` read it from the connection handshake, as a `chrono_tz` zone:
-/// `None` when `ibapi` did not recognise it (it warns at connect), or with a `warn!` when
-/// `chrono_tz` does not know its name.
-pub(super) fn session_zone(client: &ibapi::client::blocking::Client) -> Option<Tz> {
-    client.time_zone().and_then(chrono_zone)
+/// The gateway's zone, as `ibapi` read it from the connection handshake, by its name in the time
+/// zone database compiled into `rustrade_instrument::zone`: `None` when `ibapi` did not recognise
+/// it (it warns at connect), or with a `warn!` when that database does not know its name.
+pub(super) fn session_zone(client: &ibapi::client::blocking::Client) -> Option<TimeZone> {
+    client.time_zone().and_then(zone_of)
 }
 
-/// `zone`, a zone `ibapi` resolved, as the `chrono_tz` zone of its name, or `None` with a
-/// `warn!` when `chrono_tz` does not know the name.
-fn chrono_zone(zone: &time_tz::Tz) -> Option<Tz> {
+/// `zone`, a zone `ibapi` resolved, as the zone of its name in the compiled-in database, or
+/// `None` with a `warn!` when that database does not know the name.
+fn zone_of(zone: &time_tz::Tz) -> Option<TimeZone> {
     let name = time_tz::TimeZone::name(zone);
-    name.parse()
+    zone::get(name)
         .inspect_err(|_| {
             warn!(
                 timezone = name,
-                "IB Gateway's time zone unknown to chrono-tz"
+                "IB Gateway's time zone unknown to the time zone database"
             )
         })
         .ok()
@@ -569,10 +579,7 @@ pub(super) fn executions_filter() -> ExecutionFilter {
 /// Where IB's retention cuts into a span from `start` read at `now`: the start of
 /// [`EXECUTIONS_COVER`], when the span starts before it. Fills before it may still be listed,
 /// but are not sure to be.
-pub(super) fn executions_held_since(
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+pub(super) fn executions_held_since(start: Timestamp, now: Timestamp) -> Option<Timestamp> {
     let covered_from = now - EXECUTIONS_COVER;
     (start < covered_from).then_some(covered_from)
 }
@@ -581,16 +588,21 @@ pub(super) fn executions_held_since(
 #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
 
-    fn utc(time: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(time).unwrap().to_utc()
+    fn utc(time: &str) -> Timestamp {
+        time.parse::<Timestamp>().unwrap()
+    }
+
+    fn singapore() -> TimeZone {
+        zone::get("Asia/Singapore").unwrap()
     }
 
     /// A time is read in the zone it names, a tz database name or one of its aliases, whatever
     /// the session's zone.
     #[test]
     fn an_ib_time_is_read_in_the_zone_it_names() {
-        let session = Some(chrono_tz::Asia::Tokyo);
+        let session = Some(zone::get("Asia/Tokyo").unwrap());
         for (time, expected) in [
             ("20261027 12:48:41 Asia/Singapore", "2026-10-27T04:48:41Z"),
             // Daylight saving time: UTC-4 in April, UTC-5 in December.
@@ -600,7 +612,7 @@ mod tests {
             ("20260115 09:00:00 MET", "2026-01-15T08:00:00Z"),
         ] {
             assert_eq!(
-                parse_ib_timestamp(time, session),
+                parse_ib_timestamp(time, session.as_ref()),
                 Some(utc(expected)),
                 "{time}"
             );
@@ -613,11 +625,11 @@ mod tests {
     fn an_ib_time_without_a_zone_is_read_in_the_sessions() {
         let time = "20261027 12:48:41";
         assert_eq!(
-            parse_ib_timestamp(time, Some(chrono_tz::Asia::Singapore)),
+            parse_ib_timestamp(time, Some(&singapore())),
             Some(utc("2026-10-27T04:48:41Z"))
         );
         assert_eq!(
-            parse_ib_timestamp("20261027  12:48:41", Some(chrono_tz::Asia::Singapore)),
+            parse_ib_timestamp("20261027  12:48:41", Some(&singapore())),
             Some(utc("2026-10-27T04:48:41Z")),
             "older gateways put two spaces between the date and the time"
         );
@@ -632,7 +644,7 @@ mod tests {
             "20261027 12:48:41 Nowhere/Atlantis",
         ] {
             assert_eq!(
-                parse_ib_timestamp(time, Some(chrono_tz::UTC)),
+                parse_ib_timestamp(time, Some(&TimeZone::UTC)),
                 None,
                 "{time}"
             );
@@ -643,7 +655,7 @@ mod tests {
     #[test]
     fn an_ib_time_with_a_hyphen_is_utc() {
         assert_eq!(
-            parse_ib_timestamp("20261027-04:48:41", Some(chrono_tz::Asia::Singapore)),
+            parse_ib_timestamp("20261027-04:48:41", Some(&singapore())),
             Some(utc("2026-10-27T04:48:41Z"))
         );
         assert_eq!(parse_ib_timestamp("20261027-04:48:41 UTC", None), None);
@@ -674,7 +686,7 @@ mod tests {
             "20261327 12:00:00 UTC",
         ] {
             assert_eq!(
-                parse_ib_timestamp(time, Some(chrono_tz::UTC)),
+                parse_ib_timestamp(time, Some(&TimeZone::UTC)),
                 None,
                 "{time:?}"
             );
@@ -705,7 +717,7 @@ mod tests {
             );
         }
 
-        let before = Utc::now();
+        let before = Timestamp::now();
         let mut trades = buffer.take_without_commission();
         trades.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(trades[0].id, TradeId::new("read"));
@@ -714,19 +726,20 @@ mod tests {
             (at, TimeSource::Venue)
         );
         assert_eq!(trades[1].time_source, TimeSource::Host);
-        assert!((before..=Utc::now()).contains(&trades[1].time_exchange));
+        assert!((before..=Timestamp::now()).contains(&trades[1].time_exchange));
     }
 
-    /// The zone `ibapi` resolves a gateway's zone name to is the `chrono_tz` zone of that name.
+    /// The zone `ibapi` resolves a gateway's zone name to is the compiled-in database's zone of
+    /// that name.
     #[test]
-    fn a_zone_ibapi_resolved_is_the_chrono_zone_of_its_name() {
+    fn a_zone_ibapi_resolved_is_the_database_zone_of_its_name() {
         assert_eq!(
-            chrono_zone(time_tz::timezones::db::asia::SINGAPORE),
-            Some(chrono_tz::Asia::Singapore)
+            zone_of(time_tz::timezones::db::asia::SINGAPORE),
+            Some(singapore())
         );
         assert_eq!(
-            chrono_zone(time_tz::timezones::db::america::NEW_YORK),
-            Some(chrono_tz::America::New_York)
+            zone_of(time_tz::timezones::db::america::NEW_YORK),
+            Some(zone::new_york().clone())
         );
     }
 
@@ -735,7 +748,7 @@ mod tests {
     #[test]
     fn clear_stale_clears_executions_older_than_the_age() {
         let buffer = ExecutionBuffer::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let resolved = |time| ResolvedExecution {
             instrument: InstrumentNameExchange::new("AAPL"),
             order_id: ib_order_id(1),
@@ -750,9 +763,9 @@ mod tests {
             ..Default::default()
         };
         for (exec_id, time) in [
-            ("old", Some(now - chrono::Duration::hours(2))),
-            ("at-age", Some(now - chrono::Duration::hours(1))),
-            ("recent", Some(now - chrono::Duration::minutes(1))),
+            ("old", Some(now - SignedDuration::from_hours(2))),
+            ("at-age", Some(now - SignedDuration::from_hours(1))),
+            ("recent", Some(now - SignedDuration::from_mins(1))),
             ("unread", None),
         ] {
             buffer.add_execution(execution(exec_id), resolved(time));
@@ -762,7 +775,7 @@ mod tests {
             PendingExecution {
                 execution: execution("unread-old"),
                 resolved: resolved(None),
-                buffered_at: now - chrono::Duration::hours(2),
+                buffered_at: now - SignedDuration::from_hours(2),
             },
         );
 
@@ -882,7 +895,7 @@ mod tests {
             order_id: crate::order::id::OrderId::new("cid"),
             instrument: InstrumentNameExchange::new("AAPL"),
             strategy: StrategyId::unknown(),
-            time_exchange: DateTime::<Utc>::MIN_UTC,
+            time_exchange: Timestamp::MIN,
             side: Side::Buy,
             price: Decimal::from(price),
             quantity: Decimal::ONE,
@@ -923,9 +936,9 @@ mod tests {
 
     #[test]
     fn executions_held_since_is_the_cover_start_only_when_the_span_starts_before_it() {
-        let now = Utc.with_ymd_and_hms(2026, 10, 23, 9, 0, 0).unwrap();
-        let covered_from = Utc.with_ymd_and_hms(2026, 10, 18, 9, 0, 0).unwrap();
-        let before = covered_from - chrono::TimeDelta::seconds(1);
+        let now = "2026-10-23T09:00:00Z".parse::<Timestamp>().unwrap();
+        let covered_from = "2026-10-18T09:00:00Z".parse::<Timestamp>().unwrap();
+        let before = covered_from - SignedDuration::from_secs(1);
         assert_eq!(executions_held_since(before, now), Some(covered_from));
         assert_eq!(executions_held_since(covered_from, now), None);
         assert_eq!(executions_held_since(now, now), None);

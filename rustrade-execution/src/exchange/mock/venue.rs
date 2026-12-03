@@ -49,9 +49,9 @@ use crate::{
     slippage::Slippage,
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin},
 };
-use chrono::{DateTime, Utc};
 use fnv::{FnvHashMap, FnvHashSet};
 use itertools::Itertools;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     Side, Underlying,
@@ -185,7 +185,7 @@ pub struct VenueInstrumentMarket {
     pub depth: MarketDepth,
 
     /// When this view was last replaced.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
 
     /// The most recent bar this instrument was fed, or `None` if it was never fed one.
     ///
@@ -200,7 +200,7 @@ pub struct VenueInstrumentMarket {
     /// Moved only by a fresh observation, so a bar carrying a price forward with zero volume leaves
     /// it standing while it replaces [`snapshot`](Self::snapshot). What
     /// [`StaleMarketPolicy::Wait`] measures a market's age from.
-    pub fresh_at: Option<DateTime<Utc>>,
+    pub fresh_at: Option<Timestamp>,
 
     /// When this instrument's feed was reported down, or `None` while it is not.
     ///
@@ -208,7 +208,7 @@ pub struct VenueInstrumentMarket {
     /// [`fresh`](MarketObservation::fresh) observation. While it is set,
     /// [`StaleMarketPolicy::Wait`] treats the market as stale however recent
     /// [`fresh_at`](Self::fresh_at) is.
-    pub stale_since: Option<DateTime<Utc>>,
+    pub stale_since: Option<Timestamp>,
 
     /// When a split was applied to this instrument, while nothing has been observed since, or
     /// `None`.
@@ -224,7 +224,7 @@ pub struct VenueInstrumentMarket {
     ///
     /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot), which holds no market: a
     /// restored venue prices nothing on any instrument until it is fed again.
-    pub split_at: Option<DateTime<Utc>>,
+    pub split_at: Option<Timestamp>,
 }
 
 /// Which price source a [`SimulatedVenue`] has, and therefore which orders it can accept.
@@ -739,13 +739,14 @@ pub enum VenueRegime {
 ///   the close, so a tick or a bar stamped exactly at the close is matched before the order
 ///   expires.
 /// - **An order sent outside the session is accepted** and expires at the next close: one sent
-///   after Friday's close expires at Monday's. The venue knows no open time, so such an order works
-///   at once and can fill on after-hours data that a live venue would hold until the next open.
+///   after Friday's close expires at Monday's. The venue does not read the calendar's open yet, so
+///   such an order works at once and can fill on after-hours data that a live venue would hold
+///   until the next open.
 /// - **A seeded day order** (one in `initial_state`) expires at the close after the instant the
 ///   live venue accepted it, its [`Open::time_exchange`], which may already have passed. The
 ///   venue does not refuse one when it has no calendar, since the live venue already accepted
 ///   it, but then it has no deadline and works until cancelled.
-/// - The configured [`DailyClose`](rustrade_instrument::calendar::DailyClose) knows only the
+/// - The configured [`DailySession`](rustrade_instrument::calendar::DailySession) knows only the
 ///   holidays and early closes it is given: see [`SessionCalendarConfig`]'s known limitations.
 ///
 /// A market order works only on arrival, which honours every time in force that bounds *how long*
@@ -946,7 +947,7 @@ pub struct SimulatedVenue {
     /// instant each reached, so after either it equals
     /// [`accrued_through`](Self::accrued_through) and a request never reads an instant behind one
     /// the venue has already reported.
-    time_exchange_latest: DateTime<Utc>,
+    time_exchange_latest: Timestamp,
     /// Which price source this venue has. Private: it is fixed at construction, and a consumer
     /// flipping it on a venue already holding resting orders would leave them unmatchable with no
     /// way to find out. Read through [`regime`](Self::regime).
@@ -966,7 +967,7 @@ pub struct SimulatedVenue {
     /// Both inputs raise it and nothing lowers it, so it is also the latest instant this venue's
     /// clock has reached, which both inputs hold the instant they are given to — see
     /// [`not_before_reached`](Self::not_before_reached).
-    accrued_through: Option<DateTime<Utc>>,
+    accrued_through: Option<Timestamp>,
     /// The earliest holding-cost boundary after [`accrued_through`](Self::accrued_through) of any
     /// position held, or `None` if there is none.
     ///
@@ -975,7 +976,7 @@ pub struct SimulatedVenue {
     /// boundary — a time-zone conversion for a daily cutoff — on every market tick would cost a
     /// long backtest real time. It can change only when a position does or a boundary is charged,
     /// so those are where it is recomputed.
-    next_charge: Option<DateTime<Utc>>,
+    next_charge: Option<Timestamp>,
     /// Monotone [`CashFlowId`] source for the charges this venue posts.
     cash_flow_sequence: u64,
     /// Whether a holding cost has already been valued at a position's entry price for want of a
@@ -1008,7 +1009,7 @@ pub struct SimulatedVenue {
     ///
     /// Cached, like [`next_charge`](Self::next_charge), and recomputed when a boundary is charged
     /// or when [`AccountState::loans_changed`] says which assets owe principal may have changed.
-    next_interest: Option<DateTime<Utc>>,
+    next_interest: Option<Timestamp>,
     /// The [`AccountState::loans_changed`] count [`next_interest`](Self::next_interest) was
     /// computed at.
     next_interest_loans: u64,
@@ -1046,10 +1047,10 @@ pub struct SimulatedVenue {
     session_calendars: FnvHashMap<InstrumentNameExchange, Arc<dyn SessionCalendar>>,
     /// The expiry of every option this venue lists, earliest first. Instruments are fixed at
     /// construction, so this never changes.
-    option_expiries: Vec<(DateTime<Utc>, InstrumentNameExchange)>,
+    option_expiries: Vec<(Timestamp, InstrumentNameExchange)>,
     /// The first of [`option_expiries`](Self::option_expiries) after `accrued_through`, cached
     /// like [`next_charge`](Self::next_charge).
-    next_option_expiry: Option<DateTime<Utc>>,
+    next_option_expiry: Option<Timestamp>,
     /// The spot instrument each option's underlying trades as: the one spot instrument this venue
     /// lists on the option's base and quote. An option whose pair no spot instrument trades, or
     /// more than one, is absent, and can settle only by lapsing. Fixed at construction.
@@ -1067,10 +1068,10 @@ pub struct SimulatedVenue {
     /// [`expiry_sell_out`](Self::expiry_sell_out). Placed by
     /// [`resolve_expiry_rules`](Self::resolve_expiry_rules) at construction, and again when
     /// [`with_session_calendar`](Self::with_session_calendar) changes the venue's calendar.
-    sell_outs: Vec<(DateTime<Utc>, InstrumentNameExchange)>,
+    sell_outs: Vec<(Timestamp, InstrumentNameExchange)>,
     /// The first of [`sell_outs`](Self::sell_outs) after `accrued_through`, cached like
     /// [`next_charge`](Self::next_charge).
-    next_sell_out: Option<DateTime<Utc>>,
+    next_sell_out: Option<Timestamp>,
     /// When this venue stops taking orders that open a position in an option about to expire, or
     /// `None` if it takes them until expiry. Fixed at construction from
     /// [`MockExecutionConfig::expiry_day_cutoff`].
@@ -1078,7 +1079,7 @@ pub struct SimulatedVenue {
     /// The instant from which each option this venue lists takes only closing orders, by name.
     /// Empty without an [`expiry_day_cutoff`](Self::expiry_day_cutoff). Placed with
     /// [`sell_outs`](Self::sell_outs).
-    cutoffs: FnvHashMap<InstrumentNameExchange, DateTime<Utc>>,
+    cutoffs: FnvHashMap<InstrumentNameExchange, Timestamp>,
     /// When this venue stops taking lapse instructions for an option about to expire, or `None`
     /// if it takes them until expiry. Fixed at construction from
     /// [`MockExecutionConfig::lapse_deadline`].
@@ -1498,8 +1499,8 @@ impl SimulatedVenue {
     fn day_deadline(
         &self,
         request: &OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
-        now: DateTime<Utc>,
-    ) -> Result<Option<DateTime<Utc>>, UnindexedOrderError> {
+        now: Timestamp,
+    ) -> Result<Option<Timestamp>, UnindexedOrderError> {
         if !is_day_limit(request.state.kind, request.state.time_in_force) {
             return Ok(None);
         }
@@ -1555,7 +1556,7 @@ impl SimulatedVenue {
     /// [`open_order`](Self::open_order) for an option the cutoff is not placed for, and
     /// [`instruct_exercise`](Self::instruct_exercise) for one the lapse deadline is not placed
     /// for.
-    pub fn next_deadline(&self) -> Option<DateTime<Utc>> {
+    pub fn next_deadline(&self) -> Option<Timestamp> {
         self.assert_expiry_rules_placed();
         let expiry = self.account.orders().next_expiry();
         expiry
@@ -1694,7 +1695,7 @@ impl SimulatedVenue {
     ///   has an option with none: see
     ///   [`next_deadline`](Self::next_deadline).
     #[must_use]
-    pub fn advance_time(&mut self, time_exchange: DateTime<Utc>) -> Vec<UnindexedAccountEvent> {
+    pub fn advance_time(&mut self, time_exchange: Timestamp) -> Vec<UnindexedAccountEvent> {
         let time_exchange = self.not_before_reached(time_exchange);
         // Charged before the balances are restamped, so each restatement it emits keeps its own
         // boundary's stamp and the ledger still ends stamped at `time_exchange`.
@@ -1712,7 +1713,7 @@ impl SimulatedVenue {
     /// `time_exchange`, or the latest instant this venue has reached if that is later, which is
     /// how both inputs keep the clock from moving back. See `advance_time`'s
     /// `# The clock never moves back`.
-    fn not_before_reached(&self, time_exchange: DateTime<Utc>) -> DateTime<Utc> {
+    fn not_before_reached(&self, time_exchange: Timestamp) -> Timestamp {
         self.accrued_through
             .map_or(time_exchange, |reached| reached.max(time_exchange))
     }
@@ -1731,7 +1732,7 @@ impl SimulatedVenue {
     /// # Panics
     /// If a model returns a boundary that is not after the instant it was asked from, or a
     /// negative interest — see the contracts of [`HoldingCostModel`] and [`MarginInterestModel`].
-    fn accrue(&mut self, now: DateTime<Utc>) -> Vec<UnindexedAccountEvent> {
+    fn accrue(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
         self.assert_expiry_rules_placed();
         let after = match self.accrued_through {
             // The clock's first move: charging starts here.
@@ -1772,7 +1773,7 @@ impl SimulatedVenue {
 
         // Nothing falls in `(after, now]`, so the first boundary after `now` is still the first
         // after `after`, and the caches stay right.
-        let falls = |next: Option<DateTime<Utc>>| next.is_some_and(|due| due <= now);
+        let falls = |next: Option<Timestamp>| next.is_some_and(|due| due <= now);
         if !falls(self.next_charge)
             && !falls(self.next_interest)
             && !falls(self.next_option_expiry)
@@ -1919,7 +1920,7 @@ impl SimulatedVenue {
     /// settles the position held, or leaves it pending if the underlying has no price.
     fn expire_option(
         &mut self,
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
         instrument: &InstrumentNameExchange,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
@@ -1950,7 +1951,7 @@ impl SimulatedVenue {
     fn retire_option_orders(
         &mut self,
         instrument: &InstrumentNameExchange,
-        at: DateTime<Utc>,
+        at: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let working: Vec<ClientOrderId> = self
@@ -1970,11 +1971,7 @@ impl SimulatedVenue {
     ///
     /// Its orders were retired when it expired, and an expired option takes no new ones, so only
     /// its position is left to settle.
-    fn settle_pending_expiries(
-        &mut self,
-        now: DateTime<Utc>,
-        events: &mut Vec<UnindexedAccountEvent>,
-    ) {
+    fn settle_pending_expiries(&mut self, now: Timestamp, events: &mut Vec<UnindexedAccountEvent>) {
         if self.expiry_pending.is_empty() {
             return;
         }
@@ -2048,7 +2045,7 @@ impl SimulatedVenue {
     fn settle_option(
         &mut self,
         instrument: &InstrumentNameExchange,
-        at: DateTime<Utc>,
+        at: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> bool {
         let Some(position) = self.positions.get(instrument).copied() else {
@@ -2275,7 +2272,7 @@ impl SimulatedVenue {
         asset: &AssetNameExchange,
         amount: Decimal,
         spot: &InstrumentNameExchange,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> (
         AssetBalance<AssetNameExchange>,
         Option<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
@@ -2338,7 +2335,7 @@ impl SimulatedVenue {
         quantity: Decimal,
         fees: AssetFees<AssetNameExchange>,
         origin: TradeOrigin,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Trade<AssetNameExchange, InstrumentNameExchange> {
         let order_id = self.order_id_sequence_fetch_add();
         let trade = Trade {
@@ -2365,7 +2362,7 @@ impl SimulatedVenue {
     /// `[balance, cash flow]` onto `events`, or nothing if the model charges nothing.
     fn charge_interest_boundary(
         &mut self,
-        boundary: DateTime<Utc>,
+        boundary: Timestamp,
         asset: &AssetNameExchange,
         principal: Decimal,
         events: &mut Vec<UnindexedAccountEvent>,
@@ -2432,7 +2429,7 @@ impl SimulatedVenue {
     /// `[balance, cash flow]` onto `events`, or nothing if the model charges nothing.
     fn charge_holding_cost(
         &mut self,
-        boundary: DateTime<Utc>,
+        boundary: Timestamp,
         instrument: &InstrumentNameExchange,
         model: usize,
         events: &mut Vec<UnindexedAccountEvent>,
@@ -2549,7 +2546,7 @@ impl SimulatedVenue {
     fn release_reservation(
         &mut self,
         reservation: Reservation,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Released {
         let repays = self.repays_at_cancel();
         let balance = self
@@ -2644,7 +2641,7 @@ impl SimulatedVenue {
     /// The earliest instant `config`'s borrow price window reaches back to from the latest instant
     /// this venue's clock has reached, or `None` without a window, or before the clock first moved,
     /// when nothing was observed to look back on.
-    fn borrow_window_since(&self, config: &SpotMarginConfig) -> Option<DateTime<Utc>> {
+    fn borrow_window_since(&self, config: &SpotMarginConfig) -> Option<Timestamp> {
         Some(window_start(
             self.accrued_through?,
             config.borrow_price_window()?,
@@ -2834,7 +2831,7 @@ impl SimulatedVenue {
     /// [`ClientOrderId`], so the events are in the same order on every run.
     ///
     /// [`OpenOrders::expired_as_of`]: super::orders::OpenOrders::expired_as_of
-    fn sweep_expired(&mut self, time_exchange: DateTime<Utc>) -> Vec<UnindexedAccountEvent> {
+    fn sweep_expired(&mut self, time_exchange: Timestamp) -> Vec<UnindexedAccountEvent> {
         let expired = self.account.orders().expired_as_of(time_exchange);
 
         if expired.is_empty() {
@@ -2860,7 +2857,7 @@ impl SimulatedVenue {
     fn retire_expired(
         &mut self,
         resting: RestingOrder,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         self.retire_expired_linked(resting, time_exchange, None)
     }
@@ -2872,7 +2869,7 @@ impl SimulatedVenue {
         RestingOrder {
             order, reservation, ..
         }: RestingOrder,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         replaces: Option<Replaces>,
     ) -> Vec<UnindexedAccountEvent> {
         let flows = reservation
@@ -2923,7 +2920,7 @@ impl SimulatedVenue {
     /// stamped at that tick, and an order whose [`GoodTillDate`](TimeInForce::GoodTillDate)
     /// deadline the tick reached expires on arrival rather than resting. The clock also judges a
     /// resting day order's deadline.
-    pub fn time_exchange(&self) -> DateTime<Utc> {
+    pub fn time_exchange(&self) -> Timestamp {
         self.time_exchange_latest
     }
 
@@ -3044,7 +3041,7 @@ impl SimulatedVenue {
         &mut self,
         instrument: &InstrumentNameExchange,
         observation: MarketObservation,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let time_exchange = self.not_before_reached(time_exchange);
         // Charged before the snapshot is replaced, so a boundary this tick passed is valued at the
@@ -3133,7 +3130,7 @@ impl SimulatedVenue {
         instrument: &InstrumentNameExchange,
         snapshot: &MarketSnapshot,
         bar: Option<&MarketBar>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) {
         let Some(window) = self
             .spot_margin
@@ -3211,7 +3208,7 @@ impl SimulatedVenue {
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after the
     /// instant it was asked from, when the venue next looks for one after a loan is repaid.
     #[must_use]
-    pub fn expire_held(&mut self, time_exchange: DateTime<Utc>) -> Vec<UnindexedAccountEvent> {
+    pub fn expire_held(&mut self, time_exchange: Timestamp) -> Vec<UnindexedAccountEvent> {
         let held = self.account.orders().held();
         let mut events = Vec::with_capacity(held.len() * 2);
         for cid in held {
@@ -3244,7 +3241,7 @@ impl SimulatedVenue {
         &mut self,
         instrument: &InstrumentNameExchange,
         snapshot: MarketSnapshot,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         // Collected before anything is filled: matching removes from the very book it walks, and
         // each entry carries its own limit so the fill loop never re-reads an order it just took
@@ -3387,7 +3384,7 @@ impl SimulatedVenue {
         &mut self,
         instrument: &InstrumentNameExchange,
         release: Release<'_>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let held = self.account.take_held(instrument);
         if held.is_empty() {
@@ -3437,7 +3434,7 @@ impl SimulatedVenue {
     fn cancel_held_immediate(
         &mut self,
         instrument: &InstrumentNameExchange,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let orders = self.account.orders();
         let immediate = orders
@@ -3484,7 +3481,7 @@ impl SimulatedVenue {
         }: RestingOrder,
         release: Release<'_>,
         terms: &InstrumentTerms,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let side = order.side;
         let quantity = order.state.quantity_remaining(order.quantity);
@@ -3652,7 +3649,7 @@ impl SimulatedVenue {
         limit: Decimal,
         release: Release<'_>,
         terms: &InstrumentTerms,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let (committed, trade, remainder) =
             match self.reenter(&order, reservation, limit, release, terms, time_exchange) {
@@ -3756,7 +3753,7 @@ impl SimulatedVenue {
         limit: Decimal,
         release: Release<'_>,
         terms: &InstrumentTerms,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Reentry {
         let side = order.side;
         let quantity = order.state.quantity_remaining(order.quantity);
@@ -3944,7 +3941,7 @@ impl SimulatedVenue {
         order: &OpenOrder,
         fill: Fill,
         fees: AssetFees<AssetNameExchange>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Trade<AssetNameExchange, InstrumentNameExchange> {
         let Fill { quantity, price } = fill;
         self.record_fill(terms, &order.key.instrument, order.side, fill);
@@ -4000,7 +3997,7 @@ impl SimulatedVenue {
         terms: &InstrumentTerms,
         reservation: Option<Reservation>,
         settlement: &Settlement,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> RestingSettlement {
         let delivery = match &settlement.credit {
             // A fill whose fee is taken apart costs less than its order holds, the cost of its
@@ -4136,7 +4133,7 @@ impl SimulatedVenue {
         terms: &InstrumentTerms,
         reservation: Option<Reservation>,
         settlement: &Settlement,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> RestingSettlement {
         match self.commit_afresh(
             order,
@@ -4171,7 +4168,7 @@ impl SimulatedVenue {
         debit: &Debit,
         credit: Option<&Credit>,
         release: Option<&Collateral>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Recommitted {
         // Reported after the fill this commits, or with the cancel if the account cannot cover
         // it: either way the order's hold is done with.
@@ -4301,7 +4298,7 @@ impl SimulatedVenue {
         &self,
         events: &mut Vec<UnindexedAccountEvent>,
         interest: impl IntoIterator<Item = CashFlow<AssetNameExchange, InstrumentNameExchange>>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) {
         events.extend(interest.into_iter().map(|mut flow| {
             flow.time_exchange = time_exchange;
@@ -4315,7 +4312,7 @@ impl SimulatedVenue {
         &mut self,
         settlement: &Settlement,
         commitment: &mut Commitment,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) {
         // A fee discounted to nothing takes nothing, from a balance the account may never have
         // held.
@@ -4340,7 +4337,7 @@ impl SimulatedVenue {
     fn releasing_collateral(
         &mut self,
         release: Option<&Collateral>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         commit: impl FnOnce(&mut Self) -> Result<Commitment, BalanceInsufficient>,
     ) -> Result<Commitment, BalanceInsufficient> {
         let Some(release) = release.filter(|release| !release.amount.is_zero()) else {
@@ -4385,7 +4382,7 @@ impl SimulatedVenue {
         terms: &InstrumentTerms,
         market: Option<&MarketSnapshot>,
         borrower: Option<&Borrower<'_>>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Result<Commitment, BalanceInsufficient> {
         let lending = Lending {
             borrowable: self.borrowable(debit, effect, terms, market),
@@ -4431,7 +4428,7 @@ impl SimulatedVenue {
     fn cancel_orders(
         &mut self,
         on: impl Fn(&InstrumentNameExchange) -> bool,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         let mut open = self
@@ -4450,7 +4447,7 @@ impl SimulatedVenue {
     fn cancel_each(
         &mut self,
         cids: Vec<ClientOrderId>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
         for cid in cids {
@@ -4475,7 +4472,7 @@ impl SimulatedVenue {
         &mut self,
         order: OpenOrder,
         released: Option<Released>,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let flows = released
             .as_ref()
@@ -4517,7 +4514,7 @@ impl SimulatedVenue {
         order: OpenOrder,
         released: Option<Released>,
         error: UnindexedOrderError,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         let flows = released
             .as_ref()
@@ -4639,7 +4636,7 @@ impl SimulatedVenue {
     pub fn mark_market_stale(
         &mut self,
         instrument: &InstrumentNameExchange,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) {
         let time_exchange = self.not_before_reached(time_exchange);
         if let Some(market) = self.market.get_mut(instrument) {
@@ -4822,7 +4819,7 @@ impl SimulatedVenue {
     /// on both sides and refusing an instrument this venue does not know.
     pub fn trades(
         &self,
-        time_since: DateTime<Utc>,
+        time_since: Timestamp,
     ) -> Vec<Trade<AssetNameExchange, InstrumentNameExchange>> {
         self.account.trades(time_since).cloned().collect()
     }
@@ -4838,8 +4835,8 @@ impl SimulatedVenue {
     /// span refuses one too.
     pub fn trades_between(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         instruments: &[InstrumentNameExchange],
     ) -> Result<Vec<Trade<AssetNameExchange, InstrumentNameExchange>>, UnindexedApiError> {
         self.refuse_unknown_instruments(instruments)?;
@@ -5521,6 +5518,14 @@ impl SimulatedVenue {
     /// rather than retry. An order cancelled twice gets [`ApiError::OrderAlreadyCancelled`], and
     /// only an id this venue has never booked is rejected as unknown.
     ///
+    /// So this venue always says how an order it no longer holds ended. It never answers as
+    /// Binance's `-2011` and Hyperliquid's "never placed, already canceled, or filled" do, with
+    /// [`ApiError::OrderNotLive`], which says the order is not live without saying why. The lookup
+    /// that settles such a cancel in live trading is therefore not exercised in simulation: a known
+    /// gap, since that lookup would run on the wall clock rather than the simulated one. For the
+    /// same reason this venue never loses a cancel's answer, which live trading settles with the
+    /// same lookup.
+    ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after the
     /// instant it was asked from, when the venue next looks for one after a loan is repaid.
@@ -6113,7 +6118,7 @@ impl SimulatedVenue {
         &self,
         instrument: &InstrumentNameExchange,
         max_age: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> MarketAge {
         if self.regime == VenueRegime::RequestPriced {
             return MarketAge::NoFeed;
@@ -6130,9 +6135,9 @@ impl SimulatedVenue {
         let Some(fresh_at) = market.fresh_at else {
             return MarketAge::Stale(StaleCause::NeverFresh);
         };
-        // A `max_age` too long for a `TimeDelta` is longer than any run, so nothing is stale.
-        let stale = chrono::TimeDelta::from_std(max_age)
-            .is_ok_and(|max_age| now.signed_duration_since(fresh_at) > max_age);
+        // A `max_age` too long for a `SignedDuration` is longer than any run, so nothing is stale.
+        let stale = SignedDuration::try_from(max_age)
+            .is_ok_and(|max_age| now.duration_since(fresh_at) > max_age);
         if stale {
             MarketAge::Stale(StaleCause::Aged { fresh_at })
         } else {
@@ -6164,7 +6169,7 @@ impl SimulatedVenue {
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
         market: Option<MarketSnapshot>,
         terms: &InstrumentTerms,
-        deadline: Option<DateTime<Utc>>,
+        deadline: Option<Timestamp>,
     ) -> (
         Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         Option<OpenOrderNotifications>,
@@ -6586,7 +6591,7 @@ impl SimulatedVenue {
     fn cancel_on_arrival(
         &mut self,
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> (
         Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         Option<OpenOrderNotifications>,
@@ -6637,7 +6642,7 @@ impl SimulatedVenue {
     fn expire_on_arrival(
         &mut self,
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> (
         Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         Option<OpenOrderNotifications>,
@@ -6970,9 +6975,9 @@ impl SimulatedVenue {
         order_id: OrderId,
         fill: Fill,
         held: Option<Settlement>,
-        deadline: Option<DateTime<Utc>>,
+        deadline: Option<Timestamp>,
         committed: &Committed,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> UnindexedOrderState {
         // Spelled out per arm rather than shared: a closure would be monomorphic in the state
         // type, and the two arms that record an order record two different ones.
@@ -7092,7 +7097,7 @@ impl SimulatedVenue {
         &mut self,
         order: OpenOrder,
         reservation: Reservation,
-        deadline: Option<DateTime<Utc>>,
+        deadline: Option<Timestamp>,
     ) {
         let resting = RestingOrder::new(order, Some(reservation)).with_deadline(deadline);
         if let Err(AlreadyResting(refused)) = self.account.book(resting) {
@@ -7127,7 +7132,7 @@ impl SimulatedVenue {
         limit: Decimal,
         terms: &InstrumentTerms,
         filled_quantity: Decimal,
-        deadline: Option<DateTime<Utc>>,
+        deadline: Option<Timestamp>,
     ) -> (
         Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         Option<OpenOrderNotifications>,
@@ -7836,8 +7841,8 @@ impl SimulatedVenue {
 fn next_boundary(
     model: &dyn HoldingCostModel,
     instrument: &InstrumentNameExchange,
-    after: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    after: Timestamp,
+) -> Option<Timestamp> {
     let boundary = model.next_boundary(instrument, after)?;
     assert!(
         boundary > after,
@@ -7854,8 +7859,8 @@ fn next_boundary(
 fn next_interest_boundary(
     model: &dyn MarginInterestModel,
     asset: &AssetNameExchange,
-    after: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    after: Timestamp,
+) -> Option<Timestamp> {
     let boundary = model.next_boundary(asset, after)?;
     assert!(
         boundary > after,
@@ -7867,10 +7872,10 @@ fn next_interest_boundary(
 
 /// Every boundary in `(after, through]`, each found from the one before by `next`.
 fn boundaries_through(
-    after: DateTime<Utc>,
-    through: DateTime<Utc>,
-    mut next: impl FnMut(DateTime<Utc>) -> Option<DateTime<Utc>>,
-) -> impl Iterator<Item = DateTime<Utc>> {
+    after: Timestamp,
+    through: Timestamp,
+    mut next: impl FnMut(Timestamp) -> Option<Timestamp>,
+) -> impl Iterator<Item = Timestamp> {
     std::iter::successors(next(after), move |&boundary| next(boundary))
         .take_while(move |&boundary| boundary <= through)
 }
@@ -7905,7 +7910,7 @@ fn intrinsic(contract: &OptionContract<AssetNameExchange>, price: Decimal) -> De
 /// The expiry of every option in `instruments`, earliest first, and by name at one instant.
 fn option_expiries(
     instruments: &FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
-) -> Vec<(DateTime<Utc>, InstrumentNameExchange)> {
+) -> Vec<(Timestamp, InstrumentNameExchange)> {
     instruments
         .iter()
         .filter_map(|(name, instrument)| match &instrument.kind {
@@ -8129,7 +8134,7 @@ enum Prices<'a> {
     /// `# Borrow price window`.
     Window {
         /// The earliest instant the window reaches back to.
-        since: DateTime<Utc>,
+        since: Timestamp,
         /// The asset being borrowed, valued as one the account owes.
         borrowing: &'a AssetNameExchange,
     },
@@ -8138,7 +8143,7 @@ enum Prices<'a> {
 impl Prices<'_> {
     /// Which extreme of `asset`'s window counts and from when, or `None` for its current price.
     /// `owes` is whether the account owes any of `asset`.
-    fn extreme(self, asset: &AssetNameExchange, owes: bool) -> Option<(Extreme, DateTime<Utc>)> {
+    fn extreme(self, asset: &AssetNameExchange, owes: bool) -> Option<(Extreme, Timestamp)> {
         match self {
             Self::Current => None,
             Self::Window { since, borrowing } => Some((
@@ -8161,9 +8166,8 @@ enum Extreme {
 
 /// The earliest instant a `window` ending at `end` reaches back to, inclusive: the earliest
 /// instant there is, for a window longer than all of time before `end`.
-fn window_start(end: DateTime<Utc>, window: chrono::TimeDelta) -> DateTime<Utc> {
-    end.checked_sub_signed(window)
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+fn window_start(end: Timestamp, window: SignedDuration) -> Timestamp {
+    end.checked_sub(window).unwrap_or(Timestamp::MIN)
 }
 
 /// A margin account's equity and debt, in its valuation asset. See [`SimulatedVenue::valued`].
@@ -8358,16 +8362,16 @@ fn is_day_limit(order_kind: OrderKind, time_in_force: TimeInForce) -> bool {
 /// order gave.
 fn deadline_after_close(
     calendar: &dyn SessionCalendar,
-    after: DateTime<Utc>,
-) -> Result<DateTime<Utc>, CalendarError> {
+    after: Timestamp,
+) -> Result<Timestamp, CalendarError> {
     let close = calendar.next_close_after(after)?;
     assert!(
         close > after,
         "SessionCalendar {calendar:?} answered a close at {close}, not after {after}"
     );
     close
-        .checked_add_signed(chrono::TimeDelta::nanoseconds(1))
-        .ok_or(CalendarError::out_of_range(after))
+        .checked_add(SignedDuration::from_nanos(1))
+        .map_err(|_| CalendarError::out_of_range(calendar.zone().to_datetime(close).date()))
 }
 
 /// What a supported time in force makes one arriving order do.
@@ -8424,7 +8428,7 @@ fn disposition(
     order_kind: OrderKind,
     time_in_force: TimeInForce,
     marketable: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Disposition {
     match time_in_force {
         // Post-only means "never take liquidity", so being marketable is what disqualifies it.
@@ -8482,9 +8486,9 @@ enum StaleCause {
     /// Its feed was reported down at `since`, by
     /// [`mark_market_stale`](SimulatedVenue::mark_market_stale), and nothing fresh has arrived
     /// since.
-    FeedDown { since: DateTime<Utc> },
+    FeedDown { since: Timestamp },
     /// It was last observed fresh at `fresh_at`, longer ago than the policy's `max_age`.
-    Aged { fresh_at: DateTime<Utc> },
+    Aged { fresh_at: Timestamp },
     /// It was never observed fresh.
     NeverFresh,
 }
@@ -8513,7 +8517,7 @@ enum Remainder {
         limit: Decimal,
         /// When what rests expires, if the order has a deadline of its own: see
         /// [`RestingOrder::deadline`].
-        deadline: Option<DateTime<Utc>>,
+        deadline: Option<Timestamp>,
     },
     /// Retires as [`Cancelled`], carrying whatever did trade.
     Cancel,
@@ -8532,7 +8536,7 @@ impl Remainder {
 
     /// When a remainder that rests expires, if it has a deadline of its own. `None` for one that
     /// does not rest.
-    fn deadline(self) -> Option<DateTime<Utc>> {
+    fn deadline(self) -> Option<Timestamp> {
         match self {
             Self::Rest { deadline, .. } => deadline,
             Self::Cancel | Self::Kill => None,
@@ -8708,12 +8712,12 @@ struct FeePricing {
     liquidity: Liquidity,
     prior_filled: Decimal,
     order_quantity: Decimal,
-    time: DateTime<Utc>,
+    time: Timestamp,
 }
 
 impl FeePricing {
     /// The first fill of its order of `order_quantity`, on the `liquidity` side, at `time`.
-    fn first(liquidity: Liquidity, order_quantity: Decimal, time: DateTime<Utc>) -> Self {
+    fn first(liquidity: Liquidity, order_quantity: Decimal, time: Timestamp) -> Self {
         Self {
             liquidity,
             prior_filled: Decimal::ZERO,
@@ -8723,7 +8727,7 @@ impl FeePricing {
     }
 
     /// A taker fill after `prior_filled` of its order of `order_quantity`, at `time`.
-    fn taker(prior_filled: Decimal, order_quantity: Decimal, time: DateTime<Utc>) -> Self {
+    fn taker(prior_filled: Decimal, order_quantity: Decimal, time: Timestamp) -> Self {
         Self {
             liquidity: Liquidity::Taker,
             prior_filled,
@@ -8733,7 +8737,7 @@ impl FeePricing {
     }
 
     /// A maker fill after `prior_filled` of its order of `order_quantity`, at `time`.
-    fn maker(prior_filled: Decimal, order_quantity: Decimal, time: DateTime<Utc>) -> Self {
+    fn maker(prior_filled: Decimal, order_quantity: Decimal, time: Timestamp) -> Self {
         Self {
             liquidity: Liquidity::Maker,
             prior_filled,
@@ -8809,7 +8813,7 @@ enum Settles {
     /// settles at `expiry`. A short holds collateral: `strike` per unit of a put in quote, or the
     /// unit of base a call would deliver.
     Option {
-        expiry: DateTime<Utc>,
+        expiry: Timestamp,
         strike: Decimal,
         kind: OptionKind,
         settlement: OptionSettlement,
@@ -9215,7 +9219,7 @@ mod tests {
         shortability::{Shortability, ShortabilityTable},
         slippage::SlippageConfig,
     };
-    use chrono::{NaiveTime, TimeDelta};
+    use jiff::{civil::Time, tz::TimeZone};
     use rustrade_instrument::{
         Underlying,
         instrument::{
@@ -9472,8 +9476,8 @@ mod tests {
         assert_eq!(read(time(0), at, &[]), std::slice::from_ref(&trade.id));
         assert_eq!(read(time(0), at, &[cfd.clone(), spot.clone()]), [trade.id]);
         assert!(read(time(0), at, std::slice::from_ref(&cfd)).is_empty());
-        assert!(read(time(0), at - TimeDelta::milliseconds(1), &[]).is_empty());
-        assert!(read(at + TimeDelta::milliseconds(1), time(100), &[]).is_empty());
+        assert!(read(time(0), at - SignedDuration::from_millis(1), &[]).is_empty());
+        assert!(read(at + SignedDuration::from_millis(1), time(100), &[]).is_empty());
     }
 
     /// A venue trading an instrument the engine does not register, asked for the assets and
@@ -9788,15 +9792,15 @@ mod tests {
     /// sweep that produced anything would mean an order retired that nothing asked to expire.
     /// Asserting that beats discarding the value: it is the same one line, and it pins the
     /// property instead of hiding it.
-    fn advance(venue: &mut SimulatedVenue, time_exchange: DateTime<Utc>) {
+    fn advance(venue: &mut SimulatedVenue, time_exchange: Timestamp) {
         assert!(
             venue.advance_time(time_exchange).is_empty(),
             "advancing to {time_exchange} retired an order this test never gave a deadline"
         );
     }
 
-    fn time(seconds: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_700_000_000 + seconds, 0).expect("representable instant")
+    fn time(seconds: i64) -> Timestamp {
+        Timestamp::new(1_700_000_000 + seconds, 0).expect("representable instant")
     }
 
     /// The balance snapshot a filled open owes its client, read back off the venue's own output.
@@ -9966,7 +9970,7 @@ mod tests {
     #[test]
     fn a_fill_is_stamped_with_the_instant_the_venue_was_last_advanced() {
         let mut venue = make_venue("100", "10000000");
-        let time_exchange = "2025-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let time_exchange = "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         advance(&mut venue, time_exchange);
         assert_eq!(venue.time_exchange(), time_exchange);
@@ -9981,7 +9985,7 @@ mod tests {
     #[test]
     fn the_first_instant_may_precede_the_epoch() {
         let mut venue = make_venue("100", "10000000");
-        let start = "1965-03-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let start = "1965-03-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         advance(&mut venue, start);
 
@@ -10057,8 +10061,8 @@ mod tests {
     /// whose arrival instant is rewritten on every event has no arrival instant at all.
     #[test]
     fn advancing_the_clock_does_not_restamp_a_resting_order() {
-        let arrived = "2025-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let much_later = "2025-06-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let arrived = "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let much_later = "2025-06-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let mut venue = make_venue("100", "10000000");
         venue.account = AccountState::new(
@@ -10537,7 +10541,7 @@ mod tests {
                     isolated: None,
                 }],
             },
-            0,
+            crate::client::mock::VenueLatency::ZERO,
         );
         let mut venue = SimulatedVenue::new(&config, instruments_of(cfd_instrument()));
         assert_eq!(cfd_position(&venue), Some((d("-1"), Some(d("5000")))));
@@ -10571,7 +10575,7 @@ mod tests {
                     isolated: None,
                 }],
             },
-            0,
+            crate::client::mock::VenueLatency::ZERO,
         );
         assert_eq!(
             SimulatedVenue::try_new(&config, instruments_of(cfd_instrument())).err(),
@@ -10820,9 +10824,7 @@ mod tests {
         cfd_market_fill(&mut venue, Side::Sell, "1");
         assert_eq!(free_usd(&venue), d("130000"));
 
-        let _ = venue
-            .account
-            .charge(&usd(), d("-140000"), DateTime::<Utc>::MIN_UTC);
+        let _ = venue.account.charge(&usd(), d("-140000"), Timestamp::MIN);
         assert_eq!(free_usd(&venue), d("-10000"), "the charge overdraws free");
 
         let events = cfd_market(&mut venue, "5200", "5210", "5200");
@@ -10904,7 +10906,7 @@ mod tests {
         };
 
         let settlement = AssetNameExchange::new("USDT");
-        let expiry = Utc::now();
+        let expiry = Timestamp::now();
 
         let unsupported = [
             InstrumentKind::Perpetual(PerpetualContract {
@@ -14034,7 +14036,7 @@ mod tests {
     #[test]
     fn a_first_input_tick_sets_the_request_clock() {
         let mut venue = make_market_venue("10", "1000000");
-        assert_eq!(venue.time_exchange(), DateTime::<Utc>::default());
+        assert_eq!(venue.time_exchange(), Timestamp::default());
 
         let _ = venue.apply_market(
             &instrument_name(),
@@ -15279,13 +15281,13 @@ mod tests {
     /// Hourly funding on the CFD at `rate` per hour, so a boundary falls on every whole hour.
     fn hourly_funding(rate: &str) -> Arc<dyn HoldingCostModel> {
         Arc::new(
-            FundingModel::new(TimeDelta::hours(1))
+            FundingModel::new(SignedDuration::from_hours(1))
                 .with_rates(cfd_instrument_name(), RateSeries::constant(d(rate))),
         )
     }
 
     /// The `n`th whole hour after `time(0)`: `time(0)` is 2023-11-14T22:13:20Z.
-    fn boundary(n: i64) -> DateTime<Utc> {
+    fn boundary(n: i64) -> Timestamp {
         time(2800 + 3600 * n)
     }
 
@@ -15367,7 +15369,7 @@ mod tests {
         assert!(cfd_market(&mut venue, "5000", "5000", "5000").is_empty());
         cfd_market_fill(&mut venue, Side::Sell, "1");
 
-        let events = venue.advance_time(boundary(2) + TimeDelta::seconds(1));
+        let events = venue.advance_time(boundary(2) + SignedDuration::from_secs(1));
         let charged = charges(&events);
 
         let stamps: Vec<_> = charged.iter().map(|(_, flow)| flow.time_exchange).collect();
@@ -15385,7 +15387,7 @@ mod tests {
 
         assert!(
             venue
-                .advance_time(boundary(2) + TimeDelta::seconds(1))
+                .advance_time(boundary(2) + SignedDuration::from_secs(1))
                 .is_empty()
         );
         assert!(
@@ -15402,7 +15404,7 @@ mod tests {
         let mut venue = make_cfd_venue_charging("200000", vec![hourly_funding("0.0001")]);
         assert!(cfd_market(&mut venue, "5000", "5000", "5000").is_empty());
         cfd_market_fill(&mut venue, Side::Sell, "1");
-        let reached = boundary(1) + TimeDelta::seconds(1);
+        let reached = boundary(1) + SignedDuration::from_secs(1);
         assert_eq!(charges(&venue.advance_time(reached)).len(), 2);
         let free = free_usd(&venue);
 
@@ -15438,7 +15440,7 @@ mod tests {
 
         assert!(
             venue
-                .advance_time(boundary(0) + TimeDelta::seconds(1))
+                .advance_time(boundary(0) + SignedDuration::from_secs(1))
                 .is_empty(),
             "the first move charges nothing before it"
         );
@@ -15486,7 +15488,7 @@ mod tests {
         let events = venue.apply_market(
             &cfd_instrument_name(),
             MarketObservation::new(six_thousand),
-            boundary(0) + TimeDelta::seconds(1),
+            boundary(0) + SignedDuration::from_secs(1),
         );
 
         let charged = charges(&events);
@@ -15528,12 +15530,12 @@ mod tests {
     fn a_negative_balance_is_warned_of_on_the_charge_that_crosses_zero() {
         // Paid for three hours, then received while the balance is still below zero.
         let rates = RateSeries::new(vec![
-            (DateTime::<Utc>::MIN_UTC, d("0.0001")),
+            (Timestamp::MIN, d("0.0001")),
             (boundary(3), d("-0.00001")),
         ])
         .unwrap();
-        let funding =
-            FundingModel::new(TimeDelta::hours(1)).with_rates(cfd_instrument_name(), rates);
+        let funding = FundingModel::new(SignedDuration::from_hours(1))
+            .with_rates(cfd_instrument_name(), rates);
         let mut venue = make_cfd_venue_charging("125000", vec![Arc::new(funding)]);
         assert!(cfd_market(&mut venue, "5000", "5000", "5000").is_empty());
         cfd_market_fill(&mut venue, Side::Buy, "1");
@@ -15571,7 +15573,7 @@ mod tests {
         assert_eq!(venue.next_deadline(), Some(boundary(0)));
 
         // Rests without crossing, and holds nothing, since it only reduces the long.
-        let expiry = boundary(0) - TimeDelta::seconds(60);
+        let expiry = boundary(0) - SignedDuration::from_secs(60);
         let mut gtd = limit_request(
             "gtd",
             Side::Sell,
@@ -15595,10 +15597,10 @@ mod tests {
     /// in the order they were given.
     #[test]
     fn a_short_pays_its_borrow_by_settlement_day_and_receives_its_financing() {
-        let cutoff = NaiveTime::from_hms_opt(21, 0, 0).unwrap();
+        let cutoff = Time::new(21, 0, 0, 0).unwrap();
         let borrow = BorrowFeeModel::new(DailyAccrual::new(
             cutoff,
-            Utc,
+            TimeZone::UTC,
             AccrualDays::Settlement {
                 calendar: Arc::new(WeekendsOnly),
                 lag: 1,
@@ -15608,7 +15610,7 @@ mod tests {
         .with_rates(cfd_instrument_name(), RateSeries::constant(d("0.36")));
         let financing = FinancingModel::new(DailyAccrual::new(
             cutoff,
-            Utc,
+            TimeZone::UTC,
             AccrualDays::Calendar,
             DayCount::Act365,
         ))
@@ -15624,19 +15626,15 @@ mod tests {
         assert!(cfd_market(&mut venue, "5000", "5000", "5000").is_empty());
         cfd_market_fill(&mut venue, Side::Sell, "1");
 
-        let friday = DateTime::parse_from_rfc3339("2023-11-17T00:00:00Z")
-            .unwrap()
-            .to_utc();
+        let friday = "2023-11-17T00:00:00Z".parse::<Timestamp>().unwrap();
         let events = venue.advance_time(friday);
         let charged: Vec<_> = charges(&events)
             .iter()
             .map(|(_, flow)| (flow.time_exchange, flow.kind.clone(), flow.amount))
             .collect();
 
-        let wednesday = DateTime::parse_from_rfc3339("2023-11-15T21:00:00Z")
-            .unwrap()
-            .to_utc();
-        let thursday = wednesday + TimeDelta::days(1);
+        let wednesday = "2023-11-15T21:00:00Z".parse::<Timestamp>().unwrap();
+        let thursday = wednesday + SignedDuration::from_hours(24);
         let borrow_fee = CashFlowKind::BorrowFee {
             rate: Some(d("0.36")),
             quantity: Some(d("25")),
@@ -15664,7 +15662,7 @@ mod tests {
         let nas = InstrumentNameExchange::new("nas100_usd");
         let dax = InstrumentNameExchange::new("dax40_usd");
         let mut instruments = instruments_of(cfd_instrument());
-        let mut funding = FundingModel::new(TimeDelta::hours(1))
+        let mut funding = FundingModel::new(SignedDuration::from_hours(1))
             .with_rates(cfd_instrument_name(), RateSeries::constant(d("0.0001")));
         for name in [&nas, &dax] {
             let mut other = cfd_instrument();
@@ -15727,11 +15725,11 @@ mod tests {
             fn next_boundary(
                 &self,
                 _: &InstrumentNameExchange,
-                after: DateTime<Utc>,
-            ) -> Option<DateTime<Utc>> {
+                after: Timestamp,
+            ) -> Option<Timestamp> {
                 Some(after)
             }
-            fn charge(&self, _: &HeldPosition<'_>, _: DateTime<Utc>) -> Option<HoldingCharge> {
+            fn charge(&self, _: &HeldPosition<'_>, _: Timestamp) -> Option<HoldingCharge> {
                 None
             }
         }
@@ -17945,7 +17943,7 @@ mod tests {
                 AssetBalance::new(
                     quote(),
                     Balance::new_margin(d("120"), d("120"), d("20"), Decimal::ZERO),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
             ],
             FeeModelConfig::default(),
@@ -18169,7 +18167,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("0.75"), d("0.01")),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("100000")),
             ],
@@ -18197,7 +18195,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("0.75"), d("0.01")),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("100000")),
             ],
@@ -18281,7 +18279,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("0.5"), Decimal::ZERO),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("100000")),
             ],
@@ -18360,7 +18358,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("0.75"), d("0.01")),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("100000")),
             ],
@@ -19517,7 +19515,7 @@ mod tests {
                 AssetBalance::new(
                     AssetNameExchange::new("ETH"),
                     Balance::new_margin(d(eth), d(eth), d(eth_owed), Decimal::ZERO),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
             ],
             FeeModelConfig::default(),
@@ -19558,7 +19556,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("0.05"), d("0.01")),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("20000")),
             ],
@@ -19979,7 +19977,7 @@ mod tests {
 
     /// Hourly interest on loans of `asset` at [`HOURLY_BASIS_POINT`].
     fn hourly_interest(asset: AssetNameExchange) -> PeriodicMarginInterest {
-        PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
+        PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
             .with_rates(asset, RateSeries::constant(d(HOURLY_BASIS_POINT)))
     }
 
@@ -19988,7 +19986,7 @@ mod tests {
         asset: AssetNameExchange,
         principal: &str,
         interest: &str,
-        time: DateTime<Utc>,
+        time: Timestamp,
         timing: InterestTiming,
         id: &str,
     ) -> CashFlow<AssetNameExchange, InstrumentNameExchange> {
@@ -20011,7 +20009,7 @@ mod tests {
     /// the loan.
     fn lent(
         flow: CashFlow<AssetNameExchange, InstrumentNameExchange>,
-        lent_at: DateTime<Utc>,
+        lent_at: Timestamp,
         order_id: &OrderId,
         cid: &str,
     ) -> CashFlow<AssetNameExchange, InstrumentNameExchange> {
@@ -20095,7 +20093,7 @@ mod tests {
         let mut venue = margin_venue_short_btc();
         assert_eq!(venue.next_deadline(), Some(boundary(0)));
 
-        let events = venue.advance_time(boundary(1) + TimeDelta::seconds(1));
+        let events = venue.advance_time(boundary(1) + SignedDuration::from_secs(1));
         let charged = charges(&events);
 
         assert_eq!(charged.len(), 2);
@@ -20334,7 +20332,7 @@ mod tests {
 
         assert!(
             venue
-                .advance_time(boundary(0) + TimeDelta::seconds(1))
+                .advance_time(boundary(0) + SignedDuration::from_secs(1))
                 .is_empty()
         );
         assert_eq!(venue.next_deadline(), Some(boundary(1)));
@@ -20560,8 +20558,9 @@ mod tests {
     #[test]
     fn a_held_buy_whose_bar_repays_its_whole_loan_owes_no_more_boundaries() {
         // A zero rate charges nothing at the borrow, so the loan is exactly what was lent.
-        let free_loans = PeriodicMarginInterest::new(TimeDelta::hours(1), DayCount::Act365)
-            .with_rates(quote(), RateSeries::constant(Decimal::ZERO));
+        let free_loans =
+            PeriodicMarginInterest::new(SignedDuration::from_hours(1), DayCount::Act365)
+                .with_rates(quote(), RateSeries::constant(Decimal::ZERO));
         let mut venue = margin_venue_holding().with_margin_interest(Arc::new(free_loans));
 
         // 150 at the close of 100: 50 borrowed.
@@ -20584,7 +20583,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(d("0.5"), d("0.5"), d("0.5"), Decimal::ZERO),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("100000")),
             ],
@@ -20645,11 +20644,7 @@ mod tests {
     struct Misbehaving;
 
     impl MarginInterestModel for Misbehaving {
-        fn next_boundary(
-            &self,
-            _: &AssetNameExchange,
-            after: DateTime<Utc>,
-        ) -> Option<DateTime<Utc>> {
+        fn next_boundary(&self, _: &AssetNameExchange, after: Timestamp) -> Option<Timestamp> {
             Some(after)
         }
 
@@ -20668,7 +20663,7 @@ mod tests {
     struct FlatAtBorrow;
 
     impl MarginInterestModel for FlatAtBorrow {
-        fn next_boundary(&self, _: &AssetNameExchange, _: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        fn next_boundary(&self, _: &AssetNameExchange, _: Timestamp) -> Option<Timestamp> {
             None
         }
 
@@ -20719,7 +20714,7 @@ mod tests {
                 AssetBalance::new(
                     base(),
                     Balance::new_margin(d("0.5"), d("0.5"), d("0.5"), Decimal::ZERO),
-                    Utc::now(),
+                    Timestamp::now(),
                 ),
                 funded(quote(), d("100000")),
             ],

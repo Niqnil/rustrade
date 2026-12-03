@@ -1,5 +1,5 @@
 use super::SubscriptionKind;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Span, Timestamp, tz::Offset};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::str::FromStr;
@@ -40,12 +40,11 @@ impl std::fmt::Display for Candles {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::Duration;
     use rust_decimal_macros::dec;
 
     /// Parse an RFC3339 UTC instant in tests.
-    fn dt(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn dt(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     /// Build a test [`Candle`] closing at the given RFC3339 instant.
@@ -73,25 +72,25 @@ mod tests {
     fn fixed_step_adds_duration_exactly() {
         let open = dt("2024-01-15T12:00:00Z");
         assert_eq!(
-            close_time_from_open(open, IntervalStep::Fixed(Duration::minutes(1))),
+            close_time_from_open(open, IntervalStep::Fixed(SignedDuration::from_mins(1))),
             Some(dt("2024-01-15T12:01:00Z"))
         );
         assert_eq!(
-            close_time_from_open(open, IntervalStep::Fixed(Duration::hours(1))),
+            close_time_from_open(open, IntervalStep::Fixed(SignedDuration::from_hours(1))),
             Some(dt("2024-01-15T13:00:00Z"))
         );
         // Daily/weekly are exact fixed durations in UTC (no DST).
         assert_eq!(
             close_time_from_open(
                 dt("2024-01-15T00:00:00Z"),
-                IntervalStep::Fixed(Duration::days(1))
+                IntervalStep::Fixed(SignedDuration::from_hours(24))
             ),
             Some(dt("2024-01-16T00:00:00Z"))
         );
         assert_eq!(
             close_time_from_open(
                 dt("2024-01-15T00:00:00Z"),
-                IntervalStep::Fixed(Duration::weeks(1))
+                IntervalStep::Fixed(SignedDuration::from_hours(168))
             ),
             Some(dt("2024-01-22T00:00:00Z"))
         );
@@ -103,7 +102,7 @@ mod tests {
         assert_eq!(
             close_time_from_open(
                 dt("2024-01-31T00:00:00Z"),
-                IntervalStep::Fixed(Duration::days(1))
+                IntervalStep::Fixed(SignedDuration::from_hours(24))
             ),
             Some(dt("2024-02-01T00:00:00Z"))
         );
@@ -136,9 +135,9 @@ mod tests {
     #[test]
     fn months_step_clamps_jan_31_anchor() {
         // Monthly bar opens always land on the 1st from all known producers, so
-        // this clamping is unreachable in practice; the test pins chrono's
+        // this clamping is unreachable in practice; the test pins the
         // documented behaviour for the variable-length-month edge case.
-        // chrono clamps to the last valid day: Jan 31 + 1 month -> Feb 29 (leap year).
+        // The day clamps to the last valid day: Jan 31 + 1 month -> Feb 29 (leap year).
         assert_eq!(
             close_time_from_open(dt("2024-01-31T00:00:00Z"), IntervalStep::Months(1)),
             Some(dt("2024-02-29T00:00:00Z"))
@@ -146,11 +145,49 @@ mod tests {
     }
 
     #[test]
+    fn months_steps_around_29_february_clamp_to_the_end_of_a_shorter_month() {
+        // A yearly step from a leap day lands on 28 February, keeping the time of day.
+        assert_eq!(
+            close_time_from_open(dt("2024-02-29T13:30:00Z"), IntervalStep::Months(12)),
+            Some(dt("2025-02-28T13:30:00Z"))
+        );
+        // Four years on is the next leap day.
+        assert_eq!(
+            close_time_from_open(dt("2024-02-29T00:00:00Z"), IntervalStep::Months(48)),
+            Some(dt("2028-02-29T00:00:00Z"))
+        );
+        // A month on from a leap day keeps the 29th.
+        assert_eq!(
+            close_time_from_open(dt("2024-02-29T00:00:00Z"), IntervalStep::Months(1)),
+            Some(dt("2024-03-29T00:00:00Z"))
+        );
+        // Back a month from 31 March is the last day of February, in a leap year and not.
+        assert_eq!(
+            open_time_from_close(dt("2024-03-31T00:00:00Z"), IntervalStep::Months(1)),
+            Some(dt("2024-02-29T00:00:00Z"))
+        );
+        assert_eq!(
+            open_time_from_close(dt("2023-03-31T00:00:00Z"), IntervalStep::Months(1)),
+            Some(dt("2023-02-28T00:00:00Z"))
+        );
+        // Back a year from a leap day is 28 February, and back a year from that 28 February is
+        // the 28th again, not the leap day: the clamp does not undo itself.
+        assert_eq!(
+            open_time_from_close(dt("2024-02-29T00:00:00Z"), IntervalStep::Months(12)),
+            Some(dt("2023-02-28T00:00:00Z"))
+        );
+        assert_eq!(
+            open_time_from_close(dt("2025-02-28T00:00:00Z"), IntervalStep::Months(12)),
+            Some(dt("2024-02-28T00:00:00Z"))
+        );
+    }
+
+    #[test]
     fn overflow_returns_none_not_panic() {
-        let max = DateTime::<Utc>::MAX_UTC;
+        let max = Timestamp::MAX;
         assert_eq!(close_time_from_open(max, IntervalStep::Months(1)), None);
         assert_eq!(
-            close_time_from_open(max, IntervalStep::Fixed(Duration::days(1))),
+            close_time_from_open(max, IntervalStep::Fixed(SignedDuration::from_hours(24))),
             None
         );
     }
@@ -161,7 +198,7 @@ mod tests {
         assert_eq!(
             open_time_from_close(
                 dt("2024-01-15T13:00:00Z"),
-                IntervalStep::Fixed(Duration::hours(1))
+                IntervalStep::Fixed(SignedDuration::from_hours(1))
             ),
             Some(dt("2024-01-15T12:00:00Z"))
         );
@@ -171,9 +208,9 @@ mod tests {
             Some(dt("2024-01-01T00:00:00Z"))
         );
         // Round-trip identity for the inputs this library actually produces:
-        // monthly/quarterly closes always land on a calendar 1st, where chrono's
+        // monthly/quarterly closes always land on a calendar 1st, where the
         // month arithmetic round-trips exactly. (It is NOT a universal identity —
-        // `Months` day-clamping is asymmetric for non-1st anchors, e.g.
+        // month day-clamping is asymmetric for non-1st anchors, e.g.
         // Feb 29 −1mo → Jan 29, +1mo → Feb 29; see `months_step_clamps_jan_31_anchor`.)
         let close = dt("2024-04-01T00:00:00Z");
         let open = open_time_from_close(close, IntervalStep::Months(3)).unwrap();
@@ -185,10 +222,10 @@ mod tests {
 
     #[test]
     fn open_time_from_close_underflow_returns_none() {
-        let min = DateTime::<Utc>::MIN_UTC;
+        let min = Timestamp::MIN;
         assert_eq!(open_time_from_close(min, IntervalStep::Months(1)), None);
         assert_eq!(
-            open_time_from_close(min, IntervalStep::Fixed(Duration::days(1))),
+            open_time_from_close(min, IntervalStep::Fixed(SignedDuration::from_hours(24))),
             None
         );
     }
@@ -207,7 +244,7 @@ mod tests {
         // actually fails if a variant is listed out of order.
         fn approx_secs(interval: CandleInterval) -> i64 {
             match interval.to_step() {
-                IntervalStep::Fixed(d) => d.num_seconds(),
+                IntervalStep::Fixed(d) => d.as_secs(),
                 // Only `Month1` is calendar-based; ~30d keeps it above `Week1` (7d).
                 IntervalStep::Months(n) => i64::from(n) * 30 * 24 * 60 * 60,
             }
@@ -310,7 +347,12 @@ mod tests {
                 2,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(
             out,
             vec![bar(
@@ -383,7 +425,12 @@ mod tests {
                 6,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(
             out,
             vec![
@@ -443,8 +490,8 @@ mod tests {
                 3,
             ),
         ];
-        let target = Duration::seconds(3);
-        let out = aggregate_candles(&bars, Duration::seconds(1), target).unwrap();
+        let target = SignedDuration::from_secs(3);
+        let out = aggregate_candles(&bars, SignedDuration::from_secs(1), target).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].close_time, dt("2024-01-15T12:00:03Z"));
         assert_eq!(out[0].volume, Some(dec!(3)));
@@ -455,8 +502,8 @@ mod tests {
             assert_eq!(
                 candle
                     .close_time
-                    .timestamp_millis()
-                    .rem_euclid(target.num_milliseconds()),
+                    .as_millisecond()
+                    .rem_euclid(i64::try_from(target.as_millis()).unwrap()),
                 0
             );
         }
@@ -473,7 +520,12 @@ mod tests {
             dec!(5),
             4,
         )];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(
             out,
             vec![bar(
@@ -511,7 +563,12 @@ mod tests {
                 2,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         // No synthetic bars for the empty buckets: gap policy is the caller's.
         assert_eq!(
             out,
@@ -540,33 +597,33 @@ mod tests {
 
     #[test]
     fn aggregate_rejects_invalid_interval_arguments() {
-        let base = Duration::seconds(2);
+        let base = SignedDuration::from_secs(2);
         assert_eq!(
-            aggregate_candles(&[], base, Duration::seconds(5)).unwrap_err(),
+            aggregate_candles(&[], base, SignedDuration::from_secs(5)).unwrap_err(),
             AggregateCandlesError::TargetNotMultipleOfBase {
                 base,
-                target: Duration::seconds(5)
+                target: SignedDuration::from_secs(5)
             }
         );
         assert_eq!(
-            aggregate_candles(&[], base, Duration::seconds(1)).unwrap_err(),
+            aggregate_candles(&[], base, SignedDuration::from_secs(1)).unwrap_err(),
             AggregateCandlesError::TargetSmallerThanBase {
                 base,
-                target: Duration::seconds(1)
+                target: SignedDuration::from_secs(1)
             }
         );
         assert_eq!(
-            aggregate_candles(&[], Duration::zero(), Duration::seconds(3)).unwrap_err(),
+            aggregate_candles(&[], SignedDuration::ZERO, SignedDuration::from_secs(3)).unwrap_err(),
             AggregateCandlesError::NonPositiveInterval {
-                base: Duration::zero(),
-                target: Duration::seconds(3)
+                base: SignedDuration::ZERO,
+                target: SignedDuration::from_secs(3)
             }
         );
         assert_eq!(
-            aggregate_candles(&[], base, Duration::seconds(-3)).unwrap_err(),
+            aggregate_candles(&[], base, SignedDuration::from_secs(-3)).unwrap_err(),
             AggregateCandlesError::NonPositiveInterval {
                 base,
-                target: Duration::seconds(-3)
+                target: SignedDuration::from_secs(-3)
             }
         );
     }
@@ -575,14 +632,14 @@ mod tests {
     fn aggregate_rejects_sub_millisecond_intervals() {
         // 1.5ms floors to 1ms at the bucketing granularity, which would
         // silently mis-bucket — rejected at entry instead.
-        let base = Duration::nanoseconds(1_500_000);
-        let target = Duration::milliseconds(3);
+        let base = SignedDuration::from_nanos(1_500_000);
+        let target = SignedDuration::from_millis(3);
         assert_eq!(
             aggregate_candles(&[], base, target).unwrap_err(),
             AggregateCandlesError::SubMillisecondInterval { base, target }
         );
-        let base = Duration::milliseconds(1);
-        let target = Duration::nanoseconds(2_500_000);
+        let base = SignedDuration::from_millis(1);
+        let target = SignedDuration::from_nanos(2_500_000);
         assert_eq!(
             aggregate_candles(&[], base, target).unwrap_err(),
             AggregateCandlesError::SubMillisecondInterval { base, target }
@@ -591,7 +648,12 @@ mod tests {
 
     #[test]
     fn aggregate_of_empty_input_is_empty() {
-        let out = aggregate_candles(&[], Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &[],
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert!(out.is_empty());
     }
 
@@ -606,8 +668,8 @@ mod tests {
             dec!(1),
             1,
         )];
-        let target = Duration::seconds(3);
-        let out = aggregate_candles(&bars, Duration::seconds(1), target).unwrap();
+        let target = SignedDuration::from_secs(3);
+        let out = aggregate_candles(&bars, SignedDuration::from_secs(1), target).unwrap();
         // close_time == bucket_open + target, via the single-sourced helper.
         assert_eq!(
             out[0].close_time,
@@ -617,15 +679,22 @@ mod tests {
 
     #[test]
     fn aggregate_surfaces_bucket_close_overflow_as_an_error() {
-        let target = Duration::seconds(3);
+        let target = SignedDuration::from_secs(3);
         // The final epoch-grid bucket below the maximum representable instant:
         // a 1ms sub-bar at its very start is itself representable, but the
         // bucket's exclusive close boundary is not.
-        let bucket_open_ms = DateTime::<Utc>::MAX_UTC
-            .timestamp_millis()
-            .div_euclid(target.num_milliseconds())
-            * target.num_milliseconds();
-        let close_time = DateTime::from_timestamp_millis(bucket_open_ms + 1).unwrap();
+        let bucket_open_ms = Timestamp::MAX
+            .as_millisecond()
+            .div_euclid(i64::try_from(target.as_millis()).unwrap())
+            * i64::try_from(target.as_millis()).unwrap();
+        // Built from seconds and nanoseconds: the range ends within a second of the bucket's
+        // start, where a count of milliseconds is not a reliable way in.
+        let close_ms = bucket_open_ms + 1;
+        let close_time = Timestamp::new(
+            close_ms.div_euclid(1_000),
+            i32::try_from(close_ms.rem_euclid(1_000) * 1_000_000).unwrap(),
+        )
+        .unwrap();
         let bars = [Candle {
             close_time,
             open: dec!(1),
@@ -636,7 +705,7 @@ mod tests {
             trade_count: Some(1),
         }];
         assert_eq!(
-            aggregate_candles(&bars, Duration::milliseconds(1), target).unwrap_err(),
+            aggregate_candles(&bars, SignedDuration::from_millis(1), target).unwrap_err(),
             AggregateCandlesError::TimestampOutOfRange { index: 0 }
         );
     }
@@ -646,7 +715,7 @@ mod tests {
         let session_open = dt("2024-01-15T12:00:00Z");
         let bars = (0..60i64)
             .map(|i| Candle {
-                close_time: session_open + Duration::seconds(i + 1),
+                close_time: session_open + SignedDuration::from_secs(i + 1),
                 open: Decimal::from(100 + i),
                 high: Decimal::from(105 + i),
                 low: Decimal::from(95 + i),
@@ -655,7 +724,12 @@ mod tests {
                 trade_count: Some(3),
             })
             .collect::<Vec<_>>();
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::minutes(1)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_mins(1),
+        )
+        .unwrap();
         // Exactly the fields a native 1m candle over the same trades carries.
         assert_eq!(
             out,
@@ -691,7 +765,12 @@ mod tests {
             cell("2024-01-15T12:00:02Z", None, Some(2)), // unknown volume
             cell("2024-01-15T12:00:03Z", Some(dec!(3)), None), // unknown trade count
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].volume, None,
@@ -727,7 +806,12 @@ mod tests {
                 7,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].volume, Some(dec!(5)));
         assert_eq!(out[0].trade_count, Some(12));
@@ -767,7 +851,12 @@ mod tests {
                 0,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(
             out,
             vec![bar(
@@ -814,7 +903,12 @@ mod tests {
                 0,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(
             out,
             vec![bar(
@@ -850,15 +944,23 @@ mod tests {
             2,
         );
         assert_eq!(
-            aggregate_candles(&[first, second], Duration::seconds(1), Duration::seconds(3))
-                .unwrap_err(),
+            aggregate_candles(
+                &[first, second],
+                SignedDuration::from_secs(1),
+                SignedDuration::from_secs(3)
+            )
+            .unwrap_err(),
             AggregateCandlesError::NonMonotonicInput { index: 1 }
         );
         // Strict ordering also rejects duplicate close_times (double-fetch /
         // overlapping-page data bugs) rather than double-counting their volume.
         assert_eq!(
-            aggregate_candles(&[first, first], Duration::seconds(1), Duration::seconds(3))
-                .unwrap_err(),
+            aggregate_candles(
+                &[first, first],
+                SignedDuration::from_secs(1),
+                SignedDuration::from_secs(3)
+            )
+            .unwrap_err(),
             AggregateCandlesError::NonMonotonicInput { index: 1 }
         );
     }
@@ -868,7 +970,7 @@ mod tests {
         // close_time at the minimum representable instant: the sub-bar's open
         // (close − base) underflows and must surface, not panic.
         let bars = [Candle {
-            close_time: DateTime::<Utc>::MIN_UTC,
+            close_time: Timestamp::MIN,
             open: dec!(1),
             high: dec!(1),
             low: dec!(1),
@@ -877,7 +979,12 @@ mod tests {
             trade_count: Some(1),
         }];
         assert_eq!(
-            aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap_err(),
+            aggregate_candles(
+                &bars,
+                SignedDuration::from_secs(1),
+                SignedDuration::from_secs(3)
+            )
+            .unwrap_err(),
             AggregateCandlesError::TimestampOutOfRange { index: 0 }
         );
     }
@@ -888,9 +995,9 @@ mod tests {
         // so the per-candle underflow check passes — but flooring that open
         // onto a coarse 3-day grid lands below it, a distinct underflow that
         // only the bucket-level check catches.
-        let base = Duration::milliseconds(1);
+        let base = SignedDuration::from_millis(1);
         let bars = [Candle {
-            close_time: DateTime::<Utc>::MIN_UTC + base,
+            close_time: Timestamp::MIN + base,
             open: dec!(1),
             high: dec!(1),
             low: dec!(1),
@@ -899,7 +1006,7 @@ mod tests {
             trade_count: Some(1),
         }];
         assert_eq!(
-            aggregate_candles(&bars, base, Duration::days(3)).unwrap_err(),
+            aggregate_candles(&bars, base, SignedDuration::from_hours(72)).unwrap_err(),
             AggregateCandlesError::TimestampOutOfRange { index: 0 }
         );
     }
@@ -918,7 +1025,12 @@ mod tests {
             dec!(1),
             1,
         )];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(3)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(3),
+        )
+        .unwrap();
         assert_eq!(
             out,
             vec![bar(
@@ -930,6 +1042,32 @@ mod tests {
                 dec!(1),
                 1
             )]
+        );
+    }
+
+    #[test]
+    fn aggregate_floors_a_sub_millisecond_pre_epoch_open() {
+        // The sub-bar opens 0.5 ms before the epoch, inside millisecond -1. Flooring puts it in
+        // the 2 ms bucket [-2 ms, 0); truncating to millisecond 0 would put it in [0, 2 ms).
+        let bars = [bar(
+            "1970-01-01T00:00:00.0005Z",
+            dec!(10),
+            dec!(12),
+            dec!(9),
+            dec!(11),
+            dec!(1),
+            1,
+        )];
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_millis(1),
+            SignedDuration::from_millis(2),
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].close_time,
+            "1970-01-01T00:00:00Z".parse::<Timestamp>().unwrap()
         );
     }
 
@@ -956,7 +1094,12 @@ mod tests {
                 2,
             ),
         ];
-        let out = aggregate_candles(&bars, Duration::seconds(1), Duration::seconds(1)).unwrap();
+        let out = aggregate_candles(
+            &bars,
+            SignedDuration::from_secs(1),
+            SignedDuration::from_secs(1),
+        )
+        .unwrap();
         assert_eq!(out, bars.to_vec());
     }
 
@@ -1025,8 +1168,8 @@ mod tests {
 ///   period grid (`day → next 00:00 UTC`, etc.), **not** an exchange session
 ///   close. The library has no session calendar.
 /// - **Variable-length calendar arithmetic** (month/quarter/year only): these
-///   are nominal boundaries computed with calendar months (chrono [`Months`]),
-///   not fixed [`Duration`]s. Daily and weekly are exact fixed durations in UTC
+///   are nominal boundaries computed with calendar months, not fixed
+///   [`SignedDuration`]s. Daily and weekly are exact fixed durations in UTC
 ///   (no DST), exact to the millisecond. The `open_time + N months` equality
 ///   holds only when `open_time` is calendar-grid-aligned (e.g. a `1M` candle
 ///   opens on the 1st at 00:00 UTC); a non-aligned open day-clamps
@@ -1050,11 +1193,9 @@ mod tests {
 /// lookahead (see that field's contract). The library's own candle producers
 /// already do this.
 ///
-/// [`Months`]: chrono::Months
-/// [`Duration`]: chrono::Duration
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Deserialize, Serialize)]
 pub struct Candle {
-    pub close_time: DateTime<Utc>,
+    pub close_time: Timestamp,
     pub open: Decimal,
     pub high: Decimal,
     pub low: Decimal,
@@ -1107,10 +1248,10 @@ pub struct Candle {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum IntervalStep {
     /// A fixed-length step (seconds through weeks — exact in UTC, no DST).
-    Fixed(chrono::Duration),
+    Fixed(SignedDuration),
     /// A variable-length calendar step in whole months. Covers calendar
     /// `month` (1), `quarter` (3) and `year` (12) — leap-year-correct via
-    /// chrono's [`checked_add_months`](DateTime::checked_add_months).
+    /// calendar-month arithmetic on the UTC date and time.
     Months(u32),
 }
 
@@ -1122,23 +1263,23 @@ pub enum IntervalStep {
 /// Massive WS path is the lone exception: it trusts the venue-supplied boundary
 /// directly (see `WsAggregateMsg::into_candle` for the rationale).
 ///
-/// - [`IntervalStep::Fixed`] adds a [`chrono::Duration`].
+/// - [`IntervalStep::Fixed`] adds a [`SignedDuration`].
 /// - [`IntervalStep::Months`] uses calendar-correct month arithmetic
-///   ([`checked_add_months`](DateTime::checked_add_months)), so a Jan monthly
+///   (calendar-month arithmetic on the UTC date and time), so a Jan monthly
 ///   bar yields `Feb 1 00:00 UTC` and a leap-year Feb monthly bar yields
 ///   `Mar 1 00:00 UTC`.
 ///
 /// # Returns
 ///
 /// `None` on overflow — when the computed boundary falls outside the
-/// representable [`DateTime<Utc>`] range. Callers **must** surface this as their
+/// representable [`Timestamp`] range. Callers **must** surface this as their
 /// producer error type (an observable failure), **never** a silent fallback to a
 /// plausible-but-wrong timestamp such as `UNIX_EPOCH`.
 #[must_use]
-pub fn close_time_from_open(open: DateTime<Utc>, step: IntervalStep) -> Option<DateTime<Utc>> {
+pub fn close_time_from_open(open: Timestamp, step: IntervalStep) -> Option<Timestamp> {
     match step {
-        IntervalStep::Fixed(duration) => open.checked_add_signed(duration),
-        IntervalStep::Months(n) => open.checked_add_months(chrono::Months::new(n)),
+        IntervalStep::Fixed(duration) => open.checked_add(duration).ok(),
+        IntervalStep::Months(n) => shift_months(open, i64::from(n)),
     }
 }
 
@@ -1154,22 +1295,34 @@ pub fn close_time_from_open(open: DateTime<Utc>, step: IntervalStep) -> Option<D
 /// # Returns
 ///
 /// `None` on underflow (the computed open falls below the representable
-/// [`DateTime<Utc>`] range).
+/// [`Timestamp`] range).
 ///
 /// For the range-widening use-case this `None` is **not** an error: it means the
 /// candle whose `close_time == start` would have an unrepresentable open
-/// (`start − interval` below [`DateTime<Utc>`] minimum) and therefore cannot
+/// (`start − interval` below [`Timestamp`] minimum) and therefore cannot
 /// exist. Callers should fall back to the original lower bound — the un-widened
 /// fetch already yields the complete, correct result set, so this is the right
 /// outcome rather than a silent failure. (Contrast [`close_time_from_open`],
 /// whose `None` *does* signal data loss for a real candle and must be surfaced
 /// as an error.)
 #[must_use]
-pub fn open_time_from_close(close: DateTime<Utc>, step: IntervalStep) -> Option<DateTime<Utc>> {
+pub fn open_time_from_close(close: Timestamp, step: IntervalStep) -> Option<Timestamp> {
     match step {
-        IntervalStep::Fixed(duration) => close.checked_sub_signed(duration),
-        IntervalStep::Months(n) => close.checked_sub_months(chrono::Months::new(n)),
+        IntervalStep::Fixed(duration) => close.checked_sub(duration).ok(),
+        IntervalStep::Months(n) => shift_months(close, -i64::from(n)),
     }
+}
+
+/// `instant` moved by `months` calendar months in UTC, keeping the time of day and clamping the
+/// day to the last of the target month (Jan 31 + 1 month is Feb 28, or 29 in a leap year).
+/// `None` if the result is outside [`Timestamp`]'s range.
+fn shift_months(instant: Timestamp, months: i64) -> Option<Timestamp> {
+    let utc = Offset::UTC;
+    let shifted = utc
+        .to_datetime(instant)
+        .checked_add(Span::new().try_months(months).ok()?)
+        .ok()?;
+    utc.to_timestamp(shifted).ok()
 }
 
 /// Error returned by [`aggregate_candles`] for invalid arguments or input.
@@ -1183,9 +1336,9 @@ pub enum AggregateCandlesError {
     #[error("candle intervals must be positive (base: {base}, target: {target})")]
     NonPositiveInterval {
         /// The `base_interval` argument as supplied.
-        base: Duration,
+        base: SignedDuration,
         /// The `target` argument as supplied.
-        target: Duration,
+        target: SignedDuration,
     },
     /// `base_interval` or `target` has a sub-millisecond component. Bucketing
     /// operates at millisecond granularity (venue candle timestamps are
@@ -1194,9 +1347,9 @@ pub enum AggregateCandlesError {
     #[error("candle intervals must be whole milliseconds (base: {base}, target: {target})")]
     SubMillisecondInterval {
         /// The `base_interval` argument as supplied.
-        base: Duration,
+        base: SignedDuration,
         /// The `target` argument as supplied.
-        target: Duration,
+        target: SignedDuration,
     },
     /// `target` is shorter than `base_interval` — aggregation only coarsens.
     #[error(
@@ -1204,9 +1357,9 @@ pub enum AggregateCandlesError {
     )]
     TargetSmallerThanBase {
         /// The `base_interval` argument as supplied.
-        base: Duration,
+        base: SignedDuration,
         /// The `target` argument as supplied.
-        target: Duration,
+        target: SignedDuration,
     },
     /// `target` is not an integer multiple of `base_interval`, so base candles
     /// cannot tile target buckets exactly.
@@ -1215,9 +1368,9 @@ pub enum AggregateCandlesError {
     )]
     TargetNotMultipleOfBase {
         /// The `base_interval` argument as supplied.
-        base: Duration,
+        base: SignedDuration,
         /// The `target` argument as supplied.
-        target: Duration,
+        target: SignedDuration,
     },
     /// The input candle at `index` is not strictly later (by `close_time`) than
     /// its predecessor. Strictness also rejects duplicate timestamps: no two
@@ -1230,15 +1383,13 @@ pub enum AggregateCandlesError {
         index: usize,
     },
     /// A boundary computed for the candle at `index` falls outside the
-    /// representable [`DateTime<Utc>`] range. Three computations can fail this
+    /// representable [`Timestamp`] range. Three computations can fail this
     /// way: the sub-bar `open` underflowed (input near the minimum instant);
     /// the bucket's epoch-grid-floored open underflowed (flooring a
     /// *representable* open onto a coarse `target` grid can still land below
     /// the minimum instant); or the bucket `close_time` overflowed (input near
     /// the maximum instant).
-    #[error(
-        "candle at index {index} yields a boundary outside the representable DateTime<Utc> range"
-    )]
+    #[error("candle at index {index} yields a boundary outside the representable Timestamp range")]
     TimestampOutOfRange {
         /// Index into the input slice attributing the failure: the offending
         /// candle itself for a sub-bar `open` underflow, or the affected
@@ -1343,17 +1494,17 @@ pub enum AggregateCandlesError {
 /// # Errors
 ///
 /// See [`AggregateCandlesError`]. Boundary computations that leave the
-/// representable [`DateTime<Utc>`] range — sub-bar open underflow near the
+/// representable [`Timestamp`] range — sub-bar open underflow near the
 /// minimum instant, epoch-grid flooring pushing a bucket's open below the
 /// minimum instant, or bucket `close_time` overflow near the maximum — surface
 /// as [`AggregateCandlesError::TimestampOutOfRange`] — never a silent
 /// plausible-but-wrong timestamp.
 pub fn aggregate_candles(
     candles: &[Candle],
-    base_interval: Duration,
-    target: Duration,
+    base_interval: SignedDuration,
+    target: SignedDuration,
 ) -> Result<Vec<Candle>, AggregateCandlesError> {
-    if base_interval <= Duration::zero() || target <= Duration::zero() {
+    if base_interval <= SignedDuration::ZERO || target <= SignedDuration::ZERO {
         return Err(AggregateCandlesError::NonPositiveInterval {
             base: base_interval,
             target,
@@ -1361,9 +1512,7 @@ pub fn aggregate_candles(
     }
     // Bucketing operates at millisecond granularity (venue candle timestamps
     // are ms); a sub-ms interval would floor and silently mis-bucket.
-    if Duration::milliseconds(base_interval.num_milliseconds()) != base_interval
-        || Duration::milliseconds(target.num_milliseconds()) != target
-    {
+    if base_interval.subsec_nanos() % 1_000_000 != 0 || target.subsec_nanos() % 1_000_000 != 0 {
         return Err(AggregateCandlesError::SubMillisecondInterval {
             base: base_interval,
             target,
@@ -1375,8 +1524,11 @@ pub fn aggregate_candles(
             target,
         });
     }
-    let target_ms = target.num_milliseconds();
-    if target_ms % base_interval.num_milliseconds() != 0 {
+    // Whole milliseconds, saturating: an interval beyond `i64` milliseconds (some 292 million
+    // years) is far past `Timestamp`'s range, so every bucket of it is reported out of range.
+    let millis = |interval: SignedDuration| i64::try_from(interval.as_millis()).unwrap_or(i64::MAX);
+    let (base_ms, target_ms) = (millis(base_interval), millis(target));
+    if target_ms % base_ms != 0 {
         return Err(AggregateCandlesError::TargetNotMultipleOfBase {
             base: base_interval,
             target,
@@ -1403,14 +1555,14 @@ pub fn aggregate_candles(
     /// Emit a completed bucket as an aggregated [`Candle`], deriving its
     /// exclusive close boundary through the shared [`close_time_from_open`]
     /// helper.
-    fn flush(bucket: Bucket, target: Duration) -> Result<Candle, AggregateCandlesError> {
+    fn flush(bucket: Bucket, target: SignedDuration) -> Result<Candle, AggregateCandlesError> {
         let out_of_range = AggregateCandlesError::TimestampOutOfRange {
             index: bucket.first_index,
         };
         // `open_ms` is grid-floored, so it can sit *below* a representable
         // sub-bar open that already passed the per-candle range check —
         // a distinct underflow that must surface here too.
-        let bucket_open = DateTime::from_timestamp_millis(bucket.open_ms).ok_or(out_of_range)?;
+        let bucket_open = Timestamp::from_millisecond(bucket.open_ms).map_err(|_| out_of_range)?;
         let close_time =
             close_time_from_open(bucket_open, IntervalStep::Fixed(target)).ok_or(out_of_range)?;
         Ok(Candle {
@@ -1435,11 +1587,10 @@ pub fn aggregate_candles(
     // per candle, in which case the `Vec` grows normally past the hint. The
     // `usize::MAX` fallback (quotient overflowing `usize` on 32-bit platforms,
     // where `usize::MAX < i64::MAX`) degrades to a capacity of 1.
-    let sub_bars_per_bucket =
-        usize::try_from(target_ms / base_interval.num_milliseconds()).unwrap_or(usize::MAX);
+    let sub_bars_per_bucket = usize::try_from(target_ms / base_ms).unwrap_or(usize::MAX);
     let mut output = Vec::with_capacity(candles.len() / sub_bars_per_bucket + 1);
     let mut bucket: Option<Bucket> = None;
-    let mut prev_close_time: Option<DateTime<Utc>> = None;
+    let mut prev_close_time: Option<Timestamp> = None;
 
     for (index, candle) in candles.iter().enumerate() {
         if prev_close_time.is_some_and(|prev| candle.close_time <= prev) {
@@ -1451,11 +1602,15 @@ pub fn aggregate_candles(
         // snap it onto the epoch grid. `div_euclid` (not `/`) floors toward
         // negative infinity, which keeps pre-1970 instants correctly bucketed.
         // The re-multiply cannot overflow: floor-then-remultiply stays within
-        // one `target_ms` of the input, and a representable `DateTime<Utc>` is
-        // ~±8.3 × 10¹⁵ ms — three orders of magnitude inside `i64`.
+        // one `target_ms` of the input, and a representable `Timestamp` is
+        // ~±3.2 × 10¹⁴ ms — four orders of magnitude inside `i64`.
         let sub_open = open_time_from_close(candle.close_time, IntervalStep::Fixed(base_interval))
             .ok_or(AggregateCandlesError::TimestampOutOfRange { index })?;
-        let bucket_open_ms = sub_open.timestamp_millis().div_euclid(target_ms) * target_ms;
+        // `as_millisecond` truncates toward zero; step back one for a negative sub-millisecond
+        // part so the bucket is floored before 1970 too.
+        let open_ms =
+            sub_open.as_millisecond() - i64::from(sub_open.subsec_nanosecond() % 1_000_000 < 0);
+        let bucket_open_ms = open_ms.div_euclid(target_ms) * target_ms;
 
         match &mut bucket {
             Some(current) if current.open_ms == bucket_open_ms => {
@@ -1645,24 +1800,24 @@ impl CandleInterval {
     #[must_use]
     pub fn to_step(self) -> IntervalStep {
         match self {
-            Self::Sec1 => IntervalStep::Fixed(Duration::seconds(1)),
-            Self::Sec5 => IntervalStep::Fixed(Duration::seconds(5)),
-            Self::Sec15 => IntervalStep::Fixed(Duration::seconds(15)),
-            Self::Sec30 => IntervalStep::Fixed(Duration::seconds(30)),
-            Self::Min1 => IntervalStep::Fixed(Duration::minutes(1)),
-            Self::Min3 => IntervalStep::Fixed(Duration::minutes(3)),
-            Self::Min5 => IntervalStep::Fixed(Duration::minutes(5)),
-            Self::Min15 => IntervalStep::Fixed(Duration::minutes(15)),
-            Self::Min30 => IntervalStep::Fixed(Duration::minutes(30)),
-            Self::Hour1 => IntervalStep::Fixed(Duration::hours(1)),
-            Self::Hour2 => IntervalStep::Fixed(Duration::hours(2)),
-            Self::Hour4 => IntervalStep::Fixed(Duration::hours(4)),
-            Self::Hour6 => IntervalStep::Fixed(Duration::hours(6)),
-            Self::Hour8 => IntervalStep::Fixed(Duration::hours(8)),
-            Self::Hour12 => IntervalStep::Fixed(Duration::hours(12)),
-            Self::Day1 => IntervalStep::Fixed(Duration::days(1)),
-            Self::Day3 => IntervalStep::Fixed(Duration::days(3)),
-            Self::Week1 => IntervalStep::Fixed(Duration::weeks(1)),
+            Self::Sec1 => IntervalStep::Fixed(SignedDuration::from_secs(1)),
+            Self::Sec5 => IntervalStep::Fixed(SignedDuration::from_secs(5)),
+            Self::Sec15 => IntervalStep::Fixed(SignedDuration::from_secs(15)),
+            Self::Sec30 => IntervalStep::Fixed(SignedDuration::from_secs(30)),
+            Self::Min1 => IntervalStep::Fixed(SignedDuration::from_mins(1)),
+            Self::Min3 => IntervalStep::Fixed(SignedDuration::from_mins(3)),
+            Self::Min5 => IntervalStep::Fixed(SignedDuration::from_mins(5)),
+            Self::Min15 => IntervalStep::Fixed(SignedDuration::from_mins(15)),
+            Self::Min30 => IntervalStep::Fixed(SignedDuration::from_mins(30)),
+            Self::Hour1 => IntervalStep::Fixed(SignedDuration::from_hours(1)),
+            Self::Hour2 => IntervalStep::Fixed(SignedDuration::from_hours(2)),
+            Self::Hour4 => IntervalStep::Fixed(SignedDuration::from_hours(4)),
+            Self::Hour6 => IntervalStep::Fixed(SignedDuration::from_hours(6)),
+            Self::Hour8 => IntervalStep::Fixed(SignedDuration::from_hours(8)),
+            Self::Hour12 => IntervalStep::Fixed(SignedDuration::from_hours(12)),
+            Self::Day1 => IntervalStep::Fixed(SignedDuration::from_hours(24)),
+            Self::Day3 => IntervalStep::Fixed(SignedDuration::from_hours(72)),
+            Self::Week1 => IntervalStep::Fixed(SignedDuration::from_hours(168)),
             Self::Month1 => IntervalStep::Months(1),
         }
     }

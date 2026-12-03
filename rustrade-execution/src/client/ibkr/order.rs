@@ -10,9 +10,15 @@ use fnv::{FnvHashMap, FnvHashSet};
 use ibapi::orders::{
     Action, OcaType, Order, TimeInForce as IbTimeInForce, builder::BracketPrices, order_builder,
 };
+use jiff::{
+    Timestamp, civil,
+    tz::{Offset, TimeZone},
+};
 use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
-use rustrade_instrument::{Side, exchange::ExchangeId, instrument::name::InstrumentNameExchange};
+use rustrade_instrument::{
+    Side, exchange::ExchangeId, instrument::name::InstrumentNameExchange, zone,
+};
 use std::{sync::Arc, time::Instant};
 use thiserror::Error;
 
@@ -135,7 +141,7 @@ impl OrderContext {
     pub(crate) fn with_terms_of(
         &self,
         order: &Order,
-        session_zone: Option<chrono_tz::Tz>,
+        session_zone: Option<&TimeZone>,
     ) -> Result<Self, String> {
         let shape = order_shape_from_ib(order, session_zone)?;
         let quantity = Decimal::try_from(order.total_quantity)
@@ -611,7 +617,7 @@ pub(crate) struct OrderShape {
 /// the type needs that IB did not list.
 pub(crate) fn order_shape_from_ib(
     order: &Order,
-    session_zone: Option<chrono_tz::Tz>,
+    session_zone: Option<&TimeZone>,
 ) -> Result<OrderShape, String> {
     let order_type = order.order_type.as_str();
     let decimal = |value: Option<f64>, field: &str| -> Result<Decimal, String> {
@@ -742,21 +748,18 @@ pub(crate) fn order_shape_from_ib(
 /// zone, falling in the hour skipped as clocks go forward. A good-till-date is an order's
 /// parameter, which this client writes in UTC, and an order whose expiry cannot be read cannot be
 /// reported from a listing at all.
-fn parse_gtd_datetime(
-    value: &str,
-    session_zone: Option<chrono_tz::Tz>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::NaiveDateTime::parse_from_str(value, GTD_FORMAT)
-        .map(|naive| naive.and_utc())
+fn parse_gtd_datetime(value: &str, session_zone: Option<&TimeZone>) -> Option<Timestamp> {
+    civil::DateTime::strptime(GTD_FORMAT, value)
         .ok()
+        .and_then(|civil| Offset::UTC.to_timestamp(civil).ok())
         .or_else(|| super::execution::parse_ib_timestamp(value, session_zone))
         .or_else(|| {
             let mut parts = value.split_whitespace();
             let wall_clock = format!("{} {}", parts.next()?, parts.next()?);
-            let time = super::execution::parse_ib_timestamp(&wall_clock, Some(chrono_tz::UTC))?;
+            let time = super::execution::parse_ib_timestamp(&wall_clock, Some(&TimeZone::UTC))?;
             tracing::warn!(
                 good_till_date = value,
-                session_zone = session_zone.map(|zone| zone.name()),
+                session_zone = session_zone.and_then(zone::name),
                 "IBKR good-till-date could not be read in the zone it names or, naming none, in \
                  the session's; read as UTC"
             );
@@ -1143,12 +1146,12 @@ pub fn build_ib_order(
     Ok(order)
 }
 
-/// Format a `DateTime<Utc>` for IB's good_till_date field.
+/// Format a `Timestamp` for IB's good_till_date field.
 ///
 /// IB accepts format: "yyyyMMdd HH:mm:ss" with optional timezone suffix.
 /// We use UTC format "yyyyMMdd-HH:mm:ss" which IB interprets as UTC.
-fn format_gtd_datetime(dt: &chrono::DateTime<chrono::Utc>) -> String {
-    dt.format(GTD_FORMAT).to_string()
+fn format_gtd_datetime(dt: &Timestamp) -> String {
+    dt.strftime(GTD_FORMAT).to_string()
 }
 
 /// The good-till-date form this client sends, in UTC.
@@ -1487,9 +1490,7 @@ mod tests {
 
     #[test]
     fn test_time_in_force_conversion_good_till_date() {
-        use chrono::{TimeZone, Utc};
-
-        let expiry = Utc.with_ymd_and_hms(2025, 6, 30, 23, 59, 59).unwrap();
+        let expiry = "2025-06-30T23:59:59Z".parse::<Timestamp>().unwrap();
         assert_eq!(
             time_in_force_to_ib(&TimeInForce::GoodTillDate { expiry }),
             Ok(IbTimeInForce::GoodTillDate)
@@ -2402,9 +2403,7 @@ mod tests {
 
     #[test]
     fn test_build_good_till_date_order() {
-        use chrono::{TimeZone, Utc};
-
-        let expiry = Utc.with_ymd_and_hms(2025, 6, 30, 23, 59, 59).unwrap();
+        let expiry = "2025-06-30T23:59:59Z".parse::<Timestamp>().unwrap();
         let order = build_ib_order(
             rustrade_instrument::Side::Buy,
             100.0,
@@ -2427,12 +2426,20 @@ mod tests {
     /// wall-clock reading as UTC.
     #[test]
     fn a_good_till_date_is_read_in_its_zone_or_the_sessions_or_as_utc() {
-        use chrono_tz::{America::New_York, Asia::Singapore};
-        let utc = |time: &str| Some(chrono::DateTime::parse_from_rfc3339(time).unwrap().to_utc());
+        let (new_york, singapore) = (zone::new_york(), zone::get("Asia/Singapore").unwrap());
+        let utc = |time: &str| Some(time.parse::<Timestamp>().unwrap());
         for (value, session_zone, expected) in [
             ("20261027-04:48:41", None, "2026-10-27T04:48:41Z"),
-            ("20261027-04:48:41", Some(Singapore), "2026-10-27T04:48:41Z"),
-            ("20261027 12:48:41", Some(Singapore), "2026-10-27T04:48:41Z"),
+            (
+                "20261027-04:48:41",
+                Some(singapore.clone()),
+                "2026-10-27T04:48:41Z",
+            ),
+            (
+                "20261027 12:48:41",
+                Some(singapore.clone()),
+                "2026-10-27T04:48:41Z",
+            ),
             (
                 "20261027 12:48:41 Asia/Singapore",
                 None,
@@ -2440,7 +2447,7 @@ mod tests {
             ),
             (
                 "20261027 12:48:41 Asia/Singapore",
-                Some(New_York),
+                Some(new_york.clone()),
                 "2026-10-27T04:48:41Z",
             ),
             // No zone named and none known for the session.
@@ -2448,7 +2455,7 @@ mod tests {
             // A zone this crate cannot read.
             (
                 "20261027 04:48:41 Some Standard Time",
-                Some(Singapore),
+                Some(singapore.clone()),
                 "2026-10-27T04:48:41Z",
             ),
             // In the hour New York skips as clocks go forward, named or the session's.
@@ -2457,26 +2464,28 @@ mod tests {
                 None,
                 "2026-03-08T02:30:00Z",
             ),
-            ("20260308 02:30:00", Some(New_York), "2026-03-08T02:30:00Z"),
+            (
+                "20260308 02:30:00",
+                Some(new_york.clone()),
+                "2026-03-08T02:30:00Z",
+            ),
         ] {
             assert_eq!(
-                parse_gtd_datetime(value, session_zone),
+                parse_gtd_datetime(value, session_zone.as_ref()),
                 utc(expected),
                 "{value} in {session_zone:?}"
             );
         }
-        assert_eq!(parse_gtd_datetime("not a date", Some(Singapore)), None);
+        assert_eq!(parse_gtd_datetime("not a date", Some(&singapore)), None);
         assert_eq!(parse_gtd_datetime("20261027-04:48:41 UTC", None), None);
     }
 
     #[test]
     fn test_format_gtd_datetime() {
-        use chrono::{TimeZone, Utc};
-
-        let dt = Utc.with_ymd_and_hms(2024, 12, 25, 14, 30, 0).unwrap();
+        let dt = "2024-12-25T14:30:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(format_gtd_datetime(&dt), "20241225-14:30:00");
 
-        let dt2 = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let dt2 = "2025-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(format_gtd_datetime(&dt2), "20250101-00:00:00");
     }
 
@@ -2697,10 +2706,9 @@ mod tests {
     /// longer tracks is reported as placed.
     #[test]
     fn order_shape_from_ib_reads_back_what_build_ib_order_sends() {
-        use chrono::TimeZone;
         use rust_decimal_macros::dec;
 
-        let expiry = chrono::Utc.with_ymd_and_hms(2026, 10, 9, 20, 0, 0).unwrap();
+        let expiry = "2026-10-09T20:00:00Z".parse::<Timestamp>().unwrap();
         let kinds = [
             (OrderKind::Market, None),
             (OrderKind::Limit, Some(dec!(150.25))),
@@ -2796,8 +2804,6 @@ mod tests {
 
     #[test]
     fn order_shape_from_ib_reads_ibs_own_good_till_date_form() {
-        use chrono::TimeZone;
-
         let order = Order {
             order_type: "MKT".to_owned(),
             tif: IbTimeInForce::GoodTillDate,
@@ -2807,7 +2813,7 @@ mod tests {
         assert_eq!(
             order_shape_from_ib(&order, None).unwrap().time_in_force,
             TimeInForce::GoodTillDate {
-                expiry: chrono::Utc.with_ymd_and_hms(2026, 10, 9, 20, 0, 0).unwrap()
+                expiry: "2026-10-09T20:00:00Z".parse::<Timestamp>().unwrap()
             }
         );
 
@@ -2817,11 +2823,11 @@ mod tests {
             ..order
         };
         assert_eq!(
-            order_shape_from_ib(&order, Some(chrono_tz::Asia::Singapore))
+            order_shape_from_ib(&order, Some(&zone::get("Asia/Singapore").unwrap()))
                 .unwrap()
                 .time_in_force,
             TimeInForce::GoodTillDate {
-                expiry: chrono::Utc.with_ymd_and_hms(2026, 10, 9, 8, 0, 0).unwrap()
+                expiry: "2026-10-09T08:00:00Z".parse::<Timestamp>().unwrap()
             }
         );
     }
@@ -2959,7 +2965,7 @@ mod tests {
 
         let held_gtd = OrderContext {
             time_in_force: TimeInForce::GoodTillDate {
-                expiry: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+                expiry: Timestamp::UNIX_EPOCH,
             },
             ..held.clone()
         };

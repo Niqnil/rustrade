@@ -17,7 +17,7 @@
 //! clock. A step of this
 //! host's wall clock, before the stream ended or while it was down, does not move the span.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rustrade_execution::{
     AccountEvent, AccountEventKind,
     client::venue_clock::{HostMoment, VenueClock},
@@ -138,7 +138,7 @@ pub(crate) struct Watermark {
 
 impl Watermark {
     /// A stream opened at `now`, read at `instant` on tokio's clock, with nothing delivered yet.
-    pub(crate) fn opened(now: DateTime<Utc>, instant: Instant) -> Self {
+    pub(crate) fn opened(now: Timestamp, instant: Instant) -> Self {
         Self {
             last: HostMoment::new(now, instant),
             venue: VenueClock::new(),
@@ -167,7 +167,7 @@ impl Watermark {
     /// it arrives, so it never displaces a sample delivered on time.
     pub(crate) fn delivered<K, A, I>(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         instant: Instant,
         event: &AccountEvent<K, A, I>,
         config: &FillRecoveryConfig,
@@ -176,7 +176,7 @@ impl Watermark {
             AccountEventKind::StreamTerminated(_) => return,
             AccountEventKind::Trade(trade) if trade.time_source == TimeSource::Venue => {
                 let recent = to_delta(config.max_span)
-                    .is_none_or(|span| now.signed_duration_since(trade.time_exchange) < span);
+                    .is_none_or(|span| now.duration_since(trade.time_exchange) < span);
                 if recent {
                     self.venue.observe(trade.time_exchange, instant);
                 }
@@ -192,7 +192,7 @@ impl Watermark {
     /// the local time it arrived if that is earlier, as on a local clock behind the venue's or a
     /// simulated one. With no fill delivered the venue's clock is unknown, and the read starts
     /// `max_clock_skew` before the local time instead.
-    pub(crate) fn read_from(&self, config: &FillRecoveryConfig) -> DateTime<Utc> {
+    pub(crate) fn read_from(&self, config: &FillRecoveryConfig) -> Timestamp {
         let bound = self
             .venue
             .span_start(self.last)
@@ -206,10 +206,10 @@ impl Watermark {
     /// one stepped back since the last event cuts the read short, with or without a fill.
     pub(crate) fn read_to(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         instant: Instant,
         config: &FillRecoveryConfig,
-    ) -> DateTime<Utc> {
+    ) -> Timestamp {
         let end = self
             .venue
             .span_end(self.last, HostMoment::new(now, instant));
@@ -226,33 +226,33 @@ impl Watermark {
     /// [`delivered`](Self::delivered)) overstates it by its age.
     pub(crate) fn skew_beyond_allowance(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         instant: Instant,
         config: &FillRecoveryConfig,
-    ) -> Option<TimeDelta> {
+    ) -> Option<SignedDuration> {
         let lead = self.venue.host_lead(now, instant)?;
         let allowance = to_delta(config.max_clock_skew)?;
         (lead.abs() > allowance).then_some(lead)
     }
 }
 
-/// `duration` as a [`TimeDelta`], or `None` beyond its range.
-fn to_delta(duration: Duration) -> Option<TimeDelta> {
-    TimeDelta::from_std(duration).ok()
+/// `duration` as a [`SignedDuration`], or `None` beyond its range.
+fn to_delta(duration: Duration) -> Option<SignedDuration> {
+    SignedDuration::try_from(duration).ok()
 }
 
 /// `duration` after `time`, or the latest time held if that is beyond it.
-fn later(time: DateTime<Utc>, duration: Duration) -> DateTime<Utc> {
+fn later(time: Timestamp, duration: Duration) -> Timestamp {
     to_delta(duration)
-        .and_then(|delta| time.checked_add_signed(delta))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+        .and_then(|delta| time.checked_add(delta).ok())
+        .unwrap_or(Timestamp::MAX)
 }
 
 /// `duration` before `time`, or the earliest time held if that is beyond it.
-fn earlier(time: DateTime<Utc>, duration: Duration) -> DateTime<Utc> {
+fn earlier(time: Timestamp, duration: Duration) -> Timestamp {
     to_delta(duration)
-        .and_then(|delta| time.checked_sub_signed(delta))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+        .and_then(|delta| time.checked_sub(delta).ok())
+        .unwrap_or(Timestamp::MIN)
 }
 
 /// What one [`backfill`] read: the fills it got, oldest first, and the spans it gave up on.
@@ -271,12 +271,12 @@ pub(crate) struct Backfill {
 pub(crate) async fn backfill<Fetch, Fut>(
     mut fetch: Fetch,
     instruments: &[InstrumentNameExchange],
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     config: &FillRecoveryConfig,
 ) -> Backfill
 where
-    Fetch: FnMut(DateTime<Utc>, DateTime<Utc>) -> Fut,
+    Fetch: FnMut(Timestamp, Timestamp) -> Fut,
     Fut: Future<
         Output = Result<
             TradesRead<AssetNameExchange, InstrumentNameExchange>,
@@ -299,14 +299,13 @@ where
         gaps: Vec::new(),
     };
 
-    let oldest = chrono::Duration::from_std(config.max_span)
-        .ok()
-        .and_then(|span| end.checked_sub_signed(span))
+    let oldest = to_delta(config.max_span)
+        .and_then(|span| end.checked_sub(span).ok())
         .unwrap_or(start);
     let mut cursor = if start < oldest {
         result.gaps.push(gap(
             start,
-            oldest - chrono::Duration::milliseconds(1),
+            oldest - SignedDuration::from_millis(1),
             FillRecoveryFailure::SpanLimit {
                 max_span_secs: config.max_span.as_secs(),
             },
@@ -346,7 +345,7 @@ where
         {
             result.gaps.push(gap(
                 cursor,
-                (held_since - chrono::Duration::milliseconds(1)).max(cursor),
+                (held_since - SignedDuration::from_millis(1)).max(cursor),
                 FillRecoveryFailure::VenueRetention { held_since },
             ));
         }
@@ -386,7 +385,7 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal::Decimal;
     use rustrade_execution::{
         order::id::{OrderId, StrategyId},
@@ -395,8 +394,8 @@ mod tests {
     use rustrade_instrument::Side;
     use std::{collections::VecDeque, sync::Mutex};
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_800_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000 + secs).unwrap()
     }
 
     fn trade(id: &str, secs: i64) -> Trade<AssetNameExchange, InstrumentNameExchange> {
@@ -424,7 +423,7 @@ mod tests {
         answers: Vec<Read>,
         start: i64,
         config: &FillRecoveryConfig,
-    ) -> (Backfill, Vec<DateTime<Utc>>) {
+    ) -> (Backfill, Vec<Timestamp>) {
         let answers = Mutex::new(VecDeque::from(answers));
         let calls = Mutex::new(Vec::new());
         let result = backfill(
@@ -539,7 +538,7 @@ mod tests {
         };
         assert_eq!(
             (gap.start, gap.end),
-            (at(0), at(40) - chrono::Duration::milliseconds(1))
+            (at(0), at(40) - SignedDuration::from_millis(1))
         );
         assert_eq!(
             gap.reason,
@@ -558,7 +557,7 @@ mod tests {
         };
         assert_eq!(
             (gap.start, gap.end),
-            (at(0), at(40) - chrono::Duration::milliseconds(1))
+            (at(0), at(40) - SignedDuration::from_millis(1))
         );
         assert_eq!(
             gap.reason,
@@ -569,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_since_less_than_a_millisecond_after_the_start_is_a_gap_of_that_moment() {
-        let held_since = at(0) + chrono::Duration::microseconds(500);
+        let held_since = at(0) + SignedDuration::from_micros(500);
         let read = TradesRead::complete(vec![]).with_held_since(Some(held_since));
 
         let (result, _) = run(vec![Ok(read)], 0, &FillRecoveryConfig::default()).await;
@@ -651,7 +650,7 @@ mod tests {
 
     /// The venue's time `secs` after the sample stamped `stamped`, less the 100 ppm drift
     /// allowance.
-    fn counted_on(stamped: i64, secs: u64) -> DateTime<Utc> {
+    fn counted_on(stamped: i64, secs: u64) -> Timestamp {
         let elapsed = Duration::from_secs(secs);
         at(stamped) + (elapsed - elapsed / 10_000)
     }
@@ -749,11 +748,8 @@ mod tests {
         let base = Instant::now();
         let watermark = Watermark::opened(at(100), base);
 
-        assert_eq!(watermark.read_from(&config), DateTime::<Utc>::MIN_UTC);
-        assert_eq!(
-            watermark.read_to(at(100), base, &config),
-            DateTime::<Utc>::MAX_UTC
-        );
+        assert_eq!(watermark.read_from(&config), Timestamp::MIN);
+        assert_eq!(watermark.read_to(at(100), base, &config), Timestamp::MAX);
     }
 
     #[test]
@@ -845,11 +841,11 @@ mod tests {
         watermark.delivered(at(0), base, &fill(100), &config);
         let beyond = |host: i64| watermark.skew_beyond_allowance(at(host), base, &config);
 
-        assert_eq!(beyond(131), Some(TimeDelta::seconds(31)));
+        assert_eq!(beyond(131), Some(SignedDuration::from_secs(31)));
         assert_eq!(beyond(130), None);
         assert_eq!(beyond(100), None);
         assert_eq!(beyond(70), None);
-        assert_eq!(beyond(69), Some(TimeDelta::seconds(-31)));
+        assert_eq!(beyond(69), Some(SignedDuration::from_secs(-31)));
     }
 
     #[test]

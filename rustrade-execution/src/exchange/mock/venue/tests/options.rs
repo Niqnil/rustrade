@@ -40,7 +40,7 @@ pub(super) fn option_name() -> InstrumentNameExchange {
 }
 
 /// The instant every option here expires.
-pub(super) fn expiry() -> DateTime<Utc> {
+pub(super) fn expiry() -> Timestamp {
     time(100)
 }
 
@@ -181,7 +181,7 @@ pub(super) fn option_position(venue: &SimulatedVenue) -> Option<Decimal> {
 }
 
 /// Feeds SPY at `price` at `at`, and the option at `option` (for its fills).
-pub(super) fn feed(venue: &mut SimulatedVenue, spy_price: &str, option: &str, at: DateTime<Utc>) {
+pub(super) fn feed(venue: &mut SimulatedVenue, spy_price: &str, option: &str, at: Timestamp) {
     let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded(spy_price)), at);
     let _ = venue.apply_market(&option_name(), MarketObservation::new(traded(option)), at);
 }
@@ -677,17 +677,13 @@ fn an_option_position_is_never_charged_a_holding_cost() {
     #[derive(Debug)]
     struct EverySecond;
     impl HoldingCostModel for EverySecond {
-        fn next_boundary(
-            &self,
-            _: &InstrumentNameExchange,
-            after: DateTime<Utc>,
-        ) -> Option<DateTime<Utc>> {
-            Some(after + chrono::TimeDelta::seconds(1))
+        fn next_boundary(&self, _: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp> {
+            Some(after + SignedDuration::from_secs(1))
         }
         fn charge(
             &self,
             _: &HeldPosition<'_>,
-            _: DateTime<Utc>,
+            _: Timestamp,
         ) -> Option<crate::holding_cost::HoldingCharge> {
             Some(crate::holding_cost::HoldingCharge::new(
                 CashFlowKind::Funding {
@@ -1471,9 +1467,7 @@ fn a_refused_buyback_with_free_below_zero_keeps_the_collateral_held() {
     sell(&mut venue, "1");
     assert_eq!(totals(&venue, usd()), (d("10150"), d("150")));
 
-    let _ = venue
-        .account
-        .charge(&usd(), d("-10100"), DateTime::<Utc>::MIN_UTC);
+    let _ = venue.account.charge(&usd(), d("-10100"), Timestamp::MIN);
     assert_eq!(
         totals(&venue, usd()),
         (d("50"), d("-9950")),

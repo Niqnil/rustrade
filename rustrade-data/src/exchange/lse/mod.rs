@@ -186,6 +186,24 @@ pub const WEBSOCKET_URL_TSX: &str = "wss://tsx-ws.londonstrategicedge.com";
 /// that drops the microseconds still parses. The value carries no timezone and is UTC.
 pub(crate) const PROVIDER_TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
 
+/// `instant` as a `from` / `to` bound of a time window: UTC, no zone suffix, with a fraction only
+/// when the instant has one, written to the millisecond, the microsecond or the nanosecond as
+/// needed (`2024-01-02 09:09:00`, `2024-01-02 09:09:00.500`, `2024-01-02 09:09:00.000001`).
+pub(crate) fn bound_time(instant: jiff::Timestamp) -> String {
+    let utc = jiff::tz::Offset::UTC.to_datetime(instant);
+    let nanos = utc.subsec_nanosecond();
+    let format = if nanos == 0 {
+        "%Y-%m-%d %H:%M:%S"
+    } else if nanos % 1_000_000 == 0 {
+        "%Y-%m-%d %H:%M:%S%.3f"
+    } else if nanos % 1_000 == 0 {
+        "%Y-%m-%d %H:%M:%S%.6f"
+    } else {
+        "%Y-%m-%d %H:%M:%S%.9f"
+    };
+    utc.strftime(format).to_string()
+}
+
 /// The London Strategic Edge live market data connector.
 ///
 /// Use the per-market aliases — [`LseEquities`], [`LseUkEquities`], [`LseEuEquities`],
@@ -556,6 +574,31 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// A bound carries a fraction only when the instant has one, to the millisecond, the
+    /// microsecond or the nanosecond: the spellings the provider accepts.
+    #[test]
+    fn a_time_bound_writes_its_fraction_to_the_millisecond_microsecond_or_nanosecond() {
+        for (instant, written) in [
+            ("2026-11-25T15:00:00Z", "2026-11-25 15:00:00"),
+            ("2026-11-25T15:00:00.5Z", "2026-11-25 15:00:00.500"),
+            ("2026-11-25T15:00:00.123Z", "2026-11-25 15:00:00.123"),
+            ("2026-11-25T15:00:00.123456Z", "2026-11-25 15:00:00.123456"),
+            ("2026-11-25T15:00:00.000001Z", "2026-11-25 15:00:00.000001"),
+            (
+                "2026-11-25T15:00:00.123456789Z",
+                "2026-11-25 15:00:00.123456789",
+            ),
+            (
+                "2026-11-25T15:00:00.000000001Z",
+                "2026-11-25 15:00:00.000000001",
+            ),
+            ("2026-11-25T23:00:00-04:00", "2026-11-26 03:00:00"),
+        ] {
+            let instant: jiff::Timestamp = instant.parse().unwrap();
+            assert_eq!(bound_time(instant), written);
+        }
+    }
 
     /// The connector is hand-serialised rather than derived, so nothing else pins that the two
     /// halves agree — a `Subscription` carrying one would otherwise fail to round-trip through a

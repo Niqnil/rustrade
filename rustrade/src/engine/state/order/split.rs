@@ -250,7 +250,7 @@ fn split_patch(mut patch: AmendPatch, ratio: Decimal) -> Option<AmendPatch> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::order::{
         ConditionalFamily, Order, OrderKey, TimeInForce,
@@ -259,7 +259,7 @@ mod tests {
     };
     use rustrade_instrument::{Side, exchange::ExchangeId};
 
-    const TIME: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+    const TIME: Timestamp = Timestamp::UNIX_EPOCH;
 
     fn open(filled: Decimal) -> Open {
         Open::new(VenueOrderId::Assigned(OrderId::new("1")), TIME, filled)

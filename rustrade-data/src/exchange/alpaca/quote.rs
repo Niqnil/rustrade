@@ -12,7 +12,7 @@ use crate::{
     },
     transformer::ExchangeTransformer,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
@@ -60,7 +60,7 @@ pub struct AlpacaQuote {
     #[serde(rename = "as")]
     pub ask_size: Decimal,
     #[serde(rename = "t")]
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(rename = "bx", default)]
     pub bid_exchange: Option<SmolStr>,
     #[serde(rename = "ax", default)]
@@ -192,7 +192,7 @@ where
 
     fn transform(&mut self, input: Self::Input) -> Self::OutputIter {
         let mut results = Vec::with_capacity(input.0.len());
-        let time_received = Utc::now();
+        let time_received = Timestamp::now();
 
         for quote in input.0 {
             match self.instrument_map.find(&quote.subscription_id) {

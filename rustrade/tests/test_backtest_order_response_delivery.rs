@@ -33,7 +33,7 @@
 //! `pnl_unrealised` that only the correct interleaving produces. A flat fixture would report zero
 //! whether the fill landed in the right place or not.
 //!
-//! `latency_ms` is **zero** throughout. That is what makes
+//! The venue latency is **zero** both ways throughout. That is what makes
 //! [`a_strategy_trading_on_its_own_fills_is_reported_rather_than_hung`] possible: at zero simulated
 //! latency, a strategy that trades on its own fills is a zero-delay cycle.
 
@@ -42,7 +42,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -110,7 +110,7 @@ type ProbeTxMap = rustrade::engine::execution_tx::MultiExchangeTxMap<
     rustrade_integration::channel::UnboundedTx<ExecutionRequest>,
 >;
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 
@@ -348,7 +348,7 @@ fn args_constant()
                 instruments: vec![],
             },
             // Zero: nothing here depends on the mock exchange's wall-clock latency model.
-            0,
+            rustrade_execution::client::mock::VenueLatency::ZERO,
         ))],
         market_data: MarketDataInMemory::new(Arc::new(market_events)),
         summary_interval: Daily,
@@ -525,7 +525,7 @@ async fn a_fill_reaches_the_engine_whole_instead_of_being_truncated_at_shutdown(
 /// A strategy that trades on its own fills at zero simulated latency is reported, not spun on.
 ///
 /// The strategy here opens an order on every call, and the `Engine` calls it for account events as
-/// well as for market events. At `latency_ms: 0` the response to each of those orders is stamped at
+/// well as for market events. At zero latency the response to each of those orders is stamped at
 /// the very instant of the request that provoked it, so it outranks every later market event:
 /// simulated time never advances, the market source is never drawn again, and the queue of owed
 /// deliverables grows without bound.

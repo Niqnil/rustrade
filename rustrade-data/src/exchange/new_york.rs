@@ -1,7 +1,9 @@
 //! New York wall-clock times, for the providers that report US market times without an offset.
 
-use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::America::New_York;
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+use jiff::civil::Date;
+use jiff::{Timestamp, civil::DateTime, tz::AmbiguousOffset};
+use rustrade_instrument::zone;
 
 /// The UTC instant of a New York wall-clock time.
 ///
@@ -9,30 +11,41 @@ use chrono_tz::America::New_York;
 ///   **earlier** instant, still on daylight time.
 /// - **The skipped hour** (the second Sunday of March, 02:00 to 03:00 does not exist): `None`,
 ///   rather than a shifted time.
+/// - A wall-clock time whose instant is outside [`Timestamp`]'s range (years -9999 to 9999): `None`.
 #[inline]
-pub(crate) fn to_utc(local: NaiveDateTime) -> Option<DateTime<Utc>> {
-    match New_York.from_local_datetime(&local) {
-        LocalResult::Single(time) => Some(time.with_timezone(&Utc)),
-        LocalResult::Ambiguous(earlier, _later) => Some(earlier.with_timezone(&Utc)),
-        LocalResult::None => None,
+pub(crate) fn to_utc(local: DateTime) -> Option<Timestamp> {
+    let ambiguous = zone::new_york().to_ambiguous_timestamp(local);
+    match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { .. } | AmbiguousOffset::Fold { .. } => {
+            ambiguous.earlier().ok()
+        }
+        AmbiguousOffset::Gap { .. } => None,
     }
+}
+
+/// 00:00 New York on the day after `date`: the end of `date` there. `None` past the last date
+/// [`Timestamp`] can hold.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+pub(crate) fn end_of_day(date: Date) -> Option<Timestamp> {
+    date.tomorrow()
+        .ok()
+        .and_then(|next| to_utc(next.at(0, 0, 0, 0)))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use jiff::civil::date;
 
-    fn local(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d)
-            .unwrap()
-            .and_hms_opt(h, min, 0)
-            .unwrap()
+    fn local(y: i16, m: i8, d: i8, h: i8, min: i8) -> DateTime {
+        date(y, m, d).at(h, min, 0, 0)
     }
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(date(y, m, d).at(h, min, 0, 0))
+            .unwrap()
     }
 
     #[test]
@@ -54,6 +67,14 @@ mod tests {
             to_utc(local(2026, 11, 1, 1, 30)),
             Some(utc(2026, 11, 1, 5, 30))
         );
+    }
+
+    #[cfg(any(feature = "us-treasury", feature = "cboe"))]
+    #[test]
+    fn a_day_ends_at_midnight_new_york_on_the_next() {
+        assert_eq!(end_of_day(date(2026, 12, 1)), Some(utc(2026, 12, 2, 5, 0)));
+        assert_eq!(end_of_day(date(2026, 7, 1)), Some(utc(2026, 7, 2, 4, 0)));
+        assert_eq!(end_of_day(jiff::civil::Date::MAX), None);
     }
 
     #[test]

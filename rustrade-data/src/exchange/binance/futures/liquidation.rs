@@ -4,7 +4,7 @@ use crate::{
     event::{MarketEvent, MarketIter},
     subscription::liquidation::Liquidation,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
@@ -77,9 +77,9 @@ pub struct BinanceLiquidationOrder {
     pub quantity: Decimal,
     #[serde(
         alias = "T",
-        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_datetime_utc"
+        deserialize_with = "rustrade_integration::serde::de::de_u64_epoch_ms_as_timestamp"
     )]
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
 }
 
 impl Identifier<Option<SubscriptionId>> for BinanceLiquidation {
@@ -96,7 +96,7 @@ impl<InstrumentKey> From<(ExchangeId, InstrumentKey, BinanceLiquidation)>
     ) -> Self {
         Self(vec![Ok(MarketEvent {
             time_exchange: liquidation.order.time,
-            time_received: Utc::now(),
+            time_received: Timestamp::now(),
             exchange: exchange_id,
             instrument,
             kind: Liquidation {
@@ -130,7 +130,7 @@ mod tests {
     mod de {
         use super::*;
         use rust_decimal_macros::dec;
-        use rustrade_integration::serde::de::datetime_utc_from_epoch_duration;
+        use rustrade_integration::serde::de::timestamp_from_epoch_duration;
         use std::time::Duration;
 
         #[test]
@@ -163,9 +163,8 @@ mod tests {
                         side: Side::Sell,
                         price: dec!(18917.15),
                         quantity: dec!(0.009),
-                        time: datetime_utc_from_epoch_duration(Duration::from_millis(
-                            1665523974217,
-                        )),
+                        time: timestamp_from_epoch_duration(Duration::from_millis(1665523974217,))
+                            .unwrap(),
                     },
                 }
             );

@@ -1,9 +1,9 @@
 //! One starting state for a simulated venue and the `Engine` trading on it.
 
 use crate::engine::state::position::PositionSeed;
-use chrono::{DateTime, Utc};
 use derive_more::Constructor;
 use fnv::FnvHashMap;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_execution::{
     AccountSnapshot, InstrumentAccountSnapshot, UnindexedAccountSnapshot,
@@ -490,7 +490,7 @@ impl SimStart {
                     },
                     // Re-stamped to the session start when the venue's account is seeded into the
                     // `Engine` (see `SimRunner::new`), so the instant written here is never read.
-                    time_exchange: DateTime::<Utc>::MIN_UTC,
+                    time_exchange: Timestamp::MIN,
                 })
                 .collect(),
             instruments: held,
@@ -592,8 +592,8 @@ mod tests {
 
     const EXCHANGE: ExchangeId = ExchangeId::BinanceSpot;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn venue_instruments()

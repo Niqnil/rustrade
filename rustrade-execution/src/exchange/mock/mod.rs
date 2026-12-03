@@ -1,6 +1,6 @@
 use crate::{
     AccountEventKind, UnindexedAccountEvent,
-    client::mock::MockExecutionConfig,
+    client::mock::{MockExecutionConfig, VenueLatency},
     error::StreamTerminationReason,
     exchange::mock::{
         request::{MockExchangeRequest, MockExchangeRequestKind},
@@ -8,9 +8,9 @@ use crate::{
     },
     market::MarketObservation,
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use fnv::FnvHashMap;
 use futures::stream::BoxStream;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_instrument::{
     asset::name::AssetNameExchange,
     exchange::ExchangeId,
@@ -38,7 +38,7 @@ pub use venue::{
 
 /// The clock a [`market-driven`](MockExchange::new_market_driven) [`MockExchange`] stamps
 /// everything with.
-pub type MockExchangeClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+pub type MockExchangeClock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// One input from the market feed of a [`market-driven`](MockExchange::new_market_driven)
 /// [`MockExchange`].
@@ -84,8 +84,10 @@ pub enum MarketFeedEvent {
 pub struct MockExchange {
     /// The venue's state machine. Ledger, pricing and ordering obligations live here.
     pub venue: SimulatedVenue,
-    /// Simulated round-trip delay. Transport policy, so it lives on the driver, not the venue.
-    pub latency_ms: u64,
+    /// Simulated delays to and from the venue. Transport policy, so it lives on the driver, not
+    /// the venue. Private so that every leg stays within
+    /// [`MAX_LATENCY_LEG`](Self::MAX_LATENCY_LEG), as the constructors check.
+    latency: VenueLatency,
     pub request_rx: mpsc::UnboundedReceiver<MockExchangeRequest>,
     pub event_tx: broadcast::Sender<UnindexedAccountEvent>,
     /// The market feed and clock of a market-driven driver, `None` for a request-priced one.
@@ -97,12 +99,21 @@ impl Debug for MockExchange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MockExchange")
             .field("venue", &self.venue)
-            .field("latency_ms", &self.latency_ms)
+            .field("latency", &self.latency)
             .field("request_rx", &self.request_rx)
             .field("event_tx", &self.event_tx)
             .field("market_driven", &self.market.is_some())
             .finish()
     }
+}
+
+/// Panics if a leg of `latency` is longer than [`MockExchange::MAX_LATENCY_LEG`].
+fn assert_latency_fits(latency: VenueLatency) {
+    assert!(
+        MockExchange::latency_fits(latency),
+        "MockExchange given a latency leg longer than {:?}: {latency:?}",
+        MockExchange::MAX_LATENCY_LEG
+    );
 }
 
 /// What a market-driven driver reads besides its requests.
@@ -112,22 +123,41 @@ struct MarketDrive {
 }
 
 impl MockExchange {
+    /// The longest latency leg a driver accepts: a day, far beyond any venue's latency and well
+    /// inside the longest a tokio timer can wait. A longer leg is a configuration error, which
+    /// [`latency_fits`](Self::latency_fits) lets a caller report before building a driver.
+    pub const MAX_LATENCY_LEG: Duration = Duration::from_secs(86_400);
+
+    /// Whether both legs of `latency` are within [`MAX_LATENCY_LEG`](Self::MAX_LATENCY_LEG). The
+    /// constructors panic when they are not.
+    pub fn latency_fits(latency: VenueLatency) -> bool {
+        latency.to_venue <= Self::MAX_LATENCY_LEG && latency.from_venue <= Self::MAX_LATENCY_LEG
+    }
+
+    /// The delays this driver applies to and from its venue, fixed when it was built.
+    pub fn latency(&self) -> VenueLatency {
+        self.latency
+    }
+
     /// A request-priced driver, building its venue from `config` with [`SimulatedVenue::new`].
     ///
-    /// Each request is booked when it is received, at its own `time_request` plus half of
-    /// `latency_ms`, and its output is emitted `latency_ms` of real time later.
+    /// Each request is booked when it is received, at its own `time_request` plus the `to_venue`
+    /// leg of [`config.latency`](MockExecutionConfig::latency), and its output is emitted the
+    /// whole round trip (`to_venue` plus `from_venue`) of real time later.
     ///
     /// # Panics
-    /// If [`SimulatedVenue::try_new`] would refuse the configuration.
+    /// If [`SimulatedVenue::try_new`] would refuse the configuration, or if a latency leg is
+    /// longer than [`MAX_LATENCY_LEG`](Self::MAX_LATENCY_LEG).
     pub fn new(
         config: MockExecutionConfig,
         request_rx: mpsc::UnboundedReceiver<MockExchangeRequest>,
         event_tx: broadcast::Sender<UnindexedAccountEvent>,
         instruments: FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
     ) -> Self {
+        assert_latency_fits(config.latency);
         Self {
             venue: SimulatedVenue::new(&config, instruments),
-            latency_ms: config.latency_ms,
+            latency: config.latency,
             request_rx,
             event_tx,
             market: None,
@@ -146,10 +176,10 @@ impl MockExchange {
     /// else arrives.
     ///
     /// # Latency, as in a backtest of the same venue
-    /// A request waits half of `latency_ms` of real time before it is booked, against the market
-    /// held at that moment, and its output is emitted half of `latency_ms` after that. A fill the
-    /// market causes on a resting order pays the second half alone. Integer division drops an odd
-    /// millisecond from each half.
+    /// A request waits the `to_venue` leg of `latency` in real time before it is booked, against
+    /// the market held at that moment, and its output is emitted `from_venue` after that. A fill
+    /// the market causes on a resting order pays `from_venue` alone. A request is booked when its
+    /// wait ends, whether or not the feed moves then.
     ///
     /// # Market input
     /// Each [`MarketFeedEvent::Observation`] is applied with [`SimulatedVenue::apply_market`] as it
@@ -175,10 +205,11 @@ impl MockExchange {
     ///
     /// # Panics
     /// If `venue` is not [`VenueRegime::MarketDriven`]: a request-priced venue does not price from
-    /// the feed, so feeding it would change nothing.
+    /// the feed, so feeding it would change nothing. Also if a latency leg is longer than
+    /// [`MAX_LATENCY_LEG`](Self::MAX_LATENCY_LEG).
     pub fn new_market_driven(
         venue: SimulatedVenue,
-        latency_ms: u64,
+        latency: VenueLatency,
         request_rx: mpsc::UnboundedReceiver<MockExchangeRequest>,
         event_tx: broadcast::Sender<UnindexedAccountEvent>,
         feed: BoxStream<'static, MarketFeedEvent>,
@@ -190,9 +221,10 @@ impl MockExchange {
             "MockExchange::new_market_driven given a request-priced venue: build it with \
              SimulatedVenue::new_market_driven"
         );
+        assert_latency_fits(latency);
         Self {
             venue,
-            latency_ms,
+            latency,
             request_rx,
             event_tx,
             market: Some(MarketDrive { feed, clock }),
@@ -216,11 +248,11 @@ impl MockExchange {
 
         match self.market.take() {
             None => {
-                let emit = Emit::new(emit_tx, self.venue.exchange, self.latency_ms);
+                let emit = Emit::new(emit_tx, self.venue.exchange, self.latency.total());
                 self.serve_request_priced(&emit).await;
             }
             Some(drive) => {
-                let emit = Emit::new(emit_tx, self.venue.exchange, self.latency_ms / 2);
+                let emit = Emit::new(emit_tx, self.venue.exchange, self.latency.from_venue);
                 self.serve_market_driven(drive, &emit).await;
             }
         }
@@ -259,7 +291,7 @@ impl MockExchange {
     async fn serve_market_driven(&mut self, drive: MarketDrive, emit: &Emit) {
         let MarketDrive { mut feed, clock } = drive;
         let mut clock = MonotonicClock::new(clock);
-        let to_venue = Duration::from_millis(self.latency_ms / 2);
+        let to_venue = self.latency.to_venue;
         let exchange = self.venue.exchange;
 
         // Requests waiting out their way to the venue. The latency is fixed, so they fall due in
@@ -285,7 +317,7 @@ impl MockExchange {
             let mut capped = false;
             let deadline_at = deadline.map(|deadline| {
                 // Rebuilt on every pass, so it needs no state of its own and cannot drift.
-                let wait = (deadline - clock.peek()).to_std().unwrap_or(Duration::ZERO);
+                let wait = Duration::try_from(deadline - clock.peek()).unwrap_or(Duration::ZERO);
                 capped = wait > MAX_DEADLINE_WAIT;
                 tokio::time::Instant::now() + wait.min(MAX_DEADLINE_WAIT)
             });
@@ -516,12 +548,11 @@ impl MockExchange {
     /// Returns whatever the advance retired — see [`SimulatedVenue::advance_time`]. The caller must
     /// deliver them; dropping them would leave the client holding an order the venue no longer has.
     #[must_use]
-    fn advance_venue_time(&mut self, time_request: DateTime<Utc>) -> Vec<UnindexedAccountEvent> {
-        let client_to_exchange_latency = self.latency_ms / 2;
-
-        let time_exchange = time_request
-            .checked_add_signed(TimeDelta::milliseconds(client_to_exchange_latency as i64))
-            .unwrap_or(time_request);
+    fn advance_venue_time(&mut self, time_request: Timestamp) -> Vec<UnindexedAccountEvent> {
+        #[allow(clippy::expect_used)] // An invariant: the constructors refuse a longer leg.
+        let to_venue = SignedDuration::try_from(self.latency.to_venue)
+            .expect("a leg within MAX_LATENCY_LEG converts to a SignedDuration");
+        let time_exchange = time_request.checked_add(to_venue).unwrap_or(time_request);
 
         self.venue.advance_time(time_exchange)
     }
@@ -585,7 +616,7 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 /// A driver's clock, held so that it never moves backwards.
 struct MonotonicClock {
     clock: MockExchangeClock,
-    latest: Option<DateTime<Utc>>,
+    latest: Option<Timestamp>,
 }
 
 impl MonotonicClock {
@@ -597,19 +628,19 @@ impl MonotonicClock {
     }
 
     /// The instant to stamp now: the clock's, unless it is before the latest already stamped.
-    fn now(&mut self) -> DateTime<Utc> {
+    fn now(&mut self) -> Timestamp {
         let now = (self.clock)();
         self.raise_to(now)
     }
 
     /// The instant [`now`](Self::now) would return, without recording it.
-    fn peek(&self) -> DateTime<Utc> {
+    fn peek(&self) -> Timestamp {
         let now = (self.clock)();
         self.latest.map_or(now, |latest| latest.max(now))
     }
 
     /// Moves the clock to at least `time`, returning the instant to stamp.
-    fn raise_to(&mut self, time: DateTime<Utc>) -> DateTime<Utc> {
+    fn raise_to(&mut self, time: Timestamp) -> Timestamp {
         let latest = self.latest.map_or(time, |latest| latest.max(time));
         self.latest = Some(latest);
         latest
@@ -629,12 +660,12 @@ impl Emit {
     fn new(
         tx: mpsc::UnboundedSender<PendingEmission>,
         exchange: ExchangeId,
-        delay_ms: u64,
+        delay: Duration,
     ) -> Self {
         Self {
             tx,
             exchange,
-            delay: Duration::from_millis(delay_ms),
+            delay,
         }
     }
 
@@ -671,7 +702,7 @@ impl Emit {
     /// A balance is an **absolute snapshot**, not a delta: successive fills report `9_999_500`,
     /// then `9_999_000`, then `9_998_500`. Applying them out of order therefore does not merely
     /// reorder history, it yields the wrong balance. Each fill previously got its own
-    /// [`tokio::spawn`]. Those tasks raced -- at `latency_ms: 0` they all become runnable at once
+    /// [`tokio::spawn`]. Those tasks raced -- at zero latency they all become runnable at once
     /// -- so snapshots reached the client in arbitrary order and the last to *arrive* won. One
     /// queue, drained by one task, makes emission order equal booking order by construction.
     fn queue(&self, events: Vec<UnindexedAccountEvent>, respond: Option<Respond>) {
@@ -749,8 +780,8 @@ pub(crate) mod fixtures {
         },
         position::PositionReport,
     };
-    use chrono::{DateTime, Utc};
     use fnv::FnvHashMap;
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rustrade_instrument::{
         Side, Underlying,
@@ -790,7 +821,7 @@ pub(crate) mod fixtures {
         AssetBalance {
             asset,
             balance: Balance::new(amount, amount),
-            time_exchange: Utc::now(),
+            time_exchange: Timestamp::now(),
         }
     }
 
@@ -814,7 +845,7 @@ pub(crate) mod fixtures {
                 balances,
                 instruments: vec![],
             },
-            0,
+            crate::client::mock::VenueLatency::ZERO,
         )
         .with_fee_model(fee_model)
         .with_fill_model(fill_model)
@@ -844,7 +875,7 @@ pub(crate) mod fixtures {
                     isolated: None,
                 }],
             },
-            0,
+            crate::client::mock::VenueLatency::ZERO,
         )
     }
 
@@ -852,8 +883,8 @@ pub(crate) mod fixtures {
     pub(super) fn seeded_gtd(
         cid: &str,
         price: &str,
-        opened: DateTime<Utc>,
-        expiry: DateTime<Utc>,
+        opened: Timestamp,
+        expiry: Timestamp,
     ) -> UnindexedOrder {
         Order {
             key: OrderKey {
@@ -1102,7 +1133,7 @@ mod tests {
 
             request_tx
                 .send(MockExchangeRequest::open_order(
-                    Utc::now(),
+                    Timestamp::now(),
                     response_tx,
                     request,
                 ))
@@ -1159,7 +1190,7 @@ mod tests {
         let (response_tx, response_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 buy_request("0.01", market_prices("50000")),
             ))
@@ -1193,8 +1224,8 @@ mod tests {
     /// expiry lands *after* the fill booked before it.
     #[tokio::test(start_paused = true)]
     async fn a_swept_expiry_is_emitted_behind_the_fill_booked_before_it() {
-        let opened = Utc::now();
-        let expiry = opened + chrono::TimeDelta::seconds(30);
+        let opened = Timestamp::now();
+        let expiry = opened + SignedDuration::from_secs(30);
 
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (event_tx, mut events) = broadcast::channel(64);
@@ -1202,7 +1233,7 @@ mod tests {
         let mut config =
             spot_config_holding("100", "10000000", seeded_gtd("gtd", "1", opened, expiry));
         // Non-zero, so the emitter is genuinely asleep when the next request sweeps.
-        config.latency_ms = 50;
+        config.latency = VenueLatency::round_trip(Duration::from_millis(50));
 
         let exchange = MockExchange::new(config, request_rx, event_tx, spot_instruments());
         let driver = tokio::spawn(exchange.run());
@@ -1222,7 +1253,7 @@ mod tests {
         let (snapshot_tx, snapshot_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::fetch_account_snapshot(
-                expiry + chrono::TimeDelta::seconds(1),
+                expiry + SignedDuration::from_secs(1),
                 Vec::new(),
                 Vec::new(),
                 snapshot_tx,
@@ -1268,7 +1299,7 @@ mod tests {
         let open = buy_request("1", market_prices("50000"));
         request_tx
             .send(MockExchangeRequest::cancel_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 OrderEvent {
                     key: open.key,
@@ -1304,7 +1335,7 @@ mod tests {
         let (response_tx, response_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::fetch_account_snapshot(
-                Utc::now(),
+                Timestamp::now(),
                 vec![quote()],
                 vec![instrument_name()],
                 response_tx,
@@ -1349,7 +1380,7 @@ mod tests {
         let (open_tx, open_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 open_tx,
                 buy_request("0.01", market_prices("50000")),
             ))
@@ -1360,7 +1391,7 @@ mod tests {
             let (orders_tx, orders_rx) = oneshot::channel();
             request_tx
                 .send(MockExchangeRequest::fetch_orders_open(
-                    Utc::now(),
+                    Timestamp::now(),
                     instruments,
                     orders_tx,
                 ))
@@ -1371,10 +1402,10 @@ mod tests {
             let (trades_tx, trades_rx) = oneshot::channel();
             request_tx
                 .send(MockExchangeRequest::fetch_trades(
-                    Utc::now(),
+                    Timestamp::now(),
                     trades_tx,
-                    Utc::now() - TimeDelta::hours(1),
-                    Utc::now() + TimeDelta::hours(1),
+                    Timestamp::now() - SignedDuration::from_hours(1),
+                    Timestamp::now() + SignedDuration::from_hours(1),
                     instruments,
                 ))
                 .unwrap();
@@ -1429,7 +1460,7 @@ mod tests {
         let (response_tx, response_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 open.clone(),
             ))
@@ -1442,7 +1473,7 @@ mod tests {
 
         let client = MockExecution {
             mocked_exchange: EXCHANGE,
-            clock: Utc::now,
+            clock: Timestamp::now,
             request_tx: request_tx.clone(),
             event_rx,
             amend_support: AmendSupport::NONE,
@@ -1482,7 +1513,7 @@ mod tests {
 
         let client = MockExecution {
             mocked_exchange: EXCHANGE,
-            clock: Utc::now,
+            clock: Timestamp::now,
             request_tx,
             event_rx,
             amend_support: AmendSupport::NONE,
@@ -1575,7 +1606,7 @@ mod tests {
                 kind: OptionKind::Call,
                 exercise: OptionExercise::American,
                 settlement: OptionSettlement::Physical,
-                expiry: DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap(),
+                expiry: Timestamp::new(4_102_444_800, 0).unwrap(),
                 strike: d("50000"),
             }),
             spec: None,
@@ -1598,7 +1629,7 @@ mod tests {
         let driver = tokio::spawn(exchange.run());
         let client = MockExecution {
             mocked_exchange: EXCHANGE,
-            clock: Utc::now,
+            clock: Timestamp::now,
             request_tx,
             event_rx,
             amend_support: AmendSupport::NONE,
@@ -1610,7 +1641,7 @@ mod tests {
         client
             .request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 request(held.clone(), Side::Buy, "1", market_prices("100")),
             ))
@@ -1656,14 +1687,14 @@ mod tests {
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (event_tx, mut events) = broadcast::channel(64);
         let mut config = spot_config("0", "10000000", FeeModelConfig::default());
-        config.latency_ms = 50;
+        config.latency = VenueLatency::round_trip(Duration::from_millis(50));
         let exchange = MockExchange::new(config, request_rx, event_tx, spot_instruments());
         let driver = tokio::spawn(exchange.run());
 
         let (open_tx, open_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 open_tx,
                 buy_request("0.01", market_prices("50000")),
             ))
@@ -1671,7 +1702,7 @@ mod tests {
         let (balances_tx, balances_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::fetch_balances(
-                Utc::now(),
+                Timestamp::now(),
                 vec![quote()],
                 balances_tx,
             ))
@@ -1700,11 +1731,11 @@ mod tests {
         let (event_tx, _events) = broadcast::channel(16);
         let _ = MockExchange::new_market_driven(
             SimulatedVenue::new(&config, spot_instruments()),
-            0,
+            VenueLatency::ZERO,
             request_rx,
             event_tx,
             futures::StreamExt::boxed(futures::stream::empty()),
-            Arc::new(Utc::now),
+            Arc::new(Timestamp::now),
         );
     }
 
@@ -1726,16 +1757,16 @@ mod tests {
         events: broadcast::Receiver<UnindexedAccountEvent>,
         driver: tokio::task::JoinHandle<()>,
         /// The instant the clock read when the driver started.
-        start: DateTime<Utc>,
+        start: Timestamp,
     }
 
     impl Paper {
         /// Runs `config` market-driven, on a clock that reads `start` now and moves with tokio's.
         fn start(config: MockExecutionConfig) -> Self {
-            let start = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+            let start = Timestamp::new(1_700_000_000, 0).unwrap();
             let anchor = tokio::time::Instant::now();
             let clock: MockExchangeClock = Arc::new(move || {
-                start + TimeDelta::from_std(anchor.elapsed()).expect("a test runs for less")
+                start + SignedDuration::try_from(anchor.elapsed()).expect("a test runs for less")
             });
             Self::start_on(config, clock, start)
         }
@@ -1743,14 +1774,14 @@ mod tests {
         fn start_on(
             config: MockExecutionConfig,
             clock: MockExchangeClock,
-            start: DateTime<Utc>,
+            start: Timestamp,
         ) -> Self {
             let (request_tx, request_rx) = mpsc::unbounded_channel();
             let (event_tx, events) = broadcast::channel(256);
             let (market_tx, market_rx) = mpsc::unbounded_channel();
             let exchange = MockExchange::new_market_driven(
                 SimulatedVenue::new_market_driven(&config, spot_instruments()),
-                config.latency_ms,
+                config.latency,
                 request_rx,
                 event_tx,
                 futures::StreamExt::boxed(tokio_stream::wrappers::UnboundedReceiverStream::new(
@@ -1787,7 +1818,7 @@ mod tests {
             let (response_tx, response_rx) = oneshot::channel();
             self.request_tx
                 .send(MockExchangeRequest::open_order(
-                    Utc::now(),
+                    Timestamp::now(),
                     response_tx,
                     request,
                 ))
@@ -1878,12 +1909,12 @@ mod tests {
     }
 
     /// A limit order rests on a market-driven driver, and fills when a later observation crosses
-    /// it, with nothing requesting the fill. Its response takes the whole of `latency_ms`, not one
-    /// and a half times it.
+    /// it, with nothing requesting the fill. Its response takes the whole round trip, and the fill
+    /// the market causes pays the way back alone.
     #[tokio::test(start_paused = true)]
     async fn a_paper_limit_rests_then_fills_when_the_market_crosses_it() {
         let mut config = spot_config("0", "100000", FeeModelConfig::default());
-        config.latency_ms = 100;
+        config.latency = VenueLatency::new(Duration::from_millis(70), Duration::from_millis(30));
         let mut paper = Paper::start(config);
         paper.observe(priced("50000"));
 
@@ -1898,11 +1929,17 @@ mod tests {
         assert_eq!(
             sent.elapsed(),
             std::time::Duration::from_millis(100),
-            "half the latency to the venue, half back"
+            "the way to the venue and back"
         );
 
+        let crossed = tokio::time::Instant::now();
         paper.observe(priced("48000"));
         let trade = paper.until_trade().await;
+        assert_eq!(
+            crossed.elapsed(),
+            std::time::Duration::from_millis(30),
+            "a fill nothing requested pays only the way back"
+        );
         assert_eq!(trade.quantity, d("1"));
         assert!(
             trade.price <= d("49000"),
@@ -1911,12 +1948,12 @@ mod tests {
         paper.stop().await;
     }
 
-    /// A request is booked once its outbound half of the latency has passed, against the market
+    /// A request is booked once its way to the venue has passed, against the market
     /// held then, as a backtest of the same venue books it.
     #[tokio::test(start_paused = true)]
     async fn a_paper_request_is_booked_against_the_market_when_it_arrives() {
         let mut config = spot_config("0", "10000000", FeeModelConfig::default());
-        config.latency_ms = 100;
+        config.latency = VenueLatency::new(Duration::from_millis(70), Duration::from_millis(30));
         let mut paper = Paper::start(config);
         paper.observe(priced("50000"));
 
@@ -1924,13 +1961,13 @@ mod tests {
         paper
             .request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 // The snapshot a request carries prices nothing on a market-driven venue.
                 buy_request("0.01", market_prices("1")),
             ))
             .unwrap();
-        // Still on its way: the market moves before the order reaches the venue at 50 ms.
+        // Still on its way: the market moves before the order reaches the venue at 70 ms.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         paper.observe(priced("51000"));
 
@@ -1942,7 +1979,7 @@ mod tests {
         );
         assert_eq!(
             trade.time_exchange,
-            paper.start + TimeDelta::milliseconds(50),
+            paper.start + SignedDuration::from_millis(70),
             "stamped when it reached the venue"
         );
         response_rx.await.expect("the open is answered");
@@ -1956,7 +1993,7 @@ mod tests {
         let config = spot_config("0", "100000", FeeModelConfig::default());
         let mut paper = Paper::start(config);
         paper.observe(priced("50000"));
-        let expiry = paper.start + TimeDelta::seconds(10);
+        let expiry = paper.start + SignedDuration::from_secs(10);
         let started = tokio::time::Instant::now();
 
         let response = paper
@@ -2044,7 +2081,7 @@ mod tests {
     /// A clock that steps back does not move the venue back: the stamp holds at the latest one.
     #[tokio::test(start_paused = true)]
     async fn a_paper_clock_that_steps_back_does_not_move_the_venue_back() {
-        let later = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let later = Timestamp::new(1_700_000_000, 0).unwrap();
         let reading = Arc::new(std::sync::Mutex::new(later));
         let clock: MockExchangeClock = {
             let reading = Arc::clone(&reading);
@@ -2055,25 +2092,26 @@ mod tests {
         paper.observe(priced("50000"));
         // Settles the observation before the clock steps back.
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        *reading.lock().unwrap() = later - TimeDelta::seconds(100);
+        *reading.lock().unwrap() = later - SignedDuration::from_secs(100);
 
         paper.open(buy_request("0.01", None)).await;
         assert_eq!(paper.until_trade().await.time_exchange, later);
         paper.stop().await;
     }
 
-    /// A request-priced driver books a request half its latency after the request was made, and a
-    /// trades fetch bounded by that very instant includes the trade.
-    #[tokio::test]
-    async fn a_request_priced_request_is_booked_half_the_latency_after_it_was_made() {
+    /// A request-priced driver books a request its way to the venue after the request was made,
+    /// answers it the whole round trip of real time later, and a trades fetch bounded by the
+    /// booking instant includes the trade.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_priced_request_is_booked_its_way_to_the_venue_after_it_was_made() {
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (event_tx, _events) = broadcast::channel(16);
         let mut config = spot_config("0", "10000000", FeeModelConfig::default());
-        config.latency_ms = 100;
+        config.latency = VenueLatency::new(Duration::from_millis(70), Duration::from_millis(30));
         let exchange = MockExchange::new(config, request_rx, event_tx, spot_instruments());
         let driver = tokio::spawn(exchange.run());
 
-        let made = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let made = Timestamp::new(1_700_000_000, 0).unwrap();
         let (open_tx, open_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::open_order(
@@ -2082,9 +2120,15 @@ mod tests {
                 buy_request("0.01", market_prices("50000")),
             ))
             .unwrap();
+        let sent = tokio::time::Instant::now();
         open_rx.await.expect("the open is answered");
+        assert_eq!(
+            sent.elapsed(),
+            Duration::from_millis(100),
+            "answered the whole round trip later"
+        );
 
-        let booked = made + TimeDelta::milliseconds(50);
+        let booked = made + SignedDuration::from_millis(70);
         let (trades_tx, trades_rx) = oneshot::channel();
         request_tx
             .send(MockExchangeRequest::fetch_trades(
@@ -2102,7 +2146,7 @@ mod tests {
                 .map(|trade| trade.time_exchange)
                 .collect::<Vec<_>>(),
             vec![booked],
-            "booked at half the latency, and a bound at that instant includes it"
+            "booked at the way to the venue, and a bound at that instant includes it"
         );
         drop(request_tx);
         driver.await.unwrap();
@@ -2112,7 +2156,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_paper_request_in_flight_is_answered_after_the_request_channel_closes() {
         let mut config = spot_config("0", "10000000", FeeModelConfig::default());
-        config.latency_ms = 100;
+        config.latency = VenueLatency::round_trip(Duration::from_millis(100));
         let paper = Paper::start(config);
         paper.observe(priced("50000"));
 
@@ -2120,7 +2164,7 @@ mod tests {
         paper
             .request_tx
             .send(MockExchangeRequest::open_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 buy_request("0.01", None),
             ))
@@ -2130,6 +2174,37 @@ mod tests {
         let response = response_rx.await.expect("the open is still answered");
         assert!(matches!(response.state, OrderState::Inactive(_)));
         paper.driver.await.unwrap();
+    }
+
+    /// Both legs may reach the driver's limit, and neither may pass it.
+    #[test]
+    fn latency_fits_up_to_the_limit_on_each_leg() {
+        let limit = MockExchange::MAX_LATENCY_LEG;
+        let over = limit + Duration::from_nanos(1);
+        assert!(MockExchange::latency_fits(VenueLatency::new(limit, limit)));
+        assert!(!MockExchange::latency_fits(VenueLatency::new(
+            over,
+            Duration::ZERO
+        )));
+        assert!(!MockExchange::latency_fits(VenueLatency::new(
+            Duration::ZERO,
+            over
+        )));
+    }
+
+    /// A driver given a leg past the limit refuses to be built, rather than letting a tokio timer
+    /// cut the wait short or overflow.
+    #[tokio::test]
+    #[should_panic(expected = "latency leg longer than")]
+    async fn a_driver_refuses_a_latency_leg_past_the_limit() {
+        let (_request_tx, request_rx) = mpsc::unbounded_channel();
+        let (event_tx, _events) = broadcast::channel(16);
+        let mut config = spot_config("0", "10000000", FeeModelConfig::default());
+        config.latency = VenueLatency::new(
+            MockExchange::MAX_LATENCY_LEG + Duration::from_nanos(1),
+            Duration::ZERO,
+        );
+        let _ = MockExchange::new(config, request_rx, event_tx, spot_instruments());
     }
 
     /// The driver's `Debug` names it, whichever mode it runs in.
@@ -2148,7 +2223,7 @@ mod tests {
     async fn a_paper_venue_refuses_a_market_order_before_the_first_observation_and_cancels_a_rest()
     {
         let mut config = spot_config("0", "10000000", FeeModelConfig::default());
-        config.latency_ms = 100;
+        config.latency = VenueLatency::round_trip(Duration::from_millis(100));
         let paper = Paper::start(config);
 
         let refused = paper.open(buy_request("0.01", None)).await;
@@ -2166,7 +2241,7 @@ mod tests {
         paper
             .request_tx
             .send(MockExchangeRequest::cancel_order(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 OrderEvent {
                     key,
@@ -2180,8 +2255,8 @@ mod tests {
     }
 
     /// A client of a market-driven driver declares the amends its venue's config allows, and an
-    /// amend it sends is booked a half latency later and answered a whole one later, after the
-    /// balance it restated.
+    /// amend it sends is booked its way to the venue later and answered a round trip later, after
+    /// the balance it restated.
     #[tokio::test(start_paused = true)]
     async fn a_paper_venue_amends_a_resting_order_its_client_sends() {
         use crate::{
@@ -2194,7 +2269,7 @@ mod tests {
         };
 
         let mut config = spot_config("0", "100000", FeeModelConfig::default());
-        config.latency_ms = 100;
+        config.latency = VenueLatency::round_trip(Duration::from_millis(100));
         let support = config.amend.support();
         let mut paper = Paper::start(config);
         paper.observe(priced("50000"));
@@ -2208,7 +2283,7 @@ mod tests {
 
         let client = MockExecution {
             mocked_exchange: EXCHANGE,
-            clock: Utc::now,
+            clock: Timestamp::now,
             request_tx: paper.request_tx.clone(),
             event_rx: paper.events.resubscribe(),
             amend_support: support,
@@ -2274,7 +2349,7 @@ mod tests {
         paper
             .request_tx
             .send(MockExchangeRequest::modify_externally(
-                Utc::now(),
+                Timestamp::now(),
                 response_tx,
                 rest.key.cid.clone(),
                 AmendPatch::default().with_price(d("48000")),
@@ -2325,7 +2400,7 @@ mod tests {
             request_corporate_action(
                 request_tx,
                 EXCHANGE,
-                Utc::now(),
+                Timestamp::now(),
                 "split-1".into(),
                 instrument_name(),
                 split,
@@ -2375,7 +2450,7 @@ mod tests {
         drop(request_rx);
         let client = MockExecution {
             mocked_exchange: EXCHANGE,
-            clock: Utc::now,
+            clock: Timestamp::now,
             request_tx,
             event_rx,
             amend_support: crate::client::mock::AmendConfig::FULL.support(),
@@ -2422,7 +2497,7 @@ mod tests {
         let config = spot_config("0", "100000", FeeModelConfig::default());
         let mut paper = Paper::start(config);
         paper.observe(priced("50000"));
-        let expiry = paper.start + TimeDelta::days(3 * 365);
+        let expiry = paper.start + SignedDuration::from_hours(24 * 3 * 365);
         let started = tokio::time::Instant::now();
 
         paper

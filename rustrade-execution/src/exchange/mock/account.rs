@@ -15,9 +15,9 @@ use crate::{
     },
     trade::Trade,
 };
-use chrono::{DateTime, Utc};
 use fnv::FnvHashMap;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange, exchange::ExchangeId, instrument::name::InstrumentNameExchange,
@@ -155,7 +155,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         interest: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let balance = self.balance_expect(asset);
         balance
@@ -255,7 +255,7 @@ impl AccountState {
     /// The first error `deadline_for` returns.
     pub fn resolve_deadlines<E>(
         &mut self,
-        deadline_for: impl FnMut(&OpenOrder) -> Result<Option<DateTime<Utc>>, E>,
+        deadline_for: impl FnMut(&OpenOrder) -> Result<Option<Timestamp>, E>,
     ) -> Result<(), E> {
         self.orders_open.resolve_deadlines(deadline_for)
     }
@@ -379,7 +379,7 @@ impl AccountState {
     /// same instant, there would be no tie-break left at all. It would also make every open order
     /// look newer than the engine's copy on each advance, which is exactly what the `rustrade`
     /// engine's `OrderManager` recency guard reads to decide whether an update is stale.
-    pub fn update_time_exchange(&mut self, time_exchange: DateTime<Utc>) {
+    pub fn update_time_exchange(&mut self, time_exchange: Timestamp) {
         for balance in self.balances.values_mut() {
             balance.time_exchange = time_exchange;
         }
@@ -411,7 +411,7 @@ impl AccountState {
 
     pub fn trades(
         &self,
-        time_since: DateTime<Utc>,
+        time_since: Timestamp,
     ) -> impl Iterator<Item = &Trade<AssetNameExchange, InstrumentNameExchange>> + '_ {
         self.trades
             .iter()
@@ -475,7 +475,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Result<AssetBalance<AssetNameExchange>, BalanceInsufficient> {
         let balance = self.balance_expect(asset);
 
@@ -510,7 +510,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let balance = self.balance_expect(asset);
 
@@ -542,7 +542,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let balance = self.balance_expect(asset);
 
@@ -574,7 +574,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let balance = self.balance_expect(asset);
 
@@ -598,7 +598,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let balance = self.balance_expect(asset);
 
@@ -629,7 +629,7 @@ impl AccountState {
         &mut self,
         delivery: &Delivery,
         effect: MarginEffect,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let repays = self.margin && effect == MarginEffect::Repay;
         let balance = self.balance_or_open(&delivery.asset, time_exchange);
@@ -659,7 +659,7 @@ impl AccountState {
         &mut self,
         reservation: &Reservation,
         auto_repay_at_cancel: bool,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let released = self.release(&reservation.asset, reservation.amount, time_exchange);
         match auto_repay_at_cancel && !reservation.loan().is_zero() {
@@ -677,7 +677,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         let balance = self.balance_expect(asset);
         let available = amount.min(balance.balance.free);
@@ -704,7 +704,7 @@ impl AccountState {
         &mut self,
         asset: &AssetNameExchange,
         amount: Decimal,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetBalance<AssetNameExchange> {
         debug_assert!(self.margin, "AccountState::lend on a cash account");
         self.borrow(asset, amount, time_exchange);
@@ -715,7 +715,7 @@ impl AccountState {
 
     /// Lends `amount` of `asset`: `total` and `free` rise by it, and so does the loan. An asset the
     /// account has never held is opened at zero first, as a delivery opens one.
-    fn borrow(&mut self, asset: &AssetNameExchange, amount: Decimal, time_exchange: DateTime<Utc>) {
+    fn borrow(&mut self, asset: &AssetNameExchange, amount: Decimal, time_exchange: Timestamp) {
         let balance = &mut self.balance_or_open(asset, time_exchange).balance;
         balance.total += amount;
         balance.free += amount;
@@ -731,7 +731,7 @@ impl AccountState {
     fn balance_or_open(
         &mut self,
         asset: &AssetNameExchange,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> &mut AssetBalance<AssetNameExchange> {
         let margin = self.margin.then(MarginDetails::default);
         // `SmolStr` clones without allocating for an asset name, so the entry API costs nothing
@@ -820,7 +820,7 @@ impl AccountState {
         credit: Option<&Credit>,
         effect: MarginEffect,
         lending: Lending,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> Result<Committed, BalanceInsufficient> {
         let (funding, delivery) = match credit {
             Some(Credit::PaidBack(amount)) => {
@@ -1311,6 +1311,7 @@ mod tests {
             state::{Cancelled, Filled},
         },
     };
+    use jiff::SignedDuration;
     use rust_decimal_macros::dec;
 
     fn usd() -> AssetNameExchange {
@@ -1351,7 +1352,7 @@ mod tests {
             Some(&credit),
             MarginEffect::NoSideEffect,
             Lending::default(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("100 free plus a 200 credit covers 290");
         };
@@ -1381,7 +1382,7 @@ mod tests {
             Some(&credit),
             MarginEffect::NoSideEffect,
             Lending::default(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("100 free plus a 200 credit does not cover 310");
         };
@@ -1431,7 +1432,7 @@ mod tests {
             Some(&credit),
             MarginEffect::NoSideEffect,
             Lending::default(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("100 free covers 100");
         };
@@ -1467,7 +1468,7 @@ mod tests {
             Some(&credit),
             MarginEffect::NoSideEffect,
             Lending::default(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("100 free does not cover 101, whatever another asset is credited");
         };
@@ -1519,7 +1520,7 @@ mod tests {
             Some(&short),
             MarginEffect::NoSideEffect,
             Lending::default(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("3 usd free does not cover a 4 usd excess fee");
         };
@@ -1549,7 +1550,7 @@ mod tests {
             Some(&covered),
             MarginEffect::NoSideEffect,
             Lending::default(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("3 usd free covers a 2 usd excess fee");
         };
@@ -1563,31 +1564,27 @@ mod tests {
     #[test]
     fn a_charge_moves_total_and_free_together_and_may_take_free_negative() {
         let mut account = account_with_usd(dec!(100));
-        account
-            .reserve(&usd(), dec!(60), DateTime::<Utc>::MIN_UTC)
-            .unwrap();
+        account.reserve(&usd(), dec!(60), Timestamp::MIN).unwrap();
 
-        let charged = account.charge(&usd(), dec!(-50), DateTime::<Utc>::MIN_UTC);
+        let charged = account.charge(&usd(), dec!(-50), Timestamp::MIN);
         assert_eq!(charged.balance, Balance::new(dec!(50), dec!(-10)));
         assert_eq!(usd_balance(&account), Balance::new(dec!(50), dec!(-10)));
 
-        let credited = account.charge(&usd(), dec!(15), DateTime::<Utc>::MIN_UTC);
+        let credited = account.charge(&usd(), dec!(15), Timestamp::MIN);
         assert_eq!(credited.balance, Balance::new(dec!(65), dec!(5)));
     }
 
     #[test]
     fn restoring_a_hold_undoes_its_release_even_with_free_below_zero() {
         let mut account = account_with_usd(dec!(100));
-        account
-            .reserve(&usd(), dec!(60), DateTime::<Utc>::MIN_UTC)
-            .unwrap();
-        let _ = account.charge(&usd(), dec!(-50), DateTime::<Utc>::MIN_UTC);
+        account.reserve(&usd(), dec!(60), Timestamp::MIN).unwrap();
+        let _ = account.charge(&usd(), dec!(-50), Timestamp::MIN);
         assert_eq!(usd_balance(&account), Balance::new(dec!(50), dec!(-10)));
 
-        let released = account.release(&usd(), dec!(60), DateTime::<Utc>::MIN_UTC);
+        let released = account.release(&usd(), dec!(60), Timestamp::MIN);
         assert_eq!(released.balance, Balance::new(dec!(50), dec!(50)));
 
-        let later = DateTime::<Utc>::MIN_UTC + chrono::TimeDelta::seconds(1);
+        let later = Timestamp::MIN + SignedDuration::from_secs(1);
         let restored = account.restore_hold(&usd(), dec!(60), later);
         assert_eq!(
             restored.balance,
@@ -1610,8 +1607,8 @@ mod tests {
     }
 
     fn open(cid: &str) -> UnindexedOrder {
-        let at = DateTime::<Utc>::MIN_UTC;
-        seeded_gtd(cid, "100", at, at + chrono::TimeDelta::days(1))
+        let at = Timestamp::MIN;
+        seeded_gtd(cid, "100", at, at + SignedDuration::from_hours(24))
     }
 
     fn ended(
@@ -1622,7 +1619,7 @@ mod tests {
     }
 
     fn cancelled(cid: &str) -> UnindexedOrder {
-        let at = DateTime::<Utc>::MIN_UTC;
+        let at = Timestamp::MIN;
         ended(
             cid,
             OrderState::inactive(Cancelled::new(OrderId::new(cid), at, None)),
@@ -1650,7 +1647,7 @@ mod tests {
     /// An order the snapshot does not seed holds no id, so it cannot clash with one it does.
     #[test]
     fn an_order_a_snapshot_does_not_seed_does_not_clash() {
-        let at = DateTime::<Utc>::MIN_UTC;
+        let at = Timestamp::MIN;
         let filled = ended(
             "x",
             OrderState::fully_filled(Filled::new(OrderId::new("x"), at, dec!(1), None)),
@@ -1668,7 +1665,7 @@ mod tests {
         let owing = AssetBalance::new(
             usd(),
             Balance::new_margin(dec!(100), dec!(100), dec!(30), dec!(1)),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         );
         let mut account = AccountState::new(
             FnvHashMap::from_iter([(usd(), owing)]),
@@ -1701,7 +1698,7 @@ mod tests {
     #[test]
     fn the_cap_counts_the_principal_and_interest_already_owed() {
         let mut account = account_owing_usd();
-        let at = DateTime::<Utc>::MIN_UTC;
+        let at = Timestamp::MIN;
 
         let Err(insufficient) = account.commit(
             &usd_debit(dec!(110)),
@@ -1752,7 +1749,7 @@ mod tests {
                 min_borrow: Decimal::ZERO,
                 max_borrow: Some(dec!(20)),
             },
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("nothing may be lent");
         };
@@ -1769,7 +1766,7 @@ mod tests {
             None,
             MarginEffect::NoSideEffect,
             capped_at_40(),
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         ) else {
             panic!("an order that does not borrow pays with the 100 free alone");
         };
@@ -1780,7 +1777,7 @@ mod tests {
     #[test]
     fn the_loan_count_changes_only_when_a_principal_is_repaid_to_zero() {
         let mut account = account_owing_usd();
-        let at = DateTime::<Utc>::MIN_UTC;
+        let at = Timestamp::MIN;
 
         account.deliver(
             &Delivery {
@@ -1828,7 +1825,7 @@ mod tests {
                 ..held(dec!(5), dec!(5), Decimal::ZERO)
             },
         ];
-        let at = Utc::now();
+        let at = Timestamp::now();
         let account = || {
             AccountState::new(
                 FnvHashMap::from_iter([(

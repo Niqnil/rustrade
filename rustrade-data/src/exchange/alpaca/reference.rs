@@ -19,8 +19,8 @@
 use super::pagination::PaginationGuard;
 use super::rest::{AlpacaRestClient, AlpacaRestError};
 use async_stream::try_stream;
-use chrono::NaiveDate;
 use futures::Stream;
+use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -50,21 +50,21 @@ const SPLIT_TYPES: &str = "forward_split,reverse_split";
 ///
 /// ```
 /// use rustrade_data::exchange::alpaca::CorporateActionsQuery;
-/// use chrono::NaiveDate;
+/// use jiff::civil::Date;
 ///
 /// let query = CorporateActionsQuery::new()
 ///     .symbols(["NVDA", "AAPL"])
-///     .start(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-///     .end(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+///     .start(jiff::civil::date(2024, 1, 1))
+///     .end(jiff::civil::date(2024, 12, 31));
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct CorporateActionsQuery {
     /// Underlying symbols to filter by; empty means no symbol restriction (all symbols in range).
     pub symbols: Vec<SmolStr>,
     /// Inclusive lower bound on the action's effective date.
-    pub start: Option<NaiveDate>,
+    pub start: Option<Date>,
     /// Inclusive upper bound on the action's effective date.
-    pub end: Option<NaiveDate>,
+    pub end: Option<Date>,
     /// Results per page (clamped to 1000, the API maximum).
     pub limit: Option<u16>,
 }
@@ -89,14 +89,14 @@ impl CorporateActionsQuery {
 
     /// Filter to actions effective on or after `date`.
     #[must_use]
-    pub fn start(mut self, date: NaiveDate) -> Self {
+    pub fn start(mut self, date: Date) -> Self {
         self.start = Some(date);
         self
     }
 
     /// Filter to actions effective on or before `date`.
     #[must_use]
-    pub fn end(mut self, date: NaiveDate) -> Self {
+    pub fn end(mut self, date: Date) -> Self {
         self.end = Some(date);
         self
     }
@@ -116,10 +116,10 @@ impl CorporateActionsQuery {
             params.push(("symbols", self.symbols.join(",")));
         }
         if let Some(start) = self.start {
-            params.push(("start", start.format("%Y-%m-%d").to_string()));
+            params.push(("start", start.strftime("%Y-%m-%d").to_string()));
         }
         if let Some(end) = self.end {
-            params.push(("end", end.format("%Y-%m-%d").to_string()));
+            params.push(("end", end.strftime("%Y-%m-%d").to_string()));
         }
         let limit = self.limit.unwrap_or(MAX_LIMIT).min(MAX_LIMIT);
         params.push(("limit", limit.to_string()));
@@ -143,7 +143,7 @@ pub struct AlpacaStockSplit {
     /// Underlying symbol (e.g. `"NVDA"`).
     pub symbol: String,
     /// Ex-date — the market execution date on which the split takes effect. See the module docs.
-    pub ex_date: NaiveDate,
+    pub ex_date: Date,
     /// Shares *after* the split (the ratio numerator; `split_to`).
     pub new_rate: Decimal,
     /// Shares *before* the split (the ratio denominator; `split_from`).
@@ -192,7 +192,7 @@ struct RawSplit {
     new_rate: Decimal,
     #[serde(with = "rust_decimal::serde::float")]
     old_rate: Decimal,
-    ex_date: NaiveDate,
+    ex_date: Date,
 }
 
 impl RawSplit {
@@ -290,8 +290,8 @@ mod tests {
     fn query_joins_symbols_and_dates() {
         let params = CorporateActionsQuery::new()
             .symbols(["NVDA", "AAPL"])
-            .start(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-            .end(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap())
+            .start(jiff::civil::date(2024, 1, 1))
+            .end(jiff::civil::date(2024, 12, 31))
             .to_query_params();
 
         assert!(
@@ -350,7 +350,7 @@ mod tests {
             splits[0],
             AlpacaStockSplit {
                 symbol: "NVDA".to_string(),
-                ex_date: NaiveDate::from_ymd_opt(2024, 6, 10).unwrap(),
+                ex_date: jiff::civil::date(2024, 6, 10),
                 new_rate: Decimal::from(10),
                 old_rate: Decimal::from(1),
             }
@@ -378,10 +378,7 @@ mod tests {
         assert_eq!(splits[0].symbol, "ATRA");
         assert_eq!(splits[0].new_rate, Decimal::from(1));
         assert_eq!(splits[0].old_rate, Decimal::from(25));
-        assert_eq!(
-            splits[0].ex_date,
-            NaiveDate::from_ymd_opt(2024, 6, 20).unwrap()
-        );
+        assert_eq!(splits[0].ex_date, jiff::civil::date(2024, 6, 20));
     }
 
     #[test]
@@ -434,7 +431,7 @@ mod tests {
         assert_eq!(splits.len(), 1);
         assert_eq!(
             splits[0].ex_date,
-            NaiveDate::from_ymd_opt(2024, 6, 12).unwrap(),
+            jiff::civil::date(2024, 6, 12),
             "ex_date must be the JSON ex_date, never payable_date (2024-06-11)"
         );
     }

@@ -628,7 +628,7 @@ mod tests {
         risk::DefaultRiskManager,
         strategy::DefaultStrategy,
     };
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rustrade_execution::{
         AccountSnapshot,
@@ -657,7 +657,7 @@ mod tests {
                 balances: vec![],
                 instruments: vec![],
             },
-            0,
+            rustrade_execution::client::mock::VenueLatency::ZERO,
         )
     }
 
@@ -692,7 +692,7 @@ mod tests {
         SystemArgs::new(
             instruments,
             vec![mock_config(EXECUTION)],
-            HistoricalClock::new(DateTime::<Utc>::MIN_UTC),
+            HistoricalClock::new(Timestamp::MIN),
             DefaultStrategy::<TestState>::default(),
             DefaultRiskManager::<TestState>::default(),
             futures::stream::empty::<EngineEvent>(),
@@ -713,7 +713,7 @@ mod tests {
                 Side::Buy,
                 quantity_abs,
                 Decimal::ONE,
-                DateTime::<Utc>::MIN_UTC,
+                Timestamp::MIN,
             )
         };
 
@@ -762,7 +762,7 @@ mod tests {
             None,
             None,
             None,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
         );
         let snapshot = AccountSnapshot::new(
             EXECUTION,

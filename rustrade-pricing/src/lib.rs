@@ -65,6 +65,23 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+/// This crate's version, as set in its `Cargo.toml`.
+///
+/// Record it beside anything you store that this crate computed, so you can tell when the library
+/// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
+/// dependency's version: `env!("CARGO_PKG_VERSION")` there gives your crate's version, not this
+/// one's.
+///
+/// It changes on every release, including releases that leave this crate's behaviour as it was.
+/// A build from a git checkout between releases reports the last release's version, even where
+/// behaviour has changed since.
+///
+/// ```
+/// // A doctest builds with this crate's own Cargo.toml values, so both name the same version.
+/// assert_eq!(rustrade_pricing::VERSION, env!("CARGO_PKG_VERSION"));
+/// ```
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 mod black_scholes;
 
 pub mod finite_difference;

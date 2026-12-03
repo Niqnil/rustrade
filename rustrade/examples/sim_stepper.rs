@@ -9,7 +9,7 @@
 //! Setting `MockExecutionConfig::market_order_timing` to `MarketOrderTiming::NextBar` holds each
 //! order for the next bar instead, the pessimistic comparison.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -148,7 +148,7 @@ fn episode(
                     balances: vec![],
                     instruments: vec![],
                 },
-                0,
+                rustrade_execution::client::mock::VenueLatency::ZERO,
             ),
             SimVenueOptions::default(),
             start,
@@ -183,12 +183,12 @@ fn episode(
     (engine, stepper)
 }
 
-fn time(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_760_000_000 + secs, 0).unwrap()
+fn time(secs: i64) -> Timestamp {
+    Timestamp::from_second(1_760_000_000 + secs).unwrap()
 }
 
 /// A three-second candle closing at `close_time`, stamped at its close.
-fn bar(close_time: DateTime<Utc>, close: Decimal) -> EngineEvent<DataKind> {
+fn bar(close_time: Timestamp, close: Decimal) -> EngineEvent<DataKind> {
     EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
         time_exchange: close_time,
         time_received: close_time,

@@ -30,6 +30,7 @@
 // failed assertion, which is the desired behavior in test code.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
@@ -155,7 +156,7 @@ async fn test_stop_order() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-stop");
-    let cid = ClientOrderId::new(format!("stop-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("stop-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -239,10 +240,7 @@ async fn test_stop_limit_order() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-stop-limit");
-    let cid = ClientOrderId::new(format!(
-        "stoplimit-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let cid = ClientOrderId::new(format!("stoplimit-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -317,7 +315,7 @@ async fn test_take_profit_order() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-tp");
-    let cid = ClientOrderId::new(format!("tp-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("tp-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -388,7 +386,7 @@ async fn test_take_profit_limit_order() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-tpl");
-    let cid = ClientOrderId::new(format!("tpl-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("tpl-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -464,7 +462,7 @@ async fn test_trailing_stop_basis_points() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-trailing");
-    let cid = ClientOrderId::new(format!("trail-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("trail-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -533,10 +531,7 @@ async fn test_trailing_stop_percentage() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-trailing-pct");
-    let cid = ClientOrderId::new(format!(
-        "trail-pct-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
+    let cid = ClientOrderId::new(format!("trail-pct-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -611,7 +606,7 @@ async fn test_trailing_stop_absolute_rejected() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-trail-abs-rejected");
-    let cid = ClientOrderId::new(format!("abs-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("abs-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,
@@ -668,7 +663,7 @@ async fn test_trailing_stop_limit_rejected() {
     let client = BinanceSpot::new(config);
     let instrument = test_instrument();
     let strategy = StrategyId::new("test-tsl-rejected");
-    let cid = ClientOrderId::new(format!("tsl-{}", chrono::Utc::now().timestamp_millis()));
+    let cid = ClientOrderId::new(format!("tsl-{}", Timestamp::now().as_millisecond()));
 
     let order_key = OrderKey {
         exchange: ExchangeId::BinanceSpot,

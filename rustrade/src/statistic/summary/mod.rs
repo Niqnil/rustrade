@@ -8,8 +8,8 @@ use crate::{
         time::TimeInterval,
     },
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use derive_more::Constructor;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_execution::balance::AssetBalance;
 use rustrade_instrument::{
@@ -28,10 +28,10 @@ pub mod pnl;
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Constructor)]
 pub struct TradingSummary<Interval> {
     /// Trading session start time defined by the [`Engine`](crate::engine::Engine) clock.
-    pub time_engine_start: DateTime<Utc>,
+    pub time_engine_start: Timestamp,
 
     /// Trading session end time defined by the [`Engine`](crate::engine::Engine) clock.
-    pub time_engine_end: DateTime<Utc>,
+    pub time_engine_end: Timestamp,
 
     /// Instrument [`TearSheet`]s.
     ///
@@ -161,9 +161,8 @@ impl<Interval> TradingSummary<Interval> {
     }
 
     /// Duration of trading that the `TradingSummary` covers.
-    pub fn trading_duration(&self) -> TimeDelta {
-        self.time_engine_end
-            .signed_duration_since(self.time_engine_start)
+    pub fn trading_duration(&self) -> SignedDuration {
+        self.time_engine_end.duration_since(self.time_engine_start)
     }
 }
 
@@ -176,11 +175,11 @@ pub struct TradingSummaryGenerator {
     pub risk_free_return: Decimal,
 
     /// Trading session summary start time defined by the [`Engine`](crate::engine::Engine) clock.
-    pub time_engine_start: DateTime<Utc>,
+    pub time_engine_start: Timestamp,
 
     /// Trading session summary most recent update time defined by the
     /// [`Engine`](crate::engine::Engine) clock.
-    pub time_engine_now: DateTime<Utc>,
+    pub time_engine_now: Timestamp,
 
     /// Instrument [`TearSheetGenerator`]s.
     ///
@@ -201,8 +200,8 @@ impl TradingSummaryGenerator {
     /// indexed state.
     pub fn init<InstrumentData>(
         risk_free_return: Decimal,
-        time_engine_start: DateTime<Utc>,
-        time_engine_now: DateTime<Utc>,
+        time_engine_start: Timestamp,
+        time_engine_now: Timestamp,
         instruments: &InstrumentStates<InstrumentData>,
         assets: &AssetStates,
     ) -> Self {
@@ -229,7 +228,7 @@ impl TradingSummaryGenerator {
     }
 
     /// Update the [`TradingSummaryGenerator`] `time_now`.
-    pub fn update_time_now(&mut self, time_now: DateTime<Utc>) {
+    pub fn update_time_now(&mut self, time_now: Timestamp) {
         self.time_engine_now = time_now;
     }
 
@@ -410,8 +409,8 @@ mod tests {
     ) -> TradingSummaryGenerator {
         TradingSummaryGenerator::new(
             dec!(0),
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
+            Timestamp::MIN,
             FnvIndexMap::default(),
             assets,
         )
@@ -449,7 +448,7 @@ mod tests {
     fn generate_sums_fallback_counters_over_every_instrument() {
         let mut instruments = FnvIndexMap::default();
         for (name, routed, unmatched) in [("btc_usdt", 2usize, 1usize), ("eth_usdt", 3, 4)] {
-            let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+            let mut generator = TearSheetGenerator::init(Timestamp::MIN);
             generator.fills_routed_by_fallback = routed;
             generator.fills_unmatched = unmatched;
             instruments.insert(InstrumentNameInternal::new(name), generator);
@@ -457,8 +456,8 @@ mod tests {
 
         let summary = TradingSummaryGenerator::new(
             dec!(0),
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
+            Timestamp::MIN,
             instruments,
             FnvIndexMap::default(),
         )
@@ -478,7 +477,7 @@ mod tests {
     fn generate_sums_each_counter_into_its_own_total() {
         let mut instruments = FnvIndexMap::default();
         for (name, base) in [("btc_usdt", 1usize), ("eth_usdt", 100)] {
-            let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+            let mut generator = TearSheetGenerator::init(Timestamp::MIN);
             generator.orders_opened = base;
             generator.orders_rejected = 2 * base;
             generator.fills_routed_by_fallback = 3 * base;
@@ -494,8 +493,8 @@ mod tests {
 
         let summary = TradingSummaryGenerator::new(
             dec!(0),
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
+            Timestamp::MIN,
             instruments,
             FnvIndexMap::default(),
         )
@@ -524,14 +523,14 @@ mod tests {
     #[test]
     fn unmatched_fills_alone_do_not_flag_the_session_as_split() {
         let mut instruments = FnvIndexMap::default();
-        let mut generator = TearSheetGenerator::init(DateTime::<Utc>::MIN_UTC);
+        let mut generator = TearSheetGenerator::init(Timestamp::MIN);
         generator.fills_unmatched = 9;
         instruments.insert(InstrumentNameInternal::new("btc_usdt"), generator);
 
         let summary = TradingSummaryGenerator::new(
             dec!(0),
-            DateTime::<Utc>::MIN_UTC,
-            DateTime::<Utc>::MIN_UTC,
+            Timestamp::MIN,
+            Timestamp::MIN,
             instruments,
             FnvIndexMap::default(),
         )

@@ -1,5 +1,6 @@
 use crate::statistic::{algorithm::welford_online, metric::drawdown::Drawdown};
 use derive_more::Constructor;
+use jiff::SignedDuration;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,7 @@ impl MeanDrawdownGenerator {
             count: 1,
             mean_drawdown: Some(MeanDrawdown {
                 mean_drawdown: drawdown.value,
-                mean_drawdown_ms: drawdown.duration().num_milliseconds(),
+                mean_drawdown_ms: millis(drawdown.duration()),
             }),
         }
     }
@@ -46,13 +47,13 @@ impl MeanDrawdownGenerator {
                 ),
                 mean_drawdown_ms: welford_online::calculate_mean(
                     mean_drawdown_ms,
-                    next_drawdown.duration().num_milliseconds(),
+                    millis(next_drawdown.duration()),
                     self.count as i64,
                 ),
             },
             None => MeanDrawdown {
                 mean_drawdown: next_drawdown.value,
-                mean_drawdown_ms: next_drawdown.duration().num_milliseconds(),
+                mean_drawdown_ms: millis(next_drawdown.duration()),
             },
         };
 
@@ -65,11 +66,23 @@ impl MeanDrawdownGenerator {
     }
 }
 
+/// `duration` in whole milliseconds, rounded towards zero.
+///
+/// A [`Drawdown`]'s duration is the difference of two `Timestamp`s, at most about 6e14
+/// milliseconds, so the saturation never applies.
+fn millis(duration: SignedDuration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(if duration.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::time_plus_days;
-    use chrono::{DateTime, TimeDelta, Utc};
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
 
     #[test]
@@ -80,7 +93,7 @@ mod tests {
             expected_output: Option<MeanDrawdown>,
         }
 
-        let base_time = DateTime::<Utc>::MIN_UTC;
+        let base_time = Timestamp::MIN;
 
         let mut generator = MeanDrawdownGenerator::default();
 
@@ -96,12 +109,12 @@ mod tests {
                     count: 1,
                     mean_drawdown: Some(MeanDrawdown {
                         mean_drawdown: dec!(-0.5),
-                        mean_drawdown_ms: TimeDelta::days(2).num_milliseconds(),
+                        mean_drawdown_ms: millis(SignedDuration::from_hours(24 * 2)),
                     }),
                 },
                 expected_output: Some(MeanDrawdown {
                     mean_drawdown: dec!(-0.5),
-                    mean_drawdown_ms: TimeDelta::days(2).num_milliseconds(),
+                    mean_drawdown_ms: millis(SignedDuration::from_hours(24 * 2)),
                 }),
             },
             // TC1: second drawdown updates mean
@@ -115,12 +128,12 @@ mod tests {
                     count: 2,
                     mean_drawdown: Some(MeanDrawdown {
                         mean_drawdown: dec!(-0.5),
-                        mean_drawdown_ms: TimeDelta::days(2).num_milliseconds(),
+                        mean_drawdown_ms: millis(SignedDuration::from_hours(24 * 2)),
                     }),
                 },
                 expected_output: Some(MeanDrawdown {
                     mean_drawdown: dec!(-0.5),
-                    mean_drawdown_ms: TimeDelta::days(2).num_milliseconds(),
+                    mean_drawdown_ms: millis(SignedDuration::from_hours(24 * 2)),
                 }),
             },
             // TC2: third drawdown with different duration
@@ -134,12 +147,12 @@ mod tests {
                     count: 3,
                     mean_drawdown: Some(MeanDrawdown {
                         mean_drawdown: dec!(-0.3933333333333333333333333333), // -59/150
-                        mean_drawdown_ms: TimeDelta::days(3).num_milliseconds(),
+                        mean_drawdown_ms: millis(SignedDuration::from_hours(24 * 3)),
                     }),
                 },
                 expected_output: Some(MeanDrawdown {
                     mean_drawdown: dec!(-0.3933333333333333333333333333), // -59/150
-                    mean_drawdown_ms: TimeDelta::days(3).num_milliseconds(),
+                    mean_drawdown_ms: millis(SignedDuration::from_hours(24 * 3)),
                 }),
             },
         ];

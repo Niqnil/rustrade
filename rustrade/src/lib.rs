@@ -84,8 +84,8 @@ use crate::{
     engine::{command::Command, state::trading::TradingState},
     execution::AccountStreamEvent,
 };
-use chrono::{DateTime, Utc};
 use derive_more::{Constructor, From};
+use jiff::Timestamp;
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
@@ -113,6 +113,23 @@ pub use rustrade_instrument::corporate_action::{
     CorporateActionKind, InvalidSplitRatio, SplitAdjustmentKind, SplitRatio,
     split_effective_instant,
 };
+
+/// This crate's version, as set in its `Cargo.toml`.
+///
+/// Record it beside anything you store that this crate computed, so you can tell when the library
+/// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
+/// dependency's version: `env!("CARGO_PKG_VERSION")` there gives your crate's version, not this
+/// one's.
+///
+/// It changes on every release, including releases that leave this crate's behaviour as it was.
+/// A build from a git checkout between releases reports the last release's version, even where
+/// behaviour has changed since.
+///
+/// ```
+/// // A doctest builds with this crate's own Cargo.toml values, so both name the same version.
+/// assert_eq!(rustrade::VERSION, env!("CARGO_PKG_VERSION"));
+/// ```
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Algorithmic trading `Engine`, and entry points for processing input `Events`.
 ///
@@ -160,7 +177,7 @@ pub mod shutdown;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Deserialize, Serialize, Constructor)]
 pub struct Timed<T> {
     pub value: T,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
 }
 
 /// Default [`Engine`](engine::Engine) event that encompasses market events, account/execution
@@ -194,9 +211,9 @@ pub enum EngineEvent<
     /// [`ExpiryHandling`](engine::state::instrument::ExpiryHandling) is `Venue`, it synthesises no
     /// fill: the venue's own trades close the positions.
     ///
-    /// **Caller obligation**: inject this event when `Utc::now() >= contract.expiry`, and only
-    /// for an instrument that expires. One that never expires (`Spot`, `Perpetual`, `Cfd`), or a
-    /// key the engine was not built with, is rejected without touching any state, with an
+    /// **Caller obligation**: inject this event when `Timestamp::now() >= contract.expiry`, and
+    /// only for an instrument that expires. One that never expires (`Spot`, `Perpetual`, `Cfd`),
+    /// or a key the engine was not built with, is rejected without touching any state, with an
     /// [`EngineOutput::ContractExpiryNotSettled`](engine::EngineOutput::ContractExpiryNotSettled)
     /// output. The handler is idempotent — duplicate events for the same instrument are safe.
     ///
@@ -294,7 +311,7 @@ pub enum EngineEvent<
         /// default). Governs the equity leg only — option contract counts are whole and never floored.
         policy: SplitRoundingPolicy,
         /// The resolved instant the adjustment takes effect (drives the backtest clock).
-        effective_time: DateTime<Utc>,
+        effective_time: Timestamp,
     },
 }
 
@@ -367,7 +384,7 @@ pub mod test_utils {
     use crate::{
         Timed, engine::state::asset::AssetState, statistic::summary::asset::TearSheetAssetGenerator,
     };
-    use chrono::{DateTime, Days, TimeDelta, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use rust_decimal::Decimal;
     use rustrade_execution::{
         balance::Balance,
@@ -394,26 +411,26 @@ pub mod test_utils {
         }
     }
 
-    pub fn time_plus_days(base: DateTime<Utc>, plus: u64) -> DateTime<Utc> {
-        base.checked_add_days(Days::new(plus)).unwrap()
+    /// The instant `plus` days of 24 hours after `base`.
+    pub fn time_plus_days(base: Timestamp, plus: u64) -> Timestamp {
+        let hours = i64::try_from(plus).unwrap() * 24;
+        base.checked_add(SignedDuration::from_hours(hours)).unwrap()
     }
 
-    pub fn time_plus_secs(base: DateTime<Utc>, plus: i64) -> DateTime<Utc> {
-        base.checked_add_signed(TimeDelta::seconds(plus)).unwrap()
+    pub fn time_plus_secs(base: Timestamp, plus: i64) -> Timestamp {
+        base.checked_add(SignedDuration::from_secs(plus)).unwrap()
     }
 
-    pub fn time_plus_millis(base: DateTime<Utc>, plus: i64) -> DateTime<Utc> {
-        base.checked_add_signed(TimeDelta::milliseconds(plus))
-            .unwrap()
+    pub fn time_plus_millis(base: Timestamp, plus: i64) -> Timestamp {
+        base.checked_add(SignedDuration::from_millis(plus)).unwrap()
     }
 
-    pub fn time_plus_micros(base: DateTime<Utc>, plus: i64) -> DateTime<Utc> {
-        base.checked_add_signed(TimeDelta::microseconds(plus))
-            .unwrap()
+    pub fn time_plus_micros(base: Timestamp, plus: i64) -> Timestamp {
+        base.checked_add(SignedDuration::from_micros(plus)).unwrap()
     }
 
     pub fn trade(
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
         side: Side,
         price: f64,
         quantity: f64,
@@ -441,7 +458,7 @@ pub mod test_utils {
         symbol: &str,
         balance_total: f64,
         balance_free: f64,
-        time_exchange: DateTime<Utc>,
+        time_exchange: Timestamp,
     ) -> AssetState {
         let balance = Timed::new(
             Balance::new(

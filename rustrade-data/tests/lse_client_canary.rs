@@ -47,7 +47,11 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc, Weekday};
+use jiff::tz::Offset;
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, Weekday},
+};
 use rustrade_data::exchange::lse::catalogue::LsePairSearch;
 use rustrade_data::exchange::lse::client::LseClient;
 use rustrade_data::exchange::lse::historical::LseCandleRequest;
@@ -93,7 +97,7 @@ fn assert_ascending(candles: &[Candle], label: &str) {
     );
 }
 
-fn gaps(candles: &[Candle]) -> Vec<Duration> {
+fn gaps(candles: &[Candle]) -> Vec<SignedDuration> {
     candles
         .windows(2)
         .map(|pair| pair[1].close_time - pair[0].close_time)
@@ -118,29 +122,31 @@ fn assert_daily(candles: &[Candle], days: i64, label: &str) {
     );
     let shortest = gaps(candles).into_iter().min().unwrap();
     assert!(
-        shortest > Duration::hours(12),
+        shortest > SignedDuration::from_hours(12),
         "{label}: shortest gap is {shortest} - a finer resolution was served than asked for"
     );
 }
 
 /// The most recent Tuesday to Thursday at least two days back: a full forex and US-equity session
 /// on either side, read long after the provider has ingested it.
-fn settled_midweek_day() -> NaiveDate {
-    let mut day = Utc::now().date_naive() - Duration::days(2);
-    while !matches!(day.weekday(), Weekday::Tue | Weekday::Wed | Weekday::Thu) {
-        day -= Duration::days(1);
+fn settled_midweek_day() -> Date {
+    let mut day = Offset::UTC.to_datetime(Timestamp::now()).date() - SignedDuration::from_hours(48);
+    while !matches!(
+        day.weekday(),
+        Weekday::Tuesday | Weekday::Wednesday | Weekday::Thursday
+    ) {
+        day -= SignedDuration::from_hours(24);
     }
     day
 }
 
-fn at(day: NaiveDate, hour: u32) -> DateTime<Utc> {
-    day.and_time(NaiveTime::from_hms_opt(hour, 0, 0).unwrap())
-        .and_utc()
+fn at(day: Date, hour: i8) -> Timestamp {
+    Offset::UTC.to_timestamp(day.at(hour, 0, 0, 0)).unwrap()
 }
 
-fn days_back(days: i64) -> (DateTime<Utc>, DateTime<Utc>) {
-    let end = Utc::now();
-    (end - Duration::days(days), end)
+fn days_back(days: i64) -> (Timestamp, Timestamp) {
+    let end = Timestamp::now();
+    (end - SignedDuration::from_hours(24 * days), end)
 }
 
 #[tokio::test]
@@ -210,11 +216,11 @@ async fn hourly_forex_candles_sit_on_the_hour_grid() {
     // Longer gaps are legitimate (a weekend, a quiet hour); a gap off the hour grid is not.
     assert!(
         gaps.iter()
-            .all(|gap| *gap >= Duration::hours(1) && gap.num_seconds() % 3600 == 0),
+            .all(|gap| *gap >= SignedDuration::from_hours(1) && gap.as_secs() % 3600 == 0),
         "hourly forex: a gap is not a whole number of hours ({gaps:?})"
     );
     assert!(
-        gaps.contains(&Duration::hours(1)),
+        gaps.contains(&SignedDuration::from_hours(1)),
         "hourly forex: no gap is exactly one hour - a coarser resolution was served"
     );
     println!("CANARY_OK: {} hourly {FOREX} candles", candles.len());
@@ -300,7 +306,7 @@ async fn daily_candles_do_not_depend_on_the_chunk_size() {
         LseMarketCode::UsStocks,
         "AAPL",
         CandleInterval::Day1,
-        end - Duration::days(7),
+        end - SignedDuration::from_hours(168),
         end,
     );
 

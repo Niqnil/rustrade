@@ -6,39 +6,53 @@
 //! and check all of them.
 
 use super::sync::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence, spin};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
-/// An instant as [`SeqLockInstant`] stores it: `DateTime::timestamp` and
-/// `DateTime::timestamp_subsec_nanos`.
+/// An instant as [`SeqLockInstant`] stores it: whole seconds before it, rounded down, and the
+/// nanoseconds after those seconds.
 ///
-/// Ordered as the `DateTime<Utc>` it came from: by seconds, then by nanoseconds, which exceed one
-/// second only during a leap second, and so come after every other nanosecond of that second.
-/// Comparing these needs no date arithmetic.
+/// The nanoseconds are always below one second, also for an instant before 1970, which
+/// `Timestamp` itself describes with seconds and nanoseconds that are both negative. Ordered as
+/// the `Timestamp` it came from: by seconds, then by nanoseconds. Comparing these needs no date
+/// arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RawInstant {
     secs: i64,
     nanos: u32,
 }
 
-impl From<DateTime<Utc>> for RawInstant {
-    fn from(time: DateTime<Utc>) -> Self {
+const NANOS_PER_SEC: i32 = 1_000_000_000;
+
+impl From<Timestamp> for RawInstant {
+    fn from(time: Timestamp) -> Self {
+        let secs = time.as_second();
+        // The sub-second part carries the sign of the seconds. Borrowing a second moves a negative
+        // one into `0..NANOS_PER_SEC`, so that the pair orders lexicographically. The seconds of
+        // a `Timestamp` are far from `i64::MIN`, so the subtraction cannot overflow.
+        let (secs, nanos) = match time.subsec_nanosecond() {
+            nanos if nanos < 0 => (secs - 1, nanos + NANOS_PER_SEC),
+            nanos => (secs, nanos),
+        };
         Self {
-            secs: time.timestamp(),
-            nanos: time.timestamp_subsec_nanos(),
+            secs,
+            nanos: nanos.unsigned_abs(),
         }
     }
 }
 
 impl RawInstant {
-    // Every `RawInstant` comes from a valid `DateTime<Utc>`: the fields are private, built only
-    // by `From`, and `SeqLockInstant` stores and reads them as one pair.
+    // Every `RawInstant` comes from a valid `Timestamp`: the fields are private, built only by
+    // `From`, and `SeqLockInstant` stores and reads them as one pair, so they are the seconds
+    // and the `0..1_000_000_000` nanoseconds of that instant.
     #[allow(clippy::expect_used)] // Unreachable for the reason above
-    pub(super) fn to_datetime(self) -> DateTime<Utc> {
-        DateTime::from_timestamp(self.secs, self.nanos).expect("the fields of one DateTime<Utc>")
+    pub(super) fn to_timestamp(self) -> Timestamp {
+        // `nanos` is below a billion, so it fits an `i32`.
+        let nanos = i32::try_from(self.nanos).expect("below one second");
+        Timestamp::new(self.secs, nanos).expect("the fields of one Timestamp")
     }
 }
 
-/// A `DateTime<Utc>` that threads read without a lock and advance monotonically.
+/// A `Timestamp` that threads read without a lock and advance monotonically.
 ///
 /// - **Reads** take no lock: a read loads the version, both fields, then the version again, and
 ///   retries if a write overlapped it. A read never blocks a write. A read that finds a write in
@@ -50,7 +64,7 @@ impl RawInstant {
 ///   while it holds the version, so the instant never moves backwards whatever order concurrent
 ///   writers arrive in.
 ///
-/// Every `DateTime<Utc>` is representable, leap-second nanoseconds included.
+/// Every `Timestamp` is representable, from [`Timestamp::MIN`] to [`Timestamp::MAX`].
 ///
 /// Aligned to 128 bytes so instants allocated next to each other and used by different threads
 /// do not share a cache line, or a pair of lines that the hardware prefetches together.
@@ -65,7 +79,7 @@ pub(super) struct SeqLockInstant {
 }
 
 impl SeqLockInstant {
-    pub(super) fn new(time: DateTime<Utc>) -> Self {
+    pub(super) fn new(time: Timestamp) -> Self {
         let RawInstant { secs, nanos } = time.into();
         Self {
             version: AtomicU64::new(0),
@@ -75,8 +89,8 @@ impl SeqLockInstant {
     }
 
     /// The instant held.
-    pub(super) fn load(&self) -> DateTime<Utc> {
-        self.load_raw().to_datetime()
+    pub(super) fn load(&self) -> Timestamp {
+        self.load_raw().to_timestamp()
     }
 
     fn load_raw(&self) -> RawInstant {

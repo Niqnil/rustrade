@@ -5,9 +5,9 @@
 //! [`OrderBookL1`] snapshots.
 
 use crate::{books::Level, subscription::book::OrderBookL1};
-use chrono::{DateTime, Utc};
 use ibapi::contracts::{SecurityType, tick_types::TickType};
 use ibapi::market_data::realtime::{TickPrice, TickSize, TickTypes};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 
 use super::decimal_from_f64;
@@ -44,7 +44,7 @@ pub struct QuoteAggregator {
     bid_size: Option<Decimal>,
     ask_price: Option<Decimal>,
     ask_size: Option<Decimal>,
-    last_update: Option<DateTime<Utc>>,
+    last_update: Option<Timestamp>,
 }
 
 /// The side of the book a tick type quotes, if any.
@@ -106,7 +106,7 @@ impl QuoteAggregator {
     ///
     /// * `tick` - The tick update from IB
     /// * `now` - Current timestamp (caller provides to avoid redundant syscalls)
-    pub fn update(&mut self, tick: &TickTypes, now: DateTime<Utc>) -> Option<OrderBookL1> {
+    pub fn update(&mut self, tick: &TickTypes, now: Timestamp) -> Option<OrderBookL1> {
         match tick {
             TickTypes::Price(price) => self.update_price(price, now),
             TickTypes::Size(size) => self.update_size(size, now),
@@ -124,7 +124,7 @@ impl QuoteAggregator {
         }
     }
 
-    fn update_price(&mut self, tick: &TickPrice, now: DateTime<Utc>) -> Option<OrderBookL1> {
+    fn update_price(&mut self, tick: &TickPrice, now: Timestamp) -> Option<OrderBookL1> {
         let withdrawn = self.process_price_tick_type(&tick.tick_type, tick.price, None, now);
         self.try_emit(withdrawn)
     }
@@ -135,7 +135,7 @@ impl QuoteAggregator {
         tick_type: &TickType,
         price: f64,
         size: Option<f64>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> bool {
         let Some(side) = Side::of_price(tick_type) else {
             return false;
@@ -169,12 +169,12 @@ impl QuoteAggregator {
         !self.negative_prices || sentinel
     }
 
-    fn update_size(&mut self, tick: &TickSize, now: DateTime<Utc>) -> Option<OrderBookL1> {
+    fn update_size(&mut self, tick: &TickSize, now: Timestamp) -> Option<OrderBookL1> {
         self.process_size_tick_type(&tick.tick_type, tick.size, now);
         self.try_emit(false)
     }
 
-    fn process_size_tick_type(&mut self, tick_type: &TickType, size: f64, now: DateTime<Utc>) {
+    fn process_size_tick_type(&mut self, tick_type: &TickType, size: f64, now: Timestamp) {
         let Some(side) = Side::of_size(tick_type) else {
             return;
         };
@@ -263,7 +263,7 @@ mod tests {
     /// An option quoted 1.10 x 1.20, sizes 10 and 20.
     fn quoted_option() -> QuoteAggregator {
         let mut agg = QuoteAggregator::new(&SecurityType::Option);
-        let now = Utc::now();
+        let now = Timestamp::now();
         agg.update(&tick_price_size(TickType::Bid, 1.10, 10.0), now);
         agg.update(&tick_price_size(TickType::Ask, 1.20, 20.0), now);
         agg
@@ -274,7 +274,7 @@ mod tests {
         let mut agg = quoted_option();
 
         let l1 = agg
-            .update(&tick_price_size(TickType::Bid, -1.0, 0.0), Utc::now())
+            .update(&tick_price_size(TickType::Bid, -1.0, 0.0), Timestamp::now())
             .expect("a withdrawn side is emitted");
 
         assert_eq!(l1.best_bid, None);
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn a_withdrawn_side_loses_its_size_too() {
         let mut agg = quoted_option();
-        let now = Utc::now();
+        let now = Timestamp::now();
         agg.update(&tick_price_size(TickType::Bid, -1.0, 0.0), now);
 
         // A price with no size of its own must not pick up the size quoted before the withdrawal.
@@ -300,7 +300,7 @@ mod tests {
         let mut agg = quoted_option();
 
         let l1 = agg
-            .update(&tick_price(TickType::Ask, -1.0), Utc::now())
+            .update(&tick_price(TickType::Ask, -1.0), Timestamp::now())
             .unwrap();
 
         assert!(l1.best_bid.is_some());
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn a_delayed_no_quote_price_withdraws_the_side() {
         let mut agg = QuoteAggregator::new(&SecurityType::Option);
-        let now = Utc::now();
+        let now = Timestamp::now();
         agg.update(&tick_price_size(TickType::DelayedBid, 0.95, 3.0), now);
 
         let l1 = agg
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn both_sides_withdrawn_emit_an_empty_book() {
         let mut agg = quoted_option();
-        let now = Utc::now();
+        let now = Timestamp::now();
         agg.update(&tick_price_size(TickType::Bid, -1.0, 0.0), now);
 
         let l1 = agg
@@ -338,7 +338,7 @@ mod tests {
         let mut agg = QuoteAggregator::new(&SecurityType::Option);
 
         let l1 = agg
-            .update(&tick_price_size(TickType::Bid, -1.0, 0.0), Utc::now())
+            .update(&tick_price_size(TickType::Bid, -1.0, 0.0), Timestamp::now())
             .unwrap();
 
         assert_eq!((l1.best_bid, l1.best_ask), (None, None));
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn an_empty_book_is_not_emitted_again_for_a_tick_that_withdraws_nothing() {
         let mut agg = QuoteAggregator::new(&SecurityType::Option);
-        let now = Utc::now();
+        let now = Timestamp::now();
         agg.update(&tick_price_size(TickType::Bid, -1.0, 0.0), now);
 
         assert!(agg.update(&tick_price(TickType::Last, 1.0), now).is_none());
@@ -362,7 +362,7 @@ mod tests {
         let mut agg = QuoteAggregator::new(&SecurityType::Option);
 
         assert!(
-            agg.update(&tick_size(TickType::BidSize, 5.0), Utc::now())
+            agg.update(&tick_size(TickType::BidSize, 5.0), Timestamp::now())
                 .is_none()
         );
     }
@@ -372,7 +372,7 @@ mod tests {
         let mut agg = QuoteAggregator::new(&SecurityType::Option);
 
         let l1 = agg
-            .update(&tick_price_size(TickType::Bid, 0.0, 50.0), Utc::now())
+            .update(&tick_price_size(TickType::Bid, 0.0, 50.0), Timestamp::now())
             .unwrap();
 
         let bid = l1.best_bid.unwrap();
@@ -385,7 +385,7 @@ mod tests {
             let mut agg = QuoteAggregator::new(&security_type);
 
             let l1 = agg
-                .update(&tick_price_size(TickType::Bid, -0.5, 7.0), Utc::now())
+                .update(&tick_price_size(TickType::Bid, -0.5, 7.0), Timestamp::now())
                 .unwrap();
 
             assert_eq!(l1.best_bid, None, "{security_type:?}");
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn a_future_takes_negative_prices_other_than_the_no_quote_sentinel() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut agg = QuoteAggregator::new(&SecurityType::Future);
 
         let l1 = agg
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn partial_update_emits_partial() {
         let mut agg = QuoteAggregator::new(&SecurityType::Stock);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let result = agg.update(&tick_price(TickType::Bid, 100.0), now);
         assert!(result.is_some());
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn complete_quote_emits() {
         let mut agg = QuoteAggregator::new(&SecurityType::Stock);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         agg.update(&tick_price(TickType::Bid, 100.0), now);
         agg.update(&tick_size(TickType::BidSize, 10.0), now);
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn delayed_ticks_handled() {
         let mut agg = QuoteAggregator::new(&SecurityType::Stock);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         agg.update(&tick_price(TickType::DelayedBid, 99.0), now);
         let result = agg.update(&tick_price(TickType::DelayedAsk, 100.0), now);
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn irrelevant_tick_ignored() {
         let mut agg = QuoteAggregator::new(&SecurityType::Stock);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let result = agg.update(&tick_price(TickType::Last, 100.0), now);
         assert!(result.is_none());
@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn invalid_price_skipped() {
         let mut agg = QuoteAggregator::new(&SecurityType::Stock);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // NaN price should result in None
         agg.update(&tick_price(TickType::Bid, f64::NAN), now);
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn nan_does_not_overwrite_valid_price() {
         let mut agg = QuoteAggregator::new(&SecurityType::Stock);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Set valid bid price
         agg.update(&tick_price(TickType::Bid, 100.0), now);

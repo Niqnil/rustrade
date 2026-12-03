@@ -500,8 +500,8 @@ impl std::fmt::Debug for PaperVenue {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
     use futures::StreamExt;
+    use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_data::{
         event::{DataKind, MarketEvent},
@@ -514,7 +514,7 @@ mod tests {
         instrument: usize,
         price: rust_decimal::Decimal,
     ) -> MarketStreamEvent<InstrumentIndex, DataKind> {
-        let time = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let time = Timestamp::from_second(1_700_000_000).unwrap();
         reconnect::Event::Item(MarketEvent {
             time_exchange: time,
             time_received: time,
@@ -599,8 +599,7 @@ mod tests {
     #[test]
     fn a_paper_venue_debugs_as_its_exchange() {
         let (request_tx, _request_rx) = tokio::sync::mpsc::unbounded_channel();
-        let clock: MockExchangeClock =
-            std::sync::Arc::new(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
+        let clock: MockExchangeClock = std::sync::Arc::new(|| Timestamp::from_second(0).unwrap());
         let venue = PaperVenue::new(ExchangeId::BinanceSpot, &request_tx, clock);
 
         assert_eq!(

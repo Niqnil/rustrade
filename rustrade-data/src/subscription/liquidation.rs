@@ -1,5 +1,5 @@
 use super::SubscriptionKind;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use serde::{Deserialize, Serialize};
@@ -31,5 +31,5 @@ pub struct Liquidation {
     pub side: Side,
     pub price: Decimal,
     pub quantity: Decimal,
-    pub time: DateTime<Utc>,
+    pub time: Timestamp,
 }

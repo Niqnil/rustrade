@@ -1,9 +1,9 @@
 use crate::{event::MarketEvent, streams::consumer::MarketStreamEvent};
-use chrono::{DateTime, Utc};
 use futures::{
     Stream, StreamExt,
     stream::{FusedStream, Peekable},
 };
+use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use std::{
     pin::Pin,
@@ -92,7 +92,7 @@ where
     /// there. So the obligation stays a caller obligation in production and becomes a loud failure
     /// in every test that runs this code.
     #[cfg(debug_assertions)]
-    last_peeked: Vec<Option<DateTime<Utc>>>,
+    last_peeked: Vec<Option<Timestamp>>,
 }
 
 impl<St, InstrumentKey, Kind, Error> Stream for TimeSortedMerge<St, InstrumentKey, Kind, Error>
@@ -105,7 +105,7 @@ where
         let this = self.get_mut();
 
         // Index of the earliest buffered `Item`, and its time.
-        let mut earliest: Option<(usize, DateTime<Utc>)> = None;
+        let mut earliest: Option<(usize, Timestamp)> = None;
         // Whether any input has yet to produce or end. See the check below the loop.
         let mut pending = false;
 
@@ -199,7 +199,7 @@ pub fn tag_events<St, Payload, InstrumentKey, Kind, Error>(
     stream: St,
     exchange: ExchangeId,
     instrument: InstrumentKey,
-    time: impl Fn(&Payload) -> DateTime<Utc>,
+    time: impl Fn(&Payload) -> Timestamp,
     kind: impl Fn(Payload) -> Kind,
 ) -> impl Stream<Item = Result<MarketStreamEvent<InstrumentKey, Kind>, Error>>
 where
@@ -212,7 +212,7 @@ where
             MarketStreamEvent::Item(MarketEvent {
                 time_exchange,
                 // A historical replay has no real receipt instant; only `time_exchange` orders the
-                // timeline, so mirroring it is the honest choice over a synthetic `Utc::now()`.
+                // timeline, so mirroring it is the honest choice over a synthetic `Timestamp::now()`.
                 time_received: time_exchange,
                 exchange,
                 instrument: instrument.clone(),
@@ -234,8 +234,8 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     struct TestError(&'static str);
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::new(secs, 0).ok().unwrap()
     }
 
     fn item(
@@ -264,7 +264,7 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 Ok(MarketStreamEvent::Item(event)) => {
-                    Some((event.instrument.index(), event.time_exchange.timestamp()))
+                    Some((event.instrument.index(), event.time_exchange.as_second()))
                 }
                 _ => None,
             })
@@ -488,10 +488,10 @@ mod tests {
             payloads,
             ExchangeId::BinanceSpot,
             InstrumentIndex::new(7),
-            |time: &DateTime<Utc>| *time,
+            |time: &Timestamp| *time,
             |time| {
                 DataKind::Trade(PublicTrade {
-                    id: time.timestamp().to_string().into(),
+                    id: time.as_second().to_string().into(),
                     price: dec!(1),
                     amount: dec!(1),
                     side: None,

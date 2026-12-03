@@ -8,12 +8,15 @@ use super::{
 use crate::{
     earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus},
     exchange::{
-        http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, http_base_url, read_body_capped},
+        http::{
+            MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
+            read_body_capped,
+        },
         new_york,
         pacer::Pacer,
     },
 };
-use chrono::{NaiveDate, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use serde::{Deserialize, de::DeserializeOwned};
 use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
@@ -37,10 +40,10 @@ const DEFAULT_REQUESTS_PER_SECOND: NonZeroU32 = match NonZeroU32::new(9) {
 /// release. EDGAR dates a filing accepted after 17:30 the next business day, so a weekend and a
 /// holiday put up to four calendar days between them; the rest is margin for closures. Releases
 /// whose 8-K is dated later than this after the requested range are not looked up.
-const MAX_FILING_LAG: TimeDelta = TimeDelta::days(8);
+const MAX_FILING_LAG: SignedDuration = SignedDuration::from_hours(192);
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The period [`SEC_MAX_REQUESTS_PER_SECOND`] and the client's pace count over.
+const SECOND: Duration = Duration::from_secs(1);
 
 /// A client for SEC EDGAR: company tickers, and earnings releases from each company's filings.
 ///
@@ -86,10 +89,8 @@ impl SecEdgarClient {
                  e.g. \"Sample Company Name admin@example.com\"",
             ));
         }
-        let http = reqwest::Client::builder()
+        let http = client_builder()
             .user_agent(user_agent)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
             .build()
             .map_err(|e| {
                 // A User-Agent with characters a header cannot carry fails here.
@@ -99,7 +100,7 @@ impl SecEdgarClient {
             http,
             www_url: DEFAULT_WWW_URL.to_owned(),
             data_url: DEFAULT_DATA_URL.to_owned(),
-            pacer: Arc::new(Pacer::new(interval(DEFAULT_REQUESTS_PER_SECOND))),
+            pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
         })
     }
 
@@ -127,7 +128,7 @@ impl SecEdgarClient {
             )));
         }
         Ok(Self {
-            pacer: Arc::new(Pacer::new(interval(rate))),
+            pacer: Arc::new(Pacer::new(interval(SECOND, rate))),
             ..self
         })
     }
@@ -190,8 +191,8 @@ impl SecEdgarClient {
         &self,
         cik: Cik,
         symbol: impl Into<SmolStr>,
-        from: NaiveDate,
-        to: NaiveDate,
+        from: Date,
+        to: Date,
     ) -> Result<Vec<EarningsRelease>, SecEdgarError> {
         if from > to {
             return Err(SecEdgarError::invalid_input(format!(
@@ -202,7 +203,7 @@ impl SecEdgarClient {
 
         let url = format!("{}/submissions/CIK{cik}.json", self.data_url);
         let submissions: Submissions = self.get_json(&url).await?;
-        let observed_at = Utc::now();
+        let observed_at = Timestamp::now();
         let mut index = submissions.filings.recent.into_filings()?;
         // A page whose newest filing predates the range holds neither a release in it nor the
         // reports that pair one: both are filed on or after the release.
@@ -232,9 +233,7 @@ impl SecEdgarClient {
 
         let mut releases = Vec::new();
         // A release is filed on or after its date, and within `MAX_FILING_LAG` of it.
-        let last_filed = to
-            .checked_add_signed(MAX_FILING_LAG)
-            .unwrap_or(NaiveDate::MAX);
+        let last_filed = to.checked_add(MAX_FILING_LAG).unwrap_or(Date::MAX);
         for (period_end, filing) in pairs
             .into_iter()
             .filter(|(_, filing)| filing.filed >= from && filing.filed <= last_filed)
@@ -333,11 +332,6 @@ fn is_email(word: &str) -> bool {
 
 fn base_url(text: &str) -> Result<String, SecEdgarError> {
     http_base_url(text).map_err(SecEdgarError::invalid_input)
-}
-
-/// The time between requests at `rate` a second.
-fn interval(rate: NonZeroU32) -> Duration {
-    Duration::from_secs(1) / rate.get()
 }
 
 #[cfg(test)]

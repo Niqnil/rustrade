@@ -33,7 +33,6 @@
 // Test code: unwrap/expect panics are the correct failure mode for test assertions.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::NaiveDate;
 use futures::StreamExt;
 use rust_decimal::Decimal;
 use rustrade_data::exchange::alpaca::AlpacaRestClient;
@@ -60,8 +59,8 @@ where
 fn year_2024(symbol: &str) -> CorporateActionFilter {
     CorporateActionFilter::new(
         vec![SmolStr::new(symbol)],
-        NaiveDate::from_ymd_opt(2024, 1, 1),
-        NaiveDate::from_ymd_opt(2024, 12, 31),
+        Some(jiff::civil::date(2024, 1, 1)),
+        Some(jiff::civil::date(2024, 12, 31)),
     )
 }
 
@@ -75,7 +74,7 @@ async fn nvda_forward_split_2024_via_source() {
     // NVIDIA's 10-for-1 forward split took effect (ex-date) on 2024-06-10.
     let nvda = actions
         .iter()
-        .find(|a| a.effective_date == NaiveDate::from_ymd_opt(2024, 6, 10))
+        .find(|a| a.effective_date == Some(jiff::civil::date(2024, 6, 10)))
         .expect("NVDA 2024-06-10 split should be present in the result set");
 
     assert_eq!(nvda.instrument, SmolStr::new("NVDA"));
@@ -97,7 +96,7 @@ async fn atra_reverse_split_2024_via_source() {
     // Atara Biotherapeutics' 1-for-25 reverse split took effect (ex-date) on 2024-06-20 → ratio 0.04.
     let atra = actions
         .iter()
-        .find(|a| a.effective_date == NaiveDate::from_ymd_opt(2024, 6, 20))
+        .find(|a| a.effective_date == Some(jiff::civil::date(2024, 6, 20)))
         .expect("ATRA 2024-06-20 reverse split should be present in the result set");
 
     assert_eq!(
@@ -116,8 +115,8 @@ async fn raw_inherent_client_returns_nvda_split() {
     let client = AlpacaRestClient::from_env().expect("ALPACA credentials must be set");
     let query = CorporateActionsQuery::new()
         .symbols(["NVDA"])
-        .start(NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
-        .end(NaiveDate::from_ymd_opt(2024, 12, 31).unwrap());
+        .start(jiff::civil::date(2024, 1, 1))
+        .end(jiff::civil::date(2024, 12, 31));
 
     let stream = client.fetch_splits_raw(&query);
     futures::pin_mut!(stream);
@@ -129,7 +128,7 @@ async fn raw_inherent_client_returns_nvda_split() {
 
     let nvda = splits
         .iter()
-        .find(|s| s.ex_date == NaiveDate::from_ymd_opt(2024, 6, 10).unwrap())
+        .find(|s| s.ex_date == jiff::civil::date(2024, 6, 10))
         .expect("NVDA 2024-06-10 split should be present");
     assert_eq!(nvda.new_rate, Decimal::from(10));
     assert_eq!(nvda.old_rate, Decimal::from(1));

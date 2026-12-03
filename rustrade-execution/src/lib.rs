@@ -65,8 +65,8 @@ use crate::{
     position::PositionReport,
     trade::Trade,
 };
-use chrono::{DateTime, Utc};
 use derive_more::{Constructor, From};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::{AssetIndex, name::AssetNameExchange},
@@ -84,6 +84,23 @@ use serde::{Deserialize, Serialize};
     feature = "hyperliquid"
 ))]
 use tokio::sync::mpsc;
+
+/// This crate's version, as set in its `Cargo.toml`.
+///
+/// Record it beside anything you store that this crate computed, so you can tell when the library
+/// that produced it has changed and rebuild or refuse what it stored. Your own code cannot read a
+/// dependency's version: `env!("CARGO_PKG_VERSION")` there gives your crate's version, not this
+/// one's.
+///
+/// It changes on every release, including releases that leave this crate's behaviour as it was.
+/// A build from a git checkout between releases reports the last release's version, even where
+/// behaviour has changed since.
+///
+/// ```
+/// // A doctest builds with this crate's own Cargo.toml values, so both name the same version.
+/// assert_eq!(rustrade_execution::VERSION, env!("CARGO_PKG_VERSION"));
+/// ```
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod balance;
 pub mod borrow_capacity;
@@ -601,7 +618,7 @@ pub struct InstrumentBalanceSnapshot<AssetKey = AssetIndex, InstrumentKey = Inst
 }
 
 impl<ExchangeKey, AssetKey, InstrumentKey> AccountSnapshot<ExchangeKey, AssetKey, InstrumentKey> {
-    pub fn time_most_recent(&self) -> Option<DateTime<Utc>> {
+    pub fn time_most_recent(&self) -> Option<Timestamp> {
         let order_times = self.instruments.iter().flat_map(|instrument| {
             instrument
                 .orders
@@ -711,8 +728,8 @@ mod account_snapshot_tests {
     use rust_decimal_macros::dec;
     use rustrade_instrument::Side;
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(seconds, 0).unwrap()
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::new(seconds, 0).unwrap()
     }
 
     fn snapshot(order_time: Option<i64>, balance_time: Option<i64>) -> AccountSnapshot {

@@ -11,8 +11,8 @@ use crate::{
         trading_status::TradingStatus,
     },
 };
-use chrono::{DateTime, Utc};
 use derive_more::From;
+use jiff::Timestamp;
 use rustrade_instrument::{exchange::ExchangeId, instrument::market_data::MarketDataInstrument};
 use serde::{Deserialize, Serialize};
 
@@ -65,10 +65,10 @@ pub struct MarketEvent<InstrumentKey = MarketDataInstrument, T = DataKind> {
     /// consumer driving the engine without this crate's producers. The library's
     /// own candle producers already stamp `close_time` here; when wrapping a
     /// [`Candle`] into a `MarketEvent` yourself, use its `close_time`.
-    pub time_exchange: DateTime<Utc>,
+    pub time_exchange: Timestamp,
     /// Local timestamp at which this event was received/decoded. Diagnostic only —
     /// the engine clock and replay ordering use [`time_exchange`](Self::time_exchange).
-    pub time_received: DateTime<Utc>,
+    pub time_received: Timestamp,
     pub exchange: ExchangeId,
     pub instrument: InstrumentKey,
     pub kind: T,
@@ -335,8 +335,8 @@ mod tests {
 
     fn event(kind: DataKind) -> MarketEvent<u8, DataKind> {
         MarketEvent {
-            time_exchange: DateTime::<Utc>::MIN_UTC,
-            time_received: DateTime::<Utc>::MIN_UTC,
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
             exchange: ExchangeId::Ibkr,
             instrument: 7,
             kind,
@@ -381,8 +381,8 @@ mod tests {
     #[test]
     fn a_status_and_a_band_convert_into_their_data_kinds_with_the_event_intact() {
         let typed = MarketEvent {
-            time_exchange: DateTime::<Utc>::MIN_UTC,
-            time_received: DateTime::<Utc>::MAX_UTC,
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MAX,
             exchange: ExchangeId::AlpacaIex,
             instrument: 7_u8,
             kind: (),
@@ -422,5 +422,75 @@ mod tests {
         .map(|kind| kind.kind_name().to_owned());
 
         assert_eq!(names, ["option_greeks", "trading_status", "price_band"]);
+    }
+
+    #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+    fn at(rfc_3339: &str) -> Timestamp {
+        rfc_3339.parse().unwrap()
+    }
+
+    fn timed(time_exchange: Timestamp) -> MarketEvent<u8, ()> {
+        MarketEvent {
+            time_exchange,
+            time_received: at("2026-11-30T14:30:00Z"),
+            exchange: ExchangeId::Ibkr,
+            instrument: 7,
+            kind: (),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+    fn an_event_writes_its_times_in_utc_with_the_shortest_fraction() {
+        for (time, written) in [
+            ("2026-11-30T14:30:00Z", "2026-11-30T14:30:00Z"),
+            ("2026-11-30T14:30:00.100Z", "2026-11-30T14:30:00.1Z"),
+            ("2026-11-30T14:30:00.123Z", "2026-11-30T14:30:00.123Z"),
+            ("2026-11-30T14:30:00.1234Z", "2026-11-30T14:30:00.1234Z"),
+            ("2026-11-30T14:30:00.000001Z", "2026-11-30T14:30:00.000001Z"),
+            (
+                "2026-11-30T14:30:00.0000001Z",
+                "2026-11-30T14:30:00.0000001Z",
+            ),
+            (
+                "2026-11-30T14:30:00.123456789Z",
+                "2026-11-30T14:30:00.123456789Z",
+            ),
+            ("2026-11-30T22:30:00+08:00", "2026-11-30T14:30:00Z"),
+        ] {
+            let json = serde_json::to_value(timed(at(time))).unwrap();
+            assert_eq!(json["time_exchange"], written, "{time}");
+            assert_eq!(json["time_received"], "2026-11-30T14:30:00Z");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+    fn an_event_reads_back_times_written_with_any_offset_and_fraction() {
+        let read = |time: &str| {
+            let json = format!(
+                r#"{{"time_exchange":"{time}","time_received":"2026-11-30T14:30:00Z","exchange":"ibkr","instrument":7,"kind":null}}"#
+            );
+            serde_json::from_str::<MarketEvent<u8, ()>>(&json).map(|event| event.time_exchange)
+        };
+
+        for (time, instant) in [
+            ("2026-11-30T14:30:00Z", "2026-11-30T14:30:00Z"),
+            ("2026-11-30T14:30:00.100Z", "2026-11-30T14:30:00.1Z"),
+            ("2026-11-30T14:30:00.12Z", "2026-11-30T14:30:00.12Z"),
+            (
+                "2026-11-30T14:30:00.123456789Z",
+                "2026-11-30T14:30:00.123456789Z",
+            ),
+            ("2026-11-30T14:30:00+00:00", "2026-11-30T14:30:00Z"),
+            ("2026-11-30T22:30:00.5+08:00", "2026-11-30T14:30:00.5Z"),
+            ("2026-11-30T09:30:00-05:00", "2026-11-30T14:30:00Z"),
+        ] {
+            assert_eq!(read(time).unwrap(), at(instant), "{time}");
+        }
+
+        // A time without an offset names no instant.
+        assert!(read("2026-11-30T14:30:00").is_err());
+        assert!(read("2026-11-30").is_err());
     }
 }

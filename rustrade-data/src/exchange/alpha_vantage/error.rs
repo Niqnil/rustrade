@@ -1,5 +1,7 @@
 //! Errors from the Alpha Vantage integration.
 
+use crate::exchange::allowance::AllowanceError;
+
 /// Byte cap on a message carried in an error, so a long notice or page cannot flood a log line.
 pub(crate) const MESSAGE_BYTES: usize = 512;
 
@@ -49,6 +51,14 @@ pub enum AlphaVantageError {
     /// The caller's arguments were rejected before any request was sent.
     #[error("invalid Alpha Vantage request: {message}")]
     InvalidInput { message: String },
+
+    /// The request was not sent, because of the client's
+    /// [`RequestAllowance`](crate::exchange::allowance::RequestAllowance): it is used up
+    /// ([`AllowanceError::Exhausted`], which says when the next request is allowed), or its file
+    /// could not be used. Not transient: the allowance frees a slot only once its oldest request
+    /// is a window old, and a file error needs fixing.
+    #[error("Alpha Vantage request not sent: {0}")]
+    Allowance(#[from] AllowanceError),
 }
 
 impl AlphaVantageError {
@@ -61,7 +71,8 @@ impl AlphaVantageError {
             Self::Refused { .. }
             | Self::NotFound { .. }
             | Self::Decode { .. }
-            | Self::InvalidInput { .. } => false,
+            | Self::InvalidInput { .. }
+            | Self::Allowance(_) => false,
         }
     }
 
@@ -114,6 +125,9 @@ mod tests {
             },
             AlphaVantageError::decode("x"),
             AlphaVantageError::invalid_input("x"),
+            AlphaVantageError::Allowance(AllowanceError::InvalidInput {
+                message: String::new(),
+            }),
         ] {
             assert!(!error.is_transient(), "{error:?}");
         }

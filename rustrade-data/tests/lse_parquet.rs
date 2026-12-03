@@ -14,7 +14,7 @@
 #![cfg(feature = "lse-parquet")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil::DateTime, tz::Offset};
 use parquet::data_type::{DoubleType, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
@@ -74,10 +74,10 @@ const BARS: [(&str, &str, &str, &str, &str, &str, u64); 3] = [
     ),
 ];
 
-fn at(text: &str) -> DateTime<Utc> {
-    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+fn at(text: &str) -> Timestamp {
+    Offset::UTC
+        .to_timestamp(DateTime::strptime("%Y-%m-%d %H:%M:%S", text).unwrap())
         .unwrap()
-        .and_utc()
 }
 
 fn csv() -> String {
@@ -100,10 +100,7 @@ fn parquet_file() -> tempfile::NamedTempFile {
     .unwrap();
     let mut group = writer.next_row_group().unwrap();
 
-    let times: Vec<i64> = BARS
-        .iter()
-        .map(|bar| at(bar.0).timestamp_millis())
-        .collect();
+    let times: Vec<i64> = BARS.iter().map(|bar| at(bar.0).as_millisecond()).collect();
     let mut column = group.next_column().unwrap().unwrap();
     column
         .typed::<Int64Type>()

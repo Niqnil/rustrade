@@ -25,14 +25,25 @@
 //!
 //! # Point in time
 //! [`known_at`](Dividend::known_at) is the earliest instant the record's content is known to have
-//! been public. A dividend is public once declared: a provider that gives the declaration date
+//! been public, with one exception below: a fund's schedule declaration dates the ex-date but not
+//! the amount. A dividend is public once declared: a provider that gives the declaration date
 //! makes it known by the end of that day, the latest the date allows. One with no declaration
 //! date is known only from the start of its ex-date, so a backtest does not see it coming and a
 //! pricer misses it until it has gone ex. A record is never known later than it was fetched.
 //!
 //! A backtest that only uses records whose `known_at` is at or before its clock uses only
-//! dividends declared by then. That bounds when the content was public, not when a provider could
-//! return it.
+//! dividends declared by then. That bounds when the content was public (for a schedule
+//! declaration, the ex-date only), not when a provider could return it.
+//!
+//! **A declaration date can date the ex-date without dating the amount.** Some funds publish a
+//! whole year's distribution schedule at once, and a provider may give that publication as the
+//! declaration date of every distribution in it. The ex-date is public from then, but the amount
+//! only shortly before the ex-date. Alpha Vantage does this for SPY and IWM, whose declaration
+//! dates fall from over two months to more than a year before their ex-dates (as observed in
+//! 2026). For such a record, `known_at` is when the dividend's date became public, and using its
+//! amount from `known_at` is look-ahead. The record does not say which kind of declaration it
+//! holds; a caller that needs to know when the amount was public applies its own rule, such as
+//! treating the amount as a projection while the ex-date is far off.
 //!
 //! # Amounts
 //! [`amount`](Dividend::amount) is per share as paid, in the currency the stock is quoted in. It
@@ -40,7 +51,7 @@
 //! the bars a provider serves are often split-adjusted. Restating it on a split-adjusted basis,
 //! and projecting dividends not yet declared, are the caller's.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -64,19 +75,22 @@ pub struct Dividend {
     pub symbol: SmolStr,
     /// The first day the stock trades without the right to the dividend, in the local time of
     /// its listing exchange (New York for US issuers).
-    pub ex_date: NaiveDate,
+    pub ex_date: Date,
     /// The amount per share as paid, in the currency the stock is quoted in, not adjusted for
     /// later splits.
     pub amount: Decimal,
-    /// The day the issuer declared the dividend, where the provider gives it.
-    pub declaration_date: Option<NaiveDate>,
+    /// The day the issuer declared the dividend, where the provider gives it. For a fund that
+    /// publishes a year's schedule at once it can be the schedule's date, before the amount was
+    /// public; see ["Point in time"](self#point-in-time).
+    pub declaration_date: Option<Date>,
     /// The day holders of record are entitled to the dividend, where the provider gives it.
-    pub record_date: Option<NaiveDate>,
+    pub record_date: Option<Date>,
     /// The day the dividend is paid, where the provider gives it.
-    pub payment_date: Option<NaiveDate>,
-    /// The earliest instant this record's content is known to have been public. See
+    pub payment_date: Option<Date>,
+    /// The earliest instant this record's content is known to have been public: for a dividend
+    /// declared in a year's schedule, its date but not necessarily its amount. See
     /// ["Point in time"](self#point-in-time).
-    pub known_at: DateTime<Utc>,
+    pub known_at: Timestamp,
     /// Where the record came from.
     pub source: DividendProvenance,
 }
@@ -86,14 +100,14 @@ impl Dividend {
     /// `known_at`, reported by `source`, with no declaration, record or payment date.
     ///
     /// ```
-    /// use chrono::{NaiveDate, TimeZone, Utc};
+    /// use jiff::{Timestamp, civil::Date};
     /// use rust_decimal_macros::dec;
     /// use rustrade_data::dividends::{Dividend, DividendProvenance, DividendProvider};
     ///
-    /// let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-    /// let fetched = Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap();
+    /// let day = jiff::civil::date;
+    /// let fetched = "2026-11-24T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
     /// // Known from the end of its declaration date, 00:00 New York on 18 November.
-    /// let known_at = Utc.with_ymd_and_hms(2026, 11, 18, 5, 0, 0).unwrap();
+    /// let known_at = "2026-11-18T05:00:00Z".parse::<jiff::Timestamp>().unwrap();
     /// let dividend = Dividend::new(
     ///     "XYZ",
     ///     day(2026, 12, 2),
@@ -107,9 +121,9 @@ impl Dividend {
     /// ```
     pub fn new(
         symbol: impl Into<SmolStr>,
-        ex_date: NaiveDate,
+        ex_date: Date,
         amount: Decimal,
-        known_at: DateTime<Utc>,
+        known_at: Timestamp,
         source: DividendProvenance,
     ) -> Self {
         Self {
@@ -125,7 +139,7 @@ impl Dividend {
     }
 
     /// With the day the issuer declared the dividend.
-    pub fn with_declaration_date(self, date: NaiveDate) -> Self {
+    pub fn with_declaration_date(self, date: Date) -> Self {
         Self {
             declaration_date: Some(date),
             ..self
@@ -133,7 +147,7 @@ impl Dividend {
     }
 
     /// With the record date.
-    pub fn with_record_date(self, date: NaiveDate) -> Self {
+    pub fn with_record_date(self, date: Date) -> Self {
         Self {
             record_date: Some(date),
             ..self
@@ -141,7 +155,7 @@ impl Dividend {
     }
 
     /// With the payment date.
-    pub fn with_payment_date(self, date: NaiveDate) -> Self {
+    pub fn with_payment_date(self, date: Date) -> Self {
         Self {
             payment_date: Some(date),
             ..self
@@ -161,12 +175,12 @@ pub struct DividendProvenance {
     /// The provider's own identifier for the record, where it has one.
     pub record_id: Option<SmolStr>,
     /// When this library fetched the record.
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 impl DividendProvenance {
     /// A record from `provider`, fetched at `observed_at`, with no record identifier.
-    pub fn new(provider: DividendProvider, observed_at: DateTime<Utc>) -> Self {
+    pub fn new(provider: DividendProvider, observed_at: Timestamp) -> Self {
         Self {
             provider,
             record_id: None,
@@ -197,13 +211,13 @@ pub enum DividendProvider {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use rust_decimal_macros::dec;
 
     #[test]
     fn a_dividend_starts_without_optional_dates_and_takes_each_on_its_own() {
-        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        let at = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+        let day = jiff::civil::date;
+        let at = "2026-01-02T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let source = DividendProvenance::new(DividendProvider::AlphaVantage, at);
         let dividend = Dividend::new("XYZ", day(2026, 2, 1), dec!(0.5), at, source.clone());
         assert_eq!(

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -29,8 +29,8 @@ pub struct OptionContract<AssetKey> {
     pub exercise: OptionExercise,
     #[serde(default)]
     pub settlement: OptionSettlement,
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub expiry: DateTime<Utc>,
+    #[serde(with = "crate::epoch_millis")]
+    pub expiry: Timestamp,
     pub strike: Decimal,
 }
 /// [`OptionContract`] kind - Put or Call.
@@ -147,6 +147,22 @@ mod tests {
         let contract: OptionContract<String> = serde_json::from_str(json).unwrap();
 
         assert_eq!(contract.settlement, OptionSettlement::Physical);
+    }
+
+    #[test]
+    fn the_expiry_is_written_as_whole_milliseconds_since_the_epoch() {
+        let mut contract = contract(OptionSettlement::Physical);
+        contract.expiry = "2026-11-20T21:00:00.123456789Z".parse().unwrap();
+
+        let json = serde_json::to_value(&contract).unwrap();
+        assert_eq!(json["expiry"], serde_json::json!(1_795_208_400_123_i64));
+
+        // Below a millisecond is dropped, so the expiry reads back to the millisecond.
+        let back: OptionContract<String> = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            back.expiry,
+            "2026-11-20T21:00:00.123Z".parse::<Timestamp>().unwrap()
+        );
     }
 
     #[test]

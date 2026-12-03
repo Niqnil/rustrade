@@ -156,12 +156,12 @@ fn ratio(factor: Decimal) -> (Decimal, Decimal) {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
     use rust_decimal_macros::dec;
     use rustrade_instrument::corporate_action::SplitRatio;
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i16, m: i8, d: i8) -> Date {
+        jiff::civil::date(y, m, d)
     }
 
     fn split_ratio(action: &CorporateAction<SmolStr>) -> Decimal {

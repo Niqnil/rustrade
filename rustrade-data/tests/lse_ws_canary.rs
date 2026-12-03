@@ -164,8 +164,9 @@
 #![cfg(feature = "lse")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use futures_util::{Stream, StreamExt};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 use rustrade_data::{
     Identifier,
     error::DataError,
@@ -248,7 +249,7 @@ const MIN_TICKS_PER_SECOND: usize = 1;
 /// Wide enough to absorb clock skew and a quiet minute on a thin symbol, and far narrower than any
 /// epoch or timezone misread: those miss by decades or by whole hours. Only crypto is held to this,
 /// because only crypto never closes — see the module header.
-const MAX_TICK_AGE: ChronoDuration = ChronoDuration::minutes(10);
+const MAX_TICK_AGE: SignedDuration = SignedDuration::from_mins(10);
 
 /// How far behind now a tick may be stamped on a venue that **keeps market hours**.
 ///
@@ -257,12 +258,12 @@ const MAX_TICK_AGE: ChronoDuration = ChronoDuration::minutes(10);
 /// a Sunday is two days old and entirely correct. This band contains any weekend or holiday closure
 /// while still being narrower than an epoch-scale misread by decades, so it keeps the signal that
 /// survives a closed market and drops the one that cannot.
-const MAX_CLOSED_VENUE_TICK_AGE: ChronoDuration = ChronoDuration::days(7);
+const MAX_CLOSED_VENUE_TICK_AGE: SignedDuration = SignedDuration::from_hours(168);
 
 /// How far ahead of now a live tick may be stamped.
 ///
 /// Non-zero only for clock skew — the provider stamps in the past by construction.
-const MAX_TICK_LEAD: ChronoDuration = ChronoDuration::minutes(2);
+const MAX_TICK_LEAD: SignedDuration = SignedDuration::from_mins(2);
 
 /// Build a subscriber, or `None` when the key is **absent** (skip rather than fail).
 ///
@@ -299,10 +300,10 @@ fn cfd(base: &str) -> MarketDataInstrument {
 /// why the bound is a parameter rather than a constant.
 fn assert_stamped_plausibly(
     instrument: &MarketDataInstrument,
-    time_exchange: DateTime<Utc>,
-    max_age: ChronoDuration,
+    time_exchange: Timestamp,
+    max_age: SignedDuration,
 ) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let age = now - time_exchange;
 
     assert!(
@@ -404,13 +405,13 @@ fn assert_every_frame_decoded(failures: &Arc<AtomicUsize>) {
 async fn collect_first_tick_per_instrument<S>(
     mut stream: S,
     expected: &[MarketDataInstrument],
-    max_age: ChronoDuration,
-) -> (Vec<MarketDataInstrument>, Option<DateTime<Utc>>)
+    max_age: SignedDuration,
+) -> (Vec<MarketDataInstrument>, Option<Timestamp>)
 where
     S: Stream<Item = Event<ExchangeId, MarketEvent<MarketDataInstrument, PublicTrade>>> + Unpin,
 {
     let mut pending = expected.to_vec();
-    let mut newest: Option<DateTime<Utc>> = None;
+    let mut newest: Option<Timestamp> = None;
     let deadline = Instant::now() + DELIVERY_TIMEOUT;
 
     // One deadline governs the whole wait, so there is no per-iteration clock arithmetic and no
@@ -711,7 +712,7 @@ async fn a_cfd_tick_decodes_to_a_plausible_instant() {
              market hours, so this is most likely closed rather than broken. The space-separated \
              timestamp spelling was NOT exercised; rerun while the market is open.",
         ),
-        Some(newest) if Utc::now() - newest > MAX_TICK_AGE => println!(
+        Some(newest) if Timestamp::now() - newest > MAX_TICK_AGE => println!(
             "CANARY_SKIP: the newest tick is stamped {newest}, older than {MAX_TICK_AGE} - the \
              session has closed and the provider is serving its last print. The spelling decoded \
              plausibly, but recency was NOT exercised; rerun while the market is open.",
@@ -841,11 +842,11 @@ const OPTION_CONTRACTS: usize = 10;
 ///
 /// Past the print tape's settle margin, which refuses a range ending closer to now than that
 /// because the provider can serve one incomplete, with a margin on top for clock skew.
-const OPEN_PROBE_END: ChronoDuration = ChronoDuration::seconds(90);
+const OPEN_PROBE_END: SignedDuration = SignedDuration::from_secs(90);
 
 /// 15:00 UTC is inside the US options session on both sides of the DST change, so a minute there
 /// on a recent weekday supplies contracts to spell and subscribe when the market is shut now.
-const CLOSED_PROBE_TIME: chrono::NaiveTime = chrono::NaiveTime::from_hms_opt(15, 0, 0).unwrap();
+const CLOSED_PROBE_TIME: jiff::civil::Time = jiff::civil::time(15, 0, 0, 0);
 
 /// The instrument a caller would register for `contract`.
 ///
@@ -858,11 +859,9 @@ fn option_instrument(contract: &LseOptionContract) -> MarketDataInstrument {
         MarketDataInstrumentKind::Option(MarketDataOptionContract {
             kind: contract.kind,
             exercise: OptionExercise::American,
-            expiry: contract
-                .expiry
-                .and_hms_opt(20, 0, 0)
-                .expect("20:00 is a valid time")
-                .and_utc(),
+            expiry: Offset::UTC
+                .to_timestamp(contract.expiry.at(20, 0, 0, 0))
+                .expect("a listed expiry is within the range of an instant"),
             strike: contract.strike,
         }),
     ))
@@ -875,11 +874,11 @@ fn option_instrument(contract: &LseOptionContract) -> MarketDataInstrument {
 /// either way the print signal cannot be judged, so contracts are taken from a recent session
 /// instead.
 async fn option_tape(client: &LseClient) -> (Vec<LseOptionPrint>, bool) {
-    let end = Utc::now() - OPEN_PROBE_END;
+    let end = Timestamp::now() - OPEN_PROBE_END;
     let recent = client
         .collect_option_flow(
             Some(OPTIONS_UNDERLYING),
-            end - ChronoDuration::minutes(1),
+            end - SignedDuration::from_mins(1),
             end,
         )
         .await
@@ -889,19 +888,24 @@ async fn option_tape(client: &LseClient) -> (Vec<LseOptionPrint>, bool) {
         return (recent, true);
     }
 
-    let today = Utc::now().date_naive();
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
     for days_back in 1..=7 {
-        let day = today - ChronoDuration::days(days_back);
-        if matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        let day = today - SignedDuration::from_hours(24 * days_back);
+        if matches!(
+            day.weekday(),
+            jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+        ) {
             continue;
         }
 
-        let start = day.and_time(CLOSED_PROBE_TIME).and_utc();
+        let start = Offset::UTC
+            .to_timestamp(day.to_datetime(CLOSED_PROBE_TIME))
+            .unwrap();
         let prints = client
             .collect_option_flow(
                 Some(OPTIONS_UNDERLYING),
                 start,
-                start + ChronoDuration::minutes(1),
+                start + SignedDuration::from_mins(1),
             )
             .await
             .expect("option flow fetch");

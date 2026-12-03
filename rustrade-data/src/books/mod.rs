@@ -1,6 +1,6 @@
 use crate::subscription::book::OrderBookEvent;
-use chrono::{DateTime, Utc};
 use derive_more::Display;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -18,7 +18,7 @@ pub mod map;
 /// Serves double duty as both the constructor argument
 /// ([`OrderBook::new`]/[`OrderBook::from_sides`]) and the stored field, so
 /// `update`/`snapshot` are one-line copies. The named fields prevent
-/// transposition of the two same-typed `Option<DateTime<Utc>>` times.
+/// transposition of the two same-typed `Option<Timestamp>` times.
 ///
 /// Each timestamp carries exactly one honest meaning; staleness *policy* is left
 /// to the consumer (compose over the accessors).
@@ -27,11 +27,11 @@ pub struct OrderBookTimes {
     /// Matching-engine time (`"T"` on Binance futures). `None` when the venue
     /// doesn't supply it (Binance spot, IBKR, ...). Latency/engine audit — not a
     /// liveness signal.
-    pub time_engine: Option<DateTime<Utc>>,
+    pub time_engine: Option<Timestamp>,
     /// Venue event/broadcast time (`"E"` on Binance, `ts` on Bybit). `None` when
     /// the venue supplies none (IBKR; Binance spot REST seed). Feed-lag-aware
     /// liveness where present.
-    pub time_exchange: Option<DateTime<Utc>>,
+    pub time_exchange: Option<Timestamp>,
     /// Local ingestion wall-clock — ALWAYS present once a revision is applied.
     /// Universal liveness floor; use when `time_exchange` is `None` (e.g. IBKR).
     ///
@@ -39,7 +39,7 @@ pub struct OrderBookTimes {
     /// manager placeholder before the first event) carries the epoch (1970) here
     /// — desirable for a liveness floor (reads as stale → consumer fail-closes
     /// until the first revision), but it is NOT a real ingestion time.
-    pub time_received: DateTime<Utc>,
+    pub time_received: Timestamp,
 }
 
 /// Normalised [`OrderBook`] snapshot.
@@ -117,7 +117,7 @@ impl OrderBook {
     /// `None` when the venue doesn't supply matching-engine time (Binance spot,
     /// IBKR, ...). This is for latency / engine audit — **not** a liveness signal;
     /// use [`OrderBook::time_exchange`]/[`OrderBook::time_received`] for staleness.
-    pub fn time_engine(&self) -> Option<DateTime<Utc>> {
+    pub fn time_engine(&self) -> Option<Timestamp> {
         self.times.time_engine
     }
 
@@ -132,7 +132,7 @@ impl OrderBook {
     ///
     /// Note the asymmetry with `MarketEvent::time_exchange` (non-`Option`, with a
     /// local fallback): here `None` means "the venue gave nothing".
-    pub fn time_exchange(&self) -> Option<DateTime<Utc>> {
+    pub fn time_exchange(&self) -> Option<Timestamp> {
         self.times.time_exchange
     }
 
@@ -146,7 +146,7 @@ impl OrderBook {
     /// A default/pre-population book ([`OrderBook::default`]) reports the epoch
     /// (1970) here, so it reads as stale until the first revision — the intended
     /// liveness-floor behaviour.
-    pub fn time_received(&self) -> DateTime<Utc> {
+    pub fn time_received(&self) -> Timestamp {
         self.times.time_received
     }
 
@@ -611,9 +611,9 @@ mod tests {
 
         fn times(received_ms: i64) -> OrderBookTimes {
             OrderBookTimes {
-                time_engine: Some(DateTime::from_timestamp_millis(1).unwrap()),
-                time_exchange: Some(DateTime::from_timestamp_millis(2).unwrap()),
-                time_received: DateTime::from_timestamp_millis(received_ms).unwrap(),
+                time_engine: Some(Timestamp::from_millisecond(1).unwrap()),
+                time_exchange: Some(Timestamp::from_millisecond(2).unwrap()),
+                time_received: Timestamp::from_millisecond(received_ms).unwrap(),
             }
         }
 
@@ -623,8 +623,8 @@ mod tests {
 
             let newer = OrderBookTimes {
                 time_engine: None,
-                time_exchange: Some(DateTime::from_timestamp_millis(999).unwrap()),
-                time_received: DateTime::from_timestamp_millis(1000).unwrap(),
+                time_exchange: Some(Timestamp::from_millisecond(999).unwrap()),
+                time_received: Timestamp::from_millisecond(1000).unwrap(),
             };
             let update = OrderBook::new(2, newer, vec![Level::new(50, 1)], vec![]);
             book.update(&OrderBookEvent::Update(update));
@@ -642,8 +642,8 @@ mod tests {
 
             let newer = OrderBookTimes {
                 time_engine: None,
-                time_exchange: Some(DateTime::from_timestamp_millis(999).unwrap()),
-                time_received: DateTime::from_timestamp_millis(1000).unwrap(),
+                time_exchange: Some(Timestamp::from_millisecond(999).unwrap()),
+                time_received: Timestamp::from_millisecond(1000).unwrap(),
             };
             let snapshot = OrderBook::new(2, newer, vec![Level::new(60, 1)], vec![]);
             book.update(&OrderBookEvent::Snapshot(snapshot));

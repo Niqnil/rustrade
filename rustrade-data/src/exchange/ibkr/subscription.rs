@@ -1,7 +1,7 @@
 //! IBKR subscription types.
 
 use super::candles::IbkrCandleRequest;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rustrade_instrument::instrument::name::InstrumentNameExchange;
 use serde::{Deserialize, Serialize};
 
@@ -128,7 +128,7 @@ pub enum IbkrSubscriptionKind {
 impl IbkrSubscriptionKind {
     /// Why a subscription of this kind cannot be made at `now`, if it cannot: the checks the
     /// constructors make, for a subscription built or deserialized without them.
-    pub(super) fn refusal(&self, now: DateTime<Utc>) -> Option<String> {
+    pub(super) fn refusal(&self, now: Timestamp) -> Option<String> {
         match self {
             Self::Depth { rows } if !(1..=20).contains(rows) => {
                 Some(format!("IB depth rows must be 1-20, got {rows}"))
@@ -145,13 +145,12 @@ impl IbkrSubscriptionKind {
 mod tests {
     use super::*;
     use crate::exchange::ibkr::candles::{IbkrBarSource, IbkrLiveBarSize};
+    use jiff::SignedDuration;
     use rustrade_instrument::instrument::name::InstrumentNameExchange;
 
     #[test]
     fn refusal_checks_depth_rows_and_candle_since() {
-        let now = DateTime::parse_from_rfc3339("2026-11-23T14:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = "2026-11-23T14:30:00Z".parse::<Timestamp>().unwrap();
         for rows in [0, 21, -1] {
             let reason = IbkrSubscriptionKind::Depth { rows }.refusal(now).unwrap();
             assert!(reason.contains(&format!("got {rows}")), "{reason}");
@@ -171,7 +170,7 @@ mod tests {
             IbkrSubscriptionKind::Candles(request.clone()).refusal(now),
             None
         );
-        let late = request.with_since(now + chrono::TimeDelta::minutes(5));
+        let late = request.with_since(now + SignedDuration::from_mins(5));
         assert!(IbkrSubscriptionKind::Candles(late).refusal(now).is_some());
     }
 

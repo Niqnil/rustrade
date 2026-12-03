@@ -29,7 +29,7 @@ use std::{
     },
 };
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::{
@@ -86,7 +86,7 @@ fn load_config() -> Config {
     serde_json::from_reader(reader).expect("backtest_config.json must deserialize")
 }
 
-fn ts(raw: &str) -> DateTime<Utc> {
+fn ts(raw: &str) -> Timestamp {
     raw.parse().unwrap()
 }
 
@@ -96,7 +96,7 @@ fn candle(close_time: &str, close: Decimal) -> ScriptItem {
 }
 
 /// [`candle`] for a timestamp that is computed rather than written out.
-fn candle_at(close_time: DateTime<Utc>, close: Decimal) -> ScriptItem {
+fn candle_at(close_time: Timestamp, close: Decimal) -> ScriptItem {
     Ok(MarketStreamEvent::Item(MarketEvent {
         time_exchange: close_time,
         time_received: close_time,
@@ -379,7 +379,7 @@ async fn a_run_cancelled_by_a_failing_sibling_does_not_leak_its_tasks() {
         (0..VICTIM_EVENTS)
             .map(|index| {
                 candle_at(
-                    first_close + chrono::TimeDelta::minutes(index as i64),
+                    first_close + SignedDuration::from_mins(index as i64),
                     dec!(60_000),
                 )
             })
