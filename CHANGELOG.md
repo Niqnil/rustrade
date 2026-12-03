@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
+  quote, LULD and status decoders share the change. Each message names its kind in `T`, and the
+  decoders read it through a serde internally tagged enum, which copies every other field into a
+  buffer before reading the message from that copy, including messages of another kind that are
+  then discarded. They now read `T` first, as Alpaca writes it, and decode the message straight
+  from the frame or skip it as they read it, buffering only a message whose `T` comes later. On
+  stock trade frames, 30–33% less time per frame (1, 10 and 100 trades); the other kinds were not
+  timed. What each stream yields from a frame Alpaca sends is unchanged.
+
 - **The Massive shared connection routes a trade faster** (`rustrade-data`). It read the field
   that names a forex quote's pair, which on a stock, option or crypto trade is the price, through
   a reader that buffered every number before discarding it. It now skips a non-string value as it

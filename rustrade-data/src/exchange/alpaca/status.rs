@@ -49,7 +49,7 @@
 
 use super::{
     channel::AlpacaChannel,
-    decode::{AlpacaDecoder, AlpacaMessage},
+    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind},
 };
 use crate::{
     Identifier,
@@ -108,31 +108,12 @@ impl AlpacaMessage for AlpacaStatus {
 #[derive(Debug)]
 pub struct AlpacaStatusMessage(Vec<AlpacaStatus>);
 
-/// Dispatches on the message type in one parse pass, skipping any other type.
-#[derive(Deserialize)]
-#[serde(tag = "T")]
-enum AlpacaArrayStatusMsg {
-    #[serde(rename = "s")]
-    Status(AlpacaStatus),
-    #[serde(other)]
-    Other,
-}
-
 impl<'de> Deserialize<'de> for AlpacaStatusMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let messages = Vec::<AlpacaArrayStatusMsg>::deserialize(deserializer)?;
-        Ok(Self(
-            messages
-                .into_iter()
-                .filter_map(|message| match message {
-                    AlpacaArrayStatusMsg::Status(status) => Some(status),
-                    AlpacaArrayStatusMsg::Other => None,
-                })
-                .collect(),
-        ))
+        messages_of_kind(deserializer, "s").map(Self)
     }
 }
 
