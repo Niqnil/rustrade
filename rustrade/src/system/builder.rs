@@ -225,7 +225,9 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
 
     /// Optionally set who settles expiring contracts on `exchange`'s instruments.
     ///
-    /// See [`EngineStateBuilder::expiry_handling`]. For the same exchange the last call wins.
+    /// See [`EngineStateBuilder::expiry_handling`]. For the same exchange the last call wins. An
+    /// exchange none of the instruments trades on makes [`Self::build`] return
+    /// [`RustradeError::EngineStateBuild`].
     pub fn expiry_handling(mut self, exchange: ExchangeId, handling: ExpiryHandling) -> Self {
         self.expiry_handling.insert(exchange, handling);
         self
@@ -767,6 +769,23 @@ mod tests {
         assert_eq!(
             error,
             RustradeError::EngineStateBuild(EngineStateBuildError::UnknownBalanceAsset(eth))
+        );
+    }
+
+    /// Expiry handling for an exchange none of the instruments trades on fails the build with
+    /// [`RustradeError::EngineStateBuild`] rather than being ignored.
+    #[test]
+    fn expiry_handling_for_an_exchange_without_instruments_fails_the_build() {
+        let instruments = IndexedInstruments::new([instrument(EXECUTION, "btc", "usdt")]);
+
+        let error = SystemBuilder::new(system_args(&instruments))
+            .expiry_handling(DATA, ExpiryHandling::Venue)
+            .build::<EngineEvent, _>()
+            .err()
+            .expect("expiry handling for an exchange without instruments must fail the build");
+        assert_eq!(
+            error,
+            RustradeError::EngineStateBuild(EngineStateBuildError::UnknownExpiryExchange(DATA))
         );
     }
 
