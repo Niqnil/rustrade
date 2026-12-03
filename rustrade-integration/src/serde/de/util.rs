@@ -26,33 +26,54 @@ where
 
 /// Deserialise a string and pass it to `parse`, wherever the deserializer holds it: borrowed,
 /// unescaped or owned. Reading it as `&str` instead fails on the last two.
+///
+/// A string borrowed from the input is parsed after the deserializer returns it, as a plain `&str`
+/// read would be. Parsing it inside the visitor, as the other two must be, measured about 6%
+/// slower over a book of 40 levels: the parsed value then travels back through the deserializer.
 fn parse_str<'de, D, T, E>(
     deserializer: D,
-    parse: impl FnOnce(&str) -> Result<T, E>,
+    parse: impl Fn(&str) -> Result<T, E>,
 ) -> Result<T, D::Error>
 where
     D: serde::de::Deserializer<'de>,
     E: std::fmt::Display,
 {
-    deserializer.deserialize_str(ParseStr(parse))
+    match deserializer.deserialize_str(ParseStr(&parse))? {
+        HeldStr::Borrowed(value) => parse(value).map_err(serde::de::Error::custom),
+        HeldStr::Parsed(value) => Ok(value),
+    }
 }
 
-/// The visitor of [`parse_str`]: a borrowed or owned string reaches `visit_str` by default.
-struct ParseStr<F>(F);
+/// What [`ParseStr`] hands back: a string borrowed from the input, still to parse, or the value
+/// parsed from a string the deserializer holds only for the call.
+enum HeldStr<'de, T> {
+    Borrowed(&'de str),
+    Parsed(T),
+}
 
-impl<T, E, F> serde::de::Visitor<'_> for ParseStr<F>
+/// The visitor of [`parse_str`]: an unescaped or owned string reaches `visit_str` by default.
+struct ParseStr<'a, F>(&'a F);
+
+impl<'de, T, E, F> serde::de::Visitor<'de> for ParseStr<'_, F>
 where
     E: std::fmt::Display,
-    F: FnOnce(&str) -> Result<T, E>,
+    F: Fn(&str) -> Result<T, E>,
 {
-    type Value = T;
+    type Value = HeldStr<'de, T>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("a string")
     }
 
-    fn visit_str<Error: serde::de::Error>(self, value: &str) -> Result<T, Error> {
-        (self.0)(value).map_err(Error::custom)
+    fn visit_borrowed_str<Error: serde::de::Error>(
+        self,
+        value: &'de str,
+    ) -> Result<Self::Value, Error> {
+        Ok(HeldStr::Borrowed(value))
+    }
+
+    fn visit_str<Error: serde::de::Error>(self, value: &str) -> Result<Self::Value, Error> {
+        (self.0)(value).map(HeldStr::Parsed).map_err(Error::custom)
     }
 }
 
@@ -365,6 +386,11 @@ mod tests {
             serde_json::from_str::<StrU64>(r#""12\u00334""#).unwrap(),
             want
         );
+        // Borrowed from a `&Value`.
+        assert_eq!(
+            <StrU64 as serde::Deserialize>::deserialize(&serde_json::json!("1234")).unwrap(),
+            want
+        );
         // Owned: from a `Value`, and from a reader, which can lend no string.
         assert_eq!(
             serde_json::from_value::<StrU64>(serde_json::json!("1234")).unwrap(),
@@ -397,6 +423,9 @@ mod tests {
     #[test]
     fn a_string_that_does_not_parse_or_is_not_a_string_is_refused() {
         let error = serde_json::from_str::<StrU64>(r#""12x4""#).unwrap_err();
+        assert!(error.to_string().contains("invalid digit"), "{error}");
+        // Unescaped, so parsed inside the visitor: `\u0078` is `x`.
+        let error = serde_json::from_str::<StrU64>(r#""12\u00784""#).unwrap_err();
         assert!(error.to_string().contains("invalid digit"), "{error}");
         let error = serde_json::from_str::<StrU64>("1234").unwrap_err();
         assert!(error.to_string().contains("expected a string"), "{error}");
