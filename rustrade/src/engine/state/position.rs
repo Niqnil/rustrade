@@ -824,7 +824,9 @@ impl PositionSeed {
 }
 
 /// Why a [`PositionSeed`] was rejected by
-/// [`EngineStateBuilder::try_build`](crate::engine::state::builder::EngineStateBuilder::try_build).
+/// [`EngineStateBuilder::try_build`](crate::engine::state::builder::EngineStateBuilder::try_build),
+/// which returns it inside
+/// [`EngineStateBuildError::Position`](crate::engine::state::builder::EngineStateBuildError::Position).
 ///
 /// A position restored from a checkpoint
 /// ([`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions))

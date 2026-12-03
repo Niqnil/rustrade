@@ -1,5 +1,5 @@
 use crate::{
-    engine::{in_flight::InFlightDeadlineError, state::position::PositionSeedError},
+    engine::{in_flight::InFlightDeadlineError, state::builder::EngineStateBuildError},
     execution::{
         error::ExecutionError,
         sim::{SimStartError, SimStepError},
@@ -118,13 +118,13 @@ pub enum RustradeError {
         limit: usize,
     },
 
-    /// A position seeded into the engine's starting state was invalid — see
-    /// [`PositionSeedError`].
+    /// The data given for the engine's starting state was invalid, such as a position seed or a
+    /// balance for an asset the instruments do not include — see [`EngineStateBuildError`].
     ///
     /// # Appended deliberately
     /// See [`BacktestMarketData`](Self::BacktestMarketData) — new variants belong at the end.
-    #[error("position seed: {0}")]
-    PositionSeed(#[from] PositionSeedError),
+    #[error("engine state build: {0}")]
+    EngineStateBuild(#[from] EngineStateBuildError),
 
     /// An in-flight deadline override was invalid — see [`InFlightDeadlineError`].
     ///

@@ -238,6 +238,9 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     ///
     /// Note the internal implementation uses a `HashMap`, so duplicate
     /// `ExchangeAsset<AssetNameInternal>` keys are overwritten.
+    ///
+    /// A balance for an exchange asset the instruments do not include makes [`Self::build`]
+    /// return [`RustradeError::EngineStateBuild`].
     pub fn balances<BalanceIter, KeyedBalance>(mut self, balances: BalanceIter) -> Self
     where
         BalanceIter: IntoIterator<Item = KeyedBalance>,
@@ -257,7 +260,7 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     /// See [`EngineStateBuilder::positions`]. The engine built here uses
     /// [`OmsMode::Netting`](crate::engine::state::position::OmsMode::Netting), so a seed may name
     /// only the netting slot. An invalid seed makes [`Self::build`] return
-    /// [`RustradeError::PositionSeed`]. Repeated calls append.
+    /// [`RustradeError::EngineStateBuild`]. Repeated calls append.
     pub fn positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionSeed>,
@@ -615,7 +618,10 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panicking on a bad fixture is acceptable
 mod tests {
     use super::*;
-    use crate::engine::state::position::{PositionId, PositionSeedError};
+    use crate::engine::state::{
+        builder::EngineStateBuildError,
+        position::{PositionId, PositionSeedError},
+    };
     use crate::{
         EngineEvent,
         engine::{
@@ -702,7 +708,7 @@ mod tests {
     }
 
     /// `SystemBuilder::positions` reaches the engine's starting state, and an invalid seed is
-    /// returned as [`RustradeError::PositionSeed`] rather than panicking.
+    /// returned as [`RustradeError::EngineStateBuild`] rather than panicking.
     #[test]
     fn position_seeds_reach_the_engine_state_or_fail_the_build() {
         let instruments = IndexedInstruments::new([instrument(EXECUTION, "btc", "usdt")]);
@@ -734,10 +740,33 @@ mod tests {
             .expect("a zero-quantity seed must fail the build");
         assert_eq!(
             error,
-            RustradeError::PositionSeed(PositionSeedError::NonPositiveQuantity {
-                instrument: name,
-                quantity_abs: Decimal::ZERO,
-            })
+            RustradeError::EngineStateBuild(EngineStateBuildError::Position(
+                PositionSeedError::NonPositiveQuantity {
+                    instrument: name,
+                    quantity_abs: Decimal::ZERO,
+                }
+            ))
+        );
+    }
+
+    /// A balance for an asset the instruments do not include fails the build with
+    /// [`RustradeError::EngineStateBuild`] rather than panicking.
+    #[test]
+    fn a_balance_for_an_unindexed_asset_fails_the_build() {
+        let instruments = IndexedInstruments::new([instrument(EXECUTION, "btc", "usdt")]);
+        let eth = ExchangeAsset::new(EXECUTION, AssetNameInternal::new("eth"));
+
+        let error = SystemBuilder::new(system_args(&instruments))
+            .balances([Keyed::new(
+                eth.clone(),
+                Balance::new(Decimal::ONE, Decimal::ONE),
+            )])
+            .build::<EngineEvent, _>()
+            .err()
+            .expect("a balance for an unindexed asset must fail the build");
+        assert_eq!(
+            error,
+            RustradeError::EngineStateBuild(EngineStateBuildError::UnknownBalanceAsset(eth))
         );
     }
 
