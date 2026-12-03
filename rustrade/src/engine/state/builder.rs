@@ -318,8 +318,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// see [`Self::restored_positions`]. Both are returned as [`EngineStateBuildError::Position`].
     ///
     /// A balance is rejected as [`EngineStateBuildError::UnknownBalanceAsset`] if it names an
-    /// exchange asset the [`IndexedInstruments`] do not index. Balances are checked before
-    /// positions, so a builder with both kinds of fault reports a balance.
+    /// exchange asset the [`IndexedInstruments`] do not index. Only one is reported: with several,
+    /// which one is unspecified. Balances are checked before positions, so a builder with both
+    /// kinds of fault reports a balance.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not

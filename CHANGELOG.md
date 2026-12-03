@@ -33,11 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new
-  `PositionSeedError::DuplicateOrder` (and `build` panics, as for the other seed errors). Before,
-  they were accepted, and a charge on that order's loan matched both positions and was left out
-  as `CarryUpdate::SeveralOpen` at the first charge, possibly hours into a session. The same order
-  on two instruments is still accepted. Positions restored from a checkpoint are not refused: a
-  live hedging engine can itself list one order in two open positions, when a late fill it can no
+  `PositionSeedError::DuplicateOrder`, inside `EngineStateBuildError::Position` (see the entry
+  below), and `build` panics, as for the other seed errors. Before, they were accepted, and a
+  charge on that order's loan matched both positions and was left out as
+  `CarryUpdate::SeveralOpen` at the first charge, possibly hours into a session. The same order on
+  two instruments is still accepted. Positions restored from a checkpoint are not refused: a live
+  hedging engine can itself list one order in two open positions, when a late fill it can no
   longer route opens a position of its own.
 
 - **A starting balance for an asset the instruments do not include is an error, not a panic**
@@ -48,7 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returned before for an invalid seed or restored position. `RustradeError::PositionSeed` is
   renamed `RustradeError::EngineStateBuild` and holds an `EngineStateBuildError`, so
   `SystemBuilder::build` returns the balance case too. `EngineStateBuilder::build` still panics on
-  either.
+  either. To migrate, match `EngineStateBuildError::Position(error)` where you matched a
+  `PositionSeedError` from `try_build`, and convert your own error type from
+  `EngineStateBuildError` where it converted from `PositionSeedError`. The serialised form of the
+  `RustradeError` variant changes with it, from `{"PositionSeed": ..}` to
+  `{"EngineStateBuild": {"Position": ..}}`.
 
 ### Fixed
 
