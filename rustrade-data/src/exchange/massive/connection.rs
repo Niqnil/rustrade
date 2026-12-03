@@ -484,14 +484,17 @@ where
     deserializer.deserialize_any(TextOnly)
 }
 
-/// Visits any value, keeping it only if it is a string.
+/// Visits any value serde_json reads, keeping it only if it is a string.
+///
+/// It handles what serde_json's `deserialize_any` produces: a string, a bool, an integer that fits
+/// 64 bits, a float, null, an array or an object. Any other kind of value is an error.
 struct TextOnly;
 
 impl<'de> Visitor<'de> for TextOnly {
     type Value = Option<SmolStr>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("any value")
+        formatter.write_str("any JSON value")
     }
 
     fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
@@ -506,15 +509,7 @@ impl<'de> Visitor<'de> for TextOnly {
         Ok(None)
     }
 
-    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
         Ok(None)
     }
 
@@ -524,14 +519,6 @@ impl<'de> Visitor<'de> for TextOnly {
 
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
         Ok(None)
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {

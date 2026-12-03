@@ -10,6 +10,10 @@
 //!
 //! - `<venue>/route/<n>`: the shared connection's read of a frame of `n` trades, with no stream
 //!   attached, so nothing is delivered: the routing parse alone, through the crate's own code.
+//!   Each trade still reaches the lookup of the stream that would hold it, which a setup check
+//!   confirms. Delivery is not timed: the tally of each stream's share of the frame, and the copy
+//!   of the frame, or of a stream's part of it, sent to each stream. These are the router's other
+//!   work per frame.
 //! - `<venue>/stream/<n>`: the same frame decoded into the message type the venue's trade stream
 //!   reads.
 //!
@@ -28,7 +32,19 @@ use rustrade_data::exchange::{
 };
 use rustrade_integration::protocol::websocket::WsMessage;
 use serde::de::DeserializeOwned;
-use std::hint::black_box;
+use std::{
+    fmt,
+    hint::black_box,
+    sync::{Arc, Mutex},
+};
+use tracing::{
+    Event, Level, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt},
+};
 
 criterion::criterion_main!(benchmark_shared_routing);
 
@@ -87,7 +103,7 @@ fn venue_group<'a>(
     group
 }
 
-/// Times the shared connection's read of `frame`.
+/// Times the shared connection's read of `frame`, after checking once that it routes.
 fn bench_route(
     group: &mut BenchmarkGroup<'_, WallTime>,
     trades: usize,
@@ -95,6 +111,7 @@ fn bench_route(
     read: fn(&WsMessage),
 ) {
     let message = WsMessage::text(frame.to_owned());
+    check_routed(read, &message, trades);
     group.bench_function(format!("route/{trades}"), |b| {
         b.iter(|| read(black_box(&message)))
     });
@@ -111,4 +128,53 @@ fn bench_stream<T: DeserializeOwned>(
     group.bench_function(format!("stream/{trades}"), |b| {
         b.iter(|| serde_json::from_str::<T>(black_box(frame)).unwrap())
     });
+}
+
+/// Checks that `read` takes the routing path for every one of the frame's `trades` elements.
+///
+/// The read returns nothing, so its log is the evidence. With no stream attached, each element
+/// that is read and routed is logged as one no stream holds. A frame or element that cannot be
+/// read is logged as a warning instead, and the bench would then time that refusal.
+fn check_routed(read: fn(&WsMessage), message: &WsMessage, trades: usize) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Recorder(Arc::clone(&events)));
+    tracing::subscriber::with_default(subscriber, || read(message));
+
+    let events = events.lock().unwrap();
+    let refused = events.iter().any(|(level, _)| *level <= Level::WARN);
+    let unheld = events
+        .iter()
+        .filter(|(_, text)| text.contains("no stream holds"))
+        .count();
+    assert!(
+        !refused && unheld == trades,
+        "the fixture does not route: expected {trades} unheld elements and no warning, logged \
+         {events:?}"
+    );
+}
+
+/// Records each event's level and message.
+struct Recorder(Arc<Mutex<Vec<(Level, String)>>>);
+
+impl<S: Subscriber> Layer<S> for Recorder {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let mut message = Message::default();
+        event.record(&mut message);
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), message.0));
+    }
+}
+
+/// An event's `message` field.
+#[derive(Default)]
+struct Message(String);
+
+impl Visit for Message {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
 }
