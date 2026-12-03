@@ -1,4 +1,4 @@
-use super::channel::AlpacaChannel;
+use super::{channel::AlpacaChannel, decode::messages_of_kind};
 use crate::{
     Identifier,
     error::DataError,
@@ -87,31 +87,12 @@ impl AlpacaTrade {
 #[derive(Debug)]
 pub struct AlpacaTradeMessage(Vec<AlpacaTrade>);
 
-/// Internal enum for single-pass deserialization of Alpaca array messages.
-/// Uses `#[serde(tag = "T")]` to dispatch on message type in one parse pass,
-/// avoiding the intermediate `Vec<serde_json::Value>` allocation.
-#[derive(Deserialize)]
-#[serde(tag = "T")]
-enum AlpacaArrayTradeMsg {
-    #[serde(rename = "t")]
-    Trade(AlpacaTrade),
-    #[serde(other)]
-    Other,
-}
-
 impl<'de> Deserialize<'de> for AlpacaTradeMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let messages = Vec::<AlpacaArrayTradeMsg>::deserialize(deserializer)?;
-        let mut trades = Vec::with_capacity(messages.len());
-        for msg in messages {
-            if let AlpacaArrayTradeMsg::Trade(trade) = msg {
-                trades.push(trade);
-            }
-        }
-        Ok(AlpacaTradeMessage(trades))
+        messages_of_kind(deserializer, "t").map(Self)
     }
 }
 

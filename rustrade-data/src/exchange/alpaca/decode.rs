@@ -19,8 +19,16 @@ use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Transformer, protocol::websocket::WsMessage, subscription::SubscriptionId,
 };
-use serde::Deserialize;
-use std::marker::PhantomData;
+use serde::{
+    Deserialize, Deserializer,
+    de::{
+        self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        value::MapAccessDeserializer,
+    },
+};
+use serde_json::Value;
+use smol_str::SmolStr;
+use std::{fmt, marker::PhantomData};
 use tokio::sync::mpsc;
 
 /// One Alpaca message, as the transformer routes it.
@@ -132,6 +140,152 @@ where
     }
 }
 
+/// The messages of one `kind` in an Alpaca frame, in their order; a message of any other kind is
+/// skipped.
+///
+/// A frame is an array of objects, each naming its kind in `T`. Alpaca writes `T` first, so a
+/// message is read straight into `M`, with no copy of its fields; one of another kind is skipped
+/// as it is read. A message whose `T` comes later is buffered first, so the order of its fields
+/// never changes the result. A message with no `T`, or a `T` that is not a string, fails the frame.
+pub(crate) fn messages_of_kind<'de, D, M>(
+    deserializer: D,
+    kind: &'static str,
+) -> Result<Vec<M>, D::Error>
+where
+    D: Deserializer<'de>,
+    M: DeserializeOwned,
+{
+    deserializer.deserialize_seq(OfKind::<M>::new(kind))
+}
+
+/// Reads a frame, or one message of it, keeping only messages of `kind`.
+struct OfKind<M> {
+    kind: &'static str,
+    message: PhantomData<fn() -> M>,
+}
+
+impl<M> OfKind<M> {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            message: PhantomData,
+        }
+    }
+}
+
+impl<M> Clone for OfKind<M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M> Copy for OfKind<M> {}
+
+impl<'de, M: DeserializeOwned> Visitor<'de> for OfKind<M> {
+    type Value = Vec<M>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of Alpaca messages")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut messages = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(message) = seq.next_element_seed(Message(self))? {
+            messages.extend(message);
+        }
+        Ok(messages)
+    }
+}
+
+/// One message of a frame: `Some` if it is of the kind wanted, `None` if not.
+struct Message<M>(OfKind<M>);
+
+impl<'de, M: DeserializeOwned> DeserializeSeed<'de> for Message<M> {
+    type Value = Option<M>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, M: DeserializeOwned> Visitor<'de> for Message<M> {
+    type Value = Option<M>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an Alpaca message: an object with a `T` field")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let kind = self.0.kind;
+        match map.next_key::<Key>()? {
+            None => Err(de::Error::missing_field("T")),
+            Some(Key::Tag) => {
+                // A kind is a short string, held inline, so reading it allocates nothing.
+                if map.next_value::<SmolStr>()? == kind {
+                    M::deserialize(MapAccessDeserializer::new(map)).map(Some)
+                } else {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+            }
+            Some(Key::Other(first)) => buffered(map, first, kind),
+        }
+    }
+}
+
+/// Reads a message whose first field is not `T`: every field is held until `T` is known.
+fn buffered<'de, A, M>(mut map: A, first: String, kind: &str) -> Result<Option<M>, A::Error>
+where
+    A: MapAccess<'de>,
+    M: DeserializeOwned,
+{
+    let mut fields = serde_json::Map::new();
+    fields.insert(first, map.next_value()?);
+    while let Some((key, value)) = map.next_entry::<String, Value>()? {
+        fields.insert(key, value);
+    }
+
+    let tag = fields
+        .get("T")
+        .ok_or_else(|| de::Error::missing_field("T"))?;
+    if SmolStr::deserialize(tag).map_err(de::Error::custom)? != kind {
+        return Ok(None);
+    }
+    M::deserialize(&Value::Object(fields))
+        .map(Some)
+        .map_err(de::Error::custom)
+}
+
+/// A message's field name: `T`, or any other, kept to buffer its value.
+enum Key {
+    Tag,
+    Other(String),
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct KeyVisitor;
+
+impl Visitor<'_> for KeyVisitor {
+    type Value = Key;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a field name")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(if key == "T" {
+            Key::Tag
+        } else {
+            Key::Other(key.to_owned())
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
@@ -189,6 +343,57 @@ mod tests {
         fn decode(&mut self, message: Numbered) -> Option<u32> {
             self.decoded += 1;
             message.n.is_multiple_of(2).then_some(message.n)
+        }
+    }
+
+    fn read_kind(text: &str, kind: &'static str) -> Result<Vec<Numbered>, serde_json::Error> {
+        messages_of_kind(&mut serde_json::Deserializer::from_str(text), kind)
+    }
+
+    #[test]
+    fn only_messages_of_the_kind_are_kept_in_order_whatever_their_field_order() {
+        let text = r#"[
+            {"T":"t","S":"AAPL","n":1},
+            {"T":"q","S":"AAPL","c":[1,{"a":[2]}],"n":"not a number"},
+            {"S":"MSFT","T":"t","n":2},
+            {"n":3,"c":{"x":[]},"T":"t","S":"TSLA"},
+            {"c":[{"T":"t"}],"T":"q"},
+            {"T":"t","n":4,"S":"NVDA"}
+        ]"#;
+
+        let kept = read_kind(text, "t").unwrap();
+
+        let read: Vec<_> = kept.iter().map(|m| (m.id.as_ref(), m.n)).collect();
+        assert_eq!(
+            read,
+            vec![
+                ("test|AAPL", 1),
+                ("test|MSFT", 2),
+                ("test|TSLA", 3),
+                ("test|NVDA", 4)
+            ]
+        );
+        assert!(read_kind(text, "b").unwrap().is_empty());
+        assert!(read_kind("[]", "t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_message_without_a_string_kind_or_a_kept_one_that_does_not_read_fails_the_frame() {
+        for text in [
+            // No `T`, read with `T` expected first and with another field first.
+            r#"[{}]"#,
+            r#"[{"S":"AAPL","n":1}]"#,
+            // A `T` that is not a string, first and later.
+            r#"[{"T":1,"S":"AAPL","n":1}]"#,
+            r#"[{"S":"AAPL","T":null,"n":1}]"#,
+            // A message of the kind kept that does not read as one, first and later.
+            r#"[{"T":"t","S":"AAPL","n":"x"}]"#,
+            r#"[{"S":"AAPL","T":"t"}]"#,
+            // Not an array of objects.
+            r#"{"T":"t"}"#,
+            r#"["t"]"#,
+        ] {
+            assert!(read_kind(text, "t").is_err(), "{text}");
         }
     }
 

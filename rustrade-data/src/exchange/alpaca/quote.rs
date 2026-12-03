@@ -1,4 +1,4 @@
-use super::channel::AlpacaChannel;
+use super::{channel::AlpacaChannel, decode::messages_of_kind};
 use crate::{
     Identifier,
     books::Level,
@@ -76,31 +76,12 @@ pub struct AlpacaQuote {
 #[derive(Debug)]
 pub struct AlpacaQuoteMessage(Vec<AlpacaQuote>);
 
-/// Internal enum for single-pass deserialization of Alpaca array messages.
-/// Uses `#[serde(tag = "T")]` to dispatch on message type in one parse pass,
-/// avoiding the intermediate `Vec<serde_json::Value>` allocation.
-#[derive(Deserialize)]
-#[serde(tag = "T")]
-enum AlpacaArrayQuoteMsg {
-    #[serde(rename = "q")]
-    Quote(AlpacaQuote),
-    #[serde(other)]
-    Other,
-}
-
 impl<'de> Deserialize<'de> for AlpacaQuoteMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let messages = Vec::<AlpacaArrayQuoteMsg>::deserialize(deserializer)?;
-        let mut quotes = Vec::with_capacity(messages.len());
-        for msg in messages {
-            if let AlpacaArrayQuoteMsg::Quote(quote) = msg {
-                quotes.push(quote);
-            }
-        }
-        Ok(AlpacaQuoteMessage(quotes))
+        messages_of_kind(deserializer, "q").map(Self)
     }
 }
 
