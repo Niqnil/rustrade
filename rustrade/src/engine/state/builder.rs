@@ -202,6 +202,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     ///
     /// Note the internal implementation uses a `HashMap`, so duplicate
     /// `ExchangeAsset<AssetNameInternal>` keys are overwritten.
+    ///
+    /// Each balance must name an exchange asset the [`IndexedInstruments`] index, or
+    /// [`Self::try_build`] and [`Self::build`] panic.
     pub fn balances<BalanceIter, KeyedBalance>(mut self, balances: BalanceIter) -> Self
     where
         BalanceIter: IntoIterator<Item = KeyedBalance>,
@@ -265,7 +268,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// # Panics
     /// Panics if a [`PositionSeed`] provided via [`Self::positions`], or a [`PositionCheckpoint`]
     /// provided via [`Self::restored_positions`], is invalid — see [`Self::try_build`], which
-    /// returns that as a [`PositionSeedError`] instead. A builder with neither never panics.
+    /// returns that as a [`PositionSeedError`] instead. Also panics, as [`Self::try_build`] does,
+    /// if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not index.
     pub fn build<InstrumentData>(self) -> EngineState<GlobalData, InstrumentData>
     where
         FnInstrumentData: Fn(
@@ -286,6 +290,10 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// named — see [`PositionSeedError`]. A restored position is rejected on the same grounds,
     /// except a shared entering order, and also if it names an asset the builder was not given;
     /// see [`Self::restored_positions`].
+    ///
+    /// # Panics
+    /// Panics if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not
+    /// index: unlike an invalid position, that is not returned as an error.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
