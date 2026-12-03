@@ -67,6 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`de_str` reads a string wherever the deserializer holds it** (`rustrade-integration`). It,
+  and the timestamp readers built on it (`de_str_u64_epoch_ms_as_timestamp`,
+  `de_str_f64_epoch_ms_as_timestamp`), along with `de_str_decimal_epoch_s_as_timestamp`, read the
+  string only as text borrowed from the input. So a value written with a JSON escape (`"45\u0030"`)
+  failed, and so did every value read from a `serde_json::Value` or from a reader. They now parse
+  the string in place, still without copying it, whether it is borrowed, unescaped or owned. A
+  value that is not a string is refused as before.
+
 - **Alpaca streams accept a symbol written with a JSON escape** (`rustrade-data`). The trade,
   quote, LULD and status decoders read a message's symbol (`S`) only as text borrowed from the
   frame, so a symbol holding an escape (`"BTC\/USD"`) failed the stream's whole frame, while the
