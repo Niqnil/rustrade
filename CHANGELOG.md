@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SplitHistory`: convert prices and volumes between as-traded and split-adjusted**
+  (`rustrade-instrument`, `corporate_action`). Built once from one instrument's splits
+  (`from_actions`, each effective at midnight UTC on its date, or `new` with explicit instants), it
+  gives the factor a bar at `at` was restated by when its history was adjusted as of `as_of`: the
+  product of the ratios of the splits with `at < effective <= as_of`. `unadjust_price` and
+  `unadjust_volume` recover as-traded values from a split-adjusted history, and `adjust_price` and
+  `adjust_volume` go the other way. Results are unrounded `Decimal`s, so round prices to the tick
+  yourself. Building refuses a split without an effective date, two splits on one date, and actions
+  for more than one instrument (`SplitHistoryError`).
+
 - **`VERSION`: each crate's version as a constant** (`rustrade`, `rustrade-data`,
   `rustrade-execution`, `rustrade-instrument`, `rustrade-integration`, `rustrade-pricing`). Store
   it beside results a crate computed, such as a saved volatility surface, to tell when the library
