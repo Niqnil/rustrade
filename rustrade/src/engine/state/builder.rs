@@ -291,14 +291,14 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// except a shared entering order, and also if it names an asset the builder was not given;
     /// see [`Self::restored_positions`].
     ///
-    /// # Panics
-    /// Panics if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not
-    /// index: unlike an invalid position, that is not returned as an error.
-    ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
     /// rounded to one: at WARN when the instrument's spec gives no step, at DEBUG when it has no
     /// spec, as when a backtest runs without specs.
+    ///
+    /// # Panics
+    /// Panics if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not
+    /// index: unlike an invalid position, that is not returned as an error.
     pub fn try_build<InstrumentData>(
         self,
     ) -> Result<EngineState<GlobalData, InstrumentData>, PositionSeedError>
