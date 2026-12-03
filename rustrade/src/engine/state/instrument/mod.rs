@@ -5659,13 +5659,14 @@ mod tests {
         );
     }
 
-    /// The same order given to two hedging seeds on one instrument is not refused, as the
-    /// builder's rustdoc says, and a charge on its loan is then left out as `SeveralOpen`.
+    /// One order listed in two open hedging positions, as a live engine can leave it (a late fill
+    /// it can no longer route opens a position of its own) and a checkpoint restores it: a charge
+    /// on the order's loan is left out as `SeveralOpen`. Seeds sharing an order are refused.
     #[test]
-    fn a_charge_on_the_loan_of_an_order_given_to_two_hedging_seeds_is_left_out() {
+    fn a_charge_on_the_loan_of_an_order_in_two_hedging_positions_is_left_out() {
         let mut state = instrument_state(OmsMode::Hedging);
         let quote = state.instrument.underlying.quote;
-        for slot in ["a", "b"] {
+        let seed = |slot: &str| {
             crate::engine::state::position::PositionSeed::new(
                 "btc_usdt",
                 Side::Sell,
@@ -5675,9 +5676,19 @@ mod tests {
             )
             .with_position_id(PositionId::new(slot))
             .with_orders_enter([OrderId::new("both")])
+        };
+        seed("a")
             .seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE)
             .unwrap();
-        }
+        assert!(matches!(
+            seed("b").seed_into(&mut state.position, InstrumentIndex(0), quote, Decimal::ONE),
+            Err(crate::engine::state::position::PositionSeedError::DuplicateOrder { .. })
+        ));
+        let restored = state.position.positions[&PositionId::new("a")].clone();
+        state
+            .position
+            .positions
+            .insert(PositionId::new("b"), restored);
 
         let (update, warnings) = count_warnings(|| {
             state.update_from_cash_flow(&lent_by(

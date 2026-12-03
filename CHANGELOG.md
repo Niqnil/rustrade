@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Two hedging position seeds on one instrument may no longer name the same entering order**
+  (`rustrade`). `EngineStateBuilder::try_build` refuses them with the new
+  `PositionSeedError::DuplicateOrder` (and `build` panics, as for the other seed errors). Before,
+  they were accepted, and a charge on that order's loan matched both positions and was left out
+  as `CarryUpdate::SeveralOpen` at the first charge, possibly hours into a session. The same order
+  on two instruments is still accepted. Positions restored from a checkpoint are not refused: a
+  live hedging engine can itself list one order in two open positions, when a late fill it can no
+  longer route opens a position of its own.
+
 ### Fixed
 
 - **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**

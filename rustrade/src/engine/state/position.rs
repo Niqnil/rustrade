@@ -714,8 +714,9 @@ impl PositionSeed {
     /// orders' loans, or they are counted twice. A charge in any other asset cannot be counted
     /// twice: [`AssetCarry::other`] starts empty, as no seed sets it.
     ///
-    /// An order is not checked against the other seeds: the same order in two positions on one
-    /// instrument makes a charge on its loan [`SeveralOpen`](CarryUpdate::SeveralOpen).
+    /// An order may open only one seeded position per instrument: naming it in two seeds on one
+    /// instrument is refused as [`PositionSeedError::DuplicateOrder`], since a charge on its loan
+    /// could then be applied to neither. The same order on two instruments is accepted.
     pub fn with_orders_enter(self, orders: impl IntoIterator<Item = OrderId>) -> Self {
         Self {
             orders_enter: orders.into_iter().collect(),
@@ -773,6 +774,23 @@ impl PositionSeed {
             }
         }
 
+        // Seeds are placed before restored positions, so every position here is an earlier
+        // seed's: this refuses an order two seeds share and leaves restore alone.
+        for order in &orders_enter {
+            let earlier = manager
+                .positions
+                .iter()
+                .find(|(_, position)| position.orders_enter.contains(order));
+            if let Some((other_position_id, _)) = earlier {
+                return Err(PositionSeedError::DuplicateOrder {
+                    instrument: self.instrument,
+                    order_id: order.clone(),
+                    position_id,
+                    other_position_id: other_position_id.clone(),
+                });
+            }
+        }
+
         let position = Position {
             instrument,
             side: self.side,
@@ -806,7 +824,8 @@ impl PositionSeed {
 ///
 /// A position restored from a checkpoint
 /// ([`EngineStateBuilder::restored_positions`](crate::engine::state::builder::EngineStateBuilder::restored_positions))
-/// is checked the same way and refused with the same variants, which then say "seed" of it.
+/// is checked the same way and refused with the same variants, which then say "seed" of it, except
+/// for [`DuplicateOrder`](Self::DuplicateOrder), which restore never returns.
 ///
 /// `#[non_exhaustive]`: a further check can be added without breaking downstream exhaustive
 /// matches.
@@ -846,6 +865,30 @@ pub enum PositionSeedError {
     /// A seed under [`OmsMode::Hedging`] has no slot, so no order could later close it.
     #[error("position seed for {instrument} has no position_id, which OmsMode::Hedging requires")]
     MissingPositionIdInHedging { instrument: InstrumentNameInternal },
+
+    /// Two seeds on one instrument name the same order in
+    /// [`PositionSeed::with_orders_enter`]. A charge on that order's loan would then match two
+    /// open positions and be applied to neither ([`SeveralOpen`](CarryUpdate::SeveralOpen)).
+    /// Under [`OmsMode::Netting`] the instrument's second seed is refused as
+    /// [`DuplicateSlot`](Self::DuplicateSlot) first.
+    ///
+    /// Only seeds are refused. A live hedging engine can itself list one order in two open
+    /// positions: a late fill whose routing it no longer holds opens a position of its own under
+    /// the order's id, while the position the order first added to keeps listing it. A checkpoint
+    /// of that state is valid, so restoring it is accepted, and a charge on that order's loan is
+    /// left out as it was before the checkpoint.
+    #[error(
+        "position seeds {other_position_id} and {position_id} for {instrument} both name order \
+         {order_id}"
+    )]
+    DuplicateOrder {
+        instrument: InstrumentNameInternal,
+        order_id: OrderId,
+        /// The seed refused.
+        position_id: PositionId,
+        /// The earlier seed that already names the order.
+        other_position_id: PositionId,
+    },
 
     /// A restored [`PositionCheckpoint`] names an asset its instrument's exchange does not have
     /// in the engine.
