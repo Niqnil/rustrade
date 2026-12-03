@@ -408,15 +408,22 @@ impl DailyAccrual {
     /// local midnight moved the previous date's cutoff onto it. Samoa skipped Friday 2011-12-30
     /// whole, so that Friday's 16:00 cutoff fell at 16:00 on Saturday the 31st, and with a
     /// weekday calendar and no lag it charges Friday to Monday: 3 days.
+    ///
+    /// When both dates have a cutoff, as Friday and Saturday do on a calendar that trades on
+    /// Saturdays, the two cutoffs fall on the same instant and are passed once, so that charge
+    /// covers both dates: from the earlier date's settlement to the settlement of the business
+    /// day after the later one, Friday to Monday again. The charges between any two cutoffs
+    /// therefore add up to the days between their settlements, whichever dates are business
+    /// days.
     pub fn days(&self, boundary: Timestamp) -> u32 {
         match &self.days {
             AccrualDays::Calendar => 1,
             AccrualDays::Settlement { calendar, lag } => {
-                let date = self.cutoff_date(boundary);
-                let settles = add_business_days(calendar.as_ref(), date, *lag);
+                let (first, last) = self.cutoff_dates(boundary);
+                let settles = add_business_days(calendar.as_ref(), first, *lag);
                 let next_settles = add_business_days(
                     calendar.as_ref(),
-                    next_business_day(calendar.as_ref(), date),
+                    next_business_day(calendar.as_ref(), last),
                     *lag,
                 );
                 // Ascending by construction, and bounded by the search limit, so this fits.
@@ -432,19 +439,22 @@ impl DailyAccrual {
         }
     }
 
-    /// The local date whose cutoff `boundary` is: `boundary`'s own date, or the date before when
-    /// that date has a cutoff and a gap moved it to `boundary`.
-    fn cutoff_date(&self, boundary: Timestamp) -> Date {
+    /// The first and last local dates whose cutoff `boundary` is. Usually both are `boundary`'s
+    /// own date. When a gap past local midnight moved the date before's cutoff to `boundary`, the
+    /// first is that date, and the last is `boundary`'s own date if it has a cutoff there too
+    /// (a whole skipped day), else the date before as well.
+    fn cutoff_dates(&self, boundary: Timestamp) -> (Date, Date) {
+        let produces = |date: Date| {
+            self.has_cutoff(date)
+                && instant_at_local(&self.zone, date, self.cutoff) == Some(boundary)
+        };
         let local = self.zone.to_datetime(boundary).date();
-        match local.yesterday() {
-            Ok(previous)
-                if self.has_cutoff(previous)
-                    && instant_at_local(&self.zone, previous, self.cutoff) == Some(boundary) =>
-            {
-                previous
-            }
+        let first = match local.yesterday() {
+            Ok(previous) if produces(previous) => previous,
             _ => local,
-        }
+        };
+        let last = if produces(local) { local } else { first };
+        (first, last)
     }
 
     /// The instant of the cutoff on local `date`.
@@ -977,6 +987,70 @@ mod tests {
         assert_eq!(accrual.days(utc("2011-12-30T02:00:00Z")), 1);
         // Then Monday's.
         assert_eq!(accrual.next_boundary(friday), utc("2012-01-02T02:00:00Z"));
+    }
+
+    /// On a calendar that trades on Saturdays, Samoa's skipped Friday and the Saturday after it
+    /// both have a 16:00 cutoff, and both fall at 16:00 on Saturday the 31st. That one charge
+    /// covers both dates, Friday to Monday, so Thursday's and Saturday's charges come to the 4
+    /// days a weekday calendar charges from Thursday to Monday. With that Friday a holiday, the
+    /// instant is Saturday's cutoff alone, charged Saturday to Monday.
+    #[test]
+    fn a_cutoff_two_dates_share_is_charged_for_both() {
+        #[derive(Debug)]
+        struct MondayToSaturday(Option<Date>);
+        impl SettlementCalendar for MondayToSaturday {
+            fn is_business_day(&self, date: Date) -> bool {
+                date.weekday() != Weekday::Sunday && Some(date) != self.0
+            }
+        }
+        let accrual = |holiday| {
+            DailyAccrual::new(
+                cutoff(16),
+                zone::get("Pacific/Apia").unwrap(),
+                AccrualDays::Settlement {
+                    calendar: Arc::new(MondayToSaturday(holiday)),
+                    lag: 0,
+                },
+                DayCount::Act360,
+            )
+        };
+        let thursday = utc("2011-12-30T02:00:00Z"); // 16:00 -10:00 on Thursday the 29th
+        let shared = utc("2011-12-31T02:00:00Z"); // 16:00 +14:00 on Saturday the 31st
+
+        let both = accrual(None);
+        assert_eq!(both.next_boundary(thursday), shared);
+        assert_eq!(both.days(thursday), 1);
+        assert_eq!(both.days(shared), 3, "Friday, Saturday and Sunday");
+        assert_eq!(both.next_boundary(shared), utc("2012-01-02T02:00:00Z"));
+        // An ordinary Saturday is charged to Monday only.
+        assert_eq!(both.days(utc("2012-01-07T02:00:00Z")), 2);
+
+        let saturday_only = accrual(Some(date("2011-12-30")));
+        assert_eq!(saturday_only.next_boundary(thursday), shared);
+        assert_eq!(saturday_only.days(thursday), 2, "Thursday and Friday");
+        assert_eq!(saturday_only.days(shared), 2, "Saturday and Sunday");
+    }
+
+    /// A zone that springs forward at 23:30 on Thursday 2026-03-12, to 00:30 on Friday. The
+    /// Thursday's 23:45 cutoff, in the gap, falls at 00:45 on Friday, and Friday keeps its own
+    /// 23:45 cutoff: the first is found from Friday's first minutes and charges Thursday to
+    /// Friday only.
+    #[test]
+    fn a_cutoff_moved_onto_a_date_with_its_own_is_charged_from_its_date() {
+        let accrual = DailyAccrual::new(
+            Time::new(23, 45, 0, 0).unwrap(),
+            TimeZone::posix("EST5EDT,M3.2.4/23:30,M11.1.0").unwrap(),
+            settlement(0, &[]),
+            DayCount::Act360,
+        );
+        let thursday = utc("2026-03-13T04:45:00Z"); // 23:45 EST, shown as 00:45 EDT on Friday
+        let friday = utc("2026-03-14T03:45:00Z"); // 23:45 EDT on Friday
+
+        // 00:10 EDT on Friday.
+        assert_eq!(accrual.next_boundary(utc("2026-03-13T04:10:00Z")), thursday);
+        assert_eq!(accrual.days(thursday), 1, "Thursday to Friday");
+        assert_eq!(accrual.next_boundary(thursday), friday);
+        assert_eq!(accrual.days(friday), 3, "Friday to Monday");
     }
 
     /// 01:30 happens twice in New York on 2026-11-01; the cutoff is the first, in daylight time.
