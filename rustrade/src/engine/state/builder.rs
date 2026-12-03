@@ -202,6 +202,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     ///
     /// Note the internal implementation uses a `HashMap`, so duplicate
     /// `ExchangeAsset<AssetNameInternal>` keys are overwritten.
+    ///
+    /// Each balance must name an exchange asset the [`IndexedInstruments`] index, or
+    /// [`Self::try_build`] and [`Self::build`] panic.
     pub fn balances<BalanceIter, KeyedBalance>(mut self, balances: BalanceIter) -> Self
     where
         BalanceIter: IntoIterator<Item = KeyedBalance>,
@@ -245,10 +248,11 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// venue being restored, so the two agree.
     ///
     /// Validated by [`Self::try_build`] like a [`PositionSeed`]: an unknown instrument or asset, a
-    /// slot another restored position or seed already filled, or a non-netting slot under
-    /// [`OmsMode::Netting`], is refused. Unlike seeds, a restored position may list an entering
-    /// order that another restored position or a seed lists, as a live hedging engine can leave
-    /// it; see [`PositionSeedError::DuplicateOrder`]. Repeated calls append.
+    /// non-positive quantity, a slot another restored position or seed already filled, or a
+    /// non-netting slot under [`OmsMode::Netting`], is refused. Unlike seeds, a restored position
+    /// may list an entering order that another restored position or a seed lists, as a live
+    /// hedging engine can leave it; see [`PositionSeedError::DuplicateOrder`]. Repeated calls
+    /// append.
     pub fn restored_positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionCheckpoint>,
@@ -262,9 +266,10 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// If optional data is not provided (eg/ Balances), default values are used (eg/ zero Balance).
     ///
     /// # Panics
-    /// Panics if a [`PositionSeed`] provided via [`Self::positions`] is invalid — see
-    /// [`Self::try_build`], which returns that as a [`PositionSeedError`] instead. A builder with
-    /// no position seeds never panics.
+    /// Panics if a [`PositionSeed`] provided via [`Self::positions`], or a [`PositionCheckpoint`]
+    /// provided via [`Self::restored_positions`], is invalid — see [`Self::try_build`], which
+    /// returns that as a [`PositionSeedError`] instead. Also panics, as [`Self::try_build`] does,
+    /// if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not index.
     pub fn build<InstrumentData>(self) -> EngineState<GlobalData, InstrumentData>
     where
         FnInstrumentData: Fn(
@@ -277,17 +282,23 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     }
 
     /// Use the builder data to generate the associated [`EngineState`], returning an error for
-    /// an invalid [`PositionSeed`] instead of panicking.
+    /// an invalid [`PositionSeed`] or restored [`PositionCheckpoint`] instead of panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
     /// non-positive quantity, targets a slot another seed already filled, names a slot that
     /// does not fit the [`OmsMode`], or names an entering order another seed on its instrument
-    /// named — see [`PositionSeedError`].
+    /// named — see [`PositionSeedError`]. A restored position is rejected on the same grounds,
+    /// except a shared entering order, and also if it names an asset the builder was not given;
+    /// see [`Self::restored_positions`].
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
     /// rounded to one: at WARN when the instrument's spec gives no step, at DEBUG when it has no
     /// spec, as when a backtest runs without specs.
+    ///
+    /// # Panics
+    /// Panics if [`Self::balances`] names an exchange asset the [`IndexedInstruments`] do not
+    /// index: unlike an invalid position, that is not returned as an error.
     pub fn try_build<InstrumentData>(
         self,
     ) -> Result<EngineState<GlobalData, InstrumentData>, PositionSeedError>
