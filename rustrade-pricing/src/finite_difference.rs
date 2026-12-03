@@ -34,18 +34,20 @@
 //!   split in two; there the result is corrected by policy iteration, which is exact whatever the
 //!   region's shape. Every case thus gives the same discrete solution, so the price has no seam
 //!   where the case changes.
-//! - **Sensitivities.** Price, delta and gamma come from the grid at the spot. Theta comes from the
-//!   Black-Scholes equation at that point (zero where immediate exercise is optimal). Vega and rho
-//!   bump the volatility and rate on the same grid, so the bump measures the input's effect and
-//!   not a change of grid.
+//! - **Sensitivities.** Price, delta and gamma are read at the spot from a natural cubic spline
+//!   through the grid's values, so all three are continuous in the spot, across nodes included.
+//!   Theta comes from the Black-Scholes equation at that point (zero where immediate exercise is
+//!   optimal). Vega and rho bump the volatility and rate on the same grid, so the bump measures
+//!   the input's effect and not a change of grid.
 
 use crate::black_scholes::discounted_forward;
 use crate::inputs::{OptionInputs, PricingError, payoff, validate_volatility};
 use crate::model::{Greeks, OptionModel, RATE_BUMP, Valuation, volatility_bump};
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 
-/// Fewest space steps a model accepts: enough for the three nodes the spot's value is read from
-/// to lie inside the grid.
+/// Fewest space steps a model accepts. The read at the spot needs only the interval that holds it,
+/// so this is a floor against degenerate grids, not a need of the read. A price on so few steps is
+/// far from converged; [`DEFAULT_SPACE_STEPS`] is the practical choice.
 pub const MIN_SPACE_STEPS: usize = 4;
 
 /// Default space steps.
@@ -677,24 +679,28 @@ impl Solver<'_> {
         let n = values.len() - 1;
         let y_spot = libm::log(problem.spot) + grid.shift * problem.expiry;
 
-        // A cubic through the two nodes either side of the spot. A parabola through three would
-        // give a second derivative constant across the interval, wrong to first order in the
-        // spot's distance from the middle node.
+        // A natural cubic spline through every node, read on the interval holding the spot. Its
+        // value and first two derivatives are continuous across nodes, so price, delta and gamma
+        // move smoothly as the spot crosses one; a cubic through only the four nearest nodes
+        // switched stencil there, and delta stepped. Zero curvature at the grid's edges is wrong
+        // for the option, but the error it starts shrinks by about 3.7 times a node inward. The
+        // spot is at least a seventh of the grid from either edge (a third without dividends), so
+        // on the default grid it is lost below rounding there; on a grid of a few dozen steps some
+        // remains, but such a grid is far from converged anyway.
         let position = (y_spot - grid.y_min) / grid.dy;
-        let node = index_below(position).clamp(1, n - 2);
+        let node = index_below(position).min(n - 1);
         let u = position - node as f64;
-        let (before, at, after, beyond) = (
-            values[node - 1],
-            values[node],
-            values[node + 1],
-            values[node + 2],
-        );
-        let c = 0.5 * (after + before) - at;
-        let d = (beyond - 3.0 * after + 3.0 * at - before) / 6.0;
-        let b = after - at - c - d;
-        let value = at + u * (b + u * (c + u * d));
-        let d_dy = (b + u * (2.0 * c + 3.0 * u * d)) / grid.dy;
-        let d2_dy2 = (2.0 * c + 6.0 * u * d) / (grid.dy * grid.dy);
+        let curvature = natural_spline_curvatures(values);
+        let (at, after) = (values[node], values[node + 1]);
+        let (curve_at, curve_after) = (curvature[node], curvature[node + 1]);
+        let w = 1.0 - u;
+        let value = w * at
+            + u * after
+            + ((w * w - 1.0) * w * curve_at + (u * u - 1.0) * u * curve_after) / 6.0;
+        let d_du =
+            after - at + ((3.0 * u * u - 1.0) * curve_after - (3.0 * w * w - 1.0) * curve_at) / 6.0;
+        let d_dy = d_du / grid.dy;
+        let d2_dy2 = (w * curve_at + u * curve_after) / (grid.dy * grid.dy);
 
         let spot = problem.spot;
         let delta = d_dy / spot;
@@ -703,8 +709,8 @@ impl Solver<'_> {
         // Where immediate exercise is optimal the value is the exercise value, which does not
         // change with time. Inside that region the solve leaves each node at its exercise value,
         // so the spot is inside it when both nodes around it are: the valuation is then the
-        // exercise value's own, free of the cubic's interpolation error. Where the spot is only
-        // at the region's edge, its price is the exercise value (the cubic's last-digit error
+        // exercise value's own, free of the spline's interpolation error. Where the spot is only
+        // at the region's edge, its price is the exercise value (the spline's last-digit error
         // around it dropped) and theta zero. Elsewhere the price is floored at zero (and an
         // American option's at its exercise value) and the Black-Scholes equation gives theta
         // from the others.
@@ -989,6 +995,35 @@ impl Factorization {
             rhs[row] = floored(row, rhs[row] - self.ratios[step] * rhs[next]);
         }
     }
+}
+
+/// The second derivatives, in grid units (`d²v/du²` with `u = y / dy`), of the natural cubic spline
+/// through `values` at equally spaced nodes: zero at both ends, and inside
+/// `m[i-1] + 4·m[i] + m[i+1] = 6·(v[i-1] - 2·v[i] + v[i+1])`, solved by the Thomas algorithm. The
+/// matrix is strictly diagonally dominant, so every pivot is at least `4 - 1/(2 + √3) > 3.7`.
+fn natural_spline_curvatures(values: &[f64]) -> Vec<f64> {
+    let n = values.len() - 1;
+    let mut curvature = vec![0.0; n + 1];
+    // No inside row: the spline is the straight line through the nodes. This also keeps the
+    // back-substitution's `n - 1` from underflowing.
+    if n < 2 {
+        return curvature;
+    }
+    // Forward elimination over the inside rows 1..n: `ratios[i]` is the eliminated upper
+    // coefficient of row i, and `curvature[i]` holds its eliminated right-hand side.
+    let mut ratios = vec![0.0; n];
+    let mut previous_ratio = 0.0;
+    for i in 1..n {
+        let pivot = 4.0 - previous_ratio;
+        let rhs = 6.0 * (values[i - 1] - 2.0 * values[i] + values[i + 1]);
+        curvature[i] = (rhs - curvature[i - 1]) / pivot;
+        ratios[i] = 1.0 / pivot;
+        previous_ratio = ratios[i];
+    }
+    for i in (1..n - 1).rev() {
+        curvature[i] -= ratios[i] * curvature[i + 1];
+    }
+    curvature
 }
 
 /// Steps for a segment of `length` out of an option life of `expiry`, so the whole life gets about
@@ -1321,7 +1356,7 @@ mod tests {
     #[test]
     fn deep_in_the_money_put_is_exercised_now() {
         // Inside the exercise region the option is its exercise value: K - S, delta -1, no gamma
-        // and no time decay. A long life and a high volatility give a wide grid, whose cubic read
+        // and no time decay. A long life and a high volatility give a wide grid, whose spline read
         // of the exercise value errs in the ninth digit; the valuation must not carry that.
         for (spot, expiry, volatility) in [(50.0, 0.05, 0.2), (50.0, 0.5, 0.3), (70.0, 0.5, 0.3)] {
             let inputs = OptionInputs::new(Put, American, spot, 100.0, expiry, 0.05);
@@ -1790,13 +1825,13 @@ mod tests {
         ]
         .map(f64::to_bits);
         let expected: [u64; 7] = [
-            0x4016_2814_c411_978c,
-            0xbfdc_b7c1_b13b_bf48,
-            0x3f9b_505f_56e1_831d,
-            0xc025_539b_29bf_d574,
-            0x4033_d10e_2585_0c6a,
-            0xc024_cc3c_81ef_2c54,
-            0x3fd1_7555_13c9_4a1d,
+            0x4016_2814_c3be_0614,
+            0xbfdc_b7bf_9397_a638,
+            0x3f9b_511a_2504_e15d,
+            0xc025_5442_d90b_969b,
+            0x4033_d10e_265c_c9e8,
+            0xc024_cc3c_822d_1fb4,
+            0x3fd1_7555_1538_1f65,
         ];
         assert_eq!(bits, expected);
     }
@@ -2027,9 +2062,10 @@ mod tests {
 
     #[test]
     fn the_spot_is_read_exactly_from_a_cubic() {
-        // The read fits a cubic through the four nodes around the spot, so values on a cubic in y
-        // give back its value and derivatives at the spot. A strike off the spot and a yield keep
-        // the spot between nodes.
+        // The read is a natural spline, whose zero end curvature a cubic does not have, but the
+        // error that starts at the edges is lost long before the default grid's spot, so values on
+        // a cubic in y give back its value and derivatives there. A strike off the spot and a
+        // yield keep the spot between nodes.
         let inputs =
             OptionInputs::new(Call, European, 100.0, 94.7, 0.5, 0.04).with_dividend_yield(0.01);
         with_solver(&inputs, 0.2, |solver| {
@@ -2055,6 +2091,104 @@ mod tests {
                 "gamma",
             );
         });
+    }
+
+    #[test]
+    fn the_read_does_not_jump_where_the_spot_crosses_a_node() {
+        // A spot a hair either side of a node reads one spline, so price, delta and gamma agree
+        // to rounding. A cubic through the four nearest nodes switched stencil there, and delta
+        // stepped by about 1e-6.
+        let inputs = OptionInputs::new(Call, European, 100.0, 100.0, 0.5, 0.04);
+        let volatility = 0.2;
+        with_solver(&inputs, volatility, |solver| {
+            let grid = solver.grid;
+            let factor = solver.stock_factor(0.5);
+            let values: Vec<f64> = grid
+                .exp_y
+                .iter()
+                .map(|&stock| {
+                    crate::black_scholes::european_price(
+                        Call,
+                        stock * factor,
+                        100.0,
+                        0.5,
+                        0.04,
+                        0.0,
+                        volatility,
+                    )
+                })
+                .collect();
+            let position = (100f64.ln() + grid.shift * 0.5 - grid.y_min) / grid.dy;
+            let node = position.round();
+            let read_at = |position: f64| {
+                let spot = (grid.y_min + position * grid.dy - grid.shift * 0.5).exp();
+                let problem = Problem::new(
+                    &OptionInputs {
+                        spot,
+                        ..inputs.clone()
+                    },
+                    volatility,
+                )
+                .unwrap();
+                let valuation = Solver {
+                    problem: &problem,
+                    ..*solver
+                }
+                .read_spot(&values);
+                (spot, valuation)
+            };
+            let (spot_below, below) = read_at(node - 1e-7);
+            let (spot_above, above) = read_at(node + 1e-7);
+            // Over a spot step of about 2e-5, smooth values move by about gamma · step; a jump in
+            // delta would show as far more.
+            let step = spot_above - spot_below;
+            assert_close(
+                above.price,
+                below.price,
+                below.delta.abs() * step * 1.01 + 1e-12,
+                "price",
+            );
+            assert_close(
+                above.delta,
+                below.delta,
+                below.gamma.abs() * step * 1.01 + 1e-12,
+                "delta",
+            );
+            assert_close(above.gamma, below.gamma, 1e-9, "gamma");
+        });
+    }
+
+    #[test]
+    fn natural_spline_curvatures_solve_the_spline_equations() {
+        // Solved by hand from `m[i-1] + 4·m[i] + m[i+1] = 6·(v[i-1] - 2·v[i] + v[i+1])` with zero
+        // ends. Four nodes have two inside rows, so the back-substitution runs.
+        let close = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} vs {want:?}");
+            }
+        };
+        close(natural_spline_curvatures(&[2.0]), &[0.0]);
+        close(natural_spline_curvatures(&[2.0, 5.0]), &[0.0, 0.0]);
+        close(
+            natural_spline_curvatures(&[0.0, 1.0, 0.0]),
+            &[0.0, -3.0, 0.0],
+        );
+        close(
+            natural_spline_curvatures(&[0.0, 1.0, 0.0, 0.0]),
+            &[0.0, -3.6, 2.4, 0.0],
+        );
+        // Three inside rows: `m1 = m3 = 18/7` and `m2 = -30/7`, so the back-substitution carries a
+        // nonzero value over more than one step.
+        close(
+            natural_spline_curvatures(&[0.0, 0.0, 1.0, 0.0, 0.0]),
+            &[0.0, 18.0 / 7.0, -30.0 / 7.0, 18.0 / 7.0, 0.0],
+        );
+        // A straight line has no curvature.
+        close(
+            natural_spline_curvatures(&[1.0, 3.0, 5.0, 7.0, 9.0]),
+            &[0.0; 5],
+        );
     }
 
     #[test]
