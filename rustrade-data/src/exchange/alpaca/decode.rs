@@ -147,6 +147,9 @@ where
 /// message is read straight into `M`, with no copy of its fields; one of another kind is skipped
 /// as it is read. A message whose `T` comes later is buffered first, so the order of its fields
 /// never changes the result. A message with no `T`, or a `T` that is not a string, fails the frame.
+///
+/// A field repeated within a message is not refused in every case: a second `T` is ignored, and
+/// when `T` comes later the last value of a repeated field is kept. Alpaca repeats none.
 pub(crate) fn messages_of_kind<'de, D, M>(
     deserializer: D,
     kind: &'static str,
@@ -375,6 +378,49 @@ mod tests {
         );
         assert!(read_kind(text, "b").unwrap().is_empty());
         assert!(read_kind("[]", "t").unwrap().is_empty());
+    }
+
+    /// Each Alpaca message reads the same whether `T` comes first, read straight from the frame,
+    /// or later, read from the buffered fields.
+    #[test]
+    fn each_alpaca_message_reads_the_same_with_its_kind_first_or_later() {
+        use crate::exchange::alpaca::{
+            luld::AlpacaLuld, quote::AlpacaQuote, status::AlpacaStatus, trade::AlpacaTrade,
+        };
+
+        fn both<M: DeserializeOwned + fmt::Debug>(kind: &'static str, fields: &str) {
+            let first = format!(r#"[{{"T":"{kind}",{fields}}}]"#);
+            let later = format!(r#"[{{{fields},"T":"{kind}"}}]"#);
+            let read = |text: &str| {
+                let messages: Vec<M> =
+                    messages_of_kind(&mut serde_json::Deserializer::from_str(text), kind)
+                        .unwrap_or_else(|error| panic!("{text}: {error}"));
+                assert_eq!(messages.len(), 1, "{text}");
+                format!("{messages:?}")
+            };
+            assert_eq!(read(&first), read(&later), "{fields}");
+        }
+
+        both::<AlpacaTrade>(
+            "t",
+            r#""S":"AAPL","i":123,"x":"V","p":150.25,"s":100,"c":["@"],"z":"C","t":"2026-05-02T14:00:00.123456789Z""#,
+        );
+        both::<AlpacaTrade>(
+            "t",
+            r#""S":"BTC/USD","i":456,"p":60000.50,"s":0.0001,"tks":"B","t":"2026-05-02T14:00:00Z""#,
+        );
+        both::<AlpacaQuote>(
+            "q",
+            r#""S":"AAPL","ax":"V","ap":150.25,"as":100,"bx":"Q","bp":150.20,"bs":200,"c":["R"],"z":"C","t":"2026-05-02T14:00:00Z""#,
+        );
+        both::<AlpacaLuld>(
+            "l",
+            r#""S":"IONM","u":3.2451,"d":null,"i":"B","t":"2023-04-06T13:34:45.565004401Z","z":"C""#,
+        );
+        both::<AlpacaStatus>(
+            "s",
+            r#""S":"AAPL","sc":"H","sm":"Trading Halt","rc":"T12","rm":"Halted","t":"2021-02-22T19:15:00Z","z":"C""#,
+        );
     }
 
     #[test]
