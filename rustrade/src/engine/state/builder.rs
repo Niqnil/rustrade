@@ -386,7 +386,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
         }
 
         // Key each exchange's ExpiryHandling by its ExchangeIndex, which is what an instrument
-        // state carries. An exchange outside the index has no instrument to apply it to.
+        // state carries. An exchange outside the index has no instrument to apply it to, so it is
+        // refused rather than leaving the instruments the caller meant on the default.
         let expiry_handling = expiry_handling
             .into_iter()
             .map(|(exchange, handling)| {

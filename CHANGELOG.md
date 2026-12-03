@@ -61,7 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so naming the wrong exchange left the intended instruments on the default. `try_build` now refuses
   it as the new `EngineStateBuildError::UnknownExpiryExchange`, `SystemBuilder::build` returns it
   as `RustradeError::EngineStateBuild`, and `EngineStateBuilder::build` panics. Only the first
-  fault is reported: balances are checked first, then expiry handling, then positions.
+  fault is reported: balances are checked first, then expiry handling, then positions. To
+  migrate, name an exchange the `IndexedInstruments` trade on, or remove the call. The new variant
+  needs no code change where `EngineStateBuildError` is matched, since it is `#[non_exhaustive]`.
 
 ### Fixed
 
