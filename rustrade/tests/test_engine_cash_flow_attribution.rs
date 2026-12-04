@@ -208,7 +208,7 @@ fn to_instrument(instrument: InstrumentIndex, carry: CarryUpdate) -> CashFlowRou
 /// Where `update_from_account_stream`'s output for a cash flow says the flow went, panicking if it
 /// reports anything else.
 fn routing(output: UpdateFromAccountOutput<()>) -> CashFlowRouted {
-    let UpdateFromAccountOutput::FillsApplied(mut applied) = output else {
+    let UpdateFromAccountOutput::Applied(mut applied) = output else {
         panic!("a cash flow returned another output: {output:?}");
     };
     let routed = applied.cash_flow.take().expect("a cash flow's routing");

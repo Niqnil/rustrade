@@ -778,7 +778,11 @@ fn reduce_only_position() -> ReduceOnly {
 /// returns one for every account event, and sets [`cash_flow`](Self::cash_flow) for a cash flow.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
-pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey = ExchangeIndex> {
+pub struct AccountEventApplied<
+    AssetKey,
+    InstrumentKey = InstrumentIndex,
+    ExchangeKey = ExchangeIndex,
+> {
     /// The position a fill closed, if any. Of fills replayed together, only the last one's: see
     /// [`InstrumentState::update_from_order_snapshot`].
     pub exited: Option<PositionExited<AssetKey, InstrumentKey>>,
@@ -811,7 +815,7 @@ pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey =
 /// Where the engine routed a [`CashFlow`] account event, and, for one routed to an instrument,
 /// what applying it to that instrument's carry did.
 ///
-/// Set in [`FillsApplied::cash_flow`] by
+/// Set in [`AccountEventApplied::cash_flow`] by
 /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
 /// and [`EngineState::replay_account`](crate::engine::state::EngineState::replay_account),
 /// and carried by the engine's audit as
@@ -843,7 +847,7 @@ pub enum CashFlowRouted<InstrumentKey = InstrumentIndex> {
 }
 
 impl<AssetKey, InstrumentKey, ExchangeKey> Default
-    for FillsApplied<AssetKey, InstrumentKey, ExchangeKey>
+    for AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
 {
     fn default() -> Self {
         Self {
@@ -856,7 +860,9 @@ impl<AssetKey, InstrumentKey, ExchangeKey> Default
     }
 }
 
-impl<AssetKey, InstrumentKey, ExchangeKey> FillsApplied<AssetKey, InstrumentKey, ExchangeKey> {
+impl<AssetKey, InstrumentKey, ExchangeKey>
+    AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
+{
     /// `true` if no fill closed a position, none was capped, no third-asset fee was valued, no
     /// order's terms were changed or left diverged, no untracked order was adopted or refused, and
     /// the event was not a cash flow.
@@ -1563,10 +1569,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
 
     /// Updates the instrument state from an [`Order`] snapshot.
     ///
-    /// Returns what the fills it replays did, when a deferred fill (queued during a
-    /// fill-before-ack race in `OmsMode::Hedging`) is replayed on this ack transition: the
-    /// [`PositionExited`] one closes, and each reduce-only fill capped. Callers must propagate
-    /// these to the engine's output path.
+    /// Returns what the snapshot did to its order and, when a deferred fill (queued during a
+    /// fill-before-ack race in `OmsMode::Hedging`) is replayed on this ack transition, what the
+    /// fills it replays did: the [`PositionExited`] one closes, and each reduce-only fill capped.
+    /// Callers must propagate these to the engine's output path.
     ///
     /// # Known limitation — single exit per deferred replay
     ///
@@ -1578,7 +1584,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// flip positions (quantity crossing zero) multiple times, only the last
     /// `PositionExited` is returned; earlier exits are silently dropped. This edge
     /// case requires position flips, which are documented as undefined behaviour in
-    /// `OmsMode::Hedging`, so [`FillsApplied::exited`] stays a single value rather than
+    /// `OmsMode::Hedging`, so [`AccountEventApplied::exited`] stays a single value rather than
     /// a list that only that unsupported case could fill.
     ///
     /// # Late fills in `OmsMode::Hedging`
@@ -1598,7 +1604,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub fn update_from_order_snapshot(
         &mut self,
         report: Snapshot<&OrderReport<ExchangeKey, AssetKey, InstrumentKey>>,
-    ) -> FillsApplied<AssetKey, InstrumentKey, ExchangeKey>
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
         AssetKey: Debug + Clone + SameAsset,
@@ -1613,7 +1619,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub(crate) fn update_from_state_only_snapshot(
         &mut self,
         order: Snapshot<&Order<ExchangeKey, InstrumentKey, OrderState<AssetKey, InstrumentKey>>>,
-    ) -> FillsApplied<AssetKey, InstrumentKey, ExchangeKey>
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
         AssetKey: Debug + Clone + SameAsset,
@@ -1628,7 +1634,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         &mut self,
         report: Snapshot<&OrderReport<ExchangeKey, AssetKey, InstrumentKey>>,
         reduce_only_fills: &[(TradeId, ReduceOnly)],
-    ) -> FillsApplied<AssetKey, InstrumentKey, ExchangeKey>
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         ExchangeKey: Debug + Clone,
         AssetKey: Debug + Clone + SameAsset,
@@ -1750,7 +1756,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             } else {
                 None
             };
-        let reports = FillsApplied::with_orders(applied.orders);
+        let reports = AccountEventApplied::with_orders(applied.orders);
 
         // Mapping settled: index it (or re-index what cleanup just pruned) and replay any fills
         // that were waiting on it.
@@ -2586,7 +2592,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   [`fees_unattributed`](crate::statistic::summary::instrument::TearSheet::fees_unattributed)
     ///   the excess's share.
     /// - A cut position is not rounded to the quantity step: flat is on any step.
-    /// - The fill is returned in [`FillsApplied::capped`], which the `Engine` emits as
+    /// - The fill is returned in [`AccountEventApplied::capped`], which the `Engine` emits as
     ///   [`EngineOutput::ReduceOnlyCapped`](crate::engine::EngineOutput::ReduceOnlyCapped), and
     ///   logged and counted by what its order was sent as:
     ///   - [`ReduceOnly::PositionAndFreeBase`] on a spot instrument, when the fill moved against
@@ -2660,7 +2666,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub fn update_from_trade(
         &mut self,
         trade: &Trade<AssetKey, InstrumentKey>,
-    ) -> FillsApplied<AssetKey, InstrumentKey, ExchangeKey>
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         AssetKey: Debug + Clone + SameAsset,
         InstrumentKey: Debug + Clone + PartialEq,
@@ -2680,7 +2686,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         &mut self,
         trade: &Trade<AssetKey, InstrumentKey>,
         reduce_only_fills: &[(TradeId, ReduceOnly)],
-    ) -> FillsApplied<AssetKey, InstrumentKey, ExchangeKey>
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
     where
         AssetKey: Debug + Clone + SameAsset,
         InstrumentKey: Debug + Clone + PartialEq,
@@ -2816,7 +2822,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                                          race) — queuing for replay after ack"
                                     );
                                     self.pending_fills.push(trade.clone());
-                                    return FillsApplied::default();
+                                    return AccountEventApplied::default();
                                 }
 
                                 let placed = self
@@ -2858,7 +2864,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                                                  position; reconcile positions"
                                             );
                                             self.tear_sheet.record_fill_unallocated();
-                                            return FillsApplied::default();
+                                            return AccountEventApplied::default();
                                         }
                                     };
                                     if trade.quantity.abs() > held {
@@ -3010,10 +3016,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             }
         }
 
-        FillsApplied {
+        AccountEventApplied {
             exited,
             capped: capped.into_iter().collect(),
-            ..FillsApplied::default()
+            ..AccountEventApplied::default()
         }
     }
 
@@ -6800,28 +6806,29 @@ mod tests {
     /// `None` from output serialised before `cash_flow` existed.
     #[test]
     fn a_cash_flows_routing_round_trips_and_loads_as_none_when_serialised_before_it_existed() {
-        let routed: FillsApplied<AssetIndex> = FillsApplied {
+        let routed: AccountEventApplied<AssetIndex> = AccountEventApplied {
             cash_flow: Some(CashFlowRouted::Instrument {
                 instrument: InstrumentIndex(3),
                 carry: CarryUpdate::BeforeHistory,
             }),
-            ..FillsApplied::default()
+            ..AccountEventApplied::default()
         };
-        let account: FillsApplied<AssetIndex> = FillsApplied {
+        let account: AccountEventApplied<AssetIndex> = AccountEventApplied {
             cash_flow: Some(CashFlowRouted::Account),
-            ..FillsApplied::default()
+            ..AccountEventApplied::default()
         };
-        let round_trip = |applied: &FillsApplied<AssetIndex>| -> FillsApplied<AssetIndex> {
-            serde_json::from_value(serde_json::to_value(applied).unwrap()).unwrap()
-        };
+        let round_trip =
+            |applied: &AccountEventApplied<AssetIndex>| -> AccountEventApplied<AssetIndex> {
+                serde_json::from_value(serde_json::to_value(applied).unwrap()).unwrap()
+            };
         assert_eq!(round_trip(&routed), routed);
         assert_eq!(round_trip(&account), account);
 
         let mut json = serde_json::to_value(&routed).unwrap();
         json.as_object_mut().unwrap().remove("cash_flow").unwrap();
-        let loaded: FillsApplied<AssetIndex> = serde_json::from_value(json).unwrap();
+        let loaded: AccountEventApplied<AssetIndex> = serde_json::from_value(json).unwrap();
 
-        assert_eq!(loaded, FillsApplied::default());
+        assert_eq!(loaded, AccountEventApplied::default());
     }
 
     /// A cut serialised before it said what its order was sent as loads as `Position`, the only
