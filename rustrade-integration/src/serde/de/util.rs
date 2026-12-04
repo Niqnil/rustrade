@@ -10,15 +10,71 @@ pub fn timestamp_from_epoch_duration(duration: std::time::Duration) -> Option<ji
     .ok()
 }
 
-/// Deserialise a `String` as the desired type.
+/// Deserialise a string as the desired type, through its [`FromStr`](std::str::FromStr).
+///
+/// The string is parsed where the deserializer holds it, without a copy, whether it is borrowed
+/// from the input, unescaped into a scratch buffer (a JSON string with an escape), or owned (read
+/// from a [`serde_json::Value`] or a reader).
 pub fn de_str<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::de::Deserializer<'de>,
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    let data: &str = serde::de::Deserialize::deserialize(deserializer)?;
-    data.parse::<T>().map_err(serde::de::Error::custom)
+    parse_str(deserializer, str::parse)
+}
+
+/// Deserialise a string and pass it to `parse`, wherever the deserializer holds it: borrowed,
+/// unescaped or owned. Reading it as `&str` instead fails on the last two.
+///
+/// A string borrowed from the input is parsed after the deserializer returns it, as a plain `&str`
+/// read would be, rather than inside the visitor, as the other two must be: parsed there, the
+/// value would travel back through the deserializer's result, which measured slower.
+fn parse_str<'de, D, T, E>(
+    deserializer: D,
+    parse: impl Fn(&str) -> Result<T, E>,
+) -> Result<T, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+    E: std::fmt::Display,
+{
+    match deserializer.deserialize_str(ParseStr(&parse))? {
+        HeldStr::Borrowed(value) => parse(value).map_err(serde::de::Error::custom),
+        HeldStr::Parsed(value) => Ok(value),
+    }
+}
+
+/// What [`ParseStr`] hands back: a string borrowed from the input, still to parse, or the value
+/// parsed from a string the deserializer holds only for the call.
+enum HeldStr<'de, T> {
+    Borrowed(&'de str),
+    Parsed(T),
+}
+
+/// The visitor of [`parse_str`]: an unescaped or owned string reaches `visit_str` by default.
+struct ParseStr<'a, F>(&'a F);
+
+impl<'de, T, E, F> serde::de::Visitor<'de> for ParseStr<'_, F>
+where
+    E: std::fmt::Display,
+    F: Fn(&str) -> Result<T, E>,
+{
+    type Value = HeldStr<'de, T>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    fn visit_borrowed_str<Error: serde::de::Error>(
+        self,
+        value: &'de str,
+    ) -> Result<Self::Value, Error> {
+        Ok(HeldStr::Borrowed(value))
+    }
+
+    fn visit_str<Error: serde::de::Error>(self, value: &str) -> Result<Self::Value, Error> {
+        (self.0)(value).map(HeldStr::Parsed).map_err(Error::custom)
+    }
 }
 
 /// Deserialise a `u64` milliseconds value as a [`Timestamp`](jiff::Timestamp).
@@ -31,7 +87,7 @@ where
     serde::de::Deserialize::deserialize(deserializer).and_then(epoch_ms_as_timestamp)
 }
 
-/// Deserialise a &str "u64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
+/// Deserialise a string "u64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
 /// A value past the latest instant a `Timestamp` can hold is refused with an error.
 pub fn de_str_u64_epoch_ms_as_timestamp<'de, D>(
@@ -43,7 +99,7 @@ where
     de_str(deserializer).and_then(epoch_ms_as_timestamp)
 }
 
-/// Deserialise a &str "f64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
+/// Deserialise a string "f64" milliseconds value as a [`Timestamp`](jiff::Timestamp).
 ///
 /// The fraction of a millisecond is dropped. A negative, non-finite or out-of-range value is
 /// refused with an error.
@@ -67,7 +123,7 @@ where
     })
 }
 
-/// Deserialise a &str decimal seconds value, such as `"1661978265.280067"`, as a [`Timestamp`](jiff::Timestamp).
+/// Deserialise a string decimal seconds value, such as `"1661978265.280067"`, as a [`Timestamp`](jiff::Timestamp).
 ///
 /// The string must be ASCII digits with an optional fractional part (`"1661978265"`,
 /// `"1661978265.5"`); a sign, an exponent or surrounding whitespace is refused. The decimal is
@@ -79,11 +135,12 @@ pub fn de_str_decimal_epoch_s_as_timestamp<'de, D>(
 where
     D: serde::de::Deserializer<'de>,
 {
-    let epoch_s: &str = serde::de::Deserialize::deserialize(deserializer)?;
-    let (secs, nanos) = parse_decimal_epoch_s(epoch_s)
-        .ok_or_else(|| serde::de::Error::custom(format!("invalid epoch_s: {epoch_s:?}")))?;
-    timestamp_from_epoch_duration(std::time::Duration::new(secs, nanos))
-        .ok_or_else(|| serde::de::Error::custom(format!("epoch_s out of range: {epoch_s}")))
+    parse_str(deserializer, |epoch_s| {
+        let (secs, nanos) = parse_decimal_epoch_s(epoch_s)
+            .ok_or_else(|| format!("invalid epoch_s: {epoch_s:?}"))?;
+        timestamp_from_epoch_duration(std::time::Duration::new(secs, nanos))
+            .ok_or_else(|| format!("epoch_s out of range: {epoch_s}"))
+    })
 }
 
 /// The instant `epoch_ms` milliseconds after the epoch, or an error past a `Timestamp`'s range.
@@ -314,5 +371,65 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct StrU64(#[serde(deserialize_with = "de_str")] u64);
+
+    #[test]
+    fn a_string_reads_whether_borrowed_escaped_or_owned() {
+        let want = StrU64(1_234);
+        // Borrowed from the input.
+        assert_eq!(serde_json::from_str::<StrU64>(r#""1234""#).unwrap(), want);
+        // Unescaped into a scratch buffer: `\u0033` is `3`.
+        assert_eq!(
+            serde_json::from_str::<StrU64>(r#""12\u00334""#).unwrap(),
+            want
+        );
+        // Borrowed from a `&Value`.
+        assert_eq!(
+            <StrU64 as serde::Deserialize>::deserialize(&serde_json::json!("1234")).unwrap(),
+            want
+        );
+        // Owned: from a `Value`, and from a reader, which can lend no string.
+        assert_eq!(
+            serde_json::from_value::<StrU64>(serde_json::json!("1234")).unwrap(),
+            want
+        );
+        assert_eq!(
+            serde_json::from_reader::<_, StrU64>(&br#""1234""#[..]).unwrap(),
+            want
+        );
+
+        let at_s = at("2022-08-31T20:37:45.280067Z");
+        assert_eq!(
+            read!(StrDecimalS, r#""166197826\u0035.280067""#).unwrap(),
+            at_s
+        );
+        assert_eq!(
+            serde_json::from_value::<StrDecimalS>(serde_json::json!("1661978265.280067"))
+                .unwrap()
+                .0,
+            at_s
+        );
+        assert_eq!(
+            serde_json::from_reader::<_, StrDecimalS>(&br#""1661978265.280067""#[..])
+                .unwrap()
+                .0,
+            at_s
+        );
+    }
+
+    #[test]
+    fn a_string_that_does_not_parse_or_is_not_a_string_is_refused() {
+        let error = serde_json::from_str::<StrU64>(r#""12x4""#).unwrap_err();
+        assert!(error.to_string().contains("invalid digit"), "{error}");
+        // Unescaped, so parsed inside the visitor: `\u0078` is `x`.
+        let error = serde_json::from_str::<StrU64>(r#""12\u00784""#).unwrap_err();
+        assert!(error.to_string().contains("invalid digit"), "{error}");
+        let error = serde_json::from_str::<StrU64>("1234").unwrap_err();
+        assert!(error.to_string().contains("expected a string"), "{error}");
+        let error = read!(StrDecimalS, r#""1.-2""#).unwrap_err();
+        assert!(error.to_string().contains("invalid epoch_s"), "{error}");
     }
 }
