@@ -21,16 +21,25 @@ where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    parse_str(deserializer, str::parse)
+    de_str_with(deserializer, str::parse)
 }
 
-/// Deserialise a string and pass it to `parse`, wherever the deserializer holds it: borrowed,
-/// unescaped or owned. Reading it as `&str` instead fails on the last two.
+/// Deserialise a string and pass it to `parse`, wherever the deserializer holds it: borrowed from
+/// the input, unescaped into a scratch buffer, or owned. Reading it as `&str` instead, as
+/// `<&str as Deserialize>::deserialize` does, fails on the last two: a JSON string with an escape,
+/// or one read from a [`serde_json::Value`] or a reader.
+///
+/// Use it inside a `deserialize_with` function to map a string to another type without a copy.
+/// `parse` returns a `Result` so a refusal reaches the caller as a deserialisation error; a
+/// mapping that cannot fail returns `Ok::<_, std::convert::Infallible>(..)`.
 ///
 /// A string borrowed from the input is parsed after the deserializer returns it, as a plain `&str`
 /// read would be, rather than inside the visitor, as the other two must be: parsed there, the
 /// value would travel back through the deserializer's result, which measured slower.
-fn parse_str<'de, D, T, E>(
+///
+/// # Errors
+/// If the value is not a string, or `parse` refuses it (the error carries `parse`'s message).
+pub fn de_str_with<'de, D, T, E>(
     deserializer: D,
     parse: impl Fn(&str) -> Result<T, E>,
 ) -> Result<T, D::Error>
@@ -51,7 +60,7 @@ enum HeldStr<'de, T> {
     Parsed(T),
 }
 
-/// The visitor of [`parse_str`]: an unescaped or owned string reaches `visit_str` by default.
+/// The visitor of [`de_str_with`]: an unescaped or owned string reaches `visit_str` by default.
 struct ParseStr<'a, F>(&'a F);
 
 impl<'de, T, E, F> serde::de::Visitor<'de> for ParseStr<'_, F>
@@ -135,7 +144,7 @@ pub fn de_str_decimal_epoch_s_as_timestamp<'de, D>(
 where
     D: serde::de::Deserializer<'de>,
 {
-    parse_str(deserializer, |epoch_s| {
+    de_str_with(deserializer, |epoch_s| {
         let (secs, nanos) = parse_decimal_epoch_s(epoch_s)
             .ok_or_else(|| format!("invalid epoch_s: {epoch_s:?}"))?;
         timestamp_from_epoch_duration(std::time::Duration::new(secs, nanos))

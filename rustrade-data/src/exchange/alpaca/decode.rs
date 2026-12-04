@@ -313,8 +313,11 @@ mod tests {
     where
         D: serde::Deserializer<'de>,
     {
-        <&str as Deserialize>::deserialize(deserializer)
-            .map(|symbol| SubscriptionId::from(format!("test|{symbol}").as_str()))
+        rustrade_integration::serde::de::de_str_with(deserializer, |symbol| {
+            Ok::<_, std::convert::Infallible>(SubscriptionId::from(
+                format!("test|{symbol}").as_str(),
+            ))
+        })
     }
 
     /// A message carrying a number, which decodes to itself when even and to nothing when odd.
