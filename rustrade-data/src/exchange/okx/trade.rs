@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
 use rustrade_integration::subscription::SubscriptionId;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Terse type alias for an [`Okx`](super::Okx) real-time trades WebSocket message.
 pub type OkxTrades = OkxMessage<OkxTrade>;
@@ -134,8 +135,12 @@ where
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Arg<'a> {
-        channel: &'a str,
-        inst_id: &'a str,
+        // Borrowed from the frame where it can be; owned when it holds an escape or is read from
+        // a `Value` or a reader, which a `&str` field would refuse.
+        #[serde(borrow)]
+        channel: Cow<'a, str>,
+        #[serde(borrow)]
+        inst_id: Cow<'a, str>,
     }
 
     Deserialize::deserialize(deserializer)
@@ -152,6 +157,27 @@ mod tests {
         use rust_decimal_macros::dec;
         use rustrade_integration::{error::SocketError, serde::de::timestamp_from_epoch_duration};
         use std::time::Duration;
+
+        #[test]
+        fn the_subscription_id_reads_from_an_escaped_or_owned_arg() {
+            #[derive(Debug, Deserialize)]
+            struct Id(
+                #[serde(deserialize_with = "de_okx_message_arg_as_subscription_id")] SubscriptionId,
+            );
+
+            let want = SubscriptionId::from("trades|BTC-USDT");
+            // An escape is unescaped into a scratch buffer, so the string is not borrowed.
+            let escaped =
+                serde_json::from_str::<Id>(r#"{"channel":"tr\u0061des","instId":"BTC-U\u0053DT"}"#)
+                    .unwrap();
+            assert_eq!(escaped.0, want);
+            // A `Value` owns its strings.
+            let owned = serde_json::from_value::<Id>(
+                serde_json::json!({"channel": "trades", "instId": "BTC-USDT"}),
+            )
+            .unwrap();
+            assert_eq!(owned.0, want);
+        }
 
         #[test]
         fn test_okx_message_trades() {
