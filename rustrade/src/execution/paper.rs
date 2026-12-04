@@ -586,6 +586,33 @@ mod tests {
         assert!(updates.try_recv().is_err(), "the end is sent once");
     }
 
+    /// A trading status the feed reports reaches the paper venues on the observation the tap
+    /// sends, so they halt as a simulated venue would.
+    #[tokio::test]
+    async fn the_tap_sends_the_trading_state_a_status_reports() {
+        use rustrade_data::subscription::trading_status::{TradingState, TradingStatus};
+        use rustrade_execution::market::VenueTradingState;
+
+        let time = Timestamp::from_second(1_700_000_000).unwrap();
+        let halted = reconnect::Event::Item(MarketEvent {
+            time_exchange: time,
+            time_received: time,
+            exchange: ExchangeId::BinanceSpot,
+            instrument: InstrumentIndex(0),
+            kind: DataKind::TradingStatus(TradingStatus::new(TradingState::Halted)),
+        });
+        let (tap, feed) =
+            PaperMarketFeed::tap(futures::stream::iter(vec![trade(0, dec!(100)), halted]));
+        let mut updates = feed.subscribe();
+        tap.collect::<Vec<_>>().await;
+
+        let mut trading = Vec::new();
+        while let Ok(PaperMarketUpdate::Observation { observation, .. }) = updates.try_recv() {
+            trading.push(observation.trading);
+        }
+        assert_eq!(trading, [None, Some(VenueTradingState::Halted)]);
+    }
+
     #[test]
     fn a_tap_reports_the_size_of_the_stream_it_wraps_and_names_itself() {
         let (tap, _feed) = PaperMarketFeed::tap(futures::stream::iter(vec![

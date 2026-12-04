@@ -518,6 +518,28 @@ fn under_reject_an_order_after_the_resume_report_is_held_rather_than_refused() {
     assert_eq!(fills(&events), [("held".to_owned(), d("102"))]);
 }
 
+/// Once the feed reports trading again, an amend is made under `Reject` as under `Hold`, against
+/// an empty market until the first observation after the resume.
+#[test]
+fn under_reject_an_amend_after_the_resume_report_is_made_and_trades_nothing() {
+    let mut venue = venue_under(HaltPolicy::Reject);
+    let _ = venue.open_order(limit_request("resting", Side::Buy, "1", "90", gtc()));
+    assert!(report(&mut venue, 2, VenueTradingState::Halted).is_empty());
+    assert!(report(&mut venue, 3, VenueTradingState::Trading).is_empty());
+
+    // Through the 100 the venue holds from before the halt.
+    let outcome = amend(&mut venue, "resting", price("105"));
+    assert_eq!(amended(&outcome).price, Some(d("105")));
+    assert!(
+        trades_in(&outcome.events).is_empty(),
+        "{:?}",
+        outcome.events
+    );
+
+    let events = observe(&mut venue, 4, traded("100"));
+    assert_eq!(fills(&events), [("resting".to_owned(), d("105"))]);
+}
+
 // --- Held for the next bar ------------------------------------------------------------------
 
 /// A venue holding market orders for the next bar, fed a bar closing at 100 at `time(1)`, with
