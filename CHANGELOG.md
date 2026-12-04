@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variant. A caller driving the engine by hand calls `Engine::attribute_cash_flow` first, or a
   flow the strategy would have attributed comes back as `Account`.
 
+- **`de_str_with`** (`rustrade-integration`): reads a string wherever the deserializer holds it
+  (borrowed, unescaped or owned) and passes it to a mapping that returns a `Result`, for a
+  `deserialize_with` function that turns a string into another type without copying it. `de_str`
+  is built on it.
+
 ### Changed
 
 - **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
@@ -108,6 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame, so a symbol holding an escape (`"BTC\/USD"`) failed the stream's whole frame, while the
   shared connection unescapes it and routes the message to that stream. They now read it as the
   connection does, and yield the message.
+
+- **Coinbase and Binance streams read a market name written with a JSON escape** (`rustrade-data`).
+  The Coinbase trade decoder read its `product_id`, and the Binance trade, L1 and L2 book decoders
+  their `s`, only as text borrowed from the frame, so a name holding an escape failed the message,
+  and so did one read from a `serde_json::Value` or a reader. They now read it through
+  `de_str_with`.
 
 - **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**
   (`rustrade-execution`). When a gap past local midnight carried a date's cutoff onto the next
