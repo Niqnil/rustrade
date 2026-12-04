@@ -272,8 +272,8 @@ fn matches_in(trading: VenueTradingState, resumed_at: Option<Timestamp>) -> bool
 
 /// The trading state and resume instant an instrument in `trading`, resumed at `resumed_at`, is
 /// left in by `observation` at `time_exchange`: the state it reports, if any, then whether it is
-/// the first fresh observation since a resume. One rule for applying an observation and for asking
-/// beforehand what it will release, so the two cannot disagree.
+/// the first fresh observation since a resume. One transition for applying an observation and for
+/// asking beforehand what it will release.
 fn trading_after(
     trading: VenueTradingState,
     resumed_at: Option<Timestamp>,
@@ -925,8 +925,9 @@ pub enum VenueRegime {
 ///   [`FillModel`] gives it before slippage, times the whole quantity asked for, before slippage
 ///   is drawn. A market order with no price is refused as unpriceable, as without rules.
 /// - **A held market order** ([`MarketOrderTiming::NextBar`], a stale market under
-///   [`StaleMarketPolicy::Wait`], or a halt under [`HaltPolicy::Hold`]) has its notional checked when it is released, at the price it
-///   is released at. One that breaks the rule then ends as
+///   [`StaleMarketPolicy::Wait`], or a halt under [`HaltPolicy::Hold`]) has its notional
+///   checked when it is released, at the price it is released at. One that breaks the rule then
+///   ends as
 ///   [`OpenFailed`](crate::order::state::InactiveOrderState::OpenFailed) with the same
 ///   [`OrderError::OutOfBounds`], after its reservation is released: a balance event, any interest
 ///   a loan for it was charged, then the order, as when a held order is cancelled unfilled. The
@@ -5185,8 +5186,8 @@ impl SimulatedVenue {
     /// it; the venue's refusals (an order held for a later bar or a fresh market, an option order,
     /// a stale market, a halted instrument under [`HaltPolicy::Reject`], a post-only order the
     /// market crosses, shortability, and what the account cannot afford) refuse it too, as the
-    /// venue would have refused the change itself; and it trades, keeps or loses its place in the queue, takes a
-    /// reassigned id, and is reported alike. Only the account stream hears of it: the returned
+    /// venue would have refused the change itself; and it trades, keeps or loses its place in the
+    /// queue, takes a reassigned id, and is reported alike. Only the account stream hears of it: the returned
     /// events are those `amend_order` reports, ending with the order's snapshot, and no client is
     /// answered. Two things differ from a client's amend:
     ///

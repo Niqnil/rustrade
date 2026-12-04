@@ -455,8 +455,9 @@ pub enum StaleMarketPolicy {
 /// - **A report the feed never delivers.** The venue trusts the feed to report the resume. A
 ///   feed gap or reconnection keeps the last state heard, since the instrument may still be
 ///   halted: a resume reported while the feed was down, or never reported, leaves the instrument
-///   halted, holding or refusing every order on it, until the feed next reports it trading. A
-///   caller whose feed can lose statuses must handle that.
+///   halted, holding or refusing every order on it, until the feed next reports it trading and
+///   is then observed fresh (see `# The resume`). A caller whose feed can lose statuses must
+///   handle that.
 ///
 /// `#[non_exhaustive]`: other venues' rules, such as cancelling every order on a halt, may be
 /// added.
