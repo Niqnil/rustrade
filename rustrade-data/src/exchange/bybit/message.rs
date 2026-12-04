@@ -102,6 +102,28 @@ mod tests {
 
         #[test]
         #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+        fn each_topic_maps_to_its_channels_subscription_id() {
+            use super::super::de_message_subscription_id;
+            use rustrade_integration::subscription::SubscriptionId;
+            use serde::Deserialize;
+
+            #[derive(Debug, Deserialize)]
+            struct Id(#[serde(deserialize_with = "de_message_subscription_id")] SubscriptionId);
+
+            for (topic, want) in [
+                (r#""publicTrade.BTCUSDT""#, "publicTrade|BTCUSDT"),
+                (r#""orderbook.1.BTCUSDT""#, "orderbook.1|BTCUSDT"),
+                (r#""orderbook.50.BTCUSDT""#, "orderbook.50|BTCUSDT"),
+                (r#""orderbook.1.BTCU\u0053DT""#, "orderbook.1|BTCUSDT"),
+                (r#""orderbook.50.BTCU\u0053DT""#, "orderbook.50|BTCUSDT"),
+            ] {
+                let id = serde_json::from_str::<Id>(topic).unwrap();
+                assert_eq!(id.0, SubscriptionId::from(want), "{topic}");
+            }
+        }
+
+        #[test]
+        #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
         fn the_subscription_id_reads_from_an_escaped_or_owned_string() {
             use super::super::de_message_subscription_id;
             use rustrade_integration::subscription::SubscriptionId;
