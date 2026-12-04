@@ -126,7 +126,7 @@ use rustrade_integration::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smol_str::SmolStr;
-use std::{env, fmt, fmt::Debug, marker::PhantomData, sync::Arc, time::Duration};
+use std::{borrow::Cow, env, fmt, fmt::Debug, marker::PhantomData, sync::Arc, time::Duration};
 use tracing::debug;
 use url::Url;
 
@@ -684,12 +684,16 @@ async fn alpaca_authenticate(
 }
 
 fn check_alpaca_auth_response(text: &str) -> Option<Result<(), SocketError>> {
+    // `Cow`, not `&str`: a string holding an escape (an error text quoting something, say) is
+    // unescaped into a scratch buffer and cannot be borrowed, so a `&str` field would fail the
+    // whole frame and leave the caller waiting out its timeout. `msg` is owned: serde borrows
+    // only a bare `Cow`, and this runs once per connect.
     #[derive(Deserialize)]
     struct AuthMsg<'a> {
-        #[serde(rename = "T")]
-        msg_type: &'a str,
+        #[serde(rename = "T", borrow)]
+        msg_type: Cow<'a, str>,
         #[serde(default)]
-        msg: Option<&'a str>,
+        msg: Option<String>,
     }
 
     // Alpaca sends messages as JSON arrays: [{"T":"success",...}]
@@ -699,18 +703,49 @@ fn check_alpaca_auth_response(text: &str) -> Option<Result<(), SocketError>> {
     let messages: Vec<AuthMsg<'_>> = serde_json::from_str(text).ok()?;
 
     for msg in &messages {
-        match (msg.msg_type, msg.msg) {
+        match (msg.msg_type.as_ref(), msg.msg.as_deref()) {
             ("success", Some("authenticated")) => return Some(Ok(())),
             ("error", _) => {
                 return Some(Err(SocketError::Subscribe(format!(
                     "Alpaca auth failed: {}",
-                    msg.msg.unwrap_or("unknown error")
+                    msg.msg.as_deref().unwrap_or("unknown error")
                 ))));
             }
             _ => {}
         }
     }
     None
+}
+
+#[cfg(test)]
+mod auth_response_tests {
+    use super::*;
+
+    #[test]
+    fn an_error_whose_text_holds_an_escape_fails_the_auth_with_that_text() {
+        let frame = r#"[{"T":"error","code":402,"msg":"auth failed: \"key\" rejected"}]"#;
+        match check_alpaca_auth_response(frame) {
+            Some(Err(SocketError::Subscribe(message))) => {
+                assert_eq!(
+                    message,
+                    r#"Alpaca auth failed: auth failed: "key" rejected"#
+                );
+            }
+            other => panic!("expected an auth failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_escaped_authenticated_succeeds() {
+        let frame = r#"[{"T":"succ\u0065ss","msg":"authentic\u0061ted"}]"#;
+        assert!(matches!(check_alpaca_auth_response(frame), Some(Ok(()))));
+    }
+
+    #[test]
+    fn a_connected_success_is_not_the_auth_answer() {
+        let frame = r#"[{"T":"success","msg":"connected"}]"#;
+        assert!(check_alpaca_auth_response(frame).is_none());
+    }
 }
 
 #[cfg(test)]

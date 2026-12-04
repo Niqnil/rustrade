@@ -120,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and so did one read from a `serde_json::Value` or a reader. They now read it through
   `de_str_with`.
 
+- **Bybit and OKX streams, the Bitmex and Bybit exchange names, and the Alpaca auth answer read
+  text written with a JSON escape** (`rustrade-data`). Each read a string only as text borrowed
+  from the input, so one holding an escape failed: the Bybit message `topic` and the OKX message
+  `arg` failed every message of that stream, the `Bitmex` and `Bybit` exchange types failed to
+  deserialise (also from a `serde_json::Value` or a reader), and an Alpaca auth `error` whose text
+  held an escape was not recognised, so the connection waited out its 10 s auth timeout instead of
+  failing with Alpaca's message. They now read the string wherever the deserializer holds it.
+
 - **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**
   (`rustrade-execution`). When a gap past local midnight carried a date's cutoff onto the next
   date, `DailyAccrual::next_boundary` searched from its instant's own date and could pass over it,

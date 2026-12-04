@@ -16,7 +16,10 @@ use crate::{
 };
 use book::{BybitOrderBookMessage, l2::BybitOrderBooksL2Transformer};
 use rustrade_instrument::exchange::ExchangeId;
-use rustrade_integration::protocol::websocket::{WebSocketSerdeParser, WsMessage};
+use rustrade_integration::{
+    protocol::websocket::{WebSocketSerdeParser, WsMessage},
+    serde::de::de_str_with,
+};
 use serde::de::{Error, Unexpected};
 use std::{fmt::Debug, marker::PhantomData, time::Duration};
 use tokio::time;
@@ -156,16 +159,16 @@ where
     where
         D: serde::de::Deserializer<'de>,
     {
-        let input = <&str as serde::Deserialize>::deserialize(deserializer)?;
-
-        if input == Self::ID.as_str() {
-            Ok(Self::default())
-        } else {
-            Err(Error::invalid_value(
-                Unexpected::Str(input),
-                &Self::ID.as_str(),
-            ))
-        }
+        de_str_with(deserializer, |input| {
+            if input == Self::ID.as_str() {
+                Ok(Self::default())
+            } else {
+                Err(D::Error::invalid_value(
+                    Unexpected::Str(input),
+                    &Self::ID.as_str(),
+                ))
+            }
+        })
     }
 }
 
@@ -178,5 +181,30 @@ where
         S: serde::ser::Serializer,
     {
         serializer.serialize_str(Self::ID.as_str())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::spot::BybitSpot;
+
+    #[test]
+    fn the_exchange_id_reads_from_an_escaped_or_owned_string() {
+        // An escape is unescaped into a scratch buffer, so the string is not borrowed.
+        assert!(serde_json::from_str::<BybitSpot>(r#""bybit_\u0073pot""#).is_ok());
+        // A `Value` owns its strings.
+        assert!(serde_json::from_value::<BybitSpot>(serde_json::json!("bybit_spot")).is_ok());
+        // Another id is refused, naming the value and the expected id.
+        let refused = serde_json::from_str::<BybitSpot>(r#""bybit_\u0070erpetuals_usd""#)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            refused.starts_with(
+                r#"invalid value: string "bybit_perpetuals_usd", expected bybit_spot"#
+            ),
+            "{refused}"
+        );
     }
 }
