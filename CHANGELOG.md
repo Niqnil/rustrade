@@ -134,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not recognised and the connection waited out its handshake timeout. A ThetaData row whose field
   name held an escape failed to decode. Each is now read whether or not it holds an escape, and a
   row's plain field names are still borrowed from the line. An Alpaca handshake answer that cannot
-  be read at all, on either stream, is now logged at DEBUG instead of dropped silently.
+  be read (on the trading stream, an authorization or listening answer whose payload cannot be
+  read) is now logged at DEBUG instead of dropped silently.
 
 - **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**
   (`rustrade-execution`). When a gap past local midnight carried a date's cutoff onto the next

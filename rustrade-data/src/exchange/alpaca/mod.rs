@@ -107,6 +107,7 @@ use crate::{
     Identifier, NoInitialSnapshots,
     exchange::{Connector, ExchangeServer, ExchangeSub, StreamSelector},
     instrument::InstrumentData,
+    subscriber::shared::elements::excerpt,
     subscriber::{
         Subscribed, Subscriber, mapper::SubscriptionMapper, validator::WebSocketSubValidator,
     },
@@ -704,7 +705,7 @@ fn check_alpaca_auth_response(text: &str) -> Option<Result<(), SocketError>> {
         Ok(messages) => messages,
         Err(error) => {
             // The handshake keeps waiting; this says why it may time out.
-            debug!(%error, frame = text, "Alpaca auth answer not readable");
+            debug!(%error, frame = %excerpt(text), "Alpaca auth answer not readable");
             return None;
         }
     };

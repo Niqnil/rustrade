@@ -3929,7 +3929,11 @@ fn check_auth_response(text: &str) -> Option<Result<(), HandshakeError>> {
         Err(error) => {
             // Not a credential refusal, so not `HandshakeError::Auth`: the handshake keeps
             // waiting, and this says why it may time out.
-            debug!(%error, data = msg.data.get(), "Alpaca WS authorization answer not readable");
+            debug!(
+                %error,
+                raw = ?frame_excerpt(msg.data.get()),
+                "Alpaca WS authorization answer not readable"
+            );
             return None;
         }
     };
@@ -3953,16 +3957,20 @@ fn check_listen_ack(text: &str) -> bool {
     if msg.stream != "listening" {
         return false;
     }
-    #[derive(Deserialize)]
     // Owned: a stream name holding an escape cannot be borrowed, and serde borrows no string
     // inside a `Vec`. This runs once per connect.
+    #[derive(Deserialize)]
     struct ListenData {
         streams: Vec<String>,
     }
     let data = match serde_json::from_str::<ListenData>(msg.data.get()) {
         Ok(data) => data,
         Err(error) => {
-            debug!(%error, data = msg.data.get(), "Alpaca WS listening answer not readable");
+            debug!(
+                %error,
+                raw = ?frame_excerpt(msg.data.get()),
+                "Alpaca WS listening answer not readable"
+            );
             return false;
         }
     };
@@ -7763,6 +7771,15 @@ mod tests {
             }
             _ => panic!("expected an auth refusal"),
         }
+    }
+
+    #[test]
+    fn an_unreadable_authorization_answer_keeps_waiting_rather_than_refusing_the_credentials() {
+        // Not `HandshakeError::Auth`, which is never retried: the answer was not a refusal.
+        let unreadable = r#"{"stream":"authorization","data":{"status":5}}"#;
+        assert!(check_auth_response(unreadable).is_none());
+        let missing = r#"{"stream":"authorization","data":{}}"#;
+        assert!(check_auth_response(missing).is_none());
     }
 
     #[test]
