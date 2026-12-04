@@ -686,14 +686,14 @@ async fn alpaca_authenticate(
 fn check_alpaca_auth_response(text: &str) -> Option<Result<(), SocketError>> {
     // `Cow`, not `&str`: a string holding an escape (an error text quoting something, say) is
     // unescaped into a scratch buffer and cannot be borrowed, so a `&str` field would fail the
-    // whole frame and leave the caller waiting out its timeout. serde borrows a bare `Cow` where
-    // it can; the one inside the `Option` is always owned, which is fine once per connect.
+    // whole frame and leave the caller waiting out its timeout. `msg` is owned: serde borrows
+    // only a bare `Cow`, and this runs once per connect.
     #[derive(Deserialize)]
     struct AuthMsg<'a> {
         #[serde(rename = "T", borrow)]
         msg_type: Cow<'a, str>,
-        #[serde(default, borrow)]
-        msg: Option<Cow<'a, str>>,
+        #[serde(default)]
+        msg: Option<String>,
     }
 
     // Alpaca sends messages as JSON arrays: [{"T":"success",...}]

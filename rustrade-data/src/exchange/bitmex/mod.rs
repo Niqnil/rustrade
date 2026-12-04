@@ -128,11 +128,11 @@ mod tests {
     #[test]
     fn the_exchange_id_reads_from_an_escaped_or_owned_string() {
         // An escape is unescaped into a scratch buffer, so the string is not borrowed.
-        assert!(serde_json::from_str::<Bitmex>(r#""bitmex""#).is_ok());
+        assert!(serde_json::from_str::<Bitmex>(r#""bit\u006dex""#).is_ok());
         // A `Value` owns its strings.
         assert!(serde_json::from_value::<Bitmex>(serde_json::json!("bitmex")).is_ok());
         // Another id is refused, naming the value and the expected id.
-        let refused = serde_json::from_str::<Bitmex>(r#""bitmax""#)
+        let refused = serde_json::from_str::<Bitmex>(r#""bit\u006dax""#)
             .err()
             .unwrap()
             .to_string();
