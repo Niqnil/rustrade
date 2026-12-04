@@ -799,7 +799,7 @@ pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey =
     /// carry did, or to the account as a whole. `None` for every other event. Set only by
     /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
     /// and [`EngineState::replay_account`](crate::engine::state::EngineState::replay_account),
-    /// which it calls, never by this type's own methods.
+    /// which `update_from_account` calls, never by this type's own methods.
     ///
     /// `#[serde(default)]` so outputs serialised before this field existed still load. Named
     /// `Option::default`, as `orders` names its default, so serde adds no `InstrumentKey: Default`
@@ -812,7 +812,8 @@ pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey =
 /// what applying it to that instrument's carry did.
 ///
 /// Set in [`FillsApplied::cash_flow`] by
-/// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account),
+/// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
+/// and [`EngineState::replay_account`](crate::engine::state::EngineState::replay_account),
 /// and carried by the engine's audit as
 /// [`EngineOutput::CashFlowRouted`](crate::engine::EngineOutput::CashFlowRouted), one per cash
 /// flow, whatever happened to it. It names neither the flow nor its exchange: the account event it
@@ -6816,9 +6817,7 @@ mod tests {
         assert_eq!(round_trip(&routed), routed);
         assert_eq!(round_trip(&account), account);
 
-        let json = serde_json::to_value(&routed).unwrap();
-
-        let mut json = json;
+        let mut json = serde_json::to_value(&routed).unwrap();
         json.as_object_mut().unwrap().remove("cash_flow").unwrap();
         let loaded: FillsApplied<AssetIndex> = serde_json::from_value(json).unwrap();
 
