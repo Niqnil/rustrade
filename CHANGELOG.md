@@ -15,19 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs the `alpaca`, `lse` and `massive` features.
 
 - **The engine reports where each cash flow went, and what it did to carry** (`rustrade`;
-  **breaking**). A cash flow's outcome was logged and dropped, so a program could not tell whether
-  a venue's charge reached a position's carry or why it did not, and flows from before the session
+  **breaking**). A cash flow's outcome was logged and dropped, so a program could not tell whether a
+  venue's charge reached a position's carry or why it did not, and flows from before the session
   (those a restart re-reads to rebuild a restored position's carry) were logged only at DEBUG.
-  `EngineState::update_from_account` now returns it in the new `FillsApplied::cash_flow`, a
-  `CashFlowRouted`: `Instrument { instrument, carry }` with the `CarryUpdate` for a flow routed to
-  an instrument (`Applied` included), or `Account` for one that named no instrument and that the
-  strategy did not attribute. `Engine::update_from_account_stream` therefore returns
-  `UpdateFromAccountOutput::FillsApplied` for a cash flow instead of `None`, and the audit carries
-  the new `EngineOutput::CashFlowRouted`, one per cash flow. `CarryUpdate` gains `PartialOrd`,
-  `Ord`, `Hash`, `Serialize` and `Deserialize`. Outputs serialised before load with `cash_flow`
-  empty, but an audit reader built before this change cannot decode the new `EngineOutput`
-  variant. A caller driving the engine by hand calls `Engine::attribute_cash_flow` first, or a
-  flow the strategy would have attributed comes back as `Account`.
+  `EngineState::update_from_account` now returns it in the new `AccountEventApplied::cash_flow`
+  (renamed below), a `CashFlowRouted`: `Instrument { instrument, carry }` with the `CarryUpdate` for
+  a flow routed to an instrument (`Applied` included), or `Account` for one that named no instrument
+  and that the strategy did not attribute. `Engine::update_from_account_stream` therefore returns
+  `UpdateFromAccountOutput::Applied` for a cash flow instead of `None`, and the audit carries the
+  new `EngineOutput::CashFlowRouted`, one per cash flow. `CarryUpdate` gains `PartialOrd`, `Ord`,
+  `Hash`, `Serialize` and `Deserialize`. Outputs serialised before load with `cash_flow` empty, but
+  an audit reader built before this change cannot decode the new `EngineOutput` variant. A caller
+  driving the engine by hand calls `Engine::attribute_cash_flow` first, or a flow the strategy would
+  have attributed comes back as `Account`.
 
 - **`de_str_with`** (`rustrade-integration`): reads a string wherever the deserializer holds it
   (borrowed, unescaped or owned) and passes it to a mapping that returns a `Result`, for a
@@ -62,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derive accepted, none of which Hyperliquid sends, are now refused: a frame written as an array
   (`["l2Book", {..}]`) instead of an object, a `channel` given as a number (a variant index), and
   a repeated `data` in a frame of another channel.
+
+- **`FillsApplied` is renamed `AccountEventApplied`, and `UpdateFromAccountOutput::FillsApplied`
+  is renamed `UpdateFromAccountOutput::Applied`** (`rustrade`; **breaking**). Beside the fills'
+  closed positions and capped reduce-only fills, the value carries the valued third-asset fee, what
+  the event's order report did to its order, and where a cash flow went, so a reader of the old
+  name could take it to mean that a fill happened. Only the names change. Audit logs written under
+  the old variant name still load.
 
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new

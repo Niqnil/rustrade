@@ -323,7 +323,7 @@ mod tests {
             price: Decimal,
             fee_asset: &str,
             fee: Decimal,
-        ) -> crate::engine::state::instrument::FillsApplied<AssetIndex> {
+        ) -> crate::engine::state::instrument::AccountEventApplied<AssetIndex> {
             self.fill_on("btc_usdt", id, side, price, fee_asset, fee)
         }
 
@@ -337,7 +337,7 @@ mod tests {
             price: Decimal,
             fee_asset: &str,
             fee: Decimal,
-        ) -> crate::engine::state::instrument::FillsApplied<AssetIndex> {
+        ) -> crate::engine::state::instrument::AccountEventApplied<AssetIndex> {
             let trade = Trade::new(
                 TradeId::new(id),
                 OrderId::new(id),

@@ -18,8 +18,9 @@ use crate::{
             connectivity::UntrackedExchange,
             fee::FeeConversion,
             instrument::{
-                CashFlowRouted, ExpiryHandling, FillsApplied, LongOptionExpiry, OptionSplitPlan,
-                ReduceOnlyCapped, data::InstrumentDataState, filter::InstrumentFilter,
+                AccountEventApplied, CashFlowRouted, ExpiryHandling, LongOptionExpiry,
+                OptionSplitPlan, ReduceOnlyCapped, data::InstrumentDataState,
+                filter::InstrumentFilter,
             },
             order::{
                 applied::{OrderAdopted, OrderNotAdopted, OrderReplaced, OrderReportsApplied},
@@ -515,9 +516,9 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// If the input `AccountStreamEvent` indicates the exchange execution link has disconnected,
     /// the `Engine` will call the configured [`OnDisconnectStrategy`] strategy logic.
     ///
-    /// A cash flow returns [`UpdateFromAccountOutput::FillsApplied`] with
-    /// [`FillsApplied::cash_flow`] set: the instrument it went to and what applying it to carry
-    /// did, or [`CashFlowRouted::Account`].
+    /// A cash flow returns [`UpdateFromAccountOutput::Applied`] with
+    /// [`AccountEventApplied::cash_flow`] set: the instrument it went to and what applying it to
+    /// carry did, or [`CashFlowRouted::Account`].
     ///
     /// Asks no [`CashFlowAttributionStrategy`]: [`Engine::process`](Processor::process) does that
     /// before calling this. A caller passing events here directly calls
@@ -559,7 +560,7 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
                     return if applied.is_empty() {
                         UpdateFromAccountOutput::None
                     } else {
-                        UpdateFromAccountOutput::FillsApplied(applied)
+                        UpdateFromAccountOutput::Applied(applied)
                     };
                 };
                 let drift = self.state.position_drift(snapshot);
@@ -2415,7 +2416,11 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     /// [`ReduceOnlyCapped`](EngineOutput::ReduceOnlyCapped) for each cut, then
     /// [`PositionExit`](EngineOutput::PositionExit). A cash flow carries only its
     /// [`CashFlowRouted`](EngineOutput::CashFlowRouted).
-    FillsApplied(FillsApplied<AssetIndex, InstrumentKey>),
+    ///
+    /// Named `FillsApplied` before it carried more than fills. `#[serde(alias)]` so audit logs
+    /// written under that name still load.
+    #[serde(alias = "FillsApplied")]
+    Applied(AccountEventApplied<AssetIndex, InstrumentKey>),
 
     /// The event named an exchange the engine does not track; nothing was updated, and
     /// `on_disconnect` was **not** called. See [`UntrackedExchange`].
@@ -2509,5 +2514,30 @@ mod size_guard {
              payload. AlgoOrders/Commanded order payloads must stay root-boxed (#195), and \
              PositionExit must stay boxed."
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod serde_compat {
+    use super::*;
+
+    /// The account-event output was named `FillsApplied`: it now writes `Applied`, and an audit log
+    /// written under the old name still loads.
+    #[test]
+    fn an_applied_output_written_as_fills_applied_still_loads() {
+        let output = UpdateFromAccountOutput::<(), InstrumentIndex>::Applied(AccountEventApplied {
+            cash_flow: Some(CashFlowRouted::Account),
+            ..AccountEventApplied::default()
+        });
+
+        let json = serde_json::to_value(&output).unwrap();
+        let tags: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(tags, ["Applied"]);
+
+        let old = serde_json::json!({ "FillsApplied": json["Applied"] });
+        let loaded: UpdateFromAccountOutput<(), InstrumentIndex> =
+            serde_json::from_value(old).unwrap();
+        assert_eq!(loaded, output);
     }
 }
