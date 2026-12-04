@@ -89,6 +89,9 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
+    use rustrade_integration::error::SocketError;
+    use serde::de::Error;
 
     #[test]
     fn the_subscription_id_reads_from_an_escaped_or_owned_string() {
@@ -103,9 +106,6 @@ mod tests {
         let owned = serde_json::from_value::<Id>(serde_json::json!("BTC-USD")).unwrap();
         assert_eq!(owned.0, want);
     }
-    use rust_decimal_macros::dec;
-    use rustrade_integration::error::SocketError;
-    use serde::de::Error;
 
     #[test]
     fn test_de_coinbase_trade() {

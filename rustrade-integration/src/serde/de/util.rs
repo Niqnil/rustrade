@@ -429,6 +429,31 @@ mod tests {
         );
     }
 
+    /// Refuses every string, so each way of holding one shows the refusal reaches the caller.
+    fn de_refused<'de, D>(deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        de_str_with(deserializer, |_: &str| Err::<(), _>("nope"))
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Refused(#[serde(deserialize_with = "de_refused")] ());
+
+    #[test]
+    fn a_mapping_refusal_is_an_error_carrying_its_message_however_the_string_is_held() {
+        let errors = [
+            serde_json::from_str::<Refused>(r#""1234""#).unwrap_err(),
+            serde_json::from_str::<Refused>(r#""12\u00334""#).unwrap_err(),
+            serde_json::from_value::<Refused>(serde_json::json!("1234")).unwrap_err(),
+        ];
+        for error in errors {
+            assert!(error.to_string().contains("nope"), "{error}");
+        }
+        let error = serde_json::from_str::<Refused>("1234").unwrap_err();
+        assert!(error.to_string().contains("expected a string"), "{error}");
+    }
+
     #[test]
     fn a_string_that_does_not_parse_or_is_not_a_string_is_refused() {
         let error = serde_json::from_str::<StrU64>(r#""12x4""#).unwrap_err();
