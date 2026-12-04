@@ -1657,6 +1657,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_config_without_a_halt_policy_holds() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        )
+        .with_halt_policy(HaltPolicy::Reject);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["halt_policy"], serde_json::json!("Reject"));
+        json.as_object_mut().unwrap().remove("halt_policy");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.halt_policy, HaltPolicy::Hold);
+    }
+
+    #[test]
     fn an_amend_config_declares_what_it_allows_and_never_a_trigger() {
         let full = AmendConfig::FULL.support();
         assert_eq!(

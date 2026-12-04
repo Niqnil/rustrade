@@ -11,8 +11,16 @@ use rustrade_data::{
 };
 use rustrade_execution::market::{MarketBar, MarketDepth, MarketSnapshot, VenueTradingState};
 use rustrade_instrument::instrument::InstrumentIndex;
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tracing::warn;
+
+/// How many trading-status events reported a state [`DataKind::trading`](VenueMarketUpdate::trading)
+/// does not map, for the process: its warning is logged on the 1st, 2nd, 4th, 8th … only, since a
+/// feed may repeat a status every few seconds.
+static UNMAPPED_TRADING_STATES_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// Folds a stream of market events into the [`MarketSnapshot`] a simulated venue holds.
 ///
@@ -240,11 +248,16 @@ impl VenueMarketUpdate for DataKind {
             TradingState::Unknown => None,
             // `TradingState` is `#[non_exhaustive]`.
             state => {
-                warn!(
-                    ?state,
-                    "simulated venue ignoring a trading state it does not map, keeping the last \
-                     one it heard"
-                );
+                let ignored = UNMAPPED_TRADING_STATES_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
+                if ignored.is_power_of_two() {
+                    warn!(
+                        ?state,
+                        ignored,
+                        "simulated venue ignoring a trading state it does not map, keeping the \
+                         last one it heard. This warning is rate-limited; `ignored` is the running \
+                         total for the process"
+                    );
+                }
                 None
             }
         }

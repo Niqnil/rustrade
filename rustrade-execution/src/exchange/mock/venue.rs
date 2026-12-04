@@ -231,8 +231,9 @@ pub struct VenueInstrumentMarket {
     /// Whether the instrument can trade, as its feed last reported through
     /// [`MarketObservation::trading`], and [`VenueTradingState::Trading`] if it never reported.
     ///
-    /// Replaced only by an observation that reports a state. While it is not `Trading`, nothing
-    /// on the instrument matches: see [`HaltPolicy`].
+    /// Replaced only by an observation that reports a state: a feed gap or reconnection keeps it,
+    /// so a resume the feed never delivers leaves the instrument halted. While it is not
+    /// `Trading`, nothing on the instrument matches: see [`HaltPolicy`].
     ///
     /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot): a restored venue trades
     /// every instrument until its feed reports otherwise.
@@ -252,24 +253,48 @@ impl VenueInstrumentMarket {
     /// Whether orders on this instrument match: it trades, and has been observed fresh since it
     /// last resumed. See [`HaltPolicy`].
     pub fn matches(&self) -> bool {
-        self.trading == VenueTradingState::Trading && self.resumed_at.is_none()
+        matches_in(self.trading, self.resumed_at)
     }
 
     /// Records the trading state `observation` reports, if any, then whether it is the first fresh
     /// observation since a resume, at `time_exchange`.
     fn observe_trading(&mut self, observation: &MarketObservation, time_exchange: Timestamp) {
-        if let Some(state) = observation.trading {
-            self.resumed_at = match (self.trading, state) {
+        (self.trading, self.resumed_at) =
+            trading_after(self.trading, self.resumed_at, observation, time_exchange);
+    }
+}
+
+/// Whether orders on an instrument in `trading`, resumed at `resumed_at`, match: see
+/// [`VenueInstrumentMarket::matches`].
+fn matches_in(trading: VenueTradingState, resumed_at: Option<Timestamp>) -> bool {
+    trading == VenueTradingState::Trading && resumed_at.is_none()
+}
+
+/// The trading state and resume instant an instrument in `trading`, resumed at `resumed_at`, is
+/// left in by `observation` at `time_exchange`: the state it reports, if any, then whether it is
+/// the first fresh observation since a resume. One rule for applying an observation and for asking
+/// beforehand what it will release, so the two cannot disagree.
+fn trading_after(
+    trading: VenueTradingState,
+    resumed_at: Option<Timestamp>,
+    observation: &MarketObservation,
+    time_exchange: Timestamp,
+) -> (VenueTradingState, Option<Timestamp>) {
+    let (trading, resumed_at) = match observation.trading {
+        Some(state) => {
+            let resumed_at = match (trading, state) {
                 // Only a change to trading is a resume: a repeated report of it is not.
-                (VenueTradingState::Trading, VenueTradingState::Trading) => self.resumed_at,
+                (VenueTradingState::Trading, VenueTradingState::Trading) => resumed_at,
                 (_, VenueTradingState::Trading) => Some(time_exchange),
                 _ => None,
             };
-            self.trading = state;
+            (state, resumed_at)
         }
-        if observation.fresh && self.trading == VenueTradingState::Trading {
-            self.resumed_at = None;
-        }
+        None => (trading, resumed_at),
+    };
+    match observation.fresh && trading == VenueTradingState::Trading {
+        true => (trading, None),
+        false => (trading, resumed_at),
     }
 }
 
@@ -899,8 +924,8 @@ pub enum VenueRegime {
 ///   is then checked by [`OrderRules::check_market_notional`] at the price this venue's
 ///   [`FillModel`] gives it before slippage, times the whole quantity asked for, before slippage
 ///   is drawn. A market order with no price is refused as unpriceable, as without rules.
-/// - **A held market order** ([`MarketOrderTiming::NextBar`], or a stale market under
-///   [`StaleMarketPolicy::Wait`]) has its notional checked when it is released, at the price it
+/// - **A held market order** ([`MarketOrderTiming::NextBar`], a stale market under
+///   [`StaleMarketPolicy::Wait`], or a halt under [`HaltPolicy::Hold`]) has its notional checked when it is released, at the price it
 ///   is released at. One that breaks the rule then ends as
 ///   [`OpenFailed`](crate::order::state::InactiveOrderState::OpenFailed) with the same
 ///   [`OrderError::OutOfBounds`], after its reservation is released: a balance event, any interest
@@ -3247,20 +3272,30 @@ impl SimulatedVenue {
     /// [`MarketOrderTiming::NextBar`].
     ///
     /// Asked before [`apply_market`](Self::apply_market), since applying the observation is what
-    /// empties the hold. `false` for a fill released by a fresh observation under
-    /// [`StaleMarketPolicy::Wait`] alone, which follows its observation as a resting fill does.
+    /// empties the hold. `false` for a fill released by a fresh observation alone, under
+    /// [`StaleMarketPolicy::Wait`] or after a halt (see [`HaltPolicy`]), which follows its
+    /// observation as a resting fill does. `false` for a bar while the instrument does not match,
+    /// which releases nothing.
     pub fn fills_ahead_of(
         &self,
         instrument: &InstrumentNameExchange,
         observation: &MarketObservation,
     ) -> bool {
-        if !matches!(self.market_order_timing, MarketOrderTiming::NextBar(_)) {
+        if !matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
+            || observation.bar.is_none()
+            || !self.account.orders().holds(instrument)
+        {
             return false;
         }
         // The state the observation leaves, which is the one its bar is matched in.
-        let mut market = self.market(instrument).copied().unwrap_or_default();
-        market.observe_trading(observation, self.time_exchange());
-        self.bar_releases(observation, market.matches()) && self.account.orders().holds(instrument)
+        let (trading, resumed_at) = self
+            .market(instrument)
+            .map_or((VenueTradingState::Trading, None), |market| {
+                (market.trading, market.resumed_at)
+            });
+        let (trading, resumed_at) =
+            trading_after(trading, resumed_at, observation, self.time_exchange());
+        self.bar_releases(observation, matches_in(trading, resumed_at))
     }
 
     /// Whether `observation` carries a bar that releases the orders held for one, given whether it
@@ -4988,6 +5023,9 @@ impl SimulatedVenue {
     /// which would open or increase a position, is rejected with [`ApiError::OpenRefused`]: see
     /// the type's `## Refused after the expiry-day cutoff`.
     ///
+    /// An order on an instrument its feed reports halted, paused or quoting only is held, rested
+    /// uncrossed or refused with [`ApiError::NotTrading`], as the venue's [`HaltPolicy`] says.
+    ///
     /// # Panics
     /// - If a configured [`HoldingCostModel`] or [`MarginInterestModel`] breaks its contract: a
     ///   boundary not after the instant it was asked from, or a negative interest.
@@ -5092,6 +5130,10 @@ impl SimulatedVenue {
     ///   an option order, and, on a market that is stale under [`StaleMarketPolicy::Wait`], a
     ///   price amend or an amend of an order the market crosses. A quantity-only amend of an
     ///   order the stale market does not reach is made.
+    /// - [`ApiError::NotTrading`] while the instrument is halted, paused or quoting only under
+    ///   [`HaltPolicy::Reject`]. Under [`HaltPolicy::Hold`], and in the resume window under
+    ///   either, the amend is made against an empty market, so it trades nothing and the
+    ///   post-only and stale-market refusals above do not apply.
     /// - The shortability check an arriving CFD sell gets, for an amend that raises a sell's
     ///   quantity or reprices it to cross the market.
     /// - [`ApiError::BalanceInsufficient`], or a borrow limit, as for an arriving order, when the
@@ -5141,8 +5183,9 @@ impl SimulatedVenue {
     /// Everything else is the book's, and is as [`amend_order`](Self::amend_order) describes:
     /// the change's [`patch`](ExternalChange::patch) is applied to the order as this venue holds
     /// it; the venue's refusals (an order held for a later bar or a fresh market, an option order,
-    /// a stale market, a post-only order the market crosses, shortability, and what the account
-    /// cannot afford) refuse it too; and it trades, keeps or loses its place in the queue, takes a
+    /// a stale market, a halted instrument under [`HaltPolicy::Reject`], a post-only order the
+    /// market crosses, shortability, and what the account cannot afford) refuse it too, as the
+    /// venue would have refused the change itself; and it trades, keeps or loses its place in the queue, takes a
     /// reassigned id, and is reported alike. Only the account stream hears of it: the returned
     /// events are those `amend_order` reports, ending with the order's snapshot, and no client is
     /// answered. Two things differ from a client's amend:

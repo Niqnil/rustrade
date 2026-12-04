@@ -186,6 +186,25 @@ fn a_repeated_report_of_trading_is_no_resume_and_fills_on_arrival() {
     assert_eq!(filled_trade(&outcome).price, d("100"));
 }
 
+/// A second report of trading after a resume neither ends the resume window nor moves it: the
+/// price the venue holds is still from before the halt.
+#[test]
+fn a_repeated_report_of_trading_after_a_resume_keeps_the_resume_window() {
+    let mut venue = halted_under(HaltPolicy::Hold);
+    assert!(report(&mut venue, 3, VenueTradingState::Trading).is_empty());
+    assert!(report(&mut venue, 4, VenueTradingState::Trading).is_empty());
+    assert_eq!(
+        venue.market(&instrument_name()).unwrap().resumed_at,
+        Some(time(3))
+    );
+
+    let outcome = venue.open_order(gtc_buy("held", "1"));
+    assert_eq!(rested_open(&outcome).filled_quantity, Decimal::ZERO);
+
+    let events = observe(&mut venue, 5, traded("102"));
+    assert_eq!(fills(&events), [("held".to_owned(), d("102"))]);
+}
+
 #[test]
 fn an_observation_reporting_no_state_keeps_the_halt() {
     let mut venue = halted_under(HaltPolicy::Hold);

@@ -436,6 +436,10 @@ pub enum StaleMarketPolicy {
 /// orders it reaches, each at its limit, then releases the held orders, as a fresh observation
 /// releases them under [`StaleMarketPolicy::Wait`].
 ///
+/// What counts as after the report is the order the venue is fed in, not the observation's own
+/// stamp: the venue's clock never runs back, so an observation fed after the report is the
+/// venue's next.
+///
 /// **No reopening auction is modelled.** A venue that reopens with a single-price cross fills
 /// every order that crosses at that one price. Here a held market order fills at the first trade
 /// or quote after the resume, which in US equity data is the reopening print, and a resting limit
@@ -448,6 +452,11 @@ pub enum StaleMarketPolicy {
 ///   or not.
 /// - **Price bands,** such as Limit Up-Limit Down bands: an order priced outside one is taken as
 ///   any other.
+/// - **A report the feed never delivers.** The venue trusts the feed to report the resume. A
+///   feed gap or reconnection keeps the last state heard, since the instrument may still be
+///   halted: a resume reported while the feed was down, or never reported, leaves the instrument
+///   halted, holding or refusing every order on it, until the feed next reports it trading. A
+///   caller whose feed can lose statuses must handle that.
 ///
 /// `#[non_exhaustive]`: other venues' rules, such as cancelling every order on a halt, may be
 /// added.
@@ -559,6 +568,18 @@ mod tests {
                 serde_json::from_str::<StaleMarketPolicy>(&json).unwrap(),
                 policy
             );
+        }
+    }
+
+    #[test]
+    fn halt_policy_defaults_to_hold_and_round_trips() {
+        assert_eq!(HaltPolicy::default(), HaltPolicy::Hold);
+        for (policy, json) in [
+            (HaltPolicy::Hold, r#""Hold""#),
+            (HaltPolicy::Reject, r#""Reject""#),
+        ] {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), json);
+            assert_eq!(serde_json::from_str::<HaltPolicy>(json).unwrap(), policy);
         }
     }
 
