@@ -23,11 +23,13 @@ use crate::{
         FeeAssetConfig, FeeInput, FeeModel, FeeModelConfig, FeeModelOverrides, Liquidity,
         SpotFeeAsset,
     },
-    fill::{FillContext, FillModel, MarketOrderTiming, NextBarPrice, StaleMarketPolicy},
+    fill::{
+        FillContext, FillModel, HaltPolicy, MarketOrderTiming, NextBarPrice, StaleMarketPolicy,
+    },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
-    market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot},
+    market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot, VenueTradingState},
     order::{
         Order, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrder, UnindexedOrderKey,
         UnindexedOrderSnapshot,
@@ -225,6 +227,50 @@ pub struct VenueInstrumentMarket {
     /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot), which holds no market: a
     /// restored venue prices nothing on any instrument until it is fed again.
     pub split_at: Option<Timestamp>,
+
+    /// Whether the instrument can trade, as its feed last reported through
+    /// [`MarketObservation::trading`], and [`VenueTradingState::Trading`] if it never reported.
+    ///
+    /// Replaced only by an observation that reports a state. While it is not `Trading`, nothing
+    /// on the instrument matches: see [`HaltPolicy`].
+    ///
+    /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot): a restored venue trades
+    /// every instrument until its feed reports otherwise.
+    pub trading: VenueTradingState,
+
+    /// When the feed reported the instrument trading again after a halt, a pause or a spell of
+    /// quoting only, while nothing [`fresh`](MarketObservation::fresh) has been observed since,
+    /// or `None`.
+    ///
+    /// Cleared by the next fresh observation, which is the first the venue matches against: see
+    /// [`HaltPolicy`]'s `# The resume`. Until then [`snapshot`](Self::snapshot) is a price from
+    /// before the resume, so the instrument is handled as if it were still halted.
+    pub resumed_at: Option<Timestamp>,
+}
+
+impl VenueInstrumentMarket {
+    /// Whether orders on this instrument match: it trades, and has been observed fresh since it
+    /// last resumed. See [`HaltPolicy`].
+    pub fn matches(&self) -> bool {
+        self.trading == VenueTradingState::Trading && self.resumed_at.is_none()
+    }
+
+    /// Records the trading state `observation` reports, if any, then whether it is the first fresh
+    /// observation since a resume, at `time_exchange`.
+    fn observe_trading(&mut self, observation: &MarketObservation, time_exchange: Timestamp) {
+        if let Some(state) = observation.trading {
+            self.resumed_at = match (self.trading, state) {
+                // Only a change to trading is a resume: a repeated report of it is not.
+                (VenueTradingState::Trading, VenueTradingState::Trading) => self.resumed_at,
+                (_, VenueTradingState::Trading) => Some(time_exchange),
+                _ => None,
+            };
+            self.trading = state;
+        }
+        if observation.fresh && self.trading == VenueTradingState::Trading {
+            self.resumed_at = None;
+        }
+    }
 }
 
 /// Which price source a [`SimulatedVenue`] has, and therefore which orders it can accept.
@@ -705,6 +751,9 @@ pub enum VenueRegime {
 ///   [`apply_market`](Self::apply_market) rather than accumulated, so it stops two of this
 ///   account's orders double-spending one observation's size and claims nothing about anyone
 ///   else's.
+/// - **No reopening auction.** While a feed reports an instrument halted, paused or quoting only,
+///   nothing on it matches, and orders arriving are held or refused as [`HaltPolicy`] says. At the
+///   resume, orders fill against the first observation after it, not at a single cross price.
 ///
 /// # Which [`TimeInForce`] this venue honours
 /// An unsupported one is **rejected**, never quietly treated as good-until-cancelled: that would
@@ -993,6 +1042,9 @@ pub struct SimulatedVenue {
     /// [`MockExecutionConfig::stale_market`], for the same reason as
     /// [`market_order_timing`](Self::market_order_timing).
     stale_market: StaleMarketPolicy,
+    /// What an order does while its instrument is not trading. Fixed at construction from
+    /// [`MockExecutionConfig::halt_policy`].
+    halt_policy: HaltPolicy,
     /// What this venue lends a spot order, or `None` for a cash account. Fixed at construction
     /// from [`MockExecutionConfig::spot_margin`]: turning it off would strand the loans it made.
     spot_margin: Option<SpotMarginConfig>,
@@ -1313,6 +1365,7 @@ impl SimulatedVenue {
             shortability: None,
             market_order_timing: config.market_order_timing,
             stale_market: config.stale_market,
+            halt_policy: config.halt_policy,
             spot_margin: config.spot_margin.clone(),
             fee_asset: config.fee_asset.clone(),
             margin_interest: None,
@@ -3001,6 +3054,16 @@ impl SimulatedVenue {
     /// which the observation crossed first, so a limit order resting on release is not crossed by
     /// the observation that released it.
     ///
+    /// # A report of the instrument's trading state
+    /// An observation carrying [`trading`](MarketObservation::trading) replaces the state the
+    /// venue holds for `instrument` (see [`VenueInstrumentMarket::trading`]). While that state is
+    /// not [`VenueTradingState::Trading`], and after a resume until the first
+    /// [`fresh`](MarketObservation::fresh) observation since, an observation still moves the price
+    /// the venue holds but crosses no resting order, releases no held one, and its bar releases
+    /// nothing (an immediate-or-cancel or fill-or-kill order held for it is cancelled). That first
+    /// fresh observation after the resume crosses the resting orders, then releases the held ones,
+    /// under any [`StaleMarketPolicy`]. See [`HaltPolicy`].
+    ///
     /// # An observation that is not fresh crosses no resting order
     /// Under [`StaleMarketPolicy::Wait`], an observation that is not
     /// [`fresh`](MarketObservation::fresh) still moves the price the venue holds, but fills no
@@ -3059,8 +3122,13 @@ impl SimulatedVenue {
             depth,
             bar,
             fresh,
+            trading: _,
         } = observation;
         let entry = self.market.entry(instrument.clone()).or_default();
+        entry.observe_trading(&observation, time_exchange);
+        // While the instrument is halted, and until it is observed fresh after it resumes, the
+        // observation moves the price the venue holds but neither crosses nor releases an order.
+        let matches = entry.matches();
         entry.snapshot = snapshot;
         entry.depth = depth;
         entry.time_exchange = time_exchange;
@@ -3082,11 +3150,12 @@ impl SimulatedVenue {
         // the very tick that retires it -- see `advance_time`.
         events.append(&mut self.sweep_expired(time_exchange));
         // Under `Wait`, an observation that shows nothing trading moves the price but fills no one.
-        let crosses_resting = fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. });
+        let crosses_resting =
+            matches && (fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. }));
         match self.market_order_timing {
             MarketOrderTiming::NextBar(price) => {
                 if let Some(bar) = bar {
-                    if self.bar_releases(&observation) {
+                    if self.bar_releases(&observation, matches) {
                         events.append(&mut self.release(
                             instrument,
                             Release::Bar(&bar, price),
@@ -3104,9 +3173,10 @@ impl SimulatedVenue {
                 if crosses_resting {
                     events.append(&mut self.match_resting(instrument, snapshot, time_exchange));
                 }
-                // Only `Wait` holds an order under `OnArrival`, so no other policy has one to look
-                // up.
-                if fresh && matches!(self.stale_market, StaleMarketPolicy::Wait { .. }) {
+                // Under `OnArrival`, an order is held only for a fresh market under `Wait`, or for
+                // the instrument's resume under `HaltPolicy::Hold`: either way the first fresh
+                // observation it can match against releases it.
+                if fresh && matches && self.account.orders().holds(instrument) {
                     events.append(&mut self.release(
                         instrument,
                         Release::Market(&snapshot),
@@ -3184,15 +3254,22 @@ impl SimulatedVenue {
         instrument: &InstrumentNameExchange,
         observation: &MarketObservation,
     ) -> bool {
-        matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
-            && self.bar_releases(observation)
-            && self.account.orders().holds(instrument)
+        if !matches!(self.market_order_timing, MarketOrderTiming::NextBar(_)) {
+            return false;
+        }
+        // The state the observation leaves, which is the one its bar is matched in.
+        let mut market = self.market(instrument).copied().unwrap_or_default();
+        market.observe_trading(observation, self.time_exchange());
+        self.bar_releases(observation, market.matches()) && self.account.orders().holds(instrument)
     }
 
-    /// Whether `observation` carries a bar that releases the orders held for one: any bar,
-    /// unless [`StaleMarketPolicy::Wait`] asks for one something traded in.
-    fn bar_releases(&self, observation: &MarketObservation) -> bool {
-        observation.bar.is_some()
+    /// Whether `observation` carries a bar that releases the orders held for one, given whether it
+    /// leaves the instrument matching (see [`VenueInstrumentMarket::matches`]): any bar, unless
+    /// [`StaleMarketPolicy::Wait`] asks for one something traded in, and none while the
+    /// instrument is halted.
+    fn bar_releases(&self, observation: &MarketObservation, matches: bool) -> bool {
+        matches
+            && observation.bar.is_some()
             && (observation.fresh || !matches!(self.stale_market, StaleMarketPolicy::Wait { .. }))
     }
 
@@ -5291,17 +5368,35 @@ impl SimulatedVenue {
         let repriced = amended.price != order.price;
         let raised = amended.quantity > order.quantity;
 
-        let market = self
-            .trading_market(instrument)
-            .map(|market| market.snapshot)
-            .unwrap_or_default();
+        // While the instrument does not match, an amend is refused under `HaltPolicy::Reject`,
+        // and otherwise made against no market at all, so that it trades nothing and rests: see
+        // `HaltPolicy::Hold`.
+        let halt = self.halt(instrument);
+        if let (Some(Halt::State(state)), HaltPolicy::Reject) = (halt, self.halt_policy) {
+            return Err(UnindexedOrderError::Rejected(ApiError::NotTrading(
+                state,
+                format!(
+                    "cannot amend {cid} on {}: {instrument} is {state}, and HaltPolicy::Reject \
+                     refuses an amend until it trades",
+                    order.key.exchange
+                ),
+            )));
+        }
+        let market = match halt {
+            Some(_) => MarketSnapshot::default(),
+            None => self
+                .trading_market(instrument)
+                .map(|market| market.snapshot)
+                .unwrap_or_default(),
+        };
         let marketable = crosses(order.side, limit, &market);
 
         // A price amend, and any amend of an order the market crosses, is decided against the
         // market, which a stale one cannot be trusted to show: an arriving order is held instead.
         // A quantity-only amend of an order the market does not reach trades nothing, so it is
-        // made.
+        // made. So is any amend while the instrument does not match, which trades nothing either.
         if (repriced || marketable)
+            && halt.is_none()
             && let StaleMarketPolicy::Wait { max_age } = self.stale_market
             && let MarketAge::Stale(_) = self.market_age(instrument, max_age, time_exchange)
         {
@@ -5985,6 +6080,18 @@ impl SimulatedVenue {
             Err(error) => return (build_open_order_err_response(request, error), None),
         };
 
+        // While the instrument is not trading, or has resumed but not been observed since, the halt
+        // policy decides the order, before the stale-market gate: a halted market is not judged by
+        // its age. An order already past its own deadline is not asked, since it expires below.
+        if let Some(halt) = self.halt(&request.key.instrument)
+            && !matches!(
+                request.state.time_in_force,
+                TimeInForce::GoodTillDate { expiry } if now >= expiry
+            )
+        {
+            return self.open_while_halted(request, market, &terms, limit, deadline, halt);
+        }
+
         // Under `StaleMarketPolicy::Wait`, an order arriving on a stale market is handled as if it
         // arrived just after the instrument's next fresh observation: held until then, or refused
         // if its time in force will not wait. An order already past its own deadline is not asked,
@@ -6109,6 +6216,88 @@ impl SimulatedVenue {
             Disposition::Rest => self.rest_order(request, limit, &terms, Decimal::ZERO, deadline),
             Disposition::CancelUnfilled => self.cancel_on_arrival(request, now),
             Disposition::Expire => self.expire_on_arrival(request, now),
+        }
+    }
+
+    /// Why orders on `instrument` do not match now, or `None` while they do: see
+    /// [`VenueInstrumentMarket::matches`].
+    fn halt(&self, instrument: &InstrumentNameExchange) -> Option<Halt> {
+        let market = self.market(instrument)?;
+        if market.trading != VenueTradingState::Trading {
+            return Some(Halt::State(market.trading));
+        }
+        market.resumed_at.map(Halt::Resumed)
+    }
+
+    /// Decides an order arriving while its instrument does not match, as [`HaltPolicy`] says:
+    /// refused under [`HaltPolicy::Reject`] while the instrument is not trading; otherwise held if
+    /// it is a market order, rested uncrossed at `limit` if it is a limit order, and refused if
+    /// its time in force will not wait.
+    fn open_while_halted(
+        &mut self,
+        request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
+        market: Option<MarketSnapshot>,
+        terms: &InstrumentTerms,
+        limit: Option<Decimal>,
+        deadline: Option<Timestamp>,
+        halt: Halt,
+    ) -> (
+        Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
+        Option<OpenOrderNotifications>,
+    ) {
+        let refuse = |request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
+                      error: UnindexedApiError| {
+            (
+                build_open_order_err_response(request, UnindexedOrderError::Rejected(error)),
+                None,
+            )
+        };
+
+        if let (Halt::State(state), HaltPolicy::Reject) = (halt, self.halt_policy) {
+            let reason = format!(
+                "cannot accept {} on {}: {} is {state}, and HaltPolicy::Reject refuses an order \
+                 until it trades",
+                request.key.cid, request.key.exchange, request.key.instrument
+            );
+            return refuse(request, ApiError::NotTrading(state, reason));
+        }
+
+        if matches!(
+            request.state.time_in_force,
+            TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill
+        ) {
+            let error = match halt {
+                Halt::State(state) => ApiError::NotTrading(
+                    state,
+                    format!(
+                        "cannot fill {} on {}: {} is {state}, and TimeInForce::{} does not wait \
+                         for it to trade",
+                        request.key.cid,
+                        request.key.exchange,
+                        request.key.instrument,
+                        request.state.time_in_force
+                    ),
+                ),
+                // The venue trades again: only this simulation has no price from after the resume
+                // to fill at, which is a stale market rather than a halted one.
+                Halt::Resumed(at) => ApiError::OrderRejected(format!(
+                    "cannot fill {} on {}: {} resumed trading at {at} and nothing has been \
+                     observed since, and TimeInForce::{} does not wait for a market observed \
+                     after the resume",
+                    request.key.cid,
+                    request.key.exchange,
+                    request.key.instrument,
+                    request.state.time_in_force
+                )),
+            };
+            return refuse(request, error);
+        }
+
+        match limit {
+            // Nothing has traded, so the whole quantity rests, and nothing crosses it until the
+            // first observation after the resume.
+            Some(limit) => self.rest_order(request, limit, terms, Decimal::ZERO, deadline),
+            None => self.hold_on_arrival(request, market, terms, deadline),
         }
     }
 
@@ -8212,6 +8401,7 @@ fn priced_only(observation: MarketObservation) -> MarketObservation {
         depth: observation.depth,
         bar,
         fresh: observation.fresh && priced,
+        trading: observation.trading,
     }
 }
 
@@ -8462,6 +8652,16 @@ fn disposition(
 
         _ => Disposition::Rest,
     }
+}
+
+/// Why orders on an instrument do not match — see [`HaltPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    /// Its feed reports it in this state, which is not [`VenueTradingState::Trading`].
+    State(VenueTradingState),
+    /// Its feed reported it trading again at this instant, and nothing fresh has been observed
+    /// since.
+    Resumed(Timestamp),
 }
 
 /// How old an instrument's market is when an order arrives — see
@@ -21432,6 +21632,7 @@ mod tests {
     mod corporate_action;
     mod expiry_day_cutoff;
     mod fees;
+    mod halt;
     mod lapse;
     mod liquidation;
     mod options;

@@ -205,11 +205,13 @@ where
                 // routes it.
                 let bar = Kind::bar(state, event);
                 let fresh = Kind::fresh(state, event);
+                let trading = Kind::trading(state, event);
                 Kind::apply(state, event);
                 let observation = MarketObservation::new(Kind::snapshot(state))
                     .with_depth(Kind::depth(state))
                     .with_bar(bar)
-                    .with_fresh(fresh);
+                    .with_fresh(fresh)
+                    .with_trading(trading);
                 Some(PaperMarketUpdate::Observation {
                     instrument: event.instrument,
                     observation,

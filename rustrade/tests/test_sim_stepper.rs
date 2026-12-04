@@ -60,7 +60,10 @@ use rustrade::{
 use rustrade_data::{
     event::{DataKind, MarketEvent},
     streams::consumer::MarketStreamEvent,
-    subscription::candle::Candle,
+    subscription::{
+        candle::Candle,
+        trading_status::{TradingState as InstrumentTradingState, TradingStatus},
+    },
 };
 use rustrade_execution::{
     AccountEvent, AccountEventKind, AccountSnapshot, InstrumentAccountSnapshot, MarginEffect,
@@ -881,6 +884,82 @@ fn under_stale_wait_a_reconnection_of_another_exchange_holds_nothing() {
             at(3)
         )],
         "filled at the 3s close, the market still fresh"
+    );
+}
+
+/// A trading status for `instrument` reporting `state`, stamped at `secs`.
+fn status(instrument: usize, secs: i64, state: InstrumentTradingState) -> EngineEvent<DataKind> {
+    EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+        time_exchange: at(secs),
+        time_received: at(secs),
+        exchange: EXCHANGE,
+        instrument: InstrumentIndex::new(instrument),
+        kind: DataKind::TradingStatus(TradingStatus::new(state)),
+    }))
+}
+
+/// The feed's trading statuses reach the venue: an order placed while btc is halted is held, the
+/// resume alone fills nothing, and the first bar after it fills the order at its close.
+#[test]
+fn a_market_order_placed_during_a_halt_fills_at_the_first_bar_after_the_resume() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(3),
+            [
+                bar(BTC, 3, dec!(100)),
+                status(BTC, 3, InstrumentTradingState::Halted),
+            ],
+        )
+        .unwrap();
+
+    s.engine.action(&order_working(
+        BTC,
+        Side::Buy,
+        dec!(2),
+        "held",
+        TimeInForce::GoodUntilCancelled { post_only: false },
+    ));
+    let settled = s.stepper.settle(&mut s.engine).unwrap();
+    assert!(
+        fills(events(&settled)).is_empty(),
+        "halted, so nothing fills at the 3s close"
+    );
+    assert!(refused(events(&settled)).is_empty(), "held, not refused");
+
+    // `Unknown` keeps the halt.
+    let stepped = s
+        .stepper
+        .step(
+            &mut s.engine,
+            at(4),
+            [
+                status(BTC, 4, InstrumentTradingState::Unknown),
+                bar(BTC, 4, dec!(101)),
+                status(BTC, 4, InstrumentTradingState::Trading),
+            ],
+        )
+        .unwrap();
+    assert!(
+        fills(events(&stepped)).is_empty(),
+        "a bar during the halt, then the resume, fill nothing"
+    );
+
+    let stepped = s
+        .stepper
+        .step(&mut s.engine, at(5), [bar(BTC, 5, dec!(105))])
+        .unwrap();
+    assert_eq!(
+        fills(events(&stepped)),
+        vec![(
+            InstrumentIndex::new(BTC),
+            Side::Buy,
+            dec!(105),
+            dec!(2),
+            at(5)
+        )],
+        "filled at the first bar after the resume"
     );
 }
 

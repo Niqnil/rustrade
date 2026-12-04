@@ -13,6 +13,7 @@
 
 use crate::{
     margin::MarginEffect,
+    market::VenueTradingState,
     order::{TimeInForce, id::ClientOrderId},
 };
 use derive_more::{Constructor, Display};
@@ -445,6 +446,26 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// closes the position may be accepted.
     #[error("open refused: {0}")]
     OpenRefused(OpenRefusal),
+
+    /// Order or amend refused because the instrument is not trading now: halted, paused, or
+    /// quoting only. The message names the instrument and the venue.
+    ///
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that the same
+    /// order may be taken once the instrument trades again, and from
+    /// [`InstrumentInvalid`](Self::InstrumentInvalid): the instrument exists and still trades.
+    /// A cancel is never refused this way.
+    ///
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) under
+    /// [`HaltPolicy::Reject`](crate::fill::HaltPolicy::Reject), and under
+    /// [`HaltPolicy::Hold`](crate::fill::HaltPolicy::Hold) for an immediate-or-cancel or
+    /// fill-or-kill order. Other clients report a venue's refusal of an order on a halted
+    /// instrument as [`OrderRejected`](Self::OrderRejected) until their venue's wording is
+    /// confirmed, so a caller trading live must handle that refusal there too.
+    ///
+    /// Not transient while the state holds: the same request fails identically until the venue
+    /// reports the instrument trading again.
+    #[error("instrument not trading ({0}): {1}")]
+    NotTrading(VenueTradingState, String),
 
     /// An instruction about how a held option is exercised was refused: see
     /// [`OptionExerciseClient`](crate::client::OptionExerciseClient). [`ExerciseRefusal`] says

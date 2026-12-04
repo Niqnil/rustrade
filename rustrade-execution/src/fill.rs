@@ -406,6 +406,92 @@ pub enum StaleMarketPolicy {
     },
 }
 
+/// What a simulated venue does with an order while the instrument is halted, paused or quoting
+/// only, as [`MockExecutionConfig::halt_policy`] selects. Defaults to [`Hold`](Self::Hold).
+///
+/// The venue learns the state from its market feed, through
+/// [`MarketObservation::trading`](crate::market::MarketObservation::trading): every
+/// [`VenueTradingState`] but [`Trading`](VenueTradingState::Trading) stops it matching, under
+/// either policy. An instrument it has heard no state for trades.
+///
+/// # What both policies share
+/// - **Cancels always pass.** Every venue documented takes a cancel during a halt.
+/// - **Resting orders stay, unmatched.** An observation during the halt, such as a quote while the
+///   instrument quotes only, crosses no resting order and releases no held one, however far it
+///   moves the price the venue holds. That price still values what the account holds.
+/// - **Deadlines keep running.** A good-till-date order, a day order at the close and an option
+///   at its expiry are retired as they would be on a trading market.
+/// - **Orders already held wait.** A market order held for the next bar under
+///   [`MarketOrderTiming::NextBar`], or an order held for a fresh market under
+///   [`StaleMarketPolicy::Wait`], is released only after the resume. A bar during the halt
+///   releases nothing, and cancels the immediate-or-cancel and fill-or-kill orders held for it,
+///   as a bar with nothing traded in it does.
+///
+/// # The resume
+/// The venue resumes on the feed's report that the instrument trades again, but matches only
+/// what it observes after that report. Until its first
+/// [`fresh`](crate::market::MarketObservation::fresh) observation after the resume it handles an
+/// order as [`Hold`](Self::Hold) does, under either policy, so that nothing fills at a price from
+/// the halt. That observation crosses the resting
+/// orders it reaches, each at its limit, then releases the held orders, as a fresh observation
+/// releases them under [`StaleMarketPolicy::Wait`].
+///
+/// **No reopening auction is modelled.** A venue that reopens with a single-price cross fills
+/// every order that crosses at that one price. Here a held market order fills at the first trade
+/// or quote after the resume, which in US equity data is the reopening print, and a resting limit
+/// order fills at its own limit, as any resting order does here.
+///
+/// # What it does not cover
+/// - **Trades the venue starts itself:** a
+///   [margin liquidation](crate::margin::SpotMarginLiquidation) and an
+///   [expiry sell-out](crate::expiry::ExpirySellOut) trade at the market the venue holds, halted
+///   or not.
+/// - **Price bands,** such as Limit Up-Limit Down bands: an order priced outside one is taken as
+///   any other.
+///
+/// `#[non_exhaustive]`: other venues' rules, such as cancelling every order on a halt, may be
+/// added.
+///
+/// [`MockExecutionConfig::halt_policy`]: crate::client::mock::MockExecutionConfig::halt_policy
+/// [`VenueTradingState`]: crate::market::VenueTradingState
+/// [`VenueTradingState::Trading`]: crate::market::VenueTradingState::Trading
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum HaltPolicy {
+    /// Accept an order and hold it until the instrument trades again, as US equity exchanges and
+    /// Alpaca do.
+    ///
+    /// - **A market order** is accepted as `Open` and held, as
+    ///   [`StaleMarketPolicy::Wait`] holds one: the venue holds what it would cost at the price
+    ///   it holds now, a cancel takes it back, and it fills as a taker at the market of the
+    ///   venue's first fresh observation after the resume (under
+    ///   [`MarketOrderTiming::NextBar`], its first fresh bar after the resume). An order the
+    ///   account cannot cover, or one on an instrument the venue has no price for, is refused on
+    ///   arrival, as on a trading market.
+    /// - **A limit order** is accepted and rests at its limit, crossed by nothing until the
+    ///   resume, whatever the halted market shows. A post-only one rests too.
+    /// - **An amend** of a resting order is made, and the order rests as amended, trading nothing:
+    ///   the venue does not decide it against the halted market, so a post-only order amended
+    ///   through it is not refused, and a stale market under [`StaleMarketPolicy::Wait`] does not
+    ///   refuse it either.
+    /// - **An immediate-or-cancel or fill-or-kill order** is rejected with
+    ///   [`ApiError::NotTrading`](crate::error::ApiError::NotTrading): it asked to trade now or
+    ///   not at all. An order already past its own deadline expires, as it would on a trading
+    ///   market.
+    #[default]
+    Hold,
+
+    /// Refuse new orders and amends while the instrument is not trading, as Binance spot does
+    /// for a symbol in `HALT` or `BREAK`.
+    ///
+    /// Each is rejected with [`ApiError::NotTrading`](crate::error::ApiError::NotTrading),
+    /// naming the state, and moves nothing. An order already past its own deadline expires, as it
+    /// would on a trading market.
+    Reject,
+}
+
 impl NextBarPrice {
     /// The reference price `bar` gives an order on `side`.
     pub fn reference(self, side: Side, bar: &MarketBar) -> Decimal {
