@@ -18,8 +18,8 @@ use crate::{
             connectivity::UntrackedExchange,
             fee::FeeConversion,
             instrument::{
-                ExpiryHandling, FillsApplied, LongOptionExpiry, OptionSplitPlan, ReduceOnlyCapped,
-                data::InstrumentDataState, filter::InstrumentFilter,
+                CashFlowRouted, ExpiryHandling, FillsApplied, LongOptionExpiry, OptionSplitPlan,
+                ReduceOnlyCapped, data::InstrumentDataState, filter::InstrumentFilter,
             },
             order::{
                 applied::{OrderAdopted, OrderNotAdopted, OrderReplaced, OrderReportsApplied},
@@ -515,10 +515,15 @@ impl<Clock, GlobalData, InstrumentData, ExecutionTxs, Strategy, Risk>
     /// If the input `AccountStreamEvent` indicates the exchange execution link has disconnected,
     /// the `Engine` will call the configured [`OnDisconnectStrategy`] strategy logic.
     ///
+    /// A cash flow returns [`UpdateFromAccountOutput::FillsApplied`] with
+    /// [`FillsApplied::cash_flow`] set: the instrument it went to and what applying it to carry
+    /// did, or [`CashFlowRouted::Account`].
+    ///
     /// Asks no [`CashFlowAttributionStrategy`]: [`Engine::process`](Processor::process) does that
     /// before calling this. A caller passing events here directly calls
     /// [`Engine::attribute_cash_flow`] on each account event first, or a cash flow on the account as
-    /// a whole stays on the account unless its `instrument` is already set.
+    /// a whole stays on the account unless its `instrument` is already set, and comes back as
+    /// [`CashFlowRouted::Account`] even when the strategy would have attributed it.
     pub fn update_from_account_stream(
         &mut self,
         event: &AccountStreamEvent,
@@ -2154,6 +2159,16 @@ pub enum EngineOutput<
     /// [`TearSheet::fills_fee_unconverted`](crate::statistic::summary::instrument::TearSheet::fills_fee_unconverted).
     FeeConversion(FeeConversion<AssetIndex, InstrumentKey>),
 
+    /// Where the engine routed a cash flow: to an instrument, with what applying it to that
+    /// instrument's carry did, or to the account as a whole. See [`CashFlowRouted`] and
+    /// [`InstrumentState::update_from_cash_flow`](crate::engine::state::instrument::InstrumentState::update_from_cash_flow).
+    ///
+    /// One for each [`AccountEventKind::CashFlow`], whatever happened to it, emitted for that
+    /// event. A flow not applied to carry is also logged, but this is the signal a program can
+    /// count: a flow from before the session, as a restart re-reads to rebuild a restored
+    /// position's carry, is logged only at DEBUG.
+    CashFlowRouted(CashFlowRouted<InstrumentKey>),
+
     /// What the engine did about an order whose
     /// [`cancel_after`](rustrade_execution::order::request::RequestOpen::cancel_after) ran out:
     /// see [`OrderDeadlineOutput`] and [`order_deadline`].
@@ -2385,15 +2400,17 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     OnDisconnect(OnDisconnect),
 
     /// The event's fills closed a position, the engine cut a reduce-only fill, it valued a
-    /// third-asset fee, or the event's order report followed a replace, changed an order's terms,
-    /// left them diverged, or reported an untracked order the engine adopted or refused. Never
-    /// empty, and never for an account snapshot, which is
-    /// [`AccountSnapshot`](Self::AccountSnapshot). Each becomes an [`EngineOutput`]:
+    /// third-asset fee, the event's order report followed a replace, changed an order's terms,
+    /// left them diverged, or reported an untracked order the engine adopted or refused, or the
+    /// event was a cash flow, routed to an instrument or left on the account. Never empty, and
+    /// never for an account snapshot, which is [`AccountSnapshot`](Self::AccountSnapshot). Each
+    /// becomes an [`EngineOutput`]:
     /// [`OrderReplaced`](EngineOutput::OrderReplaced),
     /// [`OrderTermsChanged`](EngineOutput::OrderTermsChanged),
     /// [`OrderTermsDiverged`](EngineOutput::OrderTermsDiverged),
     /// [`OrderAdopted`](EngineOutput::OrderAdopted) and
     /// [`OrderNotAdopted`](EngineOutput::OrderNotAdopted), then
+    /// [`CashFlowRouted`](EngineOutput::CashFlowRouted), then
     /// [`FeeConversion`](EngineOutput::FeeConversion), then
     /// [`ReduceOnlyCapped`](EngineOutput::ReduceOnlyCapped) for each cut, then
     /// [`PositionExit`](EngineOutput::PositionExit).

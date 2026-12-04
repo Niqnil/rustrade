@@ -254,6 +254,7 @@ impl<Event, OnTradingDisabled, OnDisconnect>
                 Self::with_output(event, EngineOutput::AccountDisconnect(disconnect))
             }
             UpdateFromAccountOutput::FillsApplied(applied) => order_outputs(applied.orders)
+                .chain(applied.cash_flow.map(EngineOutput::CashFlowRouted))
                 .chain(applied.fee_conversion.map(EngineOutput::FeeConversion))
                 .chain(
                     applied

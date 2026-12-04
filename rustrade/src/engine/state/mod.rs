@@ -5,8 +5,8 @@ use crate::engine::{
         builder::EngineStateBuilder,
         connectivity::{ConnectivityStates, UntrackedExchange},
         instrument::{
-            FillsApplied, InstrumentStates, data::InstrumentDataState, filter::InstrumentFilter,
-            generate_unindexed_instrument_account_snapshot,
+            CashFlowRouted, FillsApplied, InstrumentStates, data::InstrumentDataState,
+            filter::InstrumentFilter, generate_unindexed_instrument_account_snapshot,
         },
         position::PositionDrift,
         trading::TradingState,
@@ -525,8 +525,10 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     /// [`instrument`](rustrade_execution::cash_flow::CashFlow::instrument) is set goes to that
     /// instrument's open position's carry (see
     /// [`InstrumentState::update_from_cash_flow`](instrument::InstrumentState::update_from_cash_flow)).
-    /// One with `instrument: None` is logged at DEBUG and applied to nothing. The engine does not
-    /// guess an instrument for it, because no rule is right for every account:
+    /// One with `instrument: None` is logged at DEBUG and applied to nothing. Either way the
+    /// returned [`FillsApplied::cash_flow`] says where it went: to the instrument, with what
+    /// applying it to carry did, or to the account. The engine does not guess an instrument for a
+    /// flow on the account, because no rule is right for every account:
     /// - Several pairs can share a base asset, so the flow's asset alone may not name one.
     /// - Cross-margin interest is charged on the account's whole net loan, which can include
     ///   borrowing that no open position caused.
@@ -734,23 +736,32 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                 // The venue's balances already include what it has posted, so a flow is applied
                 // to no balance (that would count it twice). One attributed to an instrument goes
                 // to its open position's carry, when it can be attributed without guessing.
-                match &flow.instrument {
+                let routed = match &flow.instrument {
                     Some(instrument) => {
                         let instrument_state = self.instruments.instrument_index_mut(instrument);
-                        // Not applied: already logged, and the flow stays on the account feed.
-                        let _ = instrument_state.update_from_cash_flow(flow);
+                        let carry = instrument_state.update_from_cash_flow(flow);
                         instrument_state.data.process(event);
+                        CashFlowRouted::Instrument {
+                            instrument: *instrument,
+                            carry,
+                        }
                     }
-                    None => debug!(
-                        exchange = ?event.exchange,
-                        kind = ?flow.kind,
-                        asset = ?flow.asset,
-                        amount = %flow.amount,
-                        time_exchange = %flow.time_exchange,
-                        "account-level cash flow received — not applied to positions or balances",
-                    ),
+                    None => {
+                        debug!(
+                            exchange = ?event.exchange,
+                            kind = ?flow.kind,
+                            asset = ?flow.asset,
+                            amount = %flow.amount,
+                            time_exchange = %flow.time_exchange,
+                            "account-level cash flow received — not applied to positions or balances",
+                        );
+                        CashFlowRouted::Account
+                    }
+                };
+                FillsApplied {
+                    cash_flow: Some(routed),
+                    ..FillsApplied::default()
                 }
-                FillsApplied::default()
             }
             AccountEventKind::Notice(notice) => {
                 // Reported, not acted on: what to do about a margin call or liquidation is the
@@ -1203,8 +1214,9 @@ mod tests {
     #[test]
     fn a_cash_flow_reaches_only_its_instruments_open_position() {
         use crate::engine::state::{
-            global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
-            position::PositionSeed,
+            global::DefaultGlobalData,
+            instrument::data::DefaultInstrumentMarketData,
+            position::{CarryUpdate, PositionSeed},
         };
         use jiff::Timestamp;
         use rust_decimal::Decimal;
@@ -1250,14 +1262,23 @@ mod tests {
         let before = state.clone();
         assert_eq!(
             state.update_from_account(&flow(None)),
-            FillsApplied::default()
+            FillsApplied {
+                cash_flow: Some(CashFlowRouted::Account),
+                ..FillsApplied::default()
+            }
         );
         assert_eq!(state.assets, before.assets);
         assert_eq!(state.instruments, before.instruments);
 
         assert_eq!(
             state.update_from_account(&flow(Some(InstrumentIndex::new(0)))),
-            FillsApplied::default()
+            FillsApplied {
+                cash_flow: Some(CashFlowRouted::Instrument {
+                    instrument: InstrumentIndex::new(0),
+                    carry: CarryUpdate::Applied,
+                }),
+                ..FillsApplied::default()
+            }
         );
         assert_eq!(state.assets, before.assets);
         let positions = &state

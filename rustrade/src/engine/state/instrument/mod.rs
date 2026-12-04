@@ -770,11 +770,12 @@ fn reduce_only_position() -> ReduceOnly {
 }
 
 /// What applying one account event did to an instrument: to its positions, through the fills it
-/// applied, and to its orders.
+/// applied, and to its orders; or, for a cash flow, where the flow went and what it did to carry.
 ///
 /// Returned by [`InstrumentState::update_from_trade`] for one fill, and by
 /// [`InstrumentState::update_from_order_snapshot`] for the fills it replays and what the snapshot
-/// did to its order.
+/// did to its order. [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
+/// returns one for every account event, and sets [`cash_flow`](Self::cash_flow) for a cash flow.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey = ExchangeIndex> {
@@ -794,6 +795,49 @@ pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey =
     /// `#[serde(default)]` so outputs serialised before this field existed still load.
     #[serde(default = "OrderReportsApplied::default")]
     pub orders: OrderReportsApplied<ExchangeKey, InstrumentKey>,
+    /// Where a cash flow went, when the event was one: to an instrument, with what applying it to
+    /// carry did, or to the account as a whole. `None` for every other event. Set only by
+    /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account),
+    /// never by this type's own methods.
+    ///
+    /// `#[serde(default)]` so outputs serialised before this field existed still load. Named
+    /// `Option::default`, as `orders` names its default, so serde adds no `InstrumentKey: Default`
+    /// bound.
+    #[serde(default = "Option::default")]
+    pub cash_flow: Option<CashFlowRouted<InstrumentKey>>,
+}
+
+/// Where the engine routed a [`CashFlow`] account event, and, for one routed to an instrument,
+/// what applying it to that instrument's carry did.
+///
+/// Set in [`FillsApplied::cash_flow`] by
+/// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account),
+/// and carried by the engine's audit as
+/// [`EngineOutput::CashFlowRouted`](crate::engine::EngineOutput::CashFlowRouted), one per cash
+/// flow, whatever happened to it. It names neither the flow nor its exchange: the account event it
+/// answers carries both.
+///
+/// `#[non_exhaustive]` so a future destination can be added without breaking downstream
+/// exhaustive matches.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+pub enum CashFlowRouted<InstrumentKey = InstrumentIndex> {
+    /// The flow named an instrument, or the strategy attributed it to one, and it went to that
+    /// instrument's carry. `carry` says whether it was applied, and if not, why not: see
+    /// [`InstrumentState::update_from_cash_flow`].
+    Instrument {
+        /// The instrument the flow went to.
+        instrument: InstrumentKey,
+        /// What applying the flow to the instrument's open position's carry did.
+        carry: CarryUpdate,
+    },
+    /// The flow named no instrument and was attributed to none, so it stayed on the account and
+    /// was applied to no position.
+    ///
+    /// A flow the [`Engine`](crate::engine::Engine) was driven past without
+    /// [`Engine::attribute_cash_flow`](crate::engine::Engine::attribute_cash_flow) lands here,
+    /// even when the strategy would have attributed it.
+    Account,
 }
 
 impl<AssetKey, InstrumentKey, ExchangeKey> Default
@@ -805,18 +849,21 @@ impl<AssetKey, InstrumentKey, ExchangeKey> Default
             capped: Vec::new(),
             fee_conversion: None,
             orders: OrderReportsApplied::default(),
+            cash_flow: None,
         }
     }
 }
 
 impl<AssetKey, InstrumentKey, ExchangeKey> FillsApplied<AssetKey, InstrumentKey, ExchangeKey> {
     /// `true` if no fill closed a position, none was capped, no third-asset fee was valued, no
-    /// order's terms were changed or left diverged, and no untracked order was adopted or refused.
+    /// order's terms were changed or left diverged, no untracked order was adopted or refused, and
+    /// the event was not a cash flow.
     pub fn is_empty(&self) -> bool {
         self.exited.is_none()
             && self.capped.is_empty()
             && self.fee_conversion.is_none()
             && self.orders.is_empty()
+            && self.cash_flow.is_none()
     }
 
     /// Nothing applied but `orders`.
@@ -6749,6 +6796,28 @@ mod tests {
 
     /// A cut serialised before it said what its order was sent as loads as `Position`, the only
     /// reduce-only value there was, and as trading no free base.
+    #[test]
+    fn a_cash_flows_routing_round_trips_and_loads_as_none_when_serialised_before_it_existed() {
+        let routed: FillsApplied<AssetIndex> = FillsApplied {
+            cash_flow: Some(CashFlowRouted::Instrument {
+                instrument: InstrumentIndex(3),
+                carry: CarryUpdate::BeforeHistory,
+            }),
+            ..FillsApplied::default()
+        };
+        let json = serde_json::to_value(&routed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FillsApplied<AssetIndex>>(json.clone()).unwrap(),
+            routed
+        );
+
+        let mut json = json;
+        json.as_object_mut().unwrap().remove("cash_flow").unwrap();
+        let loaded: FillsApplied<AssetIndex> = serde_json::from_value(json).unwrap();
+
+        assert_eq!(loaded, FillsApplied::default());
+    }
+
     #[test]
     fn a_reduce_only_cut_serialised_without_what_its_order_was_sent_as_loads_as_position() {
         let capped = ReduceOnlyCapped {
