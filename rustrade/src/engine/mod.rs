@@ -2413,7 +2413,8 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     /// [`CashFlowRouted`](EngineOutput::CashFlowRouted), then
     /// [`FeeConversion`](EngineOutput::FeeConversion), then
     /// [`ReduceOnlyCapped`](EngineOutput::ReduceOnlyCapped) for each cut, then
-    /// [`PositionExit`](EngineOutput::PositionExit).
+    /// [`PositionExit`](EngineOutput::PositionExit). A cash flow carries only its
+    /// [`CashFlowRouted`](EngineOutput::CashFlowRouted).
     FillsApplied(FillsApplied<AssetIndex, InstrumentKey>),
 
     /// The event named an exchange the engine does not track; nothing was updated, and

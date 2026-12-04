@@ -797,8 +797,9 @@ pub struct FillsApplied<AssetKey, InstrumentKey = InstrumentIndex, ExchangeKey =
     pub orders: OrderReportsApplied<ExchangeKey, InstrumentKey>,
     /// Where a cash flow went, when the event was one: to an instrument, with what applying it to
     /// carry did, or to the account as a whole. `None` for every other event. Set only by
-    /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account),
-    /// never by this type's own methods.
+    /// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
+    /// and [`EngineState::replay_account`](crate::engine::state::EngineState::replay_account),
+    /// which it calls, never by this type's own methods.
     ///
     /// `#[serde(default)]` so outputs serialised before this field existed still load. Named
     /// `Option::default`, as `orders` names its default, so serde adds no `InstrumentKey: Default`
@@ -6794,8 +6795,8 @@ mod tests {
         trade
     }
 
-    /// A cut serialised before it said what its order was sent as loads as `Position`, the only
-    /// reduce-only value there was, and as trading no free base.
+    /// A cash flow's routing, to an instrument or to the account, survives serde, and loads as
+    /// `None` from output serialised before `cash_flow` existed.
     #[test]
     fn a_cash_flows_routing_round_trips_and_loads_as_none_when_serialised_before_it_existed() {
         let routed: FillsApplied<AssetIndex> = FillsApplied {
@@ -6805,11 +6806,17 @@ mod tests {
             }),
             ..FillsApplied::default()
         };
+        let account: FillsApplied<AssetIndex> = FillsApplied {
+            cash_flow: Some(CashFlowRouted::Account),
+            ..FillsApplied::default()
+        };
+        let round_trip = |applied: &FillsApplied<AssetIndex>| -> FillsApplied<AssetIndex> {
+            serde_json::from_value(serde_json::to_value(applied).unwrap()).unwrap()
+        };
+        assert_eq!(round_trip(&routed), routed);
+        assert_eq!(round_trip(&account), account);
+
         let json = serde_json::to_value(&routed).unwrap();
-        assert_eq!(
-            serde_json::from_value::<FillsApplied<AssetIndex>>(json.clone()).unwrap(),
-            routed
-        );
 
         let mut json = json;
         json.as_object_mut().unwrap().remove("cash_flow").unwrap();
@@ -6818,6 +6825,8 @@ mod tests {
         assert_eq!(loaded, FillsApplied::default());
     }
 
+    /// A cut serialised before it said what its order was sent as loads as `Position`, the only
+    /// reduce-only value there was, and as trading no free base.
     #[test]
     fn a_reduce_only_cut_serialised_without_what_its_order_was_sent_as_loads_as_position() {
         let capped = ReduceOnlyCapped {
