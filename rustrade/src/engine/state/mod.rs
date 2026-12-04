@@ -482,10 +482,11 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
     /// Updates the internal state from an `AccountEvent`.
     ///
-    /// Returns what the event's fills did to positions: the
-    /// [`PositionExited`](position::PositionExited) one closed, each reduce-only fill cut
-    /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade)),
-    /// and how a fee in a third asset was valued (below).
+    /// Returns what the event did: to positions, the
+    /// [`PositionExited`](position::PositionExited) its fills closed and each reduce-only fill cut
+    /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade));
+    /// how a fee in a third asset was valued (below); what its order report did to its order; and,
+    /// for a cash flow, where it went (below).
     ///
     /// # A fee charged in a third asset
     /// A fill's fee can be charged in an asset that is neither the instrument's base nor its

@@ -67,8 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is renamed `UpdateFromAccountOutput::Applied`** (`rustrade`; **breaking**). Beside the fills'
   closed positions and capped reduce-only fills, the value carries the valued third-asset fee, what
   the event's order report did to its order, and where a cash flow went, so a reader of the old
-  name could take it to mean that a fill happened. Only the names change. Audit logs written under
-  the old variant name still load.
+  name could take it to mean that a fill happened. Only the names change. An output a caller
+  serialised under the old variant name still loads; the engine's audit never stored it.
 
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new

@@ -1569,10 +1569,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
 
     /// Updates the instrument state from an [`Order`] snapshot.
     ///
-    /// Returns what the fills it replays did, when a deferred fill (queued during a
-    /// fill-before-ack race in `OmsMode::Hedging`) is replayed on this ack transition: the
-    /// [`PositionExited`] one closes, and each reduce-only fill capped. Callers must propagate
-    /// these to the engine's output path.
+    /// Returns what the snapshot did to its order and, when a deferred fill (queued during a
+    /// fill-before-ack race in `OmsMode::Hedging`) is replayed on this ack transition, what the
+    /// fills it replays did: the [`PositionExited`] one closes, and each reduce-only fill capped.
+    /// Callers must propagate these to the engine's output path.
     ///
     /// # Known limitation — single exit per deferred replay
     ///

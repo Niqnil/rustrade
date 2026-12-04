@@ -2417,8 +2417,9 @@ pub enum UpdateFromAccountOutput<OnDisconnect, InstrumentKey = InstrumentIndex> 
     /// [`PositionExit`](EngineOutput::PositionExit). A cash flow carries only its
     /// [`CashFlowRouted`](EngineOutput::CashFlowRouted).
     ///
-    /// Named `FillsApplied` before it carried more than fills. `#[serde(alias)]` so audit logs
-    /// written under that name still load.
+    /// Named `FillsApplied` before it carried more than fills. `#[serde(alias)]` so an output a
+    /// caller serialised under that name still loads. The engine's audit never stores this
+    /// output: it carries the [`EngineOutput`]s made from it.
     #[serde(alias = "FillsApplied")]
     Applied(AccountEventApplied<AssetIndex, InstrumentKey>),
 
@@ -2522,8 +2523,8 @@ mod size_guard {
 mod serde_compat {
     use super::*;
 
-    /// The account-event output was named `FillsApplied`: it now writes `Applied`, and an audit log
-    /// written under the old name still loads.
+    /// The account-event output was named `FillsApplied`: it now writes `Applied`, and an output
+    /// serialised under the old name still loads.
     #[test]
     fn an_applied_output_written_as_fills_applied_still_loads() {
         let output = UpdateFromAccountOutput::<(), InstrumentIndex>::Applied(AccountEventApplied {
