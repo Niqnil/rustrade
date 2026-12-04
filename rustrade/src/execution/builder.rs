@@ -111,13 +111,18 @@ impl<'a> ExecutionBuilder<'a> {
     /// or with [`InFlightDeadlines::insert`] before [`Engine::new`](crate::engine::Engine::new).
     ///
     /// # Errors
-    /// Returns [`RustradeError::ExecutionBuilder`] if any indexed instrument executed on
-    /// `mocked_exchange` has an [`InstrumentKind`] other than `Spot`, `Cfd` or `Option`, per
-    /// [`MockExecution::SUPPORTED_KINDS`]. `MockExchange` models no funding or futures contract
-    /// chain, so a `Perpetual` or `Future` has no faithful projection. This is rejected
-    /// here, at build time, rather than at first order — an unbacktestable instrument set is a
-    /// configuration error, and deferring it would surface as a rejected order mid-run. Also if a
-    /// latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
+    /// - [`RustradeError::ExecutionBuilder`] if any indexed instrument executed on
+    ///   `mocked_exchange` has an [`InstrumentKind`] other than `Spot`, `Cfd` or `Option`, per
+    ///   [`MockExecution::SUPPORTED_KINDS`]. `MockExchange` models no funding or futures contract
+    ///   chain, so a `Perpetual` or `Future` has no faithful projection. This is rejected here, at
+    ///   build time, rather than at first order — an unbacktestable instrument set is a
+    ///   configuration error, and deferring it would surface as a rejected order mid-run.
+    /// - [`RustradeError::ExecutionBuilder`] if a latency leg is longer than
+    ///   [`MockExchange::MAX_LATENCY_LEG`].
+    /// - [`RustradeError::ExecutionBuilder`] if a mocked or paper manager was already added for
+    ///   `mocked_exchange`.
+    /// - [`RustradeError::IndexError`] if none of the indexed instruments trades on
+    ///   `mocked_exchange`.
     ///
     /// # Panics
     /// Panics if an instrument references a settlement asset absent from the index, which
@@ -234,8 +239,11 @@ impl<'a> ExecutionBuilder<'a> {
     ///   or one [`SimulatedVenue::from_snapshot`](rustrade_execution::exchange::mock::SimulatedVenue::from_snapshot)
     ///   refuses.
     /// - a latency leg is longer than [`MockExchange::MAX_LATENCY_LEG`].
-    /// - Any of [`add_mock`](Self::add_mock)'s and
-    ///   [`SimExecutionBuilder::add_venue_with_options`]'s errors apply.
+    ///
+    /// Any of [`add_mock`](Self::add_mock)'s and
+    /// [`SimExecutionBuilder::add_venue_with_options`]'s errors apply too, among them
+    /// [`RustradeError::IndexError`] if none of the indexed instruments trades on
+    /// `config.mocked_exchange`.
     ///
     /// [`SimExecutionBuilder::add_venue_with_options`]: crate::execution::sim::SimExecutionBuilder::add_venue_with_options
     pub fn add_paper<Clock>(

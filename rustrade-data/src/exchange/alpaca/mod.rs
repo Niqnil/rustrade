@@ -107,6 +107,7 @@ use crate::{
     Identifier, NoInitialSnapshots,
     exchange::{Connector, ExchangeServer, ExchangeSub, StreamSelector},
     instrument::InstrumentData,
+    subscriber::shared::elements::excerpt,
     subscriber::{
         Subscribed, Subscriber, mapper::SubscriptionMapper, validator::WebSocketSubValidator,
     },
@@ -700,7 +701,14 @@ fn check_alpaca_auth_response(text: &str) -> Option<Result<(), SocketError>> {
     // On connect, Alpaca sends [{"T":"success","msg":"connected"}]
     // After auth, Alpaca sends [{"T":"success","msg":"authenticated"}]
     // We must wait for "authenticated", not just any "success"
-    let messages: Vec<AuthMsg<'_>> = serde_json::from_str(text).ok()?;
+    let messages: Vec<AuthMsg<'_>> = match serde_json::from_str(text) {
+        Ok(messages) => messages,
+        Err(error) => {
+            // The handshake keeps waiting; this says why it may time out.
+            debug!(%error, frame = %excerpt(text), "Alpaca auth answer not readable");
+            return None;
+        }
+    };
 
     for msg in &messages {
         match (msg.msg_type.as_ref(), msg.msg.as_deref()) {
@@ -739,6 +747,12 @@ mod auth_response_tests {
     fn an_escaped_authenticated_succeeds() {
         let frame = r#"[{"T":"succ\u0065ss","msg":"authentic\u0061ted"}]"#;
         assert!(matches!(check_alpaca_auth_response(frame), Some(Ok(()))));
+    }
+
+    #[test]
+    fn a_frame_that_is_not_an_auth_answer_is_skipped() {
+        assert!(check_alpaca_auth_response("not json").is_none());
+        assert!(check_alpaca_auth_response(r#"{"T":"success"}"#).is_none());
     }
 
     #[test]
