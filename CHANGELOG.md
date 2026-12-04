@@ -14,6 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in one task for every stream on the socket, next to a stream's own parse of the same frame. It
   needs the `alpaca`, `lse` and `massive` features.
 
+- **The engine reports where each cash flow went, and what it did to carry** (`rustrade`;
+  **breaking**). A cash flow's outcome was logged and dropped, so a program could not tell whether
+  a venue's charge reached a position's carry or why it did not, and flows from before the session
+  (those a restart re-reads to rebuild a restored position's carry) were logged only at DEBUG.
+  `EngineState::update_from_account` now returns it in the new `FillsApplied::cash_flow`, a
+  `CashFlowRouted`: `Instrument { instrument, carry }` with the `CarryUpdate` for a flow routed to
+  an instrument (`Applied` included), or `Account` for one that named no instrument and that the
+  strategy did not attribute. `Engine::update_from_account_stream` therefore returns
+  `UpdateFromAccountOutput::FillsApplied` for a cash flow instead of `None`, and the audit carries
+  the new `EngineOutput::CashFlowRouted`, one per cash flow. `CarryUpdate` gains `PartialOrd`,
+  `Ord`, `Hash`, `Serialize` and `Deserialize`. Outputs serialised before load with `cash_flow`
+  empty, but an audit reader built before this change cannot decode the new `EngineOutput`
+  variant. A caller driving the engine by hand calls `Engine::attribute_cash_flow` first, or a
+  flow the strategy would have attributed comes back as `Account`.
+
 ### Changed
 
 - **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
