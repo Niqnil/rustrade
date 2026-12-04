@@ -276,6 +276,26 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     /// This constructs all the system components but does not start any tasks or streams.
     ///
     /// Initialise the `SystemBuild` instance to start the system.
+    ///
+    /// # Errors
+    /// Each setter documents the errors its settings can cause. They come back here, in the order
+    /// `build` checks them:
+    /// - [`RustradeError::ExecutionBuilder`] if a venue is refused: one of
+    ///   [`ExecutionBuilder::add_mock`]'s errors for an entry of [`SystemArgs::executions`], then
+    ///   one of [`ExecutionBuilder::add_paper`]'s for a [`paper_venue`](Self::paper_venue). Two
+    ///   venues on one exchange are refused too.
+    /// - [`RustradeError::IndexError`], at the same step, if an entry of [`SystemArgs::executions`]
+    ///   or a [`paper_venue`](Self::paper_venue) names an exchange none of the instruments trades
+    ///   on.
+    /// - [`RustradeError::InFlightDeadline`] if an
+    ///   [`in_flight_deadline`](Self::in_flight_deadline) override names an exchange with no
+    ///   execution client, or sets a zero deadline.
+    /// - [`RustradeError::EngineStateBuild`] if [`EngineStateBuilder::try_build`] refuses the
+    ///   engine's starting state. It looks for these faults in this order and reports the first it
+    ///   finds: a [`balances`](Self::balances) entry for an exchange asset the instruments do not
+    ///   include, an [`expiry_handling`](Self::expiry_handling) exchange none of them trades on, an
+    ///   invalid [`positions`](Self::positions) seed, or a paper venue's checkpoint position the
+    ///   engine cannot restore.
     pub fn build<Event, InstrumentData>(
         self,
     ) -> Result<
