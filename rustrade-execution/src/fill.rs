@@ -411,8 +411,8 @@ pub enum StaleMarketPolicy {
 ///
 /// The venue learns the state from its market feed, through
 /// [`MarketObservation::trading`](crate::market::MarketObservation::trading): every
-/// [`VenueTradingState`] but [`Trading`](VenueTradingState::Trading) stops it matching, under
-/// either policy. An instrument it has heard no state for trades.
+/// [`VenueTradingState`] but [`Trading`](crate::market::VenueTradingState::Trading) stops it
+/// matching, under either policy. An instrument it has heard no state for trades.
 ///
 /// # What both policies share
 /// - **Cancels always pass.** Every venue documented takes a cancel during a halt.
@@ -454,7 +454,6 @@ pub enum StaleMarketPolicy {
 ///
 /// [`MockExecutionConfig::halt_policy`]: crate::client::mock::MockExecutionConfig::halt_policy
 /// [`VenueTradingState`]: crate::market::VenueTradingState
-/// [`VenueTradingState::Trading`]: crate::market::VenueTradingState::Trading
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
 )]
