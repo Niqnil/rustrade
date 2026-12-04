@@ -407,7 +407,39 @@ pub(crate) struct Row<'a> {
 
 /// A row's fields in their order on the line. A row has a dozen or so short keys, which a linear
 /// scan finds faster than hashing them, with one allocation per row.
-struct Fields<'a>(Vec<(&'a str, &'a RawValue)>);
+struct Fields<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+
+/// A row's key, borrowed from the line, or owned when it holds an escape: an escaped string is
+/// unescaped into a scratch buffer and cannot be borrowed. serde's own `Cow` reader always copies,
+/// which would allocate for every key of every row.
+struct Key<'a>(Cow<'a, str>);
+
+impl<'de> serde::Deserialize<'de> for Key<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Key<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                key: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(Key(Cow::Borrowed(key)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+                Ok(Key(Cow::Owned(key.to_owned())))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
 
 impl<'de> serde::Deserialize<'de> for Fields<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -425,8 +457,8 @@ impl<'de> serde::Deserialize<'de> for Fields<'de> {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut fields = Vec::with_capacity(map.size_hint().unwrap_or(16));
-                while let Some(field) = map.next_entry()? {
-                    fields.push(field);
+                while let Some((Key(key), raw)) = map.next_entry()? {
+                    fields.push((key, raw));
                 }
                 Ok(Fields(fields))
             }
@@ -451,7 +483,7 @@ impl<'a> Row<'a> {
         self.fields
             .0
             .iter()
-            .find_map(|(key, raw)| (*key == name).then_some(*raw))
+            .find_map(|(key, raw)| (key == name).then_some(*raw))
     }
 
     fn raw(&self, name: &str) -> Result<&'a RawValue, ThetaDataError> {
@@ -660,6 +692,16 @@ mod tests {
             row.u64("missing"),
             Err(ThetaDataError::Decode { .. })
         ));
+    }
+
+    #[test]
+    fn a_key_holding_an_escape_is_found_and_a_plain_one_stays_borrowed() {
+        let row = Row::parse(r#"{"bi\u0064":1.5,"ask":2}"#).unwrap();
+        assert_eq!(row.decimal("bid").unwrap(), dec!(1.5));
+        assert_eq!(row.decimal("ask").unwrap(), dec!(2));
+        // Only the escaped key is copied: the rest borrow from the line.
+        assert!(matches!(&row.fields.0[0].0, Cow::Owned(key) if key == "bid"));
+        assert!(matches!(&row.fields.0[1].0, Cow::Borrowed("ask")));
     }
 
     #[test]

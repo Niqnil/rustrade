@@ -3916,11 +3916,23 @@ fn check_auth_response(text: &str) -> Option<Result<(), HandshakeError>> {
     if msg.stream != "authorization" {
         return None;
     }
+    // `Cow`, not `&str`: a status holding an escape is unescaped into a scratch buffer and cannot
+    // be borrowed, so a `&str` field would fail the parse and leave the handshake waiting out its
+    // timeout.
     #[derive(Deserialize)]
     struct AuthData<'a> {
-        status: &'a str,
+        #[serde(borrow)]
+        status: Cow<'a, str>,
     }
-    let data = serde_json::from_str::<AuthData<'_>>(msg.data.get()).ok()?;
+    let data = match serde_json::from_str::<AuthData<'_>>(msg.data.get()) {
+        Ok(data) => data,
+        Err(error) => {
+            // Not a credential refusal, so not `HandshakeError::Auth`: the handshake keeps
+            // waiting, and this says why it may time out.
+            debug!(%error, data = msg.data.get(), "Alpaca WS authorization answer not readable");
+            return None;
+        }
+    };
     if data.status == "authorized" {
         Some(Ok(()))
     } else {
@@ -3942,14 +3954,19 @@ fn check_listen_ack(text: &str) -> bool {
         return false;
     }
     #[derive(Deserialize)]
-    struct ListenData<'a> {
-        #[serde(borrow)]
-        streams: Vec<&'a str>,
+    // Owned: a stream name holding an escape cannot be borrowed, and serde borrows no string
+    // inside a `Vec`. This runs once per connect.
+    struct ListenData {
+        streams: Vec<String>,
     }
-    let Ok(data) = serde_json::from_str::<ListenData<'_>>(msg.data.get()) else {
-        return false;
+    let data = match serde_json::from_str::<ListenData>(msg.data.get()) {
+        Ok(data) => data,
+        Err(error) => {
+            debug!(%error, data = msg.data.get(), "Alpaca WS listening answer not readable");
+            return false;
+        }
     };
-    data.streams.contains(&"trade_updates")
+    data.streams.iter().any(|stream| stream == "trade_updates")
 }
 
 // ---------------------------------------------------------------------------
@@ -7732,6 +7749,26 @@ mod tests {
     fn test_check_auth_response_non_auth_message() {
         let msg = r#"{"stream":"trade_updates","data":{}}"#;
         assert!(check_auth_response(msg).is_none());
+    }
+
+    #[test]
+    fn an_escaped_authorization_status_is_read() {
+        let authorized = r#"{"stream":"authorization","data":{"status":"authori\u007aed"}}"#;
+        assert!(matches!(check_auth_response(authorized), Some(Ok(()))));
+
+        let refused = r#"{"stream":"authorization","data":{"status":"un\u0061uthorized"}}"#;
+        match check_auth_response(refused) {
+            Some(Err(HandshakeError::Auth(message))) => {
+                assert_eq!(message, "Alpaca WS auth failed: status=unauthorized");
+            }
+            _ => panic!("expected an auth refusal"),
+        }
+    }
+
+    #[test]
+    fn an_escaped_listening_stream_name_is_read() {
+        let ack = r#"{"stream":"listening","data":{"streams":["trade_upd\u0061tes"]}}"#;
+        assert!(check_listen_ack(ack));
     }
 
     #[test]

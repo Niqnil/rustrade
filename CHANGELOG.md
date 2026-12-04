@@ -128,6 +128,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   held an escape was not recognised, so the connection waited out its 10 s auth timeout instead of
   failing with Alpaca's message. They now read the string wherever the deserializer holds it.
 
+- **The Alpaca trading stream's handshake and ThetaData rows read text written with a JSON escape**
+  (`rustrade-execution`, `rustrade-data`). The trading stream read its authorization `status` and
+  its listening `streams` only as text borrowed from the frame, so an answer holding an escape was
+  not recognised and the connection waited out its handshake timeout. A ThetaData row whose field
+  name held an escape failed to decode. Each is now read whether or not it holds an escape, and a
+  row's plain field names are still borrowed from the line. An Alpaca handshake answer that cannot
+  be read at all, on either stream, is now logged at DEBUG instead of dropped silently.
+
 - **A daily accrual finds and counts a cutoff that a daylight-saving gap moved past midnight**
   (`rustrade-execution`). When a gap past local midnight carried a date's cutoff onto the next
   date, `DailyAccrual::next_boundary` searched from its instant's own date and could pass over it,
