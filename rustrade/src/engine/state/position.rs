@@ -237,10 +237,15 @@ pub enum NetPnlError {
 /// Every outcome but `Applied` leaves the positions unchanged. The flow stays on the account feed
 /// either way, so a consumer can still attribute one the engine did not.
 ///
+/// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
+/// returns it in [`CashFlowRouted::Instrument`](super::instrument::CashFlowRouted::Instrument),
+/// and the engine's audit carries it as
+/// [`EngineOutput::CashFlowRouted`](crate::engine::EngineOutput::CashFlowRouted).
+///
 /// `#[must_use]` so a caller cannot silently ignore a flow that was not applied;
 /// `#[non_exhaustive]` so a future outcome can be added without breaking downstream exhaustive
 /// matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[must_use]
 #[non_exhaustive]
 pub enum CarryUpdate {

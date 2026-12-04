@@ -4,7 +4,8 @@
 //! the account as a whole belongs to, before the flow updates the state or reaches the audit.
 //!
 //! Each test pins one part of that contract: an answer sends the flow to that position's carry and
-//! into the audit; `None` leaves it on the account; a flow the venue attributed, or any other
+//! into the audit; `None` leaves it on the account; the audit and `update_from_account_stream`
+//! report where each flow went and what it did to carry; a flow the venue attributed, or any other
 //! event, is never asked about; an answer naming no instrument tracked on the flow's exchange is
 //! ignored; a replica fed the audit applies the flow as the `Engine` did; a caller driving the
 //! `Engine` by hand gets the same attribution by calling `attribute_cash_flow` before
@@ -17,7 +18,7 @@ use rust_decimal_macros::dec;
 use rustrade::{
     EngineEvent, Sequence,
     engine::{
-        Engine, EngineOutput, Processor,
+        Engine, EngineOutput, Processor, UpdateFromAccountOutput,
         audit::{
             AuditTick, EngineAudit, context::EngineContext, state_replica::StateReplicaManager,
         },
@@ -27,8 +28,10 @@ use rustrade::{
         state::{
             EngineState,
             global::DefaultGlobalData,
-            instrument::{data::DefaultInstrumentMarketData, filter::InstrumentFilter},
-            position::PositionSeed,
+            instrument::{
+                CashFlowRouted, data::DefaultInstrumentMarketData, filter::InstrumentFilter,
+            },
+            position::{CarryUpdate, PositionSeed},
             trading::TradingState,
         },
     },
@@ -181,6 +184,38 @@ fn audited_instrument(audit: &EngineAudit<EngineEvent, Output>) -> Option<Instru
     }
 }
 
+/// Each [`EngineOutput::CashFlowRouted`] in the audit, in order, panicking if any other output is
+/// present: a cash flow emits nothing else.
+fn audited_routing(audit: &EngineAudit<EngineEvent, Output>) -> Vec<CashFlowRouted> {
+    let EngineAudit::Process(process) = audit else {
+        panic!("not a process audit: {audit:?}");
+    };
+    process
+        .outputs
+        .iter()
+        .map(|output| match output {
+            EngineOutput::CashFlowRouted(routed) => *routed,
+            other => panic!("a cash flow emitted another output: {other:?}"),
+        })
+        .collect()
+}
+
+/// [`CashFlowRouted::Instrument`] for `instrument` with outcome `carry`.
+fn to_instrument(instrument: InstrumentIndex, carry: CarryUpdate) -> CashFlowRouted {
+    CashFlowRouted::Instrument { instrument, carry }
+}
+
+/// Where `update_from_account_stream`'s output for a cash flow says the flow went, panicking if it
+/// reports anything else.
+fn routing(output: UpdateFromAccountOutput<()>) -> CashFlowRouted {
+    let UpdateFromAccountOutput::FillsApplied(mut applied) = output else {
+        panic!("a cash flow returned another output: {output:?}");
+    };
+    let routed = applied.cash_flow.take().expect("a cash flow's routing");
+    assert!(applied.is_empty(), "a cash flow applied more: {applied:?}");
+    routed
+}
+
 /// The base asset carry of the position held in `instrument`, checking no other carry accrued.
 fn carry_base(state: &State, instrument: InstrumentIndex) -> Decimal {
     let position = state
@@ -209,6 +244,10 @@ fn an_answer_sends_the_flow_to_that_positions_carry_and_into_the_audit() {
 
     assert_eq!(engine.strategy.asked, vec![(BINANCE, interest)]);
     assert_eq!(audited_instrument(&audit), Some(BTC_USDT));
+    assert_eq!(
+        audited_routing(&audit),
+        vec![to_instrument(BTC_USDT, CarryUpdate::Applied)]
+    );
     assert_eq!(carry_base(&engine.state, BTC_USDT), dec!(-0.0001));
 }
 
@@ -224,6 +263,7 @@ fn no_answer_leaves_the_flow_on_the_account() {
 
     assert_eq!(engine.strategy.asked.len(), 1);
     assert_eq!(audited_instrument(&audit), None);
+    assert_eq!(audited_routing(&audit), vec![CashFlowRouted::Account]);
     assert_eq!(carry_base(&engine.state, BTC_USDT), Decimal::ZERO);
 }
 
@@ -235,10 +275,11 @@ fn a_caller_driving_the_engine_by_hand_attributes_before_updating_from_the_accou
 
     // Without asking: the flow stays on the account (it is applied to the account's balance only,
     // so the carry checked below holds just the attributed flow).
-    engine.update_from_account_stream(&AccountStreamEvent::Item(AccountEvent {
+    let unasked = engine.update_from_account_stream(&AccountStreamEvent::Item(AccountEvent {
         exchange: BINANCE,
         kind: AccountEventKind::CashFlow(interest.clone()),
     }));
+    assert_eq!(routing(unasked), CashFlowRouted::Account);
     assert_eq!(engine.strategy.asked, vec![]);
     assert_eq!(carry_base(&engine.state, BTC_USDT), Decimal::ZERO);
 
@@ -254,8 +295,12 @@ fn a_caller_driving_the_engine_by_hand_attributes_before_updating_from_the_accou
     assert_eq!(attributed.instrument, Some(BTC_USDT));
     // An attributed flow is not asked about again.
     engine.attribute_cash_flow(&mut event);
-    engine.update_from_account_stream(&AccountStreamEvent::Item(event));
+    let asked = engine.update_from_account_stream(&AccountStreamEvent::Item(event));
 
+    assert_eq!(
+        routing(asked),
+        to_instrument(BTC_USDT, CarryUpdate::Applied)
+    );
     assert_eq!(engine.strategy.asked, vec![(BINANCE, interest)]);
     assert_eq!(carry_base(&engine.state, BTC_USDT), dec!(-0.0001));
 }
@@ -316,6 +361,7 @@ fn an_answer_naming_an_instrument_on_another_exchange_is_ignored() {
 
     assert_eq!(engine.strategy.asked.len(), 1);
     assert_eq!(audited_instrument(&audit), None);
+    assert_eq!(audited_routing(&audit), vec![CashFlowRouted::Account]);
     assert_eq!(carry_base(&engine.state, BTC_USDT), Decimal::ZERO);
     assert_eq!(carry_base(&engine.state, OKX_BTC_USDT), Decimal::ZERO);
 }
@@ -345,6 +391,10 @@ fn an_answer_naming_an_instrument_holding_no_position_names_it_but_changes_no_ca
     ));
 
     assert_eq!(audited_instrument(&audit), Some(BTC_USDT));
+    assert_eq!(
+        audited_routing(&audit),
+        vec![to_instrument(BTC_USDT, CarryUpdate::NoOpenPosition)]
+    );
     assert!(
         engine
             .state
