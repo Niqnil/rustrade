@@ -11,7 +11,7 @@ use crate::{
     exercise::{ExerciseAck, ExerciseInstruction},
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
-    fill::{MarketOrderTiming, SimFillConfig, StaleMarketPolicy},
+    fill::{HaltPolicy, MarketOrderTiming, SimFillConfig, StaleMarketPolicy},
     margin::SpotMarginConfig,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
@@ -128,6 +128,15 @@ pub struct MockExecutionConfig {
     /// `SimRunner` does.
     #[serde(default)]
     pub stale_market: StaleMarketPolicy,
+    /// What the mock exchange does with an order while the instrument is halted, paused or
+    /// quoting only, as its market feed reports.
+    ///
+    /// Defaults to [`HaltPolicy::Hold`]: it accepts the order and holds it until the instrument
+    /// trades again, as US equity exchanges do. [`HaltPolicy::Reject`] refuses it instead. Either
+    /// needs a driver that feeds the venue the instrument's trading state, as `SimRunner` does
+    /// from a feed's trading statuses. A feed that reports none never halts anything.
+    #[serde(default)]
+    pub halt_policy: HaltPolicy,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -381,6 +390,7 @@ impl MockExecutionConfig {
             slippage: SlippageConfig::default(),
             market_order_timing: MarketOrderTiming::default(),
             stale_market: StaleMarketPolicy::default(),
+            halt_policy: HaltPolicy::default(),
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -440,6 +450,15 @@ impl MockExecutionConfig {
     pub fn with_stale_market(self, stale_market: StaleMarketPolicy) -> Self {
         Self {
             stale_market,
+            ..self
+        }
+    }
+
+    /// This config with its [`halt_policy`](Self::halt_policy) set to `halt_policy`.
+    #[must_use]
+    pub fn with_halt_policy(self, halt_policy: HaltPolicy) -> Self {
+        Self {
+            halt_policy,
             ..self
         }
     }
@@ -1638,6 +1657,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_config_without_a_halt_policy_holds() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        )
+        .with_halt_policy(HaltPolicy::Reject);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["halt_policy"], serde_json::json!("Reject"));
+        json.as_object_mut().unwrap().remove("halt_policy");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.halt_policy, HaltPolicy::Hold);
+    }
+
+    #[test]
     fn an_amend_config_declares_what_it_allows_and_never_a_trigger() {
         let full = AmendConfig::FULL.support();
         assert_eq!(
@@ -1862,6 +1900,7 @@ mod tests {
         .with_slippage(slippage)
         .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
         .with_stale_market(stale_market)
+        .with_halt_policy(HaltPolicy::Reject)
         .with_spot_margin(spot_margin.clone())
         .with_fee_asset(fee_asset.clone())
         .with_long_option_expiry(LongOptionExpiry::Lapse)
@@ -1890,6 +1929,7 @@ mod tests {
             MarketOrderTiming::NextBar(NextBarPrice::Open)
         );
         assert_eq!(config.stale_market, stale_market);
+        assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.spot_margin, Some(spot_margin));
         assert_eq!(config.fee_asset, Some(fee_asset));
         assert_eq!(config.long_option_expiry, LongOptionExpiry::Lapse);

@@ -5,10 +5,22 @@ use crate::engine::{
     state::instrument::data::{DefaultInstrumentMarketData, InstrumentDataState},
 };
 use rust_decimal::Decimal;
-use rustrade_data::event::{DataKind, MarketEvent};
-use rustrade_execution::market::{MarketBar, MarketDepth, MarketSnapshot};
+use rustrade_data::{
+    event::{DataKind, MarketEvent},
+    subscription::trading_status::TradingState,
+};
+use rustrade_execution::market::{MarketBar, MarketDepth, MarketSnapshot, VenueTradingState};
 use rustrade_instrument::instrument::InstrumentIndex;
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tracing::warn;
+
+/// How many trading-status events reported a state [`DataKind::trading`](VenueMarketUpdate::trading)
+/// does not map, for the process: its warning is logged on the 1st, 2nd, 4th, 8th … only, since a
+/// feed may repeat a status every few seconds.
+static UNMAPPED_TRADING_STATES_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// Folds a stream of market events into the [`MarketSnapshot`] a simulated venue holds.
 ///
@@ -103,6 +115,26 @@ pub trait VenueMarketUpdate: Sized {
     fn fresh(_state: &Self::State, _event: &MarketEvent<InstrumentIndex, Self>) -> bool {
         true
     }
+
+    /// The trading state `event` reports the instrument in, or `None` for an event that reports
+    /// none — see [`MarketObservation::trading`].
+    ///
+    /// What halts the instrument at a simulated venue, which then does with its orders as its
+    /// [`HaltPolicy`] says. A report that the feed cannot tell the state must answer `None`, which
+    /// keeps the last state the venue heard, rather than a guess.
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no trading statuses, whose instruments always trade at the venue.
+    ///
+    /// [`MarketObservation::trading`]: rustrade_execution::market::MarketObservation::trading
+    /// [`HaltPolicy`]: rustrade_execution::fill::HaltPolicy
+    fn trading(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenueTradingState> {
+        None
+    }
 }
 
 impl VenueMarketUpdate for DataKind {
@@ -191,6 +223,42 @@ impl VenueMarketUpdate for DataKind {
                     kind,
                 );
                 false
+            }
+        }
+    }
+
+    /// The state a [`TradingStatus`](DataKind::TradingStatus) reports, as the venue's own:
+    /// halted, paused and quoting only each stop it matching, and trading resumes it.
+    ///
+    /// [`TradingState::Unknown`], a feed's report that it cannot tell, is `None` and keeps the
+    /// state the venue last heard. So does a state added to [`TradingState`] later, until it is
+    /// mapped here: a venue that halted on a state it does not know could halt for good.
+    fn trading(
+        _state: &Self::State,
+        event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenueTradingState> {
+        let DataKind::TradingStatus(status) = &event.kind else {
+            return None;
+        };
+        match status.state {
+            TradingState::Trading => Some(VenueTradingState::Trading),
+            TradingState::Halted => Some(VenueTradingState::Halted),
+            TradingState::Paused => Some(VenueTradingState::Paused),
+            TradingState::QuoteOnly => Some(VenueTradingState::QuoteOnly),
+            TradingState::Unknown => None,
+            // `TradingState` is `#[non_exhaustive]`.
+            state => {
+                let ignored = UNMAPPED_TRADING_STATES_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
+                if ignored.is_power_of_two() {
+                    warn!(
+                        ?state,
+                        ignored,
+                        "simulated venue ignoring a trading state it does not map, keeping the \
+                         last one it heard. This warning is rate-limited; `ignored` is the running \
+                         total for the process"
+                    );
+                }
+                None
             }
         }
     }
@@ -462,5 +530,41 @@ mod tests {
         };
 
         assert!(<LastPrice as VenueMarketUpdate>::fresh(&None, &event));
+    }
+
+    /// A kind that reports no trading statuses never halts a venue.
+    #[test]
+    fn a_kind_that_says_nothing_about_trading_reports_no_state() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::trading(&None, &event),
+            None
+        );
+    }
+
+    #[test]
+    fn a_trading_status_reports_its_state_to_the_venue_and_an_unknown_one_reports_none() {
+        use rustrade_data::subscription::trading_status::TradingStatus;
+        let state = DefaultInstrumentMarketData::default();
+        let trading = |kind| <DataKind as VenueMarketUpdate>::trading(&state, &event(1, kind));
+        let status = |state| DataKind::TradingStatus(TradingStatus::new(state));
+
+        for (reported, venue) in [
+            (TradingState::Trading, Some(VenueTradingState::Trading)),
+            (TradingState::Halted, Some(VenueTradingState::Halted)),
+            (TradingState::Paused, Some(VenueTradingState::Paused)),
+            (TradingState::QuoteOnly, Some(VenueTradingState::QuoteOnly)),
+            (TradingState::Unknown, None),
+        ] {
+            assert_eq!(trading(status(reported)), venue, "{reported:?}");
+        }
+        assert_eq!(trading(trade(dec!(100))), None, "a trade reports no state");
     }
 }

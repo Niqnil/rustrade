@@ -151,6 +151,14 @@ pub struct MarketObservation {
     /// trade at it, which is what a venue's
     /// [`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) measures a market's age from.
     pub fresh: bool,
+
+    /// Whether the instrument can trade now, when this observation is a report of that, and
+    /// `None` when it says nothing about it, as a trade, a quote or a bar says nothing.
+    ///
+    /// The state a venue last heard stands until the next report, so `None` keeps it. A feed
+    /// whose own report is that it cannot tell the state passes `None` too, rather than a guess.
+    /// See [`VenueTradingState`] for what a venue does in each.
+    pub trading: Option<VenueTradingState>,
 }
 
 impl MarketObservation {
@@ -161,6 +169,7 @@ impl MarketObservation {
             depth: MarketDepth::UNKNOWN,
             bar: None,
             fresh: true,
+            trading: None,
         }
     }
 
@@ -181,6 +190,53 @@ impl MarketObservation {
     pub fn with_fresh(self, fresh: bool) -> Self {
         Self { fresh, ..self }
     }
+
+    /// This observation, reporting the instrument's trading state as `trading`, or reporting
+    /// none for `None`. See [`trading`](Self::trading).
+    #[must_use]
+    pub fn with_trading(self, trading: Option<VenueTradingState>) -> Self {
+        Self { trading, ..self }
+    }
+}
+
+/// Whether an instrument can trade at a simulated venue, as its market feed last reported.
+///
+/// A driver fills it from the feed's own status reports through
+/// [`MarketObservation::trading`]. The `rustrade` crate's `SimRunner` and paper venues map each
+/// market data `TradingStatus` event onto it.
+///
+/// Only the states that change what a venue does with an order: a feed's report that it cannot
+/// tell the state is no state at all, and keeps the last one. An instrument the venue has heard no
+/// report for is [`Trading`](Self::Trading), the [`Default`], since most feeds report no status,
+/// and a backtest on one must still trade.
+///
+/// What a venue does with orders while the state is not `Trading` is its
+/// [`HaltPolicy`](crate::fill::HaltPolicy).
+#[non_exhaustive]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Deserialize,
+    Serialize,
+    derive_more::Display,
+)]
+pub enum VenueTradingState {
+    /// Trading normally.
+    #[default]
+    Trading,
+    /// Halted: no trading and no quoting until the venue resumes it.
+    Halted,
+    /// Paused for a set time, such as a Limit Up-Limit Down trading pause.
+    Paused,
+    /// Quoting but not trading: orders may be entered, and nothing executes.
+    QuoteOnly,
 }
 
 /// How much is on offer at each side's best price, where the feed says.
@@ -286,9 +342,10 @@ mod tests {
                 observation.snapshot,
                 observation.depth,
                 observation.bar,
-                observation.fresh
+                observation.fresh,
+                observation.trading
             ),
-            (snapshot, MarketDepth::UNKNOWN, None, true)
+            (snapshot, MarketDepth::UNKNOWN, None, true, None)
         );
 
         let depth = MarketDepth::new(Some(dec!(1)), Some(dec!(2)));
@@ -296,15 +353,23 @@ mod tests {
         let observation = observation
             .with_depth(depth)
             .with_bar(Some(bar))
-            .with_fresh(false);
+            .with_fresh(false)
+            .with_trading(Some(VenueTradingState::Halted));
         assert_eq!(
             (
                 observation.snapshot,
                 observation.depth,
                 observation.bar,
-                observation.fresh
+                observation.fresh,
+                observation.trading
             ),
-            (snapshot, depth, Some(bar), false)
+            (
+                snapshot,
+                depth,
+                Some(bar),
+                false,
+                Some(VenueTradingState::Halted)
+            )
         );
     }
 

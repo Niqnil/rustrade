@@ -1262,11 +1262,13 @@ where
     // new, or whether it takes the event at all.
     let bar = MarketKind::bar(state, event);
     let fresh = MarketKind::fresh(state, event);
+    let trading = MarketKind::trading(state, event);
     MarketKind::apply(state, event);
     let observation = MarketObservation::new(MarketKind::snapshot(state))
         .with_depth(MarketKind::depth(state))
         .with_bar(bar)
-        .with_fresh(fresh);
+        .with_fresh(fresh)
+        .with_trading(trading);
     let mut routed = Routed::Now;
 
     for (exchange, slot) in venues.iter_mut() {

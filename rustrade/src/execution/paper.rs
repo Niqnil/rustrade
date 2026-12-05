@@ -205,11 +205,13 @@ where
                 // routes it.
                 let bar = Kind::bar(state, event);
                 let fresh = Kind::fresh(state, event);
+                let trading = Kind::trading(state, event);
                 Kind::apply(state, event);
                 let observation = MarketObservation::new(Kind::snapshot(state))
                     .with_depth(Kind::depth(state))
                     .with_bar(bar)
-                    .with_fresh(fresh);
+                    .with_fresh(fresh)
+                    .with_trading(trading);
                 Some(PaperMarketUpdate::Observation {
                     instrument: event.instrument,
                     observation,
@@ -582,6 +584,33 @@ mod tests {
         ));
         assert_eq!(updates.try_recv(), Ok(PaperMarketUpdate::Ended));
         assert!(updates.try_recv().is_err(), "the end is sent once");
+    }
+
+    /// A trading status the feed reports reaches the paper venues on the observation the tap
+    /// sends, so they halt as a simulated venue would.
+    #[tokio::test]
+    async fn the_tap_sends_the_trading_state_a_status_reports() {
+        use rustrade_data::subscription::trading_status::{TradingState, TradingStatus};
+        use rustrade_execution::market::VenueTradingState;
+
+        let time = Timestamp::from_second(1_700_000_000).unwrap();
+        let halted = reconnect::Event::Item(MarketEvent {
+            time_exchange: time,
+            time_received: time,
+            exchange: ExchangeId::BinanceSpot,
+            instrument: InstrumentIndex(0),
+            kind: DataKind::TradingStatus(TradingStatus::new(TradingState::Halted)),
+        });
+        let (tap, feed) =
+            PaperMarketFeed::tap(futures::stream::iter(vec![trade(0, dec!(100)), halted]));
+        let mut updates = feed.subscribe();
+        tap.collect::<Vec<_>>().await;
+
+        let mut trading = Vec::new();
+        while let Ok(PaperMarketUpdate::Observation { observation, .. }) = updates.try_recv() {
+            trading.push(observation.trading);
+        }
+        assert_eq!(trading, [None, Some(VenueTradingState::Halted)]);
     }
 
     #[test]

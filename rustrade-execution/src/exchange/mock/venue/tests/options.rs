@@ -917,6 +917,20 @@ fn an_option_expired_before_the_clock_first_moves_settles_at_the_first_price() {
     );
 }
 
+/// Dropping an option's untradeable prices keeps the trading state the observation reports, so a
+/// status with no price still halts the option.
+#[test]
+fn an_option_observation_keeps_the_trading_state_it_reports() {
+    let observation = MarketObservation::new(MarketSnapshot::default())
+        .with_fresh(false)
+        .with_trading(Some(VenueTradingState::Halted));
+
+    assert_eq!(
+        priced_only(observation).trading,
+        Some(VenueTradingState::Halted)
+    );
+}
+
 #[test]
 fn an_option_observation_keeps_only_the_prices_it_can_trade_at() {
     let bar = |low: &str| Some(MarketBar::new(d("2"), d("3"), d(low), d("2.5")));

@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The simulated venue holds or refuses orders while an instrument is halted**
+  (`rustrade-execution`, `rustrade`; **breaking** at run time). A venue dropped every trading
+  status its feed carried, so a backtest filled orders straight through a halt, at quotes nobody
+  could trade at. A venue now keeps each instrument's `VenueTradingState` (`Trading`, `Halted`,
+  `Paused`, `QuoteOnly`), reported through the new `MarketObservation::trading`; `SimRunner` and
+  the paper venues fill it from each `TradingStatus` event, `Unknown` keeps the last state, and an
+  instrument with no status reported trades. While it is not trading nothing on it matches, and
+  the new `MockExecutionConfig::halt_policy` decides what arriving orders do: `HaltPolicy::Hold`
+  (the default, as US equity venues and Alpaca do) holds a market order, rests a limit order
+  uncrossed, makes an amend without trading, and refuses an immediate-or-cancel or fill-or-kill
+  order; `HaltPolicy::Reject` (as Binance spot does) refuses new orders and amends. Cancels
+  always pass, and refusals use the new `ApiError::NotTrading`. The venue matches only data
+  observed after the resume, and models no reopening auction: held market orders fill at the first
+  observation after it, resting limit orders at their limits. `VenueMarketUpdate` gains a
+  `trading` method, `None` by default. A backtest whose feed carries trading statuses now holds
+  orders through the halts it reports.
+
 - **A benchmark of shared-socket routing** (`rustrade-data`, `benches/shared_routing`). It times
   the Alpaca, Massive and London Strategic Edge shared connections' read of a frame, which runs
   in one task for every stream on the socket, next to a stream's own parse of the same frame. It
