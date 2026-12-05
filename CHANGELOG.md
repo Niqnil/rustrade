@@ -26,6 +26,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `trading` method, `None` by default. A backtest whose feed carries trading statuses now holds
   orders through the halts it reports.
 
+- **Alpaca reports the fills of orders it placed itself as `TradeOrigin::Liquidation`**
+  (`rustrade-execution`; **breaking** at run time). Alpaca sells an in-the-money option the account
+  cannot exercise before the close of its expiry day, and that sale's fill was reported as an
+  ordinary `Order`, so a program could not tell it from its own trade, while the simulated venue
+  reports the same sale as a liquidation. Alpaca marks such an order `origin: "broker"` on its REST
+  order endpoints, not on its `trade_updates` stream, and does not document the field; the
+  client reads it where it appears, and any other value reads as an ordinary order. The account
+  stream reads the order of a fill this client did not place (one `GET /v2/orders/{id}` per
+  order, holding that order's events for at most five seconds), while its own orders' fills cost
+  no request. `fetch_trades` and the stream's fill recovery join the other fills to one listing
+  of the account's orders over those fills' span. `fetch_trades` now fails when that listing
+  fails, rather than report fills without their origin, and returns `resume` where a listing
+  that stops short left off, or fails with `Truncated` when that listing stops at or before the
+  span's start.
+
 - **A benchmark of shared-socket routing** (`rustrade-data`, `benches/shared_routing`). It times
   the Alpaca, Massive and London Strategic Edge shared connections' read of a frame, which runs
   in one task for every stream on the socket, next to a stream's own parse of the same frame. It
