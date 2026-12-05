@@ -424,6 +424,24 @@ fn after_the_open_an_order_waits_for_a_market_observed_in_the_session() {
     assert_eq!(fills(&outcome.events), [("after".to_owned(), d("102"))]);
 }
 
+#[test]
+fn an_observation_stamped_at_the_open_is_in_the_session() {
+    let mut venue = venue_at(ClosedSessionPolicy::Hold, TUE_EVENING);
+    advance(&mut venue, at(WED_OPEN));
+    assert!(seen(&mut venue, WED_OPEN, traded("102")).is_empty());
+    advance(&mut venue, at(WED_OPENED));
+
+    // The 102 observed at the open counts as observed since it, so an IOC fills against it.
+    let outcome = venue.open_order(limit_request(
+        "ioc",
+        Side::Buy,
+        "1",
+        "105",
+        TimeInForce::ImmediateOrCancel,
+    ));
+    assert_eq!(fills(&outcome.events), [("ioc".to_owned(), d("102"))]);
+}
+
 // --- Bars --------------------------------------------------------------------------------------
 
 #[test]

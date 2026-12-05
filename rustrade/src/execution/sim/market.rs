@@ -183,6 +183,7 @@ impl VenueMarketUpdate for DataKind {
     ///
     /// Decided by the same rule the `Processor` keeps a candle by, so a candle it drops — one
     /// closing after its event's instant, or no newer than the one held — releases nothing.
+    /// The bar has no period, since a candle carries no interval, so a session gate never holds it.
     fn bar(state: &Self::State, event: &MarketEvent<InstrumentIndex, Self>) -> Option<MarketBar> {
         let DataKind::Candle(candle) = &event.kind else {
             return None;

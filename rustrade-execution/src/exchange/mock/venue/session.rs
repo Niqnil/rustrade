@@ -378,6 +378,24 @@ mod tests {
     const CLOSE: &str = "2026-12-02T21:00:00Z";
 
     #[test]
+    fn a_rule_debugs_as_its_calendar_and_policy() {
+        let rule = SessionRule::Calendar {
+            calendar: Arc::new(new_york()),
+            when_closed: ClosedSessionPolicy::HoldLimits,
+        };
+        let debugged = format!("{rule:?}");
+        assert!(
+            debugged.starts_with("Calendar { calendar: DailySession"),
+            "{debugged}"
+        );
+        assert!(
+            debugged.ends_with("when_closed: HoldLimits }"),
+            "{debugged}"
+        );
+        assert_eq!(format!("{:?}", SessionRule::Continuous), "Continuous");
+    }
+
+    #[test]
     fn a_window_runs_from_the_open_through_the_close_and_then_to_the_next_open() {
         let calendar = new_york();
         let open = SessionWindow::Open {

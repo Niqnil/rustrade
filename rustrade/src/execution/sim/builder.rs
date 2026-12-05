@@ -115,6 +115,12 @@ impl SimVenueOptions {
     /// These options, opening and closing the venue's trading sessions as `calendar` says, which
     /// is when a day limit order expires, and handling orders between them as `when_closed` says —
     /// see [`SessionCalendar`] and [`ClosedSessionPolicy`].
+    ///
+    /// On a candle feed the policy acts only on orders as they arrive while closed: a
+    /// [`Candle`](rustrade_data::subscription::candle::Candle) carries no interval, so the bar
+    /// [`SimRunner`](crate::execution::sim::SimRunner) passes the venue has no
+    /// [`period`](rustrade_execution::market::MarketBar::period), and every candle counts as in
+    /// the session whatever its instant, so it can fill a resting or held order at any hour.
     #[must_use]
     pub fn with_session_calendar(
         mut self,
