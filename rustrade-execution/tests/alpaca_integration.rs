@@ -149,10 +149,13 @@ async fn await_no_open_orders(client: &AlpacaClient, instrument: &InstrumentName
 /// replace it has not finished ("42210000 original order pending replacement", and "order pending
 /// replacement" for the old order) and accepts once it has, which was seen to take over twelve
 /// seconds on a crypto order. A single pass would leave the replacement resting, and it would
-/// then fail every later test on the instrument. An order whose cancel was accepted is not
-/// cancelled again while it waits out `pending_cancel`.
+/// then fail every later test on the instrument. An order whose cancel was accepted is trusted to
+/// end and is not cancelled again while it waits out `pending_cancel`; were Alpaca to drop such a
+/// cancel, the order would stay listed and the deadline would fail the test.
 async fn cancel_open_orders(client: &AlpacaClient, instrument: &InstrumentNameExchange) {
-    const POLL: Duration = Duration::from_millis(500);
+    // During a pending replace both orders are listed, so each poll sends up to three requests:
+    // once a second stays well inside Alpaca's request rate limit.
+    const POLL: Duration = Duration::from_secs(1);
     const DEADLINE: Duration = Duration::from_secs(30);
 
     let instruments = [instrument.clone()];
@@ -166,6 +169,11 @@ async fn cancel_open_orders(client: &AlpacaClient, instrument: &InstrumentNameEx
                 started.elapsed()
             );
             return;
+        }
+        // Checked on a fresh listing, so the panic shows what still rests.
+        let waited = started.elapsed();
+        if waited >= DEADLINE {
+            panic!("{instrument} still lists open orders {waited:?} into the cleanup: {listed:?}");
         }
         // A failed read is retried until the deadline, as in `await_no_open_orders`.
         for order in listed.iter().flatten() {
@@ -189,10 +197,6 @@ async fn cancel_open_orders(client: &AlpacaClient, instrument: &InstrumentNameEx
             if cancelled.state.is_ok() {
                 accepted.insert(order.key.cid.clone());
             }
-        }
-        let waited = started.elapsed();
-        if waited >= DEADLINE {
-            panic!("{instrument} still lists open orders {waited:?} into the cleanup: {listed:?}");
         }
         tokio::time::sleep(POLL).await;
     }
@@ -1121,8 +1125,9 @@ async fn assert_a_replaced_order_is_followed(
     // The stream's reports of either order until the old one has ended, within 30 seconds: Alpaca
     // was seen to take over twelve seconds to finish a crypto replace. Until it has, it refuses
     // to cancel either order, so the cancel below would fail.
-    let streamed = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut reports = Vec::new();
+    // Kept outside the timeout, so a window that runs out still shows what came.
+    let mut streamed = Vec::new();
+    let window = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = stream.next().await {
             let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
                 continue;
@@ -1133,15 +1138,16 @@ async fn assert_a_replaced_order_is_followed(
             }
             let ended = report.order.key.cid == old_cid
                 && matches!(report.order.state, OrderState::Inactive(_));
-            reports.push(report);
+            streamed.push(report);
             if ended {
                 break;
             }
         }
-        reports
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    if window.is_err() {
+        println!("the stream did not report the old order ended within 30 seconds");
+    }
     let listed = client
         .account_snapshot(&[], &instruments)
         .await
