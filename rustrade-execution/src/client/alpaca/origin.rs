@@ -622,4 +622,11 @@ mod tests {
         placed.learn_replace(&facts("old", None, Some("new")));
         assert!(!placed.contains("new"));
     }
+
+    #[test]
+    fn a_fill_of_the_replacement_of_an_order_this_client_placed_passes_without_a_read() {
+        let mut tracker = tracker(&["old"]);
+        tracker.learn_replace(&facts("new", Some("old"), None));
+        assert_eq!(tracker.route("new", true), Route::Pass(TradeOrigin::Order));
+    }
 }

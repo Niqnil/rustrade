@@ -9921,7 +9921,6 @@ mod tests {
         )
     }
 
-    /// The events the stream sends for `frames`, in order.
     /// An origin tracker that takes the order of `frame`, a `trade_updates` frame, as one this
     /// client placed, so its fills are sent at once rather than wait for a read of the order.
     fn origins_placing(frame: &str) -> OriginTracker {
@@ -9933,6 +9932,7 @@ mod tests {
         OriginTracker::new(placed)
     }
 
+    /// The events the stream sends for `frames`, in order.
     fn stream_events(frames: &[String]) -> Vec<UnindexedAccountEvent> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let dedup = new_dedup_cache();
@@ -14016,6 +14016,40 @@ mod tests {
             );
         }
 
+        /// A full page whose orders all share the millisecond after the listing's `after` cannot
+        /// advance: the listing stops there, after one request, with what it read, rather than
+        /// read the same page again until the page limit.
+        #[tokio::test]
+        async fn the_orders_listing_stops_at_a_full_page_that_cannot_advance() {
+            use crate::client::ExecutionClient;
+            use crate::trade::TradeOrigin;
+
+            let start = time("2025-04-18T14:00:00Z");
+            let at = start - BROKER_ORDER_LEAD + SignedDuration::from_millis(1);
+            let orders: Vec<_> = (0..ORDER_PAGE_SIZE)
+                .map(|n| listed_order(&format!("ord-{n}"), at, (n == 10).then_some("broker")))
+                .collect();
+            let server = serve_activities(vec![fill_at(
+                "10",
+                "SPY",
+                start + SignedDuration::from_mins(1),
+            )])
+            .await;
+            mount_orders(&server, orders).await;
+
+            let Ok(read) = client_for(&server)
+                .fetch_trades(start, time("2025-04-18T15:00:00Z"), &[])
+                .await
+            else {
+                panic!("the read succeeds");
+            };
+            let [trade] = read.trades.as_slice() else {
+                panic!("one trade: {:?}", read.trades);
+            };
+            assert_eq!(trade.origin, TradeOrigin::Liquidation);
+            assert_eq!(listing_queries(&server).await.len(), 1, "one request");
+        }
+
         /// Fill recovery reports a fill of an order Alpaca placed itself as a liquidation, as the
         /// live stream does, listing the orders from an hour before it reads from, to now.
         #[tokio::test]
@@ -16989,6 +17023,56 @@ mod tests {
             assert!(
                 waited >= ORIGIN_HOLD && waited < ORIGIN_HOLD + Duration::from_millis(1_500),
                 "sent {waited:?} after the fill"
+            );
+        }
+
+        /// A correction carries the fill it corrects to, so a correction of a fill of Alpaca's
+        /// own order waits for the read and its replacement trade is a liquidation, while another
+        /// event of an order this client did not place is sent at once, without a read.
+        #[tokio::test(start_paused = true)]
+        async fn a_correction_waits_for_the_origin_as_a_fill_and_other_events_do_not() {
+            static READS: AtomicUsize = AtomicUsize::new(0);
+            let order = |id: &str, status: &str| {
+                format!(
+                    r#""order":{{"id":"{id}","client_order_id":"cid-{id}","symbol":"SPY261204P00700000","qty":"1","filled_qty":"1","side":"sell","type":"market","time_in_force":"day","status":"{status}"}},"timestamp":"2026-12-04T20:46:00Z""#
+                )
+            };
+            let correction = format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"trade_correct","execution_id":"exec-c","previous_execution_id":"exec-a","price":"11.50","qty":"1",{}}}}}"#,
+                order("broker-1", "filled")
+            );
+            let other = format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"new",{}}}}}"#,
+                order("theirs", "new")
+            );
+            let (ws_url, _sent) = serve_frames(vec![other, correction]).await;
+            let rest_url = crate::client::test_http::serve(|method, path| {
+                READS.fetch_add(1, Ordering::SeqCst);
+                if method == "GET" && path == "/v2/orders/broker-1" {
+                    (200, order_read("broker-1", "broker"))
+                } else {
+                    (404, ORDER_NOT_FOUND.to_string())
+                }
+            })
+            .await;
+            let mut rx = spawn_stream(ws_url, rest_url, PlacedOrders::default());
+
+            let events = take(&mut rx, 2).await;
+            let AccountEventKind::OrderSnapshot(snapshot) = &events[0].kind else {
+                panic!("the other order's snapshot first: {:?}", events[0]);
+            };
+            assert_eq!(snapshot.0.order.key.cid.0.as_str(), "cid-theirs");
+            let AccountEventKind::TradeAmended(amendment) = &events[1].kind else {
+                panic!("the correction: {:?}", events[1]);
+            };
+            let TradeAmendmentKind::Corrected { replacement } = &amendment.kind else {
+                panic!("a full replacement: {:?}", amendment.kind);
+            };
+            assert_eq!(replacement.origin, TradeOrigin::Liquidation);
+            assert_eq!(
+                READS.load(Ordering::SeqCst),
+                1,
+                "one read, of the corrected order only"
             );
         }
     }
