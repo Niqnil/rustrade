@@ -34,10 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order endpoints, not on its `trade_updates` stream, and does not document the field; the
   client reads it where it appears, and any other value reads as an ordinary order. The account
   stream reads the order of a fill this client did not place (one `GET /v2/orders/{id}` per
-  order, before that order's first fill is reported, at most five seconds), while its own orders'
-  fills cost no request. `fetch_trades` and the stream's fill recovery join their fills to one
-  listing of the account's orders over the span. `fetch_trades` now fails when that listing
-  fails, rather than report fills without their origin.
+  order, holding that order's events for at most five seconds), while its own orders' fills cost
+  no request. `fetch_trades` and the stream's fill recovery join the other fills to one listing
+  of the account's orders over those fills' span. `fetch_trades` now fails when that listing
+  fails, rather than report fills without their origin, and returns `resume` where a listing
+  that stops at its page limit left off.
 
 - **A benchmark of shared-socket routing** (`rustrade-data`, `benches/shared_routing`). It times
   the Alpaca, Massive and London Strategic Edge shared connections' read of a frame, which runs

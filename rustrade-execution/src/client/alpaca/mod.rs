@@ -769,10 +769,6 @@ struct AlpacaOrderResponse {
     /// documentation; only logged.
     #[serde(default)]
     broker_reason: Option<String>,
-    /// When Alpaca took the order, which the orders listing's `after` and `until` filter on.
-    /// Nullable in Alpaca's schema; [`fetch_broker_order_ids`] falls back to `created_at`.
-    #[serde(default)]
-    submitted_at: Option<String>,
     /// The legs of a bracket, OCO or OTO order, each an order of its own. Absent for a simple
     /// order.
     #[serde(default)]
@@ -1368,20 +1364,27 @@ impl AlpacaClient {
         self.config.rest_base_url()
     }
 
-    /// Hold each of `orders` as live, for a reconnect to ask about if the stream misses its end,
-    /// and as placed, so the account stream does not read the origin of its fills.
+    /// Hold each of `orders` as live, for a reconnect to ask about if the stream misses its end.
     fn remember_live<'a>(
         &self,
         orders: impl IntoIterator<Item = &'a Order<ExchangeId, InstrumentNameExchange, Open>>,
     ) {
         let mut known = self.known_live.lock();
-        let mut ids = Vec::new();
         for order in orders {
             known.live(&order.key, order.quantity, order.kind, &order.state);
-            ids.extend(order.state.id.assigned().map(|id| id.0.as_str()));
         }
-        drop(known);
-        self.placed.insert(ids);
+    }
+
+    /// Remember the orders of `listed`, a listing of open orders, that Alpaca did not place
+    /// itself, so the account stream does not read the origin of their fills. One it placed
+    /// itself is read at its first fill, as the listing's answer is not kept.
+    fn remember_listed(&self, listed: &[AlpacaOrderResponse]) {
+        self.placed.insert(
+            listed
+                .iter()
+                .filter(|order| origin::origin_of(order.origin.as_deref()) == TradeOrigin::Order)
+                .map(|order| order.id.as_str()),
+        );
     }
 
     /// Fail with [`ApiError::InstrumentInvalid`] on the first of `instruments` Alpaca does not
@@ -1964,13 +1967,13 @@ impl ExecutionClient for AlpacaClient {
         // fails the call without a wasted request.
         let converted_positions = convert_positions(&positions, Timestamp::now())?;
         let open_orders = fetch_raw_open_orders(&http, rl, base, instruments).await?;
+        self.remember_listed(&open_orders);
 
         // Group open orders and positions by instrument symbol.
         let instrument_snapshots =
             build_instrument_snapshots(open_orders, converted_positions, instruments);
         {
             let mut known = self.known_live.lock();
-            let mut ids = Vec::new();
             for order in instrument_snapshots
                 .iter()
                 .flat_map(|snapshot| &snapshot.orders)
@@ -1978,11 +1981,8 @@ impl ExecutionClient for AlpacaClient {
             {
                 if let OrderState::Active(ActiveOrderState::Open(open)) = &order.state {
                     known.live(&order.key, order.quantity, order.kind, open);
-                    ids.extend(open.id.assigned().map(|id| id.0.as_str()));
                 }
             }
-            drop(known);
-            self.placed.insert(ids);
         }
 
         Ok(AccountSnapshot::new(
@@ -2211,23 +2211,32 @@ impl ExecutionClient for AlpacaClient {
     ///
     /// The stream therefore reads, with one `GET /v2/orders/{id}`, the order of a fill this client
     /// did not place, before it reports the fill. The client counts as its own the orders it
-    /// placed (bracket legs included), their replacements, and the orders a read of the open
-    /// orders listed ([`account_snapshot`](ExecutionClient::account_snapshot),
-    /// [`fetch_open_orders`](ExecutionClient::fetch_open_orders)), up to 8,192 most recently used.
-    /// The fills of those are reported at once, with no request. The read is made once per order
-    /// and its answer remembered, so the cost falls on the first fill of each order another client,
-    /// or Alpaca, placed:
+    /// placed (bracket legs included), known by order id and by the client order id it sent,
+    /// which it records before sending; their replacements; and the orders a read of the open
+    /// orders listed as not Alpaca's own ([`account_snapshot`](ExecutionClient::account_snapshot),
+    /// [`fetch_open_orders`](ExecutionClient::fetch_open_orders)), up to 8,192 most recently used
+    /// of each. The fills of those are reported at once, with no request. The read is made once
+    /// per order and its answer remembered, so the cost falls on the first fill of each order
+    /// another client, or Alpaca, placed:
     ///
-    /// - That fill, and every later event of its order, waits for the read, so the order's events
-    ///   keep their order. Other orders' events do not wait.
+    /// - That fill, and every later event of its order, waits for the read, up to five seconds,
+    ///   so the order's events keep their order on this stream. Other orders' events do not wait,
+    ///   and the reconnect's check of the orders that ended while disconnected, which runs beside
+    ///   the stream, can report the order ended before a fill of it that waits.
     /// - A read that fails, finds no order, or has not answered within five seconds lets the fill
-    ///   go as [`TradeOrigin::Order`], with a warning. An answer after that still serves the order's
-    ///   later fills.
-    /// - A disconnect sends the fills waiting at once, as [`TradeOrigin::Order`], with a warning.
+    ///   go as [`TradeOrigin::Order`], with a warning, and the fill is not corrected later: on a
+    ///   fill of an order this client did not place, `Order` can mean the origin was not read. A
+    ///   later answer still serves the order's later fills. After a read that failed, the order's
+    ///   next fill reads it again, and waits again.
+    /// - A disconnect sends the fills waiting at once, as [`TradeOrigin::Order`], with a warning,
+    ///   though a read in flight might have answered: the stream has already recorded those fills
+    ///   as delivered, so the reconnect's fill recovery would not send them again.
     ///
     /// Fill recovery after a reconnect, and [`fetch_trades`](ExecutionClient::fetch_trades), join
     /// their fills to one listing of the account's orders instead: see `fetch_trades`, "Origins".
-    /// A recovery whose listing fails reports its fills as [`TradeOrigin::Order`], with a warning.
+    /// Recovery lists only for fills whose origin the stream does not know already, and a
+    /// recovery whose listing fails, stops short, or takes more than a third of the recovery's
+    /// time reports those fills as [`TradeOrigin::Order`], with a warning.
     ///
     /// # Orders done for the day
     ///
@@ -2461,6 +2470,7 @@ impl ExecutionClient for AlpacaClient {
 
         let open_orders =
             fetch_raw_open_orders(&http, &self.rate_limiter, base, instruments).await?;
+        self.remember_listed(&open_orders);
 
         let requested = RequestedSymbols::new(instruments);
         let result: Vec<_> = open_orders
@@ -2482,20 +2492,21 @@ impl ExecutionClient for AlpacaClient {
     ///
     /// A fill of an order Alpaca placed itself is reported with [`TradeOrigin::Liquidation`], as
     /// the account stream reports it (see [`account_stream`](ExecutionClient::account_stream),
-    /// "Orders Alpaca places itself"); every other fill with [`TradeOrigin::Order`]. A span with
-    /// fills to report lists the account's orders submitted from an hour before `start` to `end`
-    /// (`GET /v2/orders?status=all`), and reads each order's `origin` there. The listing filters on
-    /// submission time, and an order Alpaca places itself fills at once, so an order submitted
-    /// more than an hour before its fill is not listed and counts as ordinary.
+    /// "Orders Alpaca places itself"); every other fill with [`TradeOrigin::Order`]. A fill of an
+    /// order this client placed, or saw listed open, needs no request. When the read has other
+    /// fills, it lists the account's orders submitted from an hour before the first of them to
+    /// the last (`GET /v2/orders?status=all`), and reads each order's `origin` there. The listing
+    /// filters on submission time, and an order Alpaca places itself fills at once, so an order
+    /// submitted more than an hour before its fill is not listed and counts as ordinary.
     ///
     /// # Cost
     ///
     /// One call sends up to 50 requests for activities, reading at most 5,000 FILL activities, and
     /// returns `resume` when it stops there. The limit counts every activity on the account, before
     /// the instrument filter, so a call for one instrument can spend all 50 requests and return no
-    /// trades with `resume: Some`. A span with fills to report then lists the orders: one request
-    /// per 500 orders, up to 50. A listing that stops there logs a warning, and the orders past it
-    /// count as ordinary.
+    /// trades with `resume: Some`. Listing the orders then costs one request per 500 orders, up to
+    /// 50. A listing that stops there returns the fills before the orders it reached, and
+    /// `resume` from there.
     ///
     /// # Times
     ///
@@ -2506,7 +2517,8 @@ impl ExecutionClient for AlpacaClient {
     /// # Errors
     ///
     /// A failed request, for the activities or for the orders listing: the read does not report
-    /// fills whose origin it could not read.
+    /// fills whose origin it could not read. [`UnindexedClientError::Truncated`] when the
+    /// activities read, or the orders listing, stops without advancing past the span's start.
     ///
     /// [`ApiError::InstrumentInvalid`] for a requested instrument Alpaca does not list under that
     /// name, as for [`account_snapshot`](ExecutionClient::account_snapshot), even over an empty
@@ -2560,23 +2572,58 @@ impl ExecutionClient for AlpacaClient {
                     .is_none_or(|time| (start..=end).contains(&time))
             })
             .collect();
-        // Only a span with fills to report needs their orders' origins.
-        let broker = if fills.is_empty() {
-            FnvHashSet::default()
-        } else {
-            fetch_broker_order_ids(
-                &self.http,
-                &self.rate_limiter,
-                self.base_url(),
-                start,
-                Some(end),
-            )
-            .await?
+        // The fills of orders this client placed need no origin; the others' orders are listed
+        // over those fills' span. A fill whose time does not parse joins from the span's bounds.
+        let unjoined: Vec<Option<Timestamp>> = fills
+            .iter()
+            .filter(|a| !self.placed.contains(&a.order_id))
+            .map(|a| parse_timestamp(&a.transaction_time))
+            .collect();
+        let broker = match (
+            unjoined.iter().map(|time| time.unwrap_or(start)).min(),
+            unjoined.iter().map(|time| time.unwrap_or(end)).max(),
+        ) {
+            (Some(first), Some(last)) => {
+                fetch_broker_order_ids(
+                    &self.http,
+                    &self.rate_limiter,
+                    self.base_url(),
+                    first,
+                    Some(last),
+                )
+                .await?
+            }
+            _ => BrokerOrders::default(),
+        };
+        // A listing that stopped short joins the fills before where it stopped, and leaves the
+        // rest to a read from there, as the activities read does at its own limit.
+        let (fills, resume) = match broker.read_before {
+            None => (fills, resume),
+            Some(read_before) => {
+                let resume = resume.map_or(read_before, |resume| resume.min(read_before));
+                let Ok(resume) = span_resume(Some(resume), start, end) else {
+                    error!(
+                        %start,
+                        %read_before,
+                        "Alpaca fetch_trades: the orders listing stopped before the span's first fill"
+                    );
+                    return Err(UnindexedClientError::Truncated {
+                        fills_read: page.activities.len(),
+                    });
+                };
+                let kept = fills
+                    .into_iter()
+                    .filter(|a| {
+                        parse_timestamp(&a.transaction_time).is_none_or(|time| time < read_before)
+                    })
+                    .collect();
+                (kept, resume)
+            }
         };
         let trades = fills
             .into_iter()
             .filter_map(|a| {
-                convert_activity_to_trade(a).map(|trade| with_broker_origin(trade, &broker))
+                convert_activity_to_trade(a).map(|trade| with_broker_origin(trade, &broker.ids))
             })
             .collect();
 
@@ -2988,6 +3035,9 @@ impl AlpacaClient {
         let http = self.http.clone();
         let rl = &self.rate_limiter;
 
+        // Before sending: the entry can fill, and its fill reach the account stream, before the
+        // answer gives its order id.
+        self.placed.insert_cid(request.cid.0.as_str());
         let result: Result<AlpacaOrderResponse, UnindexedClientError> =
             rest_with_retry(rl, || http.post(&self.orders_url).json(&body)).await;
 
@@ -3197,6 +3247,9 @@ impl AlpacaClient {
         let http = self.http.clone();
         let rl = &self.rate_limiter;
 
+        // Before sending: the order can fill, and its fill reach the account stream, before the
+        // answer gives its order id.
+        self.placed.insert_cid(cid.0.as_str());
         let result: Result<AlpacaOrderResponse, UnindexedClientError> =
             rest_with_retry(rl, || http.post(&self.orders_url).json(&body)).await;
 
@@ -3243,9 +3296,9 @@ impl AlpacaClient {
 /// Alpaca's API caps at 500; accounts exceeding this have an incomplete snapshot.
 const MAX_OPEN_ORDERS: usize = 500;
 
-/// How long before the first fill of a span the orders listing of [`fetch_broker_order_ids`]
+/// How long before the first fill to join the orders listing of [`fetch_broker_order_ids`]
 /// starts. The listing filters on when an order was submitted, and an order Alpaca places itself
-/// fills at once, so the lead only covers a fill whose order was submitted just before the span.
+/// fills at once, so the lead only covers a fill whose order was submitted just before it.
 const BROKER_ORDER_LEAD: SignedDuration = SignedDuration::from_hours(1);
 
 /// The most pages of [`ORDER_PAGE_SIZE`] orders [`fetch_broker_order_ids`] reads.
@@ -3254,17 +3307,48 @@ const MAX_ORDER_PAGES: usize = 50;
 /// The most orders one page of Alpaca's orders listing holds.
 const ORDER_PAGE_SIZE: usize = 500;
 
-/// The order ids of the orders Alpaca placed itself (`origin: "broker"`, see
-/// [`origin::origin_of`]) among those submitted from [`BROKER_ORDER_LEAD`] before `start` to `end`,
-/// or to now with no `end`: what [`ExecutionClient::fetch_trades`] and the account stream's fill
-/// recovery join their fills to, so they report as the stream does which fills Alpaca's own orders
-/// made.
+/// An order as [`fetch_broker_order_ids`] reads it from Alpaca's orders listing: only what the
+/// listing is read for, so an order whose other fields are absent or of another shape (a
+/// multi-leg order's, say) does not fail the page.
+#[derive(Debug, Deserialize)]
+struct AlpacaListedOrder {
+    id: String,
+    /// See [`AlpacaOrderResponse::origin`].
+    #[serde(default)]
+    origin: Option<String>,
+    /// See [`AlpacaOrderResponse::broker_reason`].
+    #[serde(default)]
+    broker_reason: Option<String>,
+    /// When Alpaca took the order, which the listing's `after` and `until` filter on. Nullable
+    /// in Alpaca's schema.
+    #[serde(default)]
+    submitted_at: Option<String>,
+    /// The fallback for a null `submitted_at`.
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+/// What one [`fetch_broker_order_ids`] call read.
+#[derive(Debug, Default)]
+struct BrokerOrders {
+    /// The order ids of the orders Alpaca placed itself, among those read.
+    ids: FnvHashSet<String>,
+    /// Set when the listing stopped short of its end: every order submitted before this time was
+    /// read, and some from it on may not have been. A fill before it is joined in full.
+    read_before: Option<Timestamp>,
+}
+
+/// The orders Alpaca placed itself (`origin: "broker"`, see [`origin::origin_of`]) among those
+/// submitted from [`BROKER_ORDER_LEAD`] before `first` to `last`, the first and last fills to
+/// join, or to now with no `last`: what [`ExecutionClient::fetch_trades`] and the account
+/// stream's fill recovery join their fills to, so they report as the stream does which fills
+/// Alpaca's own orders made.
 ///
 /// One `GET /v2/orders?status=all&direction=asc&limit=500` with `after` and `until`, paged by
 /// submission time. A page that is full is followed by one from the millisecond before its last
 /// order's, so orders sharing that millisecond are read again rather than skipped. Reads at most
-/// [`MAX_ORDER_PAGES`] pages; one that stops there, or cannot advance, logs a warning, and the
-/// orders it did not reach count as ordinary.
+/// [`MAX_ORDER_PAGES`] pages; one that stops there, or cannot advance, logs a warning and says
+/// how far it read ([`BrokerOrders::read_before`]).
 ///
 /// # Errors
 ///
@@ -3273,28 +3357,28 @@ async fn fetch_broker_order_ids(
     http: &reqwest::Client,
     rate_limiter: &RateLimitTracker,
     base: &str,
-    start: Timestamp,
-    end: Option<Timestamp>,
-) -> Result<FnvHashSet<String>, UnindexedClientError> {
+    first: Timestamp,
+    last: Option<Timestamp>,
+) -> Result<BrokerOrders, UnindexedClientError> {
     let url = format!("{base}/v2/orders");
-    let mut after = start
+    let mut after = first
         .checked_sub(BROKER_ORDER_LEAD)
         .unwrap_or(Timestamp::UNIX_EPOCH)
         .max(Timestamp::UNIX_EPOCH);
-    // Alpaca's `until` is exclusive and read to the millisecond: the one after `end` keeps it. An
-    // `end` not yet reached sends none, as the activities read does, so a far-future one cannot
+    // Alpaca's `until` is exclusive and read to the millisecond: the one after `last` keeps it. A
+    // `last` not yet reached sends none, as the activities read does, so a far-future one cannot
     // overflow.
-    let until = end.filter(|end| *end < Timestamp::now()).map(|end| {
+    let until = last.filter(|last| *last < Timestamp::now()).map(|last| {
         rfc3339_millis(
-            end.checked_add(SignedDuration::from_millis(1))
-                .unwrap_or(end),
+            last.checked_add(SignedDuration::from_millis(1))
+                .unwrap_or(last),
         )
     });
     let page_size = ORDER_PAGE_SIZE.to_string();
-    let mut broker = FnvHashSet::default();
+    let mut broker = BrokerOrders::default();
     for _ in 0..MAX_ORDER_PAGES {
         let after_param = rfc3339_millis(after);
-        let page: Vec<AlpacaOrderResponse> = rest_with_retry(rate_limiter, || {
+        let page: Vec<AlpacaListedOrder> = rest_with_retry(rate_limiter, || {
             let request = http.get(&url).query(&[
                 ("status", "all"),
                 ("direction", "asc"),
@@ -3309,27 +3393,43 @@ async fn fetch_broker_order_ids(
         .await?;
         for order in &page {
             let origin = origin::origin_of(order.origin.as_deref());
-            if origin == TradeOrigin::Liquidation {
+            // Logged once per listing, though pages overlap by a millisecond.
+            if origin == TradeOrigin::Liquidation && broker.ids.insert(order.id.clone()) {
                 origin::log_broker_order(&order.id, origin, order.broker_reason.as_deref());
-                broker.insert(order.id.clone());
             }
         }
         if page.len() < ORDER_PAGE_SIZE {
             return Ok(broker);
         }
-        let next = page
+        // The millisecond of the last order read: every order before it is read.
+        let Some(last_read) = page
             .last()
             .and_then(|order| {
-                parse_timestamp(order.submitted_at.as_deref().unwrap_or(&order.created_at))
+                order
+                    .submitted_at
+                    .as_deref()
+                    .or(order.created_at.as_deref())
             })
-            .and_then(|last| last.checked_sub(SignedDuration::from_millis(1)).ok());
+            .and_then(parse_timestamp)
+            .map(floor_millis)
+        else {
+            warn!(
+                after = %after,
+                "Alpaca orders listing: a full page's last order has no submission time - orders past it count as ordinary, not as Alpaca's own"
+            );
+            broker.read_before = Some(after);
+            return Ok(broker);
+        };
+        let next = last_read.checked_sub(SignedDuration::from_millis(1)).ok();
         match next {
-            Some(next) if next > after => after = next,
+            // Compared to the millisecond, as `after` is sent.
+            Some(next) if next > floor_millis(after) => after = next,
             _ => {
                 warn!(
                     after = %after,
                     "Alpaca orders listing: a full page did not advance - orders past it count as ordinary, not as Alpaca's own"
                 );
+                broker.read_before = Some(last_read);
                 return Ok(broker);
             }
         }
@@ -3339,6 +3439,9 @@ async fn fetch_broker_order_ids(
         after = %after,
         "Alpaca orders listing: page limit reached - orders past it count as ordinary, not as Alpaca's own"
     );
+    // `after` is the millisecond before the last order read: every order before that one's
+    // millisecond is read.
+    broker.read_before = after.checked_add(SignedDuration::from_millis(1)).ok();
     Ok(broker)
 }
 
@@ -3705,6 +3808,7 @@ async fn connection_manager(
                 &tx,
                 &dedup,
                 &known,
+                &origins,
             )
             .await;
             // Only the instruments this stream recovers fills for, every one when none is named.
@@ -4344,15 +4448,18 @@ fn process_ws_text(
             }
             // A correction carries the fill it corrects to, so it waits for the origin as a fill.
             let fill = is_fill_event(&update) || update.event.as_str() == "trade_correct";
-            let now = tokio::time::Instant::now();
-            match origins.route(&update.order.id, fill) {
+            match origins.route(
+                &update.order.id,
+                update.order.client_order_id.as_deref(),
+                fill,
+            ) {
                 Route::Hold => {
                     let id = update.order.id.clone();
                     let events = convert_trade_update_at(update, time)
                         .into_iter()
                         .flatten()
                         .collect();
-                    origins.hold(id, Update { facts, events }, now);
+                    origins.hold(id, Update { facts, events }, tokio::time::Instant::now());
                 }
                 Route::Pass(origin) => {
                     let converted = convert_trade_update_at(update, time)
@@ -4365,7 +4472,7 @@ fn process_ws_text(
                     match facts {
                         None => converted.for_each(|event| send_ws_event(event, tx, dedup, known)),
                         Some(facts) => replaces
-                            .process(facts, converted.collect(), now)
+                            .process(facts, converted.collect(), tokio::time::Instant::now())
                             .into_iter()
                             .for_each(|event| send_ws_event(event, tx, dedup, known)),
                     }
@@ -4661,6 +4768,7 @@ async fn recover_fills_or_report(
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
     dedup: &SharedDedupCache,
     known: &SharedKnownLiveOrders,
+    origins: &OriginTracker,
 ) {
     let outcome = match tokio::time::timeout(
         timeout,
@@ -4673,6 +4781,10 @@ async fn recover_fills_or_report(
             tx,
             dedup,
             known,
+            origins,
+            // Well inside recovery's own bound, so a slow listing costs the fills their origins,
+            // not the fills.
+            timeout / 3,
         ),
     )
     .await
@@ -4757,6 +4869,8 @@ async fn recover_fills(
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
     dedup: &SharedDedupCache,
     known: &SharedKnownLiveOrders,
+    origins: &OriginTracker,
+    listing_timeout: Duration,
 ) -> Result<(), UnreadFills> {
     // Empty `instruments` means "recover for all subscribed symbols" (same convention as
     // `fetch_trades` / `fetch_open_orders`). Skip the set allocation when not filtering.
@@ -4806,20 +4920,38 @@ async fn recover_fills(
     });
 
     // The orders Alpaca placed itself, so recovered fills report their origin as the live stream
-    // does. Fills are not held back for it: a listing that fails leaves them ordinary, with a
-    // warning, as a stream read that fails does.
-    let broker = if activities.iter().any(|a| requested.admits(&a.symbol)) {
-        fetch_broker_order_ids(http, rate_limiter, base, after, None)
+    // does. A fill of an order the stream already knows the origin of needs none; the others'
+    // orders are listed over those fills' span. Fills are not held back for it: a listing that
+    // fails, or is slow, leaves them ordinary, with a warning, as a stream read that fails does.
+    let unjoined: Vec<Option<Timestamp>> = activities
+        .iter()
+        .filter(|a| requested.admits(&a.symbol) && origins.known_origin(&a.order_id).is_none())
+        .map(|a| parse_timestamp(&a.transaction_time))
+        .collect();
+    let broker = match (
+        unjoined.iter().map(|time| time.unwrap_or(after)).min(),
+        unjoined.iter().flatten().max(),
+    ) {
+        (Some(first), last) => {
+            let listing = tokio::time::timeout(
+                listing_timeout,
+                fetch_broker_order_ids(http, rate_limiter, base, first, last.copied()),
+            )
             .await
-            .unwrap_or_else(|error| {
-                warn!(
-                    %error,
-                    "Alpaca fill recovery: could not list the orders Alpaca placed itself - recovered fills are reported as ordinary orders"
-                );
-                FnvHashSet::default()
-            })
-    } else {
-        FnvHashSet::default()
+            .map_err(|_| format!("no answer within {listing_timeout:?}"))
+            .and_then(|listing| listing.map_err(|error| error.to_string()));
+            match listing {
+                Ok(listing) => listing.ids,
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "Alpaca fill recovery: could not list the orders Alpaca placed itself - recovered fills are reported as ordinary orders"
+                    );
+                    FnvHashSet::default()
+                }
+            }
+        }
+        (None, _) => FnvHashSet::default(),
     };
 
     let mut recovered = 0u32;
@@ -4873,7 +5005,10 @@ async fn recover_fills(
         let cumulative = *cum;
 
         let trade = match convert_activity_to_trade(activity) {
-            Some(t) => with_broker_origin(t, &broker),
+            Some(t) => match origins.known_origin(&activity.order_id) {
+                Some(origin) => t.with_origin(origin),
+                None => with_broker_origin(t, &broker),
+            },
             None => {
                 warn!(id = %activity.id, symbol = %activity.symbol, "Alpaca: skipping activity with unparseable fields");
                 continue; // Counter already advanced; dedup key sequence stays aligned with WS.
@@ -5779,7 +5914,6 @@ fn convert_representable_open_order(o: &AlpacaOrderResponse) -> Option<ListedOrd
     })
 }
 
-/// Convert an Alpaca FILL activity into a rustrade Trade.
 /// `trade` as [`TradeOrigin::Liquidation`] when its order is among `broker`, the orders Alpaca
 /// placed itself.
 fn with_broker_origin(
@@ -5793,6 +5927,7 @@ fn with_broker_origin(
     }
 }
 
+/// Convert an Alpaca FILL activity into a rustrade Trade.
 fn convert_activity_to_trade(
     a: &AlpacaActivity,
 ) -> Option<Trade<AssetNameExchange, InstrumentNameExchange>> {
@@ -8836,7 +8971,6 @@ mod tests {
             replaced_by: None,
             origin: None,
             broker_reason: None,
-            submitted_at: None,
             legs: None,
         };
         assert!(convert_open_order(&order).is_none());
@@ -9310,7 +9444,6 @@ mod tests {
             replaced_by: None,
             origin: None,
             broker_reason: None,
-            submitted_at: None,
             legs: None,
         }
     }
@@ -12240,6 +12373,9 @@ mod tests {
             "2025-01-01T00:00:00Z".parse().expect("valid time")
         }
 
+        /// How long the recovery tests that call `recover_fills` give its orders listing.
+        const LISTING_TIMEOUT: Duration = Duration::from_secs(10);
+
         /// One FILL activity as Alpaca serves it. `cum_qty` is omitted entirely when `None`, which
         /// is how the pre-existing fallback path is reached.
         fn activity_json(
@@ -12566,6 +12702,8 @@ mod tests {
                 &tx,
                 &dedup,
                 known,
+                &OriginTracker::new(PlacedOrders::default()),
+                LISTING_TIMEOUT,
             )
             .await;
             assert_eq!(outcome, Ok(()), "a full read leaves nothing unrecovered");
@@ -12594,6 +12732,14 @@ mod tests {
         async fn recover_fills_from(
             server: &MockServer,
         ) -> (Result<(), UnreadFills>, Vec<UnindexedAccountEvent>) {
+            recover_fills_with(server, &OriginTracker::new(PlacedOrders::default())).await
+        }
+
+        /// [`recover_fills_from`], knowing the origins `origins` knows.
+        async fn recover_fills_with(
+            server: &MockServer,
+            origins: &OriginTracker,
+        ) -> (Result<(), UnreadFills>, Vec<UnindexedAccountEvent>) {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let outcome = recover_fills(
                 &reqwest::Client::new(),
@@ -12604,6 +12750,8 @@ mod tests {
                 &tx,
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
+                origins,
+                LISTING_TIMEOUT,
             )
             .await;
             drop(tx);
@@ -12761,6 +12909,7 @@ mod tests {
                 &tx,
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
+                &OriginTracker::new(PlacedOrders::default()),
             )
             .await;
             drop(tx);
@@ -13919,8 +14068,9 @@ mod tests {
             assert_eq!(param("status"), Some("all"));
             assert_eq!(param("direction"), Some("asc"));
             assert_eq!(param("limit"), Some("500"));
-            assert_eq!(param("after"), Some("2025-04-18T13:00:00.000Z"));
-            assert_eq!(param("until"), Some("2025-04-18T15:00:00.001Z"));
+            // From an hour before the first fill to its last, which is the first here.
+            assert_eq!(param("after"), Some("2025-04-18T13:30:00.000Z"));
+            assert_eq!(param("until"), Some("2025-04-18T14:30:00.001Z"));
         }
 
         /// A span with no fill to report lists no orders.
@@ -14011,30 +14161,56 @@ mod tests {
                 .collect();
             assert_eq!(
                 afters,
-                ["2025-04-18T13:00:00.000Z", "2025-04-18T14:00:00.498Z"],
+                ["2025-04-18T13:00:00.550Z", "2025-04-18T14:00:00.498Z"],
                 "the second page from the millisecond before the 500th order's"
             );
         }
 
         /// A full page whose orders all share the millisecond after the listing's `after` cannot
-        /// advance: the listing stops there, after one request, with what it read, rather than
-        /// read the same page again until the page limit.
+        /// advance: the listing stops there, after one request, rather than read the same page
+        /// again until the page limit. It read no order the span's fill could belong to, so the
+        /// read fails as truncated rather than report the fill without its origin.
         #[tokio::test]
         async fn the_orders_listing_stops_at_a_full_page_that_cannot_advance() {
+            use crate::client::ExecutionClient;
+
+            let start = time("2025-04-18T14:00:00Z");
+            let filled = start + SignedDuration::from_mins(1);
+            let at = filled - BROKER_ORDER_LEAD + SignedDuration::from_millis(1);
+            let orders: Vec<_> = (0..ORDER_PAGE_SIZE)
+                .map(|n| listed_order(&format!("ord-{n}"), at, None))
+                .collect();
+            let server = serve_activities(vec![fill_at("10", "SPY", filled)]).await;
+            mount_orders(&server, orders).await;
+
+            let read = client_for(&server)
+                .fetch_trades(start, time("2025-04-18T15:00:00Z"), &[])
+                .await;
+            assert!(
+                matches!(read, Err(UnindexedClientError::Truncated { fills_read: 1 })),
+                "{read:?}"
+            );
+            assert_eq!(listing_queries(&server).await.len(), 1, "one request");
+        }
+
+        /// A listing that stops short returns the fills before the orders it reached, with their
+        /// origins, and `resume` from there, so a read from it joins the rest.
+        #[tokio::test]
+        async fn fetch_trades_resumes_where_the_orders_listing_stopped() {
             use crate::client::ExecutionClient;
             use crate::trade::TradeOrigin;
 
             let start = time("2025-04-18T14:00:00Z");
-            let at = start - BROKER_ORDER_LEAD + SignedDuration::from_millis(1);
-            let orders: Vec<_> = (0..ORDER_PAGE_SIZE)
-                .map(|n| listed_order(&format!("ord-{n}"), at, (n == 10).then_some("broker")))
+            let first = start + SignedDuration::from_mins(1);
+            let stuck = first + SignedDuration::from_mins(10);
+            let later = first + SignedDuration::from_mins(20);
+            // Alpaca's order for the first fill, then a full page sharing one millisecond.
+            let orders: Vec<_> = std::iter::once(listed_order("ord-a", first, Some("broker")))
+                .chain((0..ORDER_PAGE_SIZE).map(|n| listed_order(&format!("ord-{n}"), stuck, None)))
                 .collect();
-            let server = serve_activities(vec![fill_at(
-                "10",
-                "SPY",
-                start + SignedDuration::from_mins(1),
-            )])
-            .await;
+            let server =
+                serve_activities(vec![fill_at("a", "SPY", first), fill_at("b", "SPY", later)])
+                    .await;
             mount_orders(&server, orders).await;
 
             let Ok(read) = client_for(&server)
@@ -14043,15 +14219,18 @@ mod tests {
             else {
                 panic!("the read succeeds");
             };
-            let [trade] = read.trades.as_slice() else {
-                panic!("one trade: {:?}", read.trades);
-            };
-            assert_eq!(trade.origin, TradeOrigin::Liquidation);
-            assert_eq!(listing_queries(&server).await.len(), 1, "one request");
+            let origins: Vec<_> = read
+                .trades
+                .iter()
+                .map(|trade| (trade.id.0.to_string(), trade.origin))
+                .collect();
+            assert_eq!(origins, [("a".to_owned(), TradeOrigin::Liquidation)]);
+            assert_eq!(read.resume, Some(stuck));
+            assert_eq!(listing_queries(&server).await.len(), 2);
         }
 
         /// Fill recovery reports a fill of an order Alpaca placed itself as a liquidation, as the
-        /// live stream does, listing the orders from an hour before it reads from, to now.
+        /// live stream does, listing the orders from an hour before the first fill to the last.
         #[tokio::test]
         async fn recovery_reports_the_fills_of_alpacas_own_orders_as_liquidations() {
             use crate::trade::TradeOrigin;
@@ -14083,9 +14262,12 @@ mod tests {
             };
             assert_eq!(
                 query.get("after").map(String::as_str),
-                Some("2024-12-31T23:00:00.000Z")
+                Some("2025-04-18T13:30:00.000Z")
             );
-            assert_eq!(query.get("until"), None, "{query:?}");
+            assert_eq!(
+                query.get("until").map(String::as_str),
+                Some("2025-04-18T14:30:00.001Z")
+            );
         }
 
         /// A failed orders listing does not hold recovered fills back: they are delivered as
@@ -14119,8 +14301,9 @@ mod tests {
             assert_eq!(origins, [TradeOrigin::Order]);
         }
 
-        /// An order this client placed, a bracket's legs, and an order a read of the open orders
-        /// listed are remembered as placed, so the stream does not read their origin.
+        /// An order this client placed, a bracket's legs, the client order ids sent with them, and
+        /// an order a read of the open orders listed are remembered as placed, so the stream does
+        /// not read their origin. A listed order Alpaca placed itself is not.
         #[tokio::test]
         async fn the_orders_placed_and_listed_open_are_remembered() {
             use crate::client::ExecutionClient;
@@ -14157,13 +14340,14 @@ mod tests {
                 )))
                 .mount(&server)
                 .await;
+            let mut alpacas = order("listed-broker", "c-broker", serde_json::Value::Null);
+            alpacas["origin"] = "broker".into();
             Mock::given(method("GET"))
                 .and(path("/v2/orders"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(vec![order(
-                    "listed-1",
-                    "c-listed",
-                    serde_json::Value::Null,
-                )]))
+                .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+                    order("listed-1", "c-listed", serde_json::Value::Null),
+                    alpacas,
+                ]))
                 .mount(&server)
                 .await;
             let client = client_for(&server);
@@ -14212,6 +14396,81 @@ mod tests {
                 assert!(client.placed.contains(id), "{id} is remembered");
             }
             assert!(!client.placed.contains("another"));
+            assert!(
+                !client.placed.contains("listed-broker"),
+                "an order Alpaca placed is read at its fill"
+            );
+            for cid in ["c-placed", "c-bracket"] {
+                assert!(
+                    client.placed.contains_order("unseen-id", Some(cid)),
+                    "{cid} is remembered"
+                );
+            }
+        }
+
+        /// Fill recovery lists no orders when it knows the origin of every fill's order already:
+        /// one this client placed, or one the stream read.
+        #[tokio::test]
+        async fn recovery_lists_no_orders_for_fills_whose_origin_it_knows() {
+            use crate::trade::TradeOrigin;
+
+            let at = time("2025-04-18T14:30:00Z");
+            let server =
+                serve_activities(vec![fill_at("a", "SPY", at), fill_at("b", "SPY", at)]).await;
+            let placed = PlacedOrders::default();
+            placed.insert(["ord-a"]);
+            let mut origins = OriginTracker::new(placed);
+            origins.process_read(&SmolStr::new("ord-b"), Ok(Some(TradeOrigin::Liquidation)));
+
+            let (outcome, events) = recover_fills_with(&server, &origins).await;
+            assert!(outcome.is_ok(), "{outcome:?}");
+            let trades: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    AccountEventKind::Trade(trade) => Some((trade.id.0.to_string(), trade.origin)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                trades,
+                [
+                    ("a".to_owned(), TradeOrigin::Order),
+                    ("b".to_owned(), TradeOrigin::Liquidation)
+                ]
+            );
+            assert_eq!(request_paths(&server).await, ["/v2/account/activities"]);
+        }
+
+        /// A listing that does not answer within its own bound costs recovery the origins, not the
+        /// fills: they are delivered, as ordinary orders, well inside recovery's bound.
+        #[tokio::test]
+        async fn a_slow_orders_listing_does_not_cost_recovery_its_fills() {
+            use crate::trade::TradeOrigin;
+
+            let at = time("2025-04-18T14:30:00Z");
+            let server = serve_activities(vec![fill_at("a", "SPY", at)]).await;
+            Mock::given(method("GET"))
+                .and(path("/v2/orders"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([]))
+                        .set_delay(Duration::from_secs(3_600)),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+
+            // A third of it for the listing.
+            let events =
+                recover_fills_or_report_from(&server, &[], Duration::from_millis(300)).await;
+            let kinds: Vec<_> = events
+                .iter()
+                .map(|event| match &event.kind {
+                    AccountEventKind::Trade(trade) => format!("trade {}", trade.origin),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(kinds, [format!("trade {}", TradeOrigin::Order)]);
         }
 
         /// The path of every request `server` received, in order.
@@ -14598,6 +14857,8 @@ mod tests {
                 &tx,
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
+                &OriginTracker::new(PlacedOrders::default()),
+                LISTING_TIMEOUT,
             )
             .await;
             drop(tx);
@@ -14724,11 +14985,15 @@ mod tests {
             assert_eq!(listing.url.path(), "/v2/orders");
             let listing: std::collections::HashMap<_, _> =
                 listing.url.query_pairs().into_owned().collect();
+            // From an hour before the fill to the fill, whatever the span.
             assert_eq!(
                 listing.get("after").map(String::as_str),
-                Some("1970-01-01T00:00:00.000Z")
+                Some("2025-04-18T13:30:00.000Z")
             );
-            assert_eq!(listing.get("until"), None, "{listing:?}");
+            assert_eq!(
+                listing.get("until").map(String::as_str),
+                Some("2025-04-18T14:30:00.001Z")
+            );
             let query: std::collections::HashMap<_, _> =
                 request.url.query_pairs().into_owned().collect();
             assert_eq!(
@@ -14793,6 +15058,8 @@ mod tests {
                 &tx,
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
+                &OriginTracker::new(PlacedOrders::default()),
+                LISTING_TIMEOUT,
             )
             .await;
             assert_eq!(outcome, Ok(()));
@@ -16802,6 +17069,15 @@ mod tests {
     async fn serve_frames(
         frames: Vec<String>,
     ) -> (String, tokio::sync::oneshot::Receiver<tokio::time::Instant>) {
+        serve_frames_then(frames, false).await
+    }
+
+    /// [`serve_frames`], closing the connection after the frames when `close` is set. It accepts
+    /// one connection only, so a reconnect finds no server.
+    async fn serve_frames_then(
+        frames: Vec<String>,
+        close: bool,
+    ) -> (String, tokio::sync::oneshot::Receiver<tokio::time::Instant>) {
         use futures::{SinkExt as _, StreamExt as _};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -16835,6 +17111,10 @@ mod tests {
                 }
             }
             let _ = sent_tx.send(tokio::time::Instant::now());
+            if close {
+                let _ = ws.close(None).await;
+                return;
+            }
             let mut pings = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
@@ -17023,6 +17303,34 @@ mod tests {
             assert!(
                 waited >= ORIGIN_HOLD && waited < ORIGIN_HOLD + Duration::from_millis(1_500),
                 "sent {waited:?} after the fill"
+            );
+        }
+
+        /// A disconnect while a fill waits for its order's read sends the fill at once, as an
+        /// ordinary order, rather than drop it: the stream has already recorded it as delivered,
+        /// so the reconnect's fill recovery would not deliver it again.
+        #[tokio::test(start_paused = true)]
+        async fn a_disconnect_sends_a_held_fill_as_an_order() {
+            use super::origin::ORIGIN_HOLD;
+
+            let (ws_url, sent) = serve_frames_then(vec![sell_out_fill("held")], true).await;
+            // Accepts the connection and never answers.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rest_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            let mut rx = spawn_stream(ws_url, rest_url, PlacedOrders::default());
+
+            let sent = sent.await.expect("the server sent the fill");
+            let events = take(&mut rx, 2).await;
+            assert_eq!(kinds(&events), ["trade order", "snapshot"]);
+            assert!(
+                tokio::time::Instant::now() - sent < ORIGIN_HOLD,
+                "sent at the disconnect, not the hold's end"
             );
         }
 

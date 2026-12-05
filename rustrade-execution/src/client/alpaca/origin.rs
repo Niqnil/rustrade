@@ -15,6 +15,7 @@ use crate::{
     AccountEventKind, UnindexedAccountEvent,
     trade::{TradeAmendmentKind, TradeOrigin},
 };
+use fnv::FnvHashSet;
 use lru::LruCache;
 use smol_str::SmolStr;
 use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -34,7 +35,7 @@ pub(super) fn origin_of(origin: Option<&str>) -> TradeOrigin {
 }
 
 /// Log that `order_id` is an order Alpaca placed itself, naming its `broker_reason`, when
-/// `origin` says so. Once per order read.
+/// `origin` says so. Called once per read of the order, and once per orders listing that lists it.
 pub(super) fn log_broker_order(order_id: &str, origin: TradeOrigin, broker_reason: Option<&str>) {
     if origin == TradeOrigin::Liquidation {
         info!(
@@ -52,10 +53,10 @@ pub(super) fn log_broker_order(order_id: &str, origin: TradeOrigin, broker_reaso
 /// it, a read that failed or stalls would hold the fill longer than the information is worth.
 pub(super) const ORIGIN_HOLD: Duration = super::replace::REPLACED_HOLD;
 
-/// How many order ids [`PlacedOrders`] remembers, before it forgets the least recently used.
+/// How many order ids, and separately how many client order ids, [`PlacedOrders`] remembers,
+/// before it forgets the least recently used.
 ///
 /// An order forgotten costs one REST read, at its next first fill on a stream, and nothing else.
-/// Each entry is an order id.
 const PLACED_ORDERS: NonZeroUsize = match NonZeroUsize::new(8_192) {
     Some(capacity) => capacity,
     None => panic!("a non-zero literal"),
@@ -73,35 +74,62 @@ const ORIGINS_READ: NonZeroUsize = match NonZeroUsize::new(1_024) {
 /// clients' fills cannot grow the held updates without bound.
 const HELD_ORDERS: usize = 64;
 
-/// The order ids this client placed, and those a read of the account's open orders listed:
-/// orders whose fills the account stream does not read the origin of. Shared by every clone of
-/// the client and every account stream, as an order placed through one fills on any of them.
+/// The orders this client placed, and those a read of the account's open orders listed as not
+/// Alpaca's own: orders whose fills the account stream does not read the origin of. Shared by
+/// every clone of the client and every account stream, as an order placed through one fills on
+/// any of them.
 ///
-/// An order listed open is taken as one Alpaca did not place, which holds for the orders it
-/// places to close a position: they fill at once. Bounded at [`PLACED_ORDERS`].
+/// An order is known by its order id, and also by the client order id this client sent with it,
+/// which is recorded before the order is sent: a fill can reach the stream before the placing
+/// request's answer gives the order id. Each kind is bounded at [`PLACED_ORDERS`].
 #[derive(Debug, Clone)]
-pub(super) struct PlacedOrders(Arc<parking_lot::Mutex<LruCache<SmolStr, ()>>>);
+pub(super) struct PlacedOrders(Arc<parking_lot::Mutex<Placed>>);
+
+/// What [`PlacedOrders`] holds.
+#[derive(Debug)]
+struct Placed {
+    /// Order ids.
+    ids: LruCache<SmolStr, ()>,
+    /// Client order ids this client sent with an order.
+    cids: LruCache<SmolStr, ()>,
+}
 
 impl Default for PlacedOrders {
     fn default() -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(LruCache::new(
-            PLACED_ORDERS,
-        ))))
+        Self(Arc::new(parking_lot::Mutex::new(Placed {
+            ids: LruCache::new(PLACED_ORDERS),
+            cids: LruCache::new(PLACED_ORDERS),
+        })))
     }
 }
 
 impl PlacedOrders {
     /// Remember `ids`, each an order id this client placed or saw listed open.
     pub(super) fn insert<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
+        // Built before locking, so the lock is not held across the allocations.
+        let ids: Vec<SmolStr> = ids.into_iter().map(SmolStr::new).collect();
         let mut placed = self.0.lock();
         for id in ids {
-            placed.put(SmolStr::new(id), ());
+            placed.ids.put(id, ());
         }
     }
 
-    /// Whether `id` is remembered, marking it recently used if so.
+    /// Remember `cid`, the client order id of an order this client is about to send.
+    pub(super) fn insert_cid(&self, cid: &str) {
+        let cid = SmolStr::new(cid);
+        self.0.lock().cids.put(cid, ());
+    }
+
+    /// Whether the order id `id` is remembered, marking it recently used if so.
     pub(super) fn contains(&self, id: &str) -> bool {
-        self.0.lock().get(id).is_some()
+        self.0.lock().ids.get(id).is_some()
+    }
+
+    /// Whether the order `id`, sent with the client order id `cid` if it has one, is remembered
+    /// by either, marking it recently used if so.
+    pub(super) fn contains_order(&self, id: &str, cid: Option<&str>) -> bool {
+        let mut placed = self.0.lock();
+        placed.ids.get(id).is_some() || cid.is_some_and(|cid| placed.cids.get(cid).is_some())
     }
 
     /// Learn from `facts` of a replace that the replacement of an order this client placed is
@@ -109,14 +137,14 @@ impl PlacedOrders {
     pub(super) fn learn_replace(&self, facts: &ReplaceFacts) {
         let mut placed = self.0.lock();
         if let Some(replaces) = &facts.replaces
-            && placed.get(replaces.as_str()).is_some()
+            && placed.ids.get(replaces.as_str()).is_some()
         {
-            placed.put(facts.id.clone(), ());
+            placed.ids.put(facts.id.clone(), ());
         }
         if let Some(replaced_by) = &facts.replaced_by
-            && placed.get(facts.id.as_str()).is_some()
+            && placed.ids.get(facts.id.as_str()).is_some()
         {
-            placed.put(replaced_by.clone(), ());
+            placed.ids.put(replaced_by.clone(), ());
         }
     }
 }
@@ -158,16 +186,21 @@ struct Held {
 /// - **Which fills wait.** A fill, or a correction of one, of an order that is neither in
 ///   [`PlacedOrders`] nor already read, waits for its order to be read: its owner takes the order
 ///   ids to read ([`take_reads`](Self::take_reads)) and hands each answer back
-///   ([`process_read`](Self::process_read)). A fill of an order this client placed is reported at
-///   once, as is every other event of an order not waiting.
+///   ([`process_read`](Self::process_read)). An order is read once at a time: a fill held while
+///   an earlier read of its order is still in flight waits for that read. A fill of an order this
+///   client placed is reported at once, as is every other event of an order not waiting.
 /// - **Order kept.** While an order waits, each of its later events waits behind it, so its events
 ///   are reported in the order they arrived. Other orders' events are not held back.
 ///   The hold orders the stream's own events only: the reconnect's check of the orders that ended
 ///   while disconnected runs beside the stream, so it can report an order ended before a fill of
-///   it held here.
+///   it held here. Nor does it order a replace across the hold: the replacement of an order held
+///   here passes, so the replace tracker can see it before the held order's `pending_replace`,
+///   and reports it then without the link to the order it replaced.
 /// - **A read that fails,** finds no order, or does not answer within [`ORIGIN_HOLD`], lets the
 ///   order's events go with their trades as [`TradeOrigin::Order`], with a warning: the fills are
-///   reported, without the origin. An answer after the hold still serves the order's later fills.
+///   reported, without the origin, and are not corrected later. An answer after the hold still
+///   serves the order's later fills. A not-found answer is remembered as `Order`; after a read
+///   that failed, the order's next fill reads it again.
 /// - **A disconnect** lets every held event go the same way ([`flush`](Self::flush)). They cannot
 ///   be dropped as the replace hold drops the ends it holds: the stream has already recorded these
 ///   fills as delivered, so the reconnect's fill recovery would not deliver them again.
@@ -182,6 +215,10 @@ pub(super) struct OriginTracker {
     held: VecDeque<Held>,
     /// Order ids to read, not yet taken.
     reads: Vec<SmolStr>,
+    /// Order ids asked for and not yet answered, taken or not.
+    in_flight: FnvHashSet<SmolStr>,
+    /// Whether [`HELD_ORDERS`] was reached and warned of, since a hold last started.
+    saturated: bool,
 }
 
 impl OriginTracker {
@@ -192,7 +229,18 @@ impl OriginTracker {
             read: LruCache::new(ORIGINS_READ),
             held: VecDeque::new(),
             reads: Vec::new(),
+            in_flight: FnvHashSet::default(),
+            saturated: false,
         }
+    }
+
+    /// The origin of the order `id` if it needs no read: [`TradeOrigin::Order`] for an order in
+    /// [`PlacedOrders`], or the origin a read found. For the reconnect's fill recovery.
+    pub(super) fn known_origin(&self, id: &str) -> Option<TradeOrigin> {
+        self.read
+            .peek(id)
+            .copied()
+            .or_else(|| self.placed.contains(id).then_some(TradeOrigin::Order))
     }
 
     /// Learn from `facts` of a replace whether the replacement is an order this client placed
@@ -201,24 +249,32 @@ impl OriginTracker {
         self.placed.learn_replace(facts);
     }
 
-    /// What to do with an event of the order `id`: `fill` when it is a fill, or a correction of
-    /// one. Decides without allocating, so an event that passes costs a lookup or two.
-    pub(super) fn route(&mut self, id: &str, fill: bool) -> Route {
+    /// What to do with an event of the order `id`, sent with the client order id `cid` if it has
+    /// one: `fill` when it is a fill, or a correction of one. Decides without allocating, so an
+    /// event that passes costs a lookup or two.
+    pub(super) fn route(&mut self, id: &str, cid: Option<&str>, fill: bool) -> Route {
         if !self.held.is_empty() && self.held.iter().any(|held| held.id == id) {
             return Route::Hold;
+        }
+        // Only a trade carries an origin.
+        if !fill {
+            return Route::Pass(TradeOrigin::Order);
         }
         if let Some(origin) = self.read.get(id) {
             return Route::Pass(*origin);
         }
-        if !fill || self.placed.contains(id) {
+        if self.placed.contains_order(id, cid) {
             return Route::Pass(TradeOrigin::Order);
         }
         if self.held.len() >= HELD_ORDERS {
-            warn!(
-                order_id = id,
-                held = self.held.len(),
-                "Alpaca WS: too many orders already wait for their origin - a fill of an order this client did not place is reported as an ordinary order"
-            );
+            if !self.saturated {
+                self.saturated = true;
+                warn!(
+                    order_id = id,
+                    held = self.held.len(),
+                    "Alpaca WS: too many orders already wait for their origin - fills of orders this client did not place are reported as ordinary orders until one is released"
+                );
+            }
             return Route::Pass(TradeOrigin::Order);
         }
         Route::Hold
@@ -231,7 +287,10 @@ impl OriginTracker {
             held.updates.push(update);
             return;
         }
-        self.reads.push(id.clone());
+        self.saturated = false;
+        if self.in_flight.insert(id.clone()) {
+            self.reads.push(id.clone());
+        }
         self.held.push_back(Held {
             id,
             updates: vec![update],
@@ -252,6 +311,7 @@ impl OriginTracker {
         id: &SmolStr,
         read: Result<Option<TradeOrigin>, String>,
     ) -> Vec<Update> {
+        self.in_flight.remove(id);
         let origin = match read {
             Ok(Some(origin)) => {
                 self.read.put(id.clone(), origin);
@@ -262,6 +322,7 @@ impl OriginTracker {
                     order_id = %id,
                     "Alpaca WS: Alpaca does not know the order of a fill - its fills are reported as an ordinary order"
                 );
+                self.read.put(id.clone(), TradeOrigin::Order);
                 TradeOrigin::Order
             }
             Err(error) => {
@@ -318,6 +379,8 @@ impl OriginTracker {
             );
         }
         self.reads.clear();
+        self.in_flight.clear();
+        self.saturated = false;
         self.held.drain(..).flat_map(|held| held.updates).collect()
     }
 }
@@ -408,7 +471,7 @@ mod tests {
 
     /// Holds `update` of `id`, as the stream does for [`Route::Hold`].
     fn hold(tracker: &mut OriginTracker, id: &str, update: Update, now: Instant) {
-        assert_eq!(tracker.route(id, true), Route::Hold);
+        assert_eq!(tracker.route(id, None, true), Route::Hold);
         tracker.hold(SmolStr::new(id), update, now);
     }
 
@@ -434,12 +497,15 @@ mod tests {
     #[test]
     fn a_fill_of_an_order_this_client_placed_passes_and_any_other_fill_waits() {
         let mut tracker = tracker(&["ours"]);
-        assert_eq!(tracker.route("ours", true), Route::Pass(TradeOrigin::Order));
         assert_eq!(
-            tracker.route("theirs", false),
+            tracker.route("ours", None, true),
             Route::Pass(TradeOrigin::Order)
         );
-        assert_eq!(tracker.route("theirs", true), Route::Hold);
+        assert_eq!(
+            tracker.route("theirs", None, false),
+            Route::Pass(TradeOrigin::Order)
+        );
+        assert_eq!(tracker.route("theirs", None, true), Route::Hold);
         assert!(tracker.take_reads().is_empty(), "routing asks for no read");
     }
 
@@ -449,11 +515,11 @@ mod tests {
         let now = Instant::now();
         hold(&mut tracker, "broker-1", update("broker-1", "t1"), now);
         // Every later event of the order waits behind it, a fill or not.
-        assert_eq!(tracker.route("broker-1", false), Route::Hold);
+        assert_eq!(tracker.route("broker-1", None, false), Route::Hold);
         tracker.hold(SmolStr::new("broker-1"), update("broker-1", "t2"), now);
         // Another order's events do not.
         assert_eq!(
-            tracker.route("other", false),
+            tracker.route("other", None, false),
             Route::Pass(TradeOrigin::Order)
         );
         assert_eq!(
@@ -476,15 +542,19 @@ mod tests {
         );
         assert_eq!(tracker.next_deadline(), None);
         assert_eq!(
-            tracker.route("broker-1", true),
+            tracker.route("broker-1", None, true),
             Route::Pass(TradeOrigin::Liquidation),
             "the origin read serves the order's later fills"
         );
     }
 
     #[test]
-    fn a_read_that_fails_or_finds_nothing_releases_the_fills_as_ordinary_and_is_not_kept() {
-        for read in [Ok(None), Err("timed out".to_owned())] {
+    fn a_read_that_fails_or_finds_nothing_releases_the_fills_as_ordinary() {
+        // A not-found answer is kept; after a failure the next fill reads the order again.
+        for (read, next) in [
+            (Ok(None), Route::Pass(TradeOrigin::Order)),
+            (Err("timed out".to_owned()), Route::Hold),
+        ] {
             let mut tracker = tracker(&[]);
             hold(&mut tracker, "o", update("o", "t1"), Instant::now());
             let released = tracker.process_read(&SmolStr::new("o"), read.clone());
@@ -493,12 +563,86 @@ mod tests {
                 [("t1".to_owned(), TradeOrigin::Order)],
                 "{read:?}"
             );
-            assert_eq!(
-                tracker.route("o", true),
-                Route::Hold,
-                "read again: {read:?}"
-            );
+            assert_eq!(tracker.route("o", None, true), next, "{read:?}");
         }
+    }
+
+    #[test]
+    fn a_fill_held_while_its_orders_read_is_in_flight_waits_for_that_read() {
+        let mut tracker = tracker(&[]);
+        let now = Instant::now();
+        hold(&mut tracker, "o", update("o", "t1"), now);
+        assert_eq!(tracker.take_reads(), [SmolStr::new("o")]);
+        let expired = tracker.expire(now + ORIGIN_HOLD);
+        assert_eq!(trades(&expired), [("t1".to_owned(), TradeOrigin::Order)]);
+        // The first read is still in flight: the next fill waits for it, with no second read.
+        hold(&mut tracker, "o", update("o", "t2"), now + ORIGIN_HOLD);
+        assert!(tracker.take_reads().is_empty(), "no second read in flight");
+        let released = tracker.process_read(&SmolStr::new("o"), Ok(Some(TradeOrigin::Liquidation)));
+        assert_eq!(
+            trades(&released),
+            [("t2".to_owned(), TradeOrigin::Liquidation)]
+        );
+        // Answered, so a later read of the order can be asked for again.
+        let mut tracker = self::tracker(&[]);
+        hold(&mut tracker, "o", update("o", "t1"), now);
+        tracker.take_reads();
+        tracker.process_read(&SmolStr::new("o"), Err("failed".to_owned()));
+        hold(&mut tracker, "o", update("o", "t2"), now);
+        assert_eq!(tracker.take_reads(), [SmolStr::new("o")]);
+    }
+
+    #[test]
+    fn a_disconnect_forgets_the_reads_in_flight() {
+        let mut tracker = tracker(&[]);
+        let now = Instant::now();
+        hold(&mut tracker, "o", update("o", "t1"), now);
+        tracker.take_reads();
+        tracker.flush();
+        hold(&mut tracker, "o", update("o", "t2"), now);
+        assert_eq!(
+            tracker.take_reads(),
+            [SmolStr::new("o")],
+            "read again after the disconnect dropped the first read"
+        );
+    }
+
+    #[test]
+    fn a_fill_of_an_order_sent_with_a_client_order_id_this_client_recorded_passes() {
+        let placed = PlacedOrders::default();
+        placed.insert_cid("my-cid");
+        let mut tracker = OriginTracker::new(placed);
+        assert_eq!(
+            tracker.route("new-id", Some("my-cid"), true),
+            Route::Pass(TradeOrigin::Order)
+        );
+        assert_eq!(
+            tracker.route("new-id", Some("their-cid"), true),
+            Route::Hold
+        );
+        assert_eq!(tracker.route("new-id", None, true), Route::Hold);
+    }
+
+    #[test]
+    fn the_known_origin_is_a_read_origin_or_an_order_this_client_placed() {
+        let mut tracker = tracker(&["ours"]);
+        hold(
+            &mut tracker,
+            "broker-1",
+            update("broker-1", "t1"),
+            Instant::now(),
+        );
+        assert_eq!(tracker.known_origin("broker-1"), None, "not read yet");
+        tracker.process_read(
+            &SmolStr::new("broker-1"),
+            Ok(Some(TradeOrigin::Liquidation)),
+        );
+        assert_eq!(
+            tracker.known_origin("broker-1"),
+            Some(TradeOrigin::Liquidation)
+        );
+        assert_eq!(tracker.known_origin("ours"), Some(TradeOrigin::Order));
+        assert_eq!(tracker.known_origin("theirs"), None);
     }
 
     #[test]
@@ -518,7 +662,7 @@ mod tests {
         let late = tracker.process_read(&SmolStr::new("o"), Ok(Some(TradeOrigin::Liquidation)));
         assert!(late.is_empty(), "nothing is held any more: {late:?}");
         assert_eq!(
-            tracker.route("o", true),
+            tracker.route("o", None, true),
             Route::Pass(TradeOrigin::Liquidation)
         );
     }
@@ -569,11 +713,11 @@ mod tests {
             hold(&mut tracker, &id, update(&id, "t"), now);
         }
         assert_eq!(
-            tracker.route("one-more", true),
+            tracker.route("one-more", None, true),
             Route::Pass(TradeOrigin::Order)
         );
         assert_eq!(
-            tracker.route("o0", false),
+            tracker.route("o0", None, false),
             Route::Hold,
             "a held order still holds"
         );
@@ -627,6 +771,9 @@ mod tests {
     fn a_fill_of_the_replacement_of_an_order_this_client_placed_passes_without_a_read() {
         let mut tracker = tracker(&["old"]);
         tracker.learn_replace(&facts("new", Some("old"), None));
-        assert_eq!(tracker.route("new", true), Route::Pass(TradeOrigin::Order));
+        assert_eq!(
+            tracker.route("new", None, true),
+            Route::Pass(TradeOrigin::Order)
+        );
     }
 }
