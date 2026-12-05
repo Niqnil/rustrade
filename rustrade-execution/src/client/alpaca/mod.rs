@@ -4863,7 +4863,8 @@ fn fill_recovery_gave_up(
 ///
 /// `deadline` is the bound the caller puts on the whole recovery. It does not stop the read
 /// itself; it sizes the orders listing's own bound, a third of the time left when the listing
-/// starts, so the listing never takes the fills past it.
+/// starts, so the listing never takes the fills past it. That holds because nothing after the
+/// listing awaits: the fills are sent without waiting.
 async fn recover_fills(
     http: &reqwest::Client,
     rate_limiter: &RateLimitTracker,
@@ -14670,15 +14671,16 @@ mod tests {
             let (outcome, _) = recover_fills_from(&server).await;
 
             assert_eq!(outcome, Ok(()));
-            let Some(requests) = server.received_requests().await else {
-                panic!("requests are recorded");
+            let queries = listing_queries(&server).await;
+            let [query] = queries.as_slice() else {
+                panic!("one listing: {queries:?}");
             };
-            let listings: Vec<_> = requests
-                .iter()
-                .filter(|request| request.url.path() == "/v2/orders")
-                .map(|request| request.url.query_pairs().any(|(key, _)| key == "until"))
-                .collect();
-            assert_eq!(listings, [false], "one listing, with no `until`");
+            assert_eq!(query.get("until"), None);
+            // And it starts an hour before the read's own start, where that fill may lie.
+            assert_eq!(
+                query.get("after").map(String::as_str),
+                Some("2024-12-31T23:00:00.000Z")
+            );
         }
 
         /// The orders listing reads only an order's id, origin and times, so an order missing the
