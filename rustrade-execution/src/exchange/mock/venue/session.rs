@@ -478,9 +478,42 @@ mod tests {
         assert!(gates_bar(&calendar, "2026-12-06T05:00:00Z", day));
         // A period reaching past the start of time covers every session before it.
         assert!(!gates_bar(&calendar, "2026-12-06T05:00:00Z", Duration::MAX));
-        // A bar of no length is judged at its instant, the close included.
+        // A bar of no length is judged at its instant, the open and the close included.
+        assert!(!gates_bar(&calendar, OPEN, Duration::ZERO));
         assert!(!gates_bar(&calendar, CLOSE, Duration::ZERO));
         assert!(gates_bar(&calendar, "2026-12-02T21:01:00Z", Duration::ZERO));
+    }
+
+    /// Back-to-back sessions, each a whole UTC day, so every close is the next session's open.
+    #[derive(Debug)]
+    struct Contiguous(jiff::tz::TimeZone);
+
+    impl SessionCalendar for Contiguous {
+        fn zone(&self) -> &jiff::tz::TimeZone {
+            &self.0
+        }
+
+        fn session_on(&self, date: jiff::civil::Date) -> Result<Option<Session>, CalendarError> {
+            let midnight = |date: jiff::civil::Date| {
+                self.0
+                    .to_timestamp(date.to_datetime(jiff::civil::Time::midnight()))
+                    .unwrap()
+            };
+            Ok(Some(
+                Session::new(date, midnight(date), midnight(date.tomorrow().unwrap())).unwrap(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_bar_ending_where_one_session_closes_and_the_next_opens_is_in_the_first() {
+        let calendar = Contiguous(jiff::tz::TimeZone::UTC);
+        let midnight = at("2026-12-03T00:00:00Z");
+        let window = SessionWindow::at(&calendar, midnight).unwrap();
+        assert!(matches!(window, SessionWindow::Open { open, .. } if open == midnight));
+        let bar = MarketBar::new(Decimal::ONE, Decimal::ONE, Decimal::ONE, Decimal::ONE)
+            .with_period(Duration::from_secs(60));
+        assert_eq!(gates(&calendar, window, midnight, Some(&bar)), Ok(false));
     }
 
     #[test]
