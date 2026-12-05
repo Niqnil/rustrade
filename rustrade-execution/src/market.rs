@@ -1,6 +1,7 @@
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// Market state for a single instrument at a single instant.
 ///
@@ -91,11 +92,22 @@ impl MarketSnapshot {
 /// it covers, which is what a venue holding a market order for the next bar prices it from — see
 /// [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar).
 ///
-/// No volume and no period: a venue does not need either to price a fill, and a bar's instant is
-/// the observation's own, given beside it. The four prices are taken as given: nothing checks that
-/// `low` and `high` bound the other two.
+/// No volume: a venue does not need it to price a fill. A bar's instant is the observation's own,
+/// given beside it, and is when the bar **ended**: a completed bar is known only once its period is
+/// over, so an observation stamped earlier would show prices from its own future. The four prices
+/// are taken as given: nothing checks that `low` and `high` bound the other two.
 ///
-/// No `Default`: a bar of four zero prices is not a bar any market printed.
+/// # The period
+/// How long the bar lasted, if the feed says: see [`with_period`](Self::with_period). A venue
+/// whose instrument trades in sessions reads it to tell whether the bar is in a session (see
+/// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy)): a bar ending at the
+/// observation's instant is in one if any of its period is, so a daily bar is in its day's session
+/// whether its feed stamps it at the close or at midnight after it. A bar with no period is taken
+/// as in the session whatever its instant, since its instant alone cannot say.
+///
+/// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
+/// so build one with [`new`](Self::new).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct MarketBar {
     /// The first price of the bar's period.
@@ -106,16 +118,31 @@ pub struct MarketBar {
     pub low: Decimal,
     /// The last price of the bar's period.
     pub close: Decimal,
+    /// How long the bar lasted, ending at the observation's instant, or `None` if the feed does
+    /// not say. See the type's `# The period`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<Duration>,
 }
 
 impl MarketBar {
-    /// Construct a `MarketBar` from its four prices.
+    /// Construct a `MarketBar` from its four prices, with no period.
     pub fn new(open: Decimal, high: Decimal, low: Decimal, close: Decimal) -> Self {
         Self {
             open,
             high,
             low,
             close,
+            period: None,
+        }
+    }
+
+    /// This bar, lasting `period` up to the observation's instant: a minute bar lasts one minute,
+    /// a daily bar one day. See the type's `# The period`.
+    #[must_use]
+    pub fn with_period(self, period: Duration) -> Self {
+        Self {
+            period: Some(period),
+            ..self
         }
     }
 }
@@ -237,6 +264,15 @@ pub enum VenueTradingState {
     Paused,
     /// Quoting but not trading: orders may be entered, and nothing executes.
     QuoteOnly,
+    /// Outside the instrument's trading session: the market has closed for the day, or has not yet
+    /// opened.
+    ///
+    /// A venue reads it from its own session rule rather than from the feed, and names it in the
+    /// [`ApiError::NotTrading`](crate::error::ApiError::NotTrading) it refuses an order with while
+    /// the session is closed: see
+    /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy). A feed that reports it
+    /// is handled like a halt, under [`HaltPolicy`](crate::fill::HaltPolicy).
+    Closed,
 }
 
 /// How much is on offer at each side's best price, where the feed says.

@@ -260,6 +260,12 @@ impl AccountState {
         self.orders_open.resolve_deadlines(deadline_for)
     }
 
+    /// Marks the order resting under `cid`, if one does, as queued for the open at `until`. See
+    /// [`OpenOrders::queue_until`].
+    pub fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
+        self.orders_open.queue_until(cid, until);
+    }
+
     /// Holds `resting` until its venue releases it, with its reservation held against it, unless
     /// an order is already resting under its [`ClientOrderId`]. Forgets how an earlier order under
     /// the id ended, as [`book`](Self::book) does.

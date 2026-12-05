@@ -190,7 +190,7 @@ impl SimulatedVenue {
             self.expiry_rules_unplaced.is_empty(),
             "SimulatedVenue has expiry-day rules anchored to the session calendar or held to the \
              expiry day, but these options have no session calendar to place them, by rule: {}. \
-             Configure MockExecutionConfig::session_close, a session_close_overrides entry, or \
+             Configure a calendar in MockExecutionConfig::sessions, a session_overrides entry, or \
              SimulatedVenue::with_session_calendar",
             self.expiry_rules_unplaced
                 .iter()
@@ -225,7 +225,7 @@ impl SimulatedVenue {
                 .any(|(unplaced, name)| *unplaced == rule && name == instrument),
             "SimulatedVenue's {rule} is {why}, but the option {instrument} has no session \
              calendar to place it. Configure \
-             MockExecutionConfig::session_close, a session_close_overrides entry, or \
+             a calendar in MockExecutionConfig::sessions, a session_overrides entry, or \
              SimulatedVenue::with_session_calendar"
         );
     }

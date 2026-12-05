@@ -7390,14 +7390,14 @@ impl AlpacaClient {
     /// These options close at 13:15 ET instead of 13:00 ET on an early-close day. Alpaca times its
     /// expiry-day cutoff for opening orders and its liquidation of at-risk positions from the
     /// options' close, so a simulated venue standing in for Alpaca gives these underlyings'
-    /// options a close of their own, by kind and underlying in its `session_close_overrides`:
+    /// options a close of their own, by kind and underlying in its `session_overrides`:
     ///
     /// ```no_run
     /// use jiff::civil::time;
     /// use rustrade_execution::client::{
     ///     ExecutionClient as _,
     ///     alpaca::{AlpacaClient, AlpacaConfig},
-    ///     mock::{SessionCalendarConfig, SessionCloseOverrides},
+    ///     mock::{SessionCalendarConfig, SessionConfig, SessionOverrides},
     /// };
     /// use rustrade_instrument::{
     ///     Underlying,
@@ -7410,11 +7410,11 @@ impl AlpacaClient {
     /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
     /// let client = AlpacaClient::new(AlpacaConfig::from_env()?);
     /// // Give it the market's holidays and early closes with `DailySession::with_dates`.
-    /// let late_close = SessionCalendarConfig::Daily(DailySession::new(
+    /// let late_close = SessionConfig::new(SessionCalendarConfig::Daily(DailySession::new(
     ///     time(9, 30, 0, 0),
     ///     time(16, 15, 0, 0),
     ///     zone::new_york().clone(),
-    /// )?);
+    /// )?));
     /// // The underlyings your option instruments use, spelled as they spell them.
     /// let traded = [AssetNameExchange::new("SPY"), AssetNameExchange::new("AAPL")];
     ///
@@ -7423,7 +7423,7 @@ impl AlpacaClient {
     ///     .await?
     ///     .into_iter()
     ///     .filter(|symbol| traded.contains(symbol))
-    ///     .fold(SessionCloseOverrides::new(), |overrides, symbol| {
+    ///     .fold(SessionOverrides::new(), |overrides, symbol| {
     ///         overrides.with_underlying(
     ///             InstrumentKindDiscriminant::Option,
     ///             // The quote name your option instruments' underlyings use.
