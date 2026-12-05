@@ -262,7 +262,7 @@ impl AccountState {
 
     /// Marks the order resting under `cid`, if one does, as queued for the open at `until`. See
     /// [`OpenOrders::queue_until`].
-    pub fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
+    pub(crate) fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
         self.orders_open.queue_until(cid, until);
     }
 

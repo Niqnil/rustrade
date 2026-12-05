@@ -119,7 +119,10 @@ pub struct RestingOrder {
     /// refuses to amend it, as a live broker refuses to replace an order it has queued. See
     /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy).
     ///
-    /// `None` for every other order. An amend keeps it, though none can be made before it passes.
+    /// The refusal ends at the open itself, not at the order's first match: from the open, the
+    /// order can be amended as any other, against no market until one is observed in the session.
+    /// `None` for every other order. An amend keeps it, though none can be made before it passes,
+    /// and nothing clears it once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_until: Option<Timestamp>,
 }
@@ -580,7 +583,7 @@ impl OpenOrders {
 
     /// Marks the order resting under `cid`, if one does, as queued for the open at `until`: see
     /// [`RestingOrder::queued_until`]. Moves nothing on the book.
-    pub fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
+    pub(crate) fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
         if let Some(resting) = self.by_id.get_mut(cid) {
             resting.queued_until = Some(until);
         }

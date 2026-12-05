@@ -13,12 +13,12 @@ use rustrade_instrument::{
     calendar::{CalendarError, SessionCalendar},
     instrument::name::InstrumentNameExchange,
 };
-use std::{fmt, sync::Arc};
+use std::{cmp::Ordering, sync::Arc, time::Duration};
 use tracing::warn;
 
 /// The trading session one instrument keeps, resolved from its [`SessionConfig`] when the venue is
 /// built.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(super) enum SessionRule {
     /// Sessions under `calendar`, with orders handled as `when_closed` says between them.
     Calendar {
@@ -29,34 +29,15 @@ pub(super) enum SessionRule {
     Continuous,
 }
 
-impl fmt::Debug for SessionRule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Calendar {
-                calendar,
-                when_closed,
-            } => f
-                .debug_struct("Calendar")
-                .field("calendar", calendar)
-                .field("when_closed", when_closed)
-                .finish(),
-            Self::Continuous => f.write_str("Continuous"),
-        }
-    }
-}
-
 impl SessionRule {
     /// The rule `config` names.
     pub(super) fn of(config: &SessionConfig) -> Self {
-        match config.calendar.calendar() {
-            Some(calendar) => Self::Calendar {
-                calendar,
+        match &config.calendar {
+            SessionCalendarConfig::Daily(daily) => Self::Calendar {
+                calendar: Arc::new(daily.clone()),
                 when_closed: config.when_closed,
             },
-            None => {
-                debug_assert!(matches!(config.calendar, SessionCalendarConfig::Continuous));
-                Self::Continuous
-            }
+            SessionCalendarConfig::Continuous => Self::Continuous,
         }
     }
 
@@ -193,7 +174,8 @@ impl SessionCache {
         at: Timestamp,
         error: &CalendarError,
     ) {
-        if self.warned.insert(instrument.clone()) {
+        if !self.warned.contains(instrument) {
+            self.warned.insert(instrument.clone());
             warn!(
                 %instrument,
                 %at,
@@ -205,27 +187,72 @@ impl SessionCache {
     }
 }
 
-/// Whether a bar ending at `at` that lasted `period` overlaps a session of `calendar`, given that
-/// `at` itself is outside every session.
+/// Whether an observation stamped `at`, carrying `bar` if any, is outside every session of
+/// `calendar`, given the `window` that `at` falls in: see [`ClosedSessionPolicy`]'s `# While
+/// closed`.
+///
+/// An instant, and a bar of no length, are judged where they fall, the close included. A bar of
+/// known length covers `(at - period, at]`, and is in a session if any length of it is: a session
+/// opened before `at` and closed after the bar began. So the first bar after the close and the last
+/// bar before the open, which only touch the session at one instant, are outside it. A bar of
+/// unknown length is never outside, since its instant alone cannot say.
 ///
 /// # Errors
 /// The calendar's [`CalendarError`] if it cannot say.
-fn bar_overlaps_session(
+fn gates(
     calendar: &dyn SessionCalendar,
+    window: SessionWindow,
     at: Timestamp,
-    period: std::time::Duration,
+    bar: Option<&MarketBar>,
 ) -> Result<bool, CalendarError> {
-    // A period longer than the clock reaches back covers every session before `at`.
-    let start = SignedDuration::try_from(period)
-        .ok()
-        .and_then(|period| at.checked_sub(period).ok())
-        .unwrap_or(Timestamp::MIN);
-    // `at` is outside every session, so a session overlapping `[start, at]` is one that closed in
-    // it: the first close at or after `start` is at or before `at`.
-    let Ok(before) = start.checked_sub(SignedDuration::from_nanos(1)) else {
-        return Ok(true);
+    let closed = matches!(window, SessionWindow::Closed { .. });
+    let period = match bar {
+        None => return Ok(closed),
+        Some(MarketBar { period: None, .. }) => return Ok(false),
+        Some(MarketBar {
+            period: Some(period),
+            ..
+        }) if period.is_zero() => return Ok(closed),
+        Some(MarketBar {
+            period: Some(period),
+            ..
+        }) => *period,
     };
-    Ok(calendar.next_close_after(before)? <= at)
+    // A period longer than the clock reaches back covers every session before `at`.
+    let Some(start) = bar_start(at, period) else {
+        return Ok(false);
+    };
+    match window {
+        SessionWindow::Open { open, .. } if open < at => Ok(false),
+        // Closed from `from`, at or before the bar began: no session closed during the bar.
+        SessionWindow::Closed { from, .. } if from <= start => Ok(true),
+        // Closed at `at`, or open from `at` itself: in a session only if one closed during the
+        // bar, after it began and by `at`.
+        _ => Ok(calendar.next_close_after(start)? > at),
+    }
+}
+
+/// Where a bar ending at `at` that lasted `period` began, or `None` if before the clock reaches.
+fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
+    let period = SignedDuration::try_from(period).ok()?;
+    at.checked_sub(period).ok()
+}
+
+/// Whether the market a venue last observed, stamped `at` and carrying `bar` if any, holds
+/// anything from the session that opened at `open`: stamped after the open, or at it unless it is
+/// a bar of known length, which ends at the open and so holds only what came before it.
+///
+/// `bar` is the last bar observed, which a later observation without one leaves in place, so an
+/// observation stamped at the open after such a bar is taken as before the open: an order waits
+/// for the next observation rather than fill at a price from before the open.
+fn observed_since(open: Timestamp, at: Timestamp, bar: Option<&MarketBar>) -> bool {
+    match at.cmp(&open) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => !bar
+            .and_then(|bar| bar.period)
+            .is_some_and(|period| !period.is_zero()),
+    }
 }
 
 impl SimulatedVenue {
@@ -268,7 +295,7 @@ impl SimulatedVenue {
             // answers as an unpriced market.
             SessionWindow::Open { open, .. } => market
                 .get(instrument)
-                .filter(|market| market.time_exchange < open)
+                .filter(|market| !observed_since(open, market.time_exchange, market.bar.as_ref()))
                 .map(|_| SessionHalt::Unobserved { opened: open }),
         }
     }
@@ -297,29 +324,18 @@ impl SimulatedVenue {
         else {
             return false;
         };
-        let Some(SessionWindow::Closed { .. }) = session_cache.window(instrument, calendar, at)
-        else {
+        let Some(window) = session_cache.window(instrument, calendar, at) else {
             return false;
         };
-        match bar {
-            None => true,
-            Some(MarketBar { period: None, .. }) => false,
-            Some(MarketBar {
-                period: Some(period),
-                ..
-            }) => match bar_overlaps_session(calendar, at, *period) {
-                Ok(overlaps) => !overlaps,
-                Err(error) => {
-                    session_cache.warn_once(instrument, at, &error);
-                    false
-                }
-            },
-        }
+        gates(calendar, window, at, bar).unwrap_or_else(|error| {
+            session_cache.warn_once(instrument, at, &error);
+            false
+        })
     }
 
     /// [`session_gates`](Self::session_gates), asked without moving anything: from the cached
     /// window when it covers `at`, else from the calendar, caching nothing and warning of nothing.
-    /// The two agree, since both answer from the same calendar.
+    /// The two agree: both decide by [`gates`], on the window the same calendar places `at` in.
     pub(super) fn session_would_gate(
         &self,
         instrument: &InstrumentNameExchange,
@@ -337,18 +353,7 @@ impl SimulatedVenue {
                 Err(_) => return false,
             },
         };
-        match (window, bar) {
-            (SessionWindow::Open { .. }, _) => false,
-            (SessionWindow::Closed { .. }, None) => true,
-            (SessionWindow::Closed { .. }, Some(MarketBar { period: None, .. })) => false,
-            (
-                SessionWindow::Closed { .. },
-                Some(MarketBar {
-                    period: Some(period),
-                    ..
-                }),
-            ) => !bar_overlaps_session(calendar, at, *period).unwrap_or(true),
-        }
+        gates(calendar, window, at, bar).unwrap_or(false)
     }
 }
 
@@ -357,8 +362,25 @@ impl SimulatedVenue {
 mod tests {
     use super::*;
     use jiff::civil::time;
-    use rustrade_instrument::{calendar::DailySession, zone};
-    use std::time::Duration;
+    use rust_decimal::Decimal;
+    use rustrade_instrument::{
+        calendar::{DailySession, Session},
+        zone,
+    };
+
+    /// A calendar that knows no date.
+    #[derive(Debug)]
+    struct Unplaceable;
+
+    impl SessionCalendar for Unplaceable {
+        fn zone(&self) -> &jiff::tz::TimeZone {
+            zone::new_york()
+        }
+
+        fn session_on(&self, date: jiff::civil::Date) -> Result<Option<Session>, CalendarError> {
+            Err(CalendarError::out_of_range(date))
+        }
+    }
 
     fn new_york() -> DailySession {
         DailySession::new(
@@ -376,24 +398,6 @@ mod tests {
     // Wednesday 2026-12-02: the session is 14:30–21:00 UTC.
     const OPEN: &str = "2026-12-02T14:30:00Z";
     const CLOSE: &str = "2026-12-02T21:00:00Z";
-
-    #[test]
-    fn a_rule_debugs_as_its_calendar_and_policy() {
-        let rule = SessionRule::Calendar {
-            calendar: Arc::new(new_york()),
-            when_closed: ClosedSessionPolicy::HoldLimits,
-        };
-        let debugged = format!("{rule:?}");
-        assert!(
-            debugged.starts_with("Calendar { calendar: DailySession"),
-            "{debugged}"
-        );
-        assert!(
-            debugged.ends_with("when_closed: HoldLimits }"),
-            "{debugged}"
-        );
-        assert_eq!(format!("{:?}", SessionRule::Continuous), "Continuous");
-    }
 
     #[test]
     fn a_window_runs_from_the_open_through_the_close_and_then_to_the_next_open() {
@@ -437,24 +441,90 @@ mod tests {
         );
     }
 
+    /// Whether `calendar` gates a bar ending at `when` that lasted `period`.
+    fn gates_bar(calendar: &DailySession, when: &str, period: Duration) -> bool {
+        let window = SessionWindow::at(calendar, at(when)).unwrap();
+        let bar = MarketBar::new(Decimal::ONE, Decimal::ONE, Decimal::ONE, Decimal::ONE)
+            .with_period(period);
+        gates(calendar, window, at(when), Some(&bar)).unwrap()
+    }
+
     #[test]
-    fn a_bar_with_a_period_is_in_a_session_if_any_of_it_is() {
+    fn a_bar_with_a_period_is_in_a_session_if_any_length_of_it_is() {
         let calendar = new_york();
         let day = Duration::from_secs(86_400);
         let minute = Duration::from_secs(60);
         // A daily bar stamped at midnight New York time after the session.
-        assert!(bar_overlaps_session(&calendar, at("2026-12-03T05:00:00Z"), day).unwrap());
-        // A minute bar ending a minute after the close covers the close itself.
-        assert!(bar_overlaps_session(&calendar, at("2026-12-02T21:01:00Z"), minute).unwrap());
-        // One ending two minutes after it does not.
-        assert!(!bar_overlaps_session(&calendar, at("2026-12-02T21:02:00Z"), minute).unwrap());
+        assert!(!gates_bar(&calendar, "2026-12-03T05:00:00Z", day));
+        // The last minute of the session, stamped at the close.
+        assert!(!gates_bar(&calendar, CLOSE, minute));
+        // The first minute after the close only touches it.
+        assert!(gates_bar(&calendar, "2026-12-02T21:01:00Z", minute));
+        // A minute and a half reaching back over the close.
+        assert!(!gates_bar(
+            &calendar,
+            "2026-12-02T21:01:00Z",
+            Duration::from_secs(90)
+        ));
+        // The last pre-market minute, stamped at the open, only touches the session.
+        assert!(gates_bar(&calendar, OPEN, minute));
+        // The first minute of the session.
+        assert!(!gates_bar(&calendar, "2026-12-02T14:31:00Z", minute));
         // A pre-market bar ending before the open.
-        assert!(!bar_overlaps_session(&calendar, at("2026-12-02T14:29:00Z"), minute).unwrap());
+        assert!(gates_bar(&calendar, "2026-12-02T14:29:00Z", minute));
+        // A daily bar stamped at the open covers the day before's session.
+        assert!(!gates_bar(&calendar, "2026-12-03T14:30:00Z", day));
         // A daily bar stamped at midnight after a Saturday covers no session.
-        assert!(!bar_overlaps_session(&calendar, at("2026-12-06T05:00:00Z"), day).unwrap());
+        assert!(gates_bar(&calendar, "2026-12-06T05:00:00Z", day));
         // A period reaching past the start of time covers every session before it.
+        assert!(!gates_bar(&calendar, "2026-12-06T05:00:00Z", Duration::MAX));
+        // A bar of no length is judged at its instant, the close included.
+        assert!(!gates_bar(&calendar, CLOSE, Duration::ZERO));
+        assert!(gates_bar(&calendar, "2026-12-02T21:01:00Z", Duration::ZERO));
+    }
+
+    #[test]
+    fn a_window_closed_since_before_a_bar_began_gates_it_without_asking_the_calendar() {
+        // A calendar that cannot answer: only the window decides.
+        let window = SessionWindow::Closed {
+            from: at("2026-12-02T21:00:00.000000001Z"),
+            opens: at("2026-12-03T14:30:00Z"),
+        };
+        let bar = MarketBar::new(Decimal::ONE, Decimal::ONE, Decimal::ONE, Decimal::ONE)
+            .with_period(Duration::from_secs(60));
+        let gated = gates(&Unplaceable, window, at("2026-12-02T23:00:00Z"), Some(&bar));
+        assert_eq!(gated, Ok(true));
+        // A bar reaching back before the window asks it, and fails.
+        let long = bar.with_period(Duration::from_secs(3 * 3600));
         assert!(
-            bar_overlaps_session(&calendar, at("2026-12-06T05:00:00Z"), Duration::MAX).unwrap()
+            gates(
+                &Unplaceable,
+                window,
+                at("2026-12-02T23:00:00Z"),
+                Some(&long)
+            )
+            .is_err()
         );
+    }
+
+    #[test]
+    fn the_market_observed_at_the_open_is_from_the_session_unless_a_bar_ends_there() {
+        let open = at(OPEN);
+        let bar = MarketBar::new(Decimal::ONE, Decimal::ONE, Decimal::ONE, Decimal::ONE);
+        let minute_bar = bar.with_period(Duration::from_secs(60));
+        assert!(observed_since(
+            open,
+            at("2026-12-02T14:30:01Z"),
+            Some(&minute_bar)
+        ));
+        assert!(!observed_since(open, at("2026-12-02T14:29:59Z"), None));
+        assert!(observed_since(open, open, None));
+        assert!(observed_since(open, open, Some(&bar)));
+        assert!(observed_since(
+            open,
+            open,
+            Some(&bar.with_period(Duration::ZERO))
+        ));
+        assert!(!observed_since(open, open, Some(&minute_bar)));
     }
 }

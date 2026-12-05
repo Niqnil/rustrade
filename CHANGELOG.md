@@ -24,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order it has queued); the new `RestingOrder::queued_until` records that, and snapshots keep it.
   Cancels always pass. Refusals are `ApiError::NotTrading` with the new
   `VenueTradingState::Closed`. At the open, held orders fill against the first observation in the
-  session, never at a price from before it; no opening auction is modelled. An observation is
-  judged at its own instant, and one carrying a bar by the bar's period, through the new
-  `MarketBar::period` (`with_period`; `MarketBar` is now `#[non_exhaustive]`): a bar with a period
-  is in the session if any of it is, and one without (every bar `SimRunner` builds from a candle,
-  which carries no interval) is taken as in the session. A calendar that cannot place an instant
+  session, never at a price from before it, and until that observation an order arriving waits as
+  after a halt resumes; no opening auction is modelled. An observation is judged at its own
+  instant, and one carrying a bar by the bar's period, through the new `MarketBar::period`
+  (`with_period`; `MarketBar` is now `#[non_exhaustive]`): a bar with a period is in the session
+  if any length of it is, so a minute bar ending at the open or beginning at the close is not, and
+  one without (every bar `SimRunner` builds from a candle, which carries no interval) is taken as
+  in the session. A calendar that cannot place an instant
   trades as if open and logs a warning once per instrument. The new
   `SessionCalendarConfig::Continuous` keeps an instrument trading around the clock, for crypto on a
   venue whose other instruments keep exchange hours. Renamed, with the old names still read from a
@@ -39,8 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_session_overrides`, and `AssetSource::SessionCloseOverride` to `SessionOverride`.
   `SessionCalendarConfig::calendar` returns an `Option`. `SimulatedVenue::with_session_calendar` and
   `SimVenueOptions::with_session_calendar` take the `ClosedSessionPolicy` for their calendar
-  (`SimVenueOptions` gains `session_when_closed`), and `SimulatedVenue::fills_ahead_of` takes the
-  instant the observation will be applied at.
+  (`SimVenueOptions::session_calendar` now holds the calendar with its policy), and
+  `SimulatedVenue::fills_ahead_of` takes the instant the observation will be applied at.
 
 - **The simulated venue holds or refuses orders while an instrument is halted**
   (`rustrade-execution`, `rustrade`; **breaking** at run time). A venue dropped every trading

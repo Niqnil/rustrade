@@ -781,13 +781,16 @@ impl SessionCalendarConfig {
 /// - **The session is `[open, close]`**, the close included, so a print stamped at the close can
 ///   fill a resting order, as it can fill a day order before that order's deadline. An observation
 ///   is judged at its own instant, except one carrying a [`MarketBar`](crate::market::MarketBar):
-///   a bar with a period is in the session if any of its period is, and one without is taken as in
-///   the session whatever its instant. An arriving order is judged at the venue's clock.
+///   a bar with a period is in the session if any length of its period is (so a minute bar ending
+///   at the open is not), and one without is taken as in the session whatever its instant. An
+///   arriving order is judged at the venue's clock.
 /// - **An order arriving is refused or held**, as below. A held market order waits for the first
 ///   observation in a session that releases held orders: the first fresh one, or the next bar
-///   under [`MarketOrderTiming::NextBar`]. A held limit order rests on the book, and the first
-///   observation in a session that crosses it fills it. Each fills against that observation, not
-///   at an opening auction's single price, which this venue does not model.
+///   under [`MarketOrderTiming::NextBar`], and fills at its price. A held limit order rests on the
+///   book, and the first observation in a session that crosses it fills it at the order's own
+///   limit, as every resting order fills here, so a buy queued overnight gains nothing from an
+///   open below its limit. Neither fills at an opening auction's single price, which this venue
+///   does not model.
 /// - **[`ImmediateOrCancel`](TimeInForce::ImmediateOrCancel) and
 ///   [`FillOrKill`](TimeInForce::FillOrKill) are refused**, since neither waits for the open.
 /// - **An amend of an order that arrived while closed is refused until its session opens**, as a
@@ -796,6 +799,15 @@ impl SessionCalendarConfig {
 ///   [`HaltPolicy::Hold`]: against no market, so it trades nothing. A cancel is always taken.
 /// - Every refusal is [`ApiError::NotTrading`](crate::error::ApiError::NotTrading) with
 ///   [`VenueTradingState::Closed`](crate::market::VenueTradingState::Closed).
+///
+/// # After the open
+/// Until the venue observes the instrument in the session, the price it holds is from before the
+/// open, so under every policy but `Off` an order waits as after a halt resumes (see
+/// [`HaltPolicy`]), even though the session is open: a market order is held and a limit order
+/// rests uncrossed until the first observation in the session, an amend trades nothing, and an
+/// [`ImmediateOrCancel`](TimeInForce::ImmediateOrCancel) or [`FillOrKill`](TimeInForce::FillOrKill)
+/// order is refused with [`ApiError::OrderRejected`](crate::error::ApiError::OrderRejected). On a
+/// sparse feed, such as an illiquid option's, that can last well into the session.
 ///
 /// A venue that cannot place the session for an instant (its calendar answers an error) trades as
 /// if open, and logs a warning the first time for each instrument.

@@ -282,14 +282,73 @@ fn under_hold_a_day_order_sent_after_the_close_works_the_next_session_and_expire
 #[test]
 fn under_hold_an_immediate_order_is_refused_while_closed() {
     let mut venue = venue_at(ClosedSessionPolicy::Hold, TUE_EVENING);
-    let outcome = venue.open_order(limit_request(
-        "ioc",
+    for (cid, time_in_force) in [
+        ("ioc", TimeInForce::ImmediateOrCancel),
+        ("fok", TimeInForce::FillOrKill),
+    ] {
+        let outcome = venue.open_order(limit_request(cid, Side::Buy, "1", "105", time_in_force));
+        assert_closed(&open_refusal(&outcome), "does not wait for it to open");
+    }
+}
+
+#[test]
+fn a_deadline_reached_while_closed_still_expires_the_order() {
+    let mut venue = venue_at(ClosedSessionPolicy::Hold, TUE_EVENING);
+    let _ = venue.open_order(limit_request(
+        "gtd",
         Side::Buy,
         "1",
-        "105",
-        TimeInForce::ImmediateOrCancel,
+        "90",
+        TimeInForce::GoodTillDate {
+            expiry: at(TUE_LATE),
+        },
     ));
-    assert_closed(&open_refusal(&outcome), "does not wait for it to open");
+    assert!(
+        venue
+            .account
+            .orders()
+            .resting_order(&ClientOrderId::new("gtd"))
+            .is_some()
+    );
+
+    let events = venue.advance_time(at(TUE_MIDNIGHT));
+    assert_eq!(
+        events.len(),
+        2,
+        "its balance freed and its expiry: {events:?}"
+    );
+    assert!(
+        venue
+            .account
+            .orders()
+            .resting_order(&ClientOrderId::new("gtd"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_closed_session_queues_an_order_for_the_open_even_under_halt_policy_reject() {
+    let config =
+        config_under(ClosedSessionPolicy::Hold).with_halt_policy(crate::fill::HaltPolicy::Reject);
+    let mut venue = venue_from(&config, TUE_EVENING);
+    let halted = MarketObservation::new(traded("100"))
+        .with_fresh(false)
+        .with_trading(Some(VenueTradingState::Halted));
+    assert!(
+        venue
+            .apply_market(&instrument_name(), halted, at(TUE_EVENING))
+            .is_empty()
+    );
+
+    // The session decides first: the order waits for the open, whatever the feed reports then.
+    let outcome = venue.open_order(buy("queued", "105"));
+    assert!(
+        outcome
+            .events
+            .iter()
+            .all(|event| trades_in(std::slice::from_ref(event)).is_empty())
+    );
+    assert_eq!(resting(&venue, "queued").queued_until, Some(at(WED_OPEN)));
 }
 
 #[test]
@@ -442,6 +501,37 @@ fn an_observation_stamped_at_the_open_is_in_the_session() {
     assert_eq!(fills(&outcome.events), [("ioc".to_owned(), d("102"))]);
 }
 
+#[test]
+fn a_bar_stamped_at_the_open_is_from_before_it() {
+    let mut venue = venue_at(ClosedSessionPolicy::Hold, TUE_EVENING);
+    let _ = venue.open_order(buy("queued", "105"));
+    let minute = Some(Duration::from_secs(60));
+
+    // The minute before the open, stamped where it ends.
+    assert!(!venue.fills_ahead_of(&instrument_name(), &bar_at(minute), at(WED_OPEN)));
+    assert!(trades_in(&bar_seen(&mut venue, WED_OPEN, minute)).is_empty());
+
+    // Nor does it count as observed since the open.
+    advance(&mut venue, at(WED_OPENED));
+    let outcome = venue.open_order(limit_request(
+        "ioc",
+        Side::Buy,
+        "1",
+        "105",
+        TimeInForce::ImmediateOrCancel,
+    ));
+    match open_refusal(&outcome) {
+        ApiError::OrderRejected(reason) => assert!(
+            reason.contains("nothing has been observed since"),
+            "{reason}"
+        ),
+        other => panic!("expected the IOC to be refused, got: {other:?}"),
+    }
+
+    let events = seen(&mut venue, WED_OPENED, traded("102"));
+    assert_eq!(fills(&events), [("queued".to_owned(), d("105"))]);
+}
+
 // --- Bars --------------------------------------------------------------------------------------
 
 #[test]
@@ -499,6 +589,28 @@ fn a_bar_releases_a_held_order_ahead_of_its_observation_only_in_the_session() {
 }
 
 // --- Mixed hours and broken calendars ----------------------------------------------------------
+
+#[test]
+fn an_instruments_own_session_entry_decides_over_the_venues() {
+    // The venue holds while closed; the instrument's own entry trades at every hour.
+    let config = config_under(ClosedSessionPolicy::Hold).with_session_overrides(
+        SessionOverrides::new().with_name(instrument_name(), SessionConfig::new(new_york())),
+    );
+    let mut venue = venue_from(&config, TUE_EVENING);
+    let outcome = venue.open_order(buy("evening", "105"));
+    assert_eq!(fills(&outcome.events), [("evening".to_owned(), d("100"))]);
+
+    // The venue trades at every hour; the instrument's own entry refuses while closed.
+    let config = spot_config("10", "10000", FeeModelConfig::default()).with_session_overrides(
+        SessionOverrides::new().with_name(
+            instrument_name(),
+            SessionConfig::new(new_york()).with_when_closed(ClosedSessionPolicy::Reject),
+        ),
+    );
+    let mut venue = venue_from(&config, TUE_EVENING);
+    let outcome = venue.open_order(buy("evening", "105"));
+    assert_closed(&open_refusal(&outcome), "ClosedSessionPolicy::Reject");
+}
 
 #[test]
 fn an_instrument_trading_around_the_clock_is_never_closed_and_takes_no_day_order() {

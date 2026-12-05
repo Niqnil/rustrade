@@ -498,6 +498,11 @@ pub enum HaltPolicy {
     /// Each is rejected with [`ApiError::NotTrading`](crate::error::ApiError::NotTrading),
     /// naming the state, and moves nothing. An order already past its own deadline expires, as it
     /// would on a trading market.
+    ///
+    /// A closed trading session decides before the feed's state: while the instrument's session
+    /// is closed under a [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy) that
+    /// holds orders, an order arriving is queued for the open, whatever the feed reports, as a
+    /// broker queues it overnight without knowing whether the instrument will trade at the open.
     Reject,
 }
 

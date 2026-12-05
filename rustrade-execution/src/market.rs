@@ -101,8 +101,10 @@ impl MarketSnapshot {
 /// How long the bar lasted, if the feed says: see [`with_period`](Self::with_period). A venue
 /// whose instrument trades in sessions reads it to tell whether the bar is in a session (see
 /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy)): a bar ending at the
-/// observation's instant is in one if any of its period is, so a daily bar is in its day's session
-/// whether its feed stamps it at the close or at midnight after it. A bar with no period is taken
+/// observation's instant is in one if any length of its period is, so a daily bar is in its day's
+/// session whether its feed stamps it at the close or at midnight after it, while a minute bar
+/// ending at the open, or beginning at the close, only touches the session and is outside it. A
+/// bar with a zero period is judged at its instant, as a print is. A bar with no period is taken
 /// as in the session whatever its instant, since its instant alone cannot say.
 ///
 /// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
