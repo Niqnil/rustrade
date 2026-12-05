@@ -958,6 +958,7 @@ fn restate_market(market: &VenueInstrumentMarket, ratio: Decimal) -> Option<Venu
             high: bar.high.checked_div(ratio)?,
             low: bar.low.checked_div(ratio)?,
             close: bar.close.checked_div(ratio)?,
+            ..bar
         }),
         None => None,
     };

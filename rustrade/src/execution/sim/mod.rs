@@ -1284,7 +1284,10 @@ where
 
         // Cloned because `apply_market` keys on the owned name; the map borrow ends here.
         let name = name.clone();
-        if slot.venue.fills_ahead_of(&name, &observation) {
+        if slot
+            .venue
+            .fills_ahead_of(&name, &observation, event.time_exchange)
+        {
             routed = Routed::AfterReleased;
         }
         let fills = slot
@@ -3151,7 +3154,10 @@ mod tests {
             zone::new_york().clone(),
         )
         .unwrap();
-        let options = SimVenueOptions::default().with_session_calendar(Arc::new(close));
+        let options = SimVenueOptions::default().with_session_calendar(
+            Arc::new(close),
+            rustrade_execution::client::mock::ClosedSessionPolicy::Off,
+        );
         let mut venue =
             builder::market_driven_venue(&config(0), options, &instruments, None).unwrap();
         let rested = venue.open_order(day_limit());
@@ -3170,7 +3176,7 @@ mod tests {
         use jiff::{SignedDuration, Timestamp, civil, tz::TimeZone};
         use rustrade_execution::{
             InstrumentAccountSnapshot,
-            client::mock::SessionCalendarConfig,
+            client::mock::{SessionCalendarConfig, SessionConfig},
             order::{
                 Order,
                 id::{OrderId, VenueOrderId},
@@ -3187,14 +3193,14 @@ mod tests {
         let accepted: Timestamp = "2026-11-09T15:00:00Z".parse().unwrap();
         let mut config = config(0);
         // 16:00 New York would place it at Monday 21:00 UTC.
-        config.session_close = Some(SessionCalendarConfig::Daily(
+        config.sessions = Some(SessionConfig::new(SessionCalendarConfig::Daily(
             DailySession::new(
                 civil::time(9, 30, 0, 0),
                 civil::time(16, 0, 0, 0),
                 zone::new_york().clone(),
             )
             .unwrap(),
-        ));
+        )));
         config.initial_state.instruments = vec![InstrumentAccountSnapshot {
             instrument: InstrumentNameExchange::new("btc_usdt"),
             orders: vec![OrderReport::state_only(Order {
@@ -3239,7 +3245,10 @@ mod tests {
             TimeZone::UTC,
         )
         .unwrap();
-        let options = SimVenueOptions::default().with_session_calendar(Arc::new(noon));
+        let options = SimVenueOptions::default().with_session_calendar(
+            Arc::new(noon),
+            rustrade_execution::client::mock::ClosedSessionPolicy::Off,
+        );
         let venue = builder::market_driven_venue(&config, options, &instruments, None).unwrap();
 
         assert_eq!(

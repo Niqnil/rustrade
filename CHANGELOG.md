@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The simulated venue can stop trading outside an instrument's session** (`rustrade-execution`,
+  `rustrade`; **breaking**). A venue read only its calendar's closes, for day orders' deadlines,
+  so it matched every order at every hour: an order sent after the close, or one resting
+  overnight, filled on after-hours data that a live venue would hold until the next open. The
+  calendar's opens are now read too, under the new `ClosedSessionPolicy`, set beside each calendar
+  in the new `SessionConfig`. Under `Off`, the default, nothing changes. Under `Hold`, `HoldLimits`
+  and `Reject`, nothing matches outside `[open, close]` (the close included, as for day orders):
+  `Hold` holds a market order and rests a limit order uncrossed until the session opens,
+  `HoldLimits` does the same with a limit order but refuses a market order (as Alpaca does for
+  options outside market hours), and `Reject` refuses new orders and amends. Under the two hold
+  policies an immediate-or-cancel or fill-or-kill order is refused, and an order that arrived
+  while closed cannot be amended until the session opens (a live broker refuses to replace an
+  order it has queued); the new `RestingOrder::queued_until` records that, and snapshots keep it.
+  Cancels always pass. Refusals are `ApiError::NotTrading` with the new
+  `VenueTradingState::Closed`. At the open, held orders fill against the first observation in the
+  session, never at a price from before it; no opening auction is modelled. An observation is
+  judged at its own instant, and one carrying a bar by the bar's period, through the new
+  `MarketBar::period` (`with_period`; `MarketBar` is now `#[non_exhaustive]`): a bar with a period
+  is in the session if any of it is, and one without (every bar `SimRunner` builds from a candle,
+  which carries no interval) is taken as in the session. A calendar that cannot place an instant
+  trades as if open and logs a warning once per instrument. The new
+  `SessionCalendarConfig::Continuous` keeps an instrument trading around the clock, for crypto on a
+  venue whose other instruments keep exchange hours. Renamed, with the old names still read from a
+  serialised configuration: `MockExecutionConfig::session_close` to `sessions` (now a
+  `SessionConfig`; a bare `SessionCalendarConfig` converts into one under `Off`),
+  `session_close_overrides` to `session_overrides`, `SessionCloseOverrides` to `SessionOverrides`,
+  `with_session_close` to `with_sessions`, `with_session_close_overrides` to
+  `with_session_overrides`, and `AssetSource::SessionCloseOverride` to `SessionOverride`.
+  `SessionCalendarConfig::calendar` returns an `Option`. `SimulatedVenue::with_session_calendar` and
+  `SimVenueOptions::with_session_calendar` take the `ClosedSessionPolicy` for their calendar
+  (`SimVenueOptions` gains `session_when_closed`), and `SimulatedVenue::fills_ahead_of` takes the
+  instant the observation will be applied at.
+
 - **The simulated venue holds or refuses orders while an instrument is halted**
   (`rustrade-execution`, `rustrade`; **breaking** at run time). A venue dropped every trading
   status its feed carried, so a backtest filled orders straight through a halt, at quotes nobody

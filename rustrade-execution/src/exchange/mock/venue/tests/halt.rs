@@ -581,18 +581,26 @@ fn bar_observation(bar: MarketBar) -> MarketObservation {
 fn under_next_bar_a_bar_during_the_halt_releases_nothing_and_the_first_after_the_resume_does() {
     let mut venue = bar_venue_halted_holding(gtc_buy("held", "1"));
     let halted_bar = ohlc("101", "102", "100", "101");
-    assert!(!venue.fills_ahead_of(&instrument_name(), &bar_observation(halted_bar)));
+    assert!(!venue.fills_ahead_of(
+        &instrument_name(),
+        &bar_observation(halted_bar),
+        venue.time_exchange()
+    ));
     assert!(feed_bar(&mut venue, 3, halted_bar).is_empty());
     assert!(holds(&venue));
 
     let resume = MarketObservation::new(traded("101"))
         .with_fresh(false)
         .with_trading(Some(VenueTradingState::Trading));
-    assert!(!venue.fills_ahead_of(&instrument_name(), &resume));
+    assert!(!venue.fills_ahead_of(&instrument_name(), &resume, venue.time_exchange()));
     assert!(report(&mut venue, 4, VenueTradingState::Trading).is_empty());
 
     let first = ohlc("103", "106", "102", "105");
-    assert!(venue.fills_ahead_of(&instrument_name(), &bar_observation(first)));
+    assert!(venue.fills_ahead_of(
+        &instrument_name(),
+        &bar_observation(first),
+        venue.time_exchange()
+    ));
     let events = feed_bar(&mut venue, 5, first);
     assert_eq!(fills(&events), [("held".to_owned(), d("103"))]);
 }
@@ -604,7 +612,7 @@ fn under_next_bar_a_bar_reporting_the_halt_releases_nothing() {
     let halting = bar_observation(ohlc("101", "102", "100", "101"))
         .with_trading(Some(VenueTradingState::Halted));
 
-    assert!(!venue.fills_ahead_of(&instrument_name(), &halting));
+    assert!(!venue.fills_ahead_of(&instrument_name(), &halting, venue.time_exchange()));
     assert!(
         venue
             .apply_market(&instrument_name(), halting, time(2))

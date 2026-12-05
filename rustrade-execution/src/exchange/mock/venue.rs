@@ -6,7 +6,7 @@ use crate::{
     borrow_capacity::BorrowCapacity,
     cash_flow::{CashFlow, CashFlowId, CashFlowKind, CashFlowLoan, InterestTiming},
     client::mock::{
-        AmendConfig, MockExecutionConfig, SessionCalendarConfig, SplitConfig, TimeInForceRules,
+        AmendConfig, ClosedSessionPolicy, MockExecutionConfig, SplitConfig, TimeInForceRules,
     },
     error::{
         AmendRefusal, ApiError, BorrowReject, BorrowRejectReason, OrderError, UnindexedApiError,
@@ -83,6 +83,7 @@ mod lapse;
 mod liquidation;
 mod price_window;
 mod sell_out;
+mod session;
 mod snapshot;
 mod spot_pairs;
 
@@ -96,6 +97,7 @@ pub use corporate_action::{
 pub use snapshot::{SimulatedVenueSnapshot, VenueCheckpoint, VenueRestoreError};
 
 use price_window::PriceWindow;
+use session::{SessionCache, SessionHalt, SessionRule};
 use spot_pairs::{SpotPair, SpotPairs};
 
 /// Everything one request obliges a driver to deliver, in the order it must deliver it.
@@ -776,6 +778,10 @@ pub enum VenueRegime {
 ///   [`apply_market`](Self::apply_market) rather than accumulated, so it stops two of this
 ///   account's orders double-spending one observation's size and claims nothing about anyone
 ///   else's.
+/// - **No opening auction.** Under a [`ClosedSessionPolicy`] other than `Off`, nothing matches
+///   outside the instrument's session, and orders arriving then are held or refused as the policy
+///   says. At the open, held orders fill against the first observation in the session, not at a
+///   single opening price.
 /// - **No reopening auction.** While a feed reports an instrument halted, paused or quoting only,
 ///   nothing on it matches, and orders arriving are held or refused as [`HaltPolicy`] says. At the
 ///   resume, orders fill against the first observation after it, not at a single cross price.
@@ -800,28 +806,35 @@ pub enum VenueRegime {
 /// option order only as `GoodUntilEndOfDay` or `GoodUntilCancelled`. A rule cannot widen it.
 ///
 /// ## A day order lives until the session closes
-/// A venue knows when its sessions close from [`MockExecutionConfig::session_close`], or from a
+/// A venue knows when its sessions close from [`MockExecutionConfig::sessions`], or from a
 /// calendar attached with [`with_session_calendar`](Self::with_session_calendar), and an
-/// instrument an entry of [`MockExecutionConfig::session_close_overrides`] matches closes under
-/// that entry's calendar instead. Without any for the order's instrument, it refuses a
-/// `GoodUntilEndOfDay` limit order. With one, it resolves the order's deadline once, when it
-/// accepts the order: the first instant after the instrument's next session close. The order then rests,
-/// held or on the book, and expires at that deadline like a `GoodTillDate` order (see below), and
-/// it keeps reporting `GoodUntilEndOfDay`. An amend does not move the deadline, and a snapshot
-/// keeps it.
+/// instrument an entry of [`MockExecutionConfig::session_overrides`] matches closes under that
+/// entry's calendar instead. Without any for the order's instrument, or under
+/// [`SessionCalendarConfig::Continuous`](crate::client::mock::SessionCalendarConfig::Continuous),
+/// it refuses a `GoodUntilEndOfDay` limit order. With one, it resolves the order's deadline once,
+/// when it accepts the order: the first instant after the instrument's next session close. The
+/// order then rests, held or on the book, and expires at that deadline like a `GoodTillDate` order
+/// (see below), and it keeps reporting `GoodUntilEndOfDay`. An amend does not move the deadline,
+/// and a snapshot keeps it.
 /// - **What trades at the close itself can still fill it.** The deadline is one nanosecond after
 ///   the close, so a tick or a bar stamped exactly at the close is matched before the order
 ///   expires.
 /// - **An order sent outside the session is accepted** and expires at the next close: one sent
-///   after Friday's close expires at Monday's. The venue does not read the calendar's open yet, so
+///   after Friday's close expires at Monday's. Under [`ClosedSessionPolicy::Off`], the default,
 ///   such an order works at once and can fill on after-hours data that a live venue would hold
-///   until the next open.
+///   until the next open; under the other policies it is held until then, or refused, as the
+///   policy says (see below).
 /// - **A seeded day order** (one in `initial_state`) expires at the close after the instant the
 ///   live venue accepted it, its [`Open::time_exchange`], which may already have passed. The
 ///   venue does not refuse one when it has no calendar, since the live venue already accepted
 ///   it, but then it has no deadline and works until cancelled.
 /// - The configured [`DailySession`](rustrade_instrument::calendar::DailySession) knows only the
-///   holidays and early closes it is given: see [`SessionCalendarConfig`]'s known limitations.
+///   holidays and early closes it is given: see
+///   [`SessionCalendarConfig`](crate::client::mock::SessionCalendarConfig)'s known limitations.
+///
+/// Whether the venue trades outside a session at all, for every order and not only day orders,
+/// is the instrument's [`ClosedSessionPolicy`], set beside its calendar: see it for what is held,
+/// refused and matched while the session is closed.
 ///
 /// A market order works only on arrival, which honours every time in force that bounds *how long*
 /// an order works — so most of the table is moot for one. (It fills in full wherever the book has
@@ -1114,15 +1127,19 @@ pub struct SimulatedVenue {
     /// Which time in force each kind of instrument takes. Fixed at construction from
     /// [`MockExecutionConfig::time_in_force`].
     time_in_force: TimeInForceRules,
-    /// When this venue's sessions close, which is when a day limit order expires, or `None` if it
-    /// has no calendar and so refuses one. From [`MockExecutionConfig::session_close`], or
+    /// When this venue's sessions open and close, which is when a day limit order expires, and
+    /// what it does with orders between them, or `None` if it has no calendar, and so refuses a day
+    /// limit order and trades at every hour. From [`MockExecutionConfig::sessions`], or
     /// [`with_session_calendar`](Self::with_session_calendar). An instrument in
-    /// [`session_calendars`](Self::session_calendars) closes under its own instead.
-    session_calendar: Option<Arc<dyn SessionCalendar>>,
-    /// The session calendar of each instrument an entry of
-    /// [`MockExecutionConfig::session_close_overrides`] matches. Instruments are fixed at
-    /// construction, so this never changes.
-    session_calendars: FnvHashMap<InstrumentNameExchange, Arc<dyn SessionCalendar>>,
+    /// [`session_rules`](Self::session_rules) trades under its own instead.
+    session_rule: Option<SessionRule>,
+    /// The session rule of each instrument an entry of
+    /// [`MockExecutionConfig::session_overrides`] matches. Instruments are fixed at construction,
+    /// so this never changes.
+    session_rules: FnvHashMap<InstrumentNameExchange, SessionRule>,
+    /// The window each instrument's session was last judged in, so that judging an observation
+    /// reads no calendar. Derived from the clock and the rules, so a snapshot keeps none of it.
+    session_cache: SessionCache,
     /// The expiry of every option this venue lists, earliest first. Instruments are fixed at
     /// construction, so this never changes.
     option_expiries: Vec<(Timestamp, InstrumentNameExchange)>,
@@ -1235,8 +1252,8 @@ impl SimulatedVenue {
     ///   that its seeded free balances do not cover: see `# How an option is accounted` on
     ///   [`SimulatedVenue`].
     /// - [`VenueConfigError::SessionCalendar`] if the session close of a day limit order's
-    ///   instrument ([`MockExecutionConfig::session_close`] or an entry of
-    ///   [`MockExecutionConfig::session_close_overrides`]) cannot place the close of the order,
+    ///   instrument ([`MockExecutionConfig::sessions`] or an entry of
+    ///   [`MockExecutionConfig::session_overrides`]) cannot place the close of the order,
     ///   seeded in `initial_state`.
     /// - [`VenueConfigError::ExpiryRule`] if the anchor of
     ///   [`MockExecutionConfig::expiry_sell_out`], [`MockExecutionConfig::expiry_day_cutoff`] or
@@ -1349,20 +1366,16 @@ impl SimulatedVenue {
         let option_expiries = option_expiries(&instruments);
         let option_spots = option_spots(&instruments);
         warn_unmatched_overrides("fee model", &config.fee_model_overrides, &instruments);
-        warn_unmatched_overrides(
-            "session close",
-            &config.session_close_overrides,
-            &instruments,
-        );
-        let session_calendars = instruments
+        warn_unmatched_overrides("session", &config.session_overrides, &instruments);
+        let session_rules = instruments
             .iter()
             .filter_map(|(name, instrument)| {
-                let close = config.session_close_overrides.resolve(
+                let sessions = config.session_overrides.resolve(
                     name,
                     instrument.kind.discriminant(),
                     &instrument.underlying,
                 )?;
-                Some((name.clone(), close.calendar()))
+                Some((name.clone(), SessionRule::of(sessions)))
             })
             .collect();
         Self {
@@ -1404,11 +1417,9 @@ impl SimulatedVenue {
             short_put_collateral: config.short_put_collateral,
             amend: config.amend,
             time_in_force: config.time_in_force.clone(),
-            session_calendar: config
-                .session_close
-                .as_ref()
-                .map(SessionCalendarConfig::calendar),
-            session_calendars,
+            session_rule: config.sessions.as_ref().map(SessionRule::of),
+            session_rules,
+            session_cache: SessionCache::default(),
             option_expiries,
             next_option_expiry: None,
             option_spots,
@@ -1488,24 +1499,25 @@ impl SimulatedVenue {
         self
     }
 
-    /// This venue, closing its sessions as `calendar` says rather than as the configured
-    /// [`session_close`](MockExecutionConfig::session_close), so it accepts a
-    /// [`TimeInForce::GoodUntilEndOfDay`] limit order and expires it at the first instant after
-    /// the next close: see the type's "Which `TimeInForce` this venue honours". An instrument an
-    /// entry of [`session_close_overrides`](MockExecutionConfig::session_close_overrides) matches
-    /// keeps that entry's close.
+    /// This venue, opening and closing its sessions as `calendar` says rather than as the
+    /// configured [`sessions`](MockExecutionConfig::sessions), and handling orders between them as
+    /// `when_closed` says. So it accepts a [`TimeInForce::GoodUntilEndOfDay`] limit order and
+    /// expires it at the first instant after the next close (see the type's "Which `TimeInForce`
+    /// this venue honours"), and, under a `when_closed` other than [`ClosedSessionPolicy::Off`],
+    /// matches orders only in a session. An instrument an entry of
+    /// [`session_overrides`](MockExecutionConfig::session_overrides) matches keeps that entry's
+    /// sessions and policy.
     ///
     /// The way to plug in a calendar of your own, such as one read from an exchange's published
     /// calendar. Like [`with_fill_model`](Self::with_fill_model), it is not part of the
-    /// configuration, so a serialised configuration no longer says when sessions close.
+    /// configuration, so a serialised configuration no longer says when sessions open and close.
     ///
     /// A day limit order seeded through `initial_state` is given the close after the instant the
     /// live venue accepted it (its [`Open::time_exchange`]), unless it already has one. An order
     /// already given a deadline keeps it, since a deadline is fixed when it is resolved, so one the
-    /// configuration's session close already placed (its `session_close`, or a matching
-    /// `session_close_overrides` entry) keeps that close. To have `calendar` place every seeded
-    /// order, build the venue from a configuration with no `session_close` and no override
-    /// matching those orders' instruments.
+    /// configuration's sessions already placed (its `sessions`, or a matching `session_overrides`
+    /// entry) keeps that close. To have `calendar` place every seeded order, build the venue from
+    /// a configuration with no `sessions` and no override matching those orders' instruments.
     ///
     /// An [`expiry_sell_out`](MockExecutionConfig::expiry_sell_out),
     /// [`expiry_day_cutoff`](MockExecutionConfig::expiry_day_cutoff) or
@@ -1527,8 +1539,14 @@ impl SimulatedVenue {
     pub fn with_session_calendar(
         mut self,
         calendar: Arc<dyn SessionCalendar>,
+        when_closed: ClosedSessionPolicy,
     ) -> Result<Self, VenueConfigError> {
-        self.session_calendar = Some(calendar);
+        self.session_rule = Some(SessionRule::Calendar {
+            calendar,
+            when_closed,
+        });
+        // A window judged under the calendar replaced no longer holds.
+        self.session_cache = SessionCache::default();
         self.resolve_seeded_deadlines()
             .map_err(VenueConfigError::SessionCalendar)?;
         self.resolve_expiry_rules()?;
@@ -1541,14 +1559,15 @@ impl SimulatedVenue {
     fn resolve_seeded_deadlines(&mut self) -> Result<(), CalendarError> {
         let Self {
             account,
-            session_calendar,
-            session_calendars,
+            session_rule,
+            session_rules,
             ..
         } = self;
         account.resolve_deadlines(|order| {
-            let calendar = session_calendars
+            let calendar = session_rules
                 .get(&order.key.instrument)
-                .or(session_calendar.as_ref());
+                .or(session_rule.as_ref())
+                .and_then(SessionRule::calendar);
             match calendar {
                 Some(calendar) if is_day_limit(order.kind, order.time_in_force) => {
                     deadline_after_close(calendar.as_ref(), order.state.time_exchange).map(Some)
@@ -1559,14 +1578,14 @@ impl SimulatedVenue {
     }
 
     /// The session calendar `instrument` closes under: its own from
-    /// [`MockExecutionConfig::session_close_overrides`], else the venue's, if either is set.
+    /// [`MockExecutionConfig::session_overrides`], else the venue's, if either is set and is not
+    /// [`Continuous`](crate::client::mock::SessionCalendarConfig::Continuous).
     fn session_calendar_of(
         &self,
         instrument: &InstrumentNameExchange,
     ) -> Option<&Arc<dyn SessionCalendar>> {
-        self.session_calendars
-            .get(instrument)
-            .or(self.session_calendar.as_ref())
+        self.session_rule_of(instrument)
+            .and_then(SessionRule::calendar)
     }
 
     /// The deadline of a [`TimeInForce::GoodUntilEndOfDay`] limit order arriving at `now`: the
@@ -1627,8 +1646,8 @@ impl SimulatedVenue {
     /// [at a local time](crate::expiry::ExpiryAnchor::AtLocalTime), or the lapse deadline is
     /// [held to the expiry day](crate::expiry::LapseDeadline::expiry_day_only), and an option this
     /// venue lists still has no session calendar to place it: neither
-    /// [`session_close`](MockExecutionConfig::session_close), an entry of
-    /// [`session_close_overrides`](MockExecutionConfig::session_close_overrides), nor
+    /// [`sessions`](MockExecutionConfig::sessions), an entry of
+    /// [`session_overrides`](MockExecutionConfig::session_overrides), nor
     /// [`with_session_calendar`](Self::with_session_calendar). The venue is built without one, so
     /// that `with_session_calendar` can supply it, and refuses to run on without one, as do
     /// [`advance_time`](Self::advance_time) and [`apply_market`](Self::apply_market), and
@@ -3150,11 +3169,13 @@ impl SimulatedVenue {
             fresh,
             trading: _,
         } = observation;
+        let closed = self.session_gates(instrument, time_exchange, bar.as_ref());
         let entry = self.market.entry(instrument.clone()).or_default();
         entry.observe_trading(&observation, time_exchange);
-        // While the instrument is halted, and until it is observed fresh after it resumes, the
-        // observation moves the price the venue holds but neither crosses nor releases an order.
-        let matches = entry.matches();
+        // While the instrument is halted, until it is observed fresh after it resumes, and while
+        // its session is closed, the observation moves the price the venue holds but neither
+        // crosses nor releases an order.
+        let matches = entry.matches() && !closed;
         entry.snapshot = snapshot;
         entry.depth = depth;
         entry.time_exchange = time_exchange;
@@ -3276,11 +3297,15 @@ impl SimulatedVenue {
     /// empties the hold. `false` for a fill released by a fresh observation alone, under
     /// [`StaleMarketPolicy::Wait`] or after a halt (see [`HaltPolicy`]), which follows its
     /// observation as a resting fill does. `false` for a bar while the instrument does not match,
-    /// which releases nothing.
+    /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing.
+    ///
+    /// `time_exchange` is the instant the observation will be applied at, as given to
+    /// `apply_market`, which judges the session at it.
     pub fn fills_ahead_of(
         &self,
         instrument: &InstrumentNameExchange,
         observation: &MarketObservation,
+        time_exchange: Timestamp,
     ) -> bool {
         if !matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
             || observation.bar.is_none()
@@ -3288,15 +3313,17 @@ impl SimulatedVenue {
         {
             return false;
         }
-        // The state the observation leaves, which is the one its bar is matched in.
+        // The state the observation leaves, which is the one its bar is matched in, at the instant
+        // `apply_market` will take it at.
+        let time_exchange = self.not_before_reached(time_exchange);
         let (trading, resumed_at) = self
             .market(instrument)
             .map_or((VenueTradingState::Trading, None), |market| {
                 (market.trading, market.resumed_at)
             });
-        let (trading, resumed_at) =
-            trading_after(trading, resumed_at, observation, self.time_exchange());
-        self.bar_releases(observation, matches_in(trading, resumed_at))
+        let (trading, resumed_at) = trading_after(trading, resumed_at, observation, time_exchange);
+        let closed = self.session_would_gate(instrument, time_exchange, observation.bar.as_ref());
+        self.bar_releases(observation, matches_in(trading, resumed_at) && !closed)
     }
 
     /// Whether `observation` carries a bar that releases the orders held for one, given whether it
@@ -5321,6 +5348,24 @@ impl SimulatedVenue {
                 ),
             )));
         }
+        // A broker that queued the order for the open has not yet sent it on, so it has nothing
+        // to replace until then. Only a client's amend: a change made at the venue is taken.
+        if let Some(until) = self
+            .account
+            .orders()
+            .resting_order(cid)
+            .and_then(|resting| resting.queued_until)
+            && self.time_exchange() < until
+        {
+            return Err(UnindexedOrderError::Rejected(ApiError::NotTrading(
+                VenueTradingState::Closed,
+                format!(
+                    "cannot amend {cid} on {}: it arrived while {}'s trading session was closed, \
+                     and is queued for the open at {until}, until which it cannot be amended",
+                    order.key.exchange, order.key.instrument
+                ),
+            )));
+        }
         // Checked against the order as this venue holds it, the patch first, then what the client
         // may ask to amend. Reduce-only is the one term the venue does not keep on its orders, so
         // it is read from the request.
@@ -5413,15 +5458,29 @@ impl SimulatedVenue {
         let raised = amended.quantity > order.quantity;
 
         // While the instrument does not match, an amend is refused under `HaltPolicy::Reject`,
-        // and otherwise made against no market at all, so that it trades nothing and rests: see
-        // `HaltPolicy::Hold`.
-        let halt = self.halt(instrument);
+        // or while its session is closed under `ClosedSessionPolicy::Reject`, and otherwise made
+        // against no market at all, so that it trades nothing and rests: see `HaltPolicy::Hold`.
+        let halt = self.halt_at(instrument, time_exchange);
         if let (Some(Halt::State(state)), HaltPolicy::Reject) = (halt, self.halt_policy) {
             return Err(UnindexedOrderError::Rejected(ApiError::NotTrading(
                 state,
                 format!(
                     "cannot amend {cid} on {}: {instrument} is {state}, and HaltPolicy::Reject \
                      refuses an amend until it trades",
+                    order.key.exchange
+                ),
+            )));
+        }
+        if let Some(Halt::Session(SessionHalt::Closed {
+            policy: ClosedSessionPolicy::Reject,
+            opens,
+        })) = halt
+        {
+            return Err(UnindexedOrderError::Rejected(ApiError::NotTrading(
+                VenueTradingState::Closed,
+                format!(
+                    "cannot amend {cid} on {}: {instrument}'s trading session is closed until \
+                     {opens}, and ClosedSessionPolicy::Reject refuses an amend until it opens",
                     order.key.exchange
                 ),
             )));
@@ -6125,9 +6184,10 @@ impl SimulatedVenue {
         };
 
         // While the instrument is not trading, or has resumed but not been observed since, the halt
-        // policy decides the order, before the stale-market gate: a halted market is not judged by
-        // its age. An order already past its own deadline is not asked, since it expires below.
-        if let Some(halt) = self.halt(&request.key.instrument)
+        // policy decides the order, and while its session is closed the closed-session policy,
+        // before the stale-market gate: a halted or closed market is not judged by its age. An
+        // order already past its own deadline is not asked, since it expires below.
+        if let Some(halt) = self.halt_at(&request.key.instrument, now)
             && !matches!(
                 request.state.time_in_force,
                 TimeInForce::GoodTillDate { expiry } if now >= expiry
@@ -6263,8 +6323,22 @@ impl SimulatedVenue {
         }
     }
 
-    /// Why orders on `instrument` do not match now, or `None` while they do: see
-    /// [`VenueInstrumentMarket::matches`].
+    /// Why orders on `instrument` arriving or amended at `at` do not match, or `None` while they
+    /// do: its session is closed ([`ClosedSessionPolicy`]), its feed reports it not trading or
+    /// not yet observed since it resumed ([`HaltPolicy`]), or its session has opened with nothing
+    /// observed since. A closed session comes first, so that an order arriving while closed is
+    /// queued for the open whatever its feed reports.
+    fn halt_at(&mut self, instrument: &InstrumentNameExchange, at: Timestamp) -> Option<Halt> {
+        let session = self.session_halt(instrument, at);
+        match (session, self.halt(instrument)) {
+            (Some(closed @ SessionHalt::Closed { .. }), _) => Some(Halt::Session(closed)),
+            (_, Some(halt)) => Some(halt),
+            (session, None) => session.map(Halt::Session),
+        }
+    }
+
+    /// Why orders on `instrument` do not match now as its feed reports, or `None` while they do:
+    /// see [`VenueInstrumentMarket::matches`].
     fn halt(&self, instrument: &InstrumentNameExchange) -> Option<Halt> {
         let market = self.market(instrument)?;
         if market.trading != VenueTradingState::Trading {
@@ -6273,10 +6347,14 @@ impl SimulatedVenue {
         market.resumed_at.map(Halt::Resumed)
     }
 
-    /// Decides an order arriving while its instrument does not match, as [`HaltPolicy`] says:
-    /// refused under [`HaltPolicy::Reject`] while the instrument is not trading; otherwise held if
-    /// it is a market order, rested uncrossed at `limit` if it is a limit order, and refused if
-    /// its time in force will not wait.
+    /// Decides an order arriving while its instrument does not match, as [`HaltPolicy`] says, or,
+    /// while its session is closed, as its [`ClosedSessionPolicy`] says: refused under
+    /// [`HaltPolicy::Reject`] while the instrument is not trading, under
+    /// [`ClosedSessionPolicy::Reject`] while its session is closed, and under
+    /// [`ClosedSessionPolicy::HoldLimits`] if it is a market order; otherwise held if it is a
+    /// market order, rested uncrossed at `limit` if it is a limit order (queued for the open if
+    /// the session is closed, so that it cannot be amended until then), and refused if its time in
+    /// force will not wait.
     fn open_while_halted(
         &mut self,
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
@@ -6306,6 +6384,31 @@ impl SimulatedVenue {
             return refuse(request, ApiError::NotTrading(state, reason));
         }
 
+        // Queued for the open, if the session is closed and the policy holds what arrives.
+        let queued_until = if let Halt::Session(SessionHalt::Closed { policy, opens }) = halt {
+            let refused = match policy {
+                ClosedSessionPolicy::Reject => Some("ClosedSessionPolicy::Reject refuses an order"),
+                ClosedSessionPolicy::HoldLimits if limit.is_none() => {
+                    Some("ClosedSessionPolicy::HoldLimits refuses a market order")
+                }
+                _ => None,
+            };
+            if let Some(refused) = refused {
+                let reason = format!(
+                    "cannot accept {} on {}: {}'s trading session is closed until {opens}, and \
+                     {refused} until it opens",
+                    request.key.cid, request.key.exchange, request.key.instrument
+                );
+                return refuse(
+                    request,
+                    ApiError::NotTrading(VenueTradingState::Closed, reason),
+                );
+            }
+            Some(opens)
+        } else {
+            None
+        };
+
         if matches!(
             request.state.time_in_force,
             TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill
@@ -6333,14 +6436,45 @@ impl SimulatedVenue {
                     request.key.instrument,
                     request.state.time_in_force
                 )),
+                Halt::Session(SessionHalt::Closed { opens, .. }) => ApiError::NotTrading(
+                    VenueTradingState::Closed,
+                    format!(
+                        "cannot fill {} on {}: {}'s trading session is closed until {opens}, and \
+                         TimeInForce::{} does not wait for it to open",
+                        request.key.cid,
+                        request.key.exchange,
+                        request.key.instrument,
+                        request.state.time_in_force
+                    ),
+                ),
+                // As after a resume: the session is open, and only this simulation has no price
+                // from it yet.
+                Halt::Session(SessionHalt::Unobserved { opened }) => {
+                    ApiError::OrderRejected(format!(
+                        "cannot fill {} on {}: {}'s trading session opened at {opened} and nothing \
+                         has been observed since, and TimeInForce::{} does not wait for a market \
+                         observed in the session",
+                        request.key.cid,
+                        request.key.exchange,
+                        request.key.instrument,
+                        request.state.time_in_force
+                    ))
+                }
             };
             return refuse(request, error);
         }
 
         match limit {
             // Nothing has traded, so the whole quantity rests, and nothing crosses it until the
-            // first observation after the resume.
-            Some(limit) => self.rest_order(request, limit, terms, Decimal::ZERO, deadline),
+            // first observation after the resume, or in the session.
+            Some(limit) => {
+                let cid = request.key.cid.clone();
+                let response = self.rest_order(request, limit, terms, Decimal::ZERO, deadline);
+                if let Some(opens) = queued_until {
+                    self.account.queue_until(&cid, opens);
+                }
+                response
+            }
             None => self.hold_on_arrival(request, market, terms, deadline),
         }
     }
@@ -8545,8 +8679,8 @@ fn validate_time_in_force_supported(
 
         // Works until the session closes, so the venue must know when that is.
         (OrderKind::Limit, TimeInForce::GoodUntilEndOfDay) if !session_close => {
-            "a session close for this instrument (set MockExecutionConfig::session_close or \
-             session_close_overrides, or attach a calendar with \
+            "a session close for this instrument (set MockExecutionConfig::sessions or \
+             session_overrides to a calendar, or attach one with \
              SimulatedVenue::with_session_calendar)"
         }
 
@@ -8706,6 +8840,9 @@ enum Halt {
     /// Its feed reported it trading again at this instant, and nothing fresh has been observed
     /// since.
     Resumed(Timestamp),
+    /// Its session is closed, or has opened with nothing observed since: see
+    /// [`ClosedSessionPolicy`].
+    Session(SessionHalt),
 }
 
 /// How old an instrument's market is when an order arrives — see
@@ -17340,24 +17477,24 @@ mod tests {
         advance(&mut waiting, time(12));
         let _ = waiting.open_order(gtc_buy("waiting", "1"));
         assert!(waiting.account.orders().holds(&instrument_name()));
-        assert!(!waiting.fills_ahead_of(&instrument_name(), &fresh_bar));
+        assert!(!waiting.fills_ahead_of(&instrument_name(), &fresh_bar, waiting.time_exchange()));
 
         // Held for the next bar: any bar releases it, but nothing else does.
         let mut held = venue_holding(NextBarPrice::Open, "10000");
         assert!(
-            !held.fills_ahead_of(&instrument_name(), &fresh_bar),
+            !held.fills_ahead_of(&instrument_name(), &fresh_bar, held.time_exchange()),
             "nothing held yet"
         );
         let _ = held.open_order(ioc_buy("held", "1"));
-        assert!(held.fills_ahead_of(&instrument_name(), &fresh_bar));
-        assert!(held.fills_ahead_of(&instrument_name(), &idle_bar));
-        assert!(!held.fills_ahead_of(&instrument_name(), &tick));
+        assert!(held.fills_ahead_of(&instrument_name(), &fresh_bar, held.time_exchange()));
+        assert!(held.fills_ahead_of(&instrument_name(), &idle_bar, held.time_exchange()));
+        assert!(!held.fills_ahead_of(&instrument_name(), &tick, held.time_exchange()));
 
         // Both: only a bar something traded in releases it.
         let mut both = venue_holding_fresh_bars();
         let _ = both.open_order(gtc_buy("held", "1"));
-        assert!(both.fills_ahead_of(&instrument_name(), &fresh_bar));
-        assert!(!both.fills_ahead_of(&instrument_name(), &idle_bar));
+        assert!(both.fills_ahead_of(&instrument_name(), &fresh_bar, both.time_exchange()));
+        assert!(!both.fills_ahead_of(&instrument_name(), &idle_bar, both.time_exchange()));
     }
 
     /// A venue holding market orders for the next bar something traded in, fed one at `time(1)`
@@ -18046,7 +18183,8 @@ mod tests {
         let bar = ohlc("102", "106", "101", "105");
         assert!(venue.fills_ahead_of(
             &instrument_name(),
-            &MarketObservation::new(traded("105")).with_bar(Some(bar))
+            &MarketObservation::new(traded("105")).with_bar(Some(bar)),
+            venue.time_exchange()
         ));
 
         let events = feed_bar(&mut venue, 13, bar);
@@ -21671,6 +21809,7 @@ mod tests {
     mod amend;
     mod borrow_capacity;
     mod borrow_price_window;
+    mod closed_session;
     mod collateral_ratio;
     mod construction;
     mod corporate_action;
