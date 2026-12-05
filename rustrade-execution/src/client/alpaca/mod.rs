@@ -2235,8 +2235,9 @@ impl ExecutionClient for AlpacaClient {
     /// Fill recovery after a reconnect, and [`fetch_trades`](ExecutionClient::fetch_trades), join
     /// their fills to one listing of the account's orders instead: see `fetch_trades`, "Origins".
     /// Recovery lists only for fills whose origin the stream does not know already, and a
-    /// recovery whose listing fails, stops short, or takes more than a third of the recovery's
-    /// time reports those fills as [`TradeOrigin::Order`], with a warning.
+    /// recovery whose listing fails, stops short, or takes more than a third of the time
+    /// recovery has left when the listing starts reports those fills as [`TradeOrigin::Order`],
+    /// with a warning.
     ///
     /// # Orders done for the day
     ///
@@ -4770,8 +4771,9 @@ async fn recover_fills_or_report(
     known: &SharedKnownLiveOrders,
     origins: &OriginTracker,
 ) {
-    let outcome = match tokio::time::timeout(
-        timeout,
+    let deadline = tokio::time::Instant::now() + timeout;
+    let outcome = match tokio::time::timeout_at(
+        deadline,
         recover_fills(
             http,
             rate_limiter,
@@ -4782,9 +4784,7 @@ async fn recover_fills_or_report(
             dedup,
             known,
             origins,
-            // Well inside recovery's own bound, so a slow listing costs the fills their origins,
-            // not the fills.
-            timeout / 3,
+            deadline,
         ),
     )
     .await
@@ -4860,6 +4860,10 @@ fn fill_recovery_gave_up(
 /// Returns the fills it did not deliver: all of them when the read fails, and those from the
 /// millisecond of the last one read when the read stops at [`MAX_ACTIVITY_PAGES`]. The fills it read are sent
 /// first. A consumer that drops the stream part-way gets `Ok`, as there is no one to report to.
+///
+/// `deadline` is the bound the caller puts on the whole recovery. It does not stop the read
+/// itself; it sizes the orders listing's own bound, a third of the time left when the listing
+/// starts, so the listing never takes the fills past it.
 async fn recover_fills(
     http: &reqwest::Client,
     rate_limiter: &RateLimitTracker,
@@ -4870,7 +4874,7 @@ async fn recover_fills(
     dedup: &SharedDedupCache,
     known: &SharedKnownLiveOrders,
     origins: &OriginTracker,
-    listing_timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(), UnreadFills> {
     // Empty `instruments` means "recover for all subscribed symbols" (same convention as
     // `fetch_trades` / `fetch_open_orders`). Skip the set allocation when not filtering.
@@ -4928,11 +4932,18 @@ async fn recover_fills(
         .filter(|a| requested.admits(&a.symbol) && origins.known_origin(&a.order_id).is_none())
         .map(|a| parse_timestamp(&a.transaction_time))
         .collect();
+    // A fill whose time does not parse is stamped "now", so it lies anywhere up to now: it
+    // bounds the listing's start at `after`, and leaves its end open.
+    let open_ended = unjoined.iter().any(Option::is_none);
     let broker = match (
         unjoined.iter().map(|time| time.unwrap_or(after)).min(),
-        unjoined.iter().flatten().max(),
+        unjoined.iter().flatten().max().filter(|_| !open_ended),
     ) {
         (Some(first), last) => {
+            // A third of the time left before `deadline`, recovery's own bound, so a slow listing
+            // costs the fills their origins, not the fills, however long the activities took.
+            let listing_timeout =
+                deadline.saturating_duration_since(tokio::time::Instant::now()) / 3;
             let listing = tokio::time::timeout(
                 listing_timeout,
                 fetch_broker_order_ids(http, rate_limiter, base, first, last.copied()),
@@ -12373,8 +12384,11 @@ mod tests {
             "2025-01-01T00:00:00Z".parse().expect("valid time")
         }
 
-        /// How long the recovery tests that call `recover_fills` give its orders listing.
-        const LISTING_TIMEOUT: Duration = Duration::from_secs(10);
+        /// The deadline the recovery tests that call `recover_fills` give it: 30 s from now, so
+        /// its orders listing has 10 s.
+        fn recovery_deadline() -> tokio::time::Instant {
+            tokio::time::Instant::now() + Duration::from_secs(30)
+        }
 
         /// One FILL activity as Alpaca serves it. `cum_qty` is omitted entirely when `None`, which
         /// is how the pre-existing fallback path is reached.
@@ -12703,7 +12717,7 @@ mod tests {
                 &dedup,
                 known,
                 &OriginTracker::new(PlacedOrders::default()),
-                LISTING_TIMEOUT,
+                recovery_deadline(),
             )
             .await;
             assert_eq!(outcome, Ok(()), "a full read leaves nothing unrecovered");
@@ -12751,7 +12765,7 @@ mod tests {
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 origins,
-                LISTING_TIMEOUT,
+                recovery_deadline(),
             )
             .await;
             drop(tx);
@@ -14208,9 +14222,14 @@ mod tests {
             let orders: Vec<_> = std::iter::once(listed_order("ord-a", first, Some("broker")))
                 .chain((0..ORDER_PAGE_SIZE).map(|n| listed_order(&format!("ord-{n}"), stuck, None)))
                 .collect();
-            let server =
-                serve_activities(vec![fill_at("a", "SPY", first), fill_at("b", "SPY", later)])
-                    .await;
+            // A fill in the millisecond the listing stopped at is left for the resume too: that
+            // millisecond's orders were not all read.
+            let server = serve_activities(vec![
+                fill_at("a", "SPY", first),
+                fill_at("s", "SPY", stuck),
+                fill_at("b", "SPY", later),
+            ])
+            .await;
             mount_orders(&server, orders).await;
 
             let Ok(read) = client_for(&server)
@@ -14299,6 +14318,121 @@ mod tests {
                 })
                 .collect();
             assert_eq!(origins, [TradeOrigin::Order]);
+        }
+
+        /// Answers an order POST, first noting whether the client order id `cid` was already
+        /// remembered as placed when the request arrived.
+        struct ChecksPlacedCid {
+            placed: PlacedOrders,
+            cid: &'static str,
+            seen: Arc<std::sync::atomic::AtomicBool>,
+            body: serde_json::Value,
+        }
+
+        impl wiremock::Respond for ChecksPlacedCid {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                self.seen.store(
+                    self.placed.contains_order("not-yet-known", Some(self.cid)),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                ResponseTemplate::new(200).set_body_json(self.body.clone())
+            }
+        }
+
+        /// The client order id is remembered before the order is sent, for a plain order and a
+        /// bracket alike: a fill the stream reads before the POST's answer is still this client's.
+        #[tokio::test]
+        async fn the_client_order_id_is_remembered_before_the_order_is_sent() {
+            use crate::client::ExecutionClient;
+
+            let server = MockServer::start().await;
+            let client = client_for(&server);
+            let order = |id: &str, cid: &str, legs: serde_json::Value| {
+                serde_json::json!({
+                    "id": id, "client_order_id": cid, "symbol": "SPY", "qty": "1",
+                    "filled_qty": "0", "status": "new", "side": "buy", "type": "limit",
+                    "time_in_force": "day", "limit_price": "100", "stop_price": null,
+                    "trail_percent": null, "trail_price": null,
+                    "created_at": "2025-04-18T14:30:00Z", "legs": legs,
+                })
+            };
+            let bracket_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let plain_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            Mock::given(method("POST"))
+                .and(path("/v2/orders"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"order_class": "bracket"}),
+                ))
+                .respond_with(ChecksPlacedCid {
+                    placed: client.placed.clone(),
+                    cid: "c-bracket",
+                    seen: Arc::clone(&bracket_seen),
+                    body: order(
+                        "bracket-1",
+                        "c-bracket",
+                        serde_json::json!([{"id": "leg-1"}, {"id": "leg-2"}]),
+                    ),
+                })
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v2/orders"))
+                .respond_with(ChecksPlacedCid {
+                    placed: client.placed.clone(),
+                    cid: "c-placed",
+                    seen: Arc::clone(&plain_seen),
+                    body: order("placed-1", "c-placed", serde_json::Value::Null),
+                })
+                .mount(&server)
+                .await;
+            let instrument = InstrumentNameExchange::new("SPY");
+
+            let placed = client
+                .open_order(OrderRequestOpen {
+                    key: OrderKey {
+                        exchange: ExchangeId::AlpacaBroker,
+                        instrument: &instrument,
+                        strategy: StrategyId::new("s"),
+                        cid: ClientOrderId::new("c-placed"),
+                    },
+                    state: crate::order::request::RequestOpen::new(
+                        Side::Buy,
+                        Some(Decimal::ONE_HUNDRED),
+                        Decimal::ONE,
+                        OrderKind::Limit,
+                        TimeInForce::GoodUntilEndOfDay,
+                    ),
+                })
+                .await;
+            assert!(placed.state.is_accepted(), "{:?}", placed.state);
+            let bracket = client
+                .open_bracket_order(AlpacaBracketOrderRequest::new(
+                    instrument.clone(),
+                    StrategyId::new("s"),
+                    ClientOrderId::new("c-bracket"),
+                    Side::Buy,
+                    Decimal::ONE,
+                    Decimal::ONE_HUNDRED,
+                    Decimal::new(120, 0),
+                    Decimal::new(90, 0),
+                    TimeInForce::GoodUntilEndOfDay,
+                ))
+                .await;
+            assert!(
+                bracket.parent.state.is_accepted(),
+                "{:?}",
+                bracket.parent.state
+            );
+
+            assert!(
+                plain_seen.load(std::sync::atomic::Ordering::SeqCst),
+                "plain order's cid"
+            );
+            assert!(
+                bracket_seen.load(std::sync::atomic::Ordering::SeqCst),
+                "bracket's cid"
+            );
         }
 
         /// An order this client placed, a bracket's legs, the client order ids sent with them, and
@@ -14471,6 +14605,116 @@ mod tests {
                 })
                 .collect();
             assert_eq!(kinds, [format!("trade {}", TradeOrigin::Order)]);
+        }
+
+        /// The listing's bound is a third of the time recovery has left, not of its whole bound:
+        /// after a slow activities read, a slow listing still leaves the fills time to be sent.
+        #[tokio::test]
+        async fn a_slow_listing_after_a_slow_activities_read_does_not_cost_recovery_its_fills() {
+            use crate::trade::TradeOrigin;
+
+            let at = time("2025-04-18T14:30:00Z");
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/account/activities"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([fill_at("a", "SPY", at)]))
+                        .set_delay(Duration::from_millis(1_200)),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v2/orders"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([]))
+                        .set_delay(Duration::from_secs(3_600)),
+                )
+                .mount(&server)
+                .await;
+
+            // 300 ms are left after the activities: the listing gets 100 ms of them. A third of
+            // the whole bound, 500 ms, would run past it and lose the fill.
+            let events =
+                recover_fills_or_report_from(&server, &[], Duration::from_millis(1_500)).await;
+            let kinds: Vec<_> = events
+                .iter()
+                .map(|event| match &event.kind {
+                    AccountEventKind::Trade(trade) => format!("trade {}", trade.origin),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(kinds, [format!("trade {}", TradeOrigin::Order)]);
+        }
+
+        /// A recovered fill whose time does not parse may lie anywhere up to now, so the orders
+        /// listing it joins runs to now: it sends no `until`, though another fill's time parses.
+        #[tokio::test]
+        async fn recovery_lists_orders_to_now_for_a_fill_whose_time_does_not_parse() {
+            let at = time("2025-04-18T14:30:00Z");
+            let mut unparsable = fill_at("b", "SPY", at);
+            unparsable["transaction_time"] = "not a time".into();
+            // Served as is: `ActivitiesVenue` pages by each activity's time.
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/account/activities"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([fill_at("a", "SPY", at), unparsable])),
+                )
+                .mount(&server)
+                .await;
+            mount_orders(&server, vec![]).await;
+
+            let (outcome, _) = recover_fills_from(&server).await;
+
+            assert_eq!(outcome, Ok(()));
+            let Some(requests) = server.received_requests().await else {
+                panic!("requests are recorded");
+            };
+            let listings: Vec<_> = requests
+                .iter()
+                .filter(|request| request.url.path() == "/v2/orders")
+                .map(|request| request.url.query_pairs().any(|(key, _)| key == "until"))
+                .collect();
+            assert_eq!(listings, [false], "one listing, with no `until`");
+        }
+
+        /// The orders listing reads only an order's id, origin and times, so an order missing the
+        /// fields a placed order's answer carries still joins its fill.
+        #[tokio::test]
+        async fn a_listed_order_with_only_its_id_and_origin_joins_its_fill() {
+            use crate::trade::TradeOrigin;
+
+            let at = time("2025-04-18T14:30:00Z");
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v2/account/activities"))
+                .respond_with(ActivitiesVenue {
+                    activities: vec![fill_at("a", "SPY", at)],
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v2/orders"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "ord-a", "origin": "broker"}
+                ])))
+                .mount(&server)
+                .await;
+
+            let (outcome, events) = recover_fills_from(&server).await;
+
+            assert_eq!(outcome, Ok(()));
+            let origins: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    AccountEventKind::Trade(trade) => Some(trade.origin),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(origins, [TradeOrigin::Liquidation]);
         }
 
         /// The path of every request `server` received, in order.
@@ -14858,7 +15102,7 @@ mod tests {
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 &OriginTracker::new(PlacedOrders::default()),
-                LISTING_TIMEOUT,
+                recovery_deadline(),
             )
             .await;
             drop(tx);
@@ -15059,7 +15303,7 @@ mod tests {
                 &new_dedup_cache(),
                 &KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 &OriginTracker::new(PlacedOrders::default()),
-                LISTING_TIMEOUT,
+                recovery_deadline(),
             )
             .await;
             assert_eq!(outcome, Ok(()));

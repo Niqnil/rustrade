@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no request. `fetch_trades` and the stream's fill recovery join the other fills to one listing
   of the account's orders over those fills' span. `fetch_trades` now fails when that listing
   fails, rather than report fills without their origin, and returns `resume` where a listing
-  that stops at its page limit left off.
+  that stops short left off, or fails with `Truncated` when that listing covers none of the
+  fills.
 
 - **A benchmark of shared-socket routing** (`rustrade-data`, `benches/shared_routing`). It times
   the Alpaca, Massive and London Strategic Edge shared connections' read of a frame, which runs
