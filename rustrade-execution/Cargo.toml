@@ -41,7 +41,8 @@ binance = [
     "dep:reqwest012",
     # To give binance-sdk's REST client and WebSocket a rustls + aws-lc-rs TLS that prefers a
     # post-quantum key exchange, verified against the system's trust store. No new crate enters
-    # the graph: reqwest's own `rustls` feature already builds each of these.
+    # the graph: reqwest's own `rustls` feature already builds rustls and the platform verifier,
+    # and binance-sdk builds tokio-tungstenite 0.26.
     "dep:rustls",
     "dep:rustls-platform-verifier",
     "dep:tokio-tungstenite026",

@@ -1370,10 +1370,7 @@ impl RedirectRefused {
 pub(crate) fn rest_agent() -> HttpAgent {
     HttpAgent(Arc::new(|builder| {
         let builder = builder.redirect(reqwest012::redirect::Policy::none());
-        match super::tls::BinanceTls::get() {
-            Some(tls) => builder.use_preconfigured_tls(tls.rest.clone()),
-            None => builder,
-        }
+        super::tls::BinanceTls::apply_rest(super::tls::BinanceTls::get(), builder)
     }))
 }
 

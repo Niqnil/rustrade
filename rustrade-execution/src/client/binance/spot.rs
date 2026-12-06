@@ -8468,7 +8468,8 @@ mod tests {
             assert_eq!(built.timestamp_provider.is_some(), signing.is_some());
             assert!(
                 built.agent.is_some(),
-                "the WS-API session keeps the SDK's default TLS"
+                "the WS-API session keeps the SDK's default TLS (does the test host have system CA \
+                 certificates?)"
             );
         }
     }
