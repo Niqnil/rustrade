@@ -3296,9 +3296,9 @@ impl SimulatedVenue {
     /// observation as a resting fill does. `false` for a bar while the instrument does not match,
     /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing. `false`
     /// for an option's bar with a price that is not positive, which `apply_market` drops. `false`
-    /// when every order held on `instrument` expires at the instant, which `apply_market` retires
-    /// before it releases anything: an order whose deadline it reaches, and every order on an
-    /// option expired at it.
+    /// when the instant retires every order held on `instrument`, as `apply_market` does before it
+    /// releases anything: an order whose deadline it reaches, and every order on an option expired
+    /// at it.
     ///
     /// `time_exchange` is the instant the observation will be applied at, as given to
     /// `apply_market`, which judges the session and the deadlines at it.
