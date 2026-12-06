@@ -176,8 +176,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`SimulatedVenue::fills_ahead_of` agrees with `apply_market` on an option's bar**
   (`rustrade-execution`). `apply_market` drops an option bar with a price that is not positive, so
   such a bar releases no order held for the next bar, but `fills_ahead_of` judged the bar as given
-  and answered `true`. A driver delivering fills ahead of their observation then waited for fills
-  that never came. Both now judge the same observation.
+  and answered `true`. The simulation runner then held such a bar back behind everything queued
+  at or before its instant, as it holds a bar that released a fill, instead of showing it to the
+  engine at once. Both now judge the same observation.
 
 - **`de_str` reads a string wherever the deserializer holds it** (`rustrade-integration`). It,
   and the timestamp readers built on it (`de_str_u64_epoch_ms_as_timestamp`,
