@@ -206,9 +206,10 @@
 //!
 //! - **Trust store.** Certificates are verified against the system's trust store. On Linux these
 //!   are the usual CA bundle paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` where set; OpenSSL's own
-//!   configuration is not read. They are read once per process, when the first client is
-//!   constructed (blocking it while it reads them), so a CA installed later is trusted only after
-//!   a restart.
+//!   configuration is not read. On Linux they are read once per process, when the first client
+//!   is constructed (blocking it while it reads them), so a CA installed later is trusted only
+//!   after a restart; on macOS and Windows the operating system's store is asked at each
+//!   handshake.
 //! - **No CA certificate.** Where none can be read, the clients keep the SDK's default TLS and
 //!   log one `error!`. That holds for the process's life.
 //! - **HTTP/1.1.** REST offers only `http/1.1`, as the SDK's default did.

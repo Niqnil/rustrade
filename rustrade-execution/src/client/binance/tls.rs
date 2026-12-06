@@ -22,8 +22,9 @@
 //!
 //! # Built once per process
 //! The configuration is built on first use, when the first Binance client is constructed, and
-//! kept for the process's life. The platform verifier reads the system's CA certificates then,
-//! from disk, so a certificate installed later is trusted only after a restart.
+//! kept for the process's life. On Linux the platform verifier reads the system's CA certificates
+//! then, from disk, so a certificate installed later is trusted only after a restart; on macOS and
+//! Windows it asks the operating system's store at each handshake.
 //!
 //! # When it cannot be built
 //! The platform verifier fails when the host has no readable CA certificate. The clients then keep
@@ -54,7 +55,7 @@ impl BinanceTls {
     /// The process's TLS for binance-sdk, built on first use, or `None` when it could not be built
     /// (see the module docs), which is logged once. Either outcome holds for the process's life.
     ///
-    /// The first call reads the system's CA certificates from disk, blocking the caller.
+    /// On Linux the first call reads the system's CA certificates from disk, blocking the caller.
     pub(super) fn get() -> Option<&'static Self> {
         static TLS: OnceLock<Option<BinanceTls>> = OnceLock::new();
         TLS.get_or_init(|| match Self::build() {
@@ -181,17 +182,20 @@ mod tests {
     }
 
     /// The ClientHello `client` sends to `listener`, read by [`capture_client_hello`]. Fails,
-    /// rather than hangs, when no connection arrives within ten seconds.
+    /// rather than hangs, when the client and the capture have not both finished within ten
+    /// seconds.
     async fn client_hello_of(
         listener: tokio::net::TcpListener,
         client: impl std::future::Future,
     ) -> Offered {
         let captured = tokio::spawn(capture_client_hello(listener));
-        let _refused = client.await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), captured)
-            .await
-            .expect("a connection to the local listener within 10s (a proxy in the environment?)")
-            .unwrap()
+        tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+            let _refused = client.await;
+            captured.await
+        })
+        .await
+        .expect("a connection to the local listener within 10s (a proxy in the environment?)")
+        .unwrap()
     }
 
     /// The key shares the crate's TLS sends, as named on the wire: `X25519MLKEM768`, then its
@@ -234,13 +238,13 @@ mod tests {
             match kind {
                 // key_share: the list's length, then entries of group, key length and key.
                 0x0033 => {
-                    let mut groups = Vec::new();
+                    let mut shares = Vec::new();
                     let mut entry = data + 2;
                     while entry < data + len {
-                        groups.push(u16_at(entry));
+                        shares.push(u16_at(entry));
                         entry += 4 + usize::from(u16_at(entry + 2));
                     }
-                    key_shares = Some(groups);
+                    key_shares = Some(shares);
                 }
                 // supported_groups: the list's length, then the groups.
                 0x000a => {
@@ -310,6 +314,7 @@ mod tests {
 
         let offered = sdk_rest_client_hello(agent).await;
 
+        assert!(!offered.groups.is_empty(), "a supported_groups extension");
         assert_ne!(offered.groups, crate_groups());
         assert_eq!(offered.alpn, Vec::<Vec<u8>>::new());
     }

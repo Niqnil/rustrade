@@ -110,10 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `X25519MLKEM768` first, verified against the system's trust store as before. Binance's REST hosts
   accept it today; a host that does not, or that speaks only TLS 1.2, gets a classical exchange
   without an extra round trip. On a host with no readable CA certificate the clients keep the SDK's
-  default TLS and log one error. The trust store is read once per process, when the first client is
-  constructed. REST stays on HTTP/1.1. The margin account stream, which does not connect through
-  binance-sdk, is unchanged. OpenSSL stays linked: binance-sdk enables it unconditionally for its
-  WebSocket.
+  default TLS and log one error. On Linux the trust store is read once per process, when the first
+  client is constructed. REST stays on HTTP/1.1. The margin account stream, which does not connect
+  through binance-sdk, is unchanged. OpenSSL stays linked: binance-sdk enables it unconditionally
+  for its WebSocket.
 
 - **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
   quote, LULD and status decoders share the change. Each message names its kind in `T`, and the
