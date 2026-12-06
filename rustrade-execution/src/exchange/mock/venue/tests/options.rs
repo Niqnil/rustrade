@@ -2378,6 +2378,38 @@ fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
     assert_eq!(behind_others.quantity, d("2"), "and left out");
 }
 
+/// Under `NextBar`, an option's bar at its expiry releases nothing: `apply_market` retires the
+/// option's orders as it expires, before it releases what is held. So nothing fills ahead of it.
+#[test]
+fn an_option_bar_at_its_expiry_fills_nothing_ahead_of_it() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    });
+    let bar = MarketObservation::new(traded("2.5")).with_bar(Some(MarketBar::new(
+        d("2"),
+        d("3"),
+        d("1"),
+        d("2.5"),
+    )));
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    assert!(venue.apply_market(&option_name(), bar, time(2)).is_empty());
+    let outcome = venue.open_order(option_request(Side::Buy, "1", None));
+    assert!(outcome.response.state.is_accepted(), "{outcome:?}");
+    assert!(venue.account.orders().holds(&option_name()));
+    assert!(
+        venue.fills_ahead_of(&option_name(), &bar, time(3)),
+        "a bar before the expiry releases it"
+    );
+
+    assert!(!venue.fills_ahead_of(&option_name(), &bar, expiry()));
+    let events = venue.apply_market(&option_name(), bar, expiry());
+    assert!(trades(&events).is_empty(), "{events:?}");
+    assert!(
+        !venue.account.orders().holds(&option_name()),
+        "retired, not held"
+    );
+}
+
 /// Under `NextBar`, a driver asks [`SimulatedVenue::fills_ahead_of`] before it applies an
 /// observation. For an option, the answer must judge the observation `apply_market` will apply,
 /// which drops a bar touching zero: such a bar releases nothing, so nothing fills ahead of it.

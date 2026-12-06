@@ -185,6 +185,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SimulatedVenue::fills_ahead_of` answers `false` when the instant reaches the deadline of every
+  held order** (`rustrade-execution`). `apply_market` retires the orders an instant expires before
+  it releases those held for the next bar: an order whose deadline it reaches, and every order on an
+  option expired at it. `fills_ahead_of` checked only that some order was held, so a bar at the
+  deadline of every held order answered `true` and released nothing. The simulation runner then held
+  such a bar back behind everything queued at or before its instant, instead of showing it to the
+  engine at once. It now asks whether a held order outlives the instant, through the new
+  `OpenOrders::holds_past`.
+
 - **`SimulatedVenue::fills_ahead_of` agrees with `apply_market` on an option's bar**
   (`rustrade-execution`). `apply_market` drops an option bar with a price that is not positive, so
   such a bar releases no order held for the next bar, but `fills_ahead_of` judged the bar as given
