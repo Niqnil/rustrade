@@ -39,6 +39,13 @@ binance = [
     # configuration takes, which hands over a reqwest 0.12 `ClientBuilder`. No new crate enters the
     # graph: it is the SDK's own reqwest.
     "dep:reqwest012",
+    # To give binance-sdk's REST client and WebSocket a rustls + aws-lc-rs TLS that prefers a
+    # post-quantum key exchange, verified against the system's trust store. No new crate enters
+    # the graph: reqwest's own `rustls` feature already builds rustls and the platform verifier,
+    # and binance-sdk builds tokio-tungstenite 0.26.
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:tokio-tungstenite026",
 ]
 ibkr = [
     "dep:ibapi",
@@ -108,7 +115,18 @@ binance-sdk = { version = "=78.3.0", features = ["spot", "margin_trading"], opti
 anyhow = { workspace = true, optional = true }                              # Required: binance-sdk's public API returns anyhow::Result
 # The reqwest major binance-sdk builds its client with, to name `redirect::Policy` for it. Keep it
 # on the SDK's major on each SDK bump: on a mismatch the `HttpAgent` closure no longer compiles.
-reqwest012 = { package = "reqwest", version = "0.12", default-features = false, optional = true }
+# `rustls-tls-manual-roots-no-provider` builds its rustls backend (no provider, no roots) so the
+# agent can hand it a preconfigured config; the roots and the provider come with that config.
+reqwest012 = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"], optional = true }
+# The TLS handed to binance-sdk (see `client::binance::tls`). `aws_lc_rs` for its post-quantum
+# key exchange; no default features, so `prefer-post-quantum` and the rest stay off for the
+# whole graph and the group order is set in code.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+# The tokio-tungstenite major binance-sdk connects its WebSocket with, to name its
+# `Connector::Rustls`. Keep it on the SDK's major on each SDK bump. The rustls feature only adds
+# the variant (and roots this crate never uses: it always passes its own config).
+tokio-tungstenite026 = { package = "tokio-tungstenite", version = "0.26", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 
 # Shared between "alpaca" and "binance" features
 serde_json = { workspace = true, optional = true }

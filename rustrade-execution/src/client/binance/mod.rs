@@ -197,6 +197,28 @@
 //!   ahead of Binance's then carries into their stamps, and keeping the two within bounds is the
 //!   caller's obligation.
 //!
+//! # TLS: a post-quantum key exchange where Binance offers one
+//!
+//! binance-sdk's REST client and its WS-API WebSocket connect over rustls with the aws-lc-rs
+//! provider, in place of the SDK's default system OpenSSL, and offer the hybrid `X25519MLKEM768`
+//! key exchange first. A host that does not support it, or speaks only TLS 1.2, gets a classical
+//! exchange without an extra round trip.
+//!
+//! - **Trust store.** Certificates are verified against the system's trust store. On Linux these
+//!   are the usual CA bundle paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` where set; OpenSSL's own
+//!   configuration is not read. On Linux they are read once per process, when the first client
+//!   is constructed (blocking it while it reads them), so a CA installed later is trusted only
+//!   after a restart; on macOS and Windows the operating system's store is asked at each
+//!   handshake.
+//! - **No CA certificate.** Where none can be read, the clients keep the SDK's default TLS and
+//!   log one `error!`. That holds for the process's life.
+//! - **HTTP/1.1.** REST offers only `http/1.1`, as the SDK's default did.
+//! - **Not covered.** [`BinanceMargin`]'s account stream connects through this workspace's own
+//!   WebSocket stack, not binance-sdk's, and is unchanged. Binance's production spot WS-API
+//!   endpoint speaks TLS 1.2 only, so that connection stays classical until Binance moves it to
+//!   TLS 1.3.
+//! - **OpenSSL stays linked**, since binance-sdk enables it unconditionally for its WebSocket.
+//!
 //! # Logging: `binance_sdk` writes request credentials at `DEBUG`
 //!
 //! Both clients run on the `binance-sdk` crate, whose WebSocket API client logs every outgoing
@@ -241,6 +263,7 @@ mod sdk_errors;
 mod server_time;
 mod shared;
 mod spot;
+mod tls;
 
 pub use commission::{CommissionDiscount, CommissionPart, CommissionRates};
 pub use margin::{

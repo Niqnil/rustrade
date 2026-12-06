@@ -452,7 +452,7 @@ mod tests {
             .api_key("key")
             .api_secret("secret")
             .base_path(server.uri())
-            .agent(super::super::shared::refusing_redirects())
+            .agent(super::super::shared::rest_agent())
             .build()
             .unwrap();
         let answer = binance_sdk::common::utils::send_request::<OrderCancelReplaceResponse>(

@@ -103,6 +103,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The Binance clients connect over rustls with a post-quantum key exchange** (`rustrade-execution`,
+  `binance` feature). binance-sdk's REST client and its WebSocket used the system OpenSSL, which
+  offers the hybrid `X25519MLKEM768` exchange only where that OpenSSL is 3.5 or newer, and never on
+  macOS. The clients now hand the SDK a rustls configuration with the aws-lc-rs provider and
+  `X25519MLKEM768` first, verified against the system's trust store as before. Binance's REST hosts
+  accept it today; a host that does not, or that speaks only TLS 1.2, gets a classical exchange
+  without an extra round trip. On a host with no readable CA certificate the clients keep the SDK's
+  default TLS and log one error. On Linux the trust store is read once per process, when the first
+  client is constructed. REST stays on HTTP/1.1. The margin account stream, which does not connect
+  through binance-sdk, is unchanged. OpenSSL stays linked: binance-sdk enables it unconditionally
+  for its WebSocket.
+
 - **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
   quote, LULD and status decoders share the change. Each message names its kind in `T`, and the
   decoders read it through a serde internally tagged enum, which copies every other field into a

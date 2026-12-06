@@ -1313,7 +1313,7 @@ pub(crate) struct CooldownActive {
     pub(crate) remaining: Duration,
 }
 
-/// A REST answer with a redirect (an HTTP 3xx), which is not followed: see [`refusing_redirects`].
+/// A REST answer with a redirect (an HTTP 3xx), which is not followed: see [`rest_agent`].
 ///
 /// [`rest_call_with_retry`] returns it inside its `anyhow::Error`, and
 /// [`classify_rest_query_error`] and [`classify_rest_order_error`] report it as
@@ -1349,9 +1349,15 @@ impl RedirectRefused {
     }
 }
 
-/// The SDK REST client setting that refuses every redirect, for each REST configuration the
-/// Binance clients build.
+/// The SDK REST client settings for each REST configuration the Binance clients build: every
+/// redirect refused, and this crate's TLS (see [`tls`](super::tls)).
 ///
+/// # TLS
+/// The client takes the rustls configuration [`BinanceTls`](super::tls::BinanceTls) builds, which
+/// prefers a post-quantum key exchange and verifies against the system's trust store, in place of
+/// the SDK's default OpenSSL. Where that configuration cannot be built, the SDK's default stays.
+///
+/// # Redirects
 /// binance-sdk builds its own reqwest client, which by default follows up to ten redirects. On a
 /// redirect to another host reqwest drops only the standard credential headers, not the SDK's
 /// `X-MBX-APIKEY`, so the API key would go to whatever host the redirect named; and a 301 or 302
@@ -1361,9 +1367,10 @@ impl RedirectRefused {
 /// The SDK returns that answer as an ordinary response, so every REST read must check it before
 /// decoding the body: through [`rest_call_with_retry`] (by [`RestAnswer::redirect`]), or with
 /// [`RedirectRefused::of`] where a read decodes the SDK's response itself.
-pub(crate) fn refusing_redirects() -> HttpAgent {
+pub(crate) fn rest_agent() -> HttpAgent {
     HttpAgent(Arc::new(|builder| {
-        builder.redirect(reqwest012::redirect::Policy::none())
+        let builder = builder.redirect(reqwest012::redirect::Policy::none());
+        super::tls::BinanceTls::apply_rest(super::tls::BinanceTls::get(), builder)
     }))
 }
 
@@ -4769,7 +4776,7 @@ mod tests {
                 .api_key("key")
                 .api_secret("secret")
                 .base_path(server.uri())
-                .agent(refusing_redirects())
+                .agent(rest_agent())
                 .build()
                 .unwrap(),
         );
