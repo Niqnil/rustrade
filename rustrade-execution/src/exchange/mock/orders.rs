@@ -510,6 +510,15 @@ impl OpenOrders {
         self.held.contains_key(instrument)
     }
 
+    /// Whether any order held on `instrument` is still working after `at`: one that does not retire
+    /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
+    pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+        self.held_on(instrument)
+            .iter()
+            .filter_map(|cid| self.by_id.get(cid))
+            .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
+    }
+
     /// The orders held on `instrument`, earliest arrival first, still held.
     ///
     /// For a caller that releases some of them and leaves the rest waiting: it

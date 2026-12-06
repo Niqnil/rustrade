@@ -3295,10 +3295,13 @@ impl SimulatedVenue {
     /// [`StaleMarketPolicy::Wait`] or after a halt (see [`HaltPolicy`]), which follows its
     /// observation as a resting fill does. `false` for a bar while the instrument does not match,
     /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing. `false`
-    /// for an option's bar with a price that is not positive, which `apply_market` drops.
+    /// for an option's bar with a price that is not positive, which `apply_market` drops. `false`
+    /// when every order held on `instrument` expires at the instant, which `apply_market` retires
+    /// before it releases anything: an order whose deadline it reaches, and every order on an
+    /// option expired at it.
     ///
     /// `time_exchange` is the instant the observation will be applied at, as given to
-    /// `apply_market`, which judges the session at it.
+    /// `apply_market`, which judges the session and the deadlines at it.
     pub fn fills_ahead_of(
         &self,
         instrument: &InstrumentNameExchange,
@@ -3307,7 +3310,15 @@ impl SimulatedVenue {
     ) -> bool {
         if !matches!(self.market_order_timing, MarketOrderTiming::NextBar(_))
             || observation.bar.is_none()
-            || !self.account.orders().holds(instrument)
+        {
+            return false;
+        }
+        // The instant `apply_market` will take the observation at.
+        let time_exchange = self.not_before_reached(time_exchange);
+        // Judged on the orders still held when `apply_market` releases: it first retires those
+        // the instant expires, in `sweep_expired` and, for an expired option, in `accrue`.
+        if self.option_expired(instrument, time_exchange)
+            || !self.account.orders().holds_past(instrument, time_exchange)
         {
             return false;
         }
@@ -3315,9 +3326,7 @@ impl SimulatedVenue {
         // at is dropped there, and so releases nothing. After the checks above, which it cannot
         // change: it only ever drops a bar.
         let observation = &self.as_applied(instrument, *observation);
-        // The state the observation leaves, which is the one its bar is matched in, at the instant
-        // `apply_market` will take it at.
-        let time_exchange = self.not_before_reached(time_exchange);
+        // The state the observation leaves, which is the one its bar is matched in.
         let (trading, resumed_at) = self
             .market(instrument)
             .map_or((VenueTradingState::Trading, None), |market| {
@@ -8169,6 +8178,17 @@ impl SimulatedVenue {
         self.instruments
             .get(instrument)
             .is_some_and(|instrument| matches!(instrument.kind, InstrumentKind::Option(_)))
+    }
+
+    /// Whether `instrument` is an option this venue knows that has expired at `at`: its expiry is
+    /// at or before it, so [`accrue`](Self::accrue) retires its orders by then.
+    fn option_expired(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+        self.instruments
+            .get(instrument)
+            .is_some_and(|instrument| match &instrument.kind {
+                InstrumentKind::Option(contract) => contract.expiry <= at,
+                _ => false,
+            })
     }
 
     pub fn find_instrument_data(
@@ -17514,6 +17534,43 @@ mod tests {
         let _ = both.open_order(gtc_buy("held", "1"));
         assert!(both.fills_ahead_of(&instrument_name(), &fresh_bar, both.time_exchange()));
         assert!(!both.fills_ahead_of(&instrument_name(), &idle_bar, both.time_exchange()));
+    }
+
+    /// `apply_market` retires the held orders an instant expires before it releases the rest, so
+    /// [`SimulatedVenue::fills_ahead_of`] answers for the orders that outlive it: a bar at the
+    /// deadline of every order held releases nothing, and so fills nothing ahead of it.
+    #[test]
+    fn a_bar_at_the_deadline_of_every_held_order_fills_nothing_ahead_of_it() {
+        let bar =
+            MarketObservation::new(traded("108")).with_bar(Some(ohlc("102", "110", "98", "108")));
+        let good_till = |cid: &str, seconds: i64| {
+            let expiry = time(seconds);
+            market_order(cid, Side::Buy, "1", TimeInForce::GoodTillDate { expiry })
+        };
+
+        let mut venue = venue_holding(NextBarPrice::Open, "10000");
+        let outcome = venue.open_order(good_till("expiring", 5));
+        assert!(outcome.response.state.is_accepted(), "{outcome:?}");
+        assert!(venue.account.orders().holds(&instrument_name()));
+        assert!(
+            venue.fills_ahead_of(&instrument_name(), &bar, time(4)),
+            "a bar before the deadline releases it"
+        );
+        assert!(!venue.fills_ahead_of(&instrument_name(), &bar, time(5)));
+        let events = venue.apply_market(&instrument_name(), bar, time(5));
+        assert!(trades_in(&events).is_empty(), "{events:?}");
+        assert!(
+            !venue.account.orders().holds(&instrument_name()),
+            "retired, not held"
+        );
+
+        // One held order that outlives the instant is enough.
+        let mut venue = venue_holding(NextBarPrice::Open, "10000");
+        let _ = venue.open_order(good_till("expiring", 5));
+        let _ = venue.open_order(good_till("outliving", 6));
+        assert!(venue.fills_ahead_of(&instrument_name(), &bar, time(5)));
+        let events = venue.apply_market(&instrument_name(), bar, time(5));
+        assert_eq!(trades_in(&events).len(), 1, "{events:?}");
     }
 
     /// Only an option's bar touching zero is dropped: an instrument that can trade at zero or below,
