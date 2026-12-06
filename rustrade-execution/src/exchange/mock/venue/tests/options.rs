@@ -2377,3 +2377,37 @@ fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
     assert_eq!(behind_all.quantity, d("1"), "the resting sell of 1 counted");
     assert_eq!(behind_others.quantity, d("2"), "and left out");
 }
+
+/// Under `NextBar`, a driver asks [`SimulatedVenue::fills_ahead_of`] before it applies an
+/// observation. For an option, the answer must judge the observation `apply_market` will apply,
+/// which drops a bar touching zero: such a bar releases nothing, so nothing fills ahead of it.
+#[test]
+fn an_option_bar_touching_zero_releases_nothing_and_fills_nothing_ahead_of_it() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    });
+    let bar = |low: &str| MarketBar::new(d("2"), d("3"), d(low), d("2.5"));
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let first = MarketObservation::new(traded("2.5")).with_bar(Some(bar("1")));
+    assert!(
+        venue
+            .apply_market(&option_name(), first, time(2))
+            .is_empty()
+    );
+    let outcome = venue.open_order(option_request(Side::Buy, "1", None));
+    assert!(outcome.response.state.is_accepted(), "{outcome:?}");
+    assert!(venue.account.orders().holds(&option_name()));
+
+    let zero_low = MarketObservation::new(traded("2.5")).with_bar(Some(bar("0")));
+    assert!(!venue.fills_ahead_of(&option_name(), &zero_low, time(3)));
+    let _ = venue.apply_market(&option_name(), zero_low, time(3));
+    assert!(
+        venue.account.orders().holds(&option_name()),
+        "the bar touching zero released the order fills_ahead_of said it would not"
+    );
+
+    let priced = MarketObservation::new(traded("2.5")).with_bar(Some(bar("1")));
+    assert!(venue.fills_ahead_of(&option_name(), &priced, time(4)));
+    let events = venue.apply_market(&option_name(), priced, time(4));
+    assert_eq!(trades(&events).len(), 1, "{events:?}");
+}
