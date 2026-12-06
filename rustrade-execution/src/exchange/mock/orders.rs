@@ -114,6 +114,17 @@ pub struct RestingOrder {
     /// order or one with no price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_place_since: Option<Timestamp>,
+    /// When the session opens that the order arrived outside of, if it arrived while its
+    /// instrument's session was closed and the venue queued it for the open: until then the venue
+    /// refuses to amend it, as a live broker refuses to replace an order it has queued. See
+    /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy).
+    ///
+    /// The refusal ends at the open itself, not at the order's first match: from the open, the
+    /// order can be amended as any other, against no market until one is observed in the session.
+    /// `None` for every other order. An amend keeps it, though none can be made before it passes,
+    /// and nothing clears it once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_until: Option<Timestamp>,
 }
 
 impl RestingOrder {
@@ -124,6 +135,7 @@ impl RestingOrder {
             reservation,
             deadline: None,
             kept_place_since: None,
+            queued_until: None,
         }
     }
 
@@ -445,6 +457,7 @@ impl OpenOrders {
             reservation,
             deadline: replaced.deadline,
             kept_place_since: None,
+            queued_until: replaced.queued_until,
         };
         match rank {
             Rank::Kept => {
@@ -566,6 +579,14 @@ impl OpenOrders {
             .take_while(|(expiry, _)| *expiry <= now)
             .map(|(_, cid)| cid.clone())
             .collect()
+    }
+
+    /// Marks the order resting under `cid`, if one does, as queued for the open at `until`: see
+    /// [`RestingOrder::queued_until`]. Moves nothing on the book.
+    pub(crate) fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
+        if let Some(resting) = self.by_id.get_mut(cid) {
+            resting.queued_until = Some(until);
+        }
     }
 
     /// Gives each order with no deadline the one `deadline_for` answers for it, if any, and indexes

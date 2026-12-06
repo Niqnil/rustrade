@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    client::mock::{SessionCalendarConfig, SessionCloseOverrides},
+    client::mock::{ClosedSessionPolicy, SessionCalendarConfig, SessionOverrides},
     order::amend::{AmendPatch, AmendTarget, RequestAmend},
 };
 use jiff::{
@@ -51,7 +51,7 @@ fn day() -> TimeInForce {
 }
 
 fn day_config() -> MockExecutionConfig {
-    spot_config("10", "1000000", FeeModelConfig::default()).with_session_close(new_york_close())
+    spot_config("10", "1000000", FeeModelConfig::default()).with_sessions(new_york_close())
 }
 
 fn quote_book(venue: &mut SimulatedVenue, bid: &str, ask: &str, at: Timestamp) {
@@ -114,10 +114,7 @@ fn without_a_session_close_a_day_limit_is_refused_saying_how_to_enable_it() {
     match outcome.response.state {
         OrderState::Inactive(InactiveOrderState::OpenFailed(
             OrderError::UnsupportedTimeInForce { ref reason, .. },
-        )) => assert!(
-            reason.contains("MockExecutionConfig::session_close"),
-            "{reason}"
-        ),
+        )) => assert!(reason.contains("MockExecutionConfig::sessions"), "{reason}"),
         ref other => panic!("a day limit must be refused, got: {other:?}"),
     }
 }
@@ -460,7 +457,7 @@ fn seeded_config(
     time_in_force: TimeInForce,
 ) -> MockExecutionConfig {
     let mut config = spot_config("10", "1000000", FeeModelConfig::default());
-    config.session_close = session_close;
+    config.sessions = session_close.map(Into::into);
     config.initial_state.instruments = vec![InstrumentAccountSnapshot {
         instrument: instrument_name(),
         orders: vec![OrderReport::state_only(Order {
@@ -518,7 +515,10 @@ fn a_seeded_day_order_expires_at_the_close_after_its_acceptance() {
         "no calendar, no deadline"
     );
     let venue = venue
-        .with_session_calendar(new_york_close().calendar())
+        .with_session_calendar(
+            new_york_close().calendar().unwrap(),
+            ClosedSessionPolicy::Off,
+        )
         .unwrap();
     assert_eq!(deadline_of(&venue, "seeded"), Some(monday_close));
 }
@@ -541,7 +541,7 @@ impl SessionCalendar for Unavailable {
 #[test]
 fn a_calendar_that_cannot_answer_refuses_the_day_order_and_moves_nothing() {
     let mut venue = make_market_venue("10", "1000000")
-        .with_session_calendar(Arc::new(Unavailable))
+        .with_session_calendar(Arc::new(Unavailable), ClosedSessionPolicy::Off)
         .unwrap();
     advance(&mut venue, tuesday_morning());
     quote_book(&mut venue, "49000", "49100", tuesday_morning());
@@ -570,7 +570,9 @@ fn a_seeded_day_order_the_calendar_cannot_answer_for_is_an_error() {
     );
 
     assert_eq!(
-        venue.with_session_calendar(Arc::new(Unavailable)).err(),
+        venue
+            .with_session_calendar(Arc::new(Unavailable), ClosedSessionPolicy::Off)
+            .err(),
         Some(VenueConfigError::SessionCalendar(
             CalendarError::unavailable("down for maintenance")
         ))
@@ -605,7 +607,7 @@ impl SessionCalendar for Stuck {
 #[should_panic(expected = "not after")]
 fn a_calendar_breaking_its_contract_panics() {
     let mut venue = make_market_venue("10", "1000000")
-        .with_session_calendar(Arc::new(Stuck))
+        .with_session_calendar(Arc::new(Stuck), ClosedSessionPolicy::Off)
         .unwrap();
     advance(&mut venue, tuesday_morning());
     quote_book(&mut venue, "49000", "49100", tuesday_morning());
@@ -655,8 +657,8 @@ fn venue_from(config: &MockExecutionConfig) -> SimulatedVenue {
 
 #[test]
 fn an_instrument_an_override_matches_closes_under_its_own_calendar() {
-    let by_name = day_config().with_session_close_overrides(
-        SessionCloseOverrides::new().with_name(instrument_name(), late_close()),
+    let by_name = day_config().with_session_overrides(
+        SessionOverrides::new().with_name(instrument_name(), late_close().into()),
     );
     let mut venue = venue_from(&by_name);
 
@@ -669,9 +671,8 @@ fn an_instrument_an_override_matches_closes_under_its_own_calendar() {
     );
 
     // An override for another instrument leaves this one on the venue's close.
-    let elsewhere = day_config().with_session_close_overrides(
-        SessionCloseOverrides::new().with_name("ETHUSDT", late_close()),
-    );
+    let elsewhere = day_config()
+        .with_session_overrides(SessionOverrides::new().with_name("ETHUSDT", late_close().into()));
     let mut venue = venue_from(&elsewhere);
     venue.open_order(limit_request("day", Side::Buy, "1", "48000", day()));
     assert_eq!(
@@ -683,9 +684,8 @@ fn an_instrument_an_override_matches_closes_under_its_own_calendar() {
 #[test]
 fn an_override_alone_lets_only_the_instruments_it_matches_take_a_day_order() {
     let config = |kind| {
-        spot_config("10", "1000000", FeeModelConfig::default()).with_session_close_overrides(
-            SessionCloseOverrides::new().with_kind(kind, late_close()),
-        )
+        spot_config("10", "1000000", FeeModelConfig::default())
+            .with_session_overrides(SessionOverrides::new().with_kind(kind, late_close().into()))
     };
 
     let mut spot = venue_from(&config(InstrumentKindDiscriminant::Spot));
@@ -700,7 +700,7 @@ fn an_override_alone_lets_only_the_instruments_it_matches_take_a_day_order() {
     match outcome.response.state {
         OrderState::Inactive(InactiveOrderState::OpenFailed(
             OrderError::UnsupportedTimeInForce { ref reason, .. },
-        )) => assert!(reason.contains("session_close_overrides"), "{reason}"),
+        )) => assert!(reason.contains("session_overrides"), "{reason}"),
         ref other => panic!("expected a refusal, got: {other:?}"),
     }
 }
@@ -709,8 +709,8 @@ fn an_override_alone_lets_only_the_instruments_it_matches_take_a_day_order() {
 fn an_attached_calendar_replaces_the_venues_close_but_not_an_override() {
     let monday = utc(2026, 11, 9, 15, 0, 0);
     let mut config = seeded_day_config(None, monday);
-    config.session_close_overrides =
-        SessionCloseOverrides::new().with_name(instrument_name(), late_close());
+    config.session_overrides =
+        SessionOverrides::new().with_name(instrument_name(), late_close().into());
     let noon = SessionCalendarConfig::Daily(
         DailySession::new(
             Time::new(9, 30, 0, 0).unwrap(),
@@ -729,7 +729,9 @@ fn an_attached_calendar_replaces_the_venues_close_but_not_an_override() {
     );
 
     // An attached calendar does not move it, nor the close of a new order on the instrument.
-    let mut venue = venue.with_session_calendar(noon.calendar()).unwrap();
+    let mut venue = venue
+        .with_session_calendar(noon.calendar().unwrap(), ClosedSessionPolicy::Off)
+        .unwrap();
     assert_eq!(
         deadline_of(&venue, "seeded"),
         Some(just_after(monday_late_close))
@@ -751,8 +753,8 @@ fn an_attached_calendar_replaces_the_venues_close_but_not_an_override() {
 #[test]
 fn a_seeded_order_that_is_not_a_day_order_is_given_no_deadline() {
     let monday = utc(2026, 11, 9, 15, 0, 0);
-    let config = seeded_config(Some(new_york_close()), monday, gtc()).with_session_close_overrides(
-        SessionCloseOverrides::new().with_name(instrument_name(), late_close()),
+    let config = seeded_config(Some(new_york_close()), monday, gtc()).with_session_overrides(
+        SessionOverrides::new().with_name(instrument_name(), late_close().into()),
     );
 
     let venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
@@ -773,8 +775,8 @@ fn a_restored_seeded_day_order_is_placed_by_its_instruments_override() {
     let snapshot: SimulatedVenueSnapshot =
         serde_json::from_str(&serde_json::to_string(&venue.snapshot()).unwrap()).unwrap();
 
-    let with_override = day_config().with_session_close_overrides(
-        SessionCloseOverrides::new().with_name(instrument_name(), late_close()),
+    let with_override = day_config().with_session_overrides(
+        SessionOverrides::new().with_name(instrument_name(), late_close().into()),
     );
     let restored =
         SimulatedVenue::from_snapshot(&with_override, spot_instruments(), snapshot).unwrap();
@@ -787,8 +789,8 @@ fn a_restored_seeded_day_order_is_placed_by_its_instruments_override() {
 
 #[test]
 fn an_attached_calendar_closes_the_instruments_no_override_matches() {
-    let config = day_config().with_session_close_overrides(
-        SessionCloseOverrides::new().with_kind(InstrumentKindDiscriminant::Option, late_close()),
+    let config = day_config().with_session_overrides(
+        SessionOverrides::new().with_kind(InstrumentKindDiscriminant::Option, late_close().into()),
     );
     let noon = SessionCalendarConfig::Daily(
         DailySession::new(
@@ -799,7 +801,7 @@ fn an_attached_calendar_closes_the_instruments_no_override_matches() {
         .unwrap(),
     );
     let mut venue = venue_from(&config)
-        .with_session_calendar(noon.calendar())
+        .with_session_calendar(noon.calendar().unwrap(), ClosedSessionPolicy::Off)
         .unwrap();
 
     venue.open_order(limit_request("day", Side::Buy, "1", "48000", day()));

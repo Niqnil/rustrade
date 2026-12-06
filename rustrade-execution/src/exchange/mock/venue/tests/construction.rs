@@ -310,12 +310,12 @@ fn a_fee_model_override_no_instrument_matches_is_logged_except_by_kind() {
 }
 
 #[test]
-fn a_session_close_override_spelling_an_underlying_differently_is_refused() {
-    let config = holding("BTC", "USDT").with_session_close_overrides(
-        crate::client::mock::SessionCloseOverrides::new().with_underlying(
+fn a_session_override_spelling_an_underlying_differently_is_refused() {
+    let config = holding("BTC", "USDT").with_session_overrides(
+        crate::client::mock::SessionOverrides::new().with_underlying(
             InstrumentKindDiscriminant::Spot,
             Underlying::new(base(), asset("usdt")),
-            new_york_close(),
+            new_york_close().into(),
         ),
     );
 
@@ -327,17 +327,17 @@ fn a_session_close_override_spelling_an_underlying_differently_is_refused() {
             "USDT",
             btcusdt(),
             "usdt",
-            AssetSource::SessionCloseOverride,
+            AssetSource::SessionOverride,
         )))
     );
 }
 
 #[test]
-fn a_session_close_override_no_instrument_matches_is_logged() {
-    let config = holding("BTC", "USDT").with_session_close_overrides(
-        crate::client::mock::SessionCloseOverrides::new()
-            .with_name("ETHUSDT", new_york_close())
-            .with_kind(InstrumentKindDiscriminant::Future, new_york_close()),
+fn a_session_override_no_instrument_matches_is_logged() {
+    let config = holding("BTC", "USDT").with_session_overrides(
+        crate::client::mock::SessionOverrides::new()
+            .with_name("ETHUSDT", new_york_close().into())
+            .with_kind(InstrumentKindDiscriminant::Future, new_york_close().into()),
     );
 
     let (venue, events) = rustrade_instrument::test_utils::logs::capture(|| {
@@ -352,7 +352,7 @@ fn a_session_close_override_no_instrument_matches_is_logged() {
         .collect::<Vec<_>>();
     assert_eq!(
         warnings,
-        ["session close override names an instrument this venue does not have; it is never used"],
+        ["session override names an instrument this venue does not have; it is never used"],
         "{events:?}"
     );
 }
