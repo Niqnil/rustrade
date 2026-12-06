@@ -58,9 +58,9 @@ use super::shared::{
     convert_open_order_owned_symbol, convert_order_report, dedup_key_from_event, disconnect_error,
     disconnect_lookback, drop_after, gap_failed, gap_time, is_duplicate, is_unknown_order,
     log_unhandled_event, log_unrecognised_frame, new_dedup_cache, parse_user_data_frame,
-    placed_order_state, recovered_order_cids, recovered_order_totals, refusing_redirects,
-    response_decode_error, rest_call_with_retry, rest_read_with_retry, retry_or_end,
-    trailing_params, unix_ms, unreadable_answer,
+    placed_order_state, recovered_order_cids, recovered_order_totals, response_decode_error,
+    rest_agent, rest_call_with_retry, rest_read_with_retry, retry_or_end, trailing_params, unix_ms,
+    unreadable_answer,
 };
 use crate::client::listed_order::ListedOrder;
 use crate::client::log_excerpt::frame_excerpt;
@@ -591,7 +591,7 @@ impl BinanceSpot {
         let builder = ConfigurationRestApi::builder()
             .api_key(config.api_key.clone())
             .api_secret(config.secret_key.clone())
-            .agent(refusing_redirects());
+            .agent(rest_agent());
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
             None => builder,
@@ -725,26 +725,41 @@ impl BinanceSpot {
 
     /// # Panics
     /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
-    #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
     fn build_ws_handle(
         config: &BinanceSpotConfig,
         signing: Option<&SigningClock>,
     ) -> WebsocketApiHandle {
+        let ws_config = Self::ws_config(config, signing);
+        if config.testnet {
+            SpotWsApi::testnet(ws_config)
+        } else {
+            SpotWsApi::production(ws_config)
+        }
+    }
+
+    /// The WS-API configuration [`build_ws_handle`](Self::build_ws_handle) connects with: signed
+    /// with `config`'s credentials, on `signing`'s clock when set, over this crate's TLS.
+    ///
+    /// # Panics
+    /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
+    #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
+    fn ws_config(
+        config: &BinanceSpotConfig,
+        signing: Option<&SigningClock>,
+    ) -> ConfigurationWebsocketApi {
         let mut builder = ConfigurationWebsocketApi::builder()
             .api_key(config.api_key.clone())
             .api_secret(config.secret_key.clone());
         if let Some(signing) = signing {
             builder = builder.timestamp_provider(signing.provider());
         }
-        let ws_config = builder
-            .build()
-            .expect("failed to build Binance WebSocket configuration");
-
-        if config.testnet {
-            SpotWsApi::testnet(ws_config)
-        } else {
-            SpotWsApi::production(ws_config)
+        // This crate's TLS (see `tls`), or the SDK's own where it cannot be built.
+        if let Some(connector) = super::tls::BinanceTls::ws_connector() {
+            builder = builder.agent(connector);
         }
+        builder
+            .build()
+            .expect("failed to build Binance WebSocket configuration")
     }
 
     /// Returns the shared WebSocket session, connecting on the first call.
@@ -8438,6 +8453,24 @@ mod tests {
             .unwrap();
         assert_eq!(order.timeout, ORDER_REST_TIMEOUT_MS);
         assert_eq!(order.retries, 0);
+    }
+
+    /// The WS-API session signs as the REST clients do, and connects over this crate's TLS rather
+    /// than the SDK's default.
+    #[test]
+    fn the_ws_api_session_signs_alike_and_takes_the_crate_tls() {
+        let config = BinanceSpotConfig::new("key".into(), "secret".into());
+        let signing = SigningClock::default();
+        for signing in [None, Some(&signing)] {
+            let built = BinanceSpot::ws_config(&config, signing);
+            assert_eq!(built.api_key.as_deref(), Some("key"));
+            assert_eq!(built.api_secret.as_deref(), Some("secret"));
+            assert_eq!(built.timestamp_provider.is_some(), signing.is_some());
+            assert!(
+                built.agent.is_some(),
+                "the WS-API session keeps the SDK's default TLS"
+            );
+        }
     }
 
     /// Neither REST client follows a redirect: the 3xx itself is the answer.

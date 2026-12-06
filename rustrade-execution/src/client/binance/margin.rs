@@ -84,7 +84,7 @@ use super::shared::{
     classify_rest_symbol_query_error, convert_ended_order, convert_open_order_listing,
     convert_open_order_owned_symbol, dedup_key_from_event, drop_after, gap_failed, gap_time,
     is_duplicate, is_unknown_order, new_dedup_cache, optional_decimal, placed_order_state,
-    recovered_order_cids, recovered_order_totals, refusing_redirects, response_decode_error,
+    recovered_order_cids, recovered_order_totals, response_decode_error, rest_agent,
     rest_call_with_retry, rest_read_with_retry, trailing_params, unreadable_answer,
 };
 use crate::client::listed_order::ListedOrder;
@@ -1085,7 +1085,7 @@ impl BinanceMargin {
             .api_key(config.api_key.clone())
             .api_secret(config.secret_key.clone())
             .base_path(MARGIN_TRADING_REST_API_PROD_URL)
-            .agent(refusing_redirects());
+            .agent(rest_agent());
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
             None => builder,
@@ -6100,7 +6100,7 @@ mod tests {
             .api_key("key")
             .api_secret("secret")
             .base_path(server.uri())
-            .agent(refusing_redirects())
+            .agent(rest_agent())
             .build()
             .unwrap()
     }

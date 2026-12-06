@@ -657,7 +657,7 @@ mod tests {
         let rest = Arc::new(SpotRestApi::from_config(
             ConfigurationRestApi::builder()
                 .base_path(server.uri())
-                .agent(crate::client::binance::shared::refusing_redirects())
+                .agent(crate::client::binance::shared::rest_agent())
                 .build()
                 .unwrap(),
         ));

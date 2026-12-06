@@ -241,6 +241,7 @@ mod sdk_errors;
 mod server_time;
 mod shared;
 mod spot;
+mod tls;
 
 pub use commission::{CommissionDiscount, CommissionPart, CommissionRates};
 pub use margin::{
