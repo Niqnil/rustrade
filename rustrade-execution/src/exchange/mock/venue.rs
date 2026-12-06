@@ -17516,6 +17516,20 @@ mod tests {
         assert!(!both.fills_ahead_of(&instrument_name(), &idle_bar, both.time_exchange()));
     }
 
+    /// Only an option's bar touching zero is dropped: an instrument that can trade at zero or below,
+    /// such as a future or a spread, keeps its bar, which releases the orders held for it.
+    #[test]
+    fn a_bar_touching_zero_on_an_instrument_that_is_not_an_option_releases_the_held_order() {
+        let mut venue = venue_holding(NextBarPrice::Open, "10000");
+        let _ = venue.open_order(ioc_buy("held", "1"));
+        let bar = ohlc("102", "110", "0", "108");
+        let observation = MarketObservation::new(traded("108")).with_bar(Some(bar));
+
+        assert!(venue.fills_ahead_of(&instrument_name(), &observation, time(13)));
+        let events = venue.apply_market(&instrument_name(), observation, time(13));
+        assert_eq!(trades_in(&events).len(), 1, "{events:?}");
+    }
+
     /// A venue holding market orders for the next bar something traded in, fed one at `time(1)`
     /// that closed at 100.
     fn venue_holding_fresh_bars() -> SimulatedVenue {
