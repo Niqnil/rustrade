@@ -101,6 +101,7 @@ fn post_quantum_first() -> CryptoProvider {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
 
