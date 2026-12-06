@@ -3158,10 +3158,7 @@ impl SimulatedVenue {
         // One clock: a request after this tick is stamped, and its deadlines judged, at the tick.
         self.time_exchange_latest = time_exchange;
 
-        let observation = match self.is_option(instrument) {
-            true => priced_only(observation),
-            false => observation,
-        };
+        let observation = self.as_applied(instrument, observation);
         let MarketObservation {
             snapshot,
             depth,
@@ -3297,7 +3294,8 @@ impl SimulatedVenue {
     /// empties the hold. `false` for a fill released by a fresh observation alone, under
     /// [`StaleMarketPolicy::Wait`] or after a halt (see [`HaltPolicy`]), which follows its
     /// observation as a resting fill does. `false` for a bar while the instrument does not match,
-    /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing.
+    /// halted or outside its session (see [`ClosedSessionPolicy`]), which releases nothing. `false`
+    /// for an option's bar with a price that is not positive, which `apply_market` drops.
     ///
     /// `time_exchange` is the instant the observation will be applied at, as given to
     /// `apply_market`, which judges the session at it.
@@ -3313,6 +3311,10 @@ impl SimulatedVenue {
         {
             return false;
         }
+        // Judged on what `apply_market` will apply: an option's bar with a price it cannot trade
+        // at is dropped there, and so releases nothing. After the checks above, which it cannot
+        // change: it only ever drops a bar.
+        let observation = &self.as_applied(instrument, *observation);
         // The state the observation leaves, which is the one its bar is matched in, at the instant
         // `apply_market` will take it at.
         let time_exchange = self.not_before_reached(time_exchange);
@@ -3324,6 +3326,23 @@ impl SimulatedVenue {
         let (trading, resumed_at) = trading_after(trading, resumed_at, observation, time_exchange);
         let closed = self.session_would_gate(instrument, time_exchange, observation.bar.as_ref());
         self.bar_releases(observation, matches_in(trading, resumed_at) && !closed)
+    }
+
+    /// `observation` as this venue applies it to `instrument`: for an option, without the prices
+    /// it cannot trade at (see [`priced_only`]); for anything else, unchanged.
+    ///
+    /// One place for both [`apply_market`](Self::apply_market) and
+    /// [`fills_ahead_of`](Self::fills_ahead_of), so a driver asking ahead is answered about the
+    /// observation the venue will then apply.
+    fn as_applied(
+        &self,
+        instrument: &InstrumentNameExchange,
+        observation: MarketObservation,
+    ) -> MarketObservation {
+        match self.is_option(instrument) {
+            true => priced_only(observation),
+            false => observation,
+        }
     }
 
     /// Whether `observation` carries a bar that releases the orders held for one, given whether it
