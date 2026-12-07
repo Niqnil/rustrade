@@ -35,7 +35,8 @@ pub(super) const BINANCE_SPOT_AMEND: AmendSupport = AmendSupport {
 /// An answer must name the order's id: without it, the amend's outcome is unknown. The price and
 /// kind are the amend's, as an amend changes neither. A quantity or fill the answer does not
 /// state readably is the amend's own: its new quantity, and the fill when it was sent, which the
-/// account stream then brings up to date.
+/// account stream then brings up to date. So an amend a fill overtook, read without its fill,
+/// looks live until the stream reports the order expired.
 pub(super) fn read_amend_answer(
     instrument: &InstrumentNameExchange,
     amended: &AmendTarget,

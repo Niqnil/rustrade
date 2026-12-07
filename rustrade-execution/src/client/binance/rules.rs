@@ -2,8 +2,10 @@
 //!
 //! Both clients check an order against the symbol's [`OrderRules`] before sending it (see
 //! [`PreSendRules`]), and the spot client checks an amend: its symbol must allow amends
-//! (`amendAllowed`), and the order as amended must pass the same rules. The rules come from the **spot** `exchangeInfo`, which is public. Binance
-//! margin has no rules endpoint of its own, and a margin order obeys its pair's spot filters.
+//! (`amendAllowed`), and the order as amended must pass the same rules.
+//!
+//! The rules come from the **spot** `exchangeInfo`, which is public. Binance margin has no rules
+//! endpoint of its own, and a margin order obeys its pair's spot filters.
 //!
 //! # Loading
 //!
