@@ -213,9 +213,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was mapped to `ApiError::OrderAlreadyCancelled`, so a filled order was reported cancelled. The
   status is now read: `filled` maps to `OrderAlreadyFullyFilled`, `canceled` to
   `OrderAlreadyCancelled`, `expired` to `OrderAlreadyExpired`, and any other status to
-  `OrderNotLive`, which says to look the order up. A cancel's 422 saying "already" without naming a
-  status is `OrderNotLive` too; on any other request it is now a refusal on a business rule
-  (`OrderRejected`, or `BalanceInsufficient` when it says "insufficient"). Alpaca answers a
+  `OrderNotLive`, which says to look the order up. Any other 422 on a cancel, which Alpaca documents
+  as the order no longer cancelable, is `OrderNotLive` too, never a refusal that would read as the
+  order still live. On any other request, a 422 that names no status is now a refusal on a business
+  rule (`OrderRejected`, or `BalanceInsufficient` when it says "insufficient"). Alpaca answers a
   repeated cancel of a cancelled order with success, so `OrderAlreadyCancelled` now comes only from
   a 422 that names `canceled`.
 - **`SimulatedVenue::fills_ahead_of` answers `false` when the instant reaches the deadline of every
