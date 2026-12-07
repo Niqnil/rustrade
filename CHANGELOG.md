@@ -274,11 +274,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **`serde_json` 1.0.157 at least, for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.** The workspace
-  requires `serde_json` 1.0.157 and locks it. In earlier releases, with the `raw_value` feature on
-  (the venue clients turn it on), crafted input could overflow the stack while parsing a `Value`,
-  and a venue feed is such input. A `RawValue` read out of a `Map` also skipped validation; this
-  library reads its raw values from text, which that advisory does not affect. An application that
-  locks its own dependencies should update `serde_json` too.
+  requires `serde_json` 1.0.157 and locks it. In earlier releases, when serde_json's `raw_value`
+  feature was on anywhere in the build, crafted input could overflow the stack while parsing a
+  `Value`, and several data clients parse a `Value` from a venue's feed. The `alpaca`, `binance`,
+  `lse`, `massive` and `thetadata` features turn `raw_value` on, and so does the `hyperliquid`
+  feature's dependency tree; the default features do not. A `RawValue` read out of a `Map` also
+  skipped validation; this library reads its raw values from text, which that advisory does not
+  affect. An application that locks its own dependencies should update `serde_json` too.
 
 ## [0.24.0] - 2026-12-03
 
