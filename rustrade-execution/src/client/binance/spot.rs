@@ -1980,9 +1980,9 @@ impl ExecutionClient for BinanceSpot {
     /// - with the symbol's rules enforced (see
     ///   [`BinanceSpotConfig::pre_send_rules`]):
     ///   a symbol whose `exchangeInfo` says it takes no amend (`amendAllowed: false`), with
-    ///   [`AmendRefusal::Venue`], and an amended order that breaks the symbol's lot or notional
-    ///   rules, with the error an open breaking them gets. Binance holds an amend's new quantity to
-    ///   those filters too.
+    ///   [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue), and an amended order that
+    ///   breaks the symbol's lot or notional rules, with the error an open breaking them gets.
+    ///   Binance holds an amend's new quantity to those filters too.
     ///
     /// Binance allows a limited number of amends per order (its `MAX_NUM_ORDER_AMENDS` filter,
     /// 10 when checked): the client does not count them, so the one past the limit is sent and
@@ -10452,7 +10452,10 @@ mod tests {
     async fn an_amend_that_leaves_nothing_to_fill_ends_the_order() {
         let instrument = InstrumentNameExchange::new("BTCUSDT");
         for (answer, held_after) in [
-            (amend_accepted as fn(&serde_json::Value) -> serde_json::Value, true),
+            (
+                amend_accepted as fn(&serde_json::Value) -> serde_json::Value,
+                true,
+            ),
             (amend_filled_up, false),
         ] {
             let (url, _) = ws_api_recording(answer).await;
@@ -10479,7 +10482,10 @@ mod tests {
 
             assert!(response.state.is_ok(), "{:?}", response.state);
             assert_eq!(
-                client.known_live.lock().contains(&ClientOrderId::new("cid")),
+                client
+                    .known_live
+                    .lock()
+                    .contains(&ClientOrderId::new("cid")),
                 held_after,
                 "{:?}",
                 response.state

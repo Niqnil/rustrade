@@ -274,7 +274,7 @@ mod tests {
                 field: AmendField::TriggerPrice
             })
         );
-        assert!(BINANCE_SPOT_AMEND.keeps_id);
+        const { assert!(BINANCE_SPOT_AMEND.keeps_id) };
         assert_eq!(
             BINANCE_SPOT_AMEND.priority,
             AmendPriority::KeptOnQuantityDecrease
