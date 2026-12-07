@@ -122,8 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carried. The result now has the step's scale without the step's own trailing zeros, whether or
   not the value moved: `0.19000` on a step of `0.05` rounds down to `0.15`, and `7` on a step of
   `0.01` comes back as `7.00`. The value is unchanged, so `==` gives the same answers as before.
-  Near the ends of the `Decimal` range a value with no room for that many decimal places keeps as
-  many as it can hold. With no step, a value still comes back as it is.
+  A value with no room for that many decimal places (a large value on a fine step) keeps as many as
+  it can hold. With no step, a value still comes back as it is.
 
 - **The Binance clients connect over rustls with a post-quantum key exchange** (`rustrade-execution`,
   `binance` feature). binance-sdk's REST client and its WebSocket used the system OpenSSL, which

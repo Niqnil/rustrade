@@ -84,16 +84,16 @@ impl ValueRule {
     }
 
     /// The largest multiple of [`step`](Self::step) at or below `value`, counted from zero: the
-    /// grid the pre-send check uses. A value on the grid comes back unchanged, and so does any
-    /// value when there is no step.
+    /// grid the pre-send check uses. A value on the grid comes back with the same value, and so
+    /// does any value when there is no step.
     ///
     /// It does not clamp to [`min`](Self::min) or [`max`](Self::max): rounding down can take a
     /// value below the minimum, down to zero, so check the result before sending it.
     ///
     /// The result has the step's scale, without the step's trailing zeros, whether or not the
     /// value moved: on a step of `0.05` (or `0.0500`), `0.19000` rounds down to `0.15` and
-    /// `0.1` comes back as `0.10`. Near the ends of the [`Decimal`] range, where the value has no
-    /// room for that many decimal places, it has as many as it can hold; the value is the same.
+    /// `0.1` comes back as `0.10`. Where the value has no room for that many decimal places (a
+    /// large value on a fine step), it has as many as it can hold; the value is the same.
     /// With no step, the value comes back as it is, scale included.
     ///
     /// Returns `None` only when a [`Decimal`] cannot hold the result: within a step of the ends
@@ -1160,6 +1160,9 @@ mod tests {
             // A value at a Decimal's full scale, as a quantity worked out by division has.
             (dec!(0.00001), dec!(1) / dec!(3), "0.33333", "0.33334"),
             (dec!(0.05), dec!(-1.07), "-1.10", "-1.05"),
+            // A result of zero has the step's scale too, and no sign.
+            (dec!(0.05), dec!(0.04), "0.00", "0.05"),
+            (dec!(0.05), dec!(-0.04), "-0.05", "0.00"),
         ] {
             assert_eq!(
                 written(stepped(step).round_down(value)),
@@ -1185,6 +1188,12 @@ mod tests {
         assert_eq!(
             written(stepped(dec!(0.3)).round_down(Decimal::MAX)),
             Some(Decimal::MAX.to_string())
+        );
+        // Nowhere near the ends of the range: seven whole digits leave room for 22 places of
+        // the 28 a step of 1e-28 asks for.
+        assert_eq!(
+            written(stepped(dec!(1e-28)).round_down(dec!(1234567.891))),
+            Some("1234567.8910000000000000000000".to_owned())
         );
     }
 
