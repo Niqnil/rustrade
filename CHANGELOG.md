@@ -114,6 +114,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`ibapi` 5.7.0 → 5.8.0** (`rustrade-execution`, `rustrade-data`, `rustrade-instrument`, feature
+  `ibkr`, #1169). The changes that reach the compiled code:
+  - An order no longer sends `refFuturesConId` 0, since `ibapi`'s `Order::default()` now leaves the
+    reference future unset. The field names a reference future, so a stock or option order loses
+    nothing.
+  - IB's notice 165 ("Historical Market Data Service query message") is a warning in every form. It
+    was an error unless it said the data farm connection had succeeded.
+  - Placing an order moves `ibapi`'s own order-id counter past the order's ids. `IbkrClient` numbers
+    orders from its own counter, so the ids it sends are unchanged.
 - **A value rounded onto an order grid comes back at the grid's scale** (`rustrade-execution`).
   `ValueRule::round_down` / `round_up` and `OrderRules::round_quantity_down` / `round_quantity_up`
   returned the input's scale when the value was already on the grid, and the finer of the input's
