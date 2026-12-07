@@ -271,6 +271,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sixth, gamma and theta in the fourth, so results pinned to the bit change once. The
   exercise-region shortcut is unchanged.
 
+### Security
+
+- **`serde_json` 1.0.157 at least, for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.** The workspace
+  requires `serde_json` 1.0.157 and locks it. In earlier releases, with the `raw_value` feature on
+  (the venue clients turn it on), crafted input could overflow the stack while parsing a `Value`,
+  and a venue feed is such input. A `RawValue` read out of a `Map` also skipped validation; this
+  library reads its raw values from text, which that advisory does not affect. An application that
+  locks its own dependencies should update `serde_json` too.
+
 ## [0.24.0] - 2026-12-03
 
 ### Added
