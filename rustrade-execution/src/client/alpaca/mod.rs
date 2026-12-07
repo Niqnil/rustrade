@@ -3868,8 +3868,9 @@ async fn connection_manager(
 
         // Resets the rolling heartbeat deadline, records the receive moment, and clears
         // the backoff once the connection is proven stable.
-        // Pin<&mut Sleep> cannot be passed to a regular function, so a macro avoids
-        // repeating the same block across every message-bearing select! arm.
+        // The block writes several of the loop's locals in place: a closure would hold `&mut`
+        // borrows of them across the `select!`, and a function would need each passed at every
+        // message-bearing arm, so a macro repeats it instead.
         // NOTE: must be defined AFTER the variables it captures for macro hygiene.
         macro_rules! reset_heartbeat {
             () => {
