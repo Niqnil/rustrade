@@ -319,6 +319,39 @@ impl OrderRules {
     ///
     /// Returns `None` when a [`Decimal`] cannot hold the result, as for
     /// [`ValueRule::round_down`], or cannot hold the step of the grid the two steps share.
+    ///
+    /// Each call works out the grid the two steps share. To round many market quantities on the
+    /// same rules, work it out once, as the quantity step of
+    /// [`instrument_spec`](Self::instrument_spec), which is that grid, and round on it with a
+    /// [`ValueRule`]. The results are the same, scale included. A spec cannot be made where the
+    /// shared grid does not fit a [`Decimal`], and a zero step is no grid, as here.
+    ///
+    /// ```
+    /// # use rust_decimal::Decimal;
+    /// # use rust_decimal_macros::dec;
+    /// # use rustrade_execution::{order::OrderKind, rules::{OrderRules, ValueRule}};
+    /// # use rustrade_instrument::instrument::spec::OrderQuantityUnits;
+    /// let stepped = |step| ValueRule::new(Decimal::ZERO, Decimal::ZERO, step);
+    /// // A lot step of 0.05 and a market step of 0.02 share a grid of 0.1.
+    /// let rules = OrderRules::new(
+    ///     ValueRule::default(),
+    ///     stepped(dec!(0.05)),
+    ///     stepped(dec!(0.02)),
+    ///     ValueRule::default(),
+    /// );
+    /// let spec = rules.instrument_spec::<()>(OrderQuantityUnits::Base)?;
+    /// let market_grid = stepped(spec.quantity.increment);
+    /// for quantity in [dec!(0.19), dec!(0.3333)] {
+    ///     // Compared as written, so the scale must match too.
+    ///     assert_eq!(
+    ///         market_grid.round_down(quantity).map(|value| value.to_string()),
+    ///         rules
+    ///             .round_quantity_down(OrderKind::Market, quantity)
+    ///             .map(|value| value.to_string()),
+    ///     );
+    /// }
+    /// # Ok::<(), rustrade_execution::rules::InstrumentSpecError>(())
+    /// ```
     #[must_use]
     pub fn round_quantity_down(&self, kind: OrderKind, quantity: Decimal) -> Option<Decimal> {
         round_down_to(quantity, self.quantity_grid(kind)?)
