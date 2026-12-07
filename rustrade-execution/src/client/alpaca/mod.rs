@@ -7118,7 +7118,8 @@ fn already_in_status(code: Option<i64>, message: &str, lower: &str) -> Option<Un
 /// Classifies an HTTP error status + body into a typed [`ApiError`].
 ///
 /// Used by `rest_with_retry` (for general REST calls) and, through [`parse_cancel_error`], by
-/// `rest_delete_with_retry` (for cancels), so every REST path classifies errors alike.
+/// `rest_delete_with_retry` (for cancels), so every REST path classifies errors alike, except
+/// the cancel's 422 that [`parse_cancel_error`] describes.
 ///
 /// `code` is the body's Alpaca error code, where it has one. It is prefixed to the message of a
 /// refusal, so a caller can see it, except on a 404, whose message says the order was not found.
@@ -8614,12 +8615,22 @@ mod tests {
                 "{message}"
             );
         }
+        assert_eq!(
+            parse_cancel_error(
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                "order is already cancelled"
+            ),
+            UnindexedOrderError::Rejected(ApiError::OrderNotLive(
+                "order is already cancelled".to_owned()
+            ))
+        );
     }
 
     #[test]
     fn test_parse_cancel_error_already_wins_over_insufficient_on_422() {
-        // If Alpaca sends a body containing both "already" and "insufficient",
-        // the "already" arm must win (it appears first in the match).
+        // A 422 naming the order's status says how it ended, which wins over "insufficient" in
+        // the same text.
         assert!(matches!(
             parse_cancel_error(
                 reqwest::StatusCode::UNPROCESSABLE_ENTITY,
