@@ -287,8 +287,9 @@ jobs:
         if: always()
         run: |
           record="$RUNNER_TEMP/mem.log"
-          # `|| true`: the step shell runs with `-e -o pipefail`, and a failure before the sampler
-          # started leaves no record.
+          # A failure before the sampler started leaves no record, and the value prints as `?`. The
+          # step shell is `bash -e` without pipefail, so each pipeline takes its last command's
+          # status and succeeds anyway; `|| true` keeps it so if pipefail is ever turned on.
           peak=$(grep -o 'used=[0-9]*' "$record" 2>/dev/null | cut -d= -f2 | sort -n | tail -1 || true)
           low=$(grep -o 'avail=[0-9]*' "$record" 2>/dev/null | cut -d= -f2 | sort -n | head -1 || true)
           echo "Build memory: peak used ${peak:-?} MB, lowest available ${low:-?} MB, of $(free -m | awk 'NR==2 {print $2}') MB" \
