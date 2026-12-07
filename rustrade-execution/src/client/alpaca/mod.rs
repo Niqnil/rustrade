@@ -1797,8 +1797,8 @@ where
 
 /// Execute a DELETE request, returning an order error on rejection.
 ///
-/// Handles 204 No Content (success) and other 4xx (API rejection, see [`parse_api_error`]). A 404
-/// is read as the order not found only when it is Alpaca's not-found answer (see
+/// Handles 204 No Content (success) and other 4xx (API rejection, see [`parse_cancel_error`]).
+/// A 404 is read as the order not found only when it is Alpaca's not-found answer (see
 /// [`AlpacaApiError::is_not_found`]); any other is refused as [`not_found_refusal`] says. It
 /// waits and retries, and refuses a redirect, as [`send_rate_limited`] says.
 async fn rest_delete_with_retry(
@@ -8605,6 +8605,10 @@ mod tests {
                 "the order status is not cancelable",
                 not_live("the order status is not cancelable"),
             ),
+            (
+                "insufficient buying power",
+                not_live("insufficient buying power"),
+            ),
         ] {
             assert_eq!(
                 parse_cancel_error(
@@ -8624,6 +8628,13 @@ mod tests {
             ),
             UnindexedOrderError::Rejected(ApiError::OrderNotLive(
                 "order is already cancelled".to_owned()
+            ))
+        );
+        // Any other status maps as on every other request: a wrong key is not an order gone.
+        assert_eq!(
+            parse_cancel_error(reqwest::StatusCode::FORBIDDEN, None, "forbidden."),
+            UnindexedOrderError::Rejected(ApiError::Unauthenticated(
+                "forbidden: forbidden.".to_owned()
             ))
         );
     }
