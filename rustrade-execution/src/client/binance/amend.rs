@@ -190,6 +190,21 @@ mod tests {
         );
     }
 
+    /// The answer's quantity is the venue's word on the order and wins over the amend's: an
+    /// answer stating another quantity is read as that quantity.
+    #[test]
+    fn an_answers_quantity_wins_over_the_amends() {
+        let amended = read(
+            serde_json::json!({
+                "transactTime": 1_700_000_000_123_i64,
+                "amendedOrder": { "orderId": 7, "qty": "0.00150000", "executedQty": "0" },
+            }),
+            Decimal::ZERO,
+        )
+        .unwrap();
+        assert_eq!(amended.quantity, dec!(0.0015));
+    }
+
     /// A quantity or fill the answer does not state is the amend's: its new quantity, and the
     /// fill when it was sent.
     #[test]

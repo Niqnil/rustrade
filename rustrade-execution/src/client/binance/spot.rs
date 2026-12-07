@@ -10389,6 +10389,7 @@ mod tests {
             ))
             .await;
 
+        assert_eq!(client.amend_support(), BINANCE_SPOT_AMEND);
         let amended = response.state.unwrap();
         assert_eq!(amended.quantity, Decimal::new(2, 3));
         assert_eq!(amended.open.id, VenueOrderId::Assigned(OrderId::new("7")));
@@ -10433,6 +10434,57 @@ mod tests {
             requests[0]
         );
         assert_eq!(requests[0]["params"]["newClientOrderId"], "cid");
+    }
+
+    /// A WS-API answer accepting an amend of order 7 that found the order filled down to its new
+    /// quantity: Binance makes the amend and expires the order.
+    fn amend_filled_up(request: &serde_json::Value) -> serde_json::Value {
+        let mut answer = amend_accepted(request);
+        let order = &mut answer["result"]["amendedOrder"];
+        order["executedQty"] = request["params"]["newQty"].clone();
+        order["status"] = serde_json::json!("EXPIRED");
+        answer
+    }
+
+    /// An amend whose answer leaves nothing to fill ends the order, so the client no longer holds
+    /// it live; one that leaves some to fill keeps it held.
+    #[tokio::test]
+    async fn an_amend_that_leaves_nothing_to_fill_ends_the_order() {
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        for (answer, held_after) in [
+            (amend_accepted as fn(&serde_json::Value) -> serde_json::Value, true),
+            (amend_filled_up, false),
+        ] {
+            let (url, _) = ws_api_recording(answer).await;
+            let client = client_with_ws_api(url);
+            client.known_live.lock().live(
+                &spot_key("BTCUSDT", "cid"),
+                Decimal::new(3, 3),
+                OrderKind::Limit,
+                &Open::new(
+                    VenueOrderId::Assigned(OrderId::new("7")),
+                    Timestamp::now(),
+                    Decimal::ZERO,
+                ),
+            );
+
+            let response = client
+                .amend_order(amend_request(
+                    &instrument,
+                    VenueOrderId::Assigned(OrderId::new("7")),
+                    lower_to(Decimal::new(2, 3)),
+                    Decimal::ZERO,
+                ))
+                .await;
+
+            assert!(response.state.is_ok(), "{:?}", response.state);
+            assert_eq!(
+                client.known_live.lock().contains(&ClientOrderId::new("cid")),
+                held_after,
+                "{:?}",
+                response.state
+            );
+        }
     }
 
     /// What Binance cannot amend, or what changes nothing it can, is refused without a request:
