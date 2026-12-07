@@ -357,7 +357,8 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// does not say why: the order may have been cancelled, filled or expired, or never placed.
     ///
     /// Binance answers `-2011` "Unknown order sent." and `-2013` "Order does not exist." this way,
-    /// and Hyperliquid "Order was never placed, already canceled, or filled." Unlike
+    /// Hyperliquid "Order was never placed, already canceled, or filled.", and Alpaca a 422 naming
+    /// a status that is not an end (`order is already in "replaced" state`). Unlike
     /// [`OrderAlreadyCancelled`](Self::OrderAlreadyCancelled) and
     /// [`OrderAlreadyFullyFilled`](Self::OrderAlreadyFullyFilled), it does not say how the order
     /// ended, so it may have filled: look the order up
