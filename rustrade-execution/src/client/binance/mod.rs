@@ -126,6 +126,14 @@
 //! - **Cost.** One account read per reconnect: weight 20 on spot, 10 on cross margin, and 10 per
 //!   five isolated pairs.
 //!
+//! # Amending an order
+//!
+//! [`BinanceSpot`] amends an order through Binance's keep-priority amend: it lowers the order's
+//! total quantity in place, and the order keeps its venue order id, its client order id and its
+//! place in the queue. Nothing else can be amended, and [`BinanceMargin`] amends nothing: margin
+//! has no amend. An amend Binance would refuse is refused unsent, the symbol's rules included
+//! (see `amend_order` on [`BinanceSpot`]).
+//!
 //! # Orders amended outside the client
 //!
 //! A spot keep-priority amend made outside this client, such as in Binance's interface or by
@@ -252,6 +260,7 @@
 //! `EnvFilter::from_default_env().add_directive(..)`, gets this backwards: it silently overrides
 //! an explicit request.
 
+mod amend;
 mod cancel_replace;
 mod commission;
 mod margin;

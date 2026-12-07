@@ -36,6 +36,7 @@
 //   report cannot resurrect a retired order as a resting one. That order's filled
 //   quantity is settled instead by the terminal report's own z, or by fetch_open_orders.
 
+use super::amend::{BINANCE_SPOT_AMEND, read_amend_answer};
 use super::cancel_replace::{
     CancelReplaceRequest, CancelTarget, LegsAnswer, open_refused_legs, read_legs, refused_legs,
 };
@@ -85,13 +86,14 @@ use crate::{
     },
     margin::MarginEffect,
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind, UnindexedInactiveOrder,
-        UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, OrderKind, TimeInForce, TimeInForceKind,
+        UnindexedInactiveOrder, UnindexedOrderKey,
+        amend::AmendSupport,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         report::Replaces,
         request::{
-            CancelReplaceAnswer, OnCancelFailure, OrderRequestCancel, OrderRequestOpen,
-            UnindexedOrderResponseCancel,
+            CancelReplaceAnswer, OnCancelFailure, OrderRequestAmend, OrderRequestCancel,
+            OrderRequestOpen, UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
         state::{Cancelled, Open, OrderState, UnindexedOrderState},
     },
@@ -111,9 +113,9 @@ use binance_sdk::{
             MyTradesParams, RestApi,
         },
         websocket_api::{
-            OrderCancelParams, OrderPlaceParams, OrderPlaceSideEnum, OrderPlaceTimeInForceEnum,
-            OrderPlaceTypeEnum, UserDataStreamSubscribeSignatureParams, WebsocketApi,
-            WebsocketApiHandle,
+            OrderAmendKeepPriorityParams, OrderCancelParams, OrderPlaceParams, OrderPlaceSideEnum,
+            OrderPlaceTimeInForceEnum, OrderPlaceTypeEnum, UserDataStreamSubscribeSignatureParams,
+            WebsocketApi, WebsocketApiHandle,
         },
     },
 };
@@ -161,8 +163,10 @@ pub struct BinanceSpotConfig {
     pub testnet: bool,
 
     /// Whether an order is checked against its symbol's tick, lot and notional rules before it
-    /// is sent. Defaults to [`PreSendRules::Enforce`]. See
-    /// [`BinanceSpot::open_order`](crate::client::ExecutionClient::open_order).
+    /// is sent, and an amend also against whether its symbol takes one (`amendAllowed`).
+    /// Defaults to [`PreSendRules::Enforce`]. See
+    /// [`BinanceSpot::open_order`](crate::client::ExecutionClient::open_order) and
+    /// [`BinanceSpot::amend_order`](crate::client::ExecutionClient::amend_order).
     #[serde(default)]
     pub pre_send_rules: PreSendRules,
 
@@ -1954,6 +1958,158 @@ impl ExecutionClient for BinanceSpot {
                 .ok()?;
         let target = CancelTarget::new(cancel.state.id.as_ref(), &cancel.key.cid)?;
         Some(self.send_cancel_replace(cancel, open, target, fields, on_cancel_failure))
+    }
+
+    /// Binance spot's Order Amend Keep Priority: an order's quantity can be lowered, and nothing
+    /// else changed. The order keeps its order id, its client order id (sent again as the new
+    /// one) and its place in the queue
+    /// ([`AmendPriority::KeptOnQuantityDecrease`](crate::order::amend::AmendPriority::KeptOnQuantityDecrease)).
+    ///
+    /// A simulated venue standing in for Binance spot matches it with
+    /// [`AmendConfig`](crate::client::mock::AmendConfig) `price: Unsupported`,
+    /// `quantity: DecreaseOnly`, `multi_field: false` and `reassign_id: false`. It does not model
+    /// a symbol that takes no amend (`amendAllowed: false`), Binance's limit on amends per order,
+    /// or an amend that a fill overtakes, since its amends and its fills never interleave.
+    fn amend_support(&self) -> AmendSupport {
+        BINANCE_SPOT_AMEND
+    }
+
+    /// Sends `order.amend.keepPriority` over the WS-API session, as cancels and opens go,
+    /// addressing the order by its order id when it has one, else by its client order id, and
+    /// resending that client order id so that Binance does not issue a random one. An order id
+    /// that is not numeric, which Binance never issues, is logged as an error and the client order
+    /// id used instead.
+    ///
+    /// Refused without a request:
+    /// - an amend [`amend_support`](Self::amend_support) does not permit, or one
+    ///   [`RequestAmend::amended`](crate::order::amend::RequestAmend::amended) refuses;
+    /// - with the symbol's rules enforced (see
+    ///   [`BinanceSpotConfig::pre_send_rules`]):
+    ///   a symbol whose `exchangeInfo` says it takes no amend (`amendAllowed: false`), with
+    ///   [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue), and an amended order that
+    ///   breaks the symbol's lot or notional rules, with the error an open breaking them gets.
+    ///   Binance holds an amend's new quantity to those filters too.
+    ///
+    /// Binance allows a limited number of amends per order (its `MAX_NUM_ORDER_AMENDS` filter,
+    /// 10 when checked): the client does not count them, so the one past the limit is sent and
+    /// Binance's refusal is answered as [`OrderError::Rejected`].
+    ///
+    /// An amend can find the order filled further than when it was sent, down to the new
+    /// quantity or below it. Binance then makes the amend and expires the order, and the answer is
+    /// `Ok` with nothing left to fill, which ends the order.
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let instrument = request.key.instrument;
+        let refused = |key, error| OrderEvent {
+            key,
+            state: Err(error),
+        };
+
+        let amended = match BINANCE_SPOT_AMEND
+            .permits(&request.state)
+            .and_then(|()| request.state.amended())
+        {
+            Ok(amended) => amended,
+            Err(refusal) => return refused(key, OrderError::AmendRefused(refusal)),
+        };
+
+        if let Err(error) = self
+            .rules
+            .check_amend(
+                instrument.name(),
+                amended.side,
+                amended.kind,
+                amended.price,
+                amended.quantity,
+            )
+            .await
+        {
+            return refused(key, error);
+        }
+
+        let ws = match self.get_ws_api().await {
+            Ok(ws) => ws,
+            Err(unavailable) => return refused(key, unavailable.into_order_error()),
+        };
+
+        // SDK constraint: the builder takes owned Strings.
+        let mut params_builder =
+            OrderAmendKeepPriorityParams::builder(instrument.name().to_string(), amended.quantity)
+                .new_client_order_id(key.cid.0.to_string());
+        params_builder = match request.state.id.assigned() {
+            Some(order_id) => match order_id.0.parse::<i64>() {
+                Ok(id) => params_builder.order_id(id),
+                Err(_) => {
+                    // Binance's order ids are numeric, so this is corrupted state. The client
+                    // order id is the best address left, but if a rename freed it and a new order
+                    // took it, the amend reaches that order instead, so it is logged as an error.
+                    error!(
+                        order_id = %order_id.0,
+                        "BinanceSpot amend: exchange orderId not parseable as i64, falling back to clientOrderId"
+                    );
+                    params_builder.orig_client_order_id(key.cid.0.to_string())
+                }
+            },
+            None => params_builder.orig_client_order_id(key.cid.0.to_string()),
+        };
+        let params = match params_builder.build() {
+            Ok(params) => params,
+            Err(e) => {
+                error!(%e, "BinanceSpot failed to build amend order params");
+                return refused(
+                    key,
+                    OrderError::Rejected(ApiError::OrderRejected(e.to_string())),
+                );
+            }
+        };
+
+        let sent_ms = unix_ms();
+        let result = ws.order_amend_keep_priority(params).await;
+        if let Ok(response) = &result {
+            self.rate_limiter
+                .observe_ws_api(response.rate_limits.as_deref(), sent_ms);
+        }
+        match result {
+            Ok(response) => match response.data() {
+                Ok(data) => {
+                    let answer =
+                        read_amend_answer(instrument, &amended, request.state.filled, &data);
+                    if let Ok(made) = &answer {
+                        // Held at its new quantity, or ended when nothing is left to fill.
+                        self.known_live
+                            .lock()
+                            .live(&key, made.quantity, made.kind, &made.open);
+                    }
+                    OrderEvent { key, state: answer }
+                }
+                Err(e) => refused(
+                    key,
+                    unreadable_answer(ExchangeId::BinanceSpot, &e.to_string()),
+                ),
+            },
+            Err(e) => {
+                // As for a cancel: a venue response leaves the session up, a transport failure
+                // drops it and leaves the outcome unknown.
+                if let Some(order_err) = classify_ws_order_error(&e, instrument) {
+                    self.rate_limiter.after_failure(&e).await;
+                    if let OrderError::Rejected(api @ ApiError::RateLimit { .. }) = &order_err {
+                        self.rate_limiter.on_rate_limited(api.retry_after());
+                    }
+                    refused(key, order_err)
+                } else {
+                    self.clear_ws_api().await;
+                    refused(
+                        key,
+                        UnindexedOrderError::Connectivity(ConnectivityError::Socket(format!(
+                            "{e:#}"
+                        ))),
+                    )
+                }
+            }
+        }
     }
 
     /// Each balance is stamped 5 s before its request was sent, as is each in
@@ -10124,5 +10280,552 @@ mod tests {
                 "{requests:?}"
             );
         }
+    }
+
+    /// A local WS-API server answering every request with `answer`, given the request, and
+    /// keeping each request it was sent. Returns its URL and the requests.
+    async fn ws_api_recording(
+        answer: fn(&serde_json::Value) -> serde_json::Value,
+    ) -> (String, Arc<parking_lot::Mutex<Vec<serde_json::Value>>>) {
+        use futures::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let url = ws_server({
+            let requests = Arc::clone(&requests);
+            move |stream| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = ws.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let response = answer(&request);
+                        requests.lock().push(request);
+                        if ws.send(Message::text(response.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        (url, requests)
+    }
+
+    /// A request's parameter as a decimal, sent as a JSON string or number.
+    fn decimal_param(request: &serde_json::Value, name: &str) -> Option<Decimal> {
+        match &request["params"][name] {
+            serde_json::Value::String(text) => Decimal::from_str(text).ok(),
+            serde_json::Value::Number(number) => Decimal::from_str(&number.to_string()).ok(),
+            _ => None,
+        }
+    }
+
+    /// An amend of the resting BUY LIMIT 0.003 BTCUSDT at 30,000 under `cid`, setting `patch`,
+    /// with `filled` filled, addressed by `id`.
+    fn amend_request(
+        instrument: &InstrumentNameExchange,
+        id: VenueOrderId,
+        patch: crate::order::amend::AmendPatch,
+        filled: Decimal,
+    ) -> OrderRequestAmend<ExchangeId, &InstrumentNameExchange> {
+        crate::order::OrderEvent {
+            key: OrderKey {
+                exchange: ExchangeId::BinanceSpot,
+                instrument,
+                strategy: StrategyId::new("strategy"),
+                cid: ClientOrderId::new("cid"),
+            },
+            state: crate::order::amend::RequestAmend::new(
+                id,
+                patch,
+                crate::order::amend::AmendTarget {
+                    side: Side::Buy,
+                    price: Some(Decimal::from(30_000)),
+                    quantity: Decimal::new(3, 3),
+                    kind: OrderKind::Limit,
+                    time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    reduce_only: None,
+                },
+                filled,
+            ),
+        }
+    }
+
+    /// The patch lowering the order to `quantity`.
+    fn lower_to(quantity: Decimal) -> crate::order::amend::AmendPatch {
+        crate::order::amend::AmendPatch::default().with_quantity(quantity)
+    }
+
+    /// A WS-API answer accepting an amend of order 7, at the quantity it asked for.
+    fn amend_accepted(request: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": request["id"],
+            "status": 200,
+            "result": {
+                "transactTime": 1_700_000_000_123_i64,
+                "executionId": 3,
+                "amendedOrder": {
+                    "symbol": "BTCUSDT", "orderId": 7, "clientOrderId": "cid",
+                    "price": "30000.00", "qty": request["params"]["newQty"],
+                    "executedQty": "0.00000000", "status": "NEW", "type": "LIMIT", "side": "BUY",
+                },
+            },
+        })
+    }
+
+    /// An amend is sent as `order.amend.keepPriority` for the order's id, with its new total
+    /// quantity and its own client order id as the new one, so Binance keeps it; the answer is
+    /// the order at its new quantity, under the same id.
+    #[tokio::test]
+    async fn an_amend_lowers_the_order_by_its_id_and_keeps_its_client_order_id() {
+        let (url, requests) = ws_api_recording(amend_accepted).await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        let response = client
+            .amend_order(amend_request(
+                &instrument,
+                VenueOrderId::Assigned(OrderId::new("7")),
+                lower_to(Decimal::new(2, 3)),
+                Decimal::ZERO,
+            ))
+            .await;
+
+        assert_eq!(client.amend_support(), BINANCE_SPOT_AMEND);
+        let amended = response.state.unwrap();
+        assert_eq!(amended.quantity, Decimal::new(2, 3));
+        assert_eq!(amended.open.id, VenueOrderId::Assigned(OrderId::new("7")));
+        assert_eq!(amended.price, Some(Decimal::from(30_000)));
+        assert_eq!(amended.previous_id, None);
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let request = &requests[0];
+        assert_eq!(request["method"], "order.amend.keepPriority");
+        assert_eq!(request["params"]["symbol"], "BTCUSDT");
+        assert_eq!(request["params"]["orderId"], 7);
+        assert_eq!(decimal_param(request, "newQty"), Some(Decimal::new(2, 3)));
+        assert_eq!(request["params"]["newClientOrderId"], "cid");
+        assert!(
+            request["params"].get("origClientOrderId").is_none(),
+            "{request}"
+        );
+    }
+
+    /// An order the venue has not named is amended by its client order id.
+    #[tokio::test]
+    async fn an_amend_of_an_order_without_a_venue_id_names_its_client_order_id() {
+        let (url, requests) = ws_api_recording(amend_accepted).await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        let response = client
+            .amend_order(amend_request(
+                &instrument,
+                VenueOrderId::ClientAssigned,
+                lower_to(Decimal::new(2, 3)),
+                Decimal::ZERO,
+            ))
+            .await;
+
+        assert!(response.state.is_ok(), "{:?}", response.state);
+        let requests = requests.lock();
+        assert_eq!(requests[0]["params"]["origClientOrderId"], "cid");
+        assert!(
+            requests[0]["params"].get("orderId").is_none(),
+            "{:?}",
+            requests[0]
+        );
+        assert_eq!(requests[0]["params"]["newClientOrderId"], "cid");
+    }
+
+    /// A WS-API answer accepting an amend of order 7 that found the order filled down to its new
+    /// quantity: Binance makes the amend and expires the order.
+    fn amend_filled_up(request: &serde_json::Value) -> serde_json::Value {
+        let mut answer = amend_accepted(request);
+        let order = &mut answer["result"]["amendedOrder"];
+        order["executedQty"] = request["params"]["newQty"].clone();
+        order["status"] = serde_json::json!("EXPIRED");
+        answer
+    }
+
+    /// An amend whose answer leaves nothing to fill ends the order, so the client no longer holds
+    /// it live; one that leaves some to fill keeps it held.
+    #[tokio::test]
+    async fn an_amend_that_leaves_nothing_to_fill_ends_the_order() {
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        for (answer, held_after) in [
+            (
+                amend_accepted as fn(&serde_json::Value) -> serde_json::Value,
+                true,
+            ),
+            (amend_filled_up, false),
+        ] {
+            let (url, _) = ws_api_recording(answer).await;
+            let client = client_with_ws_api(url);
+            client.known_live.lock().live(
+                &spot_key("BTCUSDT", "cid"),
+                Decimal::new(3, 3),
+                OrderKind::Limit,
+                &Open::new(
+                    VenueOrderId::Assigned(OrderId::new("7")),
+                    Timestamp::now(),
+                    Decimal::ZERO,
+                ),
+            );
+
+            let response = client
+                .amend_order(amend_request(
+                    &instrument,
+                    VenueOrderId::Assigned(OrderId::new("7")),
+                    lower_to(Decimal::new(2, 3)),
+                    Decimal::ZERO,
+                ))
+                .await;
+
+            assert!(response.state.is_ok(), "{:?}", response.state);
+            assert_eq!(
+                client
+                    .known_live
+                    .lock()
+                    .contains(&ClientOrderId::new("cid")),
+                held_after,
+                "{:?}",
+                response.state
+            );
+        }
+    }
+
+    /// An amend that leaves some to fill holds the order at its new quantity: a fill reaching
+    /// that quantity, short of the old one, then ends it.
+    #[tokio::test]
+    async fn an_amend_holds_the_order_at_its_new_quantity() {
+        let (url, _) = ws_api_recording(amend_accepted).await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        client.known_live.lock().live(
+            &spot_key("BTCUSDT", "cid"),
+            Decimal::new(3, 3),
+            OrderKind::Limit,
+            &Open::new(
+                VenueOrderId::Assigned(OrderId::new("7")),
+                Timestamp::now(),
+                Decimal::ZERO,
+            ),
+        );
+
+        let response = client
+            .amend_order(amend_request(
+                &instrument,
+                VenueOrderId::Assigned(OrderId::new("7")),
+                lower_to(Decimal::new(2, 3)),
+                Decimal::ZERO,
+            ))
+            .await;
+        assert!(response.state.is_ok(), "{:?}", response.state);
+
+        client
+            .known_live
+            .lock()
+            .observe(&UnindexedAccountEvent::new(
+                ExchangeId::BinanceSpot,
+                AccountEventKind::Trade(Trade::new(
+                    TradeId::new("t"),
+                    OrderId::new("7"),
+                    instrument.clone(),
+                    StrategyId::unknown(),
+                    Timestamp::now(),
+                    Side::Buy,
+                    Decimal::from(30_000),
+                    Decimal::new(2, 3),
+                    Some(Decimal::new(2, 3)),
+                    AssetFees::new(AssetNameExchange::new("usdt"), Decimal::ZERO, None),
+                )),
+            ));
+        assert!(
+            !client
+                .known_live
+                .lock()
+                .contains(&ClientOrderId::new("cid")),
+            "a fill of the new quantity ends the order"
+        );
+    }
+
+    /// An amend's answer holds an order the client did not hold, since the venue says it is
+    /// live, but not one the client has seen end, whose end may have reached it first.
+    #[tokio::test]
+    async fn an_amend_holds_an_unheld_order_but_not_an_ended_one() {
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        for (seen_ended, held_after) in [(false, true), (true, false)] {
+            let (url, _) = ws_api_recording(amend_accepted).await;
+            let client = client_with_ws_api(url);
+            if seen_ended {
+                client.known_live.lock().ended(&ClientOrderId::new("cid"));
+            }
+
+            let response = client
+                .amend_order(amend_request(
+                    &instrument,
+                    VenueOrderId::Assigned(OrderId::new("7")),
+                    lower_to(Decimal::new(2, 3)),
+                    Decimal::ZERO,
+                ))
+                .await;
+
+            assert!(response.state.is_ok(), "{:?}", response.state);
+            assert_eq!(
+                client
+                    .known_live
+                    .lock()
+                    .contains(&ClientOrderId::new("cid")),
+                held_after,
+                "seen ended: {seen_ended}"
+            );
+        }
+    }
+
+    /// An order id Binance could not have issued (not numeric) is not sent: the order is
+    /// addressed by its client order id instead.
+    #[tokio::test]
+    async fn an_amend_of_an_order_with_a_non_numeric_id_names_its_client_order_id() {
+        let (url, requests) = ws_api_recording(amend_accepted).await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        let response = client
+            .amend_order(amend_request(
+                &instrument,
+                VenueOrderId::Assigned(OrderId::new("abc")),
+                lower_to(Decimal::new(2, 3)),
+                Decimal::ZERO,
+            ))
+            .await;
+
+        assert!(response.state.is_ok(), "{:?}", response.state);
+        let requests = requests.lock();
+        assert_eq!(requests[0]["params"]["origClientOrderId"], "cid");
+        assert!(
+            requests[0]["params"].get("orderId").is_none(),
+            "{:?}",
+            requests[0]
+        );
+    }
+
+    /// What Binance cannot amend, or what changes nothing it can, is refused without a request:
+    /// a price, a raise, and a quantity not above what has filled.
+    #[tokio::test]
+    async fn an_amend_binance_cannot_make_is_refused_unsent() {
+        use crate::error::{AmendField, AmendRefusal};
+
+        let (url, requests) = ws_api_recording(amend_accepted).await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        let id = || VenueOrderId::Assigned(OrderId::new("7"));
+
+        for (patch, filled, refusal) in [
+            (
+                crate::order::amend::AmendPatch::default().with_price(Decimal::from(29_000)),
+                Decimal::ZERO,
+                AmendRefusal::Unsupported {
+                    field: AmendField::Price,
+                },
+            ),
+            (
+                lower_to(Decimal::new(4, 3)),
+                Decimal::ZERO,
+                AmendRefusal::Increase {
+                    field: AmendField::Quantity,
+                },
+            ),
+            (
+                lower_to(Decimal::new(2, 3)),
+                Decimal::new(2, 3),
+                AmendRefusal::QuantityNotAboveFilled {
+                    filled: Decimal::new(2, 3),
+                },
+            ),
+        ] {
+            let response = client
+                .amend_order(amend_request(&instrument, id(), patch, filled))
+                .await;
+            assert_eq!(response.state, Err(OrderError::AmendRefused(refusal)));
+        }
+        assert!(requests.lock().is_empty(), "nothing was sent");
+    }
+
+    /// A WS-API answer refusing an amend as Binance does past its amend limit.
+    fn amend_limit_reached(request: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": request["id"],
+            "status": 400,
+            "error": { "code": -2038, "msg": "Filter failure: MAX_NUM_ORDER_AMENDS" },
+        })
+    }
+
+    /// A venue's refusal of an amend is a rejection, so the order is as it was, and the session
+    /// stays open.
+    #[tokio::test]
+    async fn a_refused_amend_is_a_rejection_and_keeps_the_session() {
+        let (url, _) = ws_api_recording(amend_limit_reached).await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        let response = client
+            .amend_order(amend_request(
+                &instrument,
+                VenueOrderId::Assigned(OrderId::new("7")),
+                lower_to(Decimal::new(2, 3)),
+                Decimal::ZERO,
+            ))
+            .await;
+
+        assert!(
+            matches!(
+                &response.state,
+                Err(OrderError::Rejected(ApiError::OrderRejected(msg)))
+                    if msg.contains("MAX_NUM_ORDER_AMENDS")
+            ),
+            "{:?}",
+            response.state
+        );
+        assert!(
+            client.ws_api.read().await.is_some(),
+            "the session stays open"
+        );
+    }
+
+    /// A spot client of `client_with_ws_api`, enforcing the rules a mock `exchangeInfo` lists for
+    /// BTCUSDT as `symbol` (the listing's own JSON).
+    async fn client_enforcing_rules(
+        ws_url: String,
+        symbol: serde_json::Value,
+    ) -> (BinanceSpot, wiremock::MockServer) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "symbols": [symbol] })),
+            )
+            .mount(&server)
+            .await;
+        let mut client = client_with_ws_api(ws_url);
+        client.rules = Arc::new(RulesLoader::new(
+            PreSendRules::Enforce,
+            Arc::new(SpotRestApi::from_config(
+                ConfigurationRestApi::builder()
+                    .api_key("key")
+                    .api_secret("secret")
+                    .base_path(server.uri())
+                    .build()
+                    .unwrap(),
+            )),
+            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
+        ));
+        (client, server)
+    }
+
+    /// A symbol Binance lists with `amendAllowed: false` takes no amend: refused unsent, as an
+    /// amend Binance cannot make.
+    #[tokio::test]
+    async fn an_amend_on_a_symbol_that_takes_none_is_refused_unsent() {
+        use crate::error::AmendRefusal;
+
+        let (url, requests) = ws_api_recording(amend_accepted).await;
+        let (client, _server) = client_enforcing_rules(
+            url,
+            serde_json::json!({
+                "symbol": "BTCUSDT", "status": "TRADING", "amendAllowed": false, "filters": [],
+            }),
+        )
+        .await;
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        let response = client
+            .amend_order(amend_request(
+                &instrument,
+                VenueOrderId::Assigned(OrderId::new("7")),
+                lower_to(Decimal::new(2, 3)),
+                Decimal::ZERO,
+            ))
+            .await;
+
+        assert!(
+            matches!(
+                &response.state,
+                Err(OrderError::AmendRefused(AmendRefusal::Venue(msg))) if msg.contains("BTCUSDT")
+            ),
+            "{:?}",
+            response.state
+        );
+        assert!(requests.lock().is_empty(), "nothing was sent");
+    }
+
+    /// The amended order is held to the symbol's rules as an open is, since Binance holds an
+    /// amend's new quantity to them: off the lot step, or under the minimum notional at the
+    /// order's price, it is refused unsent. On both, it is sent.
+    #[tokio::test]
+    async fn an_amend_breaking_the_symbols_rules_is_refused_unsent() {
+        use crate::error::{Bound, BoundsViolation, OrderField, PrecisionLimit};
+
+        let (url, requests) = ws_api_recording(amend_accepted).await;
+        let (client, _server) = client_enforcing_rules(
+            url,
+            serde_json::json!({
+                "symbol": "BTCUSDT", "status": "TRADING", "amendAllowed": true,
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.00001", "maxQty": "9000", "stepSize": "0.00001"},
+                    {"filterType": "NOTIONAL", "minNotional": "5", "applyMinToMarket": true, "maxNotional": "9000000", "applyMaxToMarket": false, "avgPriceMins": 5},
+                ],
+            }),
+        )
+        .await;
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        let amend = |quantity| {
+            client.amend_order(amend_request(
+                &instrument,
+                VenueOrderId::Assigned(OrderId::new("7")),
+                lower_to(quantity),
+                Decimal::ZERO,
+            ))
+        };
+
+        let off_step = amend(Decimal::new(2_5, 6)).await;
+        assert!(
+            matches!(
+                &off_step.state,
+                Err(OrderError::InvalidPrecision(violation))
+                    if violation.field == OrderField::Quantity
+                        && matches!(violation.limit, PrecisionLimit::NotOnGrid { .. })
+            ),
+            "{:?}",
+            off_step.state
+        );
+        // 0.0001 at 30,000 is a notional of 3, under the minimum of 5.
+        let under_notional = amend(Decimal::new(1, 4)).await;
+        assert!(
+            matches!(
+                &under_notional.state,
+                Err(OrderError::OutOfBounds(violation))
+                    if *violation == BoundsViolation::new(
+                        OrderField::Notional,
+                        Bound::Min,
+                        Decimal::from(5),
+                        Decimal::from(3),
+                    )
+            ),
+            "{:?}",
+            under_notional.state
+        );
+        assert!(requests.lock().is_empty(), "nothing was sent");
+
+        let allowed = amend(Decimal::new(2, 3)).await;
+        assert!(allowed.state.is_ok(), "{:?}", allowed.state);
+        assert_eq!(requests.lock().len(), 1);
     }
 }

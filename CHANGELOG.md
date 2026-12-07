@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Binance spot amends a resting order's quantity in place** (`rustrade-execution`, feature
+  `binance`). `BinanceSpot` now declares and carries amends through Binance's keep-priority amend
+  (`order.amend.keepPriority`): an order's total quantity can be lowered, nothing else, and the
+  order keeps its order id, its client order id and its place in the queue. What Binance would
+  refuse is refused before sending: a raise, a price or trigger change, a symbol whose
+  `exchangeInfo` says it takes no amend, and, with the symbol's rules enforced, a new quantity off
+  the lot step or under the minimum notional, which Binance checks on an amend as on an open.
+  Binance's limit on amends per order is left to Binance. An amend a fill overtook, down to what has
+  filled, is made by Binance and ends the order. Binance margin has no amend and still refuses every
+  one.
+
 - **The simulated venue can stop trading outside an instrument's session** (`rustrade-execution`,
   `rustrade`; **breaking**). A venue read only its calendar's closes, for day orders' deadlines,
   so it matched every order at every hour: an order sent after the close, or one resting
