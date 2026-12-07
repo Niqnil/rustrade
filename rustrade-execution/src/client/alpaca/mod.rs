@@ -7081,6 +7081,30 @@ fn map_position_intent(side: Side, reduce_only: ReduceOnly) -> AlpacaPositionInt
     }
 }
 
+/// Reads a 422 saying an order has already ended, which Alpaca answers to a request on it as
+/// `order is already in "<status>" state` (code 42210000), naming the order's status.
+///
+/// A status that proves how the order ended maps to that end: `filled` to
+/// [`OrderAlreadyFullyFilled`](ApiError::OrderAlreadyFullyFilled), `canceled` to
+/// [`OrderAlreadyCancelled`](ApiError::OrderAlreadyCancelled), `expired` to
+/// [`OrderAlreadyExpired`](ApiError::OrderAlreadyExpired). Any other status, such as `replaced` or
+/// `pending_cancel`, or a message naming none, does not say the order ended or how:
+/// [`OrderNotLive`](ApiError::OrderNotLive), with the message, so the caller looks the order up.
+///
+/// Alpaca answers a cancel of an order already cancelled with success, not this 422.
+fn already_ended(message: &str, lower: &str) -> crate::error::UnindexedApiError {
+    match lower
+        .split('"')
+        .nth(1)
+        .filter(|_| lower.contains("already in \""))
+    {
+        Some("filled") => ApiError::OrderAlreadyFullyFilled,
+        Some("canceled" | "cancelled") => ApiError::OrderAlreadyCancelled,
+        Some("expired") => ApiError::OrderAlreadyExpired,
+        _ => ApiError::OrderNotLive(message.to_owned()),
+    }
+}
+
 /// Classifies an HTTP error status + body into a typed [`ApiError`].
 ///
 /// Used by both `rest_with_retry` (for general REST calls) and `rest_delete_with_retry`
@@ -7105,10 +7129,9 @@ fn parse_api_error(
     // Compute lowercase once for all match guards that inspect the message body.
     let lower = message.to_ascii_lowercase();
     match status.as_u16() {
-        // Match "already" before "insufficient": if Alpaca ever sends a 422 body
-        // containing both substrings, this arm wins and maps to OrderAlreadyCancelled,
-        // which is more specific than BalanceInsufficient.
-        422 if lower.contains("already") => ApiError::OrderAlreadyCancelled,
+        // Match "already" before "insufficient": a 422 body containing both says how the order
+        // ended, which is more specific than BalanceInsufficient.
+        422 if lower.contains("already") => already_ended(message, &lower),
         422 => parse_business_refusal(code, message, &lower),
         401 => ApiError::Unauthenticated(format!("unauthorized: {message}")),
         // A 403 means one of two things, told apart by the code. Without one, it is Alpaca's
@@ -8507,18 +8530,52 @@ mod tests {
         assert!(is_options_or_equity_symbol("AAPL250418P00145000"));
     }
 
+    /// A 422 naming the status an order already ended in maps to that end, as Alpaca answers a
+    /// cancel of a filled order (`order is already in "filled" state`, checked on paper). A
+    /// status that does not say how it ended, or none, is `OrderNotLive`, to be looked up.
     #[test]
-    fn test_parse_order_error_already_cancelled() {
-        // Locks in match arm ordering: a 422 with "already" but NOT "insufficient"
-        // must map to OrderAlreadyCancelled, not BalanceInsufficient.
-        assert!(matches!(
-            parse_order_error(
-                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-                None,
-                "order is already cancelled"
+    fn a_422_naming_how_the_order_ended_maps_to_that_end() {
+        let not_live = |message: &str| ApiError::OrderNotLive(message.to_owned());
+        for (message, expected) in [
+            (
+                r#"order is already in "filled" state"#,
+                ApiError::OrderAlreadyFullyFilled,
             ),
-            UnindexedOrderError::Rejected(ApiError::OrderAlreadyCancelled)
-        ));
+            (
+                r#"order is already in "canceled" state"#,
+                ApiError::OrderAlreadyCancelled,
+            ),
+            (
+                r#"order is already in "expired" state"#,
+                ApiError::OrderAlreadyExpired,
+            ),
+            (
+                r#"order is already in "replaced" state"#,
+                not_live(r#"order is already in "replaced" state"#),
+            ),
+            (
+                r#"order is already in "pending_cancel" state"#,
+                not_live(r#"order is already in "pending_cancel" state"#),
+            ),
+            (
+                "order is already cancelled",
+                not_live("order is already cancelled"),
+            ),
+            (
+                r#"symbol "filled" is already in use"#,
+                not_live(r#"symbol "filled" is already in use"#),
+            ),
+        ] {
+            assert_eq!(
+                parse_order_error(
+                    reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                    Some(42210000),
+                    message
+                ),
+                UnindexedOrderError::Rejected(expected),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -8529,7 +8586,7 @@ mod tests {
             parse_order_error(
                 reqwest::StatusCode::UNPROCESSABLE_ENTITY,
                 None,
-                "order already cancelled due to insufficient margin"
+                r#"order is already in "canceled" state: insufficient margin"#
             ),
             UnindexedOrderError::Rejected(ApiError::OrderAlreadyCancelled)
         ));
