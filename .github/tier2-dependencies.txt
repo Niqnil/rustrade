@@ -587,7 +587,7 @@ ibapi=5.7.0  # 2026-11-08 | Financial protocol, community-maintained, no officia
 #     TickType::ComboImpliedBid/Ask (TickType is not #[non_exhaustive]; our matches have wildcards),
 #     blocking `is_terminated()` on subscriptions, `HistoricalScheduleBuilder::trading_hours`.
 #   rustrade compiles unchanged: `cargo check --locked --workspace --all-targets --all-features` is warning-free.
-binance-sdk=78.3.0  # 2026-11-30 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=80.1.0  # 2026-12-08 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1193,6 +1193,31 @@ binance-sdk=78.3.0  # 2026-11-30 | Exchange SDK, signing/IO. PINNED: the clients
 # deps); `[features]` adds `stock_options` (in `all`, not `default`). Our Cargo.lock delta is binance-sdk's
 # version + checksum, plus `tempfile`'s getrandom edge re-pointed 0.3.4 -> 0.4.2 (both already in the tree;
 # 0.3.4 stays for ahash, jobserver and rand_core): zero packages added or removed.
+# CONSUMER-SIDE API CHURN: NONE.
+#
+# Re-verified against the =80.1.0 crates.io source on 2026-12-08 (78.3.0 -> 80.1.0, two majors, the whole
+# delta read). .crate sha256 69dbc871da945f4ae15c01b6ef9c33fb8f73e2338f42ea070077eb9f84264b8e matches the
+# index and the PR's Cargo.lock; publisher unchanged (solutionsGH, 2026-11-30); published from git
+# cf941822cd2acdeccc31f5ffa5076b02586206b7. No CHANGELOG ships in the crate.
+# `src/common/` is BYTE-IDENTICAL to 78.3.0 (utils.rs md5 789335de5bdf445e6d598411b730680b, websocket.rs
+# b66fb659138af42f6bbb37663189dc3c), as are lib.rs and build.rs, so every internal in use, the REST error
+# mapping (utils.rs:878-936), the disconnected-connection property and the TLS hooks hold BY CONSTRUCTION:
+# `build_client` still applies our `HttpAgent` last (utils.rs:427-428), and the WebSocket still connects
+# through `connect_async_tls_with_config` with the agent's connector. `[dependencies]` identical, so the
+# SDK stays on tokio-tungstenite 0.26 (our renamed `tokio-tungstenite026` still matches) and reqwest 0.12.
+# What changed: generated code. `margin_trading`: doc comments only (rest_api/mod.rs). `spot`: doc
+# comments; `NewOrderResponse` and `SorOrderResponse` gain optional fields; `DeleteOpenOrdersResponseInner`
+# gains order-list fields and two models; the OCO `above_iceberg_qty`/`below_iceberg_qty` parameters move
+# from `i64` to `Decimal`. The clients use none of these types. The rest is coin-futures and
+# portfolio-margin algo-order and download-link endpoints and tokenized-stock corporate actions, behind
+# features the clients don't enable.
+# Security: PASS. `unsafe` count in src/ 17 in both versions, the same sites; URL literal set unchanged
+# (the 22 added URLs are developers.binance.com doc links); no new env, filesystem, process, `include_*!`
+# or encoded-blob sites. Both standing caveats carry forward unchanged (the user-agent env read, now
+# utils.rs:458; the DEBUG log of the signed WS request, websocket.rs:2156).
+# Dependency surface: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` and `[features]`
+# identical; only `[[example]]` entries added. Our Cargo.lock delta is binance-sdk's version + checksum:
+# zero packages added or removed.
 # CONSUMER-SIDE API CHURN: NONE.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
