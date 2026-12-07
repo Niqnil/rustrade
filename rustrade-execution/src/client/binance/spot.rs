@@ -2045,7 +2045,7 @@ impl ExecutionClient for BinanceSpot {
                 Err(_) => {
                     // Binance's order ids are numeric, so this is corrupted state. The client
                     // order id is the best address left, but if a rename freed it and a new order
-                    // took it, the amend reaches that order instead: error!, not warn!.
+                    // took it, the amend reaches that order instead, so it is logged as an error.
                     error!(
                         order_id = %order_id.0,
                         "BinanceSpot amend: exchange orderId not parseable as i64, falling back to clientOrderId"
@@ -10554,6 +10554,39 @@ mod tests {
                 .contains(&ClientOrderId::new("cid")),
             "a fill of the new quantity ends the order"
         );
+    }
+
+    /// An amend's answer holds an order the client did not hold, since the venue says it is
+    /// live, but not one the client has seen end, whose end may have reached it first.
+    #[tokio::test]
+    async fn an_amend_holds_an_unheld_order_but_not_an_ended_one() {
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        for (seen_ended, held_after) in [(false, true), (true, false)] {
+            let (url, _) = ws_api_recording(amend_accepted).await;
+            let client = client_with_ws_api(url);
+            if seen_ended {
+                client.known_live.lock().ended(&ClientOrderId::new("cid"));
+            }
+
+            let response = client
+                .amend_order(amend_request(
+                    &instrument,
+                    VenueOrderId::Assigned(OrderId::new("7")),
+                    lower_to(Decimal::new(2, 3)),
+                    Decimal::ZERO,
+                ))
+                .await;
+
+            assert!(response.state.is_ok(), "{:?}", response.state);
+            assert_eq!(
+                client
+                    .known_live
+                    .lock()
+                    .contains(&ClientOrderId::new("cid")),
+                held_after,
+                "seen ended: {seen_ended}"
+            );
+        }
     }
 
     /// An order id Binance could not have issued (not numeric) is not sent: the order is
