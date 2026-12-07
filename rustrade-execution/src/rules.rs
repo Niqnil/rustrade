@@ -90,9 +90,11 @@ impl ValueRule {
     /// It does not clamp to [`min`](Self::min) or [`max`](Self::max): rounding down can take a
     /// value below the minimum, down to zero, so check the result before sending it.
     ///
-    /// A value already on the grid comes back as it is. One that has to move takes the scale of
-    /// `value` or `step`, whichever is finer, so it may carry trailing zeros: `0.19000` rounds
-    /// down to `0.15000` on a step of `0.05`.
+    /// The result has the step's scale, without the step's trailing zeros, whether or not the
+    /// value moved: on a step of `0.05` (or `0.0500`), `0.19000` rounds down to `0.15` and
+    /// `0.1` comes back as `0.10`. Near the ends of the [`Decimal`] range, where the value has no
+    /// room for that many decimal places, it has as many as it can hold; the value is the same.
+    /// With no step, the value comes back as it is, scale included.
     ///
     /// Returns `None` only when a [`Decimal`] cannot hold the result: within a step of the ends
     /// of its range, or where the result needs more digits than it has.
@@ -160,7 +162,7 @@ fn round_down_to(value: Decimal, step: Option<Decimal>) -> Option<Decimal> {
     // `%` takes the sign of `value`, so `value - remainder` is the neighbour toward zero.
     let remainder = value % step;
     if remainder.is_zero() {
-        return Some(value);
+        return Some(at_grid_scale(value, step));
     }
     let toward_zero = value - remainder;
     let rounded = if remainder.is_sign_negative() {
@@ -178,7 +180,7 @@ fn round_up_to(value: Decimal, step: Option<Decimal>) -> Option<Decimal> {
     };
     let remainder = value % step;
     if remainder.is_zero() {
-        return Some(value);
+        return Some(at_grid_scale(value, step));
     }
     let toward_zero = value - remainder;
     let rounded = if remainder.is_sign_negative() {
@@ -189,10 +191,18 @@ fn round_up_to(value: Decimal, step: Option<Decimal>) -> Option<Decimal> {
     on_grid(rounded, step)
 }
 
-/// `value` if it is a multiple of `step`. A difference that needs more digits than a `Decimal`
-/// holds is rounded, which can take it off the grid: then there is no answer.
+/// `value` at `step`'s scale if it is a multiple of `step`. A difference that needs more digits
+/// than a `Decimal` holds is rounded, which can take it off the grid: then there is no answer.
 fn on_grid(value: Decimal, step: Decimal) -> Option<Decimal> {
-    (value % step).is_zero().then_some(value)
+    (value % step).is_zero().then(|| at_grid_scale(value, step))
+}
+
+/// `value`, a multiple of `step`, at `step`'s scale less its trailing zeros. Exact: a multiple of
+/// `step` has no nonzero digit past that scale, so scaling down drops only zeros, and scaling up
+/// stops at the finest scale the value has room for rather than change it.
+fn at_grid_scale(mut value: Decimal, step: Decimal) -> Decimal {
+    value.rescale(step.normalize().scale());
+    value
 }
 
 /// The smallest step whose grid lies on both `a`'s and `b`'s, their least common multiple, or
@@ -1094,17 +1104,68 @@ mod tests {
         assert_eq!(rule.round_up(dec!(1.07)), Some(dec!(1.10)));
         assert_eq!(rule.round_down(dec!(0.04)), Some(dec!(0)));
         assert_eq!(rule.round_up(dec!(0.01)), Some(dec!(0.05)));
-        // A value that moves takes the finer scale; one on the grid keeps its own.
+    }
+
+    /// The result's digits as written, which `==` on a `Decimal` ignores.
+    fn written(result: Option<Decimal>) -> Option<String> {
+        result.map(|value| value.to_string())
+    }
+
+    #[test]
+    fn a_result_has_the_steps_scale_whether_or_not_the_value_moved() {
+        // (step, value, rounded down, rounded up)
+        for (step, value, down, up) in [
+            // Finer than the step: a value that moves and one that is on the grid.
+            (dec!(0.05), dec!(0.19000), "0.15", "0.20"),
+            (dec!(0.05), dec!(0.15000), "0.15", "0.15"),
+            // Coarser than the step.
+            (dec!(0.005), dec!(0.1), "0.100", "0.100"),
+            (dec!(0.01), dec!(7), "7.00", "7.00"),
+            // A step written with trailing zeros adds none.
+            (dec!(0.0500), dec!(0.19), "0.15", "0.20"),
+            (dec!(10.0), dec!(17.5), "10", "20"),
+            // A value at a Decimal's full scale, as a quantity worked out by division has.
+            (dec!(0.00001), dec!(1) / dec!(3), "0.33333", "0.33334"),
+            (dec!(0.05), dec!(-1.07), "-1.10", "-1.05"),
+        ] {
+            assert_eq!(
+                written(stepped(step).round_down(value)),
+                Some(down.to_owned()),
+                "down {step} {value}"
+            );
+            assert_eq!(
+                written(stepped(step).round_up(value)),
+                Some(up.to_owned()),
+                "up {step} {value}"
+            );
+        }
+        // No step, no grid: the value keeps its own scale.
         assert_eq!(
-            rule.round_down(dec!(0.19000))
-                .map(|value| value.to_string()),
-            Some("0.15000".to_owned())
+            written(ValueRule::default().round_down(dec!(0.19000))),
+            Some("0.19000".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_value_with_no_room_for_the_steps_scale_keeps_the_scale_it_can_hold() {
+        // Decimal::MAX is a multiple of 0.3 but has all 96 bits in use, so no decimal place.
+        assert_eq!(
+            written(stepped(dec!(0.3)).round_down(Decimal::MAX)),
+            Some(Decimal::MAX.to_string())
+        );
+    }
+
+    #[test]
+    fn a_rounded_quantity_has_the_shared_grids_scale() {
+        // Steps 0.05 and 0.02 share a grid of 0.1.
+        let rules = two_quantity_steps();
+        assert_eq!(
+            written(rules.round_quantity_down(OrderKind::Market, dec!(0.1900))),
+            Some("0.1".to_owned())
         );
         assert_eq!(
-            stepped(dec!(0.005))
-                .round_down(dec!(0.10))
-                .map(|value| value.to_string()),
-            Some("0.10".to_owned())
+            written(rules.round_quantity_down(OrderKind::Limit, dec!(0.1900))),
+            Some("0.15".to_owned())
         );
     }
 
