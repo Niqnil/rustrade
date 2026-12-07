@@ -114,6 +114,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A value rounded onto an order grid comes back at the grid's scale** (`rustrade-execution`).
+  `ValueRule::round_down` / `round_up` and `OrderRules::round_quantity_down` / `round_quantity_up`
+  returned the input's scale when the value was already on the grid, and the finer of the input's
+  and the step's when it moved. A quantity worked out by division, at a `Decimal`'s full scale of
+  28, came back with a long tail of zeros, which its string form and anything serialised from it
+  carried. The result now has the step's scale without the step's own trailing zeros, whether or
+  not the value moved: `0.19000` on a step of `0.05` rounds down to `0.15`, and `7` on a step of
+  `0.01` comes back as `7.00`. The value is unchanged, so `==` gives the same answers as before.
+  A value with no room for that many decimal places (a large value on a fine step) keeps as many as
+  it can hold. With no step, a value still comes back as it is.
+
 - **The Binance clients connect over rustls with a post-quantum key exchange** (`rustrade-execution`,
   `binance` feature). binance-sdk's REST client and its WebSocket used the system OpenSSL, which
   offers the hybrid `X25519MLKEM768` exchange only where that OpenSSL is 3.5 or newer, and never on
@@ -279,6 +290,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   half to four). Prices and vega and rho change in about the ninth significant digit, delta in the
   sixth, gamma and theta in the fourth, so results pinned to the bit change once. The
   exercise-region shortcut is unchanged.
+
+### Security
+
+- **`serde_json` 1.0.157 at least, for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.** The workspace
+  requires `serde_json` 1.0.157 and locks it. In earlier releases, when serde_json's `raw_value`
+  feature was on anywhere in the build, crafted input could overflow the stack while parsing a
+  `Value`, and several data clients parse a `Value` from a venue's feed. The `alpaca`, `binance`,
+  `lse`, `massive` and `thetadata` features turn `raw_value` on, and so does the `hyperliquid`
+  feature's dependency tree; the default features do not. A `RawValue` read out of a `Map` also
+  skipped validation; this library reads its raw values from text, which that advisory does not
+  affect. An application that locks its own dependencies should update `serde_json` too.
 
 ## [0.24.0] - 2026-12-03
 
