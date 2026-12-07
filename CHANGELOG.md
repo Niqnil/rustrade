@@ -114,6 +114,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A value rounded onto an order grid comes back at the grid's scale** (`rustrade-execution`).
+  `ValueRule::round_down` / `round_up` and `OrderRules::round_quantity_down` / `round_quantity_up`
+  returned the input's scale when the value was already on the grid, and the finer of the input's
+  and the step's when it moved. A quantity worked out by division, at a `Decimal`'s full scale of
+  28, came back with a long tail of zeros, which its string form and anything serialised from it
+  carried. The result now has the step's scale without the step's own trailing zeros, whether or
+  not the value moved: `0.19000` on a step of `0.05` rounds down to `0.15`, and `7` on a step of
+  `0.01` comes back as `7.00`. The value is unchanged, so `==` gives the same answers as before.
+  A value with no room for that many decimal places (a large value on a fine step) keeps as many as
+  it can hold. With no step, a value still comes back as it is.
+
 - **The Binance clients connect over rustls with a post-quantum key exchange** (`rustrade-execution`,
   `binance` feature). binance-sdk's REST client and its WebSocket used the system OpenSSL, which
   offers the hybrid `X25519MLKEM768` exchange only where that OpenSSL is 3.5 or newer, and never on
