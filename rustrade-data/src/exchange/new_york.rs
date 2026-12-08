@@ -23,6 +23,12 @@ pub(crate) fn to_utc(local: DateTime) -> Option<Timestamp> {
     }
 }
 
+/// The New York wall-clock time of an instant.
+#[cfg(feature = "sec-edgar")]
+pub(crate) fn wall_clock(at: Timestamp) -> DateTime {
+    zone::new_york().to_datetime(at)
+}
+
 /// 00:00 New York on the day after `date`: the end of `date` there. `None` past the last date
 /// [`Timestamp`] can hold.
 #[cfg(any(feature = "us-treasury", feature = "cboe"))]

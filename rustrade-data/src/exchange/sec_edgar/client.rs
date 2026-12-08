@@ -39,7 +39,7 @@ const DEFAULT_REQUESTS_PER_SECOND: NonZeroU32 = match NonZeroU32::new(9) {
 /// How long a filing's date can trail the New York date of its acceptance, which dates its
 /// release. EDGAR dates a filing accepted after 17:30 the next business day, so a weekend and a
 /// holiday put up to four calendar days between them; the rest is margin for closures. Releases
-/// whose 8-K is dated later than this after the requested range are not looked up.
+/// whose 8-K is dated later than this after the requested range are not read.
 const MAX_FILING_LAG: SignedDuration = SignedDuration::from_hours(192);
 
 /// The period [`SEC_MAX_REQUESTS_PER_SECOND`] and the client's pace count over.
@@ -178,13 +178,15 @@ impl SecEdgarClient {
     /// filed.
     ///
     /// # Requests
-    /// One for the company's filing index, one for each page of older filings the range reaches
-    /// (a company that files often can have dozens), and one per release for its filing header.
+    /// One for the company's filing index, and one for each page of older filings the range
+    /// reaches (a company that files often can have dozens).
     ///
     /// # Errors
     /// - [`SecEdgarError::InvalidInput`] if `from` is after `to`.
-    /// - [`SecEdgarError::NotFound`] if SEC knows no company `cik`, or a filing its index lists
-    ///   is missing.
+    /// - [`SecEdgarError::NotFound`] if SEC knows no company `cik`, or an index page the
+    ///   company's index lists is missing.
+    /// - [`SecEdgarError::Decode`] if the index is malformed, or the acceptance time of a release
+    ///   filed in the range or days after it cannot be read.
     /// - [`SecEdgarError::ForeignPrivateIssuer`] if the company files 20-F, 40-F and 6-K reports.
     /// - Any request's error.
     pub async fn earnings_releases(
@@ -238,21 +240,8 @@ impl SecEdgarClient {
             .into_iter()
             .filter(|(_, filing)| filing.filed >= from && filing.filed <= last_filed)
         {
-            let accession = &filing.accession_number;
-            let url = format!(
-                "{}/Archives/edgar/data/{}/{}/{accession}-index-headers.html",
-                self.www_url,
-                cik.get(),
-                accession.replace('-', ""),
-            );
-            let header = self.get_text(&url).await?;
-            let local = filings::acceptance_time(&header)?;
-            let known_at = new_york::to_utc(local).ok_or_else(|| {
-                SecEdgarError::decode(format!(
-                    "acceptance time {local} of {accession} falls in the hour New York skips \
-                     for daylight saving"
-                ))
-            })?;
+            let known_at = filings::acceptance(filing)?;
+            let local = new_york::wall_clock(known_at);
             let date = local.date();
             if date < from || date > to {
                 continue;
@@ -265,7 +254,7 @@ impl SecEdgarClient {
                 ReleaseStatus::Reported,
                 known_at,
                 ReleaseSource::new(EarningsProvider::SecEdgar, observed_at)
-                    .with_record_id(accession.as_str()),
+                    .with_record_id(filing.accession_number.as_str()),
             ));
         }
         releases.sort_by_key(|release| (release.date, release.known_at));
