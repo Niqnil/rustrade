@@ -58,6 +58,10 @@ pub enum ExecutionRequest<ExchangeKey = ExchangeIndex, InstrumentKey = Instrumen
     /// [`DropOpens`](rustrade_execution::order::request::OnCancelFailure::DropOpens), answers each
     /// open instead with the order as requested, inactive with
     /// [`NotPlacedReason::CancelFailed`].
+    ///
+    /// A cancel naming an open it holds, a [`Cancel`](Self::Cancel) or one in another group, is
+    /// answered there and never sent, and a group with such a cancel waits for what the held open
+    /// waited for: see [`CancelThenOpen`]'s `# What is and is not guaranteed`.
     CancelThenOpen(CancelThenOpen<ExchangeKey, InstrumentKey>),
 
     /// Amend a working order in place, as the `Engine` built it from the order it tracks.

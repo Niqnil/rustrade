@@ -475,13 +475,27 @@ pub struct RequestCancel {
 ///   that way, which takes that round trip out. The venue still cancels before it places, so even
 ///   then the two never rest together and the open is not placed atomically with the cancel.
 /// - **Only within the group.** Requests outside it, including other groups, are not ordered
-///   against it.
-/// - **A held open is in flight.** It has not left yet, so a cancel sent for it while it is held
-///   reaches the venue first and finds no order, as for any open whose request is still in
-///   flight.
-/// - **One answer per leg.** Each cancel is answered as a cancel sent alone would be. Each open is
-///   answered as an open sent alone would be, or, when it is dropped, with an inactive order whose
-///   error is [`NotPlacedReason::CancelFailed`](crate::error::NotPlacedReason::CancelFailed).
+///   against it, except a cancel of one of its held opens (below).
+/// - **A held open can be cancelled before it leaves.** The venue has never seen it, so a cancel
+///   naming it, sent alone or in another group, is answered by the engine's execution side and
+///   never sent: cancelled, with nothing filled, and the venue's identifier in the answer is the
+///   order's client order id, since the venue never assigned one. The open leaves its group, and
+///   the group's other opens are unaffected.
+/// - **A group that cancels a held open takes its place.** Its opens wait for everything the
+///   held open waited for, its group's cancels and anything that group waited for in turn, as
+///   well as for its own cancels, and are sent or dropped by its own
+///   [`on_cancel_failure`](Self::on_cancel_failure). A stop moved as `[cancel S1] -> [open S2]`
+///   and then replaced by an exit as `[cancel S2] -> [open exit]` sends the exit only once S1's
+///   cancel succeeded: an exit sent while S1 might still fill could double the position. Such a
+///   group is never sent as one venue request.
+/// - **Only a held open.** An open that has left, whether its group's cancels were answered or
+///   it went with them as one venue request, is in flight like any other, and a cancel sent for
+///   it before the venue acknowledges it may find no order.
+/// - **One answer per leg.** Each cancel is answered as a cancel sent alone would be, or as above
+///   when it names a held open. Each open is answered as an open sent alone would be, or, when it
+///   is dropped, with an inactive order whose error is
+///   [`NotPlacedReason::CancelFailed`](crate::error::NotPlacedReason::CancelFailed). An open
+///   cancelled while held has its cancel's answer as its only answer.
 ///
 /// # Valid groups
 /// At least one cancel, at least one open, and every leg on one exchange: see
@@ -576,7 +590,8 @@ impl<ExchangeKey, InstrumentKey> CancelThenOpen<ExchangeKey, InstrumentKey> {
 pub enum OnCancelFailure {
     /// Send none of the opens. Each is answered with an inactive order whose error is
     /// [`NotPlacedReason::CancelFailed`](crate::error::NotPlacedReason::CancelFailed), naming the
-    /// cancel that failed.
+    /// cancel that failed: one of the group's own, or one it waited for in place of a held open it
+    /// cancelled (see [`CancelThenOpen`]).
     #[default]
     DropOpens,
     /// Send the opens anyway, once every cancel has been answered.

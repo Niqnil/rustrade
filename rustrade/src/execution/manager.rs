@@ -2,6 +2,7 @@ use crate::execution::{
     AccountStreamEvent,
     backfill::{FillRecoveryConfig, Watermark, backfill},
     error::ExecutionError,
+    held_groups::{HeldGroups, Hold, Release, withdrawn},
     order_deadlines::OrderDeadlines,
     request::{ExecutionRequest, RequestFuture, dropped_open},
     unknown_outcome::{
@@ -10,7 +11,7 @@ use crate::execution::{
     },
 };
 use derive_more::Constructor;
-use fnv::{FnvHashMap, FnvHashSet};
+use fnv::FnvHashSet;
 use futures::{
     FutureExt, Stream, StreamExt,
     future::Either,
@@ -43,9 +44,9 @@ use rustrade_execution::{
         id::ClientOrderId,
         report::OrderReport,
         request::{
-            CancelReplaceAnswer, CancelThenOpen, OnCancelFailure, OrderRequestAmend,
-            OrderRequestCancel, OrderRequestOpen, OrderResponseAmend, OrderResponseCancel,
-            UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
+            CancelReplaceAnswer, CancelThenOpen, OrderRequestAmend, OrderRequestCancel,
+            OrderRequestOpen, OrderResponseAmend, OrderResponseCancel, UnindexedOrderResponseAmend,
+            UnindexedOrderResponseCancel,
         },
         state::{InactiveOrderState, Open, OrderState, UnindexedOrderState},
     },
@@ -767,7 +768,7 @@ where
                 // releases it. So no cancel in flight or looked up means no held group, and
                 // waiting on one here could only hang.
                 debug_assert!(
-                    held_opens.held.is_empty(),
+                    held_opens.is_empty(),
                     "a CancelThenOpen group is held with none of its cancels in flight: {held_opens:?}"
                 );
                 // Every response this manager owed has been forwarded. Anything the exchange sent
@@ -862,6 +863,13 @@ where
                         deadlines.close();
                     }
                     Some(ExecutionRequest::Cancel(request)) => {
+                        // A held open has not left: answered here, never sent.
+                        if held_opens.withdraw(&request.key.cid, &request.key.instrument).is_some() {
+                            if self.response_tx.send(self.withdrawn(request)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         in_flight_cancels.push(Self::send_cancel(
                             &self.client, &self.indexer, self.request_timeout, request, None,
                         ));
@@ -885,12 +893,21 @@ where
                             }
                         }
                     }
-                    Some(ExecutionRequest::CancelThenOpen(group)) => {
+                    Some(ExecutionRequest::CancelThenOpen(mut group)) => {
                         // Index every open now, so a misconfigured key panics on the request that
                         // carried it rather than once its cancels are answered.
                         group.opens.iter().for_each(|open| {
                             Self::index_request(&self.indexer, open, "open");
                         });
+                        // A cancel of a held open is answered here, never sent, and the group
+                        // takes the open's place behind its group's cancels. Such a group is
+                        // never sent as one venue request: it has to wait here.
+                        let (withdrawn, inherited) = Self::withdraw_held(&mut held_opens, &mut group);
+                        if withdrawn.into_iter().any(|request| {
+                            self.response_tx.send(self.withdrawn(request)).is_err()
+                        }) {
+                            break;
+                        }
                         // Armed only if the group goes as one venue request now; otherwise each
                         // open is armed when it is sent, once the cancels are answered. The send
                         // takes the group, so keep the timed opens: only those arm.
@@ -900,19 +917,24 @@ where
                             .filter(|open| open.state.cancel_after.is_some())
                             .cloned()
                             .collect();
-                        let group = match Self::send_cancel_replace(
-                            &self.client, &self.indexer, self.request_timeout, group,
-                        ) {
-                            Ok(cancel_replace) => {
-                                let sent = Instant::now();
-                                timed.iter().for_each(|open| deadlines.arm(open, sent));
-                                in_flight_cancel_replaces.push(cancel_replace);
-                                continue;
+                        let group = if inherited.is_empty() {
+                            match Self::send_cancel_replace(
+                                &self.client, &self.indexer, self.request_timeout, group,
+                            ) {
+                                Ok(cancel_replace) => {
+                                    let sent = Instant::now();
+                                    timed.iter().for_each(|open| deadlines.arm(open, sent));
+                                    in_flight_cancel_replaces.push(cancel_replace);
+                                    continue;
+                                }
+                                Err(group) => group,
                             }
-                            Err(group) => group,
+                        } else {
+                            group
                         };
-                        match held_opens.hold(group) {
-                            Hold::Cancels { group, cancels } => {
+                        let CancelThenOpen { cancels, opens, on_cancel_failure, .. } = group;
+                        match held_opens.hold(opens, on_cancel_failure, cancels.len(), inherited) {
+                            Hold::Held(group) => {
                                 in_flight_cancels.extend(cancels.into_iter().map(|cancel| {
                                     Self::send_cancel(
                                         &self.client,
@@ -923,7 +945,7 @@ where
                                     )
                                 }));
                             }
-                            Hold::Opens(opens) => {
+                            Hold::Send(opens) => {
                                 let sent = Instant::now();
                                 opens.iter().for_each(|open| deadlines.arm(open, sent));
                                 in_flight_opens.extend(opens.into_iter().map(|open| {
@@ -1258,21 +1280,74 @@ where
         ))
     }
 
-    /// The opens to send now that a group's cancel has been answered: those `release` sends, and
-    /// none before the group's last answer. Each open it drops is answered as dropped first.
+    /// The opens to send now that a group's cancel has been answered: those each of `releases`
+    /// sends, in order, and none before a group's last answer. Each open a release drops is
+    /// answered as dropped first.
     ///
     /// `None` if the channel to the Engine closed while answering a dropped open.
     fn release(
         &self,
-        release: Option<Release>,
+        releases: Vec<Release<ExchangeIndex, InstrumentIndex>>,
     ) -> Option<Vec<OrderRequestOpen<ExchangeIndex, InstrumentIndex>>> {
-        match release {
-            None => Some(Vec::new()),
-            Some(Release::Send(opens)) => Some(opens),
-            Some(Release::Drop { opens, cancel }) => {
-                self.forward_dropped(opens, &cancel).then(Vec::new)
+        let mut send = Vec::new();
+        for release in releases {
+            match release {
+                Release::Send(opens) => send.extend(opens),
+                Release::Drop { opens, cancel } => {
+                    if !self.forward_dropped(opens, &cancel) {
+                        return None;
+                    }
+                }
             }
         }
+        Some(send)
+    }
+
+    /// Withdraw each held open one of `group`'s cancels names, taking those cancels out of the
+    /// group. Returns the cancels taken, each to be answered by [`withdrawn`](Self::withdrawn),
+    /// and the groups the opens were held in, which `group` inherits.
+    #[allow(clippy::type_complexity)] // The pair names what the request arm needs.
+    fn withdraw_held(
+        held: &mut HeldGroups<ExchangeIndex, InstrumentIndex>,
+        group: &mut CancelThenOpen<ExchangeIndex, InstrumentIndex>,
+    ) -> (
+        Vec<OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
+        Vec<u64>,
+    ) {
+        let mut inherited = Vec::new();
+        let (withdrawn, sent) =
+            std::mem::take(&mut group.cancels)
+                .into_iter()
+                .partition(
+                    |cancel| match held.withdraw(&cancel.key.cid, &cancel.key.instrument) {
+                        Some(from) => {
+                            inherited.push(from);
+                            true
+                        }
+                        None => false,
+                    },
+                );
+        group.cancels = sent;
+        (withdrawn, inherited)
+    }
+
+    /// The answer to `request`, a cancel of a held open: cancelled, never sent. See
+    /// [`withdrawn`].
+    fn withdrawn(
+        &self,
+        request: OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
+    ) -> AccountStreamEvent {
+        info!(
+            exchange = %self.indexer.map.exchange.value,
+            instrument = ?request.key.instrument,
+            cid = %request.key.cid,
+            "ExecutionManager cancelled an open held behind a CancelThenOpen group's cancels - it was never sent"
+        );
+        let OrderRequestCancel { key, state: _ } = request;
+        AccountStreamEvent::Item(AccountEvent {
+            exchange: key.exchange,
+            kind: AccountEventKind::OrderCancelled(withdrawn(key, self.clock.now())),
+        })
     }
 
     /// Answer each of `opens` as dropped, because the cancel `cancel` of their group failed.
@@ -1500,7 +1575,8 @@ where
     }
 
     /// The events that report how a lookup settled the cancel `request`, in order, and whether
-    /// the cancel failed, for its group (see [`OnCancelFailure`]):
+    /// the cancel failed, for its group (see
+    /// [`OnCancelFailure`](rustrade_execution::order::request::OnCancelFailure)):
     /// - ended: the order's end, as an order snapshot. The cancel succeeded if the venue lists it
     ///   cancelled, whoever cancelled it, and failed if it filled, expired or was rejected;
     /// - still live: the order as the venue lists it, then the cancel refused as
@@ -2053,50 +2129,6 @@ where
     }
 }
 
-/// The opens of each [`ExecutionRequest::CancelThenOpen`] group whose cancels are not all answered
-/// yet, keyed by the group id its cancels carry while in flight.
-#[derive(Debug, Default)]
-struct HeldGroups {
-    held: FnvHashMap<u64, HeldOpens>,
-    next: u64,
-}
-
-/// The opens of one group, held until every cancel of the group has been answered.
-#[derive(Debug)]
-struct HeldOpens {
-    /// How many of the group's cancels are still unanswered.
-    unanswered: usize,
-    /// The first of the group's cancels whose answer was an error, if any has been.
-    failed: Option<ClientOrderId>,
-    opens: Vec<OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
-    on_cancel_failure: OnCancelFailure,
-}
-
-/// What to send of a group just received.
-#[derive(Debug)]
-enum Hold {
-    /// Its cancels, tagged with `group`; its opens are held.
-    Cancels {
-        group: u64,
-        cancels: Vec<OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
-    },
-    /// Its opens, at once: it has no cancel to wait on. The Engine refuses such a group, so this
-    /// is a caller sending its own requests.
-    Opens(Vec<OrderRequestOpen<ExchangeIndex, InstrumentIndex>>),
-}
-
-/// What to do with a group's opens once its last cancel has been answered.
-#[derive(Debug, PartialEq)]
-enum Release {
-    /// Send them.
-    Send(Vec<OrderRequestOpen<ExchangeIndex, InstrumentIndex>>),
-    /// Answer each as dropped, because `cancel` failed.
-    Drop {
-        opens: Vec<OrderRequestOpen<ExchangeIndex, InstrumentIndex>>,
-        cancel: ClientOrderId,
-    },
-}
-
 /// The open of a group sent as one venue request, as the request's answer leaves it.
 // Returned and matched at once, never stored, so the variants' size difference costs nothing,
 // where boxing would allocate on every answer.
@@ -2112,57 +2144,6 @@ enum NativeOpen {
     ),
     /// Not attempted by the venue: the event that answers it as dropped.
     Dropped(AccountStreamEvent),
-}
-
-impl HeldGroups {
-    /// Hold `group`'s opens until its cancels are answered, returning the cancels to send.
-    fn hold(&mut self, group: CancelThenOpen<ExchangeIndex, InstrumentIndex>) -> Hold {
-        let CancelThenOpen {
-            cancels,
-            opens,
-            on_cancel_failure,
-            ..
-        } = group;
-        if cancels.is_empty() {
-            return Hold::Opens(opens);
-        }
-        let id = self.next;
-        self.next = self.next.wrapping_add(1);
-        self.held.insert(
-            id,
-            HeldOpens {
-                unanswered: cancels.len(),
-                failed: None,
-                opens,
-                on_cancel_failure,
-            },
-        );
-        Hold::Cancels { group: id, cancels }
-    }
-
-    /// Record that a cancel of `group`, `cid`, has been answered, `failed` or not. Returns what to
-    /// do with the group's opens once that was its last cancel, releasing the group, and `None`
-    /// before then.
-    fn answer(&mut self, group: u64, cid: ClientOrderId, failed: bool) -> Option<Release> {
-        let entry = self.held.get_mut(&group)?;
-        if failed && entry.failed.is_none() {
-            entry.failed = Some(cid);
-        }
-        entry.unanswered = entry.unanswered.saturating_sub(1);
-        if entry.unanswered > 0 {
-            return None;
-        }
-        let HeldOpens {
-            failed,
-            opens,
-            on_cancel_failure,
-            ..
-        } = self.held.remove(&group)?;
-        Some(match (failed, on_cancel_failure) {
-            (Some(cancel), OnCancelFailure::DropOpens) => Release::Drop { opens, cancel },
-            (None, _) | (Some(_), OnCancelFailure::SendOpens) => Release::Send(opens),
-        })
-    }
 }
 
 #[cfg(test)]
@@ -2182,7 +2163,7 @@ mod tests {
             OrderKey, OrderKind, TimeInForce, UnindexedInactiveOrder,
             amend::{AmendAllowed, AmendPatch, AmendSupport, AmendTarget, RequestAmend},
             id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-            request::{RequestCancel, RequestOpen},
+            request::{OnCancelFailure, RequestCancel, RequestOpen},
             state::{ActiveOrderState, Cancelled, InactiveOrderState, Open},
         },
         position::PositionReport,
@@ -5326,6 +5307,224 @@ mod tests {
             );
             assert_eq!(events[1], format!("snapshot dropped {}", dropped("filled")));
             assert_eq!(events[3], "snapshot sent active");
+        }
+
+        /// A cancel of `cid` as the Engine sends one for an order still in flight: no venue id.
+        fn cancel_in_flight(cid: &str) -> OrderRequestCancel {
+            OrderRequestCancel {
+                key: key(cid),
+                state: RequestCancel { id: None },
+            }
+        }
+
+        /// A plain cancel of a held open is answered at once, cancelled, and the open is never
+        /// sent. Its group still waits for its cancel.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_of_a_held_open_is_answered_without_sending_it() {
+            let client = ScriptedClient::new(vec![("s1", 1, Answer::Cancelled)]);
+            let events = run(
+                &client,
+                vec![
+                    ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2", "other"])),
+                    ExecutionRequest::Cancel(cancel_in_flight("s2")),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                client.logged(),
+                ["cancel s1", "cancel s1 answered", "open other"]
+            );
+            assert_eq!(
+                events,
+                [
+                    "cancelled s2 ok",
+                    "cancelled s1 ok",
+                    "snapshot other active"
+                ]
+            );
+        }
+
+        /// The withdrawn open's answer carries its client order id in place of a venue id, the
+        /// manager's clock, and nothing filled.
+        #[tokio::test(start_paused = true)]
+        async fn a_withdrawn_open_is_answered_cancelled_with_nothing_filled() {
+            let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+            let Ok(map) = generate_execution_instrument_map(&instruments, EXCHANGE) else {
+                panic!("the instrument map should build");
+            };
+            let (response_tx, response_rx) = mpsc_unbounded();
+            let time = Timestamp::from_second(7).unwrap();
+            ExecutionManager {
+                request_stream: futures::stream::iter(vec![
+                    ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2"])),
+                    ExecutionRequest::Cancel(cancel_in_flight("s2")),
+                ]),
+                request_timeout: std::time::Duration::from_secs(5),
+                unknown_outcome: UnknownOutcomeLookup::default(),
+                response_tx,
+                client: Arc::new(ScriptedClient::new(vec![("s1", 1, Answer::Cancelled)])),
+                indexer: AccountEventIndexer::new(Arc::new(map)),
+                account_stream: futures::stream::empty().boxed(),
+                clock: Clock::new(move || time),
+            }
+            .run()
+            .await;
+
+            let first = response_rx.into_stream().next().await;
+            let Some(AccountStreamEvent::Item(AccountEvent {
+                kind: AccountEventKind::OrderCancelled(response),
+                ..
+            })) = first
+            else {
+                panic!("the first event should answer the cancel of s2: {first:?}");
+            };
+            assert_eq!(response.key, key("s2"));
+            assert_eq!(
+                response.state,
+                Ok(Cancelled::new(OrderId::new("s2"), time, Some(dec!(0))))
+            );
+        }
+
+        /// The stop moved as `[cancel s1] -> [open s2]`, then replaced by an exit as
+        /// `[cancel s2] -> [open exit]` while s1's cancel is unanswered: s2 is cancelled here and
+        /// the exit waits for s1. s1 cancelled sends the exit.
+        #[tokio::test(start_paused = true)]
+        async fn a_group_cancelling_a_held_open_waits_for_the_cancel_it_waited_for() {
+            let client = ScriptedClient::new(vec![("s1", 1, Answer::Cancelled)]);
+            let events = run(
+                &client,
+                vec![
+                    ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2"])),
+                    ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
+                        vec![cancel_in_flight("s2")],
+                        vec![open("exit")],
+                    )),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                client.logged(),
+                ["cancel s1", "cancel s1 answered", "open exit"]
+            );
+            assert_eq!(
+                events,
+                ["cancelled s2 ok", "cancelled s1 ok", "snapshot exit active"]
+            );
+        }
+
+        /// s1 failed (it filled): the exit is dropped under its own group's policy, naming s1,
+        /// although s1 is not one of its group's cancels. Under `SendOpens` it goes anyway, even
+        /// when the earlier group would have dropped s2.
+        #[tokio::test(start_paused = true)]
+        async fn the_inherited_cancels_failure_decides_by_the_later_groups_policy() {
+            for (policy, sent) in [
+                (OnCancelFailure::DropOpens, false),
+                (OnCancelFailure::SendOpens, true),
+            ] {
+                let client = ScriptedClient::new(vec![("s1", 1, Answer::AlreadyFilled)]);
+                let events = run(
+                    &client,
+                    vec![
+                        ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2"])),
+                        ExecutionRequest::CancelThenOpen(
+                            CancelThenOpen::new(vec![cancel_in_flight("s2")], vec![open("exit")])
+                                .with_on_cancel_failure(policy),
+                        ),
+                    ],
+                )
+                .await;
+
+                assert_eq!(events[0], "cancelled s2 ok", "{policy:?}");
+                assert!(
+                    events[1].starts_with("cancelled s1 Rejected"),
+                    "{policy:?}: {events:?}"
+                );
+                if sent {
+                    assert_eq!(
+                        client.logged(),
+                        ["cancel s1", "cancel s1 answered", "open exit"]
+                    );
+                    assert_eq!(events[2], "snapshot exit active");
+                } else {
+                    assert_eq!(client.logged(), ["cancel s1", "cancel s1 answered"]);
+                    assert_eq!(events[2], format!("snapshot exit {}", dropped("s1")));
+                }
+                assert_eq!(events.len(), 3, "{policy:?}: {events:?}");
+            }
+        }
+
+        /// A group that also cancels a resting order sends that cancel, and its opens wait for it
+        /// as well as for the inherited one, whichever answers last.
+        #[tokio::test(start_paused = true)]
+        async fn a_group_waits_for_its_own_cancels_and_the_inherited_ones() {
+            for (s1_delay, rest_delay) in [(1, 2), (2, 1)] {
+                let client = ScriptedClient::new(vec![
+                    ("s1", s1_delay, Answer::Cancelled),
+                    ("rest", rest_delay, Answer::Cancelled),
+                ]);
+                run(
+                    &client,
+                    vec![
+                        ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2"])),
+                        ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
+                            vec![cancel_in_flight("s2"), cancel("rest")],
+                            vec![open("exit")],
+                        )),
+                    ],
+                )
+                .await;
+
+                let logged = client.logged();
+                assert!(!logged.contains(&"cancel s2".to_string()), "{logged:?}");
+                let last_answer = if s1_delay > rest_delay {
+                    "cancel s1 answered"
+                } else {
+                    "cancel rest answered"
+                };
+                assert_eq!(
+                    &logged[logged.len() - 2..],
+                    [last_answer, "open exit"],
+                    "{logged:?}"
+                );
+            }
+        }
+
+        /// A group of one cancel and one open whose cancel names a held open is never sent as one
+        /// venue request: the venue does not know the open, so its cancel would fail there.
+        #[tokio::test(start_paused = true)]
+        async fn a_group_cancelling_a_held_open_never_goes_native() {
+            let client = ScriptedClient {
+                script: vec![("s1", 1, Answer::Cancelled)],
+                ..ScriptedClient::native(Native::Both)
+            };
+            let events = run(
+                &client,
+                vec![
+                    // Two opens, so the manager holds them rather than going native.
+                    ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2", "other"])),
+                    ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
+                        vec![cancel_in_flight("s2")],
+                        vec![open("exit")],
+                    )),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                client.logged(),
+                ["cancel s1", "cancel s1 answered", "open other", "open exit"]
+            );
+            assert_eq!(
+                events,
+                [
+                    "cancelled s2 ok",
+                    "cancelled s1 ok",
+                    "snapshot other active",
+                    "snapshot exit active"
+                ]
+            );
         }
 
         /// The answer to `cid`'s open as a connectivity error leaves it: in flight, unknown.

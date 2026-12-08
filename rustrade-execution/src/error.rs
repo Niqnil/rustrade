@@ -924,13 +924,15 @@ pub enum NotPlacedReason {
     /// [`CancelThenOpen`](crate::order::request::CancelThenOpen) group, and was never sent because
     /// one of them failed.
     ///
-    /// `cancel` is the client order id of the first cancel in the group whose answer was an error,
-    /// a timeout included. That cancel's own answer says why it failed. Only a group whose
+    /// `cancel` is the client order id of the first cancel the group waited on whose answer was an
+    /// error, a timeout included: one of the group's own, or one it waited for in place of a held
+    /// open it cancelled (see [`CancelThenOpen`](crate::order::request::CancelThenOpen)). That
+    /// cancel's own answer says why it failed, and comes first. Only a group whose
     /// [`OnCancelFailure`](crate::order::request::OnCancelFailure) is
     /// [`DropOpens`](crate::order::request::OnCancelFailure::DropOpens) drops its opens.
     #[error("not sent: the preceding cancel of {cancel} failed")]
     CancelFailed {
-        /// The client order id of the first cancel in the group that failed.
+        /// The client order id of the first cancel the group waited on that failed.
         cancel: ClientOrderId,
     },
 }
