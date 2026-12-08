@@ -13,7 +13,7 @@ use crate::{
         orders::{NotQueued, OpenOrder, Rank, RestingOrder},
     },
     margin::MarginEffect,
-    market::{MarketBar, MarketDepth, MarketSnapshot},
+    market::{MarketBar, MarketDepth, MarketSnapshot, VenuePriceBand},
     order::{
         Order, OrderKind,
         id::ClientOrderId,
@@ -973,6 +973,7 @@ fn restate_market(market: &VenueInstrumentMarket, ratio: Decimal) -> Option<Venu
             best_ask: size(market.depth.best_ask)?,
         },
         bar,
+        band: VenuePriceBand::new(price(market.band.upper)?, price(market.band.lower)?),
         ..*market
     })
 }

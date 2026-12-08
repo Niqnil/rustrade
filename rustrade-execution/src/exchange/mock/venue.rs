@@ -9,8 +9,8 @@ use crate::{
         AmendConfig, ClosedSessionPolicy, MockExecutionConfig, SplitConfig, TimeInForceRules,
     },
     error::{
-        AmendRefusal, ApiError, BorrowReject, BorrowRejectReason, OrderError, UnindexedApiError,
-        UnindexedOrderError,
+        AmendRefusal, ApiError, BorrowReject, BorrowRejectReason, Bound, BoundsViolation,
+        OrderError, OrderField, UnindexedApiError, UnindexedOrderError,
     },
     exchange::mock::{
         account::{AccountState, BalanceInsufficient, Committed, Credit, Debit, Delivery, Lending},
@@ -24,12 +24,16 @@ use crate::{
         SpotFeeAsset,
     },
     fill::{
-        FillContext, FillModel, HaltPolicy, MarketOrderTiming, NextBarPrice, StaleMarketPolicy,
+        BandPolicy, FillContext, FillModel, HaltPolicy, MarketOrderTiming, NextBarPrice,
+        StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
-    market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot, VenueTradingState},
+    market::{
+        MarketBar, MarketDepth, MarketObservation, MarketSnapshot, VenuePriceBand,
+        VenueTradingState,
+    },
     order::{
         Order, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrder, UnindexedOrderKey,
         UnindexedOrderSnapshot,
@@ -249,6 +253,17 @@ pub struct VenueInstrumentMarket {
     /// [`HaltPolicy`]'s `# The resume`. Until then [`snapshot`](Self::snapshot) is a price from
     /// before the resume, so the instrument is handled as if it were still halted.
     pub resumed_at: Option<Timestamp>,
+
+    /// The prices the instrument may trade between, as its feed last reported through
+    /// [`MarketObservation::band`], and [`VenuePriceBand::NONE`] if it never reported one.
+    ///
+    /// Replaced only by an observation that reports a band, so a feed gap keeps it. Restated by a
+    /// split, as [`snapshot`](Self::snapshot) is. No order on the instrument trades beyond it: see
+    /// [`BandPolicy`].
+    ///
+    /// Not part of the venue's [`snapshot`](SimulatedVenue::snapshot): a restored venue limits no
+    /// instrument until its feed reports a band again.
+    pub band: VenuePriceBand,
 }
 
 impl VenueInstrumentMarket {
@@ -1084,6 +1099,9 @@ pub struct SimulatedVenue {
     /// What an order does while its instrument is not trading. Fixed at construction from
     /// [`MockExecutionConfig::halt_policy`].
     halt_policy: HaltPolicy,
+    /// What an order does at its instrument's price band. Fixed at construction from
+    /// [`MockExecutionConfig::band_policy`].
+    band_policy: BandPolicy,
     /// What this venue lends a spot order, or `None` for a cash account. Fixed at construction
     /// from [`MockExecutionConfig::spot_margin`]: turning it off would strand the loans it made.
     spot_margin: Option<SpotMarginConfig>,
@@ -1405,6 +1423,7 @@ impl SimulatedVenue {
             market_order_timing: config.market_order_timing,
             stale_market: config.stale_market,
             halt_policy: config.halt_policy,
+            band_policy: config.band_policy,
             spot_margin: config.spot_margin.clone(),
             fee_asset: config.fee_asset.clone(),
             margin_interest: None,
@@ -3165,10 +3184,15 @@ impl SimulatedVenue {
             bar,
             fresh,
             trading: _,
+            band,
         } = observation;
         let closed = self.session_gates(instrument, time_exchange, bar.as_ref());
         let entry = self.market.entry(instrument.clone()).or_default();
         entry.observe_trading(&observation, time_exchange);
+        // Before anything matches, so an observation that moves the band crosses against it.
+        if let Some(band) = band {
+            entry.band = band;
+        }
         // While the instrument is halted, until it is observed fresh after it resumes, and while
         // its session is closed, the observation moves the price the venue holds but neither
         // crosses nor releases an order.
@@ -3412,20 +3436,24 @@ impl SimulatedVenue {
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
         // Collected before anything is filled: matching removes from the very book it walks, and
-        // each entry carries its own limit so the fill loop never re-reads an order it just took
-        // off the book. `resting` only yields queued orders, and only a priced order is queued.
+        // each entry carries the price it fills at so the fill loop never re-reads an order it
+        // just took off the book. `resting` only yields queued orders, and only a priced order is
+        // queued.
+        //
+        // That price is the order's limit, tightened by the price band's: an order priced through
+        // the band crosses only a market within it, and fills at the band's limit, since its own
+        // would trade beyond the band. Tightening keeps the crossing test monotone down a side.
         let mut crossing: Vec<(ClientOrderId, Decimal)> = Vec::new();
         for side in [Side::Buy, Side::Sell] {
+            let band = self.band_limit(instrument, side);
             crossing.extend(
                 self.account
                     .orders()
                     .resting(instrument, side)
-                    .take_while(|order| {
-                        order
-                            .price
-                            .is_some_and(|limit| crosses(side, limit, &snapshot))
-                    })
-                    .filter_map(|order| Some((order.key.cid.clone(), order.price?))),
+                    .map_while(|order| {
+                        let bound = banded(side, order.price, band)?;
+                        crosses(side, bound, &snapshot).then(|| (order.key.cid.clone(), bound))
+                    }),
             );
         }
 
@@ -3446,7 +3474,7 @@ impl SimulatedVenue {
 
         let mut events = Vec::with_capacity(crossing.len() * 4);
 
-        for (cid, limit) in crossing {
+        for (cid, price) in crossing {
             // Collected from this same book with nothing in between, so this always finds it.
             let Some(RestingOrder {
                 order, reservation, ..
@@ -3470,25 +3498,33 @@ impl SimulatedVenue {
             );
 
             // A resting order fills at its own limit, never at a price derived from the book --
-            // see the type's `# How an order is priced` -- and takes no liquidity, so it is
-            // charged the maker rate. A cash-settled one is priced against the position as it
-            // stands now, which may not be the one it rested against.
+            // see the type's `# How an order is priced` -- unless the price band's is better, and
+            // takes no liquidity, so it is charged the maker rate. A cash-settled one is priced
+            // against the position as it stands now, which may not be the one it rested against.
             let settlement = self.fill_settlement(
                 &terms,
                 self.net_position(&terms, instrument),
                 order.side,
                 remaining,
-                limit,
+                price,
                 FeePricing::maker(order.state.filled_quantity, order.quantity, time_exchange),
             );
 
-            let mut committed = match self.settle_resting(
-                &order,
-                &terms,
-                reservation,
-                &settlement,
-                time_exchange,
-            ) {
+            // Its hold was priced at its limit, so a fill at the band's better price costs other
+            // than its hold, and is costed afresh.
+            let settled = match order.price == Some(price) {
+                true => {
+                    self.settle_resting(&order, &terms, reservation, &settlement, time_exchange)
+                }
+                false => self.settle_resting_afresh(
+                    &order,
+                    &terms,
+                    reservation,
+                    &settlement,
+                    time_exchange,
+                ),
+            };
+            let mut committed = match settled {
                 RestingSettlement::Settled(committed) => committed,
                 RestingSettlement::Unaffordable { released } => {
                     events.extend(self.cancel_unfilled(order, released, time_exchange));
@@ -3502,7 +3538,7 @@ impl SimulatedVenue {
                 &order,
                 Fill {
                     quantity: remaining,
-                    price: limit,
+                    price,
                 },
                 settlement.fees,
                 time_exchange,
@@ -3530,7 +3566,7 @@ impl SimulatedVenue {
                     order_id,
                     time_exchange,
                     order.quantity,
-                    order.state.filled_quantity.is_zero().then_some(limit),
+                    order.state.filled_quantity.is_zero().then_some(price),
                 ),
             };
             self.account.ack_filled(filled.clone());
@@ -3654,7 +3690,8 @@ impl SimulatedVenue {
         let side = order.side;
         let quantity = order.state.quantity_remaining(order.quantity);
 
-        let reference = match release {
+        // Each with the market it is priced from, which the price band is checked against.
+        let (reference, priced_from) = match release {
             Release::Bar(bar, price) => {
                 // The bar's price is handed to the model as the only price there is, so a model
                 // reading the last price prices from it, and the configured slippage moves it, as
@@ -3662,17 +3699,20 @@ impl SimulatedVenue {
                 // reference itself.
                 let reference = price.reference(side, bar);
                 let at_reference = MarketSnapshot::from_last_price(Some(reference));
-                Some(
-                    self.fill_model
-                        .fill_price(&FillContext::new(side, quantity, &at_reference))
-                        .unwrap_or(reference),
-                )
+                let priced = self
+                    .fill_model
+                    .fill_price(&FillContext::new(side, quantity, &at_reference))
+                    .unwrap_or(reference);
+                (Some(priced), at_reference)
             }
             // Priced exactly as an order arriving now would be.
-            Release::Market(market) => self
-                .fill_model
-                .fill_price(&FillContext::new(side, quantity, market)),
+            Release::Market(market) => (
+                self.fill_model
+                    .fill_price(&FillContext::new(side, quantity, market)),
+                *market,
+            ),
         };
+        let band = self.band_limit(&order.key.instrument, side);
         // A fresh observation leaving a market the model cannot price for this side: a quote with
         // only the other side of the book, say. On arrival that order would be refused as
         // unpriceable; having been accepted, it is cancelled.
@@ -3692,8 +3732,10 @@ impl SimulatedVenue {
         }
 
         // What the releasing observation has to give this order, which is all of it wherever no
-        // size is known -- as on every candle feed.
+        // size is known -- as on every candle feed -- and nothing where it is beyond the price
+        // band, as on arrival.
         let filled_quantity = match self.depth_available(&order.key.instrument, side) {
+            _ if band.is_some_and(|band| !crosses(side, band, &priced_from)) => Decimal::ZERO,
             Some(available) => quantity.min(available),
             None => quantity,
         };
@@ -3707,9 +3749,13 @@ impl SimulatedVenue {
         }
 
         // Drawn only now that the order is known to trade, and handed back if the ledger refuses
-        // it, as in `fill_on_arrival`.
+        // it, as in `fill_on_arrival`, which the price band bounds it as.
         let slippage_before = self.slippage.clone();
         let fill_price = self.slippage.apply(side, reference);
+        let fill_price = match band {
+            Some(band) => clamp_to_limit(side, fill_price, band),
+            None => fill_price,
+        };
 
         let settlement = self.fill_settlement(
             terms,
@@ -3937,7 +3983,10 @@ impl SimulatedVenue {
             Release::Market(market) => (*market, None),
         };
 
-        let marketable = crosses(side, limit, &market);
+        // The limit tightened by the price band's, as on arrival: an order priced through the band
+        // trades no further than it, and rests at its own limit.
+        let bound = self.banded_limit(&order.key.instrument, side, limit);
+        let marketable = crosses(side, bound, &market);
         let post_only = matches!(
             order.time_in_force,
             TimeInForce::GoodUntilCancelled { post_only: true }
@@ -3969,8 +4018,8 @@ impl SimulatedVenue {
                 .fill_model
                 .fill_price(&FillContext::new(side, quantity, &market))
                 .or(reference)
-                .unwrap_or(limit);
-            let price = clamp_to_limit(side, self.slippage.apply(side, price), limit);
+                .unwrap_or(bound);
+            let price = clamp_to_limit(side, self.slippage.apply(side, price), bound);
             let settlement = self.fill_settlement(
                 terms,
                 position,
@@ -5484,6 +5533,11 @@ impl SimulatedVenue {
         };
         let repriced = amended.price != order.price;
         let raised = amended.quantity > order.quantity;
+        // Under `BandPolicy::Reject`, only a new price is refused: an order the band moved through
+        // while it rested may still be amended in its quantity.
+        if repriced {
+            self.check_band(instrument, order.side, limit)?;
+        }
 
         // While the instrument does not match, an amend is refused under `HaltPolicy::Reject`,
         // or while its session is closed under `ClosedSessionPolicy::Reject`, and otherwise made
@@ -5520,7 +5574,9 @@ impl SimulatedVenue {
                 .map(|market| market.snapshot)
                 .unwrap_or_default(),
         };
-        let marketable = crosses(order.side, limit, &market);
+        // Within the price band, as `reenter` decides it.
+        let bound = self.banded_limit(instrument, order.side, limit);
+        let marketable = crosses(order.side, bound, &market);
 
         // A price amend, and any amend of an order the market crosses, is decided against the
         // market, which a stale one cannot be trusted to show: an arriving order is held instead.
@@ -6203,6 +6259,14 @@ impl SimulatedVenue {
             _ => None,
         };
 
+        // Under `BandPolicy::Reject`, before anything touches the ledger, and whether or not the
+        // instrument trades: a halt does not make an order priced through the band acceptable.
+        if let Some(limit) = limit
+            && let Err(error) = self.check_band(&request.key.instrument, request.state.side, limit)
+        {
+            return (build_open_order_err_response(request, error), None);
+        }
+
         // Resolved once, now, and carried with the order wherever it goes: held, rested, or
         // released later, a day order expires at the close after it arrived. Before the ledger is
         // touched, so a calendar that cannot answer leaves no trace on it.
@@ -6325,7 +6389,10 @@ impl SimulatedVenue {
         // decided against two different views of the book. `validate_order_kind_supported` has
         // already refused a limit order on a `RequestPriced` venue, so on this path
         // `pricing_market` is this venue's own market by construction.
-        let marketable = market.is_some_and(|market| crosses(request.state.side, limit, &market));
+        // Within the band too: an order priced through it trades no further than the band.
+        let side = request.state.side;
+        let bound = self.banded_limit(&request.key.instrument, side, limit);
+        let marketable = market.is_some_and(|market| crosses(side, bound, &market));
 
         match disposition(
             request.state.kind,
@@ -6348,6 +6415,56 @@ impl SimulatedVenue {
             Disposition::Rest => self.rest_order(request, limit, &terms, Decimal::ZERO, deadline),
             Disposition::CancelUnfilled => self.cancel_on_arrival(request, now),
             Disposition::Expire => self.expire_on_arrival(request, now),
+        }
+    }
+
+    /// The price band's limit on what an order on `side` of `instrument` may trade at, if the
+    /// venue has heard a band setting one: see [`VenuePriceBand::limit_for`] and [`BandPolicy`].
+    fn band_limit(&self, instrument: &InstrumentNameExchange, side: Side) -> Option<Decimal> {
+        self.market
+            .get(instrument)
+            .and_then(|market| market.band.limit_for(side))
+    }
+
+    /// Refuses an order on `side` of `instrument` whose limit price `limit` is beyond the price
+    /// band, under [`BandPolicy::Reject`]: a buy above the band's upper limit, or a sell below its
+    /// lower one. Passes under [`BandPolicy::Clip`], and wherever the venue has heard no band
+    /// setting a limit on that side.
+    fn check_band(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        limit: Decimal,
+    ) -> Result<(), UnindexedOrderError> {
+        match self.band_policy {
+            BandPolicy::Clip => return Ok(()),
+            BandPolicy::Reject => {}
+        }
+        let Some(band) = self.band_limit(instrument, side) else {
+            return Ok(());
+        };
+        let bound = match side {
+            Side::Buy if limit > band => Bound::Max,
+            Side::Sell if limit < band => Bound::Min,
+            Side::Buy | Side::Sell => return Ok(()),
+        };
+        Err(UnindexedOrderError::Rejected(ApiError::OutsidePriceBand(
+            BoundsViolation::new(OrderField::Price, bound, band, limit),
+        )))
+    }
+
+    /// `limit`, an order's on `side` of `instrument`, tightened by the price band's limit, if the
+    /// venue has heard a band setting one: the worst price the order may trade at. See
+    /// [`BandPolicy`].
+    fn banded_limit(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        limit: Decimal,
+    ) -> Decimal {
+        match self.band_limit(instrument, side) {
+            Some(band) => clamp_to_limit(side, limit, band),
+            None => limit,
         }
     }
 
@@ -7115,6 +7232,10 @@ impl SimulatedVenue {
             OrderKind::Limit => request.state.price,
             _ => None,
         };
+        // What bounds the fill: the order's limit, tightened by the price band's. A limit order
+        // was found marketable within it before it got here; a market order is checked below.
+        let band = self.band_limit(&request.key.instrument, request.state.side);
+        let bound = banded(request.state.side, limit, band);
 
         // The order's own price is deliberately NOT handed to the model. A limit constrains the
         // result, not the pricing: a model reads the book and returns where a taker prints, and
@@ -7176,8 +7297,12 @@ impl SimulatedVenue {
         let time_exchange = self.time_exchange();
         let side = request.state.side;
 
-        // What the book has to give this order, which is all of it wherever no size is known.
+        // What the book has to give this order, which is all of it wherever no size is known, and
+        // nothing where the market is beyond the band: no one trades there.
         let filled_quantity = match self.depth_available(&request.key.instrument, side) {
+            _ if band.is_some() && bound.is_some_and(|bound| !crosses(side, bound, &market)) => {
+                Decimal::ZERO
+            }
             Some(available) => request.state.quantity.min(available),
             None => request.state.quantity,
         };
@@ -7209,9 +7334,10 @@ impl SimulatedVenue {
         // can be filled better than its limit but never worse, so a buy never prints above it and
         // a sell never below. Applied here rather than inside the model because it is a property of
         // the order's terms, not of how the market is read, and after the slippage so that no
-        // rate, however large, fills an order past its limit.
-        let fill_price = match limit {
-            Some(limit) => clamp_to_limit(side, fill_price, limit),
+        // rate, however large, fills an order past its limit. The price band bounds it the same
+        // way, a market order's included.
+        let fill_price = match bound {
+            Some(bound) => clamp_to_limit(side, fill_price, bound),
             None => fill_price,
         };
 
@@ -8619,6 +8745,7 @@ fn priced_only(observation: MarketObservation) -> MarketObservation {
         bar,
         fresh: observation.fresh && priced,
         trading: observation.trading,
+        band: observation.band,
     }
 }
 
@@ -8647,6 +8774,16 @@ fn crosses(side: Side, limit: Decimal, market: &MarketSnapshot) -> bool {
             Some(best_bid) => best_bid >= limit,
             None => market.last_price.is_some_and(|last| last >= limit),
         },
+    }
+}
+
+/// The worst price an order on `side` may trade at: its own `limit`, if it has one, tightened by
+/// `band`, the price band's limit for that side, if there is one (see [`BandPolicy`]). `None` for
+/// an order with neither, which nothing bounds.
+fn banded(side: Side, limit: Option<Decimal>, band: Option<Decimal>) -> Option<Decimal> {
+    match (limit, band) {
+        (Some(limit), Some(band)) => Some(clamp_to_limit(side, limit, band)),
+        (limit, band) => limit.or(band),
     }
 }
 
@@ -21897,6 +22034,7 @@ mod tests {
     }
 
     mod amend;
+    mod band;
     mod borrow_capacity;
     mod borrow_price_window;
     mod closed_session;

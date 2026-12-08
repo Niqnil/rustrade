@@ -9,7 +9,9 @@ use rustrade_data::{
     event::{DataKind, MarketEvent},
     subscription::trading_status::TradingState,
 };
-use rustrade_execution::market::{MarketBar, MarketDepth, MarketSnapshot, VenueTradingState};
+use rustrade_execution::market::{
+    MarketBar, MarketDepth, MarketSnapshot, VenuePriceBand, VenueTradingState,
+};
 use rustrade_instrument::instrument::InstrumentIndex;
 use std::{
     fmt::Debug,
@@ -133,6 +135,25 @@ pub trait VenueMarketUpdate: Sized {
         _state: &Self::State,
         _event: &MarketEvent<InstrumentIndex, Self>,
     ) -> Option<VenueTradingState> {
+        None
+    }
+
+    /// The price band `event` reports for the instrument, or `None` for an event that reports
+    /// none — see [`MarketObservation::band`].
+    ///
+    /// What limits where the instrument trades at a simulated venue, which then does with its
+    /// orders as its [`BandPolicy`] says. A band with neither side set removes the last one.
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no price bands, whose instruments trade at any price at the venue.
+    ///
+    /// [`MarketObservation::band`]: rustrade_execution::market::MarketObservation::band
+    /// [`BandPolicy`]: rustrade_execution::fill::BandPolicy
+    fn band(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenuePriceBand> {
         None
     }
 }
@@ -262,6 +283,18 @@ impl VenueMarketUpdate for DataKind {
                 None
             }
         }
+    }
+
+    /// The band a [`PriceBand`](DataKind::PriceBand) reports, as the venue's own, each side as
+    /// published: a side with no price sets no limit, and a band with neither removes the last.
+    fn band(
+        _state: &Self::State,
+        event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenuePriceBand> {
+        let DataKind::PriceBand(band) = &event.kind else {
+            return None;
+        };
+        Some(VenuePriceBand::new(band.upper, band.lower))
     }
 }
 

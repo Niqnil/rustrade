@@ -406,6 +406,77 @@ pub enum StaleMarketPolicy {
     },
 }
 
+/// What a simulated venue does with an order at the instrument's price band, such as a Limit
+/// Up-Limit Down band, as [`MockExecutionConfig::band_policy`] selects. Defaults to
+/// [`Clip`](Self::Clip).
+///
+/// The venue learns the band from its market feed, through
+/// [`MarketObservation::band`](crate::market::MarketObservation::band). An instrument it has heard
+/// no band for, or whose band sets no limit on a side, trades as if there were none on that side,
+/// under either policy.
+///
+/// # What both policies share
+/// - **Nothing trades beyond the band.** A buy never fills above the band's upper limit, and a
+///   sell never below its lower one, whether it arrives, rests, is released after being held, or
+///   is amended. Only the side an order trades toward bounds it: see
+///   [`VenuePriceBand::limit_for`].
+/// - **A market order trades as if the band's limit were its own.** What the market cannot fill
+///   within the band is cancelled, an immediate-or-cancel order keeping what it got, and a
+///   fill-or-kill order is cancelled whole unless all of it fills within the band. So is a market
+///   order the venue held for the next bar or a fresh market, when it is released.
+/// - **Cancels always pass,** and an order's own terms never change: the venue reports the limit
+///   it was sent with, and holds what the order would cost at that limit.
+///
+/// # What it does not cover
+/// - **Trades the venue starts itself:** a
+///   [margin liquidation](crate::margin::SpotMarginLiquidation) and an
+///   [expiry sell-out](crate::expiry::ExpirySellOut) trade at the market the venue holds, inside
+///   the band or not.
+/// - **The band's other side.** A buy priced below the lower limit, or a sell above the upper,
+///   is taken as on a market with no band: it trades nothing there unless the market does.
+/// - **A Limit State or a pause the band leads to.** The venue does not watch the market against
+///   the band: a feed reports a pause as a trading state, which is [`HaltPolicy`]'s.
+/// - **An exchange's slide.** An exchange may reprice an order through the band to the band and
+///   report the new price to its members. A broker's client sees its order keep its limit, as
+///   here.
+/// - **A venue's own reference-price band,** such as Binance's `PERCENT_PRICE_BY_SIDE` filter,
+///   which the venue computes rather than publishes: only a band the feed reports is enforced.
+///
+/// `#[non_exhaustive]`: other venues' rules, such as sliding an order to the band, may be added.
+///
+/// [`MockExecutionConfig::band_policy`]: crate::client::mock::MockExecutionConfig::band_policy
+/// [`VenuePriceBand::limit_for`]: crate::market::VenuePriceBand::limit_for
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum BandPolicy {
+    /// Accept an order priced through the band, keep its limit, and never fill it beyond the band,
+    /// as a broker's client sees an order that the exchange slid to the band, at Alpaca or IBKR.
+    ///
+    /// - **A limit order** priced through the band is accepted. On arrival it trades only against
+    ///   a market within both its limit and the band, at a price no worse than either, and the
+    ///   rest rests at its own limit.
+    /// - **A resting limit order** crosses only a market within both. Where the band's limit is
+    ///   better than its own, it fills at the band's: filling at its own limit would trade beyond
+    ///   the band.
+    /// - **An amend** is decided as an arriving order is: an order repriced through the band is
+    ///   amended, and trades no further than the band.
+    #[default]
+    Clip,
+
+    /// Refuse a limit order priced through the band, and an amend that reprices one through it,
+    /// as US equity exchanges refuse orders outside the overnight band.
+    ///
+    /// Each is rejected with
+    /// [`ApiError::OutsidePriceBand`](crate::error::ApiError::OutsidePriceBand), naming the
+    /// band's limit and the order's price, and moves nothing. A market order has no price to
+    /// refuse, and trades within the band as under [`Clip`](Self::Clip). So does an order resting
+    /// when the band moves through its limit: the venue keeps it, since only an arriving order or
+    /// an amend is refused.
+    Reject,
+}
+
 /// What a simulated venue does with an order while the instrument is halted, paused or quoting
 /// only, as [`MockExecutionConfig::halt_policy`] selects. Defaults to [`Hold`](Self::Hold).
 ///
@@ -450,8 +521,7 @@ pub enum StaleMarketPolicy {
 ///   [margin liquidation](crate::margin::SpotMarginLiquidation) and an
 ///   [expiry sell-out](crate::expiry::ExpirySellOut) trade at the market the venue holds, halted
 ///   or not.
-/// - **Price bands,** such as Limit Up-Limit Down bands: an order priced outside one is taken as
-///   any other.
+/// - **Price bands,** such as Limit Up-Limit Down bands: those are [`BandPolicy`]'s.
 /// - **A report the feed never delivers.** The venue trusts the feed to report the resume. A
 ///   feed gap or reconnection keeps the last state heard, since the instrument may still be
 ///   halted: a resume reported while the feed was down, or never reported, leaves the instrument
