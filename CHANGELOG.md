@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filled, is made by Binance and ends the order. Binance margin has no amend and still refuses every
   one.
 
+- **Per-instrument amend rules, enforced by the simulated venue** (`rustrade-execution`). The new
+  `OrderRules::amend` (`AmendRule`: `Any` by default, `AtMost(n)` per order, or `Refused`) says
+  which amends an instrument's orders take. `BinanceSpot::load_rules` and `BinanceMargin::load_rules`
+  now fill it from the symbol's `amendAllowed` and `MAX_NUM_ORDER_AMENDS` filter, so a simulated
+  venue given those rules (`MockExecutionConfig::with_order_rules_from`) refuses what Binance
+  refuses: every amend on a symbol that takes none (`AmendRefusal::Venue`, unsent, as the live
+  client refuses it), and the amend past an order's limit (`OrderError::Rejected`, as Binance
+  answers it). The venue counts each order's amends that it made: a refused amend and a change
+  through `SimulatedVenue::modify_externally` take none of the limit, and the count carries over
+  when an amend gives the order a new venue order id. The live client still leaves the count to
+  Binance. Rules serialized without the field read as `Any`, so existing configs are unchanged.
+
 - **The simulated venue can stop trading outside an instrument's session** (`rustrade-execution`,
   `rustrade`; **breaking**). A venue read only its calendar's closes, for day orders' deadlines,
   so it matched every order at every hour: an order sent after the close, or one resting

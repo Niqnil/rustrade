@@ -650,7 +650,10 @@ impl BinanceMargin {
     /// Rules otherwise load on each pair's first order, which adds a request to that order.
     /// Calling this ahead takes it off the first order, and shows a bad symbol or a failed load
     /// here. Binance refuses the whole request if one symbol is not listed. The rules are the
-    /// pair's spot rules, which Binance margin has no endpoint for.
+    /// pair's spot rules, which Binance margin has no endpoint for. Their
+    /// [`amend`](OrderRules::amend) rule is the spot listing's: Binance margin amends nothing, so
+    /// a simulated venue standing in for it refuses every amend through its
+    /// [`AmendConfig`](crate::client::mock::AmendConfig), whatever that rule says.
     pub async fn load_rules(
         &self,
         instruments: &[InstrumentNameExchange],

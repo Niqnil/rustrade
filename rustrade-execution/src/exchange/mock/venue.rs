@@ -45,7 +45,7 @@ use crate::{
         },
     },
     position::{Position, PositionReport},
-    rules::OrderRules,
+    rules::{AmendRule, OrderRules},
     short_option::{Collateral, ShortPutCollateral},
     shortability::ShortabilityProvider,
     slippage::Slippage,
@@ -5178,6 +5178,13 @@ impl SimulatedVenue {
     /// - [`AmendRefusal`] from [`amend_support`](Self::amend_support).
     /// - [`AmendRefusal::Venue`] for an order seeded through
     ///   [`MockExecutionConfig::initial_state`]: the venue took nothing for it to recommit.
+    /// - [`AmendRefusal::Venue`] for an order on an instrument whose
+    ///   [`order_rules`](MockExecutionConfig::order_rules) take no amend ([`AmendRule::Refused`]),
+    ///   as a live client refuses it unsent.
+    /// - [`ApiError::OrderRejected`] for an order already amended as many times as its
+    ///   instrument's [`AmendRule::AtMost`] allows, as the venue refuses it. Only the amends this
+    ///   method made count; a refused one, and a change through
+    ///   [`modify_externally`](Self::modify_externally), take none of the limit.
     ///
     /// The book's, which refuse [`modify_externally`](Self::modify_externally) too:
     /// - [`AmendRefusal::WouldTakeLiquidity`] for a post-only order whose new price the market
@@ -5419,8 +5426,51 @@ impl SimulatedVenue {
                  it to recommit"
             ))));
         }
+        self.check_amend_rule(cid, &order.key.instrument)?;
 
-        self.amend_on_book(order, reservation, amended, None, events)
+        let answer = self.amend_on_book(order, reservation, amended, None, events)?;
+        // Counted only now the amend is made: a refused one takes none of the limit. An order the
+        // amend filled outright has left the book, and is not counted.
+        self.account.count_amend(cid);
+        Ok(answer)
+    }
+
+    /// Refuses a client's amend of the order resting under `cid` that its instrument's
+    /// [`OrderRules::amend`] rule forbids: any amend on an instrument whose rule is
+    /// [`AmendRule::Refused`], as a live client refuses it unsent, and one past an
+    /// [`AmendRule::AtMost`] limit, as the venue refuses it.
+    fn check_amend_rule(
+        &self,
+        cid: &ClientOrderId,
+        instrument: &InstrumentNameExchange,
+    ) -> Result<(), UnindexedOrderError> {
+        let rule = self
+            .order_rules
+            .get(instrument)
+            .map_or(AmendRule::Any, |rules| rules.amend);
+        match rule {
+            AmendRule::Any => Ok(()),
+            AmendRule::Refused => Err(OrderError::AmendRefused(AmendRefusal::Venue(format!(
+                "{instrument} takes no amend"
+            )))),
+            AmendRule::AtMost(max) => {
+                let made = self
+                    .account
+                    .orders()
+                    .resting_order(cid)
+                    .map_or(0, |resting| resting.amends);
+                if made < max.get() {
+                    Ok(())
+                } else {
+                    Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
+                        format!(
+                            "{cid} has taken the {max} amends {instrument} allows an \
+                             order"
+                        ),
+                    )))
+                }
+            }
+        }
     }
 
     /// Refuses an amend of the order resting under `cid` that the book cannot make whatever it
