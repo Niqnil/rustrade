@@ -574,6 +574,16 @@ fn a_limit_order_at_the_band_is_accepted() {
 
     assert_eq!(resting_price(&venue, "edge"), Some(d("100")));
     assert!(trade_prices(&outcome.events).is_empty());
+
+    // A sell at the lower limit, on its own venue so that it cannot cross the buy above, and
+    // under a 97 bid so that it rests.
+    let mut venue = banded_under(BandPolicy::Reject);
+    assert!(quoted(&mut venue, 3, "97", "101").is_empty());
+
+    let outcome = venue.open_order(sell("floor", "1", "98"));
+
+    assert_eq!(resting_price(&venue, "floor"), Some(d("98")));
+    assert!(trade_prices(&outcome.events).is_empty());
 }
 
 #[test]
