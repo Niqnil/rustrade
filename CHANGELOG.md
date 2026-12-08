@@ -220,6 +220,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SEC EDGAR earnings releases filed before mid-2014 no longer fail the whole request**
+  (`rustrade-data`, feature `sec-edgar`, #1164). `SecEdgarClient::earnings_releases` read each
+  release's acceptance time from its filing header page, which SEC now answers with 404 for
+  filings before about June 2014, so one old release failed every release of the symbol. The
+  acceptance time now comes from the company's filing index, which gives the same instant in UTC,
+  so the call no longer requests one page per release. Release dates, timings and `known_at` are
+  unchanged.
 - **Alpaca's answer to a request on a filled order now says it filled** (`rustrade-execution`,
   feature `alpaca`; **breaking**). Alpaca answers a cancel of an order that has already ended with a
   422 naming its status (`order is already in "filled" state`), and every 422 containing "already"
