@@ -16,7 +16,7 @@
 # cannot land while leaving this record behind. CI cannot verify that the re-verification a
 # pinned entry mandates was actually performed — only that this file was not left untouched.
 
-ibapi=5.7.0  # 2026-11-08 | Financial protocol, community-maintained, no official SDK. Latest re-verification: the =5.7.0 record below (git e33c5ce5ffa091aa4155e9b865304a2b28872220; standing properties 1-5 hold). The rest of this line is the 3.2.0->3.3.0 review: all four properties recorded at 3.2.0 re-verified and still hold: zero unsafe (also no transmute/from_raw/extern "C"/asm!; holds by inspection, not by lint — upstream has no #![forbid(unsafe_code)]), no build.rs, dependency tree byte-identical vs 3.2.0 (both Cargo.toml and Cargo.lock differ by the version line alone; 9 direct deps under our `default-features = false, features = ["sync"]` selection, unchanged), still only a caller-supplied TWS socket (reconnect reuses the caller's address — no fallback host, no telemetry) + the opt-in local recorder dir (IBAPI_RECORDING_DIR; recorder.rs byte-identical). Env set unchanged (IBAPI_RECORDING_DIR, IBAPI_TIMEZONE_ALIASES); no process spawn, no obfuscation; published from git b140b312d1136d240f3b5651a89f4778e01aa222.
+ibapi=5.8.0  # 2026-12-08 | Financial protocol, community-maintained, no official SDK. Latest re-verification: the =5.8.0 record below (git a9fcc45afb6a5b756d8fdf8505a1f8a9ba03c1fa; standing properties 1-5 hold). The rest of this line is the 3.2.0->3.3.0 review: all four properties recorded at 3.2.0 re-verified and still hold: zero unsafe (also no transmute/from_raw/extern "C"/asm!; holds by inspection, not by lint — upstream has no #![forbid(unsafe_code)]), no build.rs, dependency tree byte-identical vs 3.2.0 (both Cargo.toml and Cargo.lock differ by the version line alone; 9 direct deps under our `default-features = false, features = ["sync"]` selection, unchanged), still only a caller-supplied TWS socket (reconnect reuses the caller's address — no fallback host, no telemetry) + the opt-in local recorder dir (IBAPI_RECORDING_DIR; recorder.rs byte-identical). Env set unchanged (IBAPI_RECORDING_DIR, IBAPI_TIMEZONE_ALIASES); no process spawn, no obfuscation; published from git b140b312d1136d240f3b5651a89f4778e01aa222.
 #   New in 3.3.0, reviewed: `src/config` — despite the name it reads NO local files and NO env vars. It wraps two TWS wire messages (ReqConfig=108/UpdateConfig=109) over the already-open socket, whose protobuf types already existed in 3.2.0. Version-gated, #[must_use] builder, not reachable during connect/handshake.
 #   NOTE (capability, not vulnerability): `update_config()` can write the gateway's own safety settings — read_only_api, the bypass_* order precautions, trusted_ips, allow_localhost_only, socket_port, master_client_id. rustrade does not call it and does not re-export it; keep it out of the wrapper surface unless there is a deliberate reason.
 #   Upstream BREAKING in a minor release: the `fundamental` module was removed (IBKR retired reqFundamentalData in TWS API 10.47). rustrade never used it — verified no reference to fundamental_data / FundamentalData / FundamentalReportType / TickType::FundamentalRatios.
@@ -587,6 +587,47 @@ ibapi=5.7.0  # 2026-11-08 | Financial protocol, community-maintained, no officia
 #     TickType::ComboImpliedBid/Ask (TickType is not #[non_exhaustive]; our matches have wildcards),
 #     blocking `is_terminated()` on subscriptions, `HistoricalScheduleBuilder::trading_hours`.
 #   rustrade compiles unchanged: `cargo check --locked --workspace --all-targets --all-features` is warning-free.
+#
+# Re-verified against the =5.8.0 crates.io source on 2026-12-08 (5.7.0 -> 5.8.0). Published 2026-11-25 by
+# the same crates.io owner as every 5.x release, from git a9fcc45afb6a5b756d8fdf8505a1f8a9ba03c1fa; crate sha256
+# e5684c661817e1a4a018101dda49c006bdf43b8c53cf611cc9ca9aa6f34f2183 (= Cargo.lock). Authors and repository unchanged.
+#
+# Standing properties, all hold:
+#   1. ZERO unsafe -- none of unsafe / transmute / extern "C" / asm! / #[no_mangle] / #[link] / dlopen in src/;
+#      the only `from_raw` is still the safe `RequestId::from_raw(i32)` (client/ids.rs:35). By inspection.
+#   2. NO build.rs (`build = false`), no proc macros, no include_bytes!/include_str!; `proto/` byte-identical, so
+#      `proto/mod.rs:5` still `include!`s the same checked-in prost output.
+#   3. DEPENDENCY TREE -- `[features]`, dev/build deps and rust-version 1.88 identical. tokio now has two
+#      entries: tokio's `net` and `rt-multi-thread` features moved to a
+#      `[target.'cfg(not(target_family = "wasm"))'.dependencies.tokio]` table so the async client builds on
+#      wasm; both are optional and only `async` enables them, so our `sync` build compiles neither. Cargo.lock:
+#      ibapi's version and checksum only, zero packages added or removed.
+#   4. NETWORK SURFACE -- the blocking client still connects only to the caller's address
+#      (transport/sync.rs:1314; reconnect :1355 reuses it). New `ClientBuilder::connector` (a caller-supplied
+#      stream, `Endpoint::Stream`) is async-only; connection/sync.rs:65-69 refuses it. Thread spawns unchanged
+#      (transport/sync.rs:645 dispatcher, :883 cleanup). No process spawn, no telemetry, no obfuscation.
+#   5. ENV SURFACE unchanged: IBAPI_RAW_CAPTURE_DIR (transport/raw_capture.rs:92), IBAPI_RECORDING_DIR
+#      (transport/recorder.rs:40), IBAPI_TIMEZONE_ALIASES (common/timezone.rs:175); raw_capture.rs and
+#      recorder.rs byte-identical. One new non-code notes file (wire-facts/scanner.md), referenced only in comments.
+#
+# ORDER WIRE FORMAT: `orders/common/encoders.rs` and `server_versions.rs` byte-identical; handshake range
+# unchanged. One field we send changes through a default: `Order::ref_futures_con_id` (`Option<i32>`) is
+# `None` in `Order::default()` (orders/mod.rs:675), was `Some(0)`, so an order built from the default no
+# longer sends `refFuturesConId` 0. It names a reference future; upstream notes IB's own client never
+# sends it. Every IBKR order here is built from `Order::default()`.
+#
+# BEHAVIOUR CHANGES ON PATHS WE COMPILE:
+#   - ORDER-ID GENERATOR: `place_order` / `submit_order` move ibapi's generator past every id the order
+#     carries, and `next_valid_order_id` past the id it returns (orders/common/verify.rs
+#     `verify_and_reserve_order_ids`). The execution client numbers orders from its own counter, seeded once
+#     from `next_order_id()`, so only ibapi's internal counter moves.
+#   - NOTICE 165 is a Warning in every form (messages/notice.rs). Was an Error unless it said the HMDS
+#     connection succeeded; no code here matches 165.
+#   - Decoded orders fill `order_combo_legs` and read `ref_futures_con_id` as `None` when absent; not read here.
+#   - `historical_data(..).between` / `.ending` on a continuous future, `cancel_and_drain` on a snapshot end,
+#     async connect's 30 s startup limit: not used or not compiled here. The blocking startup stall keeps its
+#     30 s limit with a new message; no code here matches the text.
+#   No public item the sync build uses was removed or changed signature; `Error` still #[non_exhaustive].
 binance-sdk=80.1.0  # 2026-12-08 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
