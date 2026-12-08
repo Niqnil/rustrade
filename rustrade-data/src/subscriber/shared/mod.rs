@@ -45,10 +45,11 @@
 )]
 
 mod actor;
-// Only the providers that pack several messages into one frame use it, and it needs
-// `serde_json/raw_value`, which only their features enable.
+// Only the providers that pack several messages into one frame use these.
 #[cfg(any(feature = "alpaca", feature = "massive"))]
 pub(crate) mod elements;
+#[cfg(any(feature = "alpaca", feature = "massive"))]
+pub(crate) mod json_array;
 mod registry;
 
 pub(crate) use registry::Registry;

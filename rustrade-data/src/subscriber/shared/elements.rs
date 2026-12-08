@@ -7,10 +7,9 @@
 //! holding only its own elements, copied verbatim. The provider reads only what routing needs from
 //! each element, so each stream's decoder stays the only full parse.
 
-use super::{AttachId, Protocol, Registry};
+use super::{AttachId, Protocol, Registry, json_array};
 use fnv::FnvHashMap;
 use rustrade_integration::protocol::websocket::WsMessage;
-use serde_json::value::RawValue;
 use tracing::{debug, warn};
 
 /// One data element of a frame, as routing reads it.
@@ -19,13 +18,15 @@ pub(crate) struct Element<'a, Slot> {
     /// The subscription the element belongs to.
     pub(crate) slot: Slot,
     /// The element exactly as the provider sent it.
-    pub(crate) raw: &'a RawValue,
+    pub(crate) raw: &'a str,
 }
 
 /// What a frame holds, before its elements are classified.
 pub(crate) enum Elements<'a> {
-    /// Every element of the frame, in order.
-    Array(Vec<&'a RawValue>),
+    /// Every element of the frame, in order, as the provider spelled it. An element is not yet
+    /// validated: one that is not valid JSON fails its reader's parse, and only that element is
+    /// lost.
+    Array(Vec<&'a str>),
     /// The provider closed the socket, for the reason given.
     Closed(String),
     /// Nothing to route or answer: a ping, a pong, or a frame that is not an array, which is
@@ -34,6 +35,9 @@ pub(crate) enum Elements<'a> {
 }
 
 /// Split `message` into its elements, without reading any of them.
+///
+/// Only the array's structure is checked here (see [`json_array::split`]): each element is
+/// validated by the parse that reads it.
 pub(crate) fn elements<P: Protocol>(message: &WsMessage) -> Elements<'_> {
     let text = match message {
         WsMessage::Text(text) => text.as_str(),
@@ -55,7 +59,7 @@ pub(crate) fn elements<P: Protocol>(message: &WsMessage) -> Elements<'_> {
         _ => return Elements::Ignored,
     };
 
-    match serde_json::from_str::<Vec<&RawValue>>(text) {
+    match json_array::split(text) {
         Ok(elements) => Elements::Array(elements),
         Err(error) => {
             warn!(
@@ -128,7 +132,7 @@ fn share<P: Protocol>(
     // Sized for every element, so it never grows: bounded by the frame it is cut from.
     let capacity = elements
         .iter()
-        .map(|element| element.raw.get().len() + 1)
+        .map(|element| element.raw.len() + 1)
         .sum::<usize>()
         + 1;
     let mut share = String::with_capacity(capacity);
@@ -142,7 +146,7 @@ fn share<P: Protocol>(
         if share.len() > 1 {
             share.push(',');
         }
-        share.push_str(element.raw.get());
+        share.push_str(element.raw);
     }
     share.push(']');
 
