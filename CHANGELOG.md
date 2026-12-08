@@ -99,6 +99,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `trading` method, `None` by default. A backtest whose feed carries trading statuses now holds
   orders through the halts it reports.
 
+- **The simulated venue never fills an order beyond the instrument's price band**
+  (`rustrade-execution`, `rustrade`; **breaking** at run time). A venue dropped every price band
+  its feed carried, so a backtest could fill a market order at a quote outside a Limit Up-Limit
+  Down band, where no one can trade. A venue now keeps each instrument's `VenuePriceBand`, reported
+  through the new `MarketObservation::band`; `SimRunner` and the paper venues fill it from each
+  `PriceBand` event. An observation that reports no band leaves the last one standing, across a
+  feed gap or overnight; a band with neither side removes it; and an instrument whose feed never
+  reported a band has none. A buy never fills above the band's upper limit, nor a sell below its lower one, whether
+  it arrives, rests, is released after being held, or is amended, and slippage never moves a fill
+  past it. A market order trades as if the band's limit were its own: what cannot fill within the
+  band is cancelled. The new `MockExecutionConfig::band_policy` decides what an order priced
+  through the band does: `BandPolicy::Clip` (the default, as a broker's client sees an order the
+  exchange slid to the band) accepts it with its limit unchanged, and a resting one fills at the
+  band's limit where that is better than its own; `BandPolicy::Reject` refuses a limit order or a
+  repricing amend through the band with the new `ApiError::OutsidePriceBand`. A split restates the
+  band. Bands a venue computes itself, such as Binance's `PERCENT_PRICE_BY_SIDE`, are not modelled.
+  `VenueMarketUpdate` gains a `band` method, `None` by default. A backtest whose feed carries price
+  bands now trades within them.
+
 - **Alpaca reports the fills of orders it placed itself as `TradeOrigin::Liquidation`**
   (`rustrade-execution`; **breaking** at run time). Alpaca sells an in-the-money option the account
   cannot exercise before the close of its expiry day, and that sale's fill was reported as an

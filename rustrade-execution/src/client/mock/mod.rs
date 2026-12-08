@@ -11,7 +11,7 @@ use crate::{
     exercise::{ExerciseAck, ExerciseInstruction},
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
-    fill::{HaltPolicy, MarketOrderTiming, SimFillConfig, StaleMarketPolicy},
+    fill::{BandPolicy, HaltPolicy, MarketOrderTiming, SimFillConfig, StaleMarketPolicy},
     margin::SpotMarginConfig,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
@@ -137,6 +137,16 @@ pub struct MockExecutionConfig {
     /// from a feed's trading statuses. A feed that reports none never halts anything.
     #[serde(default)]
     pub halt_policy: HaltPolicy,
+    /// What the mock exchange does with an order at the instrument's price band, such as a Limit
+    /// Up-Limit Down band, as its market feed reports it.
+    ///
+    /// Defaults to [`BandPolicy::Clip`]: it accepts an order priced through the band, keeps its
+    /// limit, and never fills it beyond the band, as a broker's client sees it.
+    /// [`BandPolicy::Reject`] refuses it instead. Either needs a driver that feeds the venue the
+    /// instrument's band, as `SimRunner` does from a feed's price bands. A feed that reports none
+    /// never limits anything.
+    #[serde(default)]
+    pub band_policy: BandPolicy,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -410,6 +420,7 @@ impl MockExecutionConfig {
             market_order_timing: MarketOrderTiming::default(),
             stale_market: StaleMarketPolicy::default(),
             halt_policy: HaltPolicy::default(),
+            band_policy: BandPolicy::default(),
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -478,6 +489,15 @@ impl MockExecutionConfig {
     pub fn with_halt_policy(self, halt_policy: HaltPolicy) -> Self {
         Self {
             halt_policy,
+            ..self
+        }
+    }
+
+    /// This config with its [`band_policy`](Self::band_policy) set to `band_policy`.
+    #[must_use]
+    pub fn with_band_policy(self, band_policy: BandPolicy) -> Self {
+        Self {
+            band_policy,
             ..self
         }
     }

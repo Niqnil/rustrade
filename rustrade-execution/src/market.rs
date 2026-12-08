@@ -188,6 +188,15 @@ pub struct MarketObservation {
     /// whose own report is that it cannot tell the state passes `None` too, rather than a guess.
     /// See [`VenueTradingState`] for what a venue does in each.
     pub trading: Option<VenueTradingState>,
+
+    /// The prices the instrument may trade between, when this observation is a report of them,
+    /// and `None` when it says nothing about them, as a trade, a quote or a bar says nothing.
+    ///
+    /// The band a venue last heard stands until the next report, so `None` keeps it, and a band
+    /// with neither side set ([`VenuePriceBand::NONE`]) removes it. Reports are applied in the
+    /// order a driver delivers them, the last standing. See
+    /// [`BandPolicy`](crate::fill::BandPolicy) for what a venue does at the band.
+    pub band: Option<VenuePriceBand>,
 }
 
 impl MarketObservation {
@@ -199,6 +208,7 @@ impl MarketObservation {
             bar: None,
             fresh: true,
             trading: None,
+            band: None,
         }
     }
 
@@ -225,6 +235,59 @@ impl MarketObservation {
     #[must_use]
     pub fn with_trading(self, trading: Option<VenueTradingState>) -> Self {
         Self { trading, ..self }
+    }
+
+    /// This observation, reporting the instrument's price band as `band`, or reporting none for
+    /// `None`. See [`band`](Self::band).
+    #[must_use]
+    pub fn with_band(self, band: Option<VenuePriceBand>) -> Self {
+        Self { band, ..self }
+    }
+}
+
+/// The prices an instrument may trade between at a simulated venue, as its market feed last
+/// published them: a Limit Up-Limit Down band, say.
+///
+/// A driver fills it from the feed's own band reports through [`MarketObservation::band`]. The
+/// `rustrade` crate's `SimRunner` and paper venues map each market data `PriceBand` event onto it.
+///
+/// A side with no price sets no limit. An instrument the venue has heard no band for has none,
+/// the [`Default`], since most feeds publish no band: nothing limits where it trades. What a venue
+/// does with an order at the band is its [`BandPolicy`](crate::fill::BandPolicy).
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize, Serialize,
+)]
+pub struct VenuePriceBand {
+    /// The highest price the instrument may trade at, if the band sets one.
+    pub upper: Option<Decimal>,
+    /// The lowest price the instrument may trade at, if the band sets one.
+    pub lower: Option<Decimal>,
+}
+
+impl VenuePriceBand {
+    /// No band: nothing limits where the instrument trades.
+    pub const NONE: Self = Self {
+        upper: None,
+        lower: None,
+    };
+
+    /// A band up to `upper` and down to `lower`, either of which may be `None` for no limit on
+    /// that side. The order is the market data `PriceBand`'s.
+    pub const fn new(upper: Option<Decimal>, lower: Option<Decimal>) -> Self {
+        Self { upper, lower }
+    }
+
+    /// The worst price an order on `side` may trade at within this band: the upper limit for a
+    /// buy, the lower for a sell, or `None` where the band sets no limit on that side.
+    ///
+    /// Only the side an order trades toward bounds it. A buy pays more the higher it trades, so
+    /// the upper limit is the one it could breach; the lower one bounds what sells receive.
+    pub fn limit_for(&self, side: Side) -> Option<Decimal> {
+        match side {
+            Side::Buy => self.upper,
+            Side::Sell => self.lower,
+        }
     }
 }
 

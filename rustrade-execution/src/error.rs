@@ -468,6 +468,25 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     #[error("instrument not trading ({0}): {1}")]
     NotTrading(VenueTradingState, String),
 
+    /// Order or amend refused because its limit price is beyond the instrument's price band, such
+    /// as a Limit Up-Limit Down band: a buy above the band's upper limit, or a sell below its
+    /// lower one. The [`BoundsViolation`] names the band's limit and the order's price.
+    ///
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that the same
+    /// order may be taken once the band moves, and from
+    /// [`OrderError::OutOfBounds`], the instrument's
+    /// standing limits: a band moves with the market.
+    ///
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) under
+    /// [`BandPolicy::Reject`](crate::fill::BandPolicy::Reject). Other clients report a venue's
+    /// refusal of an order outside its band as [`OrderRejected`](Self::OrderRejected) until their
+    /// venue's wording is confirmed, so a caller trading live must handle that refusal there too.
+    ///
+    /// Not transient while the band holds: the same request fails identically until the band
+    /// moves.
+    #[error("outside the price band: {0}")]
+    OutsidePriceBand(BoundsViolation),
+
     /// An instruction about how a held option is exercised was refused: see
     /// [`OptionExerciseClient`](crate::client::OptionExerciseClient). [`ExerciseRefusal`] says
     /// why.
@@ -973,7 +992,8 @@ impl fmt::Display for PrecisionViolation {
 
 /// A value in an order request that is below a venue minimum or above a venue maximum.
 ///
-/// Carried by [`OrderError::OutOfBounds`].
+/// Carried by [`OrderError::OutOfBounds`], and by [`ApiError::OutsidePriceBand`] for a price
+/// beyond the instrument's price band.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct BoundsViolation {

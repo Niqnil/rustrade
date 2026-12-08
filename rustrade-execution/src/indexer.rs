@@ -723,6 +723,7 @@ impl AccountEventIndexer {
             UnindexedApiError::BorrowRejected(reject) => ApiError::BorrowRejected(reject),
             UnindexedApiError::OpenRefused(refusal) => ApiError::OpenRefused(refusal),
             UnindexedApiError::NotTrading(state, reason) => ApiError::NotTrading(state, reason),
+            UnindexedApiError::OutsidePriceBand(violation) => ApiError::OutsidePriceBand(violation),
             UnindexedApiError::ExerciseRefused(refusal) => ApiError::ExerciseRefused(refusal),
         }
     }

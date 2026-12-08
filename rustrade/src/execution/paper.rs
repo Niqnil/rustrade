@@ -39,6 +39,12 @@ use tokio::sync::{broadcast, mpsc};
 
 /// What a [`PaperMarketTap`] tells the venues subscribed to its feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "`Observation` is the variant nearly every update is, one per market tick, and the \
+              small ones are rare: boxing it would allocate on every tick, and lose `Copy`, to \
+              shrink them"
+)]
 pub(crate) enum PaperMarketUpdate {
     /// The market of one instrument, as the tap has folded it from the events seen so far.
     Observation {
@@ -206,12 +212,14 @@ where
                 let bar = Kind::bar(state, event);
                 let fresh = Kind::fresh(state, event);
                 let trading = Kind::trading(state, event);
+                let band = Kind::band(state, event);
                 Kind::apply(state, event);
                 let observation = MarketObservation::new(Kind::snapshot(state))
                     .with_depth(Kind::depth(state))
                     .with_bar(bar)
                     .with_fresh(fresh)
-                    .with_trading(trading);
+                    .with_trading(trading)
+                    .with_band(band);
                 Some(PaperMarketUpdate::Observation {
                     instrument: event.instrument,
                     observation,
@@ -611,6 +619,39 @@ mod tests {
             trading.push(observation.trading);
         }
         assert_eq!(trading, [None, Some(VenueTradingState::Halted)]);
+    }
+
+    /// A price band the feed reports reaches the paper venues on the observation the tap sends,
+    /// so they trade within it as a simulated venue would.
+    #[tokio::test]
+    async fn the_tap_sends_the_price_band_a_band_event_reports() {
+        use rustrade_data::subscription::price_band::PriceBand;
+        use rustrade_execution::market::VenuePriceBand;
+
+        let time = Timestamp::from_second(1_700_000_000).unwrap();
+        let band = reconnect::Event::Item(MarketEvent {
+            time_exchange: time,
+            time_received: time,
+            exchange: ExchangeId::BinanceSpot,
+            instrument: InstrumentIndex(0),
+            kind: DataKind::PriceBand(PriceBand::new(Some(dec!(105)), Some(dec!(95)))),
+        });
+        let (tap, feed) =
+            PaperMarketFeed::tap(futures::stream::iter(vec![trade(0, dec!(100)), band]));
+        let mut updates = feed.subscribe();
+        tap.collect::<Vec<_>>().await;
+
+        let mut bands = Vec::new();
+        while let Ok(PaperMarketUpdate::Observation { observation, .. }) = updates.try_recv() {
+            bands.push(observation.band);
+        }
+        assert_eq!(
+            bands,
+            [
+                None,
+                Some(VenuePriceBand::new(Some(dec!(105)), Some(dec!(95))))
+            ]
+        );
     }
 
     #[test]

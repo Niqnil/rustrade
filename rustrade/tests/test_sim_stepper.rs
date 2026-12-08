@@ -62,6 +62,7 @@ use rustrade_data::{
     streams::consumer::MarketStreamEvent,
     subscription::{
         candle::Candle,
+        price_band::PriceBand,
         trading_status::{TradingState as InstrumentTradingState, TradingStatus},
     },
 };
@@ -960,6 +961,68 @@ fn a_market_order_placed_during_a_halt_fills_at_the_first_bar_after_the_resume()
             at(5)
         )],
         "filled at the first bar after the resume"
+    );
+}
+
+/// A price band for `instrument` up to `upper`, with no lower limit, stamped at `secs`.
+fn price_band(instrument: usize, secs: i64, upper: Decimal) -> EngineEvent<DataKind> {
+    EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+        time_exchange: at(secs),
+        time_received: at(secs),
+        exchange: EXCHANGE,
+        instrument: InstrumentIndex::new(instrument),
+        kind: DataKind::PriceBand(PriceBand::new(Some(upper), None)),
+    }))
+}
+
+/// The feed's price bands reach the venue: a market buy is cancelled unfilled while the last
+/// close is beyond the band, and fills at it once a new band reaches past it.
+#[test]
+fn a_market_order_fills_only_within_the_price_band_the_feed_reports() {
+    let mut s = session(0, usdt(dec!(10_000)));
+    s.stepper
+        .step(
+            &mut s.engine,
+            at(3),
+            [bar(BTC, 3, dec!(100)), price_band(BTC, 3, dec!(98))],
+        )
+        .unwrap();
+
+    s.engine.action(&order_working(
+        BTC,
+        Side::Buy,
+        dec!(2),
+        "beyond",
+        TimeInForce::ImmediateOrCancel,
+    ));
+    let settled = s.stepper.settle(&mut s.engine).unwrap();
+    assert!(
+        fills(events(&settled)).is_empty(),
+        "the 100 close is beyond the band's 98"
+    );
+    assert_eq!(position(&s.engine, BTC), None);
+
+    s.stepper
+        .step(&mut s.engine, at(4), [price_band(BTC, 4, dec!(102))])
+        .unwrap();
+    s.engine.action(&order_working(
+        BTC,
+        Side::Buy,
+        dec!(2),
+        "within",
+        TimeInForce::ImmediateOrCancel,
+    ));
+    let settled = s.stepper.settle(&mut s.engine).unwrap();
+    assert_eq!(
+        fills(events(&settled)),
+        vec![(
+            InstrumentIndex::new(BTC),
+            Side::Buy,
+            dec!(100),
+            dec!(2),
+            at(4)
+        )],
+        "filled at the 100 close, now within the band"
     );
 }
 
