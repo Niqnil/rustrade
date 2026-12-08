@@ -606,10 +606,16 @@ fn an_external_amend_is_checked_too() {
 
 // --- The amend rule ----------------------------------------------------------------------------
 
-/// A venue under `rules()` with `amend` as its amend rule, resting a buy of 1 at 90 under
-/// `resting`, the market last at 100, with `config_amend` as its amend config.
+/// [`ruled_config`] under `rules()` with `amend` as its amend rule and `config_amend` as its amend
+/// config.
+fn amend_rule_config(amend: AmendRule, config_amend: AmendConfig) -> MockExecutionConfig {
+    ruled_config(rules().with_amend(amend)).with_amend(config_amend)
+}
+
+/// A venue under [`amend_rule_config`], resting a buy of 1 at 90 under `resting`, the market last
+/// at 100.
 fn resting_with_amend_rule(amend: AmendRule, config_amend: AmendConfig) -> SimulatedVenue {
-    let config = ruled_config(rules().with_amend(amend)).with_amend(config_amend);
+    let config = amend_rule_config(amend, config_amend);
     let mut venue = venue_at(&config, "100");
     let outcome = venue.open_order(limit_request("resting", Side::Buy, "1", "90", gtc()));
     assert!(rested_open(&outcome).filled_quantity.is_zero());
@@ -699,6 +705,44 @@ fn a_refused_amend_takes_none_of_the_limit() {
     past_the_limit(&amend(&mut venue, "resting", price("89.98")));
 }
 
+/// An amend that changes nothing is refused before the venue makes anything, so it takes none of
+/// the limit either.
+#[test]
+fn an_amend_that_changes_nothing_takes_none_of_the_limit() {
+    let mut venue = resting_with_amend_rule(at_most(1), AmendConfig::FULL);
+
+    let unchanged = amend(&mut venue, "resting", price("90"));
+    assert_eq!(
+        amend_refusal(&unchanged),
+        OrderError::AmendRefused(AmendRefusal::NoChange)
+    );
+    assert_eq!(
+        amended(&amend(&mut venue, "resting", price("89.99"))).price,
+        Some(d("89.99"))
+    );
+
+    past_the_limit(&amend(&mut venue, "resting", price("89.98")));
+}
+
+/// A live client checks an amend's values before sending it, so an amend that breaks a value rule
+/// is answered with that refusal even once the order has taken its limit, which the venue checks.
+#[test]
+fn the_value_rules_answer_before_the_limit() {
+    let mut venue = resting_with_amend_rule(at_most(1), AmendConfig::FULL);
+    assert_eq!(
+        amended(&amend(&mut venue, "resting", price("89.99"))).price,
+        Some(d("89.99"))
+    );
+
+    let off_tick = amend(&mut venue, "resting", price("89.995"));
+
+    assert_eq!(
+        amend_refusal(&off_tick),
+        off_grid(OrderField::Price, "89.995", "0.01")
+    );
+    past_the_limit(&amend(&mut venue, "resting", price("89.98")));
+}
+
 /// A change made from outside any client is not a client's amend: it takes none of the limit,
 /// and an instrument that takes no amend does not stop it.
 #[test]
@@ -732,22 +776,28 @@ fn the_count_follows_the_order_under_a_new_venue_order_id() {
     past_the_limit(&amend(&mut venue, "resting", price("89.98")));
 }
 
-/// The count is part of the order's state, so a snapshot of the venue keeps it.
+/// The count is part of the order's state, so a venue restored from a snapshot goes on counting
+/// where the snapshot's venue stopped.
 #[test]
 fn the_count_survives_a_snapshot() {
+    let config = amend_rule_config(at_most(1), AmendConfig::FULL);
     let mut venue = resting_with_amend_rule(at_most(1), AmendConfig::FULL);
     assert_eq!(
         amended(&amend(&mut venue, "resting", price("89.99"))).price,
         Some(d("89.99"))
     );
+    let snapshot = venue.snapshot();
+    let json = serde_json::to_value(&snapshot).unwrap();
 
-    let entries = venue.account.orders().entries();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].resting.amends, 1);
-    let json = serde_json::to_value(&entries[0].resting).unwrap();
-    assert_eq!(json["amends"], 1);
-    let back: crate::exchange::mock::orders::RestingOrder = serde_json::from_value(json).unwrap();
-    assert_eq!(back, entries[0].resting);
+    let mut restored = SimulatedVenue::from_snapshot(
+        &config,
+        spot_instruments(),
+        serde_json::from_value(json).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(restored.snapshot(), snapshot);
+    past_the_limit(&amend(&mut restored, "resting", price("89.98")));
 }
 
 /// Rules that predate the amend rule read as allowing any amend.
@@ -758,12 +808,23 @@ fn rules_without_an_amend_rule_allow_any() {
     json.as_object_mut().unwrap().remove("amend");
     let read: OrderRules = serde_json::from_value(json).unwrap();
     assert_eq!(read, rules());
-    assert_eq!(
-        serde_json::to_value(at_most(10)).unwrap(),
-        serde_json::json!({ "at_most": 10 })
-    );
     assert!(!OrderRules::default().with_amend(at_most(3)).is_off());
     assert!(OrderRules::default().is_off());
+}
+
+/// Each rule round-trips through its snake-case form, and a limit of zero amends, which would
+/// mean `Refused`, does not read.
+#[test]
+fn an_amend_rule_reads_and_writes_its_snake_case_form() {
+    for (rule, json) in [
+        (AmendRule::Any, serde_json::json!("any")),
+        (at_most(10), serde_json::json!({ "at_most": 10 })),
+        (AmendRule::Refused, serde_json::json!("refused")),
+    ] {
+        assert_eq!(serde_json::to_value(rule).unwrap(), json);
+        assert_eq!(serde_json::from_value::<AmendRule>(json).unwrap(), rule);
+    }
+    assert!(serde_json::from_value::<AmendRule>(serde_json::json!({ "at_most": 0 })).is_err());
 }
 
 // --- Construction ------------------------------------------------------------------------------

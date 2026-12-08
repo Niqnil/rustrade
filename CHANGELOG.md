@@ -30,7 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers it). The venue counts each order's amends that it made: a refused amend and a change
   through `SimulatedVenue::modify_externally` take none of the limit, and the count carries over
   when an amend gives the order a new venue order id. The live client still leaves the count to
-  Binance. Rules serialized without the field read as `Any`, so existing configs are unchanged.
+  Binance. Rules serialized without the field read as `Any`, so a config written before this
+  release loads unchanged, and rules serialize the field from now on (`"amend": "any"`). Rules
+  freshly loaded from Binance now carry the symbol's amend rule, so a simulated venue fed them
+  refuses amends it used to make.
 
 - **The simulated venue can stop trading outside an instrument's session** (`rustrade-execution`,
   `rustrade`; **breaking**). A venue read only its calendar's closes, for day orders' deadlines,

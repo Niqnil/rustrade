@@ -265,9 +265,12 @@ pub struct OrderRules {
     /// or none. Any number by default.
     ///
     /// [`check`](Self::check) does not read it, since it checks an order's values; an amend reads
-    /// it. A live client refuses an amend on an instrument whose rule is [`AmendRule::Refused`]
-    /// without sending it, and leaves a limit to the venue, which counts its own orders' amends.
-    /// A [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) refuses both: see
+    /// it. The Binance clients (feature `binance`) fill it from the venue's listing. Under
+    /// [`PreSendRules::Enforce`], `BinanceSpot` refuses an amend on an instrument whose rule is
+    /// [`AmendRule::Refused`] without sending it; under [`PreSendRules::Off`] it sends the amend
+    /// and the venue refuses it. It leaves a limit to the venue, which counts its own orders'
+    /// amends. No other live client reads it. A
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) refuses both: see
     /// [`MockExecutionConfig::order_rules`](crate::client::mock::MockExecutionConfig::order_rules).
     #[serde(default)]
     pub amend: AmendRule,

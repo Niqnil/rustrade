@@ -130,7 +130,10 @@ pub struct RestingOrder {
     /// and a change made from outside any client
     /// ([`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)),
     /// count for nothing. Kept when an amend gives the order a new venue order id, since it is
-    /// still the same order.
+    /// still the same order. An order seeded through
+    /// [`MockExecutionConfig::initial_state`](crate::client::mock::MockExecutionConfig::initial_state)
+    /// starts at zero, whatever its venue counted before; that changes nothing today, since the
+    /// venue refuses every client amend of a seeded order.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub amends: u32,
 }
