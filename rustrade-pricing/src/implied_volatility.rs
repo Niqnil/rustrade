@@ -29,7 +29,7 @@ pub struct ImpliedVolatilityConfig {
     pub max_iterations: usize,
     /// How far either side of its guess [`implied_volatility_seeded`] first brackets, relative to
     /// the guess: from `guess / (1 + seed_half_width)` to `guess * (1 + seed_half_width)`. Must be
-    /// finite, and large enough that `1 + seed_half_width > 1` (about 1.1e-16 or more); a width
+    /// finite, and large enough that `1 + seed_half_width > 1` (more than 2^-53, about 1.11e-16); a width
     /// near that limit takes some fifty model prices to move the bracket usefully. Unused by
     /// [`implied_volatility`], which still refuses settings where it is invalid.
     pub seed_half_width: f64,
@@ -102,7 +102,7 @@ impl ImpliedVolatilityConfig {
         if self.max_iterations == 0 {
             return invalid("max_iterations must be at least 1");
         }
-        // Below about 1.1e-16, `1 + seed_half_width` rounds to 1 and the bracket never moves.
+        // At or below 2^-53, `1 + seed_half_width` rounds to 1 and the bracket never moves.
         if !(self.seed_half_width.is_finite() && 1.0 + self.seed_half_width > 1.0) {
             return invalid("seed_half_width must be finite and make 1 + seed_half_width exceed 1");
         }
@@ -1599,8 +1599,8 @@ mod model_tests {
         // The bracket around 0.5 settles on [0.525, 0.58], whose lower end prices within the jump
         // tolerance of 10; the floor, at 10.0000012, is above the price, so no volatility is
         // determined, as the unseeded solve says.
-        // At the floor itself, the bracket moves up past the dip to 0.8, where the price rises
-        // through it, and its lower end still prices within the jump tolerance.
+        // At the floor itself, the bracket moves up past the dip to [0.70, 1.04]: its top prices
+        // above the target and its lower end still within the jump tolerance below it.
         let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
         let config = ImpliedVolatilityConfig::default();
         let floor = Dipped.price(&inputs, config.min_volatility).unwrap();
@@ -1717,6 +1717,19 @@ mod model_tests {
             .filter(|volatility| **volatility == config.min_volatility)
             .count();
         assert_eq!(at_floor, 1, "{priced:?}");
+    }
+
+    #[test]
+    fn the_smallest_seed_width_accepted_still_ends() {
+        // Just above 2^-53, each step moves the bracket by an ulp at first, and the doubling
+        // takes it to the answer in some fifty prices.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default().with_seed_half_width(1.2e-16);
+        let model = Recording::new(Linear { slope: 10.0 });
+        let solved = implied_volatility_seeded(&model, &inputs, 6.0, 0.01, &config).unwrap();
+        assert!((solved - 0.6).abs() < 1e-8, "{solved}");
+        let priced = model.priced().len();
+        assert!(priced < 100, "{priced} model prices");
     }
 
     #[test]
