@@ -30,6 +30,8 @@
 //!   European options; a caller can implement it for their own model.
 //! - [`implied_volatility()`]: the volatility at which a model reproduces a price, or a typed
 //!   [`ImpliedVolatilityError`] saying why none exists.
+//! - [`implied_volatility_seeded()`]: the same, searched for first around a guess, such as a
+//!   neighbouring strike's answer, which costs fewer model prices when the guess is close.
 //! - [`mid_price`]: a quote's midpoint, or a typed [`QuoteError`] for a quote that has none.
 //!
 //! # Conventions
@@ -95,7 +97,9 @@ pub mod model;
 pub mod quote;
 
 pub use finite_difference::{FiniteDifferenceConfigError, FiniteDifferenceModel};
-pub use implied_volatility::{ImpliedVolatilityConfig, ImpliedVolatilityError, implied_volatility};
+pub use implied_volatility::{
+    ImpliedVolatilityConfig, ImpliedVolatilityError, implied_volatility, implied_volatility_seeded,
+};
 pub use inputs::{CashDividend, OptionInputs, PricingError, year_fraction};
 pub use model::{Greeks, OptionModel, Valuation};
 pub use quote::{QuoteError, mid_price};

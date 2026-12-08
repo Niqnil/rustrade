@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Implied volatility seeded from a guess** (`rustrade-pricing`). The new
+  `implied_volatility_seeded` takes a guess, such as a neighbouring strike's implied volatility or
+  the previous snapshot's, brackets the answer around it (`ImpliedVolatilityConfig::seed_half_width`,
+  5% either side by default), and moves the bracket in growing steps when the guess misses. A close
+  guess costs fewer model prices than `implied_volatility`, since a bracket that holds the answer
+  needs neither the floor nor a bracket top priced; where the model's price may be flat near the
+  bracket's lower end, the floor is still checked. The errors are `implied_volatility`'s, and a
+  search that does not converge falls back to it. The answer matches the unseeded one within the
+  tolerances, not bit for bit, and is deterministic for the same guess. A guess that is not finite
+  and positive is refused with the new `ImpliedVolatilityError::InvalidGuess`. The rustdoc shows
+  how to seed a chain strike by strike.
+
 - **Binance spot amends a resting order's quantity in place** (`rustrade-execution`, feature
   `binance`). `BinanceSpot` now declares and carries amends through Binance's keep-priority amend
   (`order.amend.keepPriority`): an order's total quantity can be lowered, nothing else, and the
