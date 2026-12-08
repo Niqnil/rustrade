@@ -1515,14 +1515,15 @@ mod model_tests {
                 }
             }
             assert!(ends.len() >= 4, "{priced:?}");
-            for (index, w) in ends.windows(2).enumerate() {
+            let mut expected = first;
+            for w in ends.windows(2) {
                 let step = (w[1] / w[0]).ln().abs();
-                let expected = first * 2f64.powi(index as i32);
                 if w[1] == config.max_volatility || w[1] == config.min_volatility {
                     assert!(step <= expected * (1.0 + 1e-9), "{priced:?}");
                 } else {
                     assert!((step - expected).abs() <= 1e-9 * expected, "{priced:?}");
                 }
+                expected *= 2.0;
             }
         }
     }
