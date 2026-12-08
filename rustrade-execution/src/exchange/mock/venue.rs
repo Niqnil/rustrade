@@ -45,7 +45,7 @@ use crate::{
         },
     },
     position::{Position, PositionReport},
-    rules::OrderRules,
+    rules::{AmendRule, OrderRules},
     short_option::{Collateral, ShortPutCollateral},
     shortability::ShortabilityProvider,
     slippage::Slippage,
@@ -5178,6 +5178,15 @@ impl SimulatedVenue {
     /// - [`AmendRefusal`] from [`amend_support`](Self::amend_support).
     /// - [`AmendRefusal::Venue`] for an order seeded through
     ///   [`MockExecutionConfig::initial_state`]: the venue took nothing for it to recommit.
+    /// - [`AmendRefusal::Venue`] for an order on an instrument whose
+    ///   [`order_rules`](MockExecutionConfig::order_rules) take no amend ([`AmendRule::Refused`]),
+    ///   as a live client refuses it unsent.
+    /// - [`ApiError::OrderRejected`] for an order already amended as many times as its
+    ///   instrument's [`AmendRule::AtMost`] allows, as the venue refuses it. Only the amends this
+    ///   method made count; a refused one, and a change through
+    ///   [`modify_externally`](Self::modify_externally), take none of the limit. Checked after
+    ///   the order rules' value checks, which a live client makes before sending, and after the
+    ///   book's refusals of a held order and an option order below, but before its others.
     ///
     /// The book's, which refuse [`modify_externally`](Self::modify_externally) too:
     /// - [`AmendRefusal::WouldTakeLiquidity`] for a post-only order whose new price the market
@@ -5281,7 +5290,8 @@ impl SimulatedVenue {
             patch,
             cid: renamed,
         } = change.into();
-        let (order, reservation) = self.amendable(cid)?;
+        // A change from outside any client takes none of an `AmendRule::AtMost` limit.
+        let (order, reservation, _) = self.amendable(cid)?;
         let rename = renamed.filter(|renamed| renamed != cid);
         if let Some(renamed) = &rename
             && self.account.orders().contains(renamed)
@@ -5298,7 +5308,7 @@ impl SimulatedVenue {
         let mut events = Vec::new();
         let result = match change {
             VenueAmend::Amended(amended) => self
-                .amend_on_book(order, reservation, amended, rename, &mut events)
+                .amend_on_book(order, reservation, amended, None, rename, &mut events)
                 .map(drop),
             VenueAmend::Ends => self.end_by_amend(&order, rename, &mut events),
         };
@@ -5342,18 +5352,22 @@ impl SimulatedVenue {
         Ok(())
     }
 
-    /// The order resting under `cid` and what the venue holds against it, cloned out so the ledger
-    /// can be borrowed mutably while the order stays on the book: a refused amend leaves it, its
-    /// queue position and its hold exactly as they were. For an order the venue no longer holds,
-    /// the reason a cancel would give.
+    /// The order resting under `cid`, what the venue holds against it, and how many amends of a
+    /// client's it has taken ([`RestingOrder::amends`]), cloned out so the ledger can be borrowed
+    /// mutably while the order stays on the book: a refused amend leaves it, its queue position
+    /// and its hold exactly as they were. For an order the venue no longer holds, the reason a
+    /// cancel would give.
     fn amendable(
         &self,
         cid: &ClientOrderId,
-    ) -> Result<(OpenOrder, Option<Reservation>), UnindexedOrderError> {
+    ) -> Result<(OpenOrder, Option<Reservation>, u32), UnindexedOrderError> {
         match self.account.orders().resting_order(cid) {
             Some(RestingOrder {
-                order, reservation, ..
-            }) => Ok((order.clone(), reservation.clone())),
+                order,
+                reservation,
+                amends,
+                ..
+            }) => Ok((order.clone(), reservation.clone(), *amends)),
             None => Err(self.cancel_missing_reason(cid)),
         }
     }
@@ -5366,7 +5380,7 @@ impl SimulatedVenue {
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> Result<Amended, UnindexedOrderError> {
         let cid = &request.key.cid;
-        let (order, reservation) = self.amendable(cid)?;
+        let (order, reservation, amends) = self.amendable(cid)?;
 
         if request.state.id.contradicts(&order.state.id) {
             return Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
@@ -5419,8 +5433,21 @@ impl SimulatedVenue {
                  it to recommit"
             ))));
         }
+        // Before the value rules, as a live client refuses it unsent before checking them.
+        let instrument = &order.key.instrument;
+        if let Some(rules) = self.order_rules.get(instrument)
+            && rules.amend == AmendRule::Refused
+        {
+            return Err(OrderError::AmendRefused(AmendRefusal::Venue(format!(
+                "{instrument} takes no amend"
+            ))));
+        }
 
-        self.amend_on_book(order, reservation, amended, None, events)
+        let answer = self.amend_on_book(order, reservation, amended, Some(amends), None, events)?;
+        // Counted only now the amend is made: a refused one takes none of the limit. An order the
+        // amend filled outright has left the book, and is not counted.
+        self.account.count_amend(cid);
+        Ok(answer)
     }
 
     /// Refuses an amend of the order resting under `cid` that the book cannot make whatever it
@@ -5455,6 +5482,11 @@ impl SimulatedVenue {
     /// An order holding no reservation, one seeded through `initial_state`, takes what the order
     /// as amended needs afresh, as an arriving order does.
     ///
+    /// `amends` is, for a client's amend, how many amends of a client's the order has taken: one
+    /// past its instrument's [`AmendRule::AtMost`] limit is refused right after the value rules,
+    /// which a live client checks before sending, and before the venue's own refusals below. A
+    /// change from outside any client passes `None`, and no limit applies to it.
+    ///
     /// With `rename`, the order moves to that client order id, which names no order resting here
     /// (the caller checks), as [`modify_externally`](Self::modify_externally) describes.
     ///
@@ -5464,6 +5496,7 @@ impl SimulatedVenue {
         order: OpenOrder,
         reservation: Option<Reservation>,
         amended: AmendTarget,
+        amends: Option<u32>,
         rename: Option<ClientOrderId>,
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> Result<Amended, UnindexedOrderError> {
@@ -5476,6 +5509,13 @@ impl SimulatedVenue {
         // The whole order as amended, as a new order arriving with its terms is checked.
         if let Some(rules) = self.order_rules.get(instrument) {
             rules.check(amended.side, amended.kind, amended.price, amended.quantity)?;
+            if let (Some(made), AmendRule::AtMost(max)) = (amends, rules.amend)
+                && made >= max.get()
+            {
+                return Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
+                    format!("{cid} has taken the {max} amends {instrument} allows an order"),
+                )));
+            }
         }
 
         let filled = order.state.filled_quantity;

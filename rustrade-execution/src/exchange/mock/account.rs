@@ -266,6 +266,12 @@ impl AccountState {
         self.orders_open.queue_until(cid, until);
     }
 
+    /// Counts one more client amend made to the order resting under `cid`: see
+    /// [`OpenOrders::count_amend`].
+    pub(crate) fn count_amend(&mut self, cid: &ClientOrderId) {
+        self.orders_open.count_amend(cid);
+    }
+
     /// Holds `resting` until its venue releases it, with its reservation held against it, unless
     /// an order is already resting under its [`ClientOrderId`]. Forgets how an earlier order under
     /// the id ended, as [`book`](Self::book) does.

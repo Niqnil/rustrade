@@ -33,7 +33,7 @@ use rustrade_instrument::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, num::NonZeroU32};
 use thiserror::Error;
 
 /// Whether a client checks an order against its instrument's [`OrderRules`] before sending it.
@@ -261,6 +261,36 @@ pub struct OrderRules {
     /// market and fires on a fall: a sell trailing stop. Its `step` is not used.
     #[serde(default)]
     pub trailing_offset_below: ValueRule,
+    /// Which amends an order on the instrument may take: any number, at most so many per order,
+    /// or none. Any number by default.
+    ///
+    /// [`check`](Self::check) does not read it, since it checks an order's values; an amend reads
+    /// it. The Binance clients (feature `binance`) fill it from the venue's listing. Under
+    /// [`PreSendRules::Enforce`], `BinanceSpot` refuses an amend on an instrument whose rule is
+    /// [`AmendRule::Refused`] without sending it; under [`PreSendRules::Off`] it sends the amend
+    /// and the venue refuses it. It leaves a limit to the venue, which counts its own orders'
+    /// amends. No other live client reads it. A
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) refuses both: see
+    /// [`MockExecutionConfig::order_rules`](crate::client::mock::MockExecutionConfig::order_rules).
+    #[serde(default)]
+    pub amend: AmendRule,
+}
+
+/// Which amends an order on an instrument may take: [`OrderRules::amend`].
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AmendRule {
+    /// As many as the venue's other rules allow.
+    #[default]
+    Any,
+    /// At most this many per order. The venue refuses the one past it, and counts only the amends
+    /// it made: one it refused, or one that changed nothing, takes none of them.
+    AtMost(NonZeroU32),
+    /// None: the venue refuses every amend of an order on the instrument.
+    Refused,
 }
 
 impl OrderRules {
@@ -281,6 +311,7 @@ impl OrderRules {
             market_notional: ValueRule::default(),
             trailing_offset_above: ValueRule::default(),
             trailing_offset_below: ValueRule::default(),
+            amend: AmendRule::Any,
         }
     }
 
@@ -304,11 +335,17 @@ impl OrderRules {
         }
     }
 
-    /// Whether these rules check nothing.
+    /// These rules with [`amend`](Self::amend) as given.
+    #[must_use]
+    pub fn with_amend(self, amend: AmendRule) -> Self {
+        Self { amend, ..self }
+    }
+
+    /// Whether these rules check nothing: every value rule is off and any amend is allowed.
     pub fn is_off(&self) -> bool {
         // Through `by_field`, whose destructuring makes a rule added to the struct fail to compile
         // until it is listed, so a new rule cannot be left out of this answer.
-        self.by_field().iter().all(|(_, rule)| rule.is_off())
+        self.amend == AmendRule::Any && self.by_field().iter().all(|(_, rule)| rule.is_off())
     }
 
     /// The largest quantity at or below `quantity` that an order of `kind` may have on the grid:
@@ -560,6 +597,8 @@ impl OrderRules {
             market_notional,
             trailing_offset_above,
             trailing_offset_below,
+            // Not a value rule: `is_off` reads it itself.
+            amend: _,
         } = self;
         [
             (OrderRulesField::Price, price),
