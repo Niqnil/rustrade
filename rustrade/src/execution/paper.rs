@@ -39,6 +39,9 @@ use tokio::sync::{broadcast, mpsc};
 
 /// What a [`PaperMarketTap`] tells the venues subscribed to its feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `Observation` is the variant nearly every update is, one per market tick; the small ones are
+// rare. Boxing it would allocate on every tick, and lose `Copy`, to shrink the rare messages.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PaperMarketUpdate {
     /// The market of one instrument, as the tap has folded it from the events seen so far.
     Observation {

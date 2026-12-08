@@ -769,6 +769,11 @@ pub enum VenueRegime {
 /// `last_price` when the feed supplies no book: with the default `LastPriceFillModel` and a
 /// trades-only feed there is no book at all, so a book-only rule would never match anything.
 ///
+/// An instrument's price band, where its feed reports one, tightens each of these rules: an
+/// order's limit is taken as no worse than the band's, a market order's as the band's own, so
+/// nothing fills beyond it and a resting order priced through it fills at the band's limit. See
+/// [`BandPolicy`].
+///
 /// # What matching does not model
 /// - **No queue position.** Nothing rests ahead of this account's orders. [`OpenOrders`] ranks
 ///   them by price then arrival, so *which* of them fills first is reproducible, but they are

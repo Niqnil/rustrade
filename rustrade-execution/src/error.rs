@@ -474,7 +474,7 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     ///
     /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that the same
     /// order may be taken once the band moves, and from
-    /// [`OrderError::OutOfBounds`](crate::error::OrderError::OutOfBounds), the instrument's
+    /// [`OrderError::OutOfBounds`], the instrument's
     /// standing limits: a band moves with the market.
     ///
     /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) under

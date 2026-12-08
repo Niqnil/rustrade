@@ -601,4 +601,39 @@ mod tests {
         }
         assert_eq!(trading(trade(dec!(100))), None, "a trade reports no state");
     }
+
+    #[test]
+    fn a_price_band_reports_each_side_to_the_venue_and_other_events_report_none() {
+        use rustrade_data::subscription::price_band::PriceBand;
+        let state = DefaultInstrumentMarketData::default();
+        let band = |kind| <DataKind as VenueMarketUpdate>::band(&state, &event(1, kind));
+
+        assert_eq!(
+            band(DataKind::PriceBand(PriceBand::new(
+                Some(dec!(105)),
+                Some(dec!(95))
+            ))),
+            Some(VenuePriceBand::new(Some(dec!(105)), Some(dec!(95))))
+        );
+        assert_eq!(
+            band(DataKind::PriceBand(PriceBand::new(None, None))),
+            Some(VenuePriceBand::NONE),
+            "a band with neither side removes the last"
+        );
+        assert_eq!(band(trade(dec!(100))), None, "a trade reports no band");
+    }
+
+    /// A kind that reports no price bands never limits a venue.
+    #[test]
+    fn a_kind_that_says_nothing_about_bands_reports_none() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(<LastPrice as VenueMarketUpdate>::band(&None, &event), None);
+    }
 }

@@ -432,8 +432,8 @@ pub enum StaleMarketPolicy {
 ///   [margin liquidation](crate::margin::SpotMarginLiquidation) and an
 ///   [expiry sell-out](crate::expiry::ExpirySellOut) trade at the market the venue holds, inside
 ///   the band or not.
-/// - **The band's other side.** A buy priced below the lower limit, or a sell above the upper,
-///   is taken as on a market with no band: it trades nothing there unless the market does.
+/// - **The band's other side.** A buy is not bounded by the lower limit, nor a sell by the
+///   upper: a buy priced below the lower limit rests as it would with no band.
 /// - **A Limit State or a pause the band leads to.** The venue does not watch the market against
 ///   the band: a feed reports a pause as a trading state, which is [`HaltPolicy`]'s.
 /// - **An exchange's slide.** An exchange may reprice an order through the band to the band and
