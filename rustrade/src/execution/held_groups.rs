@@ -313,6 +313,7 @@ mod tests {
     fn a_group_is_released_by_its_last_cancel() {
         let mut groups = Groups::default();
         let g = held(&mut groups, &["exit"], OnCancelFailure::DropOpens, 2, &[]);
+        assert!(!groups.is_empty());
         assert!(groups.answer(g, cid("a"), false).is_empty());
         assert_eq!(described(groups.answer(g, cid("b"), false)), ["send exit"]);
         assert!(groups.is_empty());
@@ -340,6 +341,17 @@ mod tests {
             described(groups.answer(g, cid("stop"), true)),
             ["drop two (stop)"]
         );
+    }
+
+    /// An open under a client order id an earlier held open has replaces it, so releasing the
+    /// earlier group leaves the later one's open to be withdrawn.
+    #[test]
+    fn releasing_a_group_keeps_a_later_groups_open_under_the_same_id() {
+        let mut groups = Groups::default();
+        let first = held(&mut groups, &["s2"], OnCancelFailure::DropOpens, 1, &[]);
+        let second = held(&mut groups, &["s2"], OnCancelFailure::DropOpens, 1, &[]);
+        assert_eq!(described(groups.answer(first, cid("a"), false)), ["send s2"]);
+        assert_eq!(groups.withdraw(&cid("s2"), &0), Some(second));
     }
 
     #[test]

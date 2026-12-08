@@ -4221,11 +4221,23 @@ mod tests {
         harness.send(cancel_then_open(harness.exchange, &[&resting], &[&s2]));
         harness.send(cancel_then_open(harness.exchange, &[&s2], &[&exit]));
 
+        assert_eq!(harness.next().await, Some("cancelled"), "210: s2, never sent");
+        let actions = harness
+            .runner
+            .core
+            .pending
+            .iter()
+            .filter(|Reverse(event)| matches!(event.payload, Payload::Act(_)))
+            .count();
+        assert_eq!(
+            actions, 1,
+            "only the first group's cancel goes to the venue: the second group sends nothing"
+        );
+
         let events = harness.rest_events().await;
         assert_eq!(
             events.iter().map(label).collect::<Vec<_>>(),
             vec![
-                "cancelled", // 210: s2, never sent
                 "market",    // 405
                 "balance",   // 410
                 "cancelled", // 410: the resting order
@@ -4237,10 +4249,7 @@ mod tests {
                 "after_drain"
             ]
         );
-        assert_eq!(
-            cancel_answers(&events),
-            vec![(s2, Ok(at(210))), (resting, Ok(at(310)))]
-        );
+        assert_eq!(cancel_answers(&events), vec![(resting, Ok(at(310)))]);
         assert_eq!(venue_open_cids(&harness), vec![exit]);
     }
 
