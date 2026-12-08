@@ -241,7 +241,8 @@ async fn releases_outside_the_range_are_dropped_by_their_date() {
 
 #[tokio::test]
 async fn an_evening_filing_dated_the_next_business_day_keeps_its_release_date() {
-    // Accepted at 18:05 New York (22:05 UTC) on a Friday, so EDGAR dates the filing Monday.
+    // Accepted at 20:30 New York on a Friday, so EDGAR dates the filing Monday. That is 00:30 UTC
+    // on Saturday: the release date is the New York day, not the UTC one.
     let rows: [Row<'_>; 2] = [
         (
             "0000001234-26-000020",
@@ -258,7 +259,7 @@ async fn an_evening_filing_dated_the_next_business_day_keeps_its_release_date() 
             "2.02,9.01",
         ),
     ];
-    let accepted: Accepted<'_> = &[("0000001234-26-000019", "2026-07-17T22:05:00.000Z")];
+    let accepted: Accepted<'_> = &[("0000001234-26-000019", "2026-07-18T00:30:00.000Z")];
     let server = MockServer::start().await;
     mount_submissions(&server, submissions(&rows, json!([]), accepted)).await;
 
@@ -270,6 +271,10 @@ async fn an_evening_filing_dated_the_next_business_day_keeps_its_release_date() 
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].date, date(2026, 7, 17));
     assert_eq!(releases[0].timing, ReleaseTiming::AfterClose);
+    assert_eq!(
+        releases[0].known_at,
+        "2026-07-18T00:30:00Z".parse::<Timestamp>().unwrap()
+    );
     drop(server);
 
     // A range starting on the Monday the filing is dated: the release, dated Friday, is dropped.

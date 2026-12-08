@@ -186,7 +186,7 @@ impl SecEdgarClient {
     /// - [`SecEdgarError::NotFound`] if SEC knows no company `cik`, or an index page the
     ///   company's index lists is missing.
     /// - [`SecEdgarError::Decode`] if the index is malformed, or the acceptance time of a release
-    ///   filed in the range or days after it cannot be read.
+    ///   filed in the range or days after it cannot be read (an empty one included).
     /// - [`SecEdgarError::ForeignPrivateIssuer`] if the company files 20-F, 40-F and 6-K reports.
     /// - Any request's error.
     pub async fn earnings_releases(

@@ -83,6 +83,33 @@ mod tests {
         assert_eq!(end_of_day(jiff::civil::Date::MAX), None);
     }
 
+    #[cfg(feature = "sec-edgar")]
+    #[test]
+    fn an_instant_reads_as_its_new_york_wall_clock() {
+        assert_eq!(
+            wall_clock(utc(2026, 1, 15, 21, 30)),
+            local(2026, 1, 15, 16, 30)
+        );
+        assert_eq!(
+            wall_clock(utc(2026, 7, 15, 20, 30)),
+            local(2026, 7, 15, 16, 30)
+        );
+        // Late evening New York is the next day in UTC.
+        assert_eq!(
+            wall_clock(utc(2026, 7, 18, 0, 30)),
+            local(2026, 7, 17, 20, 30)
+        );
+        // Both instants of the repeated hour read 01:30.
+        assert_eq!(
+            wall_clock(utc(2026, 11, 1, 5, 30)),
+            local(2026, 11, 1, 1, 30)
+        );
+        assert_eq!(
+            wall_clock(utc(2026, 11, 1, 6, 30)),
+            local(2026, 11, 1, 1, 30)
+        );
+    }
+
     #[test]
     fn the_skipped_hour_has_no_instant() {
         assert_eq!(to_utc(local(2026, 3, 8, 2, 30)), None);
