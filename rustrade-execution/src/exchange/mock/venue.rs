@@ -3464,13 +3464,13 @@ impl SimulatedVenue {
         // would trade beyond the band. Tightening keeps the crossing test monotone down a side.
         let mut crossing: Vec<(ClientOrderId, Decimal)> = Vec::new();
         for side in [Side::Buy, Side::Sell] {
-            let band = band.limit_for(side);
+            let side_limit = band.limit_for(side);
             crossing.extend(
                 self.account
                     .orders()
                     .resting(instrument, side)
                     .map_while(|order| {
-                        let bound = banded(side, order.price, band)?;
+                        let bound = banded(side, order.price, side_limit)?;
                         crosses(side, bound, &snapshot).then(|| (order.key.cid.clone(), bound))
                     }),
             );
@@ -6719,7 +6719,9 @@ impl SimulatedVenue {
     /// What it would cost is what it would cost arriving now: a market order, or a limit order the
     /// market crosses, as a taker at the price the [`FillModel`] gives, capped at a limit order's
     /// limit; a limit order the market does not cross, or a post-only one, at its limit as the
-    /// maker it would rest as.
+    /// maker it would rest as. Within the instrument's price band, as the release decides it: a
+    /// limit order crosses only a market within the band, and the taker price is capped at the
+    /// band's limit too, a market order's included. See [`BandPolicy`].
     ///
     /// Refused instead, with nothing moved, when the order waits for a bar and the instrument has
     /// never been fed one (there is no next bar this venue can know to wait for), when the current
