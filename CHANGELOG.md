@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     was an error unless it said the data farm connection had succeeded.
   - Placing an order moves `ibapi`'s own order-id counter past the order's ids. `IbkrClient` numbers
     orders from its own counter, so the ids it sends are unchanged.
+- **`binance-sdk` 78.3.0 → 80.1.0** (`rustrade-execution`, `binance` feature, #1170). The SDK adds
+  futures and portfolio-margin algo-order endpoints and widens some spot response models the clients
+  don't use. Its common module is unchanged and its spot and margin modules change only in
+  documentation and those models, so the requests the clients send are unchanged.
 - **A value rounded onto an order grid comes back at the grid's scale** (`rustrade-execution`).
   `ValueRule::round_down` / `round_up` and `OrderRules::round_quantity_down` / `round_quantity_up`
   returned the input's scale when the value was already on the grid, and the finer of the input's

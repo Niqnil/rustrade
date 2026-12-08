@@ -259,9 +259,9 @@ checksum = "d86b93f97252c47b41663388e6d155714a9d0c398b99f1005cbc5f978b29f445"
 
 [[package]]
 name = "binance-sdk"
-version = "78.3.0"
+version = "80.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc3be03932408c75bde60cc57908e575ea4513ac5415efe290f4f930c12ba220"
+checksum = "69dbc871da945f4ae15c01b6ef9c33fb8f73e2338f42ea070077eb9f84264b8e"
 dependencies = [
  "anyhow",
  "async-trait",
