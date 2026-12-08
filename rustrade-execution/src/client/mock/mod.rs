@@ -301,7 +301,12 @@ pub struct MockExecutionConfig {
     /// one outside its range. It never rounds. Each order is checked by [`OrderRules::check`] when
     /// it arrives, and a market order also by [`OrderRules::check_market_notional`], at the price
     /// the venue's fill model gives it before slippage, times the quantity asked for. An amend is
-    /// checked in the same way, on the whole order as amended.
+    /// checked in the same way, on the whole order as amended, and against the instrument's
+    /// [`OrderRules::amend`] rule: an amend on an instrument that takes none is refused with
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue), unsent, as a live client
+    /// refuses it, and one past a limit on amends per order with [`OrderError::Rejected`], as the
+    /// venue refuses it. The venue counts each order's amends that it made, and keeps the count
+    /// when an amend gives the order a new venue order id.
     ///
     /// Defaults to empty: an instrument with no entry is not checked. Rules are never derived
     /// from an instrument's [`InstrumentSpec`](rustrade_instrument::instrument::spec::InstrumentSpec),
@@ -941,6 +946,9 @@ impl TimeInForceRules {
 /// - **Refused** with [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue): an order the
 ///   venue is holding for a later bar or a fresh market, an order seeded through
 ///   [`MockExecutionConfig::initial_state`], and an option order.
+/// - **Per instrument.** An instrument's [`OrderRules::amend`] rule, in
+///   [`MockExecutionConfig::order_rules`], can refuse every amend of its orders, or limit how many
+///   each order may take. This config is the venue's; that rule is the instrument's.
 /// - **Changed outside the client.**
 ///   [`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)
 ///   is not limited by this, which says what a client may ask to amend. The other rules above

@@ -2,7 +2,7 @@
 //!
 //! Both clients check an order against the symbol's [`OrderRules`] before sending it (see
 //! [`PreSendRules`]), and the spot client checks an amend: its symbol must allow amends
-//! (`amendAllowed`), and the order as amended must pass the same rules.
+//! (`amendAllowed`, [`OrderRules::amend`]), and the order as amended must pass the same rules.
 //!
 //! The rules come from the **spot** `exchangeInfo`, which is public. Binance margin has no rules
 //! endpoint of its own, and a margin order obeys its pair's spot filters.
@@ -21,8 +21,9 @@
 //!
 //! # What is read
 //!
-//! `PRICE_FILTER`, `LOT_SIZE`, `MARKET_LOT_SIZE`, `NOTIONAL` (or the older `MIN_NOTIONAL`) and
-//! `TRAILING_DELTA`. Each part is optional and a zero means off, as the venue means it.
+//! `PRICE_FILTER`, `LOT_SIZE`, `MARKET_LOT_SIZE`, `NOTIONAL` (or the older `MIN_NOTIONAL`),
+//! `TRAILING_DELTA` and `MAX_NUM_ORDER_AMENDS`, and the symbol's `amendAllowed`. Each part is
+//! optional and a zero means off, as the venue means it.
 //! - `NOTIONAL`'s `applyMinToMarket` and `applyMaxToMarket` (`MIN_NOTIONAL`'s `applyToMarket`)
 //!   say which of its limits also hold for a market order: those fill
 //!   [`OrderRules::market_notional`], which the check does not apply. Binance measures a market
@@ -31,6 +32,11 @@
 //! - `TRAILING_DELTA`'s above range holds for a trailing `STOP_LOSS` or `STOP_LOSS_LIMIT` buy,
 //!   its below range for a sell: [`OrderRules::trailing_offset_above`] and
 //!   [`OrderRules::trailing_offset_below`].
+//! - `amendAllowed: false` makes [`OrderRules::amend`] [`AmendRule::Refused`]; otherwise
+//!   `MAX_NUM_ORDER_AMENDS` makes it [`AmendRule::AtMost`] that many. The spot client refuses an
+//!   amend on a symbol that takes none without sending it, and leaves the limit to Binance, which
+//!   counts each order's amends itself. A simulated venue given these rules enforces both. Binance
+//!   margin has no amend, so for a margin client the rule only describes the spot listing.
 //!
 //! The filters that need a reference price the library does not have (`PERCENT_PRICE`) and the
 //! ones that depend on account state (`MAX_NUM_ORDERS`, `MAX_POSITION`, ...) are not read, so
@@ -42,7 +48,7 @@ use super::shared::{
 use crate::{
     error::{AmendRefusal, OrderError, UnindexedClientError},
     order::OrderKind,
-    rules::{InstrumentSpecError, OrderRules, PreSendRules, ValueRule},
+    rules::{AmendRule, InstrumentSpecError, OrderRules, PreSendRules, ValueRule},
 };
 use binance_sdk::spot::rest_api::{
     ExchangeInfoParams, ExchangeInfoResponseSymbolsInner, MyFiltersResponseSymbolFiltersInner,
@@ -58,7 +64,9 @@ use rustrade_instrument::{
     },
 };
 use smol_str::SmolStr;
-use std::{collections::HashMap, future::Future, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, future::Future, num::NonZeroU32, str::FromStr, sync::Arc, time::Duration,
+};
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -72,22 +80,11 @@ const RULES_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// order during an outage does not send a request of its own.
 const RELOAD_BACKOFF: Duration = Duration::from_secs(30);
 
-/// What `exchangeInfo` says about one symbol that a client checks a request against before
-/// sending it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SymbolRules {
-    /// The tick, lot, notional and trailing rules every order is checked against.
-    pub(crate) order: OrderRules,
-    /// Whether the symbol takes a keep-priority amend (`amendAllowed`). `false` only when the
-    /// venue says so: a listing without the field leaves the venue to decide.
-    pub(crate) amend_allowed: bool,
-}
-
 /// One symbol's rules as last loaded.
 #[derive(Debug, Clone, Copy)]
 struct Loaded {
     /// `None` when the venue lists no rules for the symbol.
-    rules: Option<SymbolRules>,
+    rules: Option<OrderRules>,
     loaded_at: Instant,
     /// Set after a failed reload: no new attempt before it.
     retry_at: Option<Instant>,
@@ -119,10 +116,10 @@ impl RulesCache {
     ///
     /// Loads them with `load` when none are held or they are older than the TTL. `load` returns
     /// the symbol's rules (`None` if the venue lists none) or why it failed.
-    pub(crate) async fn rules<F, Fut>(&self, symbol: &str, load: F) -> Option<SymbolRules>
+    pub(crate) async fn rules<F, Fut>(&self, symbol: &str, load: F) -> Option<OrderRules>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Option<SymbolRules>, String>>,
+        Fut: Future<Output = Result<Option<OrderRules>, String>>,
     {
         if self.mode == PreSendRules::Off {
             return None;
@@ -155,7 +152,7 @@ impl RulesCache {
     }
 
     /// Hold the rules of `listed` as just loaded, for symbols loaded together.
-    pub(crate) fn store(&self, listed: &HashMap<SmolStr, SymbolRules>) {
+    pub(crate) fn store(&self, listed: &HashMap<SmolStr, OrderRules>) {
         let now = Instant::now();
         let mut entries = self.entries.lock();
         for (symbol, rules) in listed {
@@ -172,7 +169,7 @@ impl RulesCache {
 
     /// The held rules if they need no load: fresh, or inside the back-off of a failed reload (then
     /// only while within the max age). `Some(None)` means no rules are to be used.
-    fn usable(&self, symbol: &str) -> Option<Option<SymbolRules>> {
+    fn usable(&self, symbol: &str) -> Option<Option<OrderRules>> {
         let entries = self.entries.lock();
         let held = entries.get(symbol)?;
         let now = Instant::now();
@@ -189,7 +186,7 @@ impl RulesCache {
     /// After a failed load: the held rules while they are within the max age, else none. Either
     /// way the symbol is left alone for [`RELOAD_BACKOFF`], so a first load that fails, or rules
     /// gone over-age, do not send a request for every order.
-    fn keep_stale(&self, symbol: &str, error: &str) -> Option<SymbolRules> {
+    fn keep_stale(&self, symbol: &str, error: &str) -> Option<OrderRules> {
         let mut entries = self.entries.lock();
         let now = Instant::now();
         let held = entries.entry(SmolStr::new(symbol)).or_insert(Loaded {
@@ -243,7 +240,7 @@ impl RulesLoader {
         quantity: Decimal,
     ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
         match self.symbol_rules(symbol).await {
-            Some(rules) => rules.order.check(side, kind, price, quantity),
+            Some(rules) => rules.check(side, kind, price, quantity),
             None => Ok(()),
         }
     }
@@ -264,17 +261,17 @@ impl RulesLoader {
         quantity: Decimal,
     ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
         match self.symbol_rules(symbol).await {
-            Some(rules) if !rules.amend_allowed => Err(OrderError::AmendRefused(
+            Some(rules) if rules.amend == AmendRule::Refused => Err(OrderError::AmendRefused(
                 AmendRefusal::Venue(format!("Binance does not allow amends on {symbol}")),
             )),
-            Some(rules) => rules.order.check(side, kind, price, quantity),
+            Some(rules) => rules.check(side, kind, price, quantity),
             None => Ok(()),
         }
     }
 
     /// The rules to check a request on `symbol` against, loading them if need be, or `None` to
     /// send it unchecked.
-    async fn symbol_rules(&self, symbol: &str) -> Option<SymbolRules> {
+    async fn symbol_rules(&self, symbol: &str) -> Option<OrderRules> {
         self.cache
             .rules(symbol, || async {
                 let wanted = [symbol.to_owned()];
@@ -295,7 +292,7 @@ impl RulesLoader {
             .load_listed(instruments)
             .await?
             .into_iter()
-            .map(|(symbol, rules)| (InstrumentNameExchange::new(symbol), rules.order))
+            .map(|(symbol, rules)| (InstrumentNameExchange::new(symbol), rules))
             .collect())
     }
 
@@ -312,7 +309,7 @@ impl RulesLoader {
             .map(|(symbol, rules)| {
                 (
                     InstrumentNameExchange::new(symbol),
-                    rules.order.instrument_spec(OrderQuantityUnits::Base),
+                    rules.instrument_spec(OrderQuantityUnits::Base),
                 )
             })
             .collect())
@@ -323,7 +320,7 @@ impl RulesLoader {
     async fn load_listed(
         &self,
         instruments: &[InstrumentNameExchange],
-    ) -> Result<HashMap<SmolStr, SymbolRules>, UnindexedClientError> {
+    ) -> Result<HashMap<SmolStr, OrderRules>, UnindexedClientError> {
         if instruments.is_empty() {
             return Ok(HashMap::new());
         }
@@ -353,7 +350,7 @@ pub(crate) async fn fetch_symbols(
     rest: &Arc<RestApi>,
     rate_limiter: &RateLimitTracker,
     symbols: &[String],
-) -> anyhow::Result<HashMap<SmolStr, SymbolRules>> {
+) -> anyhow::Result<HashMap<SmolStr, OrderRules>> {
     let response = rest_call_with_retry(rest, rate_limiter, RequestKind::Query, |rest| {
         let symbols = symbols.to_vec();
         Box::pin(async move {
@@ -369,23 +366,16 @@ pub(crate) async fn fetch_symbols(
         .iter()
         .filter_map(|symbol| {
             let name = symbol.symbol.as_deref()?;
-            Some((SmolStr::new(name), parse_symbol(symbol)))
+            Some((SmolStr::new(name), parse_symbol_rules(symbol)))
         })
         .collect())
 }
 
-/// A symbol's [`SymbolRules`] from its `exchangeInfo` listing.
-pub(crate) fn parse_symbol(symbol: &ExchangeInfoResponseSymbolsInner) -> SymbolRules {
-    SymbolRules {
-        order: parse_symbol_rules(symbol),
-        amend_allowed: symbol.amend_allowed != Some(false),
-    }
-}
-
-/// A symbol's [`OrderRules`] from its `exchangeInfo` filters.
+/// A symbol's [`OrderRules`] from its `exchangeInfo` listing: its filters and `amendAllowed`.
 ///
 /// A filter that is missing, or whose value does not parse, leaves its part off, so a rule that
-/// cannot be read is never enforced wrongly: the venue still enforces it.
+/// cannot be read is never enforced wrongly: the venue still enforces it. So does a listing without
+/// `amendAllowed`: only `false` refuses amends.
 pub(crate) fn parse_symbol_rules(symbol: &ExchangeInfoResponseSymbolsInner) -> OrderRules {
     let parse = |value: &Option<String>| {
         value
@@ -405,6 +395,7 @@ pub(crate) fn parse_symbol_rules(symbol: &ExchangeInfoResponseSymbolsInner) -> O
     let mut rules = OrderRules::default();
     // MIN_NOTIONAL is the older form of NOTIONAL, which wins when a symbol lists both.
     let mut min_notional = None;
+    let mut max_amends = None;
     for filter in symbol.filters.iter().flatten() {
         match filter {
             MyFiltersResponseSymbolFiltersInner::PriceFilter(filter) => {
@@ -452,6 +443,12 @@ pub(crate) fn parse_symbol_rules(symbol: &ExchangeInfoResponseSymbolsInner) -> O
                     Decimal::ZERO,
                 );
             }
+            MyFiltersResponseSymbolFiltersInner::MaxNumOrderAmends(filter) => {
+                max_amends = filter
+                    .max_num_order_amends
+                    .and_then(|max| u32::try_from(max).ok())
+                    .and_then(NonZeroU32::new);
+            }
             // Every other filter needs a reference price or account state.
             _ => {}
         }
@@ -463,10 +460,16 @@ pub(crate) fn parse_symbol_rules(symbol: &ExchangeInfoResponseSymbolsInner) -> O
         rules.market_notional =
             ValueRule::new(applied(min, to_market), Decimal::ZERO, Decimal::ZERO);
     }
+    rules.amend = match (symbol.amend_allowed, max_amends) {
+        (Some(false), _) => AmendRule::Refused,
+        (_, Some(max)) => AmendRule::AtMost(max),
+        (_, None) => AmendRule::Any,
+    };
     rules
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
@@ -481,16 +484,13 @@ mod tests {
         }
     }
 
-    fn some_rules() -> SymbolRules {
-        SymbolRules {
-            order: OrderRules::new(
-                ValueRule::new(dec!(0.01), dec!(0), dec!(0.01)),
-                ValueRule::default(),
-                ValueRule::default(),
-                ValueRule::default(),
-            ),
-            amend_allowed: true,
-        }
+    fn some_rules() -> OrderRules {
+        OrderRules::new(
+            ValueRule::new(dec!(0.01), dec!(0), dec!(0.01)),
+            ValueRule::default(),
+            ValueRule::default(),
+            ValueRule::default(),
+        )
     }
 
     #[test]
@@ -502,6 +502,7 @@ mod tests {
             {"filterType": "NOTIONAL", "minNotional": "5.00000000", "applyMinToMarket": true, "maxNotional": "9000000.00000000", "applyMaxToMarket": false, "avgPriceMins": 5},
             {"filterType": "ICEBERG_PARTS", "limit": 10},
             {"filterType": "PERCENT_PRICE_BY_SIDE", "bidMultiplierUp": "5", "bidMultiplierDown": "0.2", "askMultiplierUp": "5", "askMultiplierDown": "0.2", "avgPriceMins": 5},
+            {"filterType": "MAX_NUM_ORDER_AMENDS", "maxNumOrderAmends": 10},
         ])));
         assert_eq!(
             rules,
@@ -513,32 +514,65 @@ mod tests {
             )
             // `applyMinToMarket` only: the maximum does not hold for a market order.
             .with_market_notional(ValueRule::new(dec!(5), dec!(0), dec!(0)))
+            .with_amend(AmendRule::AtMost(NonZeroU32::new(10).unwrap()))
         );
         assert_eq!(rules.market_quantity.min, None, "a zero minimum is off");
         assert_eq!(rules.market_quantity.step, None, "a zero step is off");
     }
 
-    /// `amendAllowed` is read as listed, and a listing without it leaves the venue to decide.
+    /// `amendAllowed: false` refuses amends whatever the limit, a listing without it leaves the
+    /// venue to decide, and a limit that is zero or does not fit leaves the count to the venue.
     #[test]
-    fn amend_allowed_is_false_only_when_the_venue_says_so() {
-        let listed = |amend_allowed: serde_json::Value| {
+    fn amend_rule_follows_amend_allowed_then_the_amend_limit() {
+        let listed = |amend_allowed: serde_json::Value, max: serde_json::Value| {
             let mut listing = serde_json::json!({
                 "symbol": "BTCUSDT", "status": "TRADING", "filters": [],
             });
             if !amend_allowed.is_null() {
                 listing["amendAllowed"] = amend_allowed;
             }
+            if !max.is_null() {
+                listing["filters"] = serde_json::json!([
+                    {"filterType": "MAX_NUM_ORDER_AMENDS", "maxNumOrderAmends": max},
+                ]);
+            }
             match serde_json::from_value::<ExchangeInfoResponseSymbolsInner>(listing) {
-                Ok(symbol) => parse_symbol(&symbol).amend_allowed,
+                Ok(symbol) => parse_symbol_rules(&symbol).amend,
                 Err(error) => panic!("symbol should parse: {error}"),
             }
         };
-        assert!(listed(serde_json::json!(true)));
-        assert!(!listed(serde_json::json!(false)));
-        assert!(
-            listed(serde_json::Value::Null),
-            "not listed: the venue decides"
+        let null = serde_json::Value::Null;
+        let at_most = |n| AmendRule::AtMost(NonZeroU32::new(n).unwrap());
+        assert_eq!(
+            listed(serde_json::json!(true), null.clone()),
+            AmendRule::Any
         );
+        assert_eq!(
+            listed(null.clone(), null.clone()),
+            AmendRule::Any,
+            "the venue decides"
+        );
+        assert_eq!(
+            listed(serde_json::json!(false), null.clone()),
+            AmendRule::Refused
+        );
+        assert_eq!(
+            listed(serde_json::json!(false), serde_json::json!(10)),
+            AmendRule::Refused,
+            "a symbol that takes no amend has no limit to count"
+        );
+        assert_eq!(
+            listed(serde_json::json!(true), serde_json::json!(10)),
+            at_most(10)
+        );
+        assert_eq!(listed(null.clone(), serde_json::json!(3)), at_most(3));
+        for off in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(5_000_000_000_i64),
+        ] {
+            assert_eq!(listed(null.clone(), off.clone()), AmendRule::Any, "{off}");
+        }
     }
 
     #[test]
@@ -815,10 +849,7 @@ mod tests {
             .rules("BTCUSDT", || async { Ok(Some(some_rules())) })
             .await;
         tokio::time::advance(RULES_TTL).await;
-        let changed = SymbolRules {
-            order: OrderRules::default(),
-            amend_allowed: false,
-        };
+        let changed = OrderRules::default().with_amend(AmendRule::Refused);
         assert_eq!(
             cache.rules("BTCUSDT", || async { Ok(Some(changed)) }).await,
             Some(changed)

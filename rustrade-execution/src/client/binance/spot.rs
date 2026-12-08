@@ -1967,9 +1967,12 @@ impl ExecutionClient for BinanceSpot {
     ///
     /// A simulated venue standing in for Binance spot matches it with
     /// [`AmendConfig`](crate::client::mock::AmendConfig) `price: Unsupported`,
-    /// `quantity: DecreaseOnly`, `multi_field: false` and `reassign_id: false`. It does not model
-    /// a symbol that takes no amend (`amendAllowed: false`), Binance's limit on amends per order,
-    /// or an amend that a fill overtakes, since its amends and its fills never interleave.
+    /// `quantity: DecreaseOnly`, `multi_field: false` and `reassign_id: false`. Given the
+    /// symbols' rules from [`load_rules`](BinanceSpot::load_rules)
+    /// ([`MockExecutionConfig::with_order_rules_from`](crate::client::mock::MockExecutionConfig::with_order_rules_from)),
+    /// it also refuses an amend on a symbol that takes none (`amendAllowed: false`) and the one
+    /// past Binance's limit on amends per order ([`OrderRules::amend`]). It does not model an
+    /// amend that a fill overtakes, since its amends and its fills never interleave.
     fn amend_support(&self) -> AmendSupport {
         BINANCE_SPOT_AMEND
     }
@@ -1991,8 +1994,10 @@ impl ExecutionClient for BinanceSpot {
     ///   Binance holds an amend's new quantity to those filters too.
     ///
     /// Binance allows a limited number of amends per order (its `MAX_NUM_ORDER_AMENDS` filter,
-    /// 10 when checked): the client does not count them, so the one past the limit is sent and
-    /// Binance's refusal is answered as [`OrderError::Rejected`].
+    /// 10 when checked, which [`load_rules`](BinanceSpot::load_rules) reports as
+    /// [`AmendRule::AtMost`](crate::rules::AmendRule::AtMost)): the client does not count them, so
+    /// the one past the limit is sent and Binance's refusal is answered as
+    /// [`OrderError::Rejected`]. Binance counts only the amends it made.
     ///
     /// An amend can find the order filled further than when it was sent, down to the new
     /// quantity or below it. Binance then makes the amend and expires the order, and the answer is

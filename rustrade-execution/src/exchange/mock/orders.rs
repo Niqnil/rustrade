@@ -125,6 +125,22 @@ pub struct RestingOrder {
     /// and nothing clears it once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_until: Option<Timestamp>,
+    /// How many amends of a client's the venue has made to the order, which an
+    /// [`AmendRule::AtMost`](crate::rules::AmendRule::AtMost) limits. An amend the venue refused,
+    /// and a change made from outside any client
+    /// ([`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)),
+    /// count for nothing. Kept when an amend gives the order a new venue order id, since it is
+    /// still the same order. An order seeded through
+    /// [`MockExecutionConfig::initial_state`](crate::client::mock::MockExecutionConfig::initial_state)
+    /// starts at zero, whatever its venue counted before; that changes nothing today, since the
+    /// venue refuses every client amend of a seeded order.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub amends: u32,
+}
+
+/// Whether `count` is zero: serde's test for leaving an [`RestingOrder::amends`] of zero out.
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl RestingOrder {
@@ -136,6 +152,7 @@ impl RestingOrder {
             deadline: None,
             kept_place_since: None,
             queued_until: None,
+            amends: 0,
         }
     }
 
@@ -458,6 +475,7 @@ impl OpenOrders {
             deadline: replaced.deadline,
             kept_place_since: None,
             queued_until: replaced.queued_until,
+            amends: replaced.amends,
         };
         match rank {
             Rank::Kept => {
@@ -595,6 +613,14 @@ impl OpenOrders {
     pub(crate) fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
         if let Some(resting) = self.by_id.get_mut(cid) {
             resting.queued_until = Some(until);
+        }
+    }
+
+    /// Counts one more client amend made to the order resting under `cid`, if one does: see
+    /// [`RestingOrder::amends`]. Moves nothing on the book.
+    pub(crate) fn count_amend(&mut self, cid: &ClientOrderId) {
+        if let Some(resting) = self.by_id.get_mut(cid) {
+            resting.amends = resting.amends.saturating_add(1);
         }
     }
 
