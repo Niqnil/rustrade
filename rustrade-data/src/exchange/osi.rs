@@ -5,7 +5,9 @@
 //! strike in thousandths as eight digits. The standard pads the root to six characters with spaces;
 //! neither provider does, and neither does anything here.
 
-use jiff::{civil::Date, tz::Offset};
+#[cfg(feature = "lse")]
+use jiff::civil::Date;
+use jiff::tz::Offset;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rustrade_instrument::instrument::{
     kind::option::OptionKind, market_data::kind::MarketDataOptionContract,
@@ -70,7 +72,8 @@ pub(crate) fn root(symbol: &str) -> Option<&str> {
     well_formed.then_some(root)
 }
 
-/// An OSI symbol read back into its parts.
+/// An OSI symbol read back into its parts. Only the LSE connector reads contracts from symbols.
+#[cfg(feature = "lse")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Parsed<'a> {
     pub(crate) root: &'a str,
@@ -88,6 +91,7 @@ pub(crate) struct Parsed<'a> {
 /// is involved. Reading a contract from here rather than from a provider's separate fields is what
 /// guarantees [`symbol`] spells it back to the same symbol. The two-digit year is read as 20YY, the
 /// century [`symbol`] writes.
+#[cfg(feature = "lse")]
 pub(crate) fn parse(symbol: &str) -> Option<Parsed<'_>> {
     let root = root(symbol)?;
     // `root` has checked the suffix's shape, so every slice below is ASCII digits or `C`/`P`.
@@ -189,6 +193,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lse")]
     #[test]
     fn a_symbol_is_read_back_into_its_parts_exactly() {
         let put = parse("SPY261130P00505000").unwrap();
@@ -205,6 +210,7 @@ mod tests {
         assert_eq!(parse("BRK.B261016C00450500").unwrap().root, "BRK.B");
     }
 
+    #[cfg(feature = "lse")]
     #[test]
     fn a_symbol_that_cannot_be_spelled_back_does_not_parse() {
         for symbol in [
@@ -221,6 +227,7 @@ mod tests {
 
     /// The round trip the option-contract subscriptions depend on: a contract read from a symbol
     /// spells that same symbol back.
+    #[cfg(feature = "lse")]
     #[test]
     fn a_parsed_symbol_spells_itself_back() {
         for osi in [
