@@ -72,10 +72,10 @@ jobs:
         run: cargo check --workspace --all-targets --all-features
 
       # Open/update one deduped tracking issue, but ONLY for a dependency-resolution or
-      # compile failure — both genuine upstream drift. Gating on these two steps' outcomes
-      # (rather than a bare `failure()`) keeps transient infra failures — checkout, mold,
+      # compile failure — both genuine upstream drift. Gating on these two steps' outcomes,
+      # not on `failure()` alone, keeps transient infra failures — checkout, mold,
       # toolchain, cache — from misfiring a false "upstream drift" issue. The leading
-      # `failure()` is required: an `if:` with no status function gets an implicit
+      # `failure()` is still required: an `if:` with no status function gets an implicit
       # `success() &&`, which would skip this step whenever an earlier step failed.
       - name: Report upstream drift
         if: failure() && (steps.update.outcome == 'failure' || steps.check.outcome == 'failure')
@@ -86,7 +86,7 @@ jobs:
           set -euo pipefail
           title="Upstream dependency drift broke the latest-deps build"
           body=$(cat <<EOF
-          The scheduled **latest-deps** build (newest semver-compatible dependencies, ignoring \`Cargo.lock\`) failed. An upstream release has likely broken our build.
+          The scheduled **latest-deps** build (newest semver-compatible dependencies, ignoring \`Cargo.lock\`) failed in \`cargo update\` or \`cargo check\`. Either an upstream release broke our build, or \`cargo update\` hit the minimum publish age, which is not drift (see below).
 
           - Failing run: ${RUN_URL}
 
