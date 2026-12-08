@@ -24,8 +24,8 @@ pub(crate) struct Element<'a, Slot> {
 /// What a frame holds, before its elements are classified.
 pub(crate) enum Elements<'a> {
     /// Every element of the frame, in order, as the provider spelled it. An element is not yet
-    /// validated: one that is not valid JSON fails its reader's parse, and only that element is
-    /// lost.
+    /// validated: one whose brackets balance but which is not valid JSON fails its reader's parse,
+    /// and only that element is lost (see [`json_array::split`] for an unbalanced one).
     Array(Vec<&'a str>),
     /// The provider closed the socket, for the reason given.
     Closed(String),
@@ -65,7 +65,7 @@ pub(crate) fn elements<P: Protocol>(message: &WsMessage) -> Elements<'_> {
             warn!(
                 %error,
                 frame = %excerpt(text),
-                "{} sent a frame that is not a JSON array; ignored",
+                "{} sent a frame that could not be split into messages; ignored",
                 P::NAME,
             );
             Elements::Ignored

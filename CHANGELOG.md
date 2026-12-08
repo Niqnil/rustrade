@@ -171,10 +171,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   38–50% longer per frame. The connections now find the messages from the array's structure alone
   (brackets, commas and where strings end), and each message is still parsed, and so validated, by
   the read that routes it. Routing now takes 39–42% less time per frame than on 1.0.157 (stock trade
-  frames of 1, 10 and 100 trades), less than it took before 1.0.157. One message that is not valid
-  JSON no longer costs its whole frame: it is logged and dropped, and the frame's other messages are
-  routed. The Massive streams' own decoding of a frame still uses `RawValue`, and stays slower until
-  serde_json fixes it upstream.
+  frames of 1, 10 and 100 trades); for Alpaca, the one measured on both, that is less than before
+  1.0.157. A message whose brackets balance but which is not valid JSON no longer costs its whole
+  frame: it is logged and dropped, and the frame's other messages are routed. A bracket that closes
+  nothing or is never closed still costs the frame, or the messages it runs into. The `alpaca`
+  feature no longer turns on serde_json's `raw_value`. The Massive streams' own decoding of a frame
+  still uses `RawValue`, and stays slower until serde_json fixes it upstream.
 
 - **Hyperliquid streams decode a book or trade frame in about half the time** (`rustrade-data`).
   `HyperliquidBookMessage` and `HyperliquidMessage` named the frame's kind in `channel` and were

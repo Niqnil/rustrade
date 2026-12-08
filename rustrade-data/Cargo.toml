@@ -20,7 +20,7 @@ all-features = true
 default = []
 ibkr = ["dep:ibapi", "dep:time", "dep:quick-xml", "rustrade-instrument/ibkr"]
 hyperliquid = ["dep:hyperliquid_rust_sdk", "rustrade-instrument/hyperliquid"]
-alpaca = ["serde_json/raw_value"]
+alpaca = []
 databento = ["dep:databento", "dep:time"]
 # London Strategic Edge. No extra dependencies today; the feature exists so the integration is
 # opt-in from the start, matching every other provider in this crate.
@@ -104,6 +104,9 @@ hex = { workspace = true }  # Encodes that digest as the provider does
 tokio-tungstenite = { workspace = true }
 # Times timestamp decoding (benches/decode) and shared-socket routing (benches/shared_routing).
 criterion = { workspace = true }
+# The JSON-array splitter's tests compare its output with serde_json's `RawValue` split, which an
+# `alpaca`-only build does not otherwise enable.
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [dependencies]
 # Rustrade Ecosystem

@@ -3,8 +3,11 @@
 //! Routing a frame needs each element's text, and each element is then parsed on its own by
 //! whoever reads it, which validates it. So the split checks only what it needs to find the
 //! elements: the brackets, the commas between elements, and where strings begin and end. It does
-//! not validate an element's contents. A malformed element comes out as text that fails its own
-//! parse, without costing the frame's other elements.
+//! not validate an element's contents. An element whose brackets balance but whose contents are
+//! not valid JSON (`{"b":}`, `01`) comes out as text that fails its own parse, without costing the
+//! frame's other elements. A bracket that closes nothing or is never closed breaks the array's
+//! structure: the frame is refused, or the elements it spans come out as one, which fails its
+//! parse.
 
 use std::fmt;
 
@@ -51,8 +54,9 @@ impl std::error::Error for SplitError {}
 /// whitespace around it, in order.
 ///
 /// The elements are those `serde_json` reads from a valid array, to the byte. An element is not
-/// itself validated: one that is not valid JSON is returned as it stands, for its reader to
-/// refuse.
+/// itself validated: one whose brackets balance but which is not valid JSON is returned as it
+/// stands, for its reader to refuse. An unclosed bracket runs on into the elements after it, which
+/// come out as one element or, with no bracket to close it, as [`SplitErrorKind::Unterminated`].
 ///
 /// # Errors
 /// [`SplitError`] when the array's own structure is broken: no `[`, no closing `]`, an
@@ -127,8 +131,9 @@ fn end_of_string(bytes: &[u8], mut at: usize) -> Result<usize, SplitError> {
                 if bytes[at] == b'"' {
                     return Ok(at + 1);
                 }
-                // A backslash escapes the byte after it, which may be a `"` or another `\`. The
-                // rest of an escape (`é`) holds neither, so it needs no reading here.
+                // A backslash escapes the byte after it, which may be a `"` or another `\`. What
+                // follows that byte in a longer escape (the `00e9` of `\u00e9`) holds neither, so
+                // it needs no reading here.
                 at += 2;
             }
         }
@@ -191,7 +196,7 @@ mod tests {
             "[1]",
             r#"[{"T":"t","S":"AAPL","p":1.5},{"T":"q","S":"MSFT"}]"#,
             " [ 1 , \"a\" ,\n\t{ } , [ ] , null , true , -1.5e3 ] \r\n",
-            r#"["a,b]}", "\"", "\\", "\\\"", "é ☃ é 😀"]"#,
+            r#"["a,b]}", "\"", "\\", "\\\"", "é ☃ \u00e9 \ud83d\ude00"]"#,
             r#"[[[1,[2]],{"a":[{"b":"]"}]}],0]"#,
         ] {
             assert_eq!(split(text).ok(), serde_split(text), "{text}");
@@ -207,6 +212,24 @@ mod tests {
             [r#"{"a":1}"#, r#"{"b":}"#, "2"]
         );
         assert_eq!(split("[01, tru, {]]").unwrap(), ["01", "tru", "{]"]);
+    }
+
+    #[test]
+    fn an_unbalanced_bracket_costs_the_elements_it_spans_or_the_frame() {
+        // An unclosed bracket runs on: the elements up to whatever closes it come out as one.
+        assert_eq!(
+            split(r#"[{"a":1},{"b":[1},{"c":2}],3]"#).unwrap(),
+            [r#"{"a":1}"#, r#"{"b":[1},{"c":2}]"#, "3"]
+        );
+        // With nothing to close it, or with a bracket that closes nothing, the frame is refused.
+        assert_eq!(
+            kind(r#"[{"a":1},{"b":[1},{"c":2}]"#),
+            SplitErrorKind::Unterminated
+        );
+        assert_eq!(
+            kind(r#"[{"a":1}},{"c":2}]"#),
+            SplitErrorKind::UnexpectedClose
+        );
     }
 
     #[test]
@@ -303,8 +326,9 @@ mod tests {
     }
 
     fn string(rng: &mut StdRng, out: &mut String) {
-        const PIECES: [&str; 14] = [
-            "a", "AAPL", ",", "[", "]", "{", "}", ":", r#"\""#, r"\\", r"\/", r"é", "é☃", " ",
+        const PIECES: [&str; 17] = [
+            "a", "AAPL", ",", "[", "]", "{", "}", ":", r#"\""#, r"\\", r"\/", r"\u00e9", r"\u0022",
+            r"\n", r"\t", "é☃", " ",
         ];
         out.push('"');
         for _ in 0..rng.random_range(0..6) {
@@ -362,6 +386,7 @@ mod tests {
         // byte; of the rest, it must never panic or return text outside the frame.
         const EDITS: [&str; 10] = ["[", "]", "{", "}", ",", "\"", "\\", " ", "1", "é"];
         let mut rng = StdRng::seed_from_u64(0xed17);
+        let mut still_arrays = 0;
         for _ in 0..20_000 {
             let mut text = array(&mut rng);
             for _ in 0..rng.random_range(1..3) {
@@ -378,13 +403,24 @@ mod tests {
             }
             let split = split(&text);
             if let Some(expected) = serde_split(&text) {
+                still_arrays += 1;
                 assert_eq!(split.as_deref().ok(), Some(expected.as_slice()), "{text}");
             }
             if let Ok(elements) = split {
+                let frame = text.as_bytes().as_ptr_range();
                 for element in elements {
-                    assert!(text.contains(element), "{text}");
+                    let element = element.as_bytes().as_ptr_range();
+                    assert!(
+                        frame.start <= element.start && element.end <= frame.end,
+                        "{text}"
+                    );
                 }
             }
         }
+        // Enough edited frames stay arrays for the comparison above to mean something.
+        assert!(
+            still_arrays > 1_000,
+            "only {still_arrays} edited frames were arrays"
+        );
     }
 }

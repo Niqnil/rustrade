@@ -45,7 +45,8 @@
 )]
 
 mod actor;
-// Only the providers that pack several messages into one frame use these.
+// Only the providers that pack several messages into one frame use these. Neither needs
+// `serde_json/raw_value`: the splitter reads the frame's text itself.
 #[cfg(any(feature = "alpaca", feature = "massive"))]
 pub(crate) mod elements;
 #[cfg(any(feature = "alpaca", feature = "massive"))]
