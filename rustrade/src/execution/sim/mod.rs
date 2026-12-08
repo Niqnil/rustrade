@@ -4221,7 +4221,11 @@ mod tests {
         harness.send(cancel_then_open(harness.exchange, &[&resting], &[&s2]));
         harness.send(cancel_then_open(harness.exchange, &[&s2], &[&exit]));
 
-        assert_eq!(harness.next().await, Some("cancelled"), "210: s2, never sent");
+        assert_eq!(
+            harness.next().await,
+            Some("cancelled"),
+            "210: s2, never sent"
+        );
         let actions = harness
             .runner
             .core

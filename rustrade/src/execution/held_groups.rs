@@ -350,7 +350,10 @@ mod tests {
         let mut groups = Groups::default();
         let first = held(&mut groups, &["s2"], OnCancelFailure::DropOpens, 1, &[]);
         let second = held(&mut groups, &["s2"], OnCancelFailure::DropOpens, 1, &[]);
-        assert_eq!(described(groups.answer(first, cid("a"), false)), ["send s2"]);
+        assert_eq!(
+            described(groups.answer(first, cid("a"), false)),
+            ["send s2"]
+        );
         assert_eq!(groups.withdraw(&cid("s2"), &0), Some(second));
     }
 
