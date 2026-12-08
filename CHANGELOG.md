@@ -165,6 +165,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads it: 18–27% less time per message, measured on stock trade frames. What is routed where
   is unchanged.
 
+- **The Alpaca and Massive shared connections split a frame without parsing it twice**
+  (`rustrade-data`). They cut each frame into its messages with serde_json's `RawValue`, which since
+  serde_json 1.0.157 parses each message's text again after the frame's own parse. Routing took
+  38–50% longer per frame. The connections now find the messages from the array's structure alone
+  (brackets, commas and where strings end), and each message is still parsed, and so validated, by
+  the read that routes it. Routing now takes 39–42% less time per frame than on 1.0.157 (stock trade
+  frames of 1, 10 and 100 trades); for Alpaca, the one measured on both, that is less than before
+  1.0.157. A message whose brackets balance but which is not valid JSON no longer costs its whole
+  frame: it is logged and dropped, and the frame's other messages are routed. A bracket that closes
+  nothing or is never closed still costs the frame, or the messages it runs into. The `alpaca`
+  feature no longer turns on serde_json's `raw_value`. The Massive streams' own decoding of a frame
+  still uses `RawValue`, and stays slower until serde_json fixes it upstream.
+
 - **Hyperliquid streams decode a book or trade frame in about half the time** (`rustrade-data`).
   `HyperliquidBookMessage` and `HyperliquidMessage` named the frame's kind in `channel` and were
   read through a serde internally tagged enum, which copies the whole `data` field (every book

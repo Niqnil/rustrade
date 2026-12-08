@@ -74,7 +74,6 @@ use rustrade_integration::{
     protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
 };
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use smol_str::SmolStr;
 use std::{
     pin::Pin,
@@ -410,12 +409,12 @@ fn classify(message: &WsMessage) -> Classified<'_> {
     let mut answers = Vec::new();
 
     for raw in elements {
-        let envelope = match serde_json::from_str::<Envelope>(raw.get()) {
+        let envelope = match serde_json::from_str::<Envelope>(raw) {
             Ok(envelope) => envelope,
             Err(error) => {
                 warn!(
                     %error,
-                    element = %excerpt(raw.get()),
+                    element = %excerpt(raw),
                     "Alpaca sent a message with no type; ignored",
                 );
                 continue;
@@ -440,7 +439,7 @@ fn classify(message: &WsMessage) -> Classified<'_> {
 
         let Some(symbol) = envelope.symbol else {
             warn!(
-                element = %excerpt(raw.get()),
+                element = %excerpt(raw),
                 "Alpaca sent a market data message with no symbol; ignored",
             );
             continue;
@@ -461,11 +460,11 @@ fn classify(message: &WsMessage) -> Classified<'_> {
 
 /// The connection's subscription state a `subscription` message reports, or the refusal an `error`
 /// message carries.
-fn answer(raw: &RawValue) -> Result<FnvHashSet<Slot>, SocketError> {
-    let inner = serde_json::from_str::<AlpacaSubResponseInner>(raw.get()).map_err(|error| {
+fn answer(raw: &str) -> Result<FnvHashSet<Slot>, SocketError> {
+    let inner = serde_json::from_str::<AlpacaSubResponseInner>(raw).map_err(|error| {
         SocketError::Deserialise {
             error,
-            payload: raw.get().to_owned(),
+            payload: raw.to_owned(),
         }
     })?;
 
@@ -703,6 +702,21 @@ mod tests {
         deliver(&mut registry, &frame(&[anonymous, trade("AAPL")]));
 
         assert_eq!(received(&mut rx), [vec![trade("AAPL")]]);
+    }
+
+    #[test]
+    fn a_malformed_message_is_dropped_and_the_rest_of_its_frame_routed() {
+        let mut registry = Registry::default();
+        let (_, mut rx) = attach(&mut registry, &[(TRADES, "AAPL")]);
+
+        let sent = format!(r#"[{},{{"T":"t","S":}},{}]"#, trade("AAPL"), trade("AAPL"));
+        deliver(&mut registry, &WsMessage::text(sent));
+
+        assert_eq!(
+            received(&mut rx),
+            [vec![trade("AAPL"), trade("AAPL")]],
+            "the stream gets a share without the malformed message, never the frame as sent",
+        );
     }
 
     #[test]

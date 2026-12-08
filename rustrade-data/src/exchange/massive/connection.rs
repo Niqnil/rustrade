@@ -342,12 +342,12 @@ impl Protocol for Massive {
         let mut answers = Vec::new();
 
         for raw in raws {
-            let envelope = match serde_json::from_str::<Envelope>(raw.get()) {
+            let envelope = match serde_json::from_str::<Envelope>(raw) {
                 Ok(envelope) => envelope,
                 Err(error) => {
                     warn!(
                         %error,
-                        message = %excerpt(raw.get()),
+                        message = %excerpt(raw),
                         "Massive sent a message that could not be read; ignored",
                     );
                     continue;
@@ -365,7 +365,7 @@ impl Protocol for Massive {
 
             let Some(market) = envelope.market() else {
                 warn!(
-                    message = %excerpt(raw.get()),
+                    message = %excerpt(raw),
                     "Massive sent a market data message naming no market; ignored",
                 );
                 continue;
