@@ -23,11 +23,15 @@ pub struct ImpliedVolatilityConfig {
     /// `max(1, price)`. Also the slack the bound checks allow. Must be finite and positive.
     pub price_tolerance: f64,
     /// Most root-finding iterations before giving up with [`ImpliedVolatilityError::NoConvergence`].
-    /// Each iteration prices the option once. Must be at least 1.
+    /// Each iteration prices the option once. Must be at least 1. Only Brent's iterations count:
+    /// a solve's bound checks, and a seeded solve's bracketing prices, are not counted. Should a
+    /// seeded solve's search not converge, the unseeded solve that follows has its own limit.
     pub max_iterations: usize,
     /// How far either side of its guess [`implied_volatility_seeded`] first brackets, relative to
     /// the guess: from `guess / (1 + seed_half_width)` to `guess * (1 + seed_half_width)`. Must be
-    /// finite and positive. Unused by [`implied_volatility`].
+    /// finite, and large enough that `1 + seed_half_width > 1` (about 1.1e-16 or more); a width
+    /// near that limit takes some fifty model prices to move the bracket usefully. Unused by
+    /// [`implied_volatility`], which still refuses settings where it is invalid.
     pub seed_half_width: f64,
 }
 
@@ -98,8 +102,9 @@ impl ImpliedVolatilityConfig {
         if self.max_iterations == 0 {
             return invalid("max_iterations must be at least 1");
         }
-        if !(self.seed_half_width.is_finite() && self.seed_half_width > 0.0) {
-            return invalid("seed_half_width must be finite and positive");
+        // Below about 1.1e-16, `1 + seed_half_width` rounds to 1 and the bracket never moves.
+        if !(self.seed_half_width.is_finite() && 1.0 + self.seed_half_width > 1.0) {
+            return invalid("seed_half_width must be finite and make 1 + seed_half_width exceed 1");
         }
         Ok(())
     }
@@ -221,6 +226,7 @@ pub fn implied_volatility<M: OptionModel + ?Sized>(
     config: &ImpliedVolatilityConfig,
 ) -> Result<f64, ImpliedVolatilityError> {
     let tolerance = checked_tolerance(inputs, price, config)?;
+    check_bounds(inputs, price, tolerance)?;
     solve_unseeded(model, inputs, price, config, tolerance)
 }
 
@@ -263,7 +269,9 @@ pub fn implied_volatility<M: OptionModel + ?Sized>(
 ///
 /// # Errors
 /// As [`implied_volatility`], and [`InvalidGuess`](ImpliedVolatilityError::InvalidGuess) for a
-/// guess that is not finite and positive.
+/// guess that is not finite and positive. The guess is checked after the inputs, the settings and
+/// the price, and before the price's bounds: an invalid guess and a price below the floor give
+/// `InvalidGuess`.
 ///
 /// # Example: a chain
 /// Solve strikes outward from the money, seeding each from the last answer, so each guess is the
@@ -309,6 +317,7 @@ pub fn implied_volatility_seeded<M: OptionModel + ?Sized>(
     if !(guess.is_finite() && guess > 0.0) {
         return Err(ImpliedVolatilityError::InvalidGuess { guess });
     }
+    check_bounds(inputs, price, tolerance)?;
     let (min, max) = (config.min_volatility, config.max_volatility);
     let guess = guess.clamp(min, max);
 
@@ -381,8 +390,7 @@ pub fn implied_volatility_seeded<M: OptionModel + ?Sized>(
     }
 }
 
-/// Checks the inputs, the settings and the price, and the price against the option's
-/// no-arbitrage bounds, which need no model price. Returns the absolute price tolerance.
+/// Checks the inputs, the settings and the price. Returns the absolute price tolerance.
 fn checked_tolerance(
     inputs: &OptionInputs,
     price: f64,
@@ -393,8 +401,16 @@ fn checked_tolerance(
     if !price.is_finite() || price < 0.0 {
         return Err(ImpliedVolatilityError::InvalidPrice { price });
     }
-    let tolerance = config.price_tolerance * price.max(1.0);
+    Ok(config.price_tolerance * price.max(1.0))
+}
 
+/// Checks the price against the option's no-arbitrage bounds, which need no model price, allowing
+/// `tolerance` below the floor.
+fn check_bounds(
+    inputs: &OptionInputs,
+    price: f64,
+    tolerance: f64,
+) -> Result<(), ImpliedVolatilityError> {
     let intrinsic = lower_bound(inputs);
     if price < intrinsic - tolerance {
         return Err(ImpliedVolatilityError::BelowIntrinsic { price, intrinsic });
@@ -403,7 +419,7 @@ fn checked_tolerance(
     if price >= bound {
         return Err(ImpliedVolatilityError::AboveUpperBound { price, bound });
     }
-    Ok(tolerance)
+    Ok(())
 }
 
 /// [`brent`]'s tolerances for `price`, given its absolute price tolerance.
@@ -415,8 +431,8 @@ fn tolerances(price: f64, tolerance: f64, config: &ImpliedVolatilityConfig) -> T
     }
 }
 
-/// [`implied_volatility`] after [`checked_tolerance`]: the floor, the bracket top, then Brent's
-/// method between them.
+/// [`implied_volatility`] after [`checked_tolerance`] and [`check_bounds`]: the floor, the bracket
+/// top, then Brent's method between them.
 fn solve_unseeded<M: OptionModel + ?Sized>(
     model: &M,
     inputs: &OptionInputs,
@@ -819,6 +835,10 @@ mod tests {
         let base = ImpliedVolatilityConfig::default();
         assert_eq!(base.validate(), Ok(()));
         let cases = [
+            ImpliedVolatilityConfig {
+                seed_half_width: 1e-17,
+                ..base
+            },
             ImpliedVolatilityConfig {
                 min_volatility: 0.0,
                 ..base
@@ -1369,8 +1389,17 @@ mod model_tests {
                             .with_dividends(dividends.clone());
                         let price = model.price(&inputs, volatility).unwrap();
                         let unseeded = solve(&inputs, price);
-                        // Close, far below, far above, and beyond the searched range.
-                        for guess in [volatility * 1.05, volatility * 0.2, volatility * 3.0, 10.0] {
+                        // Close (1.05 puts the bracket's lower end on the answer, 1.02 and 0.97
+                        // put the answer inside it), far below, far above, and beyond the
+                        // searched range.
+                        for guess in [
+                            volatility * 1.05,
+                            volatility * 1.02,
+                            volatility * 0.97,
+                            volatility * 0.2,
+                            volatility * 3.0,
+                            10.0,
+                        ] {
                             let label = format!(
                                 "{kind} {exercise} K{strike} vol {volatility} guess {guess}"
                             );
@@ -1463,22 +1492,38 @@ mod model_tests {
     fn a_far_guess_moves_its_bracket_toward_the_answer_in_growing_steps() {
         let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
         let config = ImpliedVolatilityConfig::default();
+        // The first step spans the first bracket, in the ratio of its ends.
+        let first = 2.0 * (1.0 + config.seed_half_width).ln();
         for (guess, answer) in [(0.01, 0.6), (3.0, 0.02)] {
             let model = Recording::new(Linear { slope: 10.0 });
             let solved =
                 implied_volatility_seeded(&model, &inputs, 10.0 * answer, guess, &config).unwrap();
             assert!((solved - answer).abs() < 1e-9, "{solved}");
             let priced = model.priced();
-            // Each end beyond the first two is farther from the last than the step before it.
-            let ends: Vec<f64> = priced.iter().map(|volatility| volatility.ln()).collect();
-            let steps: Vec<f64> = ends
-                .windows(2)
-                .skip(1)
-                .map(|w| (w[1] - w[0]).abs())
-                .collect();
-            let moves = steps.iter().take_while(|step| **step > 0.0).count();
-            assert!(moves >= 2, "{priced:?}");
             assert!(priced.len() <= 12, "{priced:?}");
+            // The end toward the answer moves until Brent's method prices a volatility inside the
+            // bracket. Each step, in the ratio of its ends, is twice the last; only one reaching
+            // the end of the searched range may be cut short.
+            let up = answer > guess;
+            let mut ends = vec![if up { priced[1] } else { priced[0] }];
+            for &volatility in &priced[2..] {
+                let last = ends[ends.len() - 1];
+                if (up && volatility > last) || (!up && volatility < last) {
+                    ends.push(volatility);
+                } else {
+                    break;
+                }
+            }
+            assert!(ends.len() >= 4, "{priced:?}");
+            for (index, w) in ends.windows(2).enumerate() {
+                let step = (w[1] / w[0]).ln().abs();
+                let expected = first * 2f64.powi(index as i32);
+                if w[1] == config.max_volatility || w[1] == config.min_volatility {
+                    assert!(step <= expected * (1.0 + 1e-9), "{priced:?}");
+                } else {
+                    assert!((step - expected).abs() <= 1e-9 * expected, "{priced:?}");
+                }
+            }
         }
     }
 
@@ -1553,14 +1598,19 @@ mod model_tests {
         // The bracket around 0.5 settles on [0.525, 0.58], whose lower end prices within the jump
         // tolerance of 10; the floor, at 10.0000012, is above the price, so no volatility is
         // determined, as the unseeded solve says.
+        // At the floor itself, the bracket moves up past the dip to 0.8, where the price rises
+        // through it, and its lower end still prices within the jump tolerance.
         let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
         let config = ImpliedVolatilityConfig::default();
-        let seeded = implied_volatility_seeded(&Dipped, &inputs, 10.0, 0.5, &config);
-        assert!(
-            matches!(seeded, Err(ImpliedVolatilityError::AtIntrinsic { .. })),
-            "{seeded:?}"
-        );
-        assert_eq!(seeded, implied_volatility(&Dipped, &inputs, 10.0, &config));
+        let floor = Dipped.price(&inputs, config.min_volatility).unwrap();
+        for price in [10.0, floor] {
+            let seeded = implied_volatility_seeded(&Dipped, &inputs, price, 0.5, &config);
+            assert!(
+                matches!(seeded, Err(ImpliedVolatilityError::AtIntrinsic { .. })),
+                "{price}: {seeded:?}"
+            );
+            assert_eq!(seeded, implied_volatility(&Dipped, &inputs, price, &config));
+        }
     }
 
     #[test]
@@ -1633,6 +1683,57 @@ mod model_tests {
     }
 
     #[test]
+    fn a_seeded_solve_from_the_lowest_volatility_refuses_a_price_at_its_floor() {
+        // The guess is taken as the lowest volatility, which prices exactly at the target: there
+        // is nowhere lower to look, so the price is at the floor, as the unseeded solve says.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default();
+        let model = Linear { slope: 10.0 };
+        let price = 10.0 * config.min_volatility;
+        let seeded = implied_volatility_seeded(&model, &inputs, price, 1e-12, &config);
+        assert!(
+            matches!(seeded, Err(ImpliedVolatilityError::AtIntrinsic { .. })),
+            "{seeded:?}"
+        );
+        assert_eq!(seeded, implied_volatility(&model, &inputs, price, &config));
+    }
+
+    #[test]
+    fn a_seeded_bracket_at_the_lowest_volatility_does_not_price_it_again() {
+        // The bracket starts at the lowest volatility, priced within the jump tolerance under the
+        // target: that price is the floor, so the flat check has nothing to add. (The lowest
+        // volatility is raised so the bracket is wider than the volatility tolerance.)
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default().with_min_volatility(0.01);
+        let model = Recording::new(Linear { slope: 10.0 });
+        let answer = 0.010005;
+        let solved =
+            implied_volatility_seeded(&model, &inputs, 10.0 * answer, 1e-12, &config).unwrap();
+        assert!((solved - answer).abs() < 1e-8, "{solved}");
+        let priced = model.priced();
+        let at_floor = priced
+            .iter()
+            .filter(|volatility| **volatility == config.min_volatility)
+            .count();
+        assert_eq!(at_floor, 1, "{priced:?}");
+    }
+
+    #[test]
+    fn a_seeded_bracket_top_within_the_price_tolerance_is_accepted() {
+        // A tolerance of half the price: 4.0, the highest volatility, prices 40, exactly the
+        // tolerance below 80. Both solves accept it rather than call the price out of reach.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default().with_price_tolerance(0.5);
+        let model = Linear { slope: 10.0 };
+        let unseeded = implied_volatility(&model, &inputs, 80.0, &config);
+        assert_eq!(unseeded, Ok(config.max_volatility));
+        assert_eq!(
+            implied_volatility_seeded(&model, &inputs, 80.0, 3.9, &config),
+            unseeded
+        );
+    }
+
+    #[test]
     fn a_guess_outside_the_searched_range_is_taken_as_its_nearer_end() {
         let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
         let config = ImpliedVolatilityConfig::default();
@@ -1656,6 +1757,16 @@ mod model_tests {
                 Err(ImpliedVolatilityError::InvalidGuess { .. })
             ));
         }
+        // Checked before the price's bounds: a price below the floor of an in-the-money put.
+        let in_the_money = OptionInputs::new(Put, American, 80.0, 100.0, 0.5, 0.04);
+        assert!(matches!(
+            solve_seeded(&in_the_money, 5.0, f64::NAN),
+            Err(ImpliedVolatilityError::InvalidGuess { .. })
+        ));
+        assert!(matches!(
+            solve(&in_the_money, 5.0),
+            Err(ImpliedVolatilityError::BelowIntrinsic { .. })
+        ));
         let config = ImpliedVolatilityConfig {
             seed_half_width: 0.0,
             ..ImpliedVolatilityConfig::default()
