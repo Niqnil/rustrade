@@ -92,8 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its feed carried, so a backtest could fill a market order at a quote outside a Limit Up-Limit
   Down band, where no one can trade. A venue now keeps each instrument's `VenuePriceBand`, reported
   through the new `MarketObservation::band`; `SimRunner` and the paper venues fill it from each
-  `PriceBand` event, a band with neither side removes it, and an instrument with no band reported
-  has none. A buy never fills above the band's upper limit, nor a sell below its lower one, whether
+  `PriceBand` event. An observation that reports no band leaves the last one standing, across a
+  feed gap or overnight; a band with neither side removes it; and an instrument whose feed never
+  reported a band has none. A buy never fills above the band's upper limit, nor a sell below its lower one, whether
   it arrives, rests, is released after being held, or is amended, and slippage never moves a fill
   past it. A market order trades as if the band's limit were its own: what cannot fill within the
   band is cancelled. The new `MockExecutionConfig::band_policy` decides what an order priced

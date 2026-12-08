@@ -434,6 +434,10 @@ pub enum StaleMarketPolicy {
 ///   the band or not.
 /// - **The band's other side.** A buy is not bounded by the lower limit, nor a sell by the
 ///   upper: a buy priced below the lower limit rests as it would with no band.
+/// - **A band that has gone stale.** The venue keeps the last band its feed reported until the
+///   feed reports another, across a feed gap, a reconnection, a session close and the night, as
+///   it keeps the last trading state. A feed that republishes bands only when they change can
+///   leave an old band bounding orders until its next report.
 /// - **A Limit State or a pause the band leads to.** The venue does not watch the market against
 ///   the band: a feed reports a pause as a trading state, which is [`HaltPolicy`]'s.
 /// - **An exchange's slide.** An exchange may reprice an order through the band to the band and
@@ -452,7 +456,8 @@ pub enum StaleMarketPolicy {
 #[non_exhaustive]
 pub enum BandPolicy {
     /// Accept an order priced through the band, keep its limit, and never fill it beyond the band,
-    /// as a broker's client sees an order that the exchange slid to the band, at Alpaca or IBKR.
+    /// as a broker's client sees an order an exchange slid to the band: its limit unchanged, and
+    /// filled no further than the band.
     ///
     /// - **A limit order** priced through the band is accepted. On arrival it trades only against
     ///   a market within both its limit and the band, at a price no worse than either, and the
@@ -466,7 +471,7 @@ pub enum BandPolicy {
     Clip,
 
     /// Refuse a limit order priced through the band, and an amend that reprices one through it,
-    /// as US equity exchanges refuse orders outside the overnight band.
+    /// as a venue that refuses an order outside its band does.
     ///
     /// Each is rejected with
     /// [`ApiError::OutsidePriceBand`](crate::error::ApiError::OutsidePriceBand), naming the

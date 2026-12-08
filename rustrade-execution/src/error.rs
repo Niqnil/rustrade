@@ -992,7 +992,8 @@ impl fmt::Display for PrecisionViolation {
 
 /// A value in an order request that is below a venue minimum or above a venue maximum.
 ///
-/// Carried by [`OrderError::OutOfBounds`].
+/// Carried by [`OrderError::OutOfBounds`], and by [`ApiError::OutsidePriceBand`] for a price
+/// beyond the instrument's price band.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct BoundsViolation {

@@ -401,6 +401,152 @@ fn a_held_market_order_released_on_a_bar_beyond_the_band_is_cancelled() {
     assert!(!venue.account.orders().holds(&instrument_name()));
 }
 
+/// A venue waiting out stale markets under [`StaleMarketPolicy::Wait`], slipping every taker fill
+/// by 1%, quoting BTCUSDT 99/101 at `time(1)` with a band up to `upper` from `time(2)`, and stale
+/// by `time(12)`.
+fn stale_banded(upper: &str) -> SimulatedVenue {
+    let config = spot_config("10", "10000", FeeModelConfig::default())
+        .with_stale_market(StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        })
+        .with_slippage(SlippageConfig::fixed(d("0.01")).unwrap());
+    let mut venue = venue_configured(config);
+    assert!(report(&mut venue, 2, band(upper, "")).is_empty());
+    advance(&mut venue, time(12));
+    venue
+}
+
+fn gtc_market(
+    cid: &str,
+    side: Side,
+    quantity: &str,
+) -> OrderRequestOpen<ExchangeId, InstrumentNameExchange> {
+    let mut request = market(cid, side, quantity);
+    request.state.time_in_force = gtc();
+    request
+}
+
+#[test]
+fn an_amend_through_the_band_fills_against_an_offer_within_it_and_slips_no_further_than_it() {
+    let config = spot_config("10", "10000", FeeModelConfig::default())
+        .with_slippage(SlippageConfig::fixed(d("0.01")).unwrap());
+    let mut venue = venue_configured(config);
+    assert!(report(&mut venue, 2, band("101.5", "")).is_empty());
+    assert!(trade_prices(&venue.open_order(buy("resting", "1", "95")).events).is_empty());
+
+    // The 101 offer is within the band; slipped by 1% it is 102.01, beyond it.
+    let outcome = amend(&mut venue, "resting", price("105"));
+
+    assert_eq!(trade_prices(&outcome.events), vec![d("101.5")]);
+}
+
+#[test]
+fn a_held_limit_order_released_through_the_band_slips_no_further_than_it() {
+    let mut venue = stale_banded("101.5");
+    let held = venue.open_order(buy("held", "1", "105"));
+    assert!(
+        trade_prices(&held.events).is_empty(),
+        "held on the stale market"
+    );
+    assert_eq!(
+        free_quote(&venue),
+        d("9899"),
+        "held as a taker at the 101 offer"
+    );
+
+    // Fresh again: 101 slipped by 1% is 102.01, beyond the band's 101.5.
+    let events = quoted(&mut venue, 13, "99", "101");
+
+    assert_eq!(trade_prices(&events), vec![d("101.5")]);
+}
+
+#[test]
+fn a_held_market_order_released_by_a_fresh_market_slips_no_further_than_the_band() {
+    let mut venue = stale_banded("101.5");
+    let held = venue.open_order(gtc_market("held", Side::Buy, "1"));
+    assert!(
+        trade_prices(&held.events).is_empty(),
+        "held on the stale market"
+    );
+
+    let events = quoted(&mut venue, 13, "99", "101");
+
+    assert_eq!(trade_prices(&events), vec![d("101.5")]);
+}
+
+/// A held order is held for what it can cost once released within the band: a limit order the
+/// band leaves uncrossed at its own limit, as the maker it will rest as, and a market order at no
+/// more than the band's limit.
+#[test]
+fn an_order_held_on_a_stale_market_is_held_for_what_it_can_cost_within_the_band() {
+    let mut venue = stale_banded("100");
+
+    let limit = venue.open_order(buy("limit", "1", "105"));
+    assert!(trade_prices(&limit.events).is_empty());
+    assert_eq!(
+        free_quote(&venue),
+        d("9895"),
+        "the 101 offer is beyond the band, so it is held at its own 105"
+    );
+
+    let market = venue.open_order(gtc_market("market", Side::Buy, "1"));
+    assert!(trade_prices(&market.events).is_empty());
+    assert_eq!(
+        free_quote(&venue),
+        d("9795"),
+        "held at the band's 100, not the 101 offer"
+    );
+}
+
+#[test]
+fn a_post_only_order_priced_through_the_band_rests_while_the_offer_is_beyond_it() {
+    let mut venue = banded_under(BandPolicy::Clip);
+
+    let outcome = venue.open_order(limit_request(
+        "maker",
+        Side::Buy,
+        "1",
+        "105",
+        TimeInForce::GoodUntilCancelled { post_only: true },
+    ));
+
+    assert_eq!(rested_open(&outcome).filled_quantity, Decimal::ZERO);
+    assert_eq!(resting_price(&venue, "maker"), Some(d("105")));
+}
+
+/// Down one side of the book, each crossing order fills at its own bound, the first through the
+/// band at the band's limit, and matching stops at the first order the market does not reach.
+#[test]
+fn resting_orders_through_and_within_the_band_fill_in_price_order_at_their_bounds() {
+    let mut venue = banded_under(BandPolicy::Clip);
+    for (cid, limit) in [("through", "105"), ("inside", "99.8"), ("below", "99.2")] {
+        assert!(trade_prices(&venue.open_order(buy(cid, "1", limit)).events).is_empty());
+    }
+
+    let events = quoted(&mut venue, 3, "99", "99.5");
+
+    assert_eq!(trade_prices(&events), vec![d("100"), d("99.8")]);
+    assert_eq!(resting_price(&venue, "below"), Some(d("99.2")));
+}
+
+/// An observation that moves the band and the market together is matched against its own band.
+#[test]
+fn an_observation_carrying_a_quote_and_a_band_matches_against_that_band() {
+    let mut venue = banded_under(BandPolicy::Clip);
+    assert!(trade_prices(&venue.open_order(buy("through", "1", "105")).events).is_empty());
+
+    let events = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("99", "99.5")).with_band(Some(band("99.2", "98"))),
+        time(3),
+    );
+
+    assert!(
+        trade_prices(&events).is_empty(),
+        "the 99.5 offer is beyond the new band's 99.2"
+    );
+}
+
 // --- Reject ----------------------------------------------------------------------------------
 
 #[test]
@@ -431,12 +577,67 @@ fn a_limit_order_at_the_band_is_accepted() {
 }
 
 #[test]
-fn a_market_order_under_reject_trades_within_the_band_as_under_clip() {
+fn a_market_order_under_reject_is_cancelled_beyond_the_band_as_under_clip() {
     let mut venue = banded_under(BandPolicy::Reject);
 
     let outcome = venue.open_order(market("now", Side::Buy, "1"));
 
     cancelled_unfilled(&venue, &outcome, "now");
+}
+
+#[test]
+fn a_market_order_under_reject_fills_against_an_offer_within_the_band() {
+    let mut venue = banded_under(BandPolicy::Reject);
+    assert!(quoted(&mut venue, 3, "99", "99.5").is_empty());
+
+    let outcome = venue.open_order(market("now", Side::Buy, "1"));
+
+    assert_eq!(filled_trade(&outcome).price, d("99.5"));
+}
+
+/// A halt does not make an order priced through the band acceptable: under `HaltPolicy::Hold` a
+/// limit order would rest uncrossed, but the band refuses it first.
+#[test]
+fn a_limit_order_priced_through_the_band_is_refused_while_the_instrument_is_halted() {
+    let mut venue = banded_under(BandPolicy::Reject);
+    let snapshot = venue.market(&instrument_name()).unwrap().snapshot;
+    assert!(
+        venue
+            .apply_market(
+                &instrument_name(),
+                MarketObservation::new(snapshot)
+                    .with_fresh(false)
+                    .with_trading(Some(VenueTradingState::Halted)),
+                time(3),
+            )
+            .is_empty()
+    );
+
+    let outcome = venue.open_order(buy("halted", "1", "105"));
+
+    assert_eq!(
+        band_refusal(&venue, &outcome),
+        BoundsViolation::new(OrderField::Price, Bound::Max, d("100"), d("105"))
+    );
+}
+
+/// A change made from outside any client is refused at the band as a client's amend is.
+#[test]
+fn an_external_change_repricing_through_the_band_is_refused() {
+    let mut venue = banded_under(BandPolicy::Reject);
+    assert!(trade_prices(&venue.open_order(buy("resting", "1", "95")).events).is_empty());
+
+    let refused = venue.modify_externally(&ClientOrderId::new("resting"), price("105"));
+
+    assert!(
+        matches!(
+            &refused,
+            Err(OrderError::Rejected(ApiError::OutsidePriceBand(violation)))
+                if *violation == BoundsViolation::new(OrderField::Price, Bound::Max, d("100"), d("105"))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(resting_price(&venue, "resting"), Some(d("95")));
 }
 
 #[test]
@@ -464,6 +665,13 @@ fn an_amend_repricing_through_the_band_is_refused_and_one_leaving_the_price_is_m
         AmendPatch::default().with_quantity(d("1")),
     );
     assert_eq!(amended(&lowered).quantity, d("1"));
+
+    let within = amend(&mut venue, "resting", price("93"));
+    assert_eq!(
+        amended(&within).price,
+        Some(d("93")),
+        "repriced within the band"
+    );
 }
 
 #[test]

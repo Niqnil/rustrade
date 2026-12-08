@@ -193,7 +193,8 @@ pub struct MarketObservation {
     /// and `None` when it says nothing about them, as a trade, a quote or a bar says nothing.
     ///
     /// The band a venue last heard stands until the next report, so `None` keeps it, and a band
-    /// with neither side set ([`VenuePriceBand::NONE`]) removes it. See
+    /// with neither side set ([`VenuePriceBand::NONE`]) removes it. Reports are applied in the
+    /// order a driver delivers them, the last standing. See
     /// [`BandPolicy`](crate::fill::BandPolicy) for what a venue does at the band.
     pub band: Option<VenuePriceBand>,
 }

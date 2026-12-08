@@ -44,9 +44,11 @@ pub type MockExchangeClock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 /// [`MockExchange`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-// `Observation` is the variant nearly every event is, one per market tick; the small ones are rare.
-// Boxing it would allocate on every tick to shrink the rare messages.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "`Observation` is the variant nearly every event is, one per market tick, and the \
+              small ones are rare: boxing it would allocate on every tick to shrink them"
+)]
 pub enum MarketFeedEvent {
     /// The market of `instrument` as it now stands. See [`SimulatedVenue::apply_market`].
     Observation {
