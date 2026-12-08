@@ -664,6 +664,24 @@ fn an_instrument_that_takes_no_amend_refuses_every_amend_with_nothing_moved() {
     assert_eq!(resting_price(&venue), Some(d("90")));
 }
 
+/// A live client refuses an amend on an instrument that takes none before it checks the amend's
+/// values, so that refusal answers an amend that also breaks a value rule.
+#[test]
+fn an_instrument_that_takes_no_amend_refuses_before_the_value_rules() {
+    let mut venue = resting_with_amend_rule(AmendRule::Refused, AmendConfig::FULL);
+
+    let off_tick = amend(&mut venue, "resting", price("89.995"));
+
+    assert!(
+        matches!(
+            amend_refusal(&off_tick),
+            OrderError::AmendRefused(AmendRefusal::Venue(reason)) if reason.contains("takes no amend")
+        ),
+        "{:?}",
+        off_tick.response.state
+    );
+}
+
 #[test]
 fn an_order_takes_at_most_its_limit_of_amends() {
     let mut venue = resting_with_amend_rule(at_most(2), AmendConfig::FULL);

@@ -5185,8 +5185,8 @@ impl SimulatedVenue {
     ///   instrument's [`AmendRule::AtMost`] allows, as the venue refuses it. Only the amends this
     ///   method made count; a refused one, and a change through
     ///   [`modify_externally`](Self::modify_externally), take none of the limit. Checked after
-    ///   the order rules' value checks, which a live client makes before sending, and before the
-    ///   book's refusals below.
+    ///   the order rules' value checks, which a live client makes before sending, and after the
+    ///   book's refusals of a held order and an option order below, but before its others.
     ///
     /// The book's, which refuse [`modify_externally`](Self::modify_externally) too:
     /// - [`AmendRefusal::WouldTakeLiquidity`] for a post-only order whose new price the market
