@@ -484,7 +484,9 @@ pub struct RequestCancel {
 /// - **A group that cancels a held open takes its place.** Its opens wait for everything the
 ///   held open waited for, its group's cancels and anything that group waited for in turn, as
 ///   well as for its own cancels, and are sent or dropped by its own
-///   [`on_cancel_failure`](Self::on_cancel_failure). A stop moved as `[cancel S1] -> [open S2]`
+///   [`on_cancel_failure`](Self::on_cancel_failure). A cancel of that group's that had already
+///   failed before this group was sent counts as well, since it would have decided the held
+///   open. A stop moved as `[cancel S1] -> [open S2]`
 ///   and then replaced by an exit as `[cancel S2] -> [open exit]` sends the exit only once S1's
 ///   cancel succeeded: an exit sent while S1 might still fill could double the position. Such a
 ///   group is never sent as one venue request.

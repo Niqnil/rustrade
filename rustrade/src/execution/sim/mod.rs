@@ -7,8 +7,8 @@ use crate::{
     error::RustradeError,
     execution::{
         AccountStreamEvent,
-        held_groups::{HeldGroups, Hold, Release, withdrawn},
-        request::{ExecutionRequest, dropped_open},
+        held_groups::{HeldGroups, Hold, Release},
+        request::{ExecutionRequest, cancelled_unsent, dropped_open},
     },
     shutdown::Shutdown,
 };
@@ -1489,7 +1489,6 @@ fn drain_requests(
     let mut drain = RequestDrain::Continue;
 
     for (exchange, slot) in venues.iter_mut() {
-        let held = held.entry(*exchange).or_default();
         while let Ok(request) = slot.request_rx.rx.try_recv() {
             // One arrival instant per request, so the venue's ledger and the events describing it
             // agree on when it happened.
@@ -1512,10 +1511,10 @@ fn drain_requests(
                     let request = index_request(&slot.indexer, &request, "cancel")?;
                     // A held open has not left: answered at once, never sent, as the
                     // `ExecutionManager` answers it.
-                    if held
-                        .withdraw(&request.key.cid, &request.key.instrument)
-                        .is_some()
-                    {
+                    if held.get_mut(exchange).is_some_and(|held| {
+                        held.withdraw(&request.key.cid, &request.key.instrument)
+                            .is_some()
+                    }) {
                         push_withdrawn(pending, seq, now, *exchange, request);
                         continue;
                     }
@@ -1531,7 +1530,7 @@ fn drain_requests(
                         on_cancel_failure,
                         ..
                     } = group;
-                    let cancels = cancels
+                    let mut cancels = cancels
                         .iter()
                         .map(|cancel| index_request(&slot.indexer, cancel, "cancel"))
                         .collect::<Result<Vec<_>, _>>()?;
@@ -1542,19 +1541,13 @@ fn drain_requests(
 
                     // A cancel of a held open is answered at once, never sent, and the group
                     // takes the open's place behind its group's cancels.
-                    let mut inherited = Vec::new();
-                    let mut sent = Vec::with_capacity(cancels.len());
-                    for cancel in cancels {
-                        match held.withdraw(&cancel.key.cid, &cancel.key.instrument) {
-                            Some(from) => {
-                                inherited.push(from);
-                                push_withdrawn(pending, seq, now, *exchange, cancel);
-                            }
-                            None => sent.push(cancel),
-                        }
+                    let held = held.entry(*exchange).or_default();
+                    let (withdrawn, inherited) = held.withdraw_cancels(&mut cancels);
+                    for cancel in withdrawn {
+                        push_withdrawn(pending, seq, now, *exchange, cancel);
                     }
 
-                    match held.hold(opens, on_cancel_failure, sent.len(), inherited) {
+                    match held.hold(opens, on_cancel_failure, cancels.len(), inherited) {
                         // Nothing to wait on: the opens go now, as the `ExecutionManager`
                         // sends them. The `Engine` refuses such a group.
                         Hold::Send(opens) => {
@@ -1571,11 +1564,8 @@ fn drain_requests(
                             continue;
                         }
                         // Waits only on groups already held: nothing to send.
-                        Hold::Held(_) if sent.is_empty() => continue,
-                        Hold::Held(group) => Action::CancelThenOpen {
-                            cancels: sent,
-                            group,
-                        },
+                        Hold::Held(_) if cancels.is_empty() => continue,
+                        Hold::Held(group) => Action::CancelThenOpen { cancels, group },
                     }
                 }
             };
@@ -1822,7 +1812,7 @@ fn release_held(
 }
 
 /// Answer `request`, a cancel of a held open, at `time`, the instant the `Engine` issued it:
-/// cancelled, never sent. See [`withdrawn`].
+/// cancelled, never sent. See [`cancelled_unsent`].
 fn push_withdrawn(
     pending: &mut BinaryHeap<Reverse<ScheduledEvent>>,
     seq: &mut u64,
@@ -1837,7 +1827,7 @@ fn push_withdrawn(
         time,
         CLASS_ACCOUNT,
         exchange,
-        Payload::Deliver(Deliverable::CancelResponse(withdrawn(key, time))),
+        Payload::Deliver(Deliverable::CancelResponse(cancelled_unsent(key, time))),
     );
 }
 
@@ -2031,8 +2021,12 @@ fn step<MarketKind>(
         Payload::Answer { group, cid, failed } => {
             let releases = held
                 .get_mut(&exchange)
-                .map(|held| held.answer(group, cid, failed))
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    SimFault(format!(
+                        "answered a held group's cancel for a venue holding none: {exchange}"
+                    ))
+                })?
+                .answer(group, cid, failed);
             release_held(venues, pending, seq, exchange, time, releases)?;
             return Ok(Step::Acted);
         }
@@ -4255,6 +4249,106 @@ mod tests {
         );
         assert_eq!(cancel_answers(&events), vec![(resting, Ok(at(310)))]);
         assert_eq!(venue_open_cids(&harness), vec![exit]);
+    }
+
+    /// A group that withdraws a held open and also sends a cancel of its own waits for both: its
+    /// own cancel failing drops the exit even though the inherited one succeeded, and the drop
+    /// follows both answers.
+    #[tokio::test]
+    async fn a_group_waits_for_its_own_cancel_and_the_inherited_one() {
+        let mut harness = Harness::new(
+            200,
+            vec![
+                market(10, dec!(200)),
+                market(405, dec!(200)),
+                market(505, dec!(200)),
+                market(605, dec!(200)),
+            ],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        let resting = harness.send_limit(dec!(1));
+        assert_eq!(harness.next().await, Some("balance"));
+        assert_eq!(harness.next().await, Some("order"));
+
+        harness.clock.advance_to(at(210));
+        let (s2, unknown, exit) = (
+            ClientOrderId::random(),
+            ClientOrderId::random(),
+            ClientOrderId::random(),
+        );
+        harness.send(cancel_then_open(harness.exchange, &[&resting], &[&s2]));
+        harness.send(cancel_then_open(
+            harness.exchange,
+            &[&s2, &unknown],
+            &[&exit],
+        ));
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec![
+                "cancelled", // 210: s2, never sent
+                "market",    // 405
+                "balance",   // 410: the resting order's cancel
+                "cancelled", // 410
+                "cancelled", // 410: no such order
+                "order",     // 410: the exit, dropped after both answers
+                "market",    // 505
+                "market",    // 605: nothing more from the venue
+                "after_drain"
+            ]
+        );
+        let answers = cancel_answers(&events);
+        assert_eq!(answers[0], (s2, Ok(at(210))));
+        assert_eq!(answers[1], (resting, Ok(at(310))));
+        assert_eq!(answers[2].0, unknown);
+        assert!(answers[2].1.is_err(), "{answers:?}");
+        assert_eq!(
+            *last_order_state(&events),
+            OrderState::inactive(rustrade_execution::error::OrderError::NotPlaced(
+                rustrade_execution::error::NotPlacedReason::CancelFailed { cancel: unknown },
+            )),
+        );
+        assert!(venue_open_cids(&harness).is_empty());
+    }
+
+    /// A group with no cancels waits on nothing, so its opens go at once, as the
+    /// `ExecutionManager` sends them, not a round trip later. The `Engine` never sends one.
+    #[tokio::test]
+    async fn a_group_without_cancels_sends_its_opens_at_once() {
+        let mut harness = Harness::new(
+            200,
+            vec![
+                market(10, dec!(200)),
+                market(205, dec!(200)),
+                market(215, dec!(200)),
+                market(305, dec!(200)),
+            ],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        let open = ClientOrderId::random();
+        harness.send(cancel_then_open(harness.exchange, &[], &[&open]));
+
+        assert_eq!(
+            harness.rest().await,
+            vec![
+                "market",  // 205
+                "balance", // 210: acted at 110
+                "order",   // 210
+                "market",  // 215
+                "market",  // 305
+                "after_drain"
+            ]
+        );
+        assert_eq!(venue_open_cids(&harness), vec![open]);
     }
 
     /// When the cancel the held open waited for fails, the exit is dropped under its own group's

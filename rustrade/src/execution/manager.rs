@@ -2,9 +2,9 @@ use crate::execution::{
     AccountStreamEvent,
     backfill::{FillRecoveryConfig, Watermark, backfill},
     error::ExecutionError,
-    held_groups::{HeldGroups, Hold, Release, withdrawn},
+    held_groups::{HeldGroups, Hold, Release},
     order_deadlines::OrderDeadlines,
-    request::{ExecutionRequest, RequestFuture, dropped_open},
+    request::{ExecutionRequest, RequestFuture, cancelled_unsent, dropped_open},
     unknown_outcome::{
         AmendLookupOutcome, LookupOutcome, UnknownOutcomeLookup, look_up_unknown_amend,
         look_up_unknown_outcome,
@@ -865,7 +865,7 @@ where
                     Some(ExecutionRequest::Cancel(request)) => {
                         // A held open has not left: answered here, never sent.
                         if held_opens.withdraw(&request.key.cid, &request.key.instrument).is_some() {
-                            if self.response_tx.send(self.withdrawn(request)).is_err() {
+                            if self.response_tx.send(self.answer_unsent_cancel(request)).is_err() {
                                 break;
                             }
                             continue;
@@ -902,22 +902,22 @@ where
                         // A cancel of a held open is answered here, never sent, and the group
                         // takes the open's place behind its group's cancels. Such a group is
                         // never sent as one venue request: it has to wait here.
-                        let (withdrawn, inherited) = Self::withdraw_held(&mut held_opens, &mut group);
+                        let (withdrawn, inherited) = held_opens.withdraw_cancels(&mut group.cancels);
                         if withdrawn.into_iter().any(|request| {
-                            self.response_tx.send(self.withdrawn(request)).is_err()
+                            self.response_tx.send(self.answer_unsent_cancel(request)).is_err()
                         }) {
                             break;
                         }
-                        // Armed only if the group goes as one venue request now; otherwise each
-                        // open is armed when it is sent, once the cancels are answered. The send
-                        // takes the group, so keep the timed opens: only those arm.
-                        let timed: Vec<_> = group
-                            .opens
-                            .iter()
-                            .filter(|open| open.state.cancel_after.is_some())
-                            .cloned()
-                            .collect();
                         let group = if inherited.is_empty() {
+                            // Armed only if the group goes as one venue request now; otherwise
+                            // each open is armed when it is sent, once the cancels are answered.
+                            // The send takes the group, so keep the timed opens: only those arm.
+                            let timed: Vec<_> = group
+                                .opens
+                                .iter()
+                                .filter(|open| open.state.cancel_after.is_some())
+                                .cloned()
+                                .collect();
                             match Self::send_cancel_replace(
                                 &self.client, &self.indexer, self.request_timeout, group,
                             ) {
@@ -1292,6 +1292,8 @@ where
         let mut send = Vec::new();
         for release in releases {
             match release {
+                // Most often one group releases: its opens go as they are.
+                Release::Send(opens) if send.is_empty() => send = opens,
                 Release::Send(opens) => send.extend(opens),
                 Release::Drop { opens, cancel } => {
                     if !self.forward_dropped(opens, &cancel) {
@@ -1303,37 +1305,9 @@ where
         Some(send)
     }
 
-    /// Withdraw each held open one of `group`'s cancels names, taking those cancels out of the
-    /// group. Returns the cancels taken, each to be answered by [`withdrawn`](Self::withdrawn),
-    /// and the groups the opens were held in, which `group` inherits.
-    #[allow(clippy::type_complexity)] // The pair names what the request arm needs.
-    fn withdraw_held(
-        held: &mut HeldGroups<ExchangeIndex, InstrumentIndex>,
-        group: &mut CancelThenOpen<ExchangeIndex, InstrumentIndex>,
-    ) -> (
-        Vec<OrderRequestCancel<ExchangeIndex, InstrumentIndex>>,
-        Vec<u64>,
-    ) {
-        let mut inherited = Vec::new();
-        let (withdrawn, sent) =
-            std::mem::take(&mut group.cancels)
-                .into_iter()
-                .partition(
-                    |cancel| match held.withdraw(&cancel.key.cid, &cancel.key.instrument) {
-                        Some(from) => {
-                            inherited.push(from);
-                            true
-                        }
-                        None => false,
-                    },
-                );
-        group.cancels = sent;
-        (withdrawn, inherited)
-    }
-
     /// The answer to `request`, a cancel of a held open: cancelled, never sent. See
-    /// [`withdrawn`].
-    fn withdrawn(
+    /// [`cancelled_unsent`].
+    fn answer_unsent_cancel(
         &self,
         request: OrderRequestCancel<ExchangeIndex, InstrumentIndex>,
     ) -> AccountStreamEvent {
@@ -1346,7 +1320,7 @@ where
         let OrderRequestCancel { key, state: _ } = request;
         AccountStreamEvent::Item(AccountEvent {
             exchange: key.exchange,
-            kind: AccountEventKind::OrderCancelled(withdrawn(key, self.clock.now())),
+            kind: AccountEventKind::OrderCancelled(cancelled_unsent(key, self.clock.now())),
         })
     }
 

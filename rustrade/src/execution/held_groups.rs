@@ -15,14 +15,10 @@
 //! position.
 
 use fnv::FnvHashMap;
-use rust_decimal::Decimal;
 use rustrade_execution::order::{
-    OrderEvent, OrderKey,
-    id::{ClientOrderId, OrderId},
-    request::{OnCancelFailure, OrderRequestOpen, OrderResponseCancel},
-    state::Cancelled,
+    id::ClientOrderId,
+    request::{OnCancelFailure, OrderRequestCancel, OrderRequestOpen},
 };
-use std::collections::VecDeque;
 
 /// The groups whose opens are held, keyed by the group id their cancels carry while in flight.
 #[derive(Debug)]
@@ -56,6 +52,18 @@ pub(crate) enum Hold<ExchangeKey, InstrumentKey> {
     /// Not held, because it waits on nothing: send these opens now. The `Engine` refuses a group
     /// without cancels, so this is a caller sending its own requests.
     Send(Vec<OrderRequestOpen<ExchangeKey, InstrumentKey>>),
+}
+
+/// The groups whose held opens a group's cancels withdrew, which that group inherits: from
+/// [`HeldGroups::withdraw_cancels`], for [`HeldGroups::hold`].
+#[derive(Debug, Default)]
+pub(crate) struct Inherited(Vec<u64>);
+
+impl Inherited {
+    /// Whether the cancels withdrew no held open.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// What to do with a released group's opens.
@@ -107,8 +115,39 @@ where
         Some(id)
     }
 
+    /// Withdraw the held open each of a group's `cancels` names, taking those cancels out of
+    /// `cancels`, which keeps the ones to send. Returns the cancels taken, each to be answered by
+    /// [`cancelled_unsent`](crate::execution::request::cancelled_unsent), and the groups the opens
+    /// were held in, which the group inherits when [`hold`](Self::hold) is called next.
+    pub(crate) fn withdraw_cancels(
+        &mut self,
+        cancels: &mut Vec<OrderRequestCancel<ExchangeKey, InstrumentKey>>,
+    ) -> (
+        Vec<OrderRequestCancel<ExchangeKey, InstrumentKey>>,
+        Inherited,
+    ) {
+        if self.holders.is_empty() {
+            return (Vec::new(), Inherited::default());
+        }
+        let mut inherited = Vec::new();
+        let withdrawn = cancels
+            .extract_if(.., |cancel| {
+                match self.withdraw(&cancel.key.cid, &cancel.key.instrument) {
+                    Some(group) => {
+                        inherited.push(group);
+                        true
+                    }
+                    None => false,
+                }
+            })
+            .collect();
+        (withdrawn, Inherited(inherited))
+    }
+
     /// Hold `opens` until `cancels` of the group's own cancels have been answered and every group
     /// in `inherited` has been released, the groups whose held opens this group's cancels withdrew.
+    /// Call it straight after [`withdraw_cancels`](Self::withdraw_cancels), before any answer can
+    /// release one of those groups.
     ///
     /// An open under a client order id another held open already has replaces it as the one a
     /// cancel withdraws. The `Engine` never sends one: it refuses an open under an id in use.
@@ -117,12 +156,15 @@ where
         opens: Vec<OrderRequestOpen<ExchangeKey, InstrumentKey>>,
         on_cancel_failure: OnCancelFailure,
         cancels: usize,
-        inherited: impl IntoIterator<Item = u64>,
+        inherited: Inherited,
     ) -> Hold<ExchangeKey, InstrumentKey> {
-        let mut inherited: Vec<u64> = inherited
-            .into_iter()
-            .filter(|group| self.held.contains_key(group))
-            .collect();
+        let Inherited(mut inherited) = inherited;
+        debug_assert!(
+            inherited.iter().all(|group| self.held.contains_key(group)),
+            "an inherited group was released before the group inheriting it was held"
+        );
+        // Were one released, waiting for it would hold this group for good.
+        inherited.retain(|group| self.held.contains_key(group));
         inherited.sort_unstable();
         inherited.dedup();
         if cancels == 0 && inherited.is_empty() {
@@ -171,17 +213,17 @@ where
             entry.failed = Some(cid);
         }
         entry.unanswered = entry.unanswered.saturating_sub(1);
+        if entry.unanswered > 0 || entry.inherited > 0 {
+            return Vec::new();
+        }
 
+        // Each group here waits for nothing more: `group`, then each heir once its last wait
+        // ends, in the order they were released.
         let mut releases = Vec::new();
-        let mut ready = VecDeque::from([group]);
-        while let Some(id) = ready.pop_front() {
-            let waiting = self
-                .held
-                .get(&id)
-                .is_none_or(|entry| entry.unanswered > 0 || entry.inherited > 0);
-            if waiting {
-                continue;
-            }
+        let mut ready = vec![group];
+        let mut next = 0;
+        while let Some(&id) = ready.get(next) {
+            next += 1;
             let Some(HeldGroup {
                 heirs,
                 failed,
@@ -203,7 +245,9 @@ where
                     if entry.failed.is_none() {
                         entry.failed.clone_from(&failed);
                     }
-                    ready.push_back(heir);
+                    if entry.unanswered == 0 && entry.inherited == 0 {
+                        ready.push(heir);
+                    }
                 }
             }
             if opens.is_empty() {
@@ -218,26 +262,14 @@ where
     }
 }
 
-/// The answer to a cancel that withdrew a held open under `key` at `time`: cancelled, with nothing
-/// filled. The venue never assigned the order an identifier, so the answer carries its client
-/// order id in that place, as a client does for an order a venue knows only by that id.
-pub(crate) fn withdrawn<ExchangeKey, AssetKey, InstrumentKey>(
-    key: OrderKey<ExchangeKey, InstrumentKey>,
-    time: jiff::Timestamp,
-) -> OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey> {
-    let id = OrderId(key.cid.0.clone());
-    OrderEvent {
-        key,
-        state: Ok(Cancelled::new(id, time, Some(Decimal::ZERO))),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    use rustrade_execution::order::{OrderKind, TimeInForce, id::StrategyId, request::RequestOpen};
+    use rustrade_execution::order::{
+        OrderKey, OrderKind, TimeInForce, id::StrategyId, request::RequestOpen,
+    };
     use rustrade_instrument::Side;
 
     type Groups = HeldGroups<u8, u8>;
@@ -294,7 +326,7 @@ mod tests {
             opens.iter().map(|cid| open(cid)).collect(),
             policy,
             cancels,
-            inherited.iter().copied(),
+            Inherited(inherited.to_vec()),
         ) {
             Hold::Held(id) => id,
             Hold::Send(_) => panic!("the group should be held"),
@@ -304,7 +336,12 @@ mod tests {
     #[test]
     fn a_group_waiting_on_nothing_is_sent_at_once() {
         let mut groups = Groups::default();
-        let sent = groups.hold(vec![open("exit")], OnCancelFailure::DropOpens, 0, []);
+        let sent = groups.hold(
+            vec![open("exit")],
+            OnCancelFailure::DropOpens,
+            0,
+            Inherited::default(),
+        );
         assert_eq!(sent, Hold::Send(vec![open("exit")]));
         assert!(groups.is_empty());
     }
@@ -466,15 +503,64 @@ mod tests {
         assert!(groups.is_empty());
     }
 
+    /// The heir waits for the earlier group to be released, not only for its cancels still
+    /// unanswered when the heir was held: a failure that group already recorded decides the heir
+    /// too, under the heir's own policy, as it would have decided the held open.
     #[test]
-    fn the_withdrawn_answer_is_cancelled_with_nothing_filled() {
-        let key = open("s2").key;
-        let time = jiff::Timestamp::from_second(1).unwrap();
-        let answer: OrderResponseCancel<u8, u8, u8> = withdrawn(key.clone(), time);
-        assert_eq!(answer.key, key);
-        assert_eq!(
-            answer.state,
-            Ok(Cancelled::new(OrderId::new("s2"), time, Some(dec!(0))))
+    fn a_failure_the_earlier_group_already_recorded_reaches_the_heir() {
+        for (policy, expected) in [
+            (OnCancelFailure::DropOpens, "drop exit (a)"),
+            (OnCancelFailure::SendOpens, "send exit"),
+        ] {
+            let mut groups = Groups::default();
+            let g1 = held(&mut groups, &["s2"], OnCancelFailure::SendOpens, 2, &[]);
+            assert!(groups.answer(g1, cid("a"), true).is_empty(), "b unanswered");
+            let from = groups.withdraw(&cid("s2"), &0).unwrap();
+            held(&mut groups, &["exit"], policy, 0, &[from]);
+            assert_eq!(
+                described(groups.answer(g1, cid("b"), false)),
+                [expected],
+                "{policy:?}"
+            );
+            assert!(groups.is_empty());
+        }
+    }
+
+    /// The cancels naming held opens leave the group's cancels and withdraw those opens; the rest
+    /// stay, to be sent.
+    #[test]
+    fn withdrawn_cancels_leave_the_group_and_the_rest_stay() {
+        let cancel = |cid: &str| OrderRequestCancel {
+            key: open(cid).key,
+            state: rustrade_execution::order::request::RequestCancel { id: None },
+        };
+        let mut groups = Groups::default();
+        let mut cancels = vec![cancel("resting")];
+        let (withdrawn, inherited) = groups.withdraw_cancels(&mut cancels);
+        assert!(withdrawn.is_empty() && inherited.is_empty(), "nothing held");
+        assert_eq!(cancels.len(), 1);
+
+        let g1 = held(
+            &mut groups,
+            &["s2", "s3"],
+            OnCancelFailure::DropOpens,
+            1,
+            &[],
+        );
+        let mut cancels = vec![cancel("resting"), cancel("s2"), cancel("s3")];
+        let (withdrawn, inherited) = groups.withdraw_cancels(&mut cancels);
+        let cids = |cancels: &[OrderRequestCancel<u8, u8>]| {
+            cancels
+                .iter()
+                .map(|cancel| cancel.key.cid.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cids(&withdrawn), ["s2", "s3"]);
+        assert_eq!(cids(&cancels), ["resting"]);
+        assert_eq!(inherited.0, [g1, g1]);
+        assert!(
+            groups.answer(g1, cid("s1"), false).is_empty(),
+            "no opens left"
         );
     }
 }

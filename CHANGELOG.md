@@ -173,7 +173,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[cancel S1] -> [open S2]` and then replaced by an exit as `[cancel S2] -> [open exit]` sends the
   exit once S1's cancel succeeds and drops it if S1's cancel fails (S1 filled), so the exit never
   goes out while S1 may still fill. Such a group is never sent as one venue request. A dropped open's
-  `NotPlacedReason::CancelFailed` can now name a cancel from the group whose place it took. In a
+  `NotPlacedReason::CancelFailed` can now name a cancel from the group whose place it took,
+  including one that had already failed before the later group was sent. In a
   backtest, a group without cancels now sends its opens at once, as the `ExecutionManager` does,
   where it used to wait one round trip; the engine never sends such a group.
 - **`ibapi` 5.7.0 → 5.8.0** (`rustrade-execution`, `rustrade-data`, `rustrade-instrument`, feature

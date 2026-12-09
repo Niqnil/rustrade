@@ -926,7 +926,8 @@ pub enum NotPlacedReason {
     ///
     /// `cancel` is the client order id of the first cancel the group waited on whose answer was an
     /// error, a timeout included: one of the group's own, or one it waited for in place of a held
-    /// open it cancelled (see [`CancelThenOpen`](crate::order::request::CancelThenOpen)). That
+    /// open it cancelled, which may have been answered before the group was sent (see
+    /// [`CancelThenOpen`](crate::order::request::CancelThenOpen)). That
     /// cancel's own answer says why it failed, and comes first. Only a group whose
     /// [`OnCancelFailure`](crate::order::request::OnCancelFailure) is
     /// [`DropOpens`](crate::order::request::OnCancelFailure::DropOpens) drops its opens.
