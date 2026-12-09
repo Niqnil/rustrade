@@ -34,6 +34,9 @@ pub mod request;
 // Documented by its own inner doc comment, which rustdoc would merge with an outer one here.
 mod order_deadlines;
 
+// Documented by its own inner doc comment, which rustdoc would merge with an outer one here.
+mod held_groups;
+
 /// Settles an open or an amend whose outcome is unknown, by looking the order up at the venue.
 pub mod unknown_outcome;
 

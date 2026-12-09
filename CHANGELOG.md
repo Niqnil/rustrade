@@ -160,6 +160,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A cancel of an open held behind a `CancelThenOpen` group's cancels is answered without
+  reaching the venue** (`rustrade`, #1179). The `ExecutionManager` and `SimRunner` hold a group's
+  opens until its cancels are answered, and the engine already shows each held open as in flight.
+  A cancel naming one, sent alone or in another group, used to go to the venue, which had never seen
+  the order and refused it as unknown, so a group carrying that cancel dropped its opens under
+  `DropOpens`. Now the held open leaves its group, is never sent, and the cancel is answered as
+  cancelled with nothing filled: the answer carries the order's client order id where the venue's
+  identifier goes, and the manager's clock time (the request's own instant in a backtest). A group
+  whose cancels name held opens takes their place: its opens wait for whatever those opens waited
+  for, as well as for its own cancels, and its own `on_cancel_failure` decides them. A stop moved as
+  `[cancel S1] -> [open S2]` and then replaced by an exit as `[cancel S2] -> [open exit]` sends the
+  exit once S1's cancel succeeds and drops it if S1's cancel fails (S1 filled), so the exit never
+  goes out while S1 may still fill. Such a group is never sent as one venue request. A dropped open's
+  `NotPlacedReason::CancelFailed` can now name a cancel from the group whose place it took,
+  including one that had already failed before the later group was sent. In a
+  backtest, a group without cancels now sends its opens at once, as the `ExecutionManager` does,
+  where it used to wait one round trip; the engine never sends such a group.
 - **`ibapi` 5.7.0 → 5.8.0** (`rustrade-execution`, `rustrade-data`, `rustrade-instrument`, feature
   `ibkr`, #1169). The changes that reach the compiled code:
   - An order no longer sends `refFuturesConId` 0, since `ibapi`'s `Order::default()` now leaves the

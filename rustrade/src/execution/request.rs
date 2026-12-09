@@ -1,11 +1,15 @@
 use derive_more::From;
+use rust_decimal::Decimal;
 use rustrade_execution::{
     error::{NotPlacedReason, OrderError},
     order::{
-        Order,
-        id::ClientOrderId,
-        request::{CancelThenOpen, OrderRequestAmend, OrderRequestCancel, OrderRequestOpen},
-        state::OrderState,
+        Order, OrderEvent, OrderKey,
+        id::{ClientOrderId, OrderId},
+        request::{
+            CancelThenOpen, OrderRequestAmend, OrderRequestCancel, OrderRequestOpen,
+            OrderResponseCancel,
+        },
+        state::{Cancelled, OrderState},
     },
 };
 use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
@@ -58,6 +62,10 @@ pub enum ExecutionRequest<ExchangeKey = ExchangeIndex, InstrumentKey = Instrumen
     /// [`DropOpens`](rustrade_execution::order::request::OnCancelFailure::DropOpens), answers each
     /// open instead with the order as requested, inactive with
     /// [`NotPlacedReason::CancelFailed`].
+    ///
+    /// A cancel naming an open it holds, a [`Cancel`](Self::Cancel) or one in another group, is
+    /// answered there and never sent, and a group with such a cancel waits for what the held open
+    /// waited for: see [`CancelThenOpen`]'s `# What is and is not guaranteed`.
     CancelThenOpen(CancelThenOpen<ExchangeKey, InstrumentKey>),
 
     /// Amend a working order in place, as the `Engine` built it from the order it tracks.
@@ -82,6 +90,21 @@ pub(crate) fn dropped_open<ExchangeKey, AssetKey, InstrumentKey>(
         state: OrderState::inactive(OrderError::NotPlaced(NotPlacedReason::CancelFailed {
             cancel,
         })),
+    }
+}
+
+/// The answer to a cancel of an open that was never sent, a held open of a [`CancelThenOpen`]
+/// group, under `key` at `time`: cancelled, with nothing filled. The venue never assigned the
+/// order an identifier, so the answer carries its client order id in that place, as a client does
+/// for an order a venue knows only by that id.
+pub(crate) fn cancelled_unsent<ExchangeKey, AssetKey, InstrumentKey>(
+    key: OrderKey<ExchangeKey, InstrumentKey>,
+    time: jiff::Timestamp,
+) -> OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey> {
+    let id = OrderId(key.cid.0.clone());
+    OrderEvent {
+        key,
+        state: Ok(Cancelled::new(id, time, Some(Decimal::ZERO))),
     }
 }
 
@@ -130,5 +153,33 @@ where
             request: Some(request),
             response_future: tokio::time::timeout(timeout, future),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use rustrade_execution::order::id::StrategyId;
+
+    #[test]
+    fn a_cancel_of_an_unsent_open_is_answered_cancelled_with_nothing_filled() {
+        let key = OrderKey {
+            exchange: 0_u8,
+            instrument: 0_u8,
+            strategy: StrategyId::new("test"),
+            cid: ClientOrderId::new("s2"),
+        };
+        let time = jiff::Timestamp::from_second(1).unwrap();
+        let answer: OrderResponseCancel<u8, u8, u8> = cancelled_unsent(key.clone(), time);
+        assert_eq!(answer.key, key);
+        assert_eq!(
+            answer.state,
+            Ok(Cancelled::new(
+                OrderId::new("s2"),
+                time,
+                Some(Decimal::ZERO)
+            ))
+        );
     }
 }
