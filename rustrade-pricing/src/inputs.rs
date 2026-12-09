@@ -242,8 +242,23 @@ pub enum PricingError {
     #[error("inputs outside the model's range: {reason}")]
     OutsideModelRange {
         /// What could not be represented.
-        reason: &'static str,
+        reason: ModelRangeReason,
     },
+}
+
+/// What a model could not represent in `f64`, in [`PricingError::OutsideModelRange`].
+///
+/// A closed set of values rather than text, so a caller can match on it, and store it and read
+/// it back by variant. `Display` gives a short description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum ModelRangeReason {
+    /// The solve produced a non-finite price or Greek.
+    #[error("the solve produced a non-finite value")]
+    NonFiniteResult,
+    /// The grid's stock prices overflow, or its nodes coincide.
+    #[error("the grid's stock prices cannot be represented")]
+    UnrepresentableGrid,
 }
 
 #[cfg(test)]
@@ -417,5 +432,26 @@ mod tests {
                 CashDividend::new(0.4, 1.0),
             ]
         );
+    }
+
+    /// Each reason displays as its own text, and the error carries it, as before it was an enum.
+    #[test]
+    fn a_model_range_reason_displays_its_text() {
+        for (reason, text) in [
+            (
+                ModelRangeReason::NonFiniteResult,
+                "the solve produced a non-finite value",
+            ),
+            (
+                ModelRangeReason::UnrepresentableGrid,
+                "the grid's stock prices cannot be represented",
+            ),
+        ] {
+            assert_eq!(reason.to_string(), text);
+            assert_eq!(
+                PricingError::OutsideModelRange { reason }.to_string(),
+                format!("inputs outside the model's range: {text}")
+            );
+        }
     }
 }
