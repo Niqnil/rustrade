@@ -121,6 +121,14 @@ pub struct OrderContext {
 }
 
 impl OrderContext {
+    /// Whether `other` states the same terms: price, quantity, kind and time in force.
+    pub(crate) fn same_terms(&self, other: &Self) -> bool {
+        self.price == other.price
+            && self.quantity == other.quantity
+            && self.kind == other.kind
+            && self.time_in_force == other.time_in_force
+    }
+
     /// This context with the price, quantity, kind and time in force IB states for the order in
     /// `order`, as [`order_shape_from_ib`] reads them back, with a good-till-date that names no
     /// zone read in `session_zone`. The instrument and side are kept: IB modifies neither.
@@ -355,6 +363,15 @@ impl OrderIdMap {
     /// Look up the IB order ID of the live order under `client_id`.
     pub fn get_ib_id(&self, client_id: &ClientOrderId) -> Option<i32> {
         self.inner.read().cid_to_ib.get(client_id).copied()
+    }
+
+    /// The IB order ID and the held terms of the live order under `client_id`, read together under
+    /// one lock. `None` when no live order holds `client_id`.
+    pub(crate) fn live_order(&self, client_id: &ClientOrderId) -> Option<(i32, OrderContext)> {
+        let inner = self.inner.read();
+        let ib_id = *inner.cid_to_ib.get(client_id)?;
+        let (tracked_id, context, _) = inner.ib_to_entry.get(&ib_id)?;
+        (tracked_id == client_id).then(|| (ib_id, context.clone()))
     }
 
     /// How long ago the live order under `client_id` came to be tracked here, and whether it was
@@ -906,6 +923,47 @@ pub fn order_ref(cid: &ClientOrderId) -> Result<String, OrderMappingError> {
 
 impl std::error::Error for OrderMappingError {}
 
+/// Whether an order IB sends or lists with `status` carries terms IB has not yet validated:
+/// `PendingSubmit` or `ApiPending`.
+///
+/// IB echoes a modify that reaches it while it still processes an earlier one with its requested
+/// terms and `PendingSubmit`, and may refuse it seconds later, reverting to the terms before it.
+/// So for an order this client tracks, terms sent with such a status are never adopted: not as an
+/// amend's answer, not by the account stream, and not from a listing.
+pub(super) fn states_unvalidated_terms(status: &ibapi::orders::OrderStatusKind) -> bool {
+    matches!(
+        status,
+        ibapi::orders::OrderStatusKind::PendingSubmit | ibapi::orders::OrderStatusKind::ApiPending
+    )
+}
+
+/// The IB order for `cid`'s order with these terms, as [`build_ib_order`] builds it, carrying
+/// `cid` as its order reference ([`order_ref`]). An open and an amend both send this.
+///
+/// # Errors
+/// [`ApiError::OrderRejected`] when `quantity` does not fit an `f64`; otherwise
+/// [`OrderMappingError::into_order_error`] of what [`order_ref`] or [`build_ib_order`] refuses.
+pub(super) fn build_named_ib_order(
+    cid: &ClientOrderId,
+    side: Side,
+    quantity: Decimal,
+    kind: &OrderKind,
+    price: Option<Decimal>,
+    time_in_force: &TimeInForce,
+) -> Result<Order, UnindexedOrderError> {
+    let Ok(ib_quantity) = f64::try_from(quantity) else {
+        return Err(OrderError::Rejected(ApiError::OrderRejected(format!(
+            "quantity {quantity} exceeds f64 range"
+        ))));
+    };
+    order_ref(cid)
+        .and_then(|order_ref| {
+            build_ib_order(side, ib_quantity, kind, price, time_in_force)
+                .map(|order| Order { order_ref, ..order })
+        })
+        .map_err(|error| error.into_order_error(*time_in_force))
+}
+
 /// Convert rustrade TimeInForce to IB TimeInForce.
 ///
 /// Returns [`OrderMappingError::AtCloseRequiresOrderTypeChange`] for
@@ -1432,6 +1490,58 @@ mod tests {
         assert_eq!(retrieved_cid, cid);
         assert_eq!(retrieved_ctx.side, Side::Buy);
         assert_eq!(retrieved_ctx.price, Some(Decimal::from(150)));
+    }
+
+    /// The live order under an id comes back with its IB order id and held terms. An id no live
+    /// order holds does not, nor one freed by its order's fill, until a new order takes it.
+    #[test]
+    fn a_live_order_is_found_by_its_client_order_id() {
+        let map = OrderIdMap::new();
+        let cid = ClientOrderId::new("live");
+        map.register(cid.clone(), 42, test_context()).unwrap();
+
+        let (ib_id, held) = map.live_order(&cid).unwrap();
+        assert_eq!(ib_id, 42);
+        assert_eq!(held.price, Some(Decimal::from(150)));
+        assert!(map.live_order(&ClientOrderId::new("other")).is_none());
+
+        map.release_client_id(42).unwrap();
+        assert!(map.live_order(&cid).is_none());
+
+        map.register(cid.clone(), 43, test_context()).unwrap();
+        assert_eq!(map.live_order(&cid).map(|(ib_id, _)| ib_id), Some(43));
+    }
+
+    /// The order an open or an amend sends carries the client order id as its order reference,
+    /// and the terms given; a client order id IB cannot carry refuses it.
+    #[test]
+    fn a_named_ib_order_carries_its_client_order_id() {
+        let tif = TimeInForce::GoodUntilCancelled { post_only: false };
+        let order = build_named_ib_order(
+            &ClientOrderId::new("named-1"),
+            Side::Sell,
+            Decimal::new(25, 1),
+            &OrderKind::Limit,
+            Some(Decimal::new(10125, 2)),
+            &tif,
+        )
+        .unwrap();
+        assert_eq!(order.order_ref, "named-1");
+        assert_eq!(order.action, Action::Sell);
+        assert_eq!(order.total_quantity, 2.5);
+        assert_eq!(order.limit_price, Some(101.25));
+
+        assert!(matches!(
+            build_named_ib_order(
+                &ClientOrderId::new("not ascii \u{e9}"),
+                Side::Sell,
+                Decimal::ONE,
+                &OrderKind::Limit,
+                Some(Decimal::ONE),
+                &tif,
+            ),
+            Err(OrderError::Rejected(_))
+        ));
     }
 
     #[test]

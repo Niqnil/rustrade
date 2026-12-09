@@ -101,10 +101,12 @@
 //!   refuses these unsent with [`OrderError::UnsupportedTimeInForce`]; IB decides the rest
 //! - **Client order ids** travel as each order's IB order reference, so they are at most 128
 //!   ASCII characters
-//! - **No order modification.** This client never modifies an open order, though IB allows it.
-//!   An order modified outside it, such as by hand in TWS, is reported with its new terms once
-//!   IB sends them on the account stream (see [Order terms](IbkrClient#order-terms) on
-//!   [`ExecutionClient::account_stream`], and [`OrderContext`]).
+//! - **Amends** go through IB's modify, under the order's IB order id: price, total quantity
+//!   and trigger price, but not a trailing stop's (see
+//!   [`amend_order`](IbkrClient#method.amend_order)). An order modified outside this client, such
+//!   as by hand in TWS, is reported with its new terms once IB sends them on the account stream
+//!   (see [Order terms](IbkrClient#order-terms) on [`ExecutionClient::account_stream`], and
+//!   [`OrderContext`]).
 //!
 //! # Reconnection & Recovery
 //!
@@ -203,6 +205,7 @@
 //! - `rustrade_data::exchange::ibkr` for market data
 
 pub mod account;
+mod amend;
 mod clock;
 mod connect;
 pub mod contract;
@@ -217,7 +220,7 @@ use crate::{
     UnindexedAccountSnapshot,
     balance::{AssetBalance, is_requested},
     client::{
-        BracketOrderClient, ClientInstrument, ExecutionClient, OrderStatusClient,
+        BracketOrderClient, ClientInstrument, ExecutionClient, OrderStatusClient, VenueOrderStatus,
         dedup::new_dedup_cache,
         order_recovery::{KnownLiveOrders, SharedKnownLiveOrders},
     },
@@ -226,7 +229,8 @@ use crate::{
         UnindexedClientError,
     },
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, UnindexedOrderSnapshot,
+        Order, OrderEvent, OrderKey, OrderKind, TimeInForce, UnindexedOrderSnapshot,
+        amend::{AmendSupport, Amended},
         bracket::{
             BracketOrderRequest as UnifiedBracketOrderRequest,
             BracketOrderResult as UnifiedBracketOrderResult,
@@ -234,7 +238,8 @@ use crate::{
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         report::{OrderReport, ReportedTerms},
         request::{
-            OrderRequestCancel, OrderRequestOpen, OrderResponseCancel, UnindexedOrderResponseCancel,
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, OrderResponseCancel,
+            UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
         state::{Cancelled, Expired, Filled, Open, OrderState, UnindexedOrderState},
     },
@@ -242,6 +247,7 @@ use crate::{
     trade::{Trade, TradeOrigin, TradesRead},
 };
 use account::{BalanceAggregator, PositionAggregator};
+use amend::{AMEND_ANSWER_TIMEOUT, AmendAnswer, IBKR_AMEND};
 use clock::OrderClock;
 pub use connect::{ConnectOutcome, ContractSkipReason, IbkrConnectError, SkippedContract};
 use contract::ResolveContractError;
@@ -261,7 +267,7 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 pub use order::{BracketOrderRequest, BracketOrderResult};
 use order::{
     OrderContext, OrderIdMap, OrderMappingError, PendingCancels, build_ib_bracket_with_oca,
-    build_ib_order, side_to_action, time_in_force_to_ib,
+    side_to_action, time_in_force_to_ib,
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -1280,7 +1286,8 @@ impl OrderUpdateReader {
     /// its order reference, if any, names the same client order id, as for a listing (IB numbers
     /// orders per API client and reuses the numbers across sessions). An order this client does not
     /// track is left to the listings, which adopt it. Terms that do not read back are not restated,
-    /// and the status after them states none. A time in force this client does not map reads back
+    /// nor terms IB has not validated yet ([`order::states_unvalidated_terms`]), and the status
+    /// after them states none. A time in force this client does not map reads back
     /// as `Unreported` and is restated so (see [`OrderContext::with_terms_of`]).
     fn restate(&mut self, data: &ibapi::orders::OrderData) {
         let ib_id = data.order_id;
@@ -1309,6 +1316,15 @@ impl OrderUpdateReader {
             );
             return;
         }
+        if order::states_unvalidated_terms(&data.order_state.status) {
+            debug!(
+                ib_order_id = ib_id,
+                %cid,
+                status = ?data.order_state.status,
+                "OpenOrder with terms IB has not validated yet, not restating it"
+            );
+            return;
+        }
         let stated = match held.with_terms_of(&data.order, self.session_zone.as_ref()) {
             Ok(stated) => stated,
             Err(reason) => {
@@ -1325,11 +1341,7 @@ impl OrderUpdateReader {
             // Ended, and its entry reaped, since it was looked up.
             return;
         };
-        if before.price != stated.price
-            || before.quantity != stated.quantity
-            || before.kind != stated.kind
-            || before.time_in_force != stated.time_in_force
-        {
+        if !before.same_terms(&stated) {
             debug!(
                 ib_order_id = ib_id,
                 %cid,
@@ -2535,6 +2547,46 @@ fn make_all_inactive_bracket(
     }
 }
 
+impl IbkrClient {
+    /// This API client's open orders in `instruments` (all of them when empty), as
+    /// [`fetch_open_orders`](ExecutionClient::fetch_open_orders) reads them, with what IB listed
+    /// beside each. Each one named by the id it was placed with is held as live.
+    async fn list_open_orders(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> Result<Vec<ListedOpenOrder>, UnindexedClientError> {
+        check_instruments(&self.contracts, instruments)?;
+        let client = self.client.clone();
+        let contracts = self.contracts.clone();
+        let order_ids = self.order_ids.clone();
+        let listings = self.listings.clone();
+        let clock = self.clock.clone();
+        let session_zone = self.session_zone.clone();
+        let instruments_filter = instruments_filter(instruments);
+
+        let listed = tokio::task::spawn_blocking(move || {
+            let listing = listings.open_orders(&client)?;
+            let mut listed = open_orders_from_listing(
+                listing,
+                client.client_id(),
+                &contracts,
+                &order_ids,
+                session_zone.as_ref(),
+                clock.now(),
+            );
+            if let Some(filter) = &instruments_filter {
+                listed.retain(|listed| filter.contains(&listed.instrument));
+            }
+            Ok::<_, UnindexedClientError>(listed)
+        })
+        .await
+        .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+
+        remember_listed(&self.known_live, &listed);
+        Ok(listed)
+    }
+}
+
 impl ExecutionClient for IbkrClient {
     const EXCHANGE: ExchangeId = ExchangeId::Ibkr;
 
@@ -2994,7 +3046,10 @@ impl ExecutionClient for IbkrClient {
     /// each states the same terms. IB also sends it each time a trailing stop-limit's stop trails;
     /// the stop stated is the one held for the order: the one it was placed with, or for an order
     /// adopted from a listing, the one listed then (see [`OrderKind::TrailingStopLimit`]'s
-    /// `stop_price`), so these state no change.
+    /// `stop_price`), so these state no change. Terms IB sends with `PendingSubmit` or
+    /// `ApiPending` are not yet validated: IB sends a modify's requested terms so while it still
+    /// processes an earlier one, and may refuse it, reverting to the terms before. They are not
+    /// adopted, and the status after them states none.
     ///
     /// IB gives an order's terms and status no time, so every order report built from them, here or
     /// in a listing, is stamped with this host's time when it is made, held so that it never goes
@@ -3285,35 +3340,16 @@ impl ExecutionClient for IbkrClient {
             }
         };
 
-        let quantity: f64 = match request.state.quantity.try_into() {
-            Ok(q) => q,
-            Err(_) => {
-                return Order {
-                    key,
-                    side: request.state.side,
-                    price: request.state.price,
-                    quantity: request.state.quantity,
-                    kind: request.state.kind,
-                    time_in_force: request.state.time_in_force,
-                    state: OrderState::inactive(OrderError::Rejected(ApiError::OrderRejected(
-                        format!("quantity {} exceeds f64 range", request.state.quantity),
-                    ))),
-                };
-            }
-        };
-
-        let ib_order = match order::order_ref(&request.key.cid).and_then(|order_ref| {
-            build_ib_order(
-                request.state.side,
-                quantity,
-                &request.state.kind,
-                request.state.price,
-                &request.state.time_in_force,
-            )
-            .map(|order| ibapi::orders::Order { order_ref, ..order })
-        }) {
+        let ib_order = match order::build_named_ib_order(
+            &request.key.cid,
+            request.state.side,
+            request.state.quantity,
+            &request.state.kind,
+            request.state.price,
+            &request.state.time_in_force,
+        ) {
             Ok(o) => o,
-            Err(e) => {
+            Err(error) => {
                 return Order {
                     key,
                     side: request.state.side,
@@ -3321,7 +3357,7 @@ impl ExecutionClient for IbkrClient {
                     quantity: request.state.quantity,
                     kind: request.state.kind,
                     time_in_force: request.state.time_in_force,
-                    state: OrderState::inactive(e.into_order_error(request.state.time_in_force)),
+                    state: OrderState::inactive(error),
                 };
             }
         };
@@ -3478,6 +3514,179 @@ impl ExecutionClient for IbkrClient {
         order
     }
 
+    /// The price, the total quantity (up or down) and the trigger price, several at once, through
+    /// IB's modify: see [`amend_order`](Self::amend_order). The order keeps its IB order id. What
+    /// an amend does to its place in the queue is the routed exchange's rule, so it is
+    /// [`AmendPriority::Unknown`](crate::order::amend::AmendPriority::Unknown).
+    fn amend_support(&self) -> AmendSupport {
+        IBKR_AMEND
+    }
+
+    /// Amends the order through IB's modify: `placeOrder` again under its IB order id, carrying
+    /// the whole order as the amend leaves it, built as [`open_order`](Self::open_order) builds
+    /// one. The total quantity sent includes what has filled.
+    ///
+    /// IB sends no answer of its own to a modify, so the answer is the first of:
+    /// - **Made:** IB sends the order again carrying each value the amend wrote, with a status
+    ///   other than `PendingSubmit` or `ApiPending`. With one of those, the terms are the amend's
+    ///   as requested, not yet validated: IB sends them so for an amend that reaches it while it
+    ///   still processes an earlier one, then makes or refuses the amend, up to seconds later, so
+    ///   the answer waits. The answer is the order's terms as IB states them, its fill as when the
+    ///   amend was sent (the account stream brings it up to date), and the IB order id it keeps.
+    ///   The terms this client holds for the order are updated at once, with or without a running
+    ///   account stream, which reports the change as well.
+    /// - **Refused:** an error naming the order, or a status saying the order filled
+    ///   ([`ApiError::OrderAlreadyFullyFilled`]) or was cancelled
+    ///   ([`ApiError::OrderAlreadyCancelled`]) first. IB's 104, "Can't modify a filled order", is
+    ///   [`ApiError::OrderNotLive`] carrying IB's code and text, since IB sends it for a cancelled
+    ///   order too: look the order up to learn how it ended. Any other error is
+    ///   [`ApiError::OrderRejected`] carrying IB's code and text. IB leaves a refused order
+    ///   as it was. A status saying `Inactive` does not refuse it: IB can send one for an order
+    ///   still working after refusing a modify.
+    /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds, the connection
+    ///   lost, or the answer ended by a notice IB sends for an order it holds (399 before the
+    ///   session opens, 404 while it locates shares). The manager then looks the order up. A
+    ///   notice IB sends for the order without ending the answer, such as a 399 warning, is read
+    ///   past, and the time it took counts toward the 10 seconds.
+    ///
+    /// Refused without sending:
+    /// - an amend [`amend_support`](Self::amend_support) does not permit, or one
+    ///   [`RequestAmend::amended`](crate::order::amend::RequestAmend::amended) refuses;
+    /// - an amend of a trailing stop or trailing stop-limit, with
+    ///   [`AmendRefusal::NotOnKind`](crate::error::AmendRefusal::NotOnKind): the order would be
+    ///   sent again with the stop it was placed with, while IB has since trailed it;
+    /// - an order whose time in force IB never stated, with
+    ///   [`AmendRefusal::TimeInForceUnknown`](crate::error::AmendRefusal::TimeInForceUnknown);
+    /// - an order this client does not track, or on an instrument with no registered contract.
+    ///
+    /// # Known limitations
+    /// - Only the API client that placed the order can modify it. This client tracks only orders
+    ///   placed under its own API client id, its own and those a listing adopts after a restart
+    ///   under the same id, so an order of another API client is refused unsent as untracked.
+    /// - The order is rebuilt from the terms this client holds, which carry no field it does not
+    ///   send itself. A field set on the order by hand in TWS, such as trading outside regular
+    ///   hours, is dropped by the amend, or IB refuses the amend (error 105).
+    /// - IB counts each modify toward its order-efficiency ratio and its 50-messages-per-second
+    ///   limit, as it counts an open.
+    /// - An amend sent while IB still processes an earlier one on the order (IB sends each made
+    ///   amend's order twice, about 200 ms apart) can wait past the 10 seconds for IB to validate
+    ///   it, and is then unknown. IB has also refused such an amend outright ("Duplicate ID",
+    ///   "Prior submit/modify was rejected"), which is reported as refused.
+    /// - A cancel of the order sent while the amend awaits its answer takes the answer's route,
+    ///   since IB answers both under the order's IB order id: the amend's outcome is then unknown,
+    ///   and the manager looks the order up. So does a second amend of the order sent while the
+    ///   first awaits its answer: the first's outcome is unknown after the 10 seconds.
+    /// - Dropping the returned future once the modify is written does not stop the wait for its
+    ///   answer, which runs to its end and is discarded: the terms this client holds for the order,
+    ///   and the quantity its fills are measured against, are then not updated by the amend, but
+    ///   by the account stream's report of it, when one runs.
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let refused = |key, error| OrderEvent {
+            key,
+            state: Err(error),
+        };
+        let patch = request.state.patch;
+
+        let amended = match IBKR_AMEND
+            .permits(&request.state)
+            .and_then(|()| amend::check_amendable(&request.state.current.kind, &patch))
+            .and_then(|()| request.state.amended())
+        {
+            Ok(amended) => amended,
+            Err(refusal) => return refused(key, OrderError::AmendRefused(refusal)),
+        };
+        let time_in_force = match amended.known_time_in_force() {
+            Ok(time_in_force) => time_in_force,
+            Err(refusal) => return refused(key, OrderError::AmendRefused(refusal)),
+        };
+
+        let instrument = request.key.instrument;
+        let Some(contract) = self.contracts.get_contract(instrument) else {
+            return refused(
+                key,
+                OrderError::Rejected(ApiError::InstrumentInvalid(
+                    instrument.clone(),
+                    "contract not registered".to_string(),
+                )),
+            );
+        };
+        let Some((ib_order_id, held)) = self.order_ids.live_order(&key.cid) else {
+            return refused(
+                key,
+                OrderError::Rejected(ApiError::OrderRejected(
+                    "order ID not found in map".to_string(),
+                )),
+            );
+        };
+
+        let ib_order = match order::build_named_ib_order(
+            &key.cid,
+            amended.side,
+            amended.quantity,
+            &amended.kind,
+            amended.price,
+            &time_in_force,
+        ) {
+            Ok(order) => order,
+            Err(error) => return refused(key, error),
+        };
+
+        let client = self.client.clone();
+        let session_zone = self.session_zone.clone();
+        let sent = amended.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let sub = client
+                .place_order(ib_order_id, &contract, &ib_order)
+                .map_err(|e| send_error(&e, e.to_string()))?;
+            let events = amend::data_within(AMEND_ANSWER_TIMEOUT, |left| sub.next_timeout(left));
+            Ok(amend::await_amend_answer(
+                events,
+                ib_order_id,
+                &held,
+                &patch,
+                &sent,
+                session_zone.as_ref(),
+            ))
+        })
+        .await;
+
+        let state = match result {
+            Ok(Ok(AmendAnswer::Made(stated))) => {
+                let open = Open::new(
+                    VenueOrderId::Assigned(OrderId::new(format_smolstr!("{ib_order_id}"))),
+                    self.clock.now(),
+                    request.state.filled,
+                );
+                Ok(record_made_amend(
+                    &self.known_live,
+                    &self.order_ids,
+                    &key,
+                    ib_order_id,
+                    stated,
+                    open,
+                ))
+            }
+            Ok(Ok(AmendAnswer::Refused(error))) => {
+                warn!(ib_order_id, %error, "IBKR refused an amend; the order is unchanged");
+                Err(error)
+            }
+            Ok(Ok(AmendAnswer::Unknown(error))) => {
+                warn!(ib_order_id, %error, "IBKR amend outcome unknown; the manager looks the order up");
+                Err(OrderError::Connectivity(error))
+            }
+            Ok(Err(error)) => Err(error),
+            // The modify may have been sent before the task failed.
+            Err(e) => Err(OrderError::Connectivity(ConnectivityError::Socket(
+                e.to_string(),
+            ))),
+        };
+        OrderEvent { key, state }
+    }
+
     /// Fetch account balances.
     ///
     /// # Limitations
@@ -3531,7 +3740,9 @@ impl ExecutionClient for IbkrClient {
     /// Each order is returned under the client order id it was placed with: the one this client
     /// tracks it under, or else the one its IB order reference carries. Its kind, price, quantity
     /// and time in force are read back from IB's listing; a tracked order whose listed terms do
-    /// not read back keeps the terms held for it, and a tracked trailing stop-limit keeps the stop
+    /// not read back keeps the terms held for it, as does one IB lists with terms it has not
+    /// validated yet (`PendingSubmit` or `ApiPending`, as for an amend it is still processing),
+    /// and a tracked trailing stop-limit keeps the stop
     /// held for it: the one it was placed with, or for an order adopted from a listing, the one
     /// listed then (see [`OrderKind::TrailingStopLimit`]'s `stop_price`). The orders state none of
     /// their terms (see [Order terms](IbkrClient#order-terms)): with the account stream running, IB
@@ -3559,35 +3770,9 @@ impl ExecutionClient for IbkrClient {
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<Vec<Order<ExchangeId, InstrumentNameExchange, Open>>, UnindexedClientError> {
-        check_instruments(&self.contracts, instruments)?;
-        let client = self.client.clone();
-        let contracts = self.contracts.clone();
-        let order_ids = self.order_ids.clone();
-        let listings = self.listings.clone();
-        let clock = self.clock.clone();
-        let session_zone = self.session_zone.clone();
-        let instruments_filter = instruments_filter(instruments);
-
-        let listed = tokio::task::spawn_blocking(move || {
-            let listing = listings.open_orders(&client)?;
-            let mut listed = open_orders_from_listing(
-                listing,
-                client.client_id(),
-                &contracts,
-                &order_ids,
-                session_zone.as_ref(),
-                clock.now(),
-            );
-            if let Some(filter) = &instruments_filter {
-                listed.retain(|listed| filter.contains(&listed.instrument));
-            }
-            Ok::<_, UnindexedClientError>(listed)
-        })
-        .await
-        .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
-
-        remember_listed(&self.known_live, &listed);
-        Ok(listed
+        Ok(self
+            .list_open_orders(instruments)
+            .await?
             .into_iter()
             .filter_map(|listed| listed.order)
             .collect())
@@ -3777,7 +3962,7 @@ fn trades_from_executions(
 }
 
 /// One of this API client's open orders, read back from an open-orders listing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ListedOpenOrder {
     instrument: InstrumentNameExchange,
     /// The order, or `None` when it cannot be read back: IB lists a shape this client never
@@ -3788,6 +3973,10 @@ struct ListedOpenOrder {
     named_as_placed: bool,
     /// Whether IB listed the order's status, which carries its fill.
     paired_with_status: bool,
+    /// Whether IB listed the order with terms it has not validated yet, other than those this
+    /// client holds for it: an amend IB is still processing, which it may yet refuse. The order
+    /// carries the terms held.
+    amend_pending: bool,
 }
 
 impl ListedOpenOrder {
@@ -3841,6 +4030,34 @@ fn open_orders_from_listing(
         .collect()
 }
 
+/// What `listed`, this client's open orders as listed, says of the order under `key`: live, or
+/// [`VenueOrderStatus::Unknown`] when it is not listed, or is listed with an amend IB has not
+/// validated yet ([`ListedOpenOrder::amend_pending`]).
+fn status_from_listing(
+    key: &crate::order::UnindexedOrderKey,
+    listed: impl IntoIterator<Item = ListedOpenOrder>,
+) -> VenueOrderStatus {
+    let found = listed.into_iter().find_map(|listed| {
+        let order = listed.order?;
+        (order.key.cid == key.cid && order.key.instrument == key.instrument)
+            .then_some((order, listed.amend_pending))
+    });
+    match found {
+        Some((order, false)) => VenueOrderStatus::Live(Box::new(Order {
+            key: key.clone(),
+            ..order
+        })),
+        Some((_, true)) => {
+            debug!(
+                cid = %key.cid,
+                "IBKR lists the order with an amend it has not validated yet"
+            );
+            VenueOrderStatus::Unknown
+        }
+        None => VenueOrderStatus::Unknown,
+    }
+}
+
 /// The open order IB lists as `data`, with `status`, the status IB lists after it, or `None` when
 /// it is not in a registered contract or has ended.
 ///
@@ -3848,7 +4065,9 @@ fn open_orders_from_listing(
 /// under, or else its order reference, which carries the id ([`order::order_ref`]). Its terms are
 /// read back by [`order::order_shape_from_ib`] as IB lists them, with a good-till-date that names
 /// no zone read in `session_zone`; an order this client tracks whose terms do not read back keeps
-/// the terms held for it. The order is stamped `now`.
+/// the terms held for it, as does one IB lists with terms it has not validated yet
+/// ([`order::states_unvalidated_terms`]), marked [`amend_pending`](ListedOpenOrder::amend_pending)
+/// when those differ from the held ones. The order is stamped `now`.
 ///
 /// The report states none of the terms (see [`OrderReport`]'s producer obligations): the listing
 /// is read on another thread than the account stream, so its stamp does not order it against the
@@ -3897,9 +4116,10 @@ fn open_order_from_listing(
         .filter(|(cid, ctx)| {
             ctx.instrument == instrument && order_ref.as_ref().is_none_or(|r| r == cid)
         });
+    let mut amend_pending = false;
     let (cid, ctx, named_as_placed) = match tracked {
         Some((cid, held)) => {
-            let ctx = held
+            let listed = held
                 .with_terms_of(&data.order, session_zone)
                 .unwrap_or_else(|reason| {
                     debug!(
@@ -3908,9 +4128,14 @@ fn open_order_from_listing(
                         %reason,
                         "Listed IBKR order's terms cannot be read back, reporting the terms held"
                     );
-                    held
+                    held.clone()
                 });
-            (cid, ctx, true)
+            if order::states_unvalidated_terms(state) {
+                amend_pending = !listed.same_terms(&held);
+                (cid, held, true)
+            } else {
+                (cid, listed, true)
+            }
         }
         None => {
             let shape = match order::order_shape_from_ib(&data.order, session_zone) {
@@ -3927,6 +4152,7 @@ fn open_order_from_listing(
                         order: None,
                         named_as_placed: false,
                         paired_with_status: status.is_some(),
+                        amend_pending: false,
                     });
                 }
             };
@@ -3969,6 +4195,7 @@ fn open_order_from_listing(
         }),
         named_as_placed,
         paired_with_status: status.is_some(),
+        amend_pending,
     })
 }
 
@@ -4051,6 +4278,26 @@ fn listed_cids(
             _ => None,
         })
         .collect()
+}
+
+/// Record the amend IB made to the order `key`, IB order `ib_order_id`, which IB now states as
+/// `stated` and which is `open`: the known-live set holds its new quantity, which a fill is
+/// measured against, and the order id map its new terms, which a later amend is built from.
+/// Returns the amend's answer.
+fn record_made_amend(
+    known_live: &SharedKnownLiveOrders,
+    order_ids: &OrderIdMap,
+    key: &crate::order::UnindexedOrderKey,
+    ib_order_id: i32,
+    stated: OrderContext,
+    open: Open,
+) -> Amended {
+    known_live
+        .lock()
+        .live(key, stated.quantity, stated.kind, &open);
+    let made = Amended::new(open, stated.price, stated.quantity, stated.kind, None);
+    order_ids.restate(ib_order_id, &key.cid, stated);
+    made
 }
 
 /// Hold each order of `listed` named by the client order id it was placed with as live, for the
@@ -4347,6 +4594,24 @@ impl OrderStatusClient for IbkrClient {
         })
         .await
         .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
+    }
+
+    /// As the provided method reads it, but an order IB lists with an amend it has not validated
+    /// yet (`PendingSubmit` or `ApiPending` with terms other than those this client holds) is
+    /// [`VenueOrderStatus::Unknown`]: IB may still refuse the amend, so neither its terms nor the
+    /// held ones are known to be the order's. The caller asks again.
+    async fn fetch_order_status(
+        &self,
+        key: &crate::order::UnindexedOrderKey,
+    ) -> Result<VenueOrderStatus, UnindexedClientError> {
+        let ended = self.fetch_ended_orders(std::slice::from_ref(key)).await?;
+        if let Some(status) = crate::client::ended_status(key, ended) {
+            return Ok(status);
+        }
+        let listed = self
+            .list_open_orders(std::slice::from_ref(&key.instrument))
+            .await?;
+        Ok(status_from_listing(key, listed))
     }
 }
 
@@ -6167,6 +6432,98 @@ mod order_reader_tests {
             }
         }
 
+        /// A tracked order IB lists with terms it has not validated yet (`PendingSubmit`,
+        /// `ApiPending`) keeps the terms held, and when those differ, an amend is pending and its
+        /// status is unknown. Validated terms, or unvalidated ones equal to the held, list live.
+        #[test]
+        fn unvalidated_listed_terms_are_not_adopted() {
+            let cid = ClientOrderId::new("amended");
+            // A strategy the listing does not carry: the order is reported under the asked key.
+            let key = OrderKey {
+                exchange: ExchangeId::Ibkr,
+                instrument: InstrumentNameExchange::new("AAPL"),
+                strategy: StrategyId::new("asked"),
+                cid: cid.clone(),
+            };
+            let held = OrderContext {
+                instrument: InstrumentNameExchange::new("AAPL"),
+                side: Side::Sell,
+                price: None,
+                quantity: dec!(3),
+                kind: OrderKind::Stop {
+                    trigger_price: dec!(140.5),
+                },
+                time_in_force: TimeInForce::GoodUntilEndOfDay,
+            };
+            let list = |trigger: f64, state: OrderStatusKind| {
+                let order_ids = OrderIdMap::new();
+                order_ids.register(cid.clone(), 7, held.clone()).unwrap();
+                let order = ibapi::orders::Order {
+                    aux_price: Some(trigger),
+                    ..referenced("amended")
+                };
+                let listed = open_orders_from_listing(
+                    [
+                        listed(API_CLIENT, 7, order),
+                        status(API_CLIENT, 7, state, 0.0),
+                    ],
+                    API_CLIENT,
+                    &contracts(),
+                    &order_ids,
+                    None,
+                    Timestamp::now(),
+                );
+                let [listed] = <[_; 1]>::try_from(listed).unwrap();
+                let trigger = match listed.order.as_ref().unwrap().kind {
+                    OrderKind::Stop { trigger_price } => trigger_price,
+                    other => panic!("expected a stop, got {other:?}"),
+                };
+                // Another order of the instrument is listed first; it is not the one asked about.
+                let other = ListedOpenOrder {
+                    order: listed.order.clone().map(|order| Order {
+                        key: OrderKey {
+                            cid: ClientOrderId::new("other"),
+                            ..order.key
+                        },
+                        ..order
+                    }),
+                    amend_pending: false,
+                    ..listed.clone()
+                };
+                let venue = status_from_listing(&key, [other, listed.clone()]);
+                (trigger, listed.amend_pending, venue)
+            };
+
+            for state in [OrderStatusKind::PendingSubmit, OrderStatusKind::ApiPending] {
+                let (trigger, pending, venue) = list(141.0, state.clone());
+                assert_eq!(trigger, dec!(140.5), "{state:?}: the held terms");
+                assert!(pending, "{state:?}");
+                assert_eq!(venue, VenueOrderStatus::Unknown, "{state:?}");
+
+                let (trigger, pending, venue) = list(140.5, state.clone());
+                assert_eq!(trigger, dec!(140.5), "{state:?}");
+                assert!(!pending, "{state:?}: no amend pending");
+                assert!(matches!(venue, VenueOrderStatus::Live(_)), "{state:?}");
+            }
+            let (trigger, pending, venue) = list(141.0, OrderStatusKind::Submitted);
+            assert_eq!(trigger, dec!(141), "validated terms are adopted");
+            assert!(!pending);
+            match venue {
+                VenueOrderStatus::Live(order) => assert_eq!(order.key, key),
+                other => panic!("expected live, got {other:?}"),
+            }
+            assert_eq!(
+                status_from_listing(
+                    &OrderKey {
+                        cid: ClientOrderId::new("other"),
+                        ..key.clone()
+                    },
+                    []
+                ),
+                VenueOrderStatus::Unknown
+            );
+        }
+
         /// An order this client does not track, listed with a good-till-date that names no zone,
         /// has it read in the session's zone, as IB reads it.
         #[test]
@@ -6679,9 +7036,10 @@ mod order_reader_tests {
             }));
         }
 
-        /// An `OpenOrder` restates nothing, and the status after it states nothing, when it is
-        /// another API client's, names another order by its reference, is in another contract,
-        /// is of an order this client does not track, or does not read back.
+        /// An `OpenOrder` restates nothing, and the status after it states nothing, when its
+        /// terms are not yet validated by IB (`PendingSubmit`, `ApiPending`), it is another API
+        /// client's, names another order by its reference, is in another contract, is of an order
+        /// this client does not track, or does not read back.
         #[test]
         fn an_open_order_that_is_not_the_tracked_orders_restates_nothing() {
             let other_client = IbOrder {
@@ -6710,8 +7068,27 @@ mod order_reader_tests {
                 ..modified(101.5, 12.0)
             };
             let no_quantity = modified(101.5, 0.0);
+            let unvalidated = |status: OrderStatusKind| {
+                Ok(OrderUpdate::OpenOrder(OrderData {
+                    order_id: IB_ID,
+                    contract: Contract {
+                        contract_id: CON_ID,
+                        ..Contract::default()
+                    },
+                    order: modified(101.5, 12.0),
+                    order_state: ibapi::orders::OrderState {
+                        status,
+                        ..ibapi::orders::OrderState::default()
+                    },
+                }))
+            };
 
             for (case, open) in [
+                (
+                    "pending submit",
+                    unvalidated(OrderStatusKind::PendingSubmit),
+                ),
+                ("API pending", unvalidated(OrderStatusKind::ApiPending)),
                 ("another client's", open_order(other_client)),
                 ("another reference", open_order(other_ref)),
                 ("another contract", other_contract),
@@ -6801,5 +7178,70 @@ mod order_reader_tests {
                 assert_eq!(reports[0].order.quantity, dec!(12), "{kind:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod made_amend_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    /// A made amend updates the quantity the known-live set measures fills against, and the terms
+    /// the order id map holds; an amend down to the filled quantity ends the order.
+    #[test]
+    fn a_made_amend_is_recorded_in_both_sets() {
+        let cid = ClientOrderId::new("amended");
+        let key = OrderKey {
+            exchange: ExchangeId::Ibkr,
+            instrument: InstrumentNameExchange::new("AAPL"),
+            strategy: StrategyId::new("strategy"),
+            cid: cid.clone(),
+        };
+        let held = OrderContext {
+            instrument: InstrumentNameExchange::new("AAPL"),
+            side: Side::Buy,
+            price: Some(dec!(100)),
+            quantity: dec!(10),
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+        };
+        let open = || {
+            Open::new(
+                VenueOrderId::Assigned(OrderId::new("7")),
+                OrderClock::default().now(),
+                dec!(4),
+            )
+        };
+        let record = |quantity| {
+            let order_ids = OrderIdMap::new();
+            order_ids.register(cid.clone(), 7, held.clone()).unwrap();
+            let known_live = KnownLiveOrders::shared(ExchangeId::Ibkr);
+            known_live
+                .lock()
+                .live(&key, held.quantity, held.kind, &open());
+            let stated = OrderContext {
+                price: Some(dec!(101)),
+                quantity,
+                ..held.clone()
+            };
+            let made = record_made_amend(&known_live, &order_ids, &key, 7, stated.clone(), open());
+            assert_eq!(made.price, Some(dec!(101)));
+            assert_eq!(made.quantity, quantity);
+            assert_eq!(made.open.id, VenueOrderId::Assigned(OrderId::new("7")));
+            assert_eq!(made.previous_id, None);
+            let (_, restated) = order_ids.get_client_id_and_context(7).unwrap();
+            assert_eq!(
+                (restated.price, restated.quantity, restated.kind),
+                (stated.price, stated.quantity, stated.kind)
+            );
+            known_live.lock().contains(&cid)
+        };
+
+        assert!(record(dec!(12)), "an order with quantity left stays live");
+        assert!(
+            !record(dec!(4)),
+            "an order amended down to its fill has ended"
+        );
     }
 }

@@ -69,6 +69,8 @@
 //! | `test_place_and_cancel_gtd_order` | Good-Till-Date order |
 //! | `test_gtd_expiry_reads_back_after_a_restart` | A GTD expiry parsed from IB's open and completed orders by clients that never saw the order |
 //! | `test_a_modify_made_away_is_reported_after_a_restart` | A modify made while disconnected is listed, and stated on the stream, after a restart |
+//! | `test_amend_a_resting_limit_order` | Amend a limit's price, quantity and both in place; a refused amend leaves it; two back to back are never answered made when IB did not make them; an amend of a cancelled order is refused |
+//! | `test_amend_a_resting_stop_limit_order` | Amend a stop-limit's trigger and limit together |
 //! | `test_place_moo_order_premarket` | Market-on-Open (timing-sensitive) |
 //! | `test_place_loo_order_premarket` | Limit-on-Open (timing-sensitive) |
 //! | `test_orders_found_by_client_order_id_across_a_restart` | Snapshot orders, adoption after a restart, ended-order lookup |
@@ -109,7 +111,7 @@ use rustrade_execution::{
             contract::{ContractConfigError, ResolveContractError, stock_contract},
         },
     },
-    error::{ApiError, ClientError, ConnectivityError, UnindexedClientError},
+    error::{ApiError, ClientError, ConnectivityError, OrderError, UnindexedClientError},
     order::{
         OrderKey, OrderKind, TimeInForce, TrailingOffsetType,
         id::{ClientOrderId, StrategyId},
@@ -3041,4 +3043,319 @@ fn test_shortability_raw_ticks() {
             }
         }
     }
+}
+
+/// The amend of `key`'s working order `id`, now `current` with nothing filled, by `patch`.
+fn amend_request<'a>(
+    key: &OrderKey<ExchangeId, &'a InstrumentNameExchange>,
+    id: &rustrade_execution::order::id::VenueOrderId,
+    current: &rustrade_execution::order::amend::AmendTarget,
+    patch: rustrade_execution::order::amend::AmendPatch,
+) -> rustrade_execution::order::request::OrderRequestAmend<ExchangeId, &'a InstrumentNameExchange> {
+    rustrade_execution::order::OrderEvent {
+        key: key.clone(),
+        state: rustrade_execution::order::amend::RequestAmend::new(
+            id.clone(),
+            patch,
+            current.clone(),
+            dec!(0),
+        ),
+    }
+}
+
+/// Amends a resting limit order's price, then raises its quantity, then changes both, each made in
+/// place under the same IB order id; then an amend IB refuses (a price off the tick) leaves it as
+/// it was, and an amend of the cancelled order is refused. Outside regular trading hours too: the
+/// order rests far from the market.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_amend_a_resting_limit_order() {
+    use rustrade_execution::order::amend::{AmendPatch, AmendSupport, AmendTarget};
+    const OFFSET: i32 = 36;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    assert_eq!(client.amend_support(), AmendSupport::ALL);
+    let cid = ClientOrderId::new(format!("amend-limit-{}", Timestamp::now().as_millisecond()));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-amend-limit"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+    println!("Placing limit order: BUY 1 AAPL @ $1.00 GTC");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1.00)),
+                dec!(1),
+                OrderKind::Limit,
+                time_in_force,
+            ),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let mut current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(1.00)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: None,
+    };
+
+    for (what, patch) in [
+        (
+            "price to $1.01",
+            AmendPatch::default().with_price(dec!(1.01)),
+        ),
+        (
+            "quantity up to 3",
+            AmendPatch::default().with_quantity(dec!(3)),
+        ),
+        (
+            "price to $1.02 and quantity down to 2",
+            AmendPatch::default()
+                .with_price(dec!(1.02))
+                .with_quantity(dec!(2)),
+        ),
+    ] {
+        // Spaced, so IB has finished the previous amend: one that reaches IB while it still
+        // processes an earlier one waits for IB to validate it (see the back-to-back case below).
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        println!("Amending {what}");
+        let started = Instant::now();
+        let answer = client
+            .amend_order(amend_request(&key, &id, &current, patch))
+            .await;
+        println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
+        let made = answer.state.expect("the amend is made");
+        let expected = patch.apply(&current, dec!(0)).unwrap();
+        assert_eq!(made.price, expected.price, "{what}");
+        assert_eq!(made.quantity, expected.quantity, "{what}");
+        assert_eq!(made.kind, OrderKind::Limit, "{what}");
+        assert_eq!(made.open.id, id, "{what}: the order keeps its IB order id");
+        assert_eq!(made.previous_id, None, "{what}");
+        current = expected;
+    }
+
+    let listed_terms = |orders: &[rustrade_execution::order::Order<
+        ExchangeId,
+        InstrumentNameExchange,
+        rustrade_execution::order::state::Open,
+    >]| {
+        orders
+            .iter()
+            .find(|order| order.key.cid == cid)
+            .map(|order| (order.price, order.quantity))
+    };
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    assert_eq!(
+        listed_terms(&open_orders),
+        Some((Some(dec!(1.02)), dec!(2))),
+        "IB lists the amended terms"
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("Amending the price to $1.005, off AAPL's $0.01 tick");
+    let refused = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(1.005)),
+        ))
+        .await;
+    println!("  answer: {:?}", refused.state);
+    // IB refuses it (201), or, if it holds it unvalidated past the answer's bound, its outcome is
+    // unknown; never made.
+    assert!(
+        refused.state.is_err(),
+        "IB never makes the amend: {refused:?}"
+    );
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    assert_eq!(
+        listed_terms(&open_orders),
+        Some((Some(dec!(1.02)), dec!(2))),
+        "a refused amend leaves the order as it was"
+    );
+
+    // Back to back: the second reaches IB while it still processes the first, and IB can send it
+    // back with its terms unvalidated (`PendingSubmit`). Whatever each answer is, what IB lists
+    // once it has settled is the last amend answered as made, or the terms before both, or an
+    // amend answered unknown after it, which IB may have made later.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("Amending twice at once: price to $1.03, then $1.04");
+    let mut settled = current.clone();
+    let mut possible = vec![settled.price];
+    for price in [dec!(1.03), dec!(1.04)] {
+        let started = Instant::now();
+        let answer = client
+            .amend_order(amend_request(
+                &key,
+                &id,
+                &settled,
+                AmendPatch::default().with_price(price),
+            ))
+            .await;
+        println!(
+            "  ${price} answered in {:?}: {:?}",
+            started.elapsed(),
+            answer.state
+        );
+        match answer.state {
+            Ok(made) => {
+                assert_eq!(made.price, Some(price), "a made amend carries its price");
+                settled.price = Some(price);
+                possible = vec![settled.price];
+            }
+            Err(error) if error.is_outcome_unknown() => possible.push(Some(price)),
+            Err(_) => {}
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    let listed = listed_terms(&open_orders);
+    assert!(
+        listed.is_some_and(|(price, quantity)| quantity == dec!(2) && possible.contains(&price)),
+        "IB lists the last amend answered as made, or one answered unknown after it: \
+         {listed:?}, expected one of {possible:?}"
+    );
+
+    let cancel = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: rustrade_execution::order::request::RequestCancel {
+                id: Some(id.clone()),
+            },
+        })
+        .await;
+    assert!(cancel.state.is_ok(), "cancel failed: {cancel:?}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Without an account stream, the client still tracks the order, so the amend reaches IB.
+    println!("Amending the cancelled order");
+    let after_cancel = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(1.03)),
+        ))
+        .await;
+    println!("  answer: {:?}", after_cancel.state);
+    // IB answers 104, "Can't modify a filled order", for a cancelled order too; its cancelled
+    // status can arrive first.
+    assert!(
+        matches!(
+            &after_cancel.state,
+            Err(OrderError::Rejected(ApiError::OrderNotLive(reason))) if reason.starts_with("[104]")
+        ) || matches!(
+            &after_cancel.state,
+            Err(OrderError::Rejected(ApiError::OrderAlreadyCancelled))
+        ),
+        "IB refuses an amend of a cancelled order: {after_cancel:?}"
+    );
+}
+
+/// Amends a resting stop-limit order's trigger and limit together.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_amend_a_resting_stop_limit_order() {
+    use rustrade_execution::order::amend::{AmendPatch, AmendTarget};
+    const OFFSET: i32 = 37;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let cid = ClientOrderId::new(format!(
+        "amend-stop-limit-{}",
+        Timestamp::now().as_millisecond()
+    ));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-amend-stop-limit"),
+        cid,
+    };
+    let kind = OrderKind::StopLimit {
+        trigger_price: dec!(0.01),
+    };
+    println!("Placing stop-limit order: SELL 1 AAPL, stop $0.01, limit $0.01, DAY");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(
+                Side::Sell,
+                Some(dec!(0.01)),
+                dec!(1),
+                kind,
+                TimeInForce::GoodUntilEndOfDay,
+            ),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let current = AmendTarget {
+        side: Side::Sell,
+        price: Some(dec!(0.01)),
+        quantity: dec!(1),
+        kind,
+        time_in_force: TimeInForce::GoodUntilEndOfDay,
+        reduce_only: None,
+    };
+
+    println!("Amending the stop to $0.02 and the limit to $0.02");
+    let answer = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default()
+                .with_trigger_price(dec!(0.02))
+                .with_price(dec!(0.02)),
+        ))
+        .await;
+    println!("  answer: {:?}", answer.state);
+    let made = answer.state.expect("the amend is made");
+    assert_eq!(
+        made.kind,
+        OrderKind::StopLimit {
+            trigger_price: dec!(0.02)
+        }
+    );
+    assert_eq!(made.price, Some(dec!(0.02)));
+    assert_eq!(made.open.id, id);
+
+    let cancel = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: rustrade_execution::order::request::RequestCancel { id: Some(id) },
+        })
+        .await;
+    assert!(cancel.state.is_ok(), "cancel failed: {cancel:?}");
 }

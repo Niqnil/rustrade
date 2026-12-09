@@ -1166,11 +1166,8 @@ pub trait OrderStatusClient: ExecutionClient {
     {
         async move {
             let ended = self.fetch_ended_orders(std::slice::from_ref(key)).await?;
-            if let Some(order) = ended.into_iter().find(|order| order.key.cid == key.cid) {
-                return Ok(VenueOrderStatus::Ended(Box::new(Order {
-                    key: key.clone(),
-                    ..order
-                })));
+            if let Some(status) = ended_status(key, ended) {
+                return Ok(status);
             }
 
             let open = self
@@ -1187,6 +1184,26 @@ pub trait OrderStatusClient: ExecutionClient {
                 }))
         }
     }
+}
+
+/// The order under `key`'s client order id among `ended`, what
+/// [`OrderStatusClient::fetch_ended_orders`] returned for it, as ended and carrying `key`; `None`
+/// when it is not among them. The first read of the provided
+/// [`fetch_order_status`](OrderStatusClient::fetch_order_status), for a client that overrides
+/// the rest.
+pub(crate) fn ended_status(
+    key: &UnindexedOrderKey,
+    ended: Vec<UnindexedInactiveOrder>,
+) -> Option<VenueOrderStatus> {
+    ended
+        .into_iter()
+        .find(|order| order.key.cid == key.cid)
+        .map(|order| {
+            VenueOrderStatus::Ended(Box::new(Order {
+                key: key.clone(),
+                ..order
+            }))
+        })
 }
 
 /// What a venue knows of one order, as

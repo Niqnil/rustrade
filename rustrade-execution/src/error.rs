@@ -367,7 +367,8 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// cancelled. The `String` carries the venue's message.
     ///
     /// A venue may answer another request on an existing order the same way (Binance does, for an
-    /// amend or the cancel leg of a cancel-replace). There it means the request was not applied
+    /// amend or the cancel leg of a cancel-replace, and IBKR's 104 refuses an amend of an order
+    /// that has filled or been cancelled). There it means the request was not applied
     /// because the order is not live, and how it ended is equally unknown.
     ///
     /// Not transient — do not retry the cancel.
