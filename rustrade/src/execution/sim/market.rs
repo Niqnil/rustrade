@@ -749,4 +749,26 @@ mod tests {
 
         assert_eq!(<LastPrice as VenueMarketUpdate>::band(&None, &event), None);
     }
+
+    /// A kind that says nothing about trades or references gives a venue no print to average and
+    /// no reference, so a reference band it is under bounds nothing.
+    #[test]
+    fn a_kind_that_says_nothing_about_trades_reports_no_print_and_no_reference() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::trade_price(&None, &event),
+            None
+        );
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::reference(&None, &event),
+            None
+        );
+    }
 }
