@@ -21,7 +21,6 @@ use rustrade_execution::{
     error::OrderError,
     exchange::mock::{CorporateActionResponse, SimulatedVenue, VenueOutcome},
     indexer::AccountEventIndexer,
-    market::MarketObservation,
     order::{
         Order, OrderEvent, UnindexedOrderKey,
         deadline::OrderDeadline,
@@ -1281,19 +1280,7 @@ where
     };
 
     let state = market.entry(event.instrument).or_default();
-    // Asked before the fold, which is the only point at which the state can say whether the bar is
-    // new, or whether it takes the event at all.
-    let bar = MarketKind::bar(state, event);
-    let fresh = MarketKind::fresh(state, event);
-    let trading = MarketKind::trading(state, event);
-    let band = MarketKind::band(state, event);
-    MarketKind::apply(state, event);
-    let observation = MarketObservation::new(MarketKind::snapshot(state))
-        .with_depth(MarketKind::depth(state))
-        .with_bar(bar)
-        .with_fresh(fresh)
-        .with_trading(trading)
-        .with_band(band);
+    let observation = market::observe(state, event);
     let mut routed = Routed::Now;
 
     for (exchange, slot) in venues.iter_mut() {

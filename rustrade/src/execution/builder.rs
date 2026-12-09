@@ -1602,7 +1602,8 @@ mod tests {
                         best_bid: None,
                         best_ask: None,
                         last_price: Some(dec!(4)),
-                    }),
+                    })
+                    .with_trade_price(Some(dec!(4))),
                 },
                 MarketFeedEvent::Stale {
                     instruments: vec![InstrumentNameExchange::from("spx500_usd")],

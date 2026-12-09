@@ -444,7 +444,8 @@ pub enum StaleMarketPolicy {
 ///   report the new price to its members. A broker's client sees its order keep its limit, as
 ///   here.
 /// - **A venue's own reference-price band,** such as Binance's `PERCENT_PRICE_BY_SIDE` filter,
-///   which the venue computes rather than publishes: only a band the feed reports is enforced.
+///   which the venue computes rather than publishes. That is an order rule, not this policy:
+///   [`OrderRules::reference_band`](crate::rules::OrderRules::reference_band).
 ///
 /// `#[non_exhaustive]`: other venues' rules, such as sliding an order to the band, may be added.
 ///

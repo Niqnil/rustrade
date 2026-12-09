@@ -436,6 +436,15 @@ impl SimulatedVenue {
                     .ok_or(CorporateActionRefusal::Overflow)
             })
             .transpose()?;
+        let reference_inputs = self
+            .reference_inputs
+            .get(instrument)
+            .map(|inputs| {
+                inputs
+                    .rescaled(ratio)
+                    .ok_or(CorporateActionRefusal::Overflow)
+            })
+            .transpose()?;
 
         let options = match option_split {
             OptionSplit::Restate => options
@@ -480,6 +489,7 @@ impl SimulatedVenue {
             cash_in_lieu,
             market,
             borrow_prices,
+            reference_inputs,
             options,
             put_collateral,
         })
@@ -598,6 +608,7 @@ impl SimulatedVenue {
             cash_in_lieu,
             market,
             borrow_prices,
+            reference_inputs,
             options,
             put_collateral,
         } = plan;
@@ -644,6 +655,9 @@ impl SimulatedVenue {
         }
         if let Some(window) = borrow_prices {
             self.borrow_prices.insert(instrument.clone(), window);
+        }
+        if let Some(inputs) = reference_inputs {
+            self.reference_inputs.insert(instrument.clone(), inputs);
         }
 
         // A restated position is still open, so no holding-cost boundary moves.
@@ -815,6 +829,8 @@ struct SplitPlan {
     market: Option<VenueInstrumentMarket>,
     /// The equity's borrow price window, restated, if the venue keeps one.
     borrow_prices: Option<super::PriceWindow>,
+    /// What the equity's reference price is worked out from, restated, if the venue keeps it.
+    reference_inputs: Option<super::reference::ReferenceInputs>,
     /// The options on the equity, restated: every one the venue lists on a standard split, by
     /// name, and none on any other.
     options: Vec<OptionRestatement>,

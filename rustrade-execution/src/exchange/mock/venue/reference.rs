@@ -1,0 +1,174 @@
+//! One instrument's reference price, as a venue with a
+//! [`ReferenceBand`](crate::rules::ReferenceBand) works it out: from the trades it has seen, or
+//! from the reference the feed reports.
+
+use crate::{market::VenueReferencePrice, rules::ReferenceSource};
+use jiff::{SignedDuration, Timestamp};
+use rust_decimal::Decimal;
+use std::collections::VecDeque;
+
+/// What one instrument's reference price is worked out from: its recent trade prices and the
+/// reference the feed last reported.
+///
+/// Trades are recorded in non-decreasing time order, as the venue's clock, which never moves
+/// back, records them. Memory is the trades inside the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ReferenceInputs {
+    /// Each trade's time and price, oldest first, none older than the window when last recorded.
+    trades: VecDeque<(Timestamp, Decimal)>,
+    /// The reference the feed last reported, or `None` if it never has.
+    reported: Option<VenueReferencePrice>,
+}
+
+impl ReferenceInputs {
+    /// Records a trade at `price` at `time`, and forgets the trades no window of `window` up to
+    /// `time` or later reaches back to.
+    pub(super) fn record_trade(&mut self, time: Timestamp, price: Decimal, window: SignedDuration) {
+        debug_assert!(
+            self.trades.back().is_none_or(|(last, _)| *last <= time),
+            "a trade recorded at {time}, before one already recorded"
+        );
+        self.trades.push_back((time, price));
+        let since = time.checked_sub(window).unwrap_or(Timestamp::MIN);
+        while self.trades.front().is_some_and(|(at, _)| *at <= since) {
+            self.trades.pop_front();
+        }
+    }
+
+    /// Records the feed's report of the reference.
+    pub(super) fn report(&mut self, reference: VenueReferencePrice) {
+        self.reported = Some(reference);
+    }
+
+    /// The reference at `now` from `source`, or `None` when there is none: the feed's last report
+    /// if it has made one, else the plain mean of the trade prices in `(now - window, now]` for
+    /// a [`ReferenceSource::TradeMean`].
+    pub(super) fn reference(&self, source: ReferenceSource, now: Timestamp) -> Option<Decimal> {
+        if let Some(reported) = self.reported {
+            return reported.price();
+        }
+        let ReferenceSource::TradeMean { window } = source else {
+            return None;
+        };
+        let since = SignedDuration::try_from(window)
+            .ok()
+            .and_then(|window| now.checked_sub(window).ok())
+            .unwrap_or(Timestamp::MIN);
+        let (sum, count) = self
+            .trades
+            .iter()
+            .filter(|(at, _)| *at > since && *at <= now)
+            .try_fold((Decimal::ZERO, 0_u32), |(sum, count), (_, price)| {
+                Some((sum.checked_add(*price)?, count.checked_add(1)?))
+            })?;
+        (count > 0)
+            .then(|| sum.checked_div(Decimal::from(count)))
+            .flatten()
+    }
+
+    /// These inputs with every price divided by `ratio`, as a split of `ratio` restates them, or
+    /// `None` if a price does not fit a [`Decimal`].
+    pub(super) fn rescaled(&self, ratio: Decimal) -> Option<Self> {
+        let trades = self
+            .trades
+            .iter()
+            .map(|(at, price)| price.checked_div(ratio).map(|price| (*at, price)))
+            .collect::<Option<_>>()?;
+        let reported = match self.reported {
+            Some(VenueReferencePrice::Price(price)) => {
+                Some(VenueReferencePrice::Price(price.checked_div(ratio)?))
+            }
+            other => other,
+        };
+        Some(Self { trades, reported })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::time::Duration;
+
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + seconds).unwrap()
+    }
+
+    const WINDOW: Duration = Duration::from_secs(300);
+
+    fn mean() -> ReferenceSource {
+        ReferenceSource::TradeMean { window: WINDOW }
+    }
+
+    fn recorded(trades: &[(i64, Decimal)]) -> ReferenceInputs {
+        let mut inputs = ReferenceInputs::default();
+        for (seconds, price) in trades {
+            inputs.record_trade(at(*seconds), *price, SignedDuration::from_secs(300));
+        }
+        inputs
+    }
+
+    #[test]
+    fn the_mean_counts_each_trade_once_whatever_its_size() {
+        let inputs = recorded(&[(0, dec!(100)), (10, dec!(101)), (20, dec!(105))]);
+        assert_eq!(inputs.reference(mean(), at(20)), Some(dec!(102)));
+    }
+
+    #[test]
+    fn a_trade_leaves_the_mean_once_the_window_has_passed_it() {
+        let inputs = recorded(&[(0, dec!(100)), (100, dec!(110))]);
+        // The window `(now - 300 s, now]` still holds the trade at 0 at 299 s, not at 300 s.
+        assert_eq!(inputs.reference(mean(), at(299)), Some(dec!(105)));
+        assert_eq!(inputs.reference(mean(), at(300)), Some(dec!(110)));
+        assert_eq!(inputs.reference(mean(), at(400)), None);
+    }
+
+    #[test]
+    fn a_trade_after_now_is_not_counted() {
+        let inputs = recorded(&[(0, dec!(100)), (10, dec!(200))]);
+        assert_eq!(inputs.reference(mean(), at(5)), Some(dec!(100)));
+    }
+
+    #[test]
+    fn no_trade_in_the_window_is_no_reference() {
+        assert_eq!(ReferenceInputs::default().reference(mean(), at(0)), None);
+    }
+
+    #[test]
+    fn recording_forgets_trades_older_than_the_window() {
+        let inputs = recorded(&[(0, dec!(100)), (300, dec!(110))]);
+        assert_eq!(inputs.trades.len(), 1);
+    }
+
+    #[test]
+    fn a_reported_reference_wins_over_the_mean_until_the_next_report() {
+        let mut inputs = recorded(&[(0, dec!(100))]);
+        inputs.report(VenueReferencePrice::Price(dec!(90)));
+        assert_eq!(inputs.reference(mean(), at(1)), Some(dec!(90)));
+        inputs.report(VenueReferencePrice::Unavailable);
+        assert_eq!(inputs.reference(mean(), at(1)), None);
+    }
+
+    #[test]
+    fn a_reported_only_source_ignores_the_trades() {
+        let inputs = recorded(&[(0, dec!(100))]);
+        assert_eq!(inputs.reference(ReferenceSource::Reported, at(1)), None);
+    }
+
+    #[test]
+    fn a_split_divides_every_price() {
+        let mut inputs = recorded(&[(0, dec!(100)), (1, dec!(102))]);
+        inputs.report(VenueReferencePrice::Price(dec!(98)));
+        let rescaled = inputs.rescaled(dec!(2)).unwrap();
+        assert_eq!(rescaled.reference(mean(), at(1)), Some(dec!(49)));
+        assert_eq!(
+            rescaled
+                .trades
+                .iter()
+                .map(|(_, price)| *price)
+                .collect::<Vec<_>>(),
+            [dec!(50), dec!(51)]
+        );
+    }
+}

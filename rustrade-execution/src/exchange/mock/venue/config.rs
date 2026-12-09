@@ -131,6 +131,16 @@ pub enum InvalidOrderRules {
         /// Its maximum, below `min`.
         max: Decimal,
     },
+
+    /// The entry's [`reference_band`](OrderRules::reference_band) cannot be enforced: see
+    /// [`ReferenceBand::problem`](crate::rules::ReferenceBand::problem).
+    #[error("the reference band of {instrument} cannot be enforced: {reason}")]
+    ReferenceBand {
+        /// The instrument the rules are for.
+        instrument: InstrumentNameExchange,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
 }
 
 /// Refuses the first entry of `order_rules`, by instrument name, that the venue trading
@@ -154,6 +164,12 @@ pub(super) fn check_order_rules(
                     max,
                 });
             }
+        }
+        if let Some(reason) = rules.reference_band.problem() {
+            return Err(InvalidOrderRules::ReferenceBand {
+                instrument: instrument.clone(),
+                reason,
+            });
         }
     }
     Ok(())
