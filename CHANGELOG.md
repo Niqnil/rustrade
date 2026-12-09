@@ -278,6 +278,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name could take it to mean that a fill happened. Only the names change. An output a caller
   serialised under the old variant name still loads; the engine's audit never stored it.
 
+- **`PricingError::OutsideModelRange` carries its reason as `ModelRangeReason`, not text**
+  (`rustrade-pricing`; **breaking**). The new `ModelRangeReason` enum (`NonFiniteResult`,
+  `UnrepresentableGrid`; `Copy`, non-exhaustive) replaces the `&'static str` field, so a caller
+  can match on why the inputs could not be represented, and store a solve's outcome and read it
+  back by variant. Its `Display` gives the same text as before, so error messages are unchanged.
+  To migrate, match on `ModelRangeReason` instead of comparing the string, or call
+  `reason.to_string()`.
+
 - **Two hedging position seeds on one instrument may no longer name the same entering order**
   (`rustrade`; **breaking**). `EngineStateBuilder::try_build` refuses them with the new
   `PositionSeedError::DuplicateOrder`, inside `EngineStateBuildError::Position` (see the entry

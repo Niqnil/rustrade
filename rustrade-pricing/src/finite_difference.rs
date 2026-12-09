@@ -41,7 +41,7 @@
 //!   the input's effect and not a change of grid.
 
 use crate::black_scholes::discounted_forward;
-use crate::inputs::{OptionInputs, PricingError, payoff, validate_volatility};
+use crate::inputs::{ModelRangeReason, OptionInputs, PricingError, payoff, validate_volatility};
 use crate::model::{Greeks, OptionModel, RATE_BUMP, Valuation, volatility_bump};
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 
@@ -220,7 +220,7 @@ impl FiniteDifferenceModel {
             Ok(valuation)
         } else {
             Err(PricingError::OutsideModelRange {
-                reason: "the solve produced a non-finite value",
+                reason: ModelRangeReason::NonFiniteResult,
             })
         }
     }
@@ -407,7 +407,7 @@ impl Grid {
             && libm::sinh(0.5 * dy) > 0.0;
         if !representable {
             return Err(PricingError::OutsideModelRange {
-                reason: "the grid's stock prices cannot be represented",
+                reason: ModelRangeReason::UnrepresentableGrid,
             });
         }
         Ok(Self {
@@ -1448,7 +1448,12 @@ mod tests {
                 model().rho(inputs, volatility),
             ] {
                 assert!(
-                    matches!(result, Err(PricingError::OutsideModelRange { .. })),
+                    matches!(
+                        result,
+                        Err(PricingError::OutsideModelRange {
+                            reason: ModelRangeReason::UnrepresentableGrid
+                        })
+                    ),
                     "{label}: {result:?}"
                 );
             }

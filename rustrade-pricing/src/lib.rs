@@ -100,6 +100,6 @@ pub use finite_difference::{FiniteDifferenceConfigError, FiniteDifferenceModel};
 pub use implied_volatility::{
     ImpliedVolatilityConfig, ImpliedVolatilityError, implied_volatility, implied_volatility_seeded,
 };
-pub use inputs::{CashDividend, OptionInputs, PricingError, year_fraction};
+pub use inputs::{CashDividend, ModelRangeReason, OptionInputs, PricingError, year_fraction};
 pub use model::{Greeks, OptionModel, Valuation};
 pub use quote::{QuoteError, mid_price};
