@@ -43,8 +43,9 @@
 //!
 //! The canaries run back to back on one key and share its per-minute call allowance, and a run that
 //! starts late finds the latest session not yet published and looks a day further back. A call
-//! answered with the allowance spent therefore waits for as long as the provider asks and tries
-//! again, a few times, before the test fails.
+//! answered with the per-minute allowance spent therefore waits for the provider's `Retry-After`
+//! (at most 90 s) and tries again, a few times, before the test fails. Any other limit fails at
+//! once.
 //!
 //! # Running
 //!
@@ -209,8 +210,9 @@ fn busiest_ticker(prints: &[LseOptionPrint]) -> String {
 
 /// One raw page of the tape in `[start, end)`, oldest first, as JSON rows.
 ///
-/// Waits out a spent per-minute call allowance (`429` naming [`CALLS_EXHAUSTED`]) as
-/// [`waiting_out_the_allowance`] does, for the `Retry-After` seconds the provider sends.
+/// Waits out a spent per-minute call allowance (a `429` naming [`CALLS_EXHAUSTED`], or with an
+/// empty body) as [`waiting_out_the_allowance`] does, for the `Retry-After` seconds the provider
+/// sends, at most [`MAX_ALLOWANCE_WAIT`].
 async fn raw_page(start: Timestamp, end: Timestamp, limit: usize) -> Vec<Value> {
     let key = std::env::var(KEY_ENV).expect("key checked above");
     // Nine fraction digits whatever the instant: the provider accepts the bound to the nanosecond.
@@ -242,11 +244,12 @@ async fn raw_page(start: Timestamp, end: Timestamp, limit: usize) -> Vec<Value> 
                 .map(Duration::from_secs),
         );
         // The code sits in a JSON body, sometimes nested in another's message: a substring
-        // test finds it at any depth.
+        // test finds it at any depth. A body naming nothing is waited out, as the client path
+        // waits out a `429` without a code.
         let body = response.text().await.unwrap_or_default();
         assert!(
-            body.contains(CALLS_EXHAUSTED),
-            "raw flow page: refused with 429 for a limit other than the call allowance: {body}"
+            body.trim().is_empty() || body.contains(CALLS_EXHAUSTED),
+            "raw flow page: refused with 429, not for the per-minute call allowance: {body}"
         );
         waits += 1;
         println!("raw flow page: call allowance spent, waiting {wait:?}");
