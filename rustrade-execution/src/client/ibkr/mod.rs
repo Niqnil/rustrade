@@ -3543,11 +3543,11 @@ impl ExecutionClient for IbkrClient {
     ///   [`ApiError::OrderRejected`] carrying IB's code and text. IB leaves a refused order
     ///   as it was. A status saying `Inactive` does not refuse it: IB can send one for an order
     ///   still working after refusing a modify.
-    /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds (a notice IB sends
-    ///   for the order without ending the answer, such as a 399 warning, is read past and counts
-    ///   toward them), the connection
+    /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds, the connection
     ///   lost, or the answer ended by a notice IB sends for an order it holds (399 before the
-    ///   session opens, 404 while it locates shares). The manager then looks the order up.
+    ///   session opens, 404 while it locates shares). The manager then looks the order up. A
+    ///   notice IB sends for the order without ending the answer, such as a 399 warning, is read
+    ///   past, and the time it took counts toward the 10 seconds.
     ///
     /// Refused without sending:
     /// - an amend [`amend_support`](Self::amend_support) does not permit, or one
@@ -3577,9 +3577,9 @@ impl ExecutionClient for IbkrClient {
     ///   and the manager looks the order up. So does a second amend of the order sent while the
     ///   first awaits its answer: the first's outcome is unknown after the 10 seconds.
     /// - Dropping the returned future once the modify is written does not stop the wait for its
-    ///   answer, which runs to its end and is discarded: the terms this client holds for the order
-    ///   are then not updated by the amend, but by the account stream's report of it, when one
-    ///   runs.
+    ///   answer, which runs to its end and is discarded: the terms this client holds for the order,
+    ///   and the quantity its fills are measured against, are then not updated by the amend, but
+    ///   by the account stream's report of it, when one runs.
     async fn amend_order(
         &self,
         request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
