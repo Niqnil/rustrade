@@ -5465,12 +5465,14 @@ mod tests {
             }
         }
 
-        /// A group of one cancel and one open whose cancel names a held open is never sent as one
-        /// venue request: the venue does not know the open, so its cancel would fail there.
+        /// A group whose cancels name a held open is never sent as one venue request, even when
+        /// what it has left to send is one cancel and one open: its open must wait here for the
+        /// held open's group, which the venue knows nothing of.
         #[tokio::test(start_paused = true)]
         async fn a_group_cancelling_a_held_open_never_goes_native() {
             let client = ScriptedClient {
-                script: vec![("s1", 1, Answer::Cancelled)],
+                // r1 is answered after s1, so the exit waits for its own group's cancel too.
+                script: vec![("s1", 1, Answer::Cancelled), ("r1", 2, Answer::Cancelled)],
                 ..ScriptedClient::native(Native::Both)
             };
             let events = run(
@@ -5479,7 +5481,7 @@ mod tests {
                     // Two opens, so the manager holds them rather than going native.
                     ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2", "other"])),
                     ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
-                        vec![cancel_in_flight("s2")],
+                        vec![cancel_in_flight("s2"), cancel("r1")],
                         vec![open("exit")],
                     )),
                 ],
@@ -5488,7 +5490,14 @@ mod tests {
 
             assert_eq!(
                 client.logged(),
-                ["cancel s1", "cancel s1 answered", "open other", "open exit"]
+                [
+                    "cancel s1",
+                    "cancel r1",
+                    "cancel s1 answered",
+                    "open other",
+                    "cancel r1 answered",
+                    "open exit"
+                ]
             );
             assert_eq!(
                 events,
@@ -5496,6 +5505,7 @@ mod tests {
                     "cancelled s2 ok",
                     "cancelled s1 ok",
                     "snapshot other active",
+                    "cancelled r1 ok",
                     "snapshot exit active"
                 ]
             );

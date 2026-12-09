@@ -557,6 +557,7 @@ mod tests {
         };
         assert_eq!(cids(&withdrawn), ["s2", "s3"]);
         assert_eq!(cids(&cancels), ["resting"]);
+        assert!(!inherited.is_empty());
         assert_eq!(inherited.0, [g1, g1]);
         assert!(
             groups.answer(g1, cid("s1"), false).is_empty(),
