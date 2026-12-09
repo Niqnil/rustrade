@@ -1458,6 +1458,22 @@ mod tests {
                 );
             }
         }
+
+        // A grid that is representable, but a rate so negative that the solve overflows.
+        let overflowing = OptionInputs {
+            rate: -1450.0,
+            ..base.clone()
+        };
+        let result = model().value(&overflowing, 0.2);
+        assert!(
+            matches!(
+                result,
+                Err(PricingError::OutsideModelRange {
+                    reason: ModelRangeReason::NonFiniteResult
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
