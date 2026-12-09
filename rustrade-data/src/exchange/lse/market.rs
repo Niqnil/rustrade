@@ -20,8 +20,9 @@ use smol_str::{SmolStr, StrExt, format_smolstr};
 /// takes as `market`. `#[non_exhaustive]` because the provider adds markets: three more (Eurex,
 /// London and Toronto exchange feeds) are listed as coming soon.
 ///
-/// [`Nasdaq`](Self::Nasdaq) and [`Cme`](Self::Cme) are exchange feeds sold as their own plans; a
-/// key without one is refused with `403 plan-required`.
+/// [`Nasdaq`](Self::Nasdaq) and [`Cme`](Self::Cme) are exchange feeds sold as their own plans, and
+/// [`Kalshi`](Self::Kalshi) needs a paid plan; a key without one is refused with
+/// `403 plan-required`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[non_exhaustive]
 pub enum LseMarketCode {
@@ -49,11 +50,18 @@ pub enum LseMarketCode {
     Nasdaq,
     /// CME Group contracts, spelt `ESZ6` (an exchange plan).
     Cme,
+    /// Kalshi prediction-market contracts, spelt `ACPI-22-B3.5` (a paid plan). Each contract is a
+    /// yes-or-no question that settles at one US dollar or nothing.
+    ///
+    /// Prices are passed through as the provider reports them. It documents no price unit for
+    /// this market, and none has been checked against its data, so confirm whether a price is in
+    /// dollars or in cents before valuing a position on it.
+    Kalshi,
 }
 
 impl LseMarketCode {
     /// Every market this integration knows, in the provider's listing order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Futures,
         Self::UsStocks,
         Self::UkStocks,
@@ -66,6 +74,7 @@ impl LseMarketCode {
         Self::EuStocks,
         Self::UsOptions,
         Self::Crypto,
+        Self::Kalshi,
     ];
 
     /// The provider's folder name, sent as `market` on every `/v3` route.
@@ -83,6 +92,7 @@ impl LseMarketCode {
             Self::Crypto => "crypto",
             Self::Nasdaq => "nasdaq",
             Self::Cme => "cme",
+            Self::Kalshi => "kalshi",
         }
     }
 }
@@ -159,7 +169,8 @@ pub fn rest_symbol_for(market: LseMarketCode, symbol: &str) -> Result<SmolStr, L
         | LseMarketCode::Indices
         | LseMarketCode::Commodities
         | LseMarketCode::Nasdaq
-        | LseMarketCode::Cme => Ok(SmolStr::new(symbol)),
+        | LseMarketCode::Cme
+        | LseMarketCode::Kalshi => Ok(SmolStr::new(symbol)),
     }
 }
 
@@ -738,6 +749,7 @@ mod tests {
             ),
             (LseMarketCode::UsStocks, "AAPL", "AAPL"),
             (LseMarketCode::Commodities, "XAU/USD", "XAU/USD"),
+            (LseMarketCode::Kalshi, "ACPI-22-B3.5", "ACPI-22-B3.5"),
         ] {
             assert_eq!(
                 rest_symbol_for(market, websocket).unwrap(),
@@ -869,7 +881,8 @@ mod tests {
 
     #[test]
     fn test_quote_asset_bare_tickers_default_to_usd() {
-        for symbol in ["AAPL", "MSFT", "SPY", "ES.F"] {
+        // A Kalshi contract's strike follows its last dot, so the suffix is a number, not a venue.
+        for symbol in ["AAPL", "MSFT", "SPY", "ES.F", "ACPI-22-B3.5"] {
             assert_eq!(quote_asset(symbol).unwrap(), AssetNameExchange::new("USD"));
         }
     }
