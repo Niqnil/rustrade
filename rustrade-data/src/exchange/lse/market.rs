@@ -20,9 +20,9 @@ use smol_str::{SmolStr, StrExt, format_smolstr};
 /// takes as `market`. `#[non_exhaustive]` because the provider adds markets: three more (Eurex,
 /// London and Toronto exchange feeds) are listed as coming soon.
 ///
-/// [`Nasdaq`](Self::Nasdaq) and [`Cme`](Self::Cme) are exchange feeds sold as their own plans, and
-/// [`Kalshi`](Self::Kalshi) needs a paid plan; a key without one is refused with
-/// `403 plan-required`.
+/// [`Nasdaq`](Self::Nasdaq) and [`Cme`](Self::Cme) are exchange feeds sold as their own plans; a
+/// key without one is refused with `403 plan-required`. [`Kalshi`](Self::Kalshi) is listed under
+/// a paid tier.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[non_exhaustive]
 pub enum LseMarketCode {
@@ -50,7 +50,7 @@ pub enum LseMarketCode {
     Nasdaq,
     /// CME Group contracts, spelt `ESZ6` (an exchange plan).
     Cme,
-    /// Kalshi prediction-market contracts, spelt `ACPI-22-B3.5` (a paid plan). Each contract is a
+    /// Kalshi prediction-market contracts, spelt `ACPI-22-B3.5` (a paid tier). Each contract is a
     /// yes-or-no question that settles at one US dollar or nothing.
     ///
     /// Prices are passed through as the provider reports them. It documents no price unit for

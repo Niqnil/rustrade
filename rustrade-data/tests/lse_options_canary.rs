@@ -94,17 +94,36 @@ const PROBE_TIME: Time = jiff::civil::time(15, 0, 0, 0);
 /// holiday; a feed with nothing in it has stopped.
 const LOOKBACK_DAYS: i64 = 7;
 
-/// How many times one call waits out the spent call allowance before its test fails.
-const ALLOWANCE_WAITS: u32 = 5;
+/// How many times one call waits out the spent call allowance before its test fails. The
+/// allowance is counted per minute, so a call still refused after this many waits has met
+/// something else.
+const ALLOWANCE_WAITS: u32 = 3;
 
 /// The wait when the provider names none: its call allowance is counted per minute.
 const DEFAULT_ALLOWANCE_WAIT: Duration = Duration::from_secs(60);
 
+/// The longest single wait, whatever the provider asks, so the job's time limit is not spent
+/// asleep.
+const MAX_ALLOWANCE_WAIT: Duration = Duration::from_secs(90);
+
+/// The provider's code for the per-minute call allowance. Its other `429` codes (rows per day,
+/// bytes per week, one download at a time) do not recover within a test, so they fail at once.
+const CALLS_EXHAUSTED: &str = "calls-exhausted";
+
+/// The wait before calling again: the provider's `Retry-After`, else a minute, at most
+/// [`MAX_ALLOWANCE_WAIT`].
+fn allowance_wait(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or(DEFAULT_ALLOWANCE_WAIT)
+        .min(MAX_ALLOWANCE_WAIT)
+}
+
 /// What `call` returns, called again after the provider's wait while it answers that the key's
-/// call allowance is spent, at most [`ALLOWANCE_WAITS`] times.
+/// per-minute call allowance is spent (or names no limit), at most [`ALLOWANCE_WAITS`] times.
 ///
 /// # Panics
-/// On any other error, and on the allowance still spent after the last wait, naming `what`.
+/// On any other error, any other limit, and the allowance still spent after the last wait,
+/// naming `what`.
 async fn waiting_out_the_allowance<T, Fut>(what: &str, mut call: impl FnMut() -> Fut) -> T
 where
     Fut: Future<Output = Result<T, LseError>>,
@@ -115,9 +134,11 @@ where
             Ok(value) => return value,
             Err(LseError::RateLimited {
                 retry_after, code, ..
-            }) if waits < ALLOWANCE_WAITS => {
+            }) if waits < ALLOWANCE_WAITS
+                && code.as_deref().is_none_or(|code| code == CALLS_EXHAUSTED) =>
+            {
                 waits += 1;
-                let wait = retry_after.unwrap_or(DEFAULT_ALLOWANCE_WAIT);
+                let wait = allowance_wait(retry_after);
                 println!("{what}: call allowance spent ({code:?}), waiting {wait:?}");
                 tokio::time::sleep(wait).await;
             }
@@ -188,8 +209,8 @@ fn busiest_ticker(prints: &[LseOptionPrint]) -> String {
 
 /// One raw page of the tape in `[start, end)`, oldest first, as JSON rows.
 ///
-/// Waits out a spent call allowance (`429`) as [`waiting_out_the_allowance`] does, for the
-/// `Retry-After` seconds the provider sends.
+/// Waits out a spent per-minute call allowance (`429` naming [`CALLS_EXHAUSTED`]) as
+/// [`waiting_out_the_allowance`] does, for the `Retry-After` seconds the provider sends.
 async fn raw_page(start: Timestamp, end: Timestamp, limit: usize) -> Vec<Value> {
     let key = std::env::var(KEY_ENV).expect("key checked above");
     // Nine fraction digits whatever the instant: the provider accepts the bound to the nanosecond.
@@ -213,12 +234,21 @@ async fn raw_page(start: Timestamp, end: Timestamp, limit: usize) -> Vec<Value> 
         if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || waits == ALLOWANCE_WAITS {
             break response;
         }
+        let wait = allowance_wait(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs),
+        );
+        // The code sits in a JSON body, sometimes nested in another's message: a substring
+        // test finds it at any depth.
+        let body = response.text().await.unwrap_or_default();
+        assert!(
+            body.contains(CALLS_EXHAUSTED),
+            "raw flow page: refused with 429 for a limit other than the call allowance: {body}"
+        );
         waits += 1;
-        let wait = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()?.parse().ok())
-            .map_or(DEFAULT_ALLOWANCE_WAIT, Duration::from_secs);
         println!("raw flow page: call allowance spent, waiting {wait:?}");
         tokio::time::sleep(wait).await;
     };

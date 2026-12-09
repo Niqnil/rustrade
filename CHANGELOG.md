@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **London Strategic Edge: the Kalshi prediction market** (`rustrade-data`, `lse`).
-  `LseMarketCode::Kalshi` names the market the provider now lists as `kalshi`, which needs a paid
-  plan. A contract's symbol (`ACPI-22-B3.5`) passes through `rest_symbol_for` unchanged, and
+  `LseMarketCode::Kalshi` names the market the provider now lists as `kalshi`, under a paid tier.
+  A contract's symbol (`ACPI-22-B3.5`) passes through `rest_symbol_for` unchanged, and
   `quote_asset` gives it US dollars.
   The provider documents no price unit for the market, so check whether a price is in dollars or
   cents before valuing a position on it. **The retrieved data is not redistributable**, and use by
