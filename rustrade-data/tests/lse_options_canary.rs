@@ -41,6 +41,12 @@
 //! Every test is `#[serial]`: the provider allows one download per key at a time, and clients
 //! built separately do not share a request gate.
 //!
+//! The canaries run back to back on one key and share its per-minute call allowance, and a run that
+//! starts late finds the latest session not yet published and looks a day further back. A call
+//! answered with the per-minute allowance spent therefore waits for the provider's `Retry-After`
+//! (at most 90 s) and tries again, a few times, before the test fails. Any other limit fails at
+//! once.
+//!
 //! # Running
 //!
 //! ```bash
@@ -61,11 +67,13 @@ use jiff::{
 };
 use rust_decimal::Decimal;
 use rustrade_data::exchange::lse::client::LseClient;
+use rustrade_data::exchange::lse::error::LseError;
 use rustrade_data::exchange::lse::options::LseOptionPrint;
 use rustrade_data::subscription::candle::CandleInterval;
 use serde_json::Value;
 use serial_test::serial;
 use std::collections::HashMap;
+use std::time::Duration;
 
 const KEY_ENV: &str = "LSE_API_KEY";
 
@@ -86,6 +94,59 @@ const PROBE_TIME: Time = jiff::civil::time(15, 0, 0, 0);
 /// How far back to look for a session. A week always spans at least five weekdays, which absorbs a
 /// holiday; a feed with nothing in it has stopped.
 const LOOKBACK_DAYS: i64 = 7;
+
+/// How many times one call waits out the spent call allowance before its test fails. The
+/// allowance is counted per minute, so a call still refused after this many waits has met
+/// something else.
+const ALLOWANCE_WAITS: u32 = 3;
+
+/// The wait when the provider names none: its call allowance is counted per minute.
+const DEFAULT_ALLOWANCE_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest single wait, whatever the provider asks, so the job's time limit is not spent
+/// asleep.
+const MAX_ALLOWANCE_WAIT: Duration = Duration::from_secs(90);
+
+/// The provider's code for the per-minute call allowance. Its other `429` codes (rows per day,
+/// bytes per week, one download at a time) do not recover within a test, so they fail at once.
+const CALLS_EXHAUSTED: &str = "calls-exhausted";
+
+/// The wait before calling again: the provider's `Retry-After`, else a minute, at most
+/// [`MAX_ALLOWANCE_WAIT`].
+fn allowance_wait(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or(DEFAULT_ALLOWANCE_WAIT)
+        .min(MAX_ALLOWANCE_WAIT)
+}
+
+/// What `call` returns, called again after the provider's wait while it answers that the key's
+/// per-minute call allowance is spent (or names no limit), at most [`ALLOWANCE_WAITS`] times.
+///
+/// # Panics
+/// On any other error, any other limit, and the allowance still spent after the last wait,
+/// naming `what`.
+async fn waiting_out_the_allowance<T, Fut>(what: &str, mut call: impl FnMut() -> Fut) -> T
+where
+    Fut: Future<Output = Result<T, LseError>>,
+{
+    let mut waits = 0;
+    loop {
+        match call().await {
+            Ok(value) => return value,
+            Err(LseError::RateLimited {
+                retry_after, code, ..
+            }) if waits < ALLOWANCE_WAITS
+                && code.as_deref().is_none_or(|code| code == CALLS_EXHAUSTED) =>
+            {
+                waits += 1;
+                let wait = allowance_wait(retry_after);
+                println!("{what}: call allowance spent ({code:?}), waiting {wait:?}");
+                tokio::time::sleep(wait).await;
+            }
+            Err(error) => panic!("{what}: {error}"),
+        }
+    }
+}
 
 fn client() -> Option<LseClient> {
     if std::env::var_os(KEY_ENV).is_none() {
@@ -112,14 +173,14 @@ async fn recent_session(client: &LseClient) -> (Timestamp, Vec<LseOptionPrint>) 
         let start = Offset::UTC
             .to_timestamp(day.to_datetime(PROBE_TIME))
             .unwrap();
-        let prints = client
-            .collect_option_flow(
+        let prints = waiting_out_the_allowance("option flow fetch", || {
+            client.collect_option_flow(
                 Some(UNDERLYING),
                 start,
                 start + SignedDuration::from_mins(1),
             )
-            .await
-            .expect("option flow fetch");
+        })
+        .await;
 
         if !prints.is_empty() {
             println!("probe window {start}: {} prints", prints.len());
@@ -148,24 +209,53 @@ fn busiest_ticker(prints: &[LseOptionPrint]) -> String {
 }
 
 /// One raw page of the tape in `[start, end)`, oldest first, as JSON rows.
+///
+/// Waits out a spent per-minute call allowance (a `429` naming [`CALLS_EXHAUSTED`], or with an
+/// empty body) as [`waiting_out_the_allowance`] does, for the `Retry-After` seconds the provider
+/// sends, at most [`MAX_ALLOWANCE_WAIT`].
 async fn raw_page(start: Timestamp, end: Timestamp, limit: usize) -> Vec<Value> {
     let key = std::env::var(KEY_ENV).expect("key checked above");
     // Nine fraction digits whatever the instant: the provider accepts the bound to the nanosecond.
     let format = "%Y-%m-%d %H:%M:%S%.9f";
-    let page: Value = reqwest::Client::new()
-        .get(FLOW_URL)
-        .header("x-api-key", key)
-        .header("user-agent", "rustrade-data-canary")
-        .query(&[
-            ("underlying", UNDERLYING.to_owned()),
-            ("from", start.strftime(format).to_string()),
-            ("to", end.strftime(format).to_string()),
-            ("order", "asc".to_owned()),
-            ("limit", limit.to_string()),
-        ])
-        .send()
-        .await
-        .expect("raw flow request")
+    let mut waits = 0;
+    let response = loop {
+        let response = reqwest::Client::new()
+            .get(FLOW_URL)
+            .header("x-api-key", &key)
+            .header("user-agent", "rustrade-data-canary")
+            .query(&[
+                ("underlying", UNDERLYING.to_owned()),
+                ("from", start.strftime(format).to_string()),
+                ("to", end.strftime(format).to_string()),
+                ("order", "asc".to_owned()),
+                ("limit", limit.to_string()),
+            ])
+            .send()
+            .await
+            .expect("raw flow request");
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || waits == ALLOWANCE_WAITS {
+            break response;
+        }
+        let wait = allowance_wait(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs),
+        );
+        // The code sits in a JSON body, sometimes nested in another's message: a substring
+        // test finds it at any depth. A body naming nothing is waited out, as the client path
+        // waits out a `429` without a code.
+        let body = response.text().await.unwrap_or_default();
+        assert!(
+            body.trim().is_empty() || body.contains(CALLS_EXHAUSTED),
+            "raw flow page: refused with 429, not for the per-minute call allowance: {body}"
+        );
+        waits += 1;
+        println!("raw flow page: call allowance spent, waiting {wait:?}");
+        tokio::time::sleep(wait).await;
+    };
+    let page: Value = response
         .error_for_status()
         .expect("raw flow status")
         .json()
@@ -301,10 +391,10 @@ async fn paging_by_time_returns_exactly_what_one_page_returns() {
         "paging by time did not reproduce the single page"
     );
 
-    let fetched = client
-        .collect_option_flow(Some(UNDERLYING), start, end)
-        .await
-        .expect("fetched read");
+    let fetched = waiting_out_the_allowance("fetched read", || {
+        client.collect_option_flow(Some(UNDERLYING), start, end)
+    })
+    .await;
     let mut fetched_keys: Vec<_> = fetched
         .iter()
         .map(|print| (print.time, print.pair_id, print.size))
@@ -339,11 +429,12 @@ async fn candles_and_greeks_exist_for_a_contract_that_printed() {
         start + SignedDuration::from_hours(1),
     );
 
-    let candles: Vec<_> = client
-        .fetch_option_candles(&ticker, CandleInterval::Min1, from, to)
-        .try_collect()
-        .await
-        .expect("option candle fetch");
+    let candles: Vec<_> = waiting_out_the_allowance("option candle fetch", || {
+        client
+            .fetch_option_candles(&ticker, CandleInterval::Min1, from, to)
+            .try_collect()
+    })
+    .await;
     println!("{ticker}: {} candles", candles.len());
     assert!(
         !candles.is_empty(),
@@ -357,11 +448,10 @@ async fn candles_and_greeks_exist_for_a_contract_that_printed() {
         assert!(candle.low <= candle.high, "inverted OHLC for {ticker}");
     }
 
-    let greeks: Vec<_> = client
-        .fetch_option_greeks(&ticker, from, to)
-        .try_collect()
-        .await
-        .expect("option greeks fetch");
+    let greeks: Vec<_> = waiting_out_the_allowance("option greeks fetch", || {
+        client.fetch_option_greeks(&ticker, from, to).try_collect()
+    })
+    .await;
     println!("{ticker}: {} minutes of greeks", greeks.len());
     assert!(
         !greeks.is_empty(),
@@ -379,10 +469,10 @@ async fn candles_and_greeks_exist_for_a_contract_that_printed() {
 async fn the_chain_decodes() {
     let Some(client) = client() else { return };
 
-    let chain = client
-        .fetch_option_chain(UNDERLYING, 100, 0)
-        .await
-        .expect("option chain");
+    let chain = waiting_out_the_allowance("option chain", || {
+        client.fetch_option_chain(UNDERLYING, 100, 0)
+    })
+    .await;
 
     assert!(
         chain.underlying.eq_ignore_ascii_case(UNDERLYING),
