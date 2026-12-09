@@ -372,6 +372,40 @@ mod tests {
         assert_eq!(up_only.bounds(dec!(100)), (None, Some(dec!(115.00))));
     }
 
+    /// Both ends bound, each inclusive.
+    #[test]
+    fn a_closed_side_allows_only_prices_between_its_ends() {
+        let both = Multipliers::new(Some(dec!(0.8)), Some(dec!(1.2)));
+        assert!(both.allows(dec!(100), dec!(80)));
+        assert!(both.allows(dec!(100), dec!(100)));
+        assert!(both.allows(dec!(100), dec!(120)));
+        assert!(!both.allows(dec!(100), dec!(79.99)));
+        assert!(!both.allows(dec!(100), dec!(120.01)));
+    }
+
+    /// A band takes its reference only as reported until told to compute one.
+    #[test]
+    fn a_new_band_s_reference_is_only_as_reported() {
+        assert_eq!(band().reference, ReferenceSource::Reported);
+    }
+
+    /// One bounded side, on either band, is enough for a band to bound something.
+    #[test]
+    fn a_band_with_one_side_set_is_on() {
+        let one = Multipliers::new(None, Some(dec!(1.5)));
+        assert!(Multipliers::OFF.is_off());
+        assert!(!one.is_off());
+        assert!(!Multipliers::new(Some(dec!(0.5)), None).is_off());
+        for sides in [
+            SideMultipliers::new(one, Multipliers::OFF),
+            SideMultipliers::new(Multipliers::OFF, one),
+        ] {
+            assert!(!sides.is_off(), "{sides:?}");
+            assert!(!ReferenceBand::new(sides, SideMultipliers::default()).is_off());
+            assert!(!ReferenceBand::new(SideMultipliers::default(), sides).is_off());
+        }
+    }
+
     #[test]
     fn a_band_that_cannot_be_enforced_says_why() {
         assert_eq!(band().problem(), None);

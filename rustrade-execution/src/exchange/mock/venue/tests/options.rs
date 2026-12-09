@@ -415,6 +415,41 @@ fn a_zero_option_quote_is_no_price() {
     );
 }
 
+/// A zero trade print says nothing traded, so it is left out of an option's reference mean.
+#[test]
+fn a_zero_option_trade_is_no_trade_for_the_reference() {
+    use crate::rules::{Multipliers, OrderRules, ReferenceBand, ReferenceSource, SideMultipliers};
+
+    let band = ReferenceBand::new(
+        SideMultipliers::new(
+            Multipliers::new(Some(d("0.5")), Some(d("1.2"))),
+            Multipliers::OFF,
+        ),
+        SideMultipliers::default(),
+    )
+    .with_reference(ReferenceSource::TradeMean {
+        window: std::time::Duration::from_secs(300),
+    });
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        *config = config.clone().with_order_rules(
+            option_name(),
+            OrderRules::default().with_reference_band(band),
+        );
+    });
+    let trade = |price: &str| {
+        MarketObservation::new(MarketSnapshot::default()).with_trade_price(Some(d(price)))
+    };
+    let _ = venue.apply_market(&option_name(), trade("0"), time(2));
+    let _ = venue.apply_market(&option_name(), trade("2"), time(3));
+
+    assert_eq!(
+        venue
+            .reference_band(&option_name(), time(3))
+            .map(|(_, reference)| reference),
+        Some(d("2"))
+    );
+}
+
 #[test]
 fn the_next_deadline_includes_a_listed_option_expiry() {
     let venue = priced_venue("1000", FeeModelConfig::default());

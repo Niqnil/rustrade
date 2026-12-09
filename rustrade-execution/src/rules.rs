@@ -1914,4 +1914,47 @@ mod tests {
         );
         assert_eq!(instrument.quantity_step(), Some(dec!(0.1)));
     }
+
+    /// The rules check an order against their own reference band, and a price within it passes.
+    #[test]
+    fn the_rules_check_an_order_against_their_reference_band() {
+        let banded = rules().with_reference_band(ReferenceBand::new(
+            SideMultipliers::new(
+                Multipliers::new(Some(dec!(0.8)), Some(dec!(1.2))),
+                Multipliers::default(),
+            ),
+            SideMultipliers::default(),
+        ));
+        let check = |price| {
+            banded.check_reference_band::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(price),
+                dec!(100),
+            )
+        };
+
+        assert_eq!(check(dec!(100)), Ok(()));
+        assert_eq!(
+            check(dec!(79)),
+            Err(OrderError::Rejected(
+                crate::error::ApiError::OutsidePriceBand(BoundsViolation::new(
+                    OrderField::Price,
+                    Bound::Min,
+                    dec!(80.0),
+                    dec!(79)
+                ))
+            ))
+        );
+        // Rules with no reference band take the same order.
+        assert_eq!(
+            rules().check_reference_band::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(79)),
+                dec!(100)
+            ),
+            Ok(())
+        );
+    }
 }
