@@ -5388,6 +5388,38 @@ mod tests {
             );
         }
 
+        /// One answer that releases a group and its heir sends both groups' opens, the group's
+        /// first: s1 cancelled sends the opens the earlier group still holds, then the exit.
+        #[tokio::test(start_paused = true)]
+        async fn one_answer_releasing_a_group_and_its_heir_sends_both_groups_opens() {
+            let client = ScriptedClient::new(vec![("s1", 1, Answer::Cancelled)]);
+            let events = run(
+                &client,
+                vec![
+                    ExecutionRequest::CancelThenOpen(group(&["s1"], &["s2", "other"])),
+                    ExecutionRequest::CancelThenOpen(CancelThenOpen::new(
+                        vec![cancel_in_flight("s2")],
+                        vec![open("exit")],
+                    )),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                client.logged(),
+                ["cancel s1", "cancel s1 answered", "open other", "open exit"]
+            );
+            assert_eq!(
+                events,
+                [
+                    "cancelled s2 ok",
+                    "cancelled s1 ok",
+                    "snapshot other active",
+                    "snapshot exit active"
+                ]
+            );
+        }
+
         /// s1 failed (it filled): the exit is dropped under its own group's policy, naming s1,
         /// although s1 is not one of its group's cancels. Under `SendOpens` it goes anyway, even
         /// when the earlier group would have dropped s2.
