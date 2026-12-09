@@ -26,6 +26,7 @@ use crate::{
 use ibapi::orders::{OrderStatusKind, PlaceOrder};
 use jiff::tz::TimeZone;
 use rust_decimal::Decimal;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 /// What [`IbkrClient`](super::IbkrClient) can amend: the price, the total quantity (up or down)
@@ -34,7 +35,24 @@ use tracing::{debug, warn};
 pub(super) const IBKR_AMEND: AmendSupport = AmendSupport::ALL;
 
 /// How long an amend waits for IB to make or refuse it before its outcome is unknown.
-pub(super) const AMEND_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const AMEND_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The items `next` yields until `timeout` from now has passed, each read given the time left:
+/// a bound on the whole sequence, where `next` bounds only one read. Ends at the deadline or when
+/// `next` returns `None`.
+pub(super) fn within<T>(
+    timeout: Duration,
+    mut next: impl FnMut(Duration) -> Option<T>,
+) -> impl Iterator<Item = T> {
+    let deadline = Instant::now() + timeout;
+    std::iter::from_fn(move || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        next(left)
+    })
+}
 
 /// What answered an amend sent to TWS.
 #[derive(Debug)]
@@ -267,19 +285,26 @@ mod tests {
         }
     }
 
-    /// An order IB sent before it read the modify, a status, and another order's do not answer;
-    /// the order carrying the amend's values does.
+    /// An order IB sent before it read the modify, a status, and another order's, even one
+    /// carrying the amend's values, do not answer; the order carrying the amend's values does.
     #[test]
     fn only_the_order_carrying_the_amends_values_answers_it() {
-        let other_order = Ok(PlaceOrder::OpenOrder(OrderData {
-            order_id: IB_ID + 1,
-            ..OrderData::default()
-        }));
+        let other_order = || match sent(100.0, 8.0, 99.0) {
+            Ok(PlaceOrder::OpenOrder(data)) => Ok(PlaceOrder::OpenOrder(OrderData {
+                order_id: IB_ID + 1,
+                ..data
+            })),
+            _ => unreachable!(),
+        };
         let patch = AmendPatch::default().with_quantity(dec!(8));
+        assert!(matches!(
+            answer(patch, vec![other_order()]),
+            AmendAnswer::Unknown(ConnectivityError::Timeout)
+        ));
         let events = vec![
             sent(100.0, 10.0, 99.0),
             status(OrderStatusKind::Submitted),
-            other_order,
+            other_order(),
             status(OrderStatusKind::Inactive),
             sent(100.0, 8.0, 99.0),
         ];
@@ -375,6 +400,36 @@ mod tests {
             answer(patch, vec![status(OrderStatusKind::Submitted)]),
             AmendAnswer::Unknown(ConnectivityError::Timeout)
         ));
+    }
+
+    /// Each read is given the time left, never more than the timeout, and the sequence ends at
+    /// the deadline, or when a read yields nothing.
+    #[test]
+    fn within_bounds_the_whole_sequence() {
+        let mut lefts = Vec::new();
+        let read: Vec<u8> = within(Duration::from_secs(10), |left| {
+            lefts.push(left);
+            (lefts.len() < 3).then_some(1)
+        })
+        .collect();
+        assert_eq!(read, vec![1, 1]);
+        assert_eq!(lefts.len(), 3);
+        assert!(lefts.windows(2).all(|pair| pair[1] <= pair[0]), "{lefts:?}");
+        assert!(
+            lefts
+                .iter()
+                .all(|left| *left > Duration::from_secs(9) && *left <= Duration::from_secs(10)),
+            "{lefts:?}"
+        );
+
+        let mut reads = 0;
+        let none: Vec<u8> = within(Duration::ZERO, |_| {
+            reads += 1;
+            Some(1)
+        })
+        .collect();
+        assert!(none.is_empty());
+        assert_eq!(reads, 0);
     }
 
     #[test]

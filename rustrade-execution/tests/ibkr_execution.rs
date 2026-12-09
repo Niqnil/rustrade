@@ -3071,7 +3071,7 @@ fn amend_request<'a>(
 #[ignore]
 #[serial]
 async fn test_amend_a_resting_limit_order() {
-    use rustrade_execution::order::amend::{AmendPatch, AmendTarget};
+    use rustrade_execution::order::amend::{AmendPatch, AmendSupport, AmendTarget};
     const OFFSET: i32 = 36;
 
     init_logging();
@@ -3079,6 +3079,7 @@ async fn test_amend_a_resting_limit_order() {
     let client = connect_client(resolved_aapl_config(OFFSET))
         .await
         .expect("connection failed");
+    assert_eq!(client.amend_support(), AmendSupport::ALL);
     let cid = ClientOrderId::new(format!("amend-limit-{}", Timestamp::now().as_millisecond()));
     let key = OrderKey {
         exchange: ExchangeId::Ibkr,

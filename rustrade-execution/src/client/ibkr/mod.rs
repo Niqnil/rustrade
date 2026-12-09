@@ -267,7 +267,7 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 pub use order::{BracketOrderRequest, BracketOrderResult};
 use order::{
     OrderContext, OrderIdMap, OrderMappingError, PendingCancels, build_ib_bracket_with_oca,
-    build_ib_order, side_to_action, time_in_force_to_ib,
+    side_to_action, time_in_force_to_ib,
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -3291,35 +3291,16 @@ impl ExecutionClient for IbkrClient {
             }
         };
 
-        let quantity: f64 = match request.state.quantity.try_into() {
-            Ok(q) => q,
-            Err(_) => {
-                return Order {
-                    key,
-                    side: request.state.side,
-                    price: request.state.price,
-                    quantity: request.state.quantity,
-                    kind: request.state.kind,
-                    time_in_force: request.state.time_in_force,
-                    state: OrderState::inactive(OrderError::Rejected(ApiError::OrderRejected(
-                        format!("quantity {} exceeds f64 range", request.state.quantity),
-                    ))),
-                };
-            }
-        };
-
-        let ib_order = match order::order_ref(&request.key.cid).and_then(|order_ref| {
-            build_ib_order(
-                request.state.side,
-                quantity,
-                &request.state.kind,
-                request.state.price,
-                &request.state.time_in_force,
-            )
-            .map(|order| ibapi::orders::Order { order_ref, ..order })
-        }) {
+        let ib_order = match order::build_named_ib_order(
+            &request.key.cid,
+            request.state.side,
+            request.state.quantity,
+            &request.state.kind,
+            request.state.price,
+            &request.state.time_in_force,
+        ) {
             Ok(o) => o,
-            Err(e) => {
+            Err(error) => {
                 return Order {
                     key,
                     side: request.state.side,
@@ -3327,7 +3308,7 @@ impl ExecutionClient for IbkrClient {
                     quantity: request.state.quantity,
                     kind: request.state.kind,
                     time_in_force: request.state.time_in_force,
-                    state: OrderState::inactive(e.into_order_error(request.state.time_in_force)),
+                    state: OrderState::inactive(error),
                 };
             }
         };
@@ -3569,13 +3550,7 @@ impl ExecutionClient for IbkrClient {
                 )),
             );
         };
-        let tracked = self.order_ids.get_ib_id(&key.cid).and_then(|ib_order_id| {
-            self.order_ids
-                .get_client_id_and_context(ib_order_id)
-                .filter(|(cid, _)| *cid == key.cid)
-                .map(|(_, held)| (ib_order_id, held))
-        });
-        let Some((ib_order_id, held)) = tracked else {
+        let Some((ib_order_id, held)) = self.order_ids.live_order(&key.cid) else {
             return refused(
                 key,
                 OrderError::Rejected(ApiError::OrderRejected(
@@ -3584,27 +3559,16 @@ impl ExecutionClient for IbkrClient {
             );
         };
 
-        let Ok(quantity) = f64::try_from(amended.quantity) else {
-            return refused(
-                key,
-                OrderError::Rejected(ApiError::OrderRejected(format!(
-                    "quantity {} exceeds f64 range",
-                    amended.quantity
-                ))),
-            );
-        };
-        let ib_order = match order::order_ref(&key.cid).and_then(|order_ref| {
-            build_ib_order(
-                amended.side,
-                quantity,
-                &amended.kind,
-                amended.price,
-                &time_in_force,
-            )
-            .map(|order| ibapi::orders::Order { order_ref, ..order })
-        }) {
+        let ib_order = match order::build_named_ib_order(
+            &key.cid,
+            amended.side,
+            amended.quantity,
+            &amended.kind,
+            amended.price,
+            &time_in_force,
+        ) {
             Ok(order) => order,
-            Err(e) => return refused(key, e.into_order_error(time_in_force)),
+            Err(error) => return refused(key, error),
         };
 
         let client = self.client.clone();
@@ -3615,12 +3579,7 @@ impl ExecutionClient for IbkrClient {
                 .place_order(ib_order_id, &contract, &ib_order)
                 .map_err(|e| send_error(&e, e.to_string()))?;
             // `timeout_iter_data` bounds each wait for an item, not the whole answer.
-            let deadline = std::time::Instant::now() + AMEND_ANSWER_TIMEOUT;
-            let events = std::iter::from_fn(|| {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    return None;
-                }
+            let events = amend::within(AMEND_ANSWER_TIMEOUT, |left| {
                 sub.timeout_iter_data(left).next()
             });
             Ok(amend::await_amend_answer(
