@@ -111,7 +111,7 @@ use rustrade_execution::{
             contract::{ContractConfigError, ResolveContractError, stock_contract},
         },
     },
-    error::{ApiError, ClientError, ConnectivityError, UnindexedClientError},
+    error::{ApiError, ClientError, ConnectivityError, OrderError, UnindexedClientError},
     order::{
         OrderKey, OrderKind, TimeInForce, TrailingOffsetType,
         id::{ClientOrderId, StrategyId},
@@ -3198,10 +3198,12 @@ async fn test_amend_a_resting_limit_order() {
 
     // Back to back: the second reaches IB while it still processes the first, and IB can send it
     // back with its terms unvalidated (`PendingSubmit`). Whatever each answer is, what IB lists
-    // once it has settled is the last amend answered as made, or the terms before both.
+    // once it has settled is the last amend answered as made, or the terms before both, or an
+    // amend answered unknown after it, which IB may have made later.
     tokio::time::sleep(Duration::from_millis(500)).await;
     println!("Amending twice at once: price to $1.03, then $1.04");
     let mut settled = current.clone();
+    let mut possible = vec![settled.price];
     for price in [dec!(1.03), dec!(1.04)] {
         let started = Instant::now();
         let answer = client
@@ -3217,9 +3219,14 @@ async fn test_amend_a_resting_limit_order() {
             started.elapsed(),
             answer.state
         );
-        if let Ok(made) = answer.state {
-            assert_eq!(made.price, Some(price), "a made amend carries its price");
-            settled.price = Some(price);
+        match answer.state {
+            Ok(made) => {
+                assert_eq!(made.price, Some(price), "a made amend carries its price");
+                settled.price = Some(price);
+                possible = vec![settled.price];
+            }
+            Err(error) if error.is_outcome_unknown() => possible.push(Some(price)),
+            Err(_) => {}
         }
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3227,10 +3234,11 @@ async fn test_amend_a_resting_limit_order() {
         .fetch_open_orders(std::slice::from_ref(&aapl))
         .await
         .expect("fetch_open_orders failed");
-    assert_eq!(
-        listed_terms(&open_orders),
-        Some((settled.price, dec!(2))),
-        "IB lists the last amend answered as made"
+    let listed = listed_terms(&open_orders);
+    assert!(
+        listed.is_some_and(|(price, quantity)| quantity == dec!(2) && possible.contains(&price)),
+        "IB lists the last amend answered as made, or one answered unknown after it: \
+         {listed:?}, expected one of {possible:?}"
     );
 
     let cancel = client
@@ -3255,8 +3263,16 @@ async fn test_amend_a_resting_limit_order() {
         ))
         .await;
     println!("  answer: {:?}", after_cancel.state);
+    // IB answers 104, "Can't modify a filled order", for a cancelled order too; its cancelled
+    // status can arrive first.
     assert!(
-        matches!(&after_cancel.state, Err(error) if !error.is_outcome_unknown()),
+        matches!(
+            &after_cancel.state,
+            Err(OrderError::Rejected(ApiError::OrderNotLive(reason))) if reason.starts_with("[104]")
+        ) || matches!(
+            &after_cancel.state,
+            Err(OrderError::Rejected(ApiError::OrderAlreadyCancelled))
+        ),
         "IB refuses an amend of a cancelled order: {after_cancel:?}"
     );
 }

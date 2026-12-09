@@ -3531,10 +3531,10 @@ impl ExecutionClient for IbkrClient {
     ///   other than `PendingSubmit` or `ApiPending`. With one of those, the terms are the amend's
     ///   as requested, not yet validated: IB sends them so for an amend that reaches it while it
     ///   still processes an earlier one, then makes or refuses the amend, up to seconds later, so
-    ///   the answer waits. The answer is the order's terms as IB states them, its fill as when the amend was sent (the account stream
-    ///   brings it up to date), and the IB order id it keeps. The terms this client holds for the
-    ///   order are updated at once, with or without a running account stream, which reports the
-    ///   change as well.
+    ///   the answer waits. The answer is the order's terms as IB states them, its fill as when the
+    ///   amend was sent (the account stream brings it up to date), and the IB order id it keeps.
+    ///   The terms this client holds for the order are updated at once, with or without a running
+    ///   account stream, which reports the change as well.
     /// - **Refused:** an error naming the order, or a status saying the order filled
     ///   ([`ApiError::OrderAlreadyFullyFilled`]) or was cancelled
     ///   ([`ApiError::OrderAlreadyCancelled`]) first. IB's 104, "Can't modify a filled order", is
@@ -3543,7 +3543,9 @@ impl ExecutionClient for IbkrClient {
     ///   [`ApiError::OrderRejected`] carrying IB's code and text. IB leaves a refused order
     ///   as it was. A status saying `Inactive` does not refuse it: IB can send one for an order
     ///   still working after refusing a modify.
-    /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds, the connection
+    /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds (a notice IB sends
+    ///   for the order without ending the answer, such as a 399 warning, is read past and counts
+    ///   toward them), the connection
     ///   lost, or the answer ended by a notice IB sends for an order it holds (399 before the
     ///   session opens, 404 while it locates shares). The manager then looks the order up.
     ///
@@ -3558,8 +3560,9 @@ impl ExecutionClient for IbkrClient {
     /// - an order this client does not track, or on an instrument with no registered contract.
     ///
     /// # Known limitations
-    /// - Only the API client that placed the order can modify it: an order adopted from another
-    ///   client's listing is refused by IB (error 103).
+    /// - Only the API client that placed the order can modify it. This client tracks only orders
+    ///   placed under its own API client id, its own and those a listing adopts after a restart
+    ///   under the same id, so an order of another API client is refused unsent as untracked.
     /// - The order is rebuilt from the terms this client holds, which carry no field it does not
     ///   send itself. A field set on the order by hand in TWS, such as trading outside regular
     ///   hours, is dropped by the amend, or IB refuses the amend (error 105).
@@ -3571,7 +3574,12 @@ impl ExecutionClient for IbkrClient {
     ///   "Prior submit/modify was rejected"), which is reported as refused.
     /// - A cancel of the order sent while the amend awaits its answer takes the answer's route,
     ///   since IB answers both under the order's IB order id: the amend's outcome is then unknown,
-    ///   and the manager looks the order up.
+    ///   and the manager looks the order up. So does a second amend of the order sent while the
+    ///   first awaits its answer: the first's outcome is unknown after the 10 seconds.
+    /// - Dropping the returned future once the modify is written does not stop the wait for its
+    ///   answer, which runs to its end and is discarded: the terms this client holds for the order
+    ///   are then not updated by the amend, but by the account stream's report of it, when one
+    ///   runs.
     async fn amend_order(
         &self,
         request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
@@ -3634,10 +3642,7 @@ impl ExecutionClient for IbkrClient {
             let sub = client
                 .place_order(ib_order_id, &contract, &ib_order)
                 .map_err(|e| send_error(&e, e.to_string()))?;
-            // `timeout_iter_data` bounds each wait for an item, not the whole answer.
-            let events = amend::within(AMEND_ANSWER_TIMEOUT, |left| {
-                sub.timeout_iter_data(left).next()
-            });
+            let events = amend::data_within(AMEND_ANSWER_TIMEOUT, |left| sub.next_timeout(left));
             Ok(amend::await_amend_answer(
                 events,
                 ib_order_id,
@@ -3656,12 +3661,14 @@ impl ExecutionClient for IbkrClient {
                     self.clock.now(),
                     request.state.filled,
                 );
-                self.known_live
-                    .lock()
-                    .live(&key, stated.quantity, stated.kind, &open);
-                let made = Amended::new(open, stated.price, stated.quantity, stated.kind, None);
-                self.order_ids.restate(ib_order_id, &key.cid, stated);
-                Ok(made)
+                Ok(record_made_amend(
+                    &self.known_live,
+                    &self.order_ids,
+                    &key,
+                    ib_order_id,
+                    stated,
+                    open,
+                ))
             }
             Ok(Ok(AmendAnswer::Refused(error))) => {
                 warn!(ib_order_id, %error, "IBKR refused an amend; the order is unchanged");
@@ -4271,6 +4278,26 @@ fn listed_cids(
             _ => None,
         })
         .collect()
+}
+
+/// Record the amend IB made to the order `key`, IB order `ib_order_id`, which IB now states as
+/// `stated` and which is `open`: the known-live set holds its new quantity, which a fill is
+/// measured against, and the order id map its new terms, which a later amend is built from.
+/// Returns the amend's answer.
+fn record_made_amend(
+    known_live: &SharedKnownLiveOrders,
+    order_ids: &OrderIdMap,
+    key: &crate::order::UnindexedOrderKey,
+    ib_order_id: i32,
+    stated: OrderContext,
+    open: Open,
+) -> Amended {
+    known_live
+        .lock()
+        .live(key, stated.quantity, stated.kind, &open);
+    let made = Amended::new(open, stated.price, stated.quantity, stated.kind, None);
+    order_ids.restate(ib_order_id, &key.cid, stated);
+    made
 }
 
 /// Hold each order of `listed` named by the client order id it was placed with as live, for the
@@ -7053,7 +7080,6 @@ mod order_reader_tests {
                         status,
                         ..ibapi::orders::OrderState::default()
                     },
-                    ..OrderData::default()
                 }))
             };
 
@@ -7152,5 +7178,70 @@ mod order_reader_tests {
                 assert_eq!(reports[0].order.quantity, dec!(12), "{kind:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod made_amend_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    /// A made amend updates the quantity the known-live set measures fills against, and the terms
+    /// the order id map holds; an amend down to the filled quantity ends the order.
+    #[test]
+    fn a_made_amend_is_recorded_in_both_sets() {
+        let cid = ClientOrderId::new("amended");
+        let key = OrderKey {
+            exchange: ExchangeId::Ibkr,
+            instrument: InstrumentNameExchange::new("AAPL"),
+            strategy: StrategyId::new("strategy"),
+            cid: cid.clone(),
+        };
+        let held = OrderContext {
+            instrument: InstrumentNameExchange::new("AAPL"),
+            side: Side::Buy,
+            price: Some(dec!(100)),
+            quantity: dec!(10),
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+        };
+        let open = || {
+            Open::new(
+                VenueOrderId::Assigned(OrderId::new("7")),
+                OrderClock::default().now(),
+                dec!(4),
+            )
+        };
+        let record = |quantity| {
+            let order_ids = OrderIdMap::new();
+            order_ids.register(cid.clone(), 7, held.clone()).unwrap();
+            let known_live = KnownLiveOrders::shared(ExchangeId::Ibkr);
+            known_live
+                .lock()
+                .live(&key, held.quantity, held.kind, &open());
+            let stated = OrderContext {
+                price: Some(dec!(101)),
+                quantity,
+                ..held.clone()
+            };
+            let made = record_made_amend(&known_live, &order_ids, &key, 7, stated.clone(), open());
+            assert_eq!(made.price, Some(dec!(101)));
+            assert_eq!(made.quantity, quantity);
+            assert_eq!(made.open.id, VenueOrderId::Assigned(OrderId::new("7")));
+            assert_eq!(made.previous_id, None);
+            let (_, restated) = order_ids.get_client_id_and_context(7).unwrap();
+            assert_eq!(
+                (restated.price, restated.quantity, restated.kind),
+                (stated.price, stated.quantity, stated.kind)
+            );
+            known_live.lock().contains(&cid)
+        };
+
+        assert!(record(dec!(12)), "an order with quantity left stays live");
+        assert!(
+            !record(dec!(4)),
+            "an order amended down to its fill has ended"
+        );
     }
 }

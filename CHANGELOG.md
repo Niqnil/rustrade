@@ -32,8 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   processes an earlier one back with its requested terms and `PendingSubmit` before validating
   it, and may then refuse it: such terms are never taken as the order's, by the amend's answer,
   the account stream or `fetch_open_orders` (which reports the terms held), and
-  `fetch_order_status` reports such an order `Unknown`, so the lookup asks again. IB's 104, "Can't modify a filled order", which IB also sends for a
-  cancelled order, is `ApiError::OrderNotLive`. Trailing stops are refused unsent
+  `fetch_order_status` reports such an order `Unknown`, so the lookup asks again. IB's 104,
+  "Can't modify a filled order", which IB also sends for a cancelled order, is
+  `ApiError::OrderNotLive`. Trailing stops are refused unsent
   (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was placed
   with while IB has since trailed it. Only the API client that placed an order can modify it, and
   a field set on the order by hand in TWS is not carried by the amend.

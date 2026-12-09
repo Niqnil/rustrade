@@ -13,8 +13,9 @@
 //! - an error naming the order, or a status saying it filled or was cancelled: refused;
 //! - neither within [`AMEND_ANSWER_TIMEOUT`], or the connection lost: unknown.
 //!
-//! A status alone never answers it: one IB sent before it read the modify can arrive after, and
-//! one sent after it made the modify repeats the order's state, not its terms.
+//! A status other than filled or cancelled never answers it: one IB sent before it read the modify
+//! can arrive after, and one sent after it made the modify repeats the order's state, not its
+//! terms.
 
 use super::{
     INFORMATIONAL_ORDER_CODES, is_transport_loss,
@@ -29,7 +30,10 @@ use crate::{
         amend::{AmendPatch, AmendSupport, AmendTarget},
     },
 };
-use ibapi::orders::{OrderStatusKind, PlaceOrder};
+use ibapi::{
+    orders::{OrderStatusKind, PlaceOrder},
+    subscriptions::SubscriptionItem,
+};
 use jiff::tz::TimeZone;
 use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
@@ -57,6 +61,24 @@ pub(super) fn within<T>(
             return None;
         }
         next(left)
+    })
+}
+
+/// The data items `next` yields until `timeout` from now has passed, skipping notices: a notice
+/// IB binds to the order without ending its subscription (a 399 carrying a warning) is logged and
+/// read past. Each read is one item given the time left, so the notices count toward the bound;
+/// ibapi's own data-only reader starts a full wait again after each notice it skips.
+pub(super) fn data_within<T>(
+    timeout: Duration,
+    next: impl FnMut(Duration) -> Option<Result<SubscriptionItem<T>, ibapi::Error>>,
+) -> impl Iterator<Item = Result<T, ibapi::Error>> {
+    within(timeout, next).filter_map(|item| match item {
+        Ok(SubscriptionItem::Data(data)) => Some(Ok(data)),
+        Ok(SubscriptionItem::Notice(notice)) => {
+            warn!(%notice, "IB notice during an amend");
+            None
+        }
+        Err(error) => Some(Err(error)),
     })
 }
 
@@ -126,21 +148,23 @@ where
                     }
                 }
             }
-            Ok(PlaceOrder::OrderStatus(status)) => match status.status {
-                OrderStatusKind::Filled => {
-                    return AmendAnswer::Refused(OrderError::Rejected(
-                        ApiError::OrderAlreadyFullyFilled,
-                    ));
+            Ok(PlaceOrder::OrderStatus(status)) if status.order_id == ib_order_id => {
+                match status.status {
+                    OrderStatusKind::Filled => {
+                        return AmendAnswer::Refused(OrderError::Rejected(
+                            ApiError::OrderAlreadyFullyFilled,
+                        ));
+                    }
+                    OrderStatusKind::Cancelled => {
+                        return AmendAnswer::Refused(OrderError::Rejected(
+                            ApiError::OrderAlreadyCancelled,
+                        ));
+                    }
+                    // Any other status, `Inactive` included, which IB can send for an order still
+                    // working after it refuses a modify: the error or the order sent again answers.
+                    _ => {}
                 }
-                OrderStatusKind::Cancelled => {
-                    return AmendAnswer::Refused(OrderError::Rejected(
-                        ApiError::OrderAlreadyCancelled,
-                    ));
-                }
-                // Any other status, `Inactive` included, which IB can send for an order still
-                // working after it refuses a modify: the error or the order sent again answers.
-                _ => {}
-            },
+            }
             Ok(_) => {}
             Err(error) => return answer_to_error(&error),
         }
@@ -353,6 +377,10 @@ mod tests {
 
         let quantity = AmendPatch::default().with_quantity(dec!(12));
         assert!(matches!(
+            answer(quantity, vec![sent(101.0, 12.0, 98.0)]),
+            AmendAnswer::Made(_)
+        ));
+        assert!(matches!(
             answer(quantity, vec![sent(100.0, 11.0, 99.0)]),
             AmendAnswer::Unknown(ConnectivityError::Timeout)
         ));
@@ -432,6 +460,29 @@ mod tests {
         ));
     }
 
+    /// Another order filling or being cancelled says nothing of this amend.
+    #[test]
+    fn another_orders_end_does_not_answer_it() {
+        let patch = AmendPatch::default().with_price(dec!(101));
+        let other = |kind: OrderStatusKind| match status(kind) {
+            Ok(PlaceOrder::OrderStatus(status)) => Ok(PlaceOrder::OrderStatus(OrderStatus {
+                order_id: IB_ID + 1,
+                ..status
+            })),
+            _ => unreachable!(),
+        };
+        for kind in [OrderStatusKind::Filled, OrderStatusKind::Cancelled] {
+            assert!(matches!(
+                answer(patch, vec![other(kind.clone())]),
+                AmendAnswer::Unknown(ConnectivityError::Timeout)
+            ));
+            assert!(matches!(
+                answer(patch, vec![other(kind), sent(101.0, 10.0, 99.0)]),
+                AmendAnswer::Made(stated) if stated.price == Some(dec!(101))
+            ));
+        }
+    }
+
     /// A notice IB sends for an order it holds, a lost connection, and no answer at all leave
     /// the amend's outcome unknown.
     #[test]
@@ -481,6 +532,49 @@ mod tests {
         .collect();
         assert!(none.is_empty());
         assert_eq!(reads, 0);
+    }
+
+    /// Notices are read past, but count toward the bound: a subscription that yields nothing but
+    /// notices still ends at the deadline. Data and errors pass through in order.
+    #[test]
+    fn data_within_bounds_the_reads_notices_included() {
+        let hold = || {
+            Ok(SubscriptionItem::Notice(ibapi::Notice {
+                request_id: Some(IB_ID),
+                code: 399,
+                message: "Warning: held".to_owned(),
+                error_time: None,
+                advanced_order_reject_json: String::new(),
+            }))
+        };
+        let mut reads = 0;
+        let started = Instant::now();
+        let read: Vec<Result<u8, ibapi::Error>> = data_within(Duration::from_millis(30), |left| {
+            reads += 1;
+            std::thread::sleep(left.min(Duration::from_millis(5)));
+            Some(hold())
+        })
+        .collect();
+        assert!(read.is_empty());
+        assert!(reads > 1, "{reads}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let mut items = vec![
+            Ok(SubscriptionItem::Data(1)),
+            hold(),
+            Err(ibapi::Error::ConnectionReset),
+            Ok(SubscriptionItem::Data(2)),
+        ]
+        .into_iter();
+        let read: Vec<Result<u8, ibapi::Error>> =
+            data_within(Duration::from_secs(10), |_| items.next()).collect();
+        assert!(
+            matches!(
+                read.as_slice(),
+                [Ok(1), Err(ibapi::Error::ConnectionReset), Ok(2)]
+            ),
+            "{read:?}"
+        );
     }
 
     #[test]
