@@ -3955,7 +3955,7 @@ fn trades_from_executions(
 }
 
 /// One of this API client's open orders, read back from an open-orders listing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ListedOpenOrder {
     instrument: InstrumentNameExchange,
     /// The order, or `None` when it cannot be read back: IB lists a shape this client never
@@ -4578,11 +4578,8 @@ impl OrderStatusClient for IbkrClient {
         key: &crate::order::UnindexedOrderKey,
     ) -> Result<VenueOrderStatus, UnindexedClientError> {
         let ended = self.fetch_ended_orders(std::slice::from_ref(key)).await?;
-        if let Some(order) = ended.into_iter().find(|order| order.key.cid == key.cid) {
-            return Ok(VenueOrderStatus::Ended(Box::new(Order {
-                key: key.clone(),
-                ..order
-            })));
+        if let Some(status) = crate::client::ended_status(key, ended) {
+            return Ok(status);
         }
         let listed = self
             .list_open_orders(std::slice::from_ref(&key.instrument))
@@ -6414,10 +6411,11 @@ mod order_reader_tests {
         #[test]
         fn unvalidated_listed_terms_are_not_adopted() {
             let cid = ClientOrderId::new("amended");
+            // A strategy the listing does not carry: the order is reported under the asked key.
             let key = OrderKey {
                 exchange: ExchangeId::Ibkr,
                 instrument: InstrumentNameExchange::new("AAPL"),
-                strategy: StrategyId::unknown(),
+                strategy: StrategyId::new("asked"),
                 cid: cid.clone(),
             };
             let held = OrderContext {
@@ -6453,11 +6451,20 @@ mod order_reader_tests {
                     OrderKind::Stop { trigger_price } => trigger_price,
                     other => panic!("expected a stop, got {other:?}"),
                 };
-                (
-                    trigger,
-                    listed.amend_pending,
-                    status_from_listing(&key, [listed]),
-                )
+                // Another order of the instrument is listed first; it is not the one asked about.
+                let other = ListedOpenOrder {
+                    order: listed.order.clone().map(|order| Order {
+                        key: OrderKey {
+                            cid: ClientOrderId::new("other"),
+                            ..order.key
+                        },
+                        ..order
+                    }),
+                    amend_pending: false,
+                    ..listed.clone()
+                };
+                let venue = status_from_listing(&key, [other, listed.clone()]);
+                (trigger, listed.amend_pending, venue)
             };
 
             for state in [OrderStatusKind::PendingSubmit, OrderStatusKind::ApiPending] {
