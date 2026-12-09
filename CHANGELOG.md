@@ -21,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and positive is refused with the new `ImpliedVolatilityError::InvalidGuess`. The rustdoc shows
   how to seed a chain strike by strike.
 
+- **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient`
+  now declares and carries amends through IB's modify, sent under the order's IB order id: the
+  price, the total quantity (up or down) and the trigger price, several at once. The order keeps
+  its IB order id; its place in the queue is the routed exchange's rule, so it is declared
+  unknown. IB sends no answer of its own to a modify, so the client takes the order sent back with
+  the amended values as made, an error naming the order as refused (the order unchanged), and
+  silence for 10 seconds, a lost connection or a hold notice (399, 404) as unknown, for the
+  manager's lookup to settle. IB's 104, "Can't modify a filled order", which IB also sends for a
+  cancelled order, is `ApiError::OrderNotLive`. Trailing stops are refused unsent
+  (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was placed
+  with while IB has since trailed it. Only the API client that placed an order can modify it, and
+  a field set on the order by hand in TWS is not carried by the amend.
+
 - **Binance spot amends a resting order's quantity in place** (`rustrade-execution`, feature
   `binance`). `BinanceSpot` now declares and carries amends through Binance's keep-priority amend
   (`order.amend.keepPriority`): an order's total quantity can be lowered, nothing else, and the
