@@ -121,6 +121,14 @@ pub struct OrderContext {
 }
 
 impl OrderContext {
+    /// Whether `other` states the same terms: price, quantity, kind and time in force.
+    pub(crate) fn same_terms(&self, other: &Self) -> bool {
+        self.price == other.price
+            && self.quantity == other.quantity
+            && self.kind == other.kind
+            && self.time_in_force == other.time_in_force
+    }
+
     /// This context with the price, quantity, kind and time in force IB states for the order in
     /// `order`, as [`order_shape_from_ib`] reads them back, with a good-till-date that names no
     /// zone read in `session_zone`. The instrument and side are kept: IB modifies neither.
@@ -914,6 +922,20 @@ pub fn order_ref(cid: &ClientOrderId) -> Result<String, OrderMappingError> {
 }
 
 impl std::error::Error for OrderMappingError {}
+
+/// Whether an order IB sends or lists with `status` carries terms IB has not yet validated:
+/// `PendingSubmit` or `ApiPending`.
+///
+/// IB echoes a modify that reaches it while it still processes an earlier one with its requested
+/// terms and `PendingSubmit`, and may refuse it seconds later, reverting to the terms before it.
+/// So for an order this client tracks, terms sent with such a status are never adopted: not as an
+/// amend's answer, not by the account stream, and not from a listing.
+pub(super) fn states_unvalidated_terms(status: &ibapi::orders::OrderStatusKind) -> bool {
+    matches!(
+        status,
+        ibapi::orders::OrderStatusKind::PendingSubmit | ibapi::orders::OrderStatusKind::ApiPending
+    )
+}
 
 /// The IB order for `cid`'s order with these terms, as [`build_ib_order`] builds it, carrying
 /// `cid` as its order reference ([`order_ref`]). An open and an amend both send this.

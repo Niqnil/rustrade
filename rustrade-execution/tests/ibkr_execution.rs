@@ -69,7 +69,7 @@
 //! | `test_place_and_cancel_gtd_order` | Good-Till-Date order |
 //! | `test_gtd_expiry_reads_back_after_a_restart` | A GTD expiry parsed from IB's open and completed orders by clients that never saw the order |
 //! | `test_a_modify_made_away_is_reported_after_a_restart` | A modify made while disconnected is listed, and stated on the stream, after a restart |
-//! | `test_amend_a_resting_limit_order` | Amend a limit's price, quantity and both in place; a refused amend leaves it; an amend of a cancelled order is refused |
+//! | `test_amend_a_resting_limit_order` | Amend a limit's price, quantity and both in place; a refused amend leaves it; two back to back are never answered made when IB did not make them; an amend of a cancelled order is refused |
 //! | `test_amend_a_resting_stop_limit_order` | Amend a stop-limit's trigger and limit together |
 //! | `test_place_moo_order_premarket` | Market-on-Open (timing-sensitive) |
 //! | `test_place_loo_order_premarket` | Limit-on-Open (timing-sensitive) |
@@ -3130,6 +3130,9 @@ async fn test_amend_a_resting_limit_order() {
                 .with_quantity(dec!(2)),
         ),
     ] {
+        // Spaced, so IB has finished the previous amend: one that reaches IB while it still
+        // processes an earlier one waits for IB to validate it (see the back-to-back case below).
+        tokio::time::sleep(Duration::from_millis(500)).await;
         println!("Amending {what}");
         let started = Instant::now();
         let answer = client
@@ -3166,6 +3169,7 @@ async fn test_amend_a_resting_limit_order() {
         "IB lists the amended terms"
     );
 
+    tokio::time::sleep(Duration::from_millis(500)).await;
     println!("Amending the price to $1.005, off AAPL's $0.01 tick");
     let refused = client
         .amend_order(amend_request(
@@ -3176,9 +3180,11 @@ async fn test_amend_a_resting_limit_order() {
         ))
         .await;
     println!("  answer: {:?}", refused.state);
+    // IB refuses it (201), or, if it holds it unvalidated past the answer's bound, its outcome is
+    // unknown; never made.
     assert!(
-        matches!(&refused.state, Err(error) if !error.is_outcome_unknown()),
-        "IB refuses the amend: {refused:?}"
+        refused.state.is_err(),
+        "IB never makes the amend: {refused:?}"
     );
     let open_orders = client
         .fetch_open_orders(std::slice::from_ref(&aapl))
@@ -3188,6 +3194,43 @@ async fn test_amend_a_resting_limit_order() {
         listed_terms(&open_orders),
         Some((Some(dec!(1.02)), dec!(2))),
         "a refused amend leaves the order as it was"
+    );
+
+    // Back to back: the second reaches IB while it still processes the first, and IB can send it
+    // back with its terms unvalidated (`PendingSubmit`). Whatever each answer is, what IB lists
+    // once it has settled is the last amend answered as made, or the terms before both.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("Amending twice at once: price to $1.03, then $1.04");
+    let mut settled = current.clone();
+    for price in [dec!(1.03), dec!(1.04)] {
+        let started = Instant::now();
+        let answer = client
+            .amend_order(amend_request(
+                &key,
+                &id,
+                &settled,
+                AmendPatch::default().with_price(price),
+            ))
+            .await;
+        println!(
+            "  ${price} answered in {:?}: {:?}",
+            started.elapsed(),
+            answer.state
+        );
+        if let Ok(made) = answer.state {
+            assert_eq!(made.price, Some(price), "a made amend carries its price");
+            settled.price = Some(price);
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    assert_eq!(
+        listed_terms(&open_orders),
+        Some((settled.price, dec!(2))),
+        "IB lists the last amend answered as made"
     );
 
     let cancel = client

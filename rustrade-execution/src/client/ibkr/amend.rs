@@ -6,14 +6,20 @@
 //! When it makes one, it sends the order again (`openOrder`) with the new terms, then its status;
 //! when it refuses one, it sends an error naming the order and leaves the order as it was. So the
 //! amend is answered by the first of:
-//! - the order sent again carrying the values the amend wrote: made;
+//! - the order sent again carrying the values the amend wrote, with a status saying IB has
+//!   validated them: made. IB echoes a modify that reaches it while it still processes an
+//!   earlier one with its requested terms and `PendingSubmit`, then makes or refuses it, up to
+//!   seconds later, so such an echo does not answer;
 //! - an error naming the order, or a status saying it filled or was cancelled: refused;
 //! - neither within [`AMEND_ANSWER_TIMEOUT`], or the connection lost: unknown.
 //!
 //! A status alone never answers it: one IB sent before it read the modify can arrive after, and
 //! one sent after it made the modify repeats the order's state, not its terms.
 
-use super::{INFORMATIONAL_ORDER_CODES, is_transport_loss, order::OrderContext};
+use super::{
+    INFORMATIONAL_ORDER_CODES, is_transport_loss,
+    order::{OrderContext, states_unvalidated_terms},
+};
 use crate::{
     error::{
         AmendField, AmendRefusal, ApiError, ConnectivityError, OrderError, UnindexedOrderError,
@@ -101,6 +107,14 @@ where
     for event in events {
         match event {
             Ok(PlaceOrder::OpenOrder(data)) if data.order_id == ib_order_id => {
+                if states_unvalidated_terms(&data.order_state.status) {
+                    debug!(
+                        ib_order_id,
+                        status = ?data.order_state.status,
+                        "IBKR order sent with terms it has not validated yet"
+                    );
+                    continue;
+                }
                 match held.with_terms_of(&data.order, session_zone) {
                     Ok(stated) if carries(&stated, patch, amended) => {
                         return AmendAnswer::Made(stated);
@@ -342,6 +356,43 @@ mod tests {
             answer(quantity, vec![sent(100.0, 11.0, 99.0)]),
             AmendAnswer::Unknown(ConnectivityError::Timeout)
         ));
+    }
+
+    /// An echo of the amend's values that IB has not validated yet (`PendingSubmit`,
+    /// `ApiPending`) does not answer it: IB may still refuse it, or make it later.
+    #[test]
+    fn an_unvalidated_echo_does_not_answer_it() {
+        let pending = |status: OrderStatusKind| match sent(100.0, 8.0, 99.0) {
+            Ok(PlaceOrder::OpenOrder(data)) => Ok(PlaceOrder::OpenOrder(OrderData {
+                order_state: ibapi::orders::OrderState {
+                    status,
+                    ..ibapi::orders::OrderState::default()
+                },
+                ..data
+            })),
+            _ => unreachable!(),
+        };
+        let patch = AmendPatch::default().with_quantity(dec!(8));
+        for status in [OrderStatusKind::PendingSubmit, OrderStatusKind::ApiPending] {
+            assert!(matches!(
+                answer(patch, vec![pending(status.clone())]),
+                AmendAnswer::Unknown(ConnectivityError::Timeout)
+            ));
+            assert!(matches!(
+                answer(patch, vec![pending(status.clone()), sent(100.0, 8.0, 99.0)]),
+                AmendAnswer::Made(stated) if stated.quantity == dec!(8)
+            ));
+            assert!(matches!(
+                answer(
+                    patch,
+                    vec![
+                        pending(status.clone()),
+                        notice(201, "Order rejected - reason:Invalid Price")
+                    ]
+                ),
+                AmendAnswer::Refused(OrderError::Rejected(ApiError::OrderRejected(_)))
+            ));
+        }
     }
 
     #[test]

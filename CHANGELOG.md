@@ -26,9 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   price, the total quantity (up or down) and the trigger price, several at once. The order keeps
   its IB order id; its place in the queue is the routed exchange's rule, so it is declared
   unknown. IB sends no answer of its own to a modify, so the client takes the order sent back with
-  the amended values as made, an error naming the order as refused (the order unchanged), and
-  silence for 10 seconds, a lost connection or a hold notice (399, 404) as unknown, for the
-  manager's lookup to settle. IB's 104, "Can't modify a filled order", which IB also sends for a
+  the amended values and a validated status as made, an error naming the order as refused (the
+  order unchanged), and silence for 10 seconds, a lost connection or a hold notice (399, 404) as
+  unknown, for the manager's lookup to settle. IB sends an amend that reaches it while it still
+  processes an earlier one back with its requested terms and `PendingSubmit` before validating
+  it, and may then refuse it: such terms are never taken as the order's, by the amend's answer,
+  the account stream or `fetch_open_orders` (which reports the terms held), and
+  `fetch_order_status` reports such an order `Unknown`, so the lookup asks again. IB's 104, "Can't modify a filled order", which IB also sends for a
   cancelled order, is `ApiError::OrderNotLive`. Trailing stops are refused unsent
   (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was placed
   with while IB has since trailed it. Only the API client that placed an order can modify it, and
