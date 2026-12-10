@@ -24,8 +24,8 @@ use crate::{
         SpotFeeAsset,
     },
     fill::{
-        BandPolicy, FillContext, FillModel, HaltPolicy, MarketOrderTiming, NextBarPrice,
-        StaleMarketPolicy,
+        BandPolicy, FillContext, FillModel, HaltPolicy, ImmediateRemainder, MarketOrderTiming,
+        NextBarPrice, StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
@@ -818,11 +818,18 @@ pub enum VenueRegime {
 /// |---|---|---|
 /// | `GoodUntilCancelled { post_only: false }` | rests, or fills if marketable | fills |
 /// | `GoodUntilCancelled { post_only: true }` | rests, or **cancels** if marketable | **rejected** |
-/// | `ImmediateOrCancel` / `FillOrKill` | fills if marketable, else **cancels** | fills |
+/// | `ImmediateOrCancel` / `FillOrKill` | fills if marketable, else **cancels**\* | fills |
 /// | `GoodTillDate { expiry }` | rests until `expiry`, then **expires** | fills |
 /// | `GoodUntilEndOfDay` with a session calendar | rests until the close, then **expires** | fills |
 /// | `GoodUntilEndOfDay` without one | **rejected** | fills |
 /// | `AtOpen` / `AtClose` | **rejected** | **rejected** |
+///
+/// \* What the unfilled part of an immediate order becomes is
+/// [`MockExecutionConfig::immediate_remainder`]'s to say: **cancelled** by default, as Alpaca and
+/// IBKR report it, or **expired** under [`ImmediateRemainder::Expired`], as Binance spot does. It
+/// covers an immediate-or-cancel or fill-or-kill limit order's unfilled part, in whole or in part,
+/// and a market order's leftover where the book had no size for all of it. A `post_only` order
+/// that would have taken liquidity is cancelled under both.
 ///
 /// Every rejection here is [`OrderError::UnsupportedTimeInForce`].
 /// [`MockExecutionConfig::time_in_force`] narrows the table per instrument kind, so the venue also
@@ -862,12 +869,11 @@ pub enum VenueRegime {
 ///
 /// A market order works only on arrival, which honours every time in force that bounds *how long*
 /// an order works — so most of the table is moot for one. (It fills in full wherever the book has
-/// the size; what it cannot fill is cancelled, since it has no limit price to rest at.) The two
-/// exceptions are real:
-/// `post_only` on a market order is a promise never to take liquidity, which is all a market order
-/// does; and `AtOpen`/`AtClose` say *when* an order executes rather than how long it lasts, so
-/// honouring them needs a session calendar this venue has not got. Filling one on arrival would be
-/// a wrong fill rather than an ignored flag.
+/// the size; what it cannot fill ends as [`ImmediateRemainder`] says, since it has no limit price
+/// to rest at.) The two exceptions are real: `post_only` on a market order is a promise never to
+/// take liquidity, which is all a market order does; and `AtOpen`/`AtClose` say *when* an order
+/// executes rather than how long it lasts, so honouring them needs a session calendar this venue
+/// has not got. Filling one on arrival would be a wrong fill rather than an ignored flag.
 ///
 /// ## A deadline is swept, not scheduled
 /// This venue has no timer. A [`GoodTillDate`](TimeInForce::GoodTillDate) order, or a day order,
@@ -1154,6 +1160,9 @@ pub struct SimulatedVenue {
     /// What an order does at its instrument's price band. Fixed at construction from
     /// [`MockExecutionConfig::band_policy`].
     band_policy: BandPolicy,
+    /// How an order's unfilled immediate part ends. Fixed at construction from
+    /// [`MockExecutionConfig::immediate_remainder`].
+    immediate_remainder: ImmediateRemainder,
     /// What this venue lends a spot order, or `None` for a cash account. Fixed at construction
     /// from [`MockExecutionConfig::spot_margin`]: turning it off would strand the loans it made.
     spot_margin: Option<SpotMarginConfig>,
@@ -1477,6 +1486,7 @@ impl SimulatedVenue {
             stale_market: config.stale_market,
             halt_policy: config.halt_policy,
             band_policy: config.band_policy,
+            immediate_remainder: config.immediate_remainder,
             spot_margin: config.spot_margin.clone(),
             fee_asset: config.fee_asset.clone(),
             margin_interest: None,
@@ -3799,11 +3809,12 @@ impl SimulatedVenue {
         events
     }
 
-    /// Cancels every immediate-or-cancel and fill-or-kill market order held on `instrument` for a
+    /// Ends every immediate-or-cancel and fill-or-kill market order held on `instrument` for a
     /// bar that has arrived with nothing traded in it, leaving the rest held for the next one — see
-    /// [`StaleMarketPolicy::Wait`]. Per order the events are `[balance, cash flow.., order]`, the
-    /// cash flows reporting the interest its hold was charged, if it borrowed — see
-    /// [`cancel_unfilled`](Self::cancel_unfilled).
+    /// [`StaleMarketPolicy::Wait`]. Each is ended as the venue's [`ImmediateRemainder`] says, as
+    /// [`end_immediate`](Self::end_immediate) does, so per order the events are `[balance, cash
+    /// flow.., order]`, the cash flows reporting the interest its hold was charged, if it
+    /// borrowed.
     fn cancel_held_immediate(
         &mut self,
         instrument: &InstrumentNameExchange,
@@ -3833,7 +3844,7 @@ impl SimulatedVenue {
             {
                 let released = reservation
                     .map(|reservation| self.release_reservation(reservation, time_exchange));
-                events.extend(self.cancel_unfilled(order, released, time_exchange));
+                events.extend(self.end_immediate(order, released, time_exchange));
             }
         }
         events
@@ -3914,7 +3925,7 @@ impl SimulatedVenue {
         if filled_quantity <= Decimal::ZERO || (filled_quantity < quantity && kill) {
             let released =
                 reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
-            return self.cancel_unfilled(order, released, time_exchange);
+            return self.end_immediate(order, released, time_exchange);
         }
 
         // Drawn only now that the order is known to trade, and handed back if the ledger refuses
@@ -3964,8 +3975,9 @@ impl SimulatedVenue {
         };
         let trade = self.print_fill(terms, &order, fill, settlement.fees, time_exchange);
 
-        // Filled outright, or cancelled carrying what the observation's size allowed: a market
-        // order has no limit to rest a remainder at, as on arrival.
+        // Filled outright, or ended carrying what the observation's size allowed, as the venue's
+        // `ImmediateRemainder` says: a market order has no limit to rest a remainder at, as on
+        // arrival.
         let terminal = if filled_quantity == quantity {
             let filled = Order {
                 key: order.key,
@@ -3984,21 +3996,14 @@ impl SimulatedVenue {
             self.account.ack_filled(filled.clone());
             filled.map_state(OrderState::fully_filled)
         } else {
-            let cancelled = Order {
-                key: order.key,
-                side,
-                price: order.price,
-                quantity: order.quantity,
-                kind: order.kind,
-                time_in_force: order.time_in_force,
-                state: Cancelled {
-                    id: trade.order_id.clone(),
-                    time_exchange,
-                    filled_quantity: Some(filled_quantity),
-                },
-            };
-            self.account.ack_cancelled(cancelled.clone());
-            UnindexedOrder::from(cancelled)
+            let how = immediate_ending(self.immediate_remainder, order.kind);
+            self.ack_unfilled(
+                order.map_state(|_| ()),
+                how,
+                trade.order_id.clone(),
+                time_exchange,
+                Some(filled_quantity),
+            )
         };
 
         let mut events = Vec::with_capacity(4);
@@ -4874,7 +4879,9 @@ impl SimulatedVenue {
     }
 
     /// Cancels an order the venue held and will not fill, and reports it: a resting order whose
-    /// fill the account can no longer afford, or a held market order its bar could not fill.
+    /// fill the account can no longer afford, a held order the market cannot price, or one a
+    /// liquidation or an expiry sell-out cancelled. An order the book had no size for ends as
+    /// [`end_immediate`](Self::end_immediate) says instead.
     ///
     /// The released hold restates first, so a consumer applying the events in order never sees the
     /// order retired against a balance that still holds its reservation. Interest a loan for the
@@ -4890,18 +4897,34 @@ impl SimulatedVenue {
     }
 
     /// Expires an order the venue held whose trade would fall outside the execution range, and
-    /// reports it as [`cancel_unfilled`](Self::cancel_unfilled) does, as [`Expired`].
+    /// reports it as [`cancel_unfilled`](Self::cancel_unfilled) does, as [`Expired`] with
+    /// [`ExpiryReason::OutsideExecutionRange`].
     fn expire_unfilled(
         &mut self,
         order: OpenOrder,
         released: Option<Released>,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
-        self.end_unfilled(order, released, time_exchange, Unfilled::Expired)
+        let how = Unfilled::Expired(ExpiryReason::OutsideExecutionRange);
+        self.end_unfilled(order, released, time_exchange, how)
     }
 
-    /// [`cancel_unfilled`](Self::cancel_unfilled) and [`expire_unfilled`](Self::expire_unfilled),
-    /// ending the order as `how` says.
+    /// Ends an order the venue held and could not fill, because the book had no size for it, as
+    /// the venue's [`ImmediateRemainder`] says, and reports it as
+    /// [`cancel_unfilled`](Self::cancel_unfilled) does: a held market order its release could not
+    /// fill, or one an observation with nothing traded in it dropped.
+    fn end_immediate(
+        &mut self,
+        order: OpenOrder,
+        released: Option<Released>,
+        time_exchange: Timestamp,
+    ) -> Vec<UnindexedAccountEvent> {
+        let how = immediate_ending(self.immediate_remainder, order.kind);
+        self.end_unfilled(order, released, time_exchange, how)
+    }
+
+    /// [`cancel_unfilled`](Self::cancel_unfilled), [`expire_unfilled`](Self::expire_unfilled) and
+    /// [`end_immediate`](Self::end_immediate), ending the order as `how` says.
     fn end_unfilled(
         &mut self,
         order: OpenOrder,
@@ -4920,46 +4943,53 @@ impl SimulatedVenue {
 
         let id = order.state.id.or_client_id(&order.key.cid);
         let filled_quantity = Some(order.state.filled_quantity);
-        let ended = match how {
-            Unfilled::Cancelled => {
-                let cancelled = Order {
-                    key: order.key,
-                    side: order.side,
-                    price: order.price,
-                    quantity: order.quantity,
-                    kind: order.kind,
-                    time_in_force: order.time_in_force,
-                    state: Cancelled {
-                        id,
-                        time_exchange,
-                        filled_quantity,
-                    },
-                };
-                self.account.ack_cancelled(cancelled.clone());
-                UnindexedOrder::from(cancelled)
-            }
-            Unfilled::Expired => {
-                let expired = Order {
-                    key: order.key,
-                    side: order.side,
-                    price: order.price,
-                    quantity: order.quantity,
-                    kind: order.kind,
-                    time_in_force: order.time_in_force,
-                    state: Expired {
-                        id,
-                        time_exchange,
-                        filled_quantity,
-                        reason: Some(ExpiryReason::OutsideExecutionRange),
-                    },
-                };
-                self.account.ack_expired(expired.clone());
-                UnindexedOrder::from(expired)
-            }
-        };
+        let ended = self.ack_unfilled(
+            order.map_state(|_| ()),
+            how,
+            id,
+            time_exchange,
+            filled_quantity,
+        );
         events.push(self.build_account_event(Snapshot(booked_report(ended))));
 
         events
+    }
+
+    /// Records `order` in the account as ended unfilled the way `how` says, carrying
+    /// `filled_quantity`, and returns it so ended.
+    ///
+    /// The one place that builds a [`Cancelled`] or [`Expired`] for an order the venue ends
+    /// without the sender's say, so that the two cannot drift apart: each is booked in its own
+    /// ledger, and both answer a later lookup or cancel of the order.
+    fn ack_unfilled(
+        &mut self,
+        order: Order<ExchangeId, InstrumentNameExchange, ()>,
+        how: Unfilled,
+        id: OrderId,
+        time_exchange: Timestamp,
+        filled_quantity: Option<Decimal>,
+    ) -> UnindexedOrder {
+        match how {
+            Unfilled::Cancelled => {
+                let cancelled = order.map_state(|()| Cancelled {
+                    id,
+                    time_exchange,
+                    filled_quantity,
+                });
+                self.account.ack_cancelled(cancelled.clone());
+                UnindexedOrder::from(cancelled)
+            }
+            Unfilled::Expired(reason) => {
+                let expired = order.map_state(|()| Expired {
+                    id,
+                    time_exchange,
+                    filled_quantity,
+                    reason: Some(reason),
+                });
+                self.account.ack_expired(expired.clone());
+                UnindexedOrder::from(expired)
+            }
+        }
     }
 
     /// Ends a held order that its release has found breaks a rule, as
@@ -6678,8 +6708,9 @@ impl SimulatedVenue {
         let Some(limit) = limit else {
             // Only the two aggressing arms an order with no limit price can reach, and `Expire`,
             // are reachable: `Rest` and `FillAndRest` need somewhere to rest, which such an order
-            // has not got, and `CancelUnfilled` needs `post_only`, which the static gate already
-            // refused on a market order. The remaining arms retire the order unfilled rather than
+            // has not got, `CancelUnfilled` needs `post_only`, which the static gate already
+            // refused on a market order, and `EndImmediate` needs the order not to be marketable,
+            // which a market order always is. The remaining arms retire the order unfilled rather
             // asserting, because filling an order this function could not account for is the one
             // wrong answer.
             //
@@ -6704,9 +6735,10 @@ impl SimulatedVenue {
                 Disposition::Expire => {
                     self.expire_on_arrival(request, now, ExpiryReason::TimeInForceElapsed)
                 }
-                Disposition::FillAndRest | Disposition::CancelUnfilled | Disposition::Rest => {
-                    self.cancel_on_arrival(request, now)
-                }
+                Disposition::FillAndRest
+                | Disposition::CancelUnfilled
+                | Disposition::EndImmediate
+                | Disposition::Rest => self.cancel_on_arrival(request, now),
             };
         };
 
@@ -6742,7 +6774,10 @@ impl SimulatedVenue {
             }
             // Nothing has traded, so the whole quantity is what rests.
             Disposition::Rest => self.rest_order(request, limit, &terms, Decimal::ZERO, deadline),
+            // A post-only order that would have taken liquidity is cancelled whatever the venue
+            // does with an immediate remainder: it never asked to trade now.
             Disposition::CancelUnfilled => self.cancel_on_arrival(request, now),
+            Disposition::EndImmediate => self.end_immediate_on_arrival(request, now),
             Disposition::Expire => {
                 self.expire_on_arrival(request, now, ExpiryReason::TimeInForceElapsed)
             }
@@ -7423,10 +7458,10 @@ impl SimulatedVenue {
 
     /// Retires an order that asked to work only on arrival and could not, having traded nothing.
     ///
-    /// Reached by a non-marketable [`TimeInForce::ImmediateOrCancel`] or
-    /// [`TimeInForce::FillOrKill`], and by a `post_only` order that would have taken liquidity.
-    /// Nothing was reserved and nothing traded, so this owes no balance restatement -- only the
-    /// terminal response.
+    /// Reached by a `post_only` order that would have taken liquidity, and by the venue's
+    /// [`ImmediateRemainder::Cancelled`] ending of an order that could not trade at once (see
+    /// [`end_immediate_on_arrival`](Self::end_immediate_on_arrival)). Nothing was reserved and
+    /// nothing traded, so this owes no balance restatement -- only the terminal response.
     fn cancel_on_arrival(
         &mut self,
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
@@ -7465,15 +7500,38 @@ impl SimulatedVenue {
         )
     }
 
-    /// Retires an order whose [`TimeInForce::GoodTillDate`] deadline had already passed when it
-    /// arrived.
+    /// Retires an order that asked to trade at once on arrival and traded nothing, as the venue's
+    /// [`ImmediateRemainder`] says: [`cancel_on_arrival`](Self::cancel_on_arrival), or
+    /// [`expire_on_arrival`](Self::expire_on_arrival) with the reason [`immediate_ending`] gives.
     ///
-    /// Such an order is never rested, and never traded -- not even when the book would have filled
-    /// it, since an order past its deadline has stopped working and whether it *could* have traded
-    /// is not a question this venue asks. With no independent clock, deadlines are swept only when
-    /// a driver advances it or feeds it a market, so an order accepted past its own deadline would
-    /// work until something else happened to touch the venue -- and if nothing did, for the rest of
-    /// the run. Retiring it here makes the deadline mean what it says.
+    /// Reached by a non-marketable [`TimeInForce::ImmediateOrCancel`] or
+    /// [`TimeInForce::FillOrKill`], and by an order of either time in force, or a market order,
+    /// whose book had no size to give it.
+    fn end_immediate_on_arrival(
+        &mut self,
+        request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
+        now: Timestamp,
+    ) -> (
+        Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
+        Option<OpenOrderNotifications>,
+    ) {
+        match immediate_ending(self.immediate_remainder, request.state.kind) {
+            Unfilled::Cancelled => self.cancel_on_arrival(request, now),
+            Unfilled::Expired(reason) => self.expire_on_arrival(request, now, reason),
+        }
+    }
+
+    /// Retires an order the venue ends on arrival having traded nothing, and reports it expired
+    /// for `reason`. Reached by an order whose [`TimeInForce::GoodTillDate`] deadline had already
+    /// passed, by a taker the venue's execution range stopped, and by an order that could not
+    /// trade at once under [`ImmediateRemainder::Expired`].
+    ///
+    /// An order past its deadline is never rested, and never traded -- not even when the book
+    /// would have filled it, since an order past its deadline has stopped working and whether it
+    /// *could* have traded is not a question this venue asks. With no independent clock, deadlines
+    /// are swept only when a driver advances it or feeds it a market, so an order accepted past its
+    /// own deadline would work until something else happened to touch the venue -- and if nothing
+    /// did, for the rest of the run. Retiring it here makes the deadline mean what it says.
     ///
     /// Reported as expired rather than rejected because nothing was wrong with the request: its
     /// price, size and funding were never examined, and calling it a rejection would tell a
@@ -7647,8 +7705,10 @@ impl SimulatedVenue {
                 Remainder::Rest { limit, deadline } => {
                     self.rest_order(request, limit, terms, Decimal::ZERO, deadline)
                 }
+                // Ended as the venue ends an immediate remainder: a market order's, or an
+                // immediate-or-cancel or fill-or-kill limit order's, whichever it is.
                 Remainder::Cancel | Remainder::Kill => {
-                    self.cancel_on_arrival(request, time_exchange)
+                    self.end_immediate_on_arrival(request, time_exchange)
                 }
             };
         }
@@ -7903,26 +7963,23 @@ impl SimulatedVenue {
                 OrderState::fully_filled(filled)
             }
 
-            // A market order has no limit price, so its remainder has nothing to rest at and
-            // retires carrying what did trade -- which is what `Cancelled::filled_quantity` is for,
-            // and the first time this venue makes it non-zero.
+            // What is left has nowhere to wait: a market order has no limit price to rest at, and
+            // an immediate-or-cancel one retires what it could not fill. It retires carrying what
+            // did trade -- which is what `Cancelled::filled_quantity` is for, and the first time
+            // this venue makes it non-zero -- as the venue's `ImmediateRemainder` says.
             None => {
-                let cancelled = Cancelled {
-                    id: order_id,
-                    time_exchange,
-                    filled_quantity: Some(fill.quantity),
-                };
-                self.account.ack_cancelled(Order {
+                let how = immediate_ending(self.immediate_remainder, request.state.kind);
+                let ended = Order {
                     key: request.key.clone(),
                     side: request.state.side,
                     price: request.state.price,
                     quantity: request.state.quantity,
                     kind: request.state.kind,
                     time_in_force: request.state.time_in_force,
-                    state: cancelled.clone(),
-                });
-
-                OrderState::inactive(cancelled)
+                    state: (),
+                };
+                self.ack_unfilled(ended, how, order_id, time_exchange, Some(fill.quantity))
+                    .state
             }
         }
     }
@@ -9288,10 +9345,13 @@ enum Disposition {
     FillOrNothing,
     /// Join the book and wait to be crossed.
     Rest,
-    /// Retire immediately having traded nothing, because the order asked to work only now and
-    /// could not: a non-marketable `ImmediateOrCancel` or `FillOrKill`, or a `post_only` order
-    /// that would have taken liquidity.
+    /// Retire immediately having traded nothing, because a `post_only` order would have taken
+    /// liquidity. Always [`Cancelled`], whatever the venue's [`ImmediateRemainder`].
     CancelUnfilled,
+    /// Retire immediately having traded nothing, because an `ImmediateOrCancel` or `FillOrKill`
+    /// order asked to work only now and was not marketable. Ended as the venue's
+    /// [`ImmediateRemainder`] says.
+    EndImmediate,
     /// Retire immediately having traded nothing, because the order's own deadline has passed.
     Expire,
 }
@@ -9347,7 +9407,7 @@ fn disposition(
             _ => Disposition::FillAndCancel,
         },
 
-        TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill => Disposition::CancelUnfilled,
+        TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill => Disposition::EndImmediate,
 
         _ => Disposition::Rest,
     }
@@ -9421,7 +9481,8 @@ enum Remainder {
         /// [`RestingOrder::deadline`].
         deadline: Option<Timestamp>,
     },
-    /// Retires as [`Cancelled`], carrying whatever did trade.
+    /// Retires carrying whatever did trade, as the venue's [`ImmediateRemainder`] says:
+    /// [`Cancelled`], or [`Expired`].
     Cancel,
     /// Nothing trades at all. An order that cannot be filled in full would rather be filled not at
     /// all, so there is never a remainder for this arm to dispose of -- only a whole order to
@@ -9812,12 +9873,35 @@ impl<'a> ShortSale<'a> {
 }
 
 /// How [`SimulatedVenue::end_unfilled`] ends an order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Unfilled {
     /// As [`Cancelled`].
     Cancelled,
-    /// As [`Expired`]: a taker the execution range stopped.
-    Expired,
+    /// As [`Expired`], for this reason.
+    Expired(ExpiryReason),
+}
+
+/// How the venue ends an order's part that could not trade at once, under `policy`: a limit
+/// order's with an immediate time in force, or a market order's.
+///
+/// The reason follows whether the order carries a limit price: one that does asked to trade now
+/// at that price and could not ([`ExpiryReason::ImmediateUnfilled`]), and one that does not left
+/// what the book had no size for ([`ExpiryReason::InsufficientLiquidity`]), whatever its time in
+/// force. This venue takes only market and limit orders today; the other kinds are sorted the same
+/// way so that one added later cannot fall into the wrong reason unnoticed.
+fn immediate_ending(policy: ImmediateRemainder, kind: OrderKind) -> Unfilled {
+    match policy {
+        ImmediateRemainder::Cancelled => Unfilled::Cancelled,
+        ImmediateRemainder::Expired => Unfilled::Expired(match kind {
+            OrderKind::Limit | OrderKind::StopLimit { .. } | OrderKind::TakeProfitLimit { .. } => {
+                ExpiryReason::ImmediateUnfilled
+            }
+            OrderKind::Market
+            | OrderKind::Stop { .. }
+            | OrderKind::TakeProfit { .. }
+            | OrderKind::TrailingStop { .. } => ExpiryReason::InsufficientLiquidity,
+        }),
+    }
 }
 
 /// Why [`Reentry::Refused`] refused an order.
@@ -22414,6 +22498,7 @@ mod tests {
     mod expiry_day_cutoff;
     mod fees;
     mod halt;
+    mod immediate_remainder;
     mod lapse;
     mod liquidation;
     mod options;
