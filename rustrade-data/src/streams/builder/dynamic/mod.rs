@@ -1423,6 +1423,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_nothing_serves_is_unsupported_before_its_subscriber_is_asked_for() {
+        let every = every_subscriber();
+        let none = DynamicSubscribers::default();
+        let mut unsupported = 0;
+
+        for exchange in every_exchange() {
+            for sub_kind in sub_kinds() {
+                let batches = || {
+                    vec![vec![subscription(
+                        exchange,
+                        MarketDataInstrumentKind::Spot,
+                        sub_kind,
+                    )]]
+                };
+                if !matches!(route(batches(), &every), Err(DataError::Unsupported { .. })) {
+                    continue;
+                }
+                unsupported += 1;
+                // Without any subscriber, the answer is still that nothing serves the pair, not
+                // that a subscriber is missing.
+                assert!(
+                    matches!(route(batches(), &none), Err(DataError::Unsupported { .. })),
+                    "{exchange} ({sub_kind}) is unsupported with every subscriber but not without"
+                );
+            }
+        }
+
+        // Guards against the loop passing vacuously.
+        assert!(
+            unsupported > 30,
+            "only {unsupported} pairs were unsupported"
+        );
+    }
+
+    #[test]
     fn every_pair_the_router_serves_is_accepted_by_the_support_matrix() {
         let subscribers = every_subscriber();
         let mut served = 0;

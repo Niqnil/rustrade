@@ -10,11 +10,12 @@ use crate::exchange::hyperliquid::{Hyperliquid, HyperliquidSpot};
 #[cfg(feature = "lse")]
 use crate::exchange::lse::{
     LseCaEquities, LseCfd, LseCrypto, LseEquities, LseEuEquities, LseFutures, LseFx, LseOptions,
-    LseUkEquities, live::LseSubscriber,
+    LseUkEquities, live::LseSubscriber, market::LseInstrument,
 };
 #[cfg(feature = "massive")]
 use crate::exchange::massive::{
     MassiveCrypto, MassiveForex, MassiveOptions, MassiveStocks, MassiveSubscriber,
+    market::MassiveInstrument,
 };
 use crate::{
     Identifier,
@@ -58,7 +59,9 @@ use crate::{
 };
 #[cfg(feature = "alpaca")]
 use crate::{
-    exchange::alpaca::{AlpacaCrypto, AlpacaIex, AlpacaSip, AlpacaSubscriber},
+    exchange::alpaca::{
+        AlpacaCrypto, AlpacaIex, AlpacaSip, AlpacaSubscriber, market::AlpacaInstrument,
+    },
     subscription::{price_band::PriceBands, trading_status::TradingStatuses},
 };
 use fnv::FnvHashMap;
@@ -450,100 +453,11 @@ where
                 return Err(feature_disabled(exchange, "hyperliquid"));
             }
 
-            // Every Alpaca group takes a clone of the ONE subscriber supplied, so the groups on each
-            // feed share its connection to it: Alpaca allows an account one per feed.
             #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaCrypto, Trades) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaCrypto::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            // Alpaca's top of book is its quote, read from the `quotes` channel.
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaCrypto, L1) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaCrypto::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaIex, Trades) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaIex::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaIex, L1) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaIex::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaSip, Trades) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaSip::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaSip, L1) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaSip::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            // Trading status and Limit Up-Limit Down bands: the stock feeds only.
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaIex, SubKind::TradingStatuses) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaIex::default(),
-                TradingStatuses,
-                subs,
-                tx(&txs.trading_statuses, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaIex, SubKind::PriceBands) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaIex::default(),
-                PriceBands,
-                subs,
-                tx(&txs.price_bands, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaSip, SubKind::TradingStatuses) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaSip::default(),
-                TradingStatuses,
-                subs,
-                tx(&txs.trading_statuses, exchange),
-                options,
-            ),
-            #[cfg(feature = "alpaca")]
-            (ExchangeId::AlpacaSip, SubKind::PriceBands) => group(
-                alpaca(subscribers, exchange)?,
-                AlpacaSip::default(),
-                PriceBands,
-                subs,
-                tx(&txs.price_bands, exchange),
-                options,
-            ),
+            (ExchangeId::AlpacaCrypto | ExchangeId::AlpacaIex | ExchangeId::AlpacaSip, _) => {
+                route_alpaca(exchange, sub_kind, subs, txs, subscribers, options)?
+            }
+
             #[cfg(not(feature = "alpaca"))]
             (
                 ExchangeId::AlpacaCrypto | ExchangeId::AlpacaIex | ExchangeId::AlpacaSip,
@@ -556,155 +470,20 @@ where
                 return Err(feature_disabled(exchange, "alpaca"));
             }
 
-            // Every London Strategic Edge group takes a clone of the ONE subscriber supplied, so
-            // they all share its connection: the provider allows a key a single socket.
             #[cfg(feature = "lse")]
-            (ExchangeId::LseFx, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseFx::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseFx, L1) => group(
-                lse(subscribers, exchange)?,
-                LseFx::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseCrypto, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseCrypto::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseCrypto, L1) => group(
-                lse(subscribers, exchange)?,
-                LseCrypto::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseEquities, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseEquities::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseEquities, L1) => group(
-                lse(subscribers, exchange)?,
-                LseEquities::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseFutures, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseFutures::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseFutures, L1) => group(
-                lse(subscribers, exchange)?,
-                LseFutures::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseCfd, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseCfd::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseCfd, L1) => group(
-                lse(subscribers, exchange)?,
-                LseCfd::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseUkEquities, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseUkEquities::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseUkEquities, L1) => group(
-                lse(subscribers, exchange)?,
-                LseUkEquities::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            // European bids and asks are modelled, not quoted, so there is no L1 arm; the support
-            // matrix refuses one.
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseEuEquities, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseEuEquities::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseCaEquities, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseCaEquities::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseCaEquities, L1) => group(
-                lse(subscribers, exchange)?,
-                LseCaEquities::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            // Options publish no quote, so there is no L1 arm; the support matrix refuses one.
-            #[cfg(feature = "lse")]
-            (ExchangeId::LseOptions, Trades) => group(
-                lse(subscribers, exchange)?,
-                LseOptions::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
+            (
+                ExchangeId::LseCaEquities
+                | ExchangeId::LseCfd
+                | ExchangeId::LseCrypto
+                | ExchangeId::LseEquities
+                | ExchangeId::LseEuEquities
+                | ExchangeId::LseFutures
+                | ExchangeId::LseFx
+                | ExchangeId::LseOptions
+                | ExchangeId::LseUkEquities,
+                _,
+            ) => route_lse(exchange, sub_kind, subs, txs, subscribers, options)?,
+
             #[cfg(not(feature = "lse"))]
             (
                 ExchangeId::LseFx
@@ -720,110 +499,15 @@ where
                 return Err(feature_disabled(exchange, "lse"));
             }
 
-            // Every Massive group takes a clone of the ONE subscriber supplied, so the groups on each
-            // cluster share its connection to it: past its per-cluster cap, Massive closes the
-            // older connection. The top of book is the cluster's quote channel, and the candle
-            // interval, Sec1 or Min1, picks its aggregate channel; see the Binance candle arm.
             #[cfg(feature = "massive")]
-            (ExchangeId::MassiveStocks, Trades) => group(
-                massive(subscribers, exchange)?,
-                MassiveStocks::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveStocks, L1) => group(
-                massive(subscribers, exchange)?,
-                MassiveStocks::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveStocks, SubKind::Candles { interval }) => group(
-                massive(subscribers, exchange)?,
-                MassiveStocks::default(),
-                Candles { interval },
-                subs,
-                tx(&txs.candles, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveCrypto, Trades) => group(
-                massive(subscribers, exchange)?,
-                MassiveCrypto::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveCrypto, L1) => group(
-                massive(subscribers, exchange)?,
-                MassiveCrypto::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveCrypto, SubKind::Candles { interval }) => group(
-                massive(subscribers, exchange)?,
-                MassiveCrypto::default(),
-                Candles { interval },
-                subs,
-                tx(&txs.candles, exchange),
-                options,
-            ),
-            // Forex publishes no trades, so there is no trades arm; the support matrix refuses one.
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveForex, L1) => group(
-                massive(subscribers, exchange)?,
-                MassiveForex::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveForex, SubKind::Candles { interval }) => group(
-                massive(subscribers, exchange)?,
-                MassiveForex::default(),
-                Candles { interval },
-                subs,
-                tx(&txs.candles, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveOptions, Trades) => group(
-                massive(subscribers, exchange)?,
-                MassiveOptions::default(),
-                PublicTrades,
-                subs,
-                tx(&txs.trades, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveOptions, L1) => group(
-                massive(subscribers, exchange)?,
-                MassiveOptions::default(),
-                OrderBooksL1,
-                subs,
-                tx(&txs.l1s, exchange),
-                options,
-            ),
-            #[cfg(feature = "massive")]
-            (ExchangeId::MassiveOptions, SubKind::Candles { interval }) => group(
-                massive(subscribers, exchange)?,
-                MassiveOptions::default(),
-                Candles { interval },
-                subs,
-                tx(&txs.candles, exchange),
-                options,
-            ),
+            (
+                ExchangeId::MassiveCrypto
+                | ExchangeId::MassiveForex
+                | ExchangeId::MassiveOptions
+                | ExchangeId::MassiveStocks,
+                _,
+            ) => route_massive(exchange, sub_kind, subs, txs, subscribers, options)?,
+
             #[cfg(not(feature = "massive"))]
             (
                 ExchangeId::MassiveStocks | ExchangeId::MassiveCrypto | ExchangeId::MassiveOptions,
@@ -836,6 +520,391 @@ where
             (exchange, sub_kind) => return Err(DataError::Unsupported { exchange, sub_kind }),
         })
     }
+}
+
+/// [`Route::route`] for the Alpaca exchanges, each group to its connector.
+///
+/// Every Alpaca group takes a clone of the ONE subscriber supplied, so the groups on each feed
+/// share its connection to it: Alpaca allows an account one per feed.
+///
+/// A pair none of its connectors serves is [`DataError::Unsupported`], checked before the
+/// subscriber, as for every other exchange.
+#[cfg(feature = "alpaca")]
+fn route_alpaca<Instrument>(
+    exchange: ExchangeId,
+    sub_kind: SubKind,
+    subs: Vec<Subscription<ExchangeId, Instrument, SubKind>>,
+    txs: &Txs<Instrument::Key>,
+    subscribers: &DynamicSubscribers,
+    options: MarketStreamOptions,
+) -> Result<GroupFuture, DataError>
+where
+    Instrument: InstrumentData + Display + Send + Sync + 'static + AlpacaInstrument,
+    Instrument::Key: Debug + Clone + PartialEq + Send + Sync + 'static,
+{
+    use SubKind::{OrderBooksL1 as L1, PublicTrades as Trades};
+
+    Ok(match (exchange, sub_kind) {
+        (ExchangeId::AlpacaCrypto, Trades) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaCrypto::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        // Alpaca's top of book is its quote, read from the `quotes` channel.
+        (ExchangeId::AlpacaCrypto, L1) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaCrypto::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaIex, Trades) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaIex::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaIex, L1) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaIex::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaSip, Trades) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaSip::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaSip, L1) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaSip::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        // Trading status and Limit Up-Limit Down bands: the stock feeds only.
+        (ExchangeId::AlpacaIex, SubKind::TradingStatuses) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaIex::default(),
+            TradingStatuses,
+            subs,
+            tx(&txs.trading_statuses, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaIex, SubKind::PriceBands) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaIex::default(),
+            PriceBands,
+            subs,
+            tx(&txs.price_bands, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaSip, SubKind::TradingStatuses) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaSip::default(),
+            TradingStatuses,
+            subs,
+            tx(&txs.trading_statuses, exchange),
+            options,
+        ),
+        (ExchangeId::AlpacaSip, SubKind::PriceBands) => group(
+            alpaca(subscribers, exchange)?,
+            AlpacaSip::default(),
+            PriceBands,
+            subs,
+            tx(&txs.price_bands, exchange),
+            options,
+        ),
+        (exchange, sub_kind) => return Err(DataError::Unsupported { exchange, sub_kind }),
+    })
+}
+
+/// [`Route::route`] for the London Strategic Edge exchanges, each group to its connector.
+///
+/// Every London Strategic Edge group takes a clone of the ONE subscriber supplied, so they all
+/// share its connection: the provider allows a key a single socket.
+///
+/// A pair none of its connectors serves is [`DataError::Unsupported`], checked before the
+/// subscriber, as for every other exchange.
+#[cfg(feature = "lse")]
+fn route_lse<Instrument>(
+    exchange: ExchangeId,
+    sub_kind: SubKind,
+    subs: Vec<Subscription<ExchangeId, Instrument, SubKind>>,
+    txs: &Txs<Instrument::Key>,
+    subscribers: &DynamicSubscribers,
+    options: MarketStreamOptions,
+) -> Result<GroupFuture, DataError>
+where
+    Instrument: InstrumentData + Display + Send + Sync + 'static + LseInstrument,
+    Instrument::Key: Debug + Clone + PartialEq + Send + Sync + 'static,
+{
+    use SubKind::{OrderBooksL1 as L1, PublicTrades as Trades};
+
+    Ok(match (exchange, sub_kind) {
+        (ExchangeId::LseFx, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseFx::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseFx, L1) => group(
+            lse(subscribers, exchange)?,
+            LseFx::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::LseCrypto, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseCrypto::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseCrypto, L1) => group(
+            lse(subscribers, exchange)?,
+            LseCrypto::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::LseEquities, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseEquities::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseEquities, L1) => group(
+            lse(subscribers, exchange)?,
+            LseEquities::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::LseFutures, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseFutures::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseFutures, L1) => group(
+            lse(subscribers, exchange)?,
+            LseFutures::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::LseCfd, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseCfd::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseCfd, L1) => group(
+            lse(subscribers, exchange)?,
+            LseCfd::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::LseUkEquities, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseUkEquities::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseUkEquities, L1) => group(
+            lse(subscribers, exchange)?,
+            LseUkEquities::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        // European bids and asks are modelled, not quoted, so there is no L1 arm; the support
+        // matrix refuses one.
+        (ExchangeId::LseEuEquities, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseEuEquities::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseCaEquities, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseCaEquities::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::LseCaEquities, L1) => group(
+            lse(subscribers, exchange)?,
+            LseCaEquities::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        // Options publish no quote, so there is no L1 arm; the support matrix refuses one.
+        (ExchangeId::LseOptions, Trades) => group(
+            lse(subscribers, exchange)?,
+            LseOptions::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (exchange, sub_kind) => return Err(DataError::Unsupported { exchange, sub_kind }),
+    })
+}
+
+/// [`Route::route`] for the Massive exchanges, each group to its connector.
+///
+/// Every Massive group takes a clone of the ONE subscriber supplied, so the groups on each cluster
+/// share its connection to it: past its per-cluster cap, Massive closes the older connection. The
+/// top of book is the cluster's quote channel, and the candle interval, Sec1 or Min1, picks its
+/// aggregate channel; see the Binance candle arm.
+///
+/// A pair none of its connectors serves is [`DataError::Unsupported`], checked before the
+/// subscriber, as for every other exchange.
+#[cfg(feature = "massive")]
+fn route_massive<Instrument>(
+    exchange: ExchangeId,
+    sub_kind: SubKind,
+    subs: Vec<Subscription<ExchangeId, Instrument, SubKind>>,
+    txs: &Txs<Instrument::Key>,
+    subscribers: &DynamicSubscribers,
+    options: MarketStreamOptions,
+) -> Result<GroupFuture, DataError>
+where
+    Instrument: InstrumentData + Display + Send + Sync + 'static + MassiveInstrument,
+    Instrument::Key: Debug + Clone + PartialEq + Send + Sync + 'static,
+{
+    use SubKind::{OrderBooksL1 as L1, PublicTrades as Trades};
+
+    Ok(match (exchange, sub_kind) {
+        (ExchangeId::MassiveStocks, Trades) => group(
+            massive(subscribers, exchange)?,
+            MassiveStocks::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveStocks, L1) => group(
+            massive(subscribers, exchange)?,
+            MassiveStocks::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveStocks, SubKind::Candles { interval }) => group(
+            massive(subscribers, exchange)?,
+            MassiveStocks::default(),
+            Candles { interval },
+            subs,
+            tx(&txs.candles, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveCrypto, Trades) => group(
+            massive(subscribers, exchange)?,
+            MassiveCrypto::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveCrypto, L1) => group(
+            massive(subscribers, exchange)?,
+            MassiveCrypto::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveCrypto, SubKind::Candles { interval }) => group(
+            massive(subscribers, exchange)?,
+            MassiveCrypto::default(),
+            Candles { interval },
+            subs,
+            tx(&txs.candles, exchange),
+            options,
+        ),
+        // Forex publishes no trades, so there is no trades arm; the support matrix refuses one.
+        (ExchangeId::MassiveForex, L1) => group(
+            massive(subscribers, exchange)?,
+            MassiveForex::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveForex, SubKind::Candles { interval }) => group(
+            massive(subscribers, exchange)?,
+            MassiveForex::default(),
+            Candles { interval },
+            subs,
+            tx(&txs.candles, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveOptions, Trades) => group(
+            massive(subscribers, exchange)?,
+            MassiveOptions::default(),
+            PublicTrades,
+            subs,
+            tx(&txs.trades, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveOptions, L1) => group(
+            massive(subscribers, exchange)?,
+            MassiveOptions::default(),
+            OrderBooksL1,
+            subs,
+            tx(&txs.l1s, exchange),
+            options,
+        ),
+        (ExchangeId::MassiveOptions, SubKind::Candles { interval }) => group(
+            massive(subscribers, exchange)?,
+            MassiveOptions::default(),
+            Candles { interval },
+            subs,
+            tx(&txs.candles, exchange),
+            options,
+        ),
+        (exchange, sub_kind) => return Err(DataError::Unsupported { exchange, sub_kind }),
+    })
 }
 
 /// Build the future initialising one group's stream on `exchange`, with `options`, and forwarding
