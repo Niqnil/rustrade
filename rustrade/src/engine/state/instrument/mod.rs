@@ -1026,8 +1026,9 @@ pub struct InstrumentState<
     /// When a fill arrives and no `Open`/`CancelInFlight` order matches the exchange
     /// `OrderId`, but at least one `OpenInFlight` order exists, the fill is buffered here.
     /// When an order's ack names its exchange `OrderId` -- reporting it `Open`, fully filled,
-    /// cancelled or expired -- fills with that `OrderId` are replayed in order through the normal
-    /// routing path.
+    /// cancelled or expired -- or a report moves an acknowledged order to an exchange `OrderId` not
+    /// yet indexed (a replace followed, or an order adopted), fills with that `OrderId` are replayed
+    /// in order through the normal routing path.
     ///
     /// In `OmsMode::Netting` this field is always empty (netting positions use a fixed key;
     /// fill-before-ack does not cause split slots).
@@ -1705,9 +1706,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // Two kinds of update settle the CID <-> OrderId mapping, and both must drive (a) and
         // (b) below: a transition out of OpenInFlight that carries the exchange OrderId, which
         // learns the mapping, and a terminal update on an order the venue has acknowledged, which
-        // is about to lose it. `Cancelled` and `Expired` drive only the first: for an acknowledged
-        // order they end, `cleanup_routing_tables` has already moved the routing a late fill needs
-        // to `retired_routing`, so re-indexing it would add nothing.
+        // is about to lose it. `Cancelled` and `Expired` drive only the first, and the new venue
+        // order id case below: for an acknowledged order they end under its known id,
+        // `cleanup_routing_tables` has already moved the routing a late fill needs to
+        // `retired_routing`, so re-indexing it would add nothing.
         //
         // FullyFilled is not an edge case: a venue that answers the REST open with an
         // already-filled order reports the fill and the ack in the same response, and never
