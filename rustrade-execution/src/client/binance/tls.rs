@@ -107,12 +107,15 @@ impl BinanceTls {
 }
 
 /// aws-lc-rs's default provider with `X25519MLKEM768` moved to the front of its key exchange
-/// groups, the others kept in their order.
+/// groups, the others kept in rustls's default order.
 ///
-/// The client sends a key share for the first group only, so the order is what makes the
-/// exchange post-quantum against a server that supports it, without a second round trip.
-/// Set here rather than by rustls's `prefer-post-quantum` feature, whose default has changed
-/// between rustls releases and which would apply to every rustls user in a downstream build.
+/// The client sends a key share for the first group, plus one for its X25519 half, so the order
+/// is what makes the exchange post-quantum against a server that supports it, and a server that
+/// does not still answers without a second round trip. rustls 0.23.48 and later already put
+/// `X25519MLKEM768` first by default, where this sort changes nothing; it is kept for a
+/// downstream build on an earlier 0.23 release without `prefer-post-quantum`, whose default puts
+/// it last. The classical
+/// fallback follows rustls's default (from 0.23.48: SECP384R1, X25519, SECP256R1).
 fn post_quantum_first() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // Stable, so the classical groups keep their relative order.
@@ -141,6 +144,9 @@ mod tests {
         let reordered = names(&post_quantum_first());
 
         assert_eq!(reordered.first(), Some(&NamedGroup::X25519MLKEM768));
+        // The locked rustls puts it first by default too, as the clients built on reqwest and
+        // tokio-tungstenite rely on: a lock update that loses this fails here.
+        assert_eq!(names(&default).first(), Some(&NamedGroup::X25519MLKEM768));
         let classical = |names: Vec<NamedGroup>| {
             names
                 .into_iter()

@@ -331,7 +331,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without an extra round trip. On a host with no readable CA certificate the clients keep the SDK's
   default TLS and log one error. On Linux the trust store is read once per process, when the first
   client is constructed. REST stays on HTTP/1.1. The margin account stream, which does not connect
-  through binance-sdk, is unchanged. OpenSSL stays linked: binance-sdk enables it unconditionally
+  through binance-sdk, keeps the workspace's own WebSocket TLS (post-quantum first from rustls
+  0.23.48). OpenSSL stays linked: binance-sdk enables it unconditionally
   for its WebSocket.
 
 - **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
@@ -542,6 +543,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature's dependency tree; the default features do not. A `RawValue` read out of a `Map` also
   skipped validation; this library reads its raw values from text, which that advisory does not
   affect. An application that locks its own dependencies should update `serde_json` too.
+
+- **`Cargo.lock` takes `rustls` 0.23.48, whose TLS connections offer the post-quantum hybrid
+  key exchange first.** With 0.23.46 the HTTPS and WebSocket clients built on `reqwest` and
+  `tokio-tungstenite` offered X25519MLKEM768 last and sent no key share for it, so a server that
+  accepted the X25519 share it was sent settled on a classical exchange, which recorded traffic
+  could be decrypted against once quantum computers break it. 0.23.48 offers X25519MLKEM768
+  first in every build, and then SECP384R1 ahead of X25519. That reaches the Alpaca clients, the
+  data providers' clients, the Hyperliquid market-data stream and the Binance margin account
+  stream; Binance's REST and WS-API clients already offered it first through their own rustls
+  configuration, and Hyperliquid's execution and historical clients use the Hyperliquid SDK's
+  older TLS stack, which this does not change. The hybrid key share makes the ClientHello about
+  1.2 KB larger, so a server or middlebox that cannot handle it now fails to connect; an
+  application that needs the old order can build its own rustls configuration. The lock file is
+  not published with the library: an application that locks its own dependencies takes this with
+  `cargo update -p rustls`.
+
+- **`Cargo.lock` takes `pin-project-lite` 0.2.19.** Every release from 0.2.7 to 0.2.18,
+  including the locked 0.2.17, is yanked: the macro accepted a `project_replace` together with a
+  `PinnedDrop`, which can break the pinning drop guarantee, and accepted a handwritten `Drop`
+  beside a `PinnedDrop` disabled by `cfg`, which bypasses its checks. No crate in this workspace
+  uses `pin-project-lite` directly; only dependencies do.
 
 ## [0.24.0] - 2026-12-03
 
