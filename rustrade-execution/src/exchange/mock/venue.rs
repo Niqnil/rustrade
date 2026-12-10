@@ -9893,13 +9893,18 @@ fn immediate_ending(policy: ImmediateRemainder, kind: OrderKind) -> Unfilled {
     match policy {
         ImmediateRemainder::Cancelled => Unfilled::Cancelled,
         ImmediateRemainder::Expired => Unfilled::Expired(match kind {
-            OrderKind::Limit | OrderKind::StopLimit { .. } | OrderKind::TakeProfitLimit { .. } => {
-                ExpiryReason::ImmediateUnfilled
-            }
+            OrderKind::Limit
+            | OrderKind::StopLimit { .. }
+            | OrderKind::TakeProfitLimit { .. }
+            | OrderKind::TrailingStopLimit { .. }
+            | OrderKind::TrailingStopFixedLimit { .. } => ExpiryReason::ImmediateUnfilled,
+            // `ConditionalUnresolved` is only read back from a venue, never placed, so it never
+            // reaches a venue's matching; it sits with the kinds that carry no limit of their own.
             OrderKind::Market
             | OrderKind::Stop { .. }
             | OrderKind::TakeProfit { .. }
-            | OrderKind::TrailingStop { .. } => ExpiryReason::InsufficientLiquidity,
+            | OrderKind::TrailingStop { .. }
+            | OrderKind::ConditionalUnresolved { .. } => ExpiryReason::InsufficientLiquidity,
         }),
     }
 }
