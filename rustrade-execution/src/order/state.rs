@@ -424,12 +424,18 @@ pub enum ExpiryReason {
     /// The order asked to trade at once (immediate-or-cancel, fill-or-kill) and some or all of
     /// its quantity could not. Which of the two it was is the order's own time in force.
     ///
-    /// Reported by Binance. The simulated venue does not: it reports such a remainder as
-    /// [`Cancelled`] today, so a backtest and Binance differ on this ending.
+    /// Reported by Binance. A simulated venue reports it under
+    /// [`ImmediateRemainder::Expired`](crate::fill::ImmediateRemainder::Expired), for a limit
+    /// order; by default it reports such a remainder as [`Cancelled`], as Alpaca and IBKR do.
     ImmediateUnfilled,
     /// The book held too little to match the order.
     ///
-    /// Reported by Binance. The simulated venue never does.
+    /// Reported by Binance. Its documentation does not say which orders get it; a market order
+    /// the book could not fill in full is the likely case, but that has not been observed on its
+    /// testnet, whose books are too deep to exhaust. A simulated venue reports it under
+    /// [`ImmediateRemainder::Expired`](crate::fill::ImmediateRemainder::Expired), for a market
+    /// order whose leftover the book had no size for; by default it reports that leftover as
+    /// [`Cancelled`].
     InsufficientLiquidity,
     /// The order would have traded at a price outside the venue's execution range, so what it had
     /// not filled expired.

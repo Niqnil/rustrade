@@ -21,14 +21,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     good-till-date time, a session close, or one already past on arrival), `InstrumentExpired`
     for an option's expiry, `OutsideExecutionRange` for a taker the execution range stopped,
     `AmendedToFilled` for an amend down to the fill, and `RunEnded` for an order still held when
-    the data ends. It still reports an IOC or FOK remainder as `Cancelled`, where Binance reports
-    it as expired.
+    the data ends. By default it still reports an IOC or FOK remainder as `Cancelled`, where
+    Binance reports it as expired; `MockExecutionConfig::immediate_remainder` selects the Binance
+    ending (#1196).
   - The Binance spot and margin clients read it from the account stream's `eR`, and the spot REST
     order lookups, placement answers and cancel-replace legs from `expiryReason`. The status
     `EXPIRED_IN_MATCH` is `SelfTradePrevention`, from the status alone: Binance sends no reason
     with it. An unknown code is `Other` with the code as sent, warned about on its first
     occurrence and every 1000th. Margin REST reads none: the SDK's margin models have no such
     field. A malformed `eR` costs the reason alone, never the report.
+
+- **A simulated venue can end an immediate remainder as expired** (`rustrade-execution`, #1196).
+  The new `MockExecutionConfig::immediate_remainder` (`ImmediateRemainder`, with
+  `with_immediate_remainder`) says how the venue ends the part of an order that was asked to
+  trade now and could not. `Cancelled`, the default, is today's behaviour, as Alpaca and IBKR
+  report it. `Expired` is Binance spot's: the order's last state is `Expired`, with
+  `ExpiryReason::ImmediateUnfilled` for an immediate-or-cancel or fill-or-kill limit order's
+  unfilled part (not marketable on arrival, a partial fill, a fill-or-kill the book was too thin
+  for) and `ExpiryReason::InsufficientLiquidity` for a market order's leftover the book had no
+  size for. It applies on arrival and to a market order held for the next bar or for a fresh
+  market, including one a bar with nothing traded in it drops. Fills, balances, reservations and
+  the order of the events are the same under both settings; the order's last state differs, so a
+  later cancel of it is answered `OrderAlreadyExpired` rather than `OrderAlreadyCancelled`. A
+  `post_only` order that would have taken liquidity, a cancel, and an order a liquidation cancels
+  stay `Cancelled`. Binance documents that it expires a market order's leftover but not with which
+  reason, and Binance's testnet books are too deep to exhaust, so the market-order reason is the
+  closest one Binance names, unconfirmed.
 
 - **Reference-price bands in the simulated venue** (`rustrade-execution`, `rustrade`). A venue
   such as Binance spot bounds orders and trades by a band around a reference price it works out
@@ -252,9 +270,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Expired`, with its reason. A report too short to describe the order whole is still an
   `OrderCancelled`, with a warning, so the order is not left held live. A consumer that read an
   expiry from `OrderCancelled` must read it from the snapshot. Such a snapshot is not deduplicated
-  as an `OrderCancelled` was. The simulated venue still ends an IOC or FOK remainder as
-  `Cancelled`, so for that ending a backtest and the live Binance stream now differ, where both
-  reported it as cancelled before.
+  as an `OrderCancelled` was. By default the simulated venue still ends an IOC or FOK remainder
+  as `Cancelled`, so for that ending a backtest and the live Binance stream now differ, where both
+  reported it as cancelled before. Setting `MockExecutionConfig::immediate_remainder` to `Expired`
+  makes the simulated venue end it as Binance does (#1196).
 
 - **The Binance clients' `load_rules` read `PERCENT_PRICE_BY_SIDE`** (`rustrade-execution`,
   `binance`), or the older `PERCENT_PRICE`, into `OrderRules::reference_band`'s entry band,

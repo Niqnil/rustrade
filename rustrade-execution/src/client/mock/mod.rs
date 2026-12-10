@@ -11,7 +11,10 @@ use crate::{
     exercise::{ExerciseAck, ExerciseInstruction},
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
-    fill::{BandPolicy, HaltPolicy, MarketOrderTiming, SimFillConfig, StaleMarketPolicy},
+    fill::{
+        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, SimFillConfig,
+        StaleMarketPolicy,
+    },
     margin::SpotMarginConfig,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
@@ -147,6 +150,19 @@ pub struct MockExecutionConfig {
     /// never limits anything.
     #[serde(default)]
     pub band_policy: BandPolicy,
+    /// How the mock exchange ends the part of an immediate-or-cancel or fill-or-kill order that
+    /// could not trade, and the part of a market order the book had no size left for.
+    ///
+    /// Defaults to [`ImmediateRemainder::Cancelled`]: it ends them as cancelled, as Alpaca and IBKR
+    /// do. [`ImmediateRemainder::Expired`] ends them as expired instead, as Binance spot does, with
+    /// an [`ExpiryReason`](crate::order::state::ExpiryReason) that names which. Its fills, the
+    /// balances it holds and releases, and the events and their order are the same; the order's
+    /// last state differs, which a later lookup reports, and a later cancel or amend of it is
+    /// answered with
+    /// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) or
+    /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) to match.
+    #[serde(default)]
+    pub immediate_remainder: ImmediateRemainder,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -426,6 +442,7 @@ impl MockExecutionConfig {
             stale_market: StaleMarketPolicy::default(),
             halt_policy: HaltPolicy::default(),
             band_policy: BandPolicy::default(),
+            immediate_remainder: ImmediateRemainder::default(),
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -503,6 +520,16 @@ impl MockExecutionConfig {
     pub fn with_band_policy(self, band_policy: BandPolicy) -> Self {
         Self {
             band_policy,
+            ..self
+        }
+    }
+
+    /// This config with its [`immediate_remainder`](Self::immediate_remainder) set to
+    /// `immediate_remainder`.
+    #[must_use]
+    pub fn with_immediate_remainder(self, immediate_remainder: ImmediateRemainder) -> Self {
+        Self {
+            immediate_remainder,
             ..self
         }
     }
@@ -1862,6 +1889,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_config_without_an_immediate_remainder_cancels() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        );
+        assert_eq!(config.immediate_remainder, ImmediateRemainder::Cancelled);
+
+        let config = config.with_immediate_remainder(ImmediateRemainder::Expired);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["immediate_remainder"], serde_json::json!("Expired"));
+        let read: MockExecutionConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.immediate_remainder, ImmediateRemainder::Expired);
+
+        json.as_object_mut().unwrap().remove("immediate_remainder");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.immediate_remainder, ImmediateRemainder::Cancelled);
+    }
+
+    #[test]
     fn an_amend_config_declares_what_it_allows_and_never_a_trigger() {
         let full = AmendConfig::FULL.support();
         assert_eq!(
@@ -2089,6 +2140,7 @@ mod tests {
         .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
         .with_stale_market(stale_market)
         .with_halt_policy(HaltPolicy::Reject)
+        .with_immediate_remainder(ImmediateRemainder::Expired)
         .with_spot_margin(spot_margin.clone())
         .with_fee_asset(fee_asset.clone())
         .with_long_option_expiry(LongOptionExpiry::Lapse)
@@ -2118,6 +2170,7 @@ mod tests {
         );
         assert_eq!(config.stale_market, stale_market);
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
+        assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);
         assert_eq!(config.spot_margin, Some(spot_margin));
         assert_eq!(config.fee_asset, Some(fee_asset));
         assert_eq!(config.long_option_expiry, LongOptionExpiry::Lapse);

@@ -242,8 +242,10 @@ pub enum MarketOrderTiming {
     /// [`NextBarPrice`] picks, priced by the venue's [`FillModel`] and moved by its slippage like
     /// any other taker fill. The fill is costed afresh, and an order the account can no longer
     /// afford is cancelled and reported. Its time in force decides the rest as on arrival:
-    /// immediate-or-cancel keeps what the bar's size allows and cancels the remainder,
-    /// fill-or-kill trades all of it or nothing. The fill is stamped at the bar's instant.
+    /// immediate-or-cancel keeps what the bar's size allows and ends the remainder, fill-or-kill
+    /// trades all of it or nothing, and a market order's leftover is dropped, each ended as
+    /// [`ImmediateRemainder`] says (cancelled by default). The fill is stamped at the bar's
+    /// instant.
     ///
     /// # When the data ends first
     /// An order still held when its driver runs out of data is retired as expired, filled
@@ -387,7 +389,8 @@ pub enum StaleMarketPolicy {
     /// can cross it as it crosses any resting order. On a fresh market a limit order is decided on
     /// arrival, as without this policy. A bar reported with zero volume releases nothing: the
     /// orders held for it wait for the next bar something traded in, except an immediate-or-cancel
-    /// or fill-or-kill order, which the bar cancels, since it had nothing to trade. An
+    /// or fill-or-kill order, which the bar ends as [`ImmediateRemainder`] says, since it had
+    /// nothing to trade. An
     /// immediate-or-cancel or fill-or-kill order arriving on a stale market is rejected, as above.
     ///
     /// # Needs a market feed
@@ -421,9 +424,10 @@ pub enum StaleMarketPolicy {
 ///   is amended. Only the side an order trades toward bounds it: see
 ///   [`VenuePriceBand::limit_for`].
 /// - **A market order trades as if the band's limit were its own.** What the market cannot fill
-///   within the band is cancelled, an immediate-or-cancel order keeping what it got, and a
-///   fill-or-kill order is cancelled whole unless all of it fills within the band. So is a market
-///   order the venue held for the next bar or a fresh market, when it is released.
+///   within the band is ended as [`ImmediateRemainder`] says (cancelled by default), an
+///   immediate-or-cancel order keeping what it got, and a fill-or-kill order is ended whole unless
+///   all of it fills within the band. So is a market order the venue held for the next bar or a
+///   fresh market, when it is released.
 /// - **Cancels always pass,** and an order's own terms never change: the venue reports the limit
 ///   it was sent with, and holds what the order would cost at that limit.
 ///
@@ -501,8 +505,8 @@ pub enum BandPolicy {
 /// - **Orders already held wait.** A market order held for the next bar under
 ///   [`MarketOrderTiming::NextBar`], or an order held for a fresh market under
 ///   [`StaleMarketPolicy::Wait`], is released only after the resume. A bar during the halt
-///   releases nothing, and cancels the immediate-or-cancel and fill-or-kill orders held for it,
-///   as a bar with nothing traded in it does.
+///   releases nothing, and ends the immediate-or-cancel and fill-or-kill orders held for it as
+///   [`ImmediateRemainder`] says (cancelled by default), as a bar with nothing traded in it does.
 ///
 /// # The resume
 /// The venue resumes on the feed's report that the instrument trades again, but matches only
@@ -580,6 +584,68 @@ pub enum HaltPolicy {
     /// holds orders, an order arriving is queued for the open, whatever the feed reports, as a
     /// broker queues it overnight without knowing whether the instrument will trade at the open.
     Reject,
+}
+
+/// How a simulated venue ends the part of an order that was asked to trade now and could not, as
+/// [`MockExecutionConfig::immediate_remainder`] selects. Defaults to
+/// [`Cancelled`](Self::Cancelled).
+///
+/// # What it covers
+/// - **An immediate-or-cancel or fill-or-kill limit order's unfilled part,** all or some of it: the
+///   order was not marketable on arrival, or the book held less than its quantity (an
+///   immediate-or-cancel order keeps what it got, a fill-or-kill order trades nothing).
+/// - **A market order's leftover,** the part the book had no size left to fill, which has no limit
+///   price to rest at.
+///
+/// What the order filled, what it held and released, and the events and their order are the same
+/// under both settings. What differs is the order's last state, from
+/// [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) to
+/// [`Expired`](crate::order::state::InactiveOrderState::Expired), which a later lookup of the
+/// order reports, and so the answer to a later cancel or amend of it:
+/// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) under
+/// `Cancelled`, and
+/// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) under `Expired`.
+///
+/// # What it does not cover
+/// Every other ending stays [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled)
+/// under both settings: a cancel the sender asked for, a post-only order that would have taken
+/// liquidity, an order the account could no longer afford, one the venue could not price, and one
+/// a liquidation or an expiry sell-out cancels. An order that reaches its own deadline, the end of
+/// the run, or the venue's execution range expires with its own reason under both.
+///
+/// `#[non_exhaustive]`: other venues' endings may be added.
+///
+/// Serialised as the variant's name (`"Cancelled"`, `"Expired"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+///
+/// [`MockExecutionConfig::immediate_remainder`]: crate::client::mock::MockExecutionConfig::immediate_remainder
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum ImmediateRemainder {
+    /// End it as [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled), carrying what
+    /// the order filled, as Alpaca and IBKR do.
+    #[default]
+    Cancelled,
+
+    /// End it as [`Expired`](crate::order::state::InactiveOrderState::Expired), carrying what the
+    /// order filled, as Binance spot does.
+    ///
+    /// The reason follows the order's kind:
+    /// - **A limit order** (immediate-or-cancel or fill-or-kill) expires with
+    ///   [`ImmediateUnfilled`], as Binance reports it.
+    /// - **A market order** expires with [`InsufficientLiquidity`]: a market order carries no time
+    ///   in force on Binance, and what it leaves unfilled is what the book had no size for.
+    ///   Binance documents that it expires such an order, but not which reason it gives; this
+    ///   one is the closest Binance names, and has not been observed on its testnet. It also
+    ///   covers a market order the venue's price band ([`BandPolicy`]) stops, and a held
+    ///   immediate market order that a bar with nothing traded in it, or a halted bar, drops.
+    ///
+    /// [`ImmediateUnfilled`]: crate::order::state::ExpiryReason::ImmediateUnfilled
+    /// [`InsufficientLiquidity`]: crate::order::state::ExpiryReason::InsufficientLiquidity
+    Expired,
 }
 
 impl NextBarPrice {
