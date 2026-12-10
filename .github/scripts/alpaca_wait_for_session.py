@@ -14,7 +14,8 @@ ends at 360 minutes, so a longer wait is split across chained jobs, each calling
 budget:
 - When the budget runs out first, it exits 0 so the next job carries on; with --final it exits 1.
 - With --horizon, it exits 1 at once when the next open is further away than that many minutes
-  (a market holiday, or a run that started after the close), instead of waiting out the budget.
+  (a market holiday or a weekend, or a run too far from the open for the jobs left), instead of
+  waiting out the budget.
 
 Needs ALPACA_API_KEY and ALPACA_SECRET_KEY. Prints only clock times.
 """
