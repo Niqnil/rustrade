@@ -2204,8 +2204,9 @@ impl ExecutionClient for AlpacaClient {
     ///   ([`OrderReport::state_only`]). One whose side or type cannot be read is sent as an
     ///   [`AccountEventKind::OrderCancelled`] instead, with a warning, so its end is not lost.
     /// - **`canceled`**: an [`AccountEventKind::OrderCancelled`]. That includes an
-    ///   immediate-or-cancel order's unfilled remainder, which Alpaca sends as an `expired` event
-    ///   while the order says `canceled` (observed on paper for a crypto order).
+    ///   immediate-or-cancel crypto order that filled nothing, which Alpaca sent on paper as an
+    ///   `expired` event while the order said `canceled`. Any other status is reported as an
+    ///   [`AccountEventKind::OrderCancelled`] too, with a warning.
     ///
     /// # Rejected orders
     ///
@@ -6092,7 +6093,7 @@ fn ws_order_snapshot(
 /// How [`ws_ended_snapshot`] ends the order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WsEnding {
-    /// An order replaced, a replacement Alpaca rejected, or a `canceled` status.
+    /// An order replaced, or a replacement Alpaca rejected.
     Cancelled,
     /// An `expired` status.
     Expired,
@@ -6158,8 +6159,8 @@ fn ws_ended_snapshot(
 }
 
 /// The cancel of `order`, from a `trade_updates` payload, with what filled (`None` when unknown),
-/// under `cid` and `order_id`: for a `canceled` or `expired` event whose order is `canceled`, and
-/// for an ended order [`ws_ended_snapshot`] cannot build.
+/// under `cid` and `order_id`: for a `canceled` or `expired` event whose order's status is not
+/// `expired`, and for an ended order [`ws_ended_snapshot`] cannot build.
 fn ws_cancelled_event(
     order: &AlpacaOrderWs<'_>,
     instrument: InstrumentNameExchange,
@@ -6456,8 +6457,17 @@ fn convert_trade_update_at(
 
         "canceled" | "expired" => {
             // Ended as the order's status says, as a REST read of it reports it, not as the event
-            // is named: Alpaca sends `expired` for an immediate-or-cancel order's unfilled
-            // remainder while the order itself says `canceled`.
+            // is named: on paper, Alpaca sent `expired` for a crypto immediate-or-cancel order
+            // that filled nothing while the order itself said `canceled`.
+            if order.status != "expired" && order.status != "canceled" {
+                warn!(
+                    order_id = %order.id,
+                    event = %event_str,
+                    status = %order.status,
+                    "Alpaca WS: an ended order's status is neither expired nor canceled, so its \
+                     end is reported as OrderCancelled"
+                );
+            }
             if order.status == "expired" {
                 if let Some(expired) = ws_ended_snapshot(
                     order,
@@ -9176,25 +9186,72 @@ mod tests {
         ));
     }
 
-    /// An expired order whose side does not parse still ends, as a cancel, so its end is not lost.
+    /// An expired order whose side or type does not parse still ends, as a cancel with what it
+    /// filled, so its end is not lost.
     #[test]
     fn an_unreadable_expired_order_still_ends_as_a_cancel() {
-        let mut order = make_order_ws("ord-x", "AAPL", "sideways", "0");
-        order.status = SmolStr::new("expired");
-        let update = AlpacaTradeUpdate {
-            event: SmolStr::new("expired"),
-            execution_id: None,
-            previous_execution_id: None,
-            order,
-            price: None,
-            qty: None,
-            timestamp: Some("2025-04-18T20:00:00Z"),
-        };
-        let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
-        let AccountEventKind::OrderCancelled(response) = event.kind else {
-            panic!("expected OrderCancelled, got {:?}", event.kind);
-        };
-        assert!(response.state.is_ok());
+        for (side, order_type) in [("sideways", "limit"), ("buy", "iceberg")] {
+            let mut order = make_order_ws("ord-x", "AAPL", side, "1");
+            order.order_type = SmolStr::new(order_type);
+            order.status = SmolStr::new("expired");
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new("expired"),
+                execution_id: None,
+                previous_execution_id: None,
+                order,
+                price: None,
+                qty: None,
+                timestamp: Some("2025-04-18T20:00:00Z"),
+            };
+            let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+            let AccountEventKind::OrderCancelled(response) = event.kind else {
+                panic!(
+                    "{side}/{order_type}: expected OrderCancelled, got {:?}",
+                    event.kind
+                );
+            };
+            assert_eq!(
+                response.key.cid,
+                ClientOrderId::new("ord-x"),
+                "{side}/{order_type}"
+            );
+            assert!(
+                matches!(
+                    response.state,
+                    Ok(Cancelled {
+                        filled_quantity: Some(filled),
+                        ..
+                    }) if filled == Decimal::ONE
+                ),
+                "{side}/{order_type}: {:?}",
+                response.state
+            );
+        }
+    }
+
+    /// A `canceled` or `expired` event whose order's status is neither still ends the order, as
+    /// a cancel.
+    #[test]
+    fn an_ended_order_with_another_status_ends_as_a_cancel() {
+        for event_name in ["canceled", "expired"] {
+            let mut order = make_order_ws("ord-y", "AAPL", "buy", "0");
+            order.status = SmolStr::new("pending_cancel");
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new(event_name),
+                execution_id: None,
+                previous_execution_id: None,
+                order,
+                price: None,
+                qty: None,
+                timestamp: Some("2025-04-18T20:00:00Z"),
+            };
+            let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+            assert!(
+                matches!(&event.kind, AccountEventKind::OrderCancelled(response) if response.state.is_ok()),
+                "{event_name}: {:?}",
+                event.kind
+            );
+        }
     }
 
     /// An ended order whose `filled_qty` does not parse reports its fill unknown, not zero; a

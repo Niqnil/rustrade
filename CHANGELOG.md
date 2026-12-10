@@ -280,8 +280,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same order reads `Expired`. It is now an `OrderSnapshot` of the order as `Expired`, with
   what it filled and no reason (Alpaca gives none), stating none of its terms. A payload whose side
   or type cannot be read is still an `OrderCancelled`, with a warning. The stream now ends an order
-  by its status, not by the event's name: Alpaca sends an `expired` event for an
-  immediate-or-cancel order's unfilled remainder while the order says `canceled`, and that stays an
+  by its status, not by the event's name: on paper, Alpaca sent an `expired` event for a crypto
+  immediate-or-cancel order that filled nothing while the order said `canceled`, and that stays an
   `OrderCancelled`, as REST reports it. A consumer that read an expiry from `OrderCancelled` must
   read it from the snapshot.
 
