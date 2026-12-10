@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`OccSymbol`, an option contract's OCC symbol** (`rustrade-instrument`, #1202). It spells a
+  contract's root, expiration date, call or put, and strike as `SPY261218C00600000`, and reads
+  one back. `OccSymbol::new` refuses what the symbol cannot carry: a root that is empty, longer
+  than six characters or holds whitespace, an expiration outside 2000–2099, or a strike that is
+  not positive, finer than a thousandth, or 100,000 or more. `OccSymbol::parse` (and `FromStr`)
+  reads the unpadded spelling and the padded one, where the root is padded with spaces to six
+  characters. `Display` writes the unpadded spelling and `padded()` the padded one. The
+  expiration is a calendar date (`jiff::civil::Date`): a caller holding an expiry instant
+  converts it in the time zone it means. It serialises as the unpadded string. The Alpaca
+  client, and the London Strategic Edge and Massive connectors, now read and write their
+  symbols through it, which changes a few edge cases:
+  - Alpaca treats a symbol as an option contract only when it names a real date and a positive
+    strike, in any letter case: `aapl250620c00200000` is now an option order, while an OCC-shaped
+    symbol with month 13 is no longer looked up as an option contract.
+  - `lse::options::rest_symbol` also takes a padded ticker.
+  - A Massive or London Strategic Edge option instrument whose root is longer than six characters
+    has no symbol, as one whose strike cannot be spelled already had none.
+
 - **An expired order says why** (`rustrade-execution`, `rustrade`, #1183). `Expired` gains
   `reason: Option<ExpiryReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
   `ExpiryReason` is `#[non_exhaustive]`: `TimeInForceElapsed`, `InstrumentExpired`,

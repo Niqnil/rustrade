@@ -1,3 +1,6 @@
+/// OCC option symbols: [`OccSymbol`](occ::OccSymbol).
+pub mod occ;
+
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};

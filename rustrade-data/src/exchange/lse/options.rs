@@ -68,9 +68,12 @@ use async_stream::try_stream;
 use futures::{Stream, StreamExt};
 use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
-use rustrade_instrument::{exchange::ExchangeId, instrument::kind::option::OptionKind};
+use rustrade_instrument::{
+    exchange::ExchangeId,
+    instrument::kind::option::{OptionKind, occ::OccSymbol},
+};
 use serde::{Deserialize, Serialize};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use tracing::debug;
 
 /// How long after a moment the provider's print tape is taken to be complete up to it.
@@ -92,12 +95,6 @@ const MAX_FLOW_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// Rows asked for per page of the print tape: the provider's maximum.
 const FLOW_PAGE_ROWS: u32 = 5000;
-
-/// Length of an OSI symbol's suffix: `YYMMDD`, `C`/`P` and an eight-digit strike.
-const OSI_SUFFIX_LEN: usize = 15;
-
-/// Width the REST selection pads an option root to.
-const REST_ROOT_WIDTH: usize = 6;
 
 /// One option contract, as the provider identifies it.
 #[non_exhaustive]
@@ -130,7 +127,7 @@ impl LseOptionContract {
                  and a positive strike"
             ),
         })?;
-        let (kind, strike, expiry) = (parsed.kind, parsed.strike, parsed.expiry);
+        let (kind, strike, expiry) = (parsed.kind(), parsed.strike(), parsed.expiration());
 
         Ok(Self {
             ticker,
@@ -148,15 +145,11 @@ impl LseOptionContract {
     }
 }
 
-/// An OSI ticker as the REST selection spells it, or `None` if `ticker` is not an OSI symbol or
-/// its root is longer than the padded width.
+/// An OSI ticker as the REST selection spells it, [`OccSymbol::padded`]: root padded to six
+/// characters. `None` if `ticker` is not an OSI symbol ([`OccSymbol::parse`] refuses it, as it
+/// does a root longer than six characters).
 pub fn rest_symbol(ticker: &str) -> Option<SmolStr> {
-    let root = osi::root(ticker)?;
-    if root.len() > REST_ROOT_WIDTH {
-        return None;
-    }
-    let suffix = &ticker[ticker.len() - OSI_SUFFIX_LEN..];
-    Some(format_smolstr!("{root:<REST_ROOT_WIDTH$}{suffix}"))
+    OccSymbol::parse(ticker).ok().map(|symbol| symbol.padded())
 }
 
 /// One executed option trade, with the Greeks of the minute it traded in.
