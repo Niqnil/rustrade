@@ -516,9 +516,10 @@ impl BinanceSpot {
     /// One symbol's failure fails the whole load.
     ///
     /// # Errors
-    /// As [`load_rules`](Self::load_rules), and for a reference calculation request Binance
-    /// refuses for any reason but the symbol having no reference price, a calculation of a type
-    /// this library does not know, or an arithmetic mean with no positive bucket count and width.
+    /// As [`load_rules`](Self::load_rules), and for a failed `executionRules` request, a
+    /// reference calculation request Binance refuses for any reason but the symbol having no
+    /// reference price, a calculation of a type this library does not know, or an arithmetic
+    /// mean with no positive bucket count and width.
     pub async fn load_rules_with_reference_bands(
         &self,
         instruments: &[InstrumentNameExchange],
