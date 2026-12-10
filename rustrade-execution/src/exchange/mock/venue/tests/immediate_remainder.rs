@@ -45,7 +45,7 @@ struct Run {
     events: Vec<UnindexedAccountEvent>,
     ended: Ending,
     venue: SimulatedVenue,
-    cid: ClientOrderId,
+    key: UnindexedOrderKey,
 }
 
 impl Run {
@@ -53,7 +53,7 @@ impl Run {
     fn arrived(venue: SimulatedVenue, outcome: OpenOutcome) -> Self {
         Self {
             ended: ending(&outcome.response.state),
-            cid: outcome.response.key.cid,
+            key: outcome.response.key,
             events: outcome.events,
             venue,
         }
@@ -66,7 +66,7 @@ impl Run {
         assert_eq!(order.key.cid, ClientOrderId::new(cid));
         Self {
             ended: ending(&order.state),
-            cid: order.key.cid.clone(),
+            key: order.key.clone(),
             events,
             venue,
         }
@@ -87,20 +87,30 @@ impl Run {
             .collect()
     }
 
+    /// A cancel of the order after it ended, and the venue's answer to it.
+    fn cancel_again(&mut self) -> UnindexedOrderResponseCancel {
+        let outcome = self.venue.cancel_order(OrderEvent {
+            key: self.key.clone(),
+            state: RequestCancel { id: None },
+        });
+        assert!(outcome.events.is_empty(), "a refused cancel moves nothing");
+        outcome.response
+    }
+
     /// Whether the venue's ledger, which answers a later lookup, records the order as it was
     /// reported.
     fn ledger_agrees(&self) -> bool {
         self.venue
             .account
-            .order_ended(&self.cid)
+            .order_ended(&self.key.cid)
             .is_some_and(|ended| ending_of(&ended.state) == self.ended)
     }
 }
 
 /// Runs `scenario` under both settings and checks they differ only in how the order ended: the
-/// same events in the same order, the same balances, nothing left open, and the ledger recording
-/// each ending as reported. `filled` is what the order filled, and `reason` is the one `Expired`
-/// gives.
+/// same events in the same order, the same balances, nothing left open, the ledger recording each
+/// ending as reported, and a later cancel answered by how the order ended. `filled` is what the
+/// order filled, and `reason` is the one `Expired` gives.
 fn assert_only_the_ending_differs(
     scenario: impl Fn(ImmediateRemainder) -> Run,
     filled: &str,
@@ -135,6 +145,25 @@ fn assert_only_the_ending_differs(
         assert!(run.venue.orders_open(&[]).unwrap().is_empty());
         assert!(!run.venue.account.orders().holds(&instrument_name()));
     }
+
+    // A later cancel is answered by how the order ended, so it is the one place the two differ
+    // beyond the order's own state.
+    let mut cancelled = cancelled;
+    let mut expired = expired;
+    assert!(
+        matches!(
+            cancelled.cancel_again().state,
+            Err(OrderError::Rejected(ApiError::OrderAlreadyCancelled))
+        ),
+        "a cancel of an order that ended cancelled"
+    );
+    assert!(
+        matches!(
+            expired.cancel_again().state,
+            Err(OrderError::Rejected(ApiError::OrderAlreadyExpired))
+        ),
+        "a cancel of an order that ended expired"
+    );
 }
 
 // -------------------------------------------------------------------------------------------
@@ -663,4 +692,151 @@ fn a_held_order_the_account_can_no_longer_afford_is_cancelled_under_either_setti
         );
         assert!(run.ledger_agrees());
     }
+}
+
+#[test]
+fn a_held_market_order_the_release_cannot_price_is_cancelled_under_either_setting() {
+    for policy in [ImmediateRemainder::Cancelled, ImmediateRemainder::Expired] {
+        let config = spot_config_with_fill(
+            "10",
+            "1000000",
+            maker_taker_fee(),
+            SimFillConfig::BidAsk(BidAskFillModel),
+        )
+        .with_stale_market(StaleMarketPolicy::Wait { max_age: MAX_AGE })
+        .with_immediate_remainder(policy);
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        advance(&mut venue, time(1));
+        assert!(
+            venue
+                .apply_market(
+                    &instrument_name(),
+                    MarketObservation::new(book("47800", "47900")),
+                    time(1)
+                )
+                .is_empty()
+        );
+
+        // The market is now stale, so a patient market order is held for a fresh observation.
+        advance(&mut venue, time(12));
+        let held = venue.open_order(market_order("held", Side::Buy, "1", gtc()));
+        assert!(matches!(held.response.state, OrderState::Active(_)));
+
+        // The fresh observation shows a bid and no offer: a buy cannot be priced from it.
+        let one_sided = MarketSnapshot {
+            best_bid: Some(d("47800")),
+            best_ask: None,
+            last_price: None,
+        };
+        let events = venue.apply_market(
+            &instrument_name(),
+            MarketObservation::new(one_sided),
+            time(13),
+        );
+        let run = Run::held(venue, events, "held");
+        assert_eq!(
+            run.ended,
+            Ending::Cancelled {
+                filled: Some(Decimal::ZERO)
+            },
+            "{policy:?}"
+        );
+        assert_eq!(run.events.len(), 1, "the released hold: {:?}", run.events);
+        assert!(run.ledger_agrees());
+    }
+}
+
+#[test]
+fn an_order_a_liquidation_cancels_is_cancelled_under_either_setting() {
+    use crate::margin::{MarginEffect, SpotMarginConfig, SpotMarginLiquidation};
+    for policy in [ImmediateRemainder::Cancelled, ImmediateRemainder::Expired] {
+        let config = config_from_balances(
+            vec![funded(base(), Decimal::ZERO), funded(quote(), d("10000"))],
+            FeeModelConfig::default(),
+        )
+        .with_spot_margin(
+            SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow)
+                .unwrap()
+                .with_liquidation(SpotMarginLiquidation::new(d("1.1"), d("0")).unwrap())
+                .unwrap(),
+        )
+        .with_immediate_remainder(policy);
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        advance(&mut venue, time(1));
+        let tick = |venue: &mut SimulatedVenue, price: &str, seconds: i64| {
+            venue.apply_market(
+                &instrument_name(),
+                MarketObservation::new(traded(price)),
+                time(seconds),
+            )
+        };
+        assert!(tick(&mut venue, "10000", 1).is_empty());
+        // A short, and a sell resting above the market that the liquidation will cancel.
+        assert_eq!(
+            filled_trade(&venue.open_order(sell_request("1", None))).quantity,
+            d("1")
+        );
+        let rested = venue.open_order(limit_request("resting", Side::Sell, "0.1", "20000", gtc()));
+        assert!(matches!(rested.response.state, OrderState::Active(_)));
+
+        let events = tick(&mut venue, "18200", 2);
+
+        let cancelled = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                AccountEventKind::OrderSnapshot(report)
+                    if report.0.order.key.cid == ClientOrderId::new("resting") =>
+                {
+                    Some(ending(&report.0.order.state))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cancelled,
+            [Ending::Cancelled {
+                filled: Some(Decimal::ZERO)
+            }],
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
+fn a_market_order_the_price_band_stops_expires_for_want_of_liquidity() {
+    assert_only_the_ending_differs(
+        |policy| {
+            let config = spot_config("10", "10000", FeeModelConfig::default())
+                .with_immediate_remainder(policy);
+            let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+            advance(&mut venue, time(1));
+            let snapshot = book("99", "101");
+            assert!(
+                venue
+                    .apply_market(
+                        &instrument_name(),
+                        MarketObservation::new(snapshot),
+                        time(1)
+                    )
+                    .is_empty()
+            );
+            // The band tops out at 100, and the 101 offer is beyond it.
+            assert!(
+                venue
+                    .apply_market(
+                        &instrument_name(),
+                        MarketObservation::new(snapshot)
+                            .with_fresh(false)
+                            .with_band(Some(VenuePriceBand::new(Some(d("100")), Some(d("98"))))),
+                        time(2)
+                    )
+                    .is_empty()
+            );
+            let outcome = venue.open_order(buy_request("1", None));
+            assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+            Run::arrived(venue, outcome)
+        },
+        "0",
+        ExpiryReason::InsufficientLiquidity,
+    );
 }

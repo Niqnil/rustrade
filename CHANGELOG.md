@@ -39,11 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ExpiryReason::ImmediateUnfilled` for an immediate-or-cancel or fill-or-kill limit order's
   unfilled part (not marketable on arrival, a partial fill, a fill-or-kill the book was too thin
   for) and `ExpiryReason::InsufficientLiquidity` for a market order's leftover the book had no
-  size for. It applies on arrival and to a market order held for the next bar. Fills, balances,
-  reservations and the order of the events are the same under both settings. A `post_only` order
-  that would have taken liquidity, a cancel, and a refusal stay `Cancelled`. Binance documents that
-  it expires a market order's leftover but not with which reason, and Binance's testnet books are
-  too deep to exhaust, so the market-order reason is the closest one Binance names, unconfirmed.
+  size for. It applies on arrival and to a market order held for the next bar or for a fresh
+  market, including one a bar with nothing traded in it drops. Fills, balances, reservations and
+  the order of the events are the same under both settings; the order's last state differs, so a
+  later cancel of it is answered `OrderAlreadyExpired` rather than `OrderAlreadyCancelled`. A
+  `post_only` order that would have taken liquidity, a cancel, and a refusal stay `Cancelled`.
+  Binance documents that it expires a market order's leftover but not with which reason, and
+  Binance's testnet books are too deep to exhaust, so the market-order reason is the closest one
+  Binance names, unconfirmed.
 
 - **Reference-price bands in the simulated venue** (`rustrade-execution`, `rustrade`). A venue
   such as Binance spot bounds orders and trades by a band around a reference price it works out

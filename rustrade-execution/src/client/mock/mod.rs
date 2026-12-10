@@ -155,9 +155,11 @@ pub struct MockExecutionConfig {
     ///
     /// Defaults to [`ImmediateRemainder::Cancelled`]: it ends them as cancelled, as Alpaca and IBKR
     /// do. [`ImmediateRemainder::Expired`] ends them as expired instead, as Binance spot does, with
-    /// an [`ExpiryReason`](crate::order::state::ExpiryReason) that names which. Only the order's
-    /// last state differs: its fills, the balances it holds and releases, and the events and their
-    /// order are the same.
+    /// an [`ExpiryReason`](crate::order::state::ExpiryReason) that names which. Its fills, the
+    /// balances it holds and releases, and the events and their order are the same; the order's
+    /// last state differs, and so does the answer to a later cancel or lookup of it
+    /// ([`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) or
+    /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired)).
     #[serde(default)]
     pub immediate_remainder: ImmediateRemainder,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account

@@ -597,10 +597,14 @@ pub enum HaltPolicy {
 /// - **A market order's leftover,** the part the book had no size left to fill, which has no limit
 ///   price to rest at.
 ///
-/// Only the order's last state changes, from
+/// What the order filled, what it held and released, and the events and their order are the same
+/// under both settings. What differs is the order's last state, from
 /// [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) to
-/// [`Expired`](crate::order::state::InactiveOrderState::Expired). What it filled, what it held and
-/// released, and the events and their order are the same under both.
+/// [`Expired`](crate::order::state::InactiveOrderState::Expired), and so the answer to a later
+/// lookup of the order, and to a later cancel of it:
+/// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) under
+/// `Cancelled`, and
+/// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) under `Expired`.
 ///
 /// # What it does not cover
 /// Every other ending stays [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled)
@@ -610,6 +614,10 @@ pub enum HaltPolicy {
 /// with its own reason under both.
 ///
 /// `#[non_exhaustive]`: other venues' endings may be added.
+///
+/// Serialised as the variant's name (`"Cancelled"`, `"Expired"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
 ///
 /// [`MockExecutionConfig::immediate_remainder`]: crate::client::mock::MockExecutionConfig::immediate_remainder
 #[derive(
@@ -631,7 +639,9 @@ pub enum ImmediateRemainder {
     /// - **A market order** expires with [`InsufficientLiquidity`]: a market order carries no time
     ///   in force on Binance, and what it leaves unfilled is what the book had no size for.
     ///   Binance documents that it expires such an order, but not which reason it gives; this
-    ///   one is the closest Binance names, and has not been observed on its testnet.
+    ///   one is the closest Binance names, and has not been observed on its testnet. It also
+    ///   covers a market order the venue's price band ([`BandPolicy`]) stops, and a held
+    ///   immediate market order that a bar with nothing traded in it, or a halted bar, drops.
     ///
     /// [`ImmediateUnfilled`]: crate::order::state::ExpiryReason::ImmediateUnfilled
     /// [`InsufficientLiquidity`]: crate::order::state::ExpiryReason::InsufficientLiquidity
