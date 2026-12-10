@@ -21,6 +21,9 @@ use std::time::Duration;
 ///
 /// While the instrument has no reference, neither band is enforced, as Binance does.
 ///
+/// The Binance spot client's `load_rules_with_reference_bands` loads a symbol's whole band from
+/// the venue; `load_rules` fills only the entry band, from the symbol's listing.
+///
 /// # Who enforces it
 /// - [`OrderRules::check`](super::OrderRules::check) does not: it holds no reference price. A
 ///   caller that holds one it trusts checks the entry band with

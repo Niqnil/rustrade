@@ -653,7 +653,11 @@ impl BinanceMargin {
     /// pair's spot rules, which Binance margin has no endpoint for. Their
     /// [`amend`](OrderRules::amend) rule is the spot listing's: Binance margin amends nothing, so
     /// a simulated venue standing in for it refuses every amend through its
-    /// [`AmendConfig`](crate::client::mock::AmendConfig), whatever that rule says.
+    /// [`AmendConfig`](crate::client::mock::AmendConfig), whatever that rule says. Their
+    /// [`reference_band`](OrderRules::reference_band) has only its entry band, from the listing's
+    /// percent-price filter;
+    /// [`BinanceSpot::load_rules_with_reference_bands`](crate::client::binance::BinanceSpot::load_rules_with_reference_bands)
+    /// completes it.
     pub async fn load_rules(
         &self,
         instruments: &[InstrumentNameExchange],

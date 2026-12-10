@@ -477,11 +477,54 @@ impl BinanceSpot {
     /// here, not as an unchecked order. Binance refuses the whole request if one symbol is not
     /// listed. Holds nothing back when [`BinanceSpotConfig::pre_send_rules`] is
     /// [`PreSendRules::Off`]: the rules are returned but not used.
+    ///
+    /// Each one's [`reference_band`](OrderRules::reference_band) has only its entry band, from the
+    /// listing's percent-price filter;
+    /// [`load_rules_with_reference_bands`](Self::load_rules_with_reference_bands) completes it.
     pub async fn load_rules(
         &self,
         instruments: &[InstrumentNameExchange],
     ) -> Result<HashMap<InstrumentNameExchange, OrderRules>, UnindexedClientError> {
         self.rules.load(instruments).await
+    }
+
+    /// Load the order rules of `instruments` from Binance now, as
+    /// [`load_rules`](Self::load_rules) does, with each one's
+    /// [`reference_band`](OrderRules::reference_band) complete, for a simulated venue standing in
+    /// for Binance Spot to enforce: pass them to
+    /// [`MockExecutionConfig::with_order_rules_from`](crate::client::mock::MockExecutionConfig::with_order_rules_from).
+    ///
+    /// The entry band comes from `exchangeInfo`'s `PERCENT_PRICE_BY_SIDE` (or `PERCENT_PRICE`), as
+    /// in `load_rules`; the execution range from `GET /api/v3/executionRules`; and where the
+    /// reference comes from, from `GET /api/v3/referencePrice/calculation`:
+    /// - the matching engine's arithmetic mean of trade prices over `bucketCount ×
+    ///   bucketWidthMs` becomes [`ReferenceSource::TradeMean`](crate::rules::ReferenceSource::TradeMean)
+    ///   over that window;
+    /// - a reference set outside the matching engine (`EXTERNAL`, such as an index) becomes
+    ///   [`ReferenceSource::Reported`](crate::rules::ReferenceSource::Reported): a simulated venue
+    ///   then enforces the bands only while its feed reports the reference;
+    /// - a symbol with no reference price keeps the trade mean over the filter's `avgPriceMins`
+    ///   for its entry band, where Binance takes the volume-weighted average price over those
+    ///   minutes, and has no execution range, which Binance does not enforce without one.
+    ///
+    /// The bands are not checked before an order is sent: a live client has no reference price.
+    ///
+    /// # Cost
+    /// Beyond `load_rules`' one `exchangeInfo` request: one `executionRules` request (weight 2 a
+    /// symbol, at most 40), and one reference calculation request a symbol (weight 2 each), sent
+    /// one after another. Keep it out of a live client's start-up, which `load_rules` serves.
+    /// One symbol's failure fails the whole load.
+    ///
+    /// # Errors
+    /// As [`load_rules`](Self::load_rules), and for a failed `executionRules` request, a
+    /// reference calculation request Binance refuses for any reason but the symbol having no
+    /// reference price, a calculation of a type this library does not know, or an arithmetic
+    /// mean with no positive bucket count and width.
+    pub async fn load_rules_with_reference_bands(
+        &self,
+        instruments: &[InstrumentNameExchange],
+    ) -> Result<HashMap<InstrumentNameExchange, OrderRules>, UnindexedClientError> {
+        self.rules.load_with_reference_bands(instruments).await
     }
 
     /// Load the order rules of `instruments` from Binance now, as
@@ -3485,21 +3528,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let mut client = BinanceSpot::new(
-            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
-        );
-        client.rules = Arc::new(RulesLoader::new(
-            PreSendRules::Enforce,
-            Arc::new(SpotRestApi::from_config(
-                ConfigurationRestApi::builder()
-                    .api_key("key")
-                    .api_secret("secret")
-                    .base_path(server.uri())
-                    .build()
-                    .unwrap(),
-            )),
-            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
-        ));
+        let client = client_loading_rules_from(&server);
         let instrument = InstrumentNameExchange::new("BTCUSDT");
 
         for (kind, price, time_in_force) in [
@@ -3561,6 +3590,19 @@ mod tests {
             ))
             .mount(&server)
             .await;
+        let client = client_loading_rules_from(&server);
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+
+        let loaded = client.load_rules(std::slice::from_ref(&btcusdt)).await;
+        let rules = loaded.ok().and_then(|mut loaded| loaded.remove(&btcusdt));
+        assert_eq!(
+            rules.map(|rules| rules.quantity.step),
+            Some(Some(Decimal::new(1, 3)))
+        );
+    }
+
+    /// A client whose rules load from `server`.
+    fn client_loading_rules_from(server: &wiremock::MockServer) -> BinanceSpot {
         let mut client = BinanceSpot::new(
             BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
         );
@@ -3576,14 +3618,224 @@ mod tests {
             )),
             Arc::new(RateLimitTracker::new(WeightPool::Spot)),
         ));
-        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+        client
+    }
 
-        let loaded = client.load_rules(std::slice::from_ref(&btcusdt)).await;
-        let rules = loaded.ok().and_then(|mut loaded| loaded.remove(&btcusdt));
-        assert_eq!(
-            rules.map(|rules| rules.quantity.step),
-            Some(Some(Decimal::new(1, 3)))
+    /// Mounts an `exchangeInfo` listing each of `symbols` with Binance's common
+    /// `PERCENT_PRICE_BY_SIDE` (bid 0.5 to 1.2, ask 0.8 to 2, over 5 minutes).
+    async fn mount_listing(server: &wiremock::MockServer, symbols: &[&str]) {
+        let listed: Vec<_> = symbols
+            .iter()
+            .map(|symbol| {
+                serde_json::json!({
+                    "symbol": symbol, "status": "TRADING",
+                    "filters": [{"filterType": "PERCENT_PRICE_BY_SIDE",
+                        "bidMultiplierUp": "1.2", "bidMultiplierDown": "0.5",
+                        "askMultiplierUp": "2", "askMultiplierDown": "0.8", "avgPriceMins": 5}],
+                })
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"symbols": listed})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts `symbol`'s reference price calculation as answered with `status` and `body`.
+    async fn mount_calculation(
+        server: &wiremock::MockServer,
+        symbol: &str,
+        status: u16,
+        body: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/api/v3/referencePrice/calculation",
+        ))
+        .and(wiremock::matchers::query_param("symbol", symbol))
+        .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+        .expect(1)
+        .mount(server)
+        .await;
+    }
+
+    /// Each symbol's band is completed from its execution rule and reference calculation: a
+    /// matching-engine mean over its buckets, a reference set outside it taken only as reported,
+    /// and a symbol with no reference price left on the average-price mean with no execution
+    /// range, though one is listed.
+    #[tokio::test]
+    async fn load_rules_with_reference_bands_completes_each_band() {
+        use crate::rules::{Multipliers, ReferenceSource, SideMultipliers};
+
+        let server = wiremock::MockServer::start().await;
+        mount_listing(&server, &["BTCUSDT", "ETHBTC", "NEWUSDT"]).await;
+        let range = serde_json::json!({"ruleType": "PRICE_RANGE",
+            "bidLimitMultUp": "1.15", "bidLimitMultDown": "0.85",
+            "askLimitMultUp": "1.15", "askLimitMultDown": "0.85"});
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/executionRules"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"symbolRules": [
+                    {"symbol": "BTCUSDT", "rules": [range]},
+                    {"symbol": "ETHBTC", "rules": [{"ruleType": "PRICE_RANGE",
+                        "bidLimitMultUp": "1.3", "bidLimitMultDown": "0.7",
+                        "askLimitMultDown": "0"}]},
+                    {"symbol": "NEWUSDT", "rules": [range]},
+                ]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_calculation(
+            &server,
+            "BTCUSDT",
+            200,
+            serde_json::json!({"symbol": "BTCUSDT", "calculationType": "ARITHMETIC_MEAN",
+                "bucketCount": 80, "bucketWidthMs": 3750}),
+        )
+        .await;
+        mount_calculation(
+            &server,
+            "ETHBTC",
+            200,
+            serde_json::json!({"symbol": "ETHBTC", "calculationType": "EXTERNAL",
+                "externalCalculationId": 5}),
+        )
+        .await;
+        mount_calculation(
+            &server,
+            "NEWUSDT",
+            400,
+            serde_json::json!({"code": -2043, "msg": "This symbol doesn't have a reference price."}),
+        )
+        .await;
+        let client = client_loading_rules_from(&server);
+        let names = ["BTCUSDT", "ETHBTC", "NEWUSDT"].map(InstrumentNameExchange::new);
+
+        let loaded = client
+            .load_rules_with_reference_bands(&names)
+            .await
+            .unwrap();
+
+        let band = |symbol: &str| loaded[&InstrumentNameExchange::new(symbol)].reference_band;
+        let entry = SideMultipliers::new(
+            Multipliers::new(Some(Decimal::new(5, 1)), Some(Decimal::new(12, 1))),
+            Multipliers::new(Some(Decimal::new(8, 1)), Some(Decimal::TWO)),
         );
+        let symmetric = |down: i64, up: i64| {
+            let side = Multipliers::new(Some(Decimal::new(down, 2)), Some(Decimal::new(up, 2)));
+            SideMultipliers::new(side, side)
+        };
+
+        let btcusdt = band("BTCUSDT");
+        assert_eq!(btcusdt.entry, entry);
+        assert_eq!(btcusdt.execution, symmetric(85, 115));
+        assert_eq!(
+            btcusdt.reference,
+            ReferenceSource::TradeMean {
+                window: Duration::from_secs(300)
+            }
+        );
+
+        let ethbtc = band("ETHBTC");
+        assert_eq!(ethbtc.reference, ReferenceSource::Reported);
+        assert_eq!(
+            ethbtc.execution,
+            SideMultipliers::new(
+                Multipliers::new(Some(Decimal::new(7, 1)), Some(Decimal::new(13, 1))),
+                Multipliers::new(None, None),
+            ),
+            "a missing or zero multiplier leaves its end open"
+        );
+
+        let newusdt = band("NEWUSDT");
+        assert_eq!(newusdt.entry, entry);
+        assert!(newusdt.execution.is_off());
+        assert_eq!(
+            newusdt.reference,
+            ReferenceSource::TradeMean {
+                window: Duration::from_secs(300)
+            }
+        );
+        for symbol in ["BTCUSDT", "ETHBTC", "NEWUSDT"] {
+            assert_eq!(band(symbol).problem(), None, "{symbol}");
+        }
+    }
+
+    /// A calculation this library cannot turn into a reference fails the load rather than
+    /// leaving a band that would be enforced wrongly: an unknown type, or a mean with no buckets.
+    #[tokio::test]
+    async fn load_rules_with_reference_bands_refuses_a_calculation_it_cannot_read() {
+        for calculation in [
+            serde_json::json!({"symbol": "BTCUSDT", "calculationType": "MEDIAN"}),
+            serde_json::json!({"symbol": "BTCUSDT", "calculationType": "ARITHMETIC_MEAN",
+                "bucketCount": 0, "bucketWidthMs": 3750}),
+            serde_json::json!({"symbol": "BTCUSDT", "calculationType": "ARITHMETIC_MEAN",
+                "bucketCount": 80, "bucketWidthMs": 0}),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_listing(&server, &["BTCUSDT"]).await;
+            wiremock::Mock::given(wiremock::matchers::path("/api/v3/executionRules"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"symbolRules": []})),
+                )
+                .mount(&server)
+                .await;
+            mount_calculation(&server, "BTCUSDT", 200, calculation.clone()).await;
+            let client = client_loading_rules_from(&server);
+
+            let loaded = client
+                .load_rules_with_reference_bands(&[InstrumentNameExchange::new("BTCUSDT")])
+                .await;
+
+            assert!(
+                matches!(loaded, Err(UnindexedClientError::Internal(_))),
+                "{calculation}: {loaded:?}"
+            );
+        }
+    }
+
+    /// Only Binance's "no reference price" answer leaves a symbol on the average-price mean: a
+    /// calculation request refused for any other reason fails the load.
+    #[tokio::test]
+    async fn load_rules_with_reference_bands_fails_when_the_calculation_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing(&server, &["BTCUSDT"]).await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/executionRules"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"symbolRules": []})),
+            )
+            .mount(&server)
+            .await;
+        mount_calculation(
+            &server,
+            "BTCUSDT",
+            400,
+            serde_json::json!({"code": -1100, "msg": "Illegal characters found in parameter."}),
+        )
+        .await;
+        let client = client_loading_rules_from(&server);
+
+        let loaded = client
+            .load_rules_with_reference_bands(&[InstrumentNameExchange::new("BTCUSDT")])
+            .await;
+
+        assert!(loaded.is_err(), "{loaded:?}");
+    }
+
+    /// No instrument asks for nothing.
+    #[tokio::test]
+    async fn load_rules_with_reference_bands_of_no_symbols_sends_no_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = client_loading_rules_from(&server);
+
+        let loaded = client.load_rules_with_reference_bands(&[]).await;
+
+        assert!(loaded.is_ok_and(|loaded| loaded.is_empty()));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// `load_specs` returns each symbol's rules as a spec counted in its base, with the quantity
@@ -3624,21 +3876,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let mut client = BinanceSpot::new(
-            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
-        );
-        client.rules = Arc::new(RulesLoader::new(
-            PreSendRules::Enforce,
-            Arc::new(SpotRestApi::from_config(
-                ConfigurationRestApi::builder()
-                    .api_key("key")
-                    .api_secret("secret")
-                    .base_path(server.uri())
-                    .build()
-                    .unwrap(),
-            )),
-            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
-        ));
+        let client = client_loading_rules_from(&server);
         let [btcusdt, ethusdt, oddusdt] =
             ["BTCUSDT", "ETHUSDT", "ODDUSDT"].map(InstrumentNameExchange::new);
 
@@ -3691,21 +3929,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let mut client = BinanceSpot::new(
-            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
-        );
-        client.rules = Arc::new(RulesLoader::new(
-            PreSendRules::Enforce,
-            Arc::new(SpotRestApi::from_config(
-                ConfigurationRestApi::builder()
-                    .api_key("key")
-                    .api_secret("secret")
-                    .base_path(server.uri())
-                    .build()
-                    .unwrap(),
-            )),
-            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
-        ));
+        let client = client_loading_rules_from(&server);
         let instrument = InstrumentNameExchange::new("BTCUSDT");
 
         let order = client
@@ -3768,21 +3992,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let mut client = BinanceSpot::new(
-            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
-        );
-        client.rules = Arc::new(RulesLoader::new(
-            PreSendRules::Enforce,
-            Arc::new(SpotRestApi::from_config(
-                ConfigurationRestApi::builder()
-                    .api_key("key")
-                    .api_secret("secret")
-                    .base_path(server.uri())
-                    .build()
-                    .unwrap(),
-            )),
-            Arc::new(RateLimitTracker::new(WeightPool::Spot)),
-        ));
+        let client = client_loading_rules_from(&server);
         let instrument = InstrumentNameExchange::new("BTCUSDT");
         let order = |cid: &str, side: Side, offset: Decimal| OrderRequestOpen {
             key: OrderKey::new(
