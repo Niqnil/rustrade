@@ -1715,6 +1715,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // qualify. The fill would then sit unreplayed for the rest of the run: the position never
         // opens while the balance is debited, leaving the two ledgers disagreeing.
         //
+        // An answer ending the order with part filled is the same race: an immediate-or-cancel
+        // order whose remainder the venue dropped comes back `Expired` (Binance, Alpaca) or
+        // `Cancelled` (Alpaca, IBKR) with its fills, so both carry the id while the mapping is
+        // being learned. `OpenFailed` never does: the venue never placed the order, so nothing can
+        // have filled under an id.
+        //
         // So does a report that moves the order to a venue order id not yet indexed: one followed
         // across a replace at the venue, or adopted from the venue's report. Fills on that id may
         // have been parked while an open of another order was in flight. The ids the order was
@@ -1750,6 +1756,19 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                     OrderState::Active(ActiveOrderState::Open(open)) => open.id.assigned().cloned(),
                     OrderState::Inactive(InactiveOrderState::FullyFilled(filled)) => {
                         Some(filled.id.clone())
+                    }
+                    // Only while the mapping is being learned: an acknowledged order these end
+                    // keeps its late fills' routing in `retired_routing` (see
+                    // `cleanup_routing_tables`), so it needs no re-index.
+                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                        if currently_open_in_flight || new_venue_id =>
+                    {
+                        Some(cancelled.id.clone())
+                    }
+                    OrderState::Inactive(InactiveOrderState::Expired(expired))
+                        if currently_open_in_flight || new_venue_id =>
+                    {
+                        Some(expired.id.clone())
                     }
                     _ => None,
                 }
@@ -3282,7 +3301,7 @@ mod tests {
             id::{ClientOrderId, OrderId, PositionId, StrategyId, VenueOrderId},
             report::Replaces,
             request::{OrderRequestAmend, ReduceOnly},
-            state::{CancelInFlight, Cancelled, Filled, Open, OpenInFlight},
+            state::{CancelInFlight, Cancelled, Expired, Filled, Open, OpenInFlight},
         },
         trade::{AssetFees, Trade, TradeId},
     };
@@ -3791,6 +3810,50 @@ mod tests {
             vec![position_id],
             "the replayed fill lands in the strategy's position, not under the raw OrderId"
         );
+    }
+
+    /// An immediate order can end in its own placement answer with part filled: `Expired` (Binance,
+    /// Alpaca) or `Cancelled` (Alpaca, IBKR). A fill parked for it before that answer must be
+    /// replayed by it, as for an answer reporting the order fully filled, or it stays parked for
+    /// the rest of the run while the balance has moved.
+    #[test]
+    fn a_queued_fill_is_replayed_when_the_ack_ends_the_order_part_filled() {
+        let exchange_id = OrderId::new("oid-1");
+        let ends: [(&str, OrderState<AssetIndex, InstrumentIndex>); 2] = [
+            (
+                "expired",
+                OrderState::inactive(Expired::new(exchange_id.clone(), TIME, Some(dec!(4)))),
+            ),
+            (
+                "cancelled",
+                OrderState::inactive(Cancelled::new(exchange_id.clone(), TIME, Some(dec!(4)))),
+            ),
+        ];
+        for (end, ack) in ends {
+            let mut state = instrument_state(OmsMode::Hedging);
+            let cid = ClientOrderId::new("cid-1");
+            let position_id = PositionId::new("strategy-chosen");
+
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )));
+            state.position_ids.insert(cid.clone(), position_id.clone());
+            state.update_from_trade(&fill(exchange_id.clone(), Side::Buy, dec!(4)));
+            assert_eq!(state.pending_fills.len(), 1, "{end}: parked before the ack");
+
+            state.update_from_state_only_snapshot(Snapshot(&order(cid.clone(), ack)));
+
+            assert!(
+                state.pending_fills.is_empty(),
+                "{end}: the ack drains everything queued against its OrderId"
+            );
+            assert_eq!(
+                open_position_ids(&state),
+                vec![position_id],
+                "{end}: the replayed fill lands in the strategy's position"
+            );
+        }
     }
 
     /// A liquidation or an external fill is not for any order of this engine's, so an order of

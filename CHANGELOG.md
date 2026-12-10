@@ -425,6 +425,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fill that arrives before an order's placement answer reaches the order's position when
+  that answer ends the order part filled** (`rustrade`, #1208). An immediate-or-cancel order can
+  come back from its placement already `Expired` (Binance, Alpaca) or `Cancelled` (Alpaca, IBKR)
+  with part filled. A fill for it that the account stream delivered first was held for the
+  placement answer and then never applied, because only an answer reporting the order `Open` or
+  fully filled released it: the balance moved but the position never opened. Such an answer now
+  releases it too.
+
 - **The weekly Alpaca live tests run when GitHub starts their schedule after the close** (CI,
   #1194). GitHub was starting the `Alpaca Weekly` run about 15 to 17 hours after its cron, after
   the US close, and its waits covered only about 11 hours, so the run failed without testing. It
