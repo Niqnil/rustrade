@@ -281,9 +281,10 @@ pub struct OrderRules {
     /// order's prices and an execution range for a taker's trades. Off by default.
     ///
     /// [`check`](Self::check) does not apply it, since it needs the reference; see
-    /// [`check_reference_band`](Self::check_reference_band). No live client fills it yet: set it
-    /// from the venue's published rules. A
-    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) enforces both bands.
+    /// [`check_reference_band`](Self::check_reference_band). A
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) enforces both bands. The Binance
+    /// clients' `load_rules` fill the entry band from the listing; the spot client's
+    /// `load_rules_with_reference_bands` fills the whole band.
     #[serde(default)]
     pub reference_band: ReferenceBand,
 }

@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overlong window)
   are refused at build with `InvalidOrderRules::ReferenceBand`.
 
+  `BinanceSpot::load_rules_with_reference_bands` loads Binance's bands for a simulated venue: the
+  entry band from `PERCENT_PRICE_BY_SIDE` (or `PERCENT_PRICE`), the execution range from
+  `GET /api/v3/executionRules`, and the reference's source from
+  `GET /api/v3/referencePrice/calculation`: the matching engine's trade mean over its buckets, or
+  only as reported for a reference set outside it. A symbol with no reference price keeps the
+  trade mean over the filter's `avgPriceMins` for its entry band, where Binance takes the
+  volume-weighted average, and has no execution range. It costs one request more than
+  `load_rules`, plus one per symbol, so it stays out of `load_rules`.
+
 - **London Strategic Edge: the Kalshi prediction market** (`rustrade-data`, `lse`).
   `LseMarketCode::Kalshi` names the market the provider now lists as `kalshi`, under a paid tier.
   A contract's symbol (`ACPI-22-B3.5`) passes through `rest_symbol_for` unchanged, and
@@ -210,6 +219,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is built on it.
 
 ### Changed
+
+- **The Binance clients' `load_rules` read `PERCENT_PRICE_BY_SIDE`** (`rustrade-execution`,
+  `binance`), or the older `PERCENT_PRICE`, into `OrderRules::reference_band`'s entry band,
+  measured from the trade mean over the filter's `avgPriceMins`. Neither client checks it before
+  sending an order. A `SimulatedVenue` given these rules now refuses an order priced outside the
+  band once it has seen a trade in that window, as Binance does.
 
 - **A cancel of an open held behind a `CancelThenOpen` group's cancels is answered without
   reaching the venue** (`rustrade`, #1179). The `ExecutionManager` and `SimRunner` hold a group's
