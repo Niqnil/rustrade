@@ -543,6 +543,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skipped validation; this library reads its raw values from text, which that advisory does not
   affect. An application that locks its own dependencies should update `serde_json` too.
 
+- **`Cargo.lock` takes `rustls` 0.23.48, whose TLS connections offer the post-quantum hybrid
+  key exchange first.** With 0.23.46 the HTTPS and WebSocket clients built on `reqwest` and
+  `tokio-tungstenite` (Alpaca and the data providers) offered X25519MLKEM768 last, with its key
+  share left out, so most servers settled on plain X25519, and recorded traffic could be decrypted
+  once quantum computers break it. 0.23.48 offers X25519MLKEM768 first in every build. The
+  Binance client already did, through its own rustls configuration. The Hyperliquid SDK uses its
+  own older TLS stack, which this does not change. The lock file is not published with the
+  library: an application that locks its own dependencies takes this with `cargo update -p rustls`.
+
+- **`Cargo.lock` takes `pin-project-lite` 0.2.19.** Every earlier release is yanked: its macro
+  accepted a `project_replace` together with a `PinnedDrop`, which can break the pinning drop
+  guarantee, and a handwritten `Drop` beside a `PinnedDrop` disabled by `cfg`. No code here
+  writes either. The lock had kept yanked 0.2.17.
+
 ## [0.24.0] - 2026-12-03
 
 ### Added
