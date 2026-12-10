@@ -110,7 +110,8 @@ pub trait Route: InstrumentData + Ord + Display + Send + Sync + Sized + 'static 
     /// connector serving it, returning the future that initialises its stream, with `options`,
     /// without polling it.
     ///
-    /// The arms here and
+    /// The arms here, with those of the Alpaca, London Strategic Edge and Massive routers it hands
+    /// their exchanges to (`route_alpaca`, `route_lse`, `route_massive`), and
     /// [`exchange_supports_instrument_kind_sub_kind`](crate::subscription::exchange_supports_instrument_kind_sub_kind)
     /// must agree. Two tests in this module's parent hold them together, one per direction:
     /// `every_pair_the_support_matrix_accepts_is_routed` and
@@ -529,6 +530,8 @@ where
 ///
 /// A pair none of its connectors serves is [`DataError::Unsupported`], checked before the
 /// subscriber, as for every other exchange.
+///
+/// Its arms must agree with the support matrix, as [`Route::route`] says.
 #[cfg(feature = "alpaca")]
 fn route_alpaca<Instrument>(
     exchange: ExchangeId,
@@ -638,6 +641,8 @@ where
 ///
 /// A pair none of its connectors serves is [`DataError::Unsupported`], checked before the
 /// subscriber, as for every other exchange.
+///
+/// Its arms must agree with the support matrix, as [`Route::route`] says.
 #[cfg(feature = "lse")]
 fn route_lse<Instrument>(
     exchange: ExchangeId,
@@ -798,6 +803,8 @@ where
 ///
 /// A pair none of its connectors serves is [`DataError::Unsupported`], checked before the
 /// subscriber, as for every other exchange.
+///
+/// Its arms must agree with the support matrix, as [`Route::route`] says.
 #[cfg(feature = "massive")]
 fn route_massive<Instrument>(
     exchange: ExchangeId,
