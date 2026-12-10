@@ -342,8 +342,8 @@ impl RulesLoader {
         fetch_reference_bands(&self.rest, &self.rate_limiter, &mut loaded)
             .await
             .map_err(|error| classify_rest_query_error(&error, None))?;
-        // Held as `load` holds them; checking an order before sending it reads no band.
-        self.cache.store(&loaded);
+        // `load_listed` held the rules already; checking an order before sending it reads no
+        // band, so the completed bands need not be held.
         Ok(loaded
             .into_iter()
             .map(|(symbol, rules)| (InstrumentNameExchange::new(symbol), rules))
@@ -403,22 +403,22 @@ pub(crate) async fn fetch_reference_bands(
     })
     .await?;
     let listed = response.data().await?;
-    for symbol_rules in listed.symbol_rules.unwrap_or_default() {
-        let Some(symbol_rules_of) = symbol_rules
+    for listed_symbol in listed.symbol_rules.unwrap_or_default() {
+        let Some(order_rules) = listed_symbol
             .symbol
             .as_deref()
             .and_then(|symbol| rules.get_mut(symbol))
         else {
             continue;
         };
-        for rule in symbol_rules.rules.iter().flatten() {
+        for rule in listed_symbol.rules.iter().flatten() {
             if rule.rule_type.as_deref() == Some("PRICE_RANGE") {
-                symbol_rules_of.reference_band.execution = parse_price_range(rule);
+                order_rules.reference_band.execution = parse_price_range(rule);
             }
         }
     }
 
-    for (symbol, symbol_rules) in rules.iter_mut() {
+    for (symbol, order_rules) in rules.iter_mut() {
         let calculation = rest_call_with_retry(rest, rate_limiter, RequestKind::Query, |rest| {
             let symbol = symbol.to_string();
             Box::pin(async move {
@@ -427,7 +427,7 @@ pub(crate) async fn fetch_reference_bands(
             })
         })
         .await;
-        let band = &mut symbol_rules.reference_band;
+        let band = &mut order_rules.reference_band;
         match calculation {
             Ok(response) => {
                 let calculation = response.data().await?;

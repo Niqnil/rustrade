@@ -477,6 +477,10 @@ impl BinanceSpot {
     /// here, not as an unchecked order. Binance refuses the whole request if one symbol is not
     /// listed. Holds nothing back when [`BinanceSpotConfig::pre_send_rules`] is
     /// [`PreSendRules::Off`]: the rules are returned but not used.
+    ///
+    /// Each one's [`reference_band`](OrderRules::reference_band) has only its entry band, from the
+    /// listing's percent-price filter;
+    /// [`load_rules_with_reference_bands`](Self::load_rules_with_reference_bands) completes it.
     pub async fn load_rules(
         &self,
         instruments: &[InstrumentNameExchange],
@@ -507,12 +511,14 @@ impl BinanceSpot {
     ///
     /// # Cost
     /// Beyond `load_rules`' one `exchangeInfo` request: one `executionRules` request (weight 2 a
-    /// symbol, at most 40), and one reference calculation request a symbol (weight 2 each). Keep
-    /// it out of a live client's start-up, which `load_rules` serves.
+    /// symbol, at most 40), and one reference calculation request a symbol (weight 2 each), sent
+    /// one after another. Keep it out of a live client's start-up, which `load_rules` serves.
+    /// One symbol's failure fails the whole load.
     ///
     /// # Errors
-    /// As [`load_rules`](Self::load_rules), and for a reference calculation of a type this
-    /// library does not know, or an arithmetic mean with no positive bucket count and width.
+    /// As [`load_rules`](Self::load_rules), and for a reference calculation request Binance
+    /// refuses for any reason but the symbol having no reference price, a calculation of a type
+    /// this library does not know, or an arithmetic mean with no positive bucket count and width.
     pub async fn load_rules_with_reference_bands(
         &self,
         instruments: &[InstrumentNameExchange],
