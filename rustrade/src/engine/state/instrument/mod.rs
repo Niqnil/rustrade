@@ -1025,8 +1025,9 @@ pub struct InstrumentState<
     ///
     /// When a fill arrives and no `Open`/`CancelInFlight` order matches the exchange
     /// `OrderId`, but at least one `OpenInFlight` order exists, the fill is buffered here.
-    /// On the next `OpenInFlight → Open` transition (the ack), fills with matching
-    /// exchange `OrderId`s are replayed in order through the normal routing path.
+    /// When an order's ack names its exchange `OrderId` -- reporting it `Open`, fully filled,
+    /// cancelled or expired -- fills with that `OrderId` are replayed in order through the normal
+    /// routing path.
     ///
     /// In `OmsMode::Netting` this field is always empty (netting positions use a fixed key;
     /// fill-before-ack does not cause split slots).
@@ -1704,7 +1705,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // Two kinds of update settle the CID <-> OrderId mapping, and both must drive (a) and
         // (b) below: a transition out of OpenInFlight that carries the exchange OrderId, which
         // learns the mapping, and a terminal update on an order the venue has acknowledged, which
-        // is about to lose it.
+        // is about to lose it. `Cancelled` and `Expired` drive only the first: for an acknowledged
+        // order they end, `cleanup_routing_tables` has already moved the routing a late fill needs
+        // to `retired_routing`, so re-indexing it would add nothing.
         //
         // FullyFilled is not an edge case: a venue that answers the REST open with an
         // already-filled order reports the fill and the ack in the same response, and never
@@ -1718,8 +1721,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // An answer ending the order with part filled is the same race: an immediate-or-cancel
         // order whose remainder the venue dropped comes back `Expired` (Binance, Alpaca) or
         // `Cancelled` (Alpaca, IBKR) with its fills, so both carry the id while the mapping is
-        // being learned. `OpenFailed` never does: the venue never placed the order, so nothing can
-        // have filled under an id.
+        // being learned. `OpenFailed` carries no venue order id, so it settles nothing.
         //
         // So does a report that moves the order to a venue order id not yet indexed: one followed
         // across a replace at the venue, or adopted from the venue's report. Fills on that id may
@@ -1864,7 +1866,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// # Cancel-before-ack and `pending_fills`
     ///
     /// In `OmsMode::Hedging`, fills that arrive before the REST order ack are buffered
-    /// in `pending_fills` and replayed on the `OpenInFlight → Open` transition. If the
+    /// in `pending_fills` and replayed when the order's ack names its exchange `OrderId`. If the
     /// order is cancelled before that ack arrives, those fills can never be replayed.
     /// This method drains `pending_fills` when no `OpenInFlight` orders remain after
     /// the cancel, preventing unbounded accumulation.
@@ -4559,6 +4561,48 @@ mod tests {
                 state.tear_sheet.fills_routed_by_fallback + state.tear_sheet.fills_unmatched,
                 0,
                 "{rekeyed}"
+            );
+        }
+    }
+
+    /// A report that moves an acknowledged order to a new venue order id and ends it there, part
+    /// filled, replays the fill parked for the new id while another order's open was in flight.
+    #[test]
+    fn a_replaced_order_ending_under_its_new_id_replays_the_fill_parked_for_it() {
+        let cid = ClientOrderId::new("cid-1");
+        let (old_id, new_id) = (OrderId::new("oid-1"), OrderId::new("oid-2"));
+        let position_id = PositionId::new("strategy-chosen");
+        let ends: [(&str, OrderState<AssetIndex, InstrumentIndex>); 2] = [
+            (
+                "expired",
+                OrderState::inactive(Expired::new(new_id.clone(), TIME, Some(dec!(1)))),
+            ),
+            (
+                "cancelled",
+                OrderState::inactive(Cancelled::new(new_id.clone(), TIME, Some(dec!(1)))),
+            ),
+        ];
+        for (end, state_ended) in ends {
+            let mut state = instrument_state(OmsMode::Hedging);
+            rest_order_at_exchange(&mut state, &cid, &old_id, Some(&position_id));
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                ClientOrderId::new("pending"),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )));
+            state.update_from_trade(&fill(new_id.clone(), Side::Buy, dec!(1)));
+            assert_eq!(state.pending_fills.len(), 1, "{end}: parked");
+
+            let applied = state.update_from_order_snapshot(Snapshot(
+                &OrderReport::state_only(order(cid.clone(), state_ended))
+                    .with_replaces(Replaces::new(old_id.clone())),
+            ));
+
+            assert_eq!(applied.orders.replaced.len(), 1, "{end}");
+            assert!(state.pending_fills.is_empty(), "{end}: replayed");
+            assert_eq!(
+                open_position_ids(&state),
+                vec![position_id.clone()],
+                "{end}: the replayed fill lands in the strategy's position"
             );
         }
     }
