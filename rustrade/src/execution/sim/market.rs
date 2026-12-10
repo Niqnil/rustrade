@@ -366,8 +366,9 @@ impl VenueMarketUpdate for DataKind {
         Some(VenuePriceBand::new(band.upper, band.lower))
     }
 
-    /// A [`Trade`](DataKind::Trade)'s price, when the state takes it: a trade older than one it
-    /// has already taken is not a new print.
+    /// A [`Trade`](DataKind::Trade)'s price, unless it is older than the last trade the state has
+    /// taken, which makes it a late or replayed print. A trade at that trade's own time is a print
+    /// of its own: several trades often share an exchange timestamp.
     fn trade_price(
         state: &Self::State,
         event: &MarketEvent<InstrumentIndex, Self>,
@@ -376,7 +377,7 @@ impl VenueMarketUpdate for DataKind {
             return None;
         };
         state
-            .takes_trade(event.time_exchange)
+            .counts_trade(event.time_exchange)
             .then_some(trade.price)
     }
 }
@@ -722,6 +723,11 @@ mod tests {
             print(&state, trade(dec!(99))),
             None,
             "a trade older than one taken is not a new print"
+        );
+        assert_eq!(
+            <DataKind as VenueMarketUpdate>::trade_price(&state, &event(6, trade(dec!(102)))),
+            Some(dec!(102)),
+            "a trade at the same instant as the one taken is a print of its own"
         );
     }
 

@@ -153,6 +153,15 @@ impl DefaultInstrumentMarketData {
             .is_none_or(|price| price.time < time_exchange)
     }
 
+    /// Whether a trade on an event stamped `time_exchange` is a print to count, one per trade: it
+    /// is no older than the last traded price held. Unlike [`takes_trade`](Self::takes_trade), a
+    /// trade at that price's own time counts, since several trades share an exchange timestamp.
+    pub(crate) fn counts_trade(&self, time_exchange: Timestamp) -> bool {
+        self.last_traded_price
+            .as_ref()
+            .is_none_or(|price| price.time <= time_exchange)
+    }
+
     /// Whether processing `l1` replaces this instrument's book: it was updated after the one held.
     /// See the [`Processor`] impl.
     pub(crate) fn takes_l1(&self, l1: &OrderBookL1) -> bool {
