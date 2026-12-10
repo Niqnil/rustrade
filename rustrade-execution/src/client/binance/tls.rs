@@ -113,7 +113,8 @@ impl BinanceTls {
 /// is what makes the exchange post-quantum against a server that supports it, and a server that
 /// does not still answers without a second round trip. rustls 0.23.48 and later already put
 /// `X25519MLKEM768` first by default, where this sort changes nothing; it is kept for a
-/// downstream lock on an earlier 0.23 release, whose default puts it last. The classical
+/// downstream build on an earlier 0.23 release without `prefer-post-quantum`, whose default puts
+/// it last. The classical
 /// fallback follows rustls's default (from 0.23.48: SECP384R1, X25519, SECP256R1).
 fn post_quantum_first() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();

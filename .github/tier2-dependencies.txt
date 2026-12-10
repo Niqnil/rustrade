@@ -1292,8 +1292,8 @@ rustls  # 2026-12-06 | New direct dep of `rustrade-execution` (`binance` feature
 #   order is now X25519MLKEM768, SECP384R1, X25519, SECP256R1 for every build (`prefer-post-quantum` is now a no-op
 #   that only enables `aws_lc_rs`), so reqwest and tokio-tungstenite also offer the post-quantum hybrid first; a TLS
 #   1.2 connection past its key-usage limit now returns a write error instead of dropping data; early-data write
-#   failures map to `io::Error`; a server-side early-data alignment check; the ring provider is deprecated (not in
-#   our graph); the rest is QUIC.
+#   failures map to `io::Error` (early data is not enabled here); the ring provider is deprecated (not in our graph);
+#   the rest is QUIC, including a handshake-alignment check and a server early-data size check.
 #   Our Cargo.lock delta: version and checksum only.
 rustls-platform-verifier  # 2026-12-06 | New direct dep of `rustrade-execution` (`binance` feature): verifies Binance's certificates against the platform's trust store for the rustls config above. Reviewed @ 0.7.0 (published 2026-04-12, rustls/rustls-platform-verifier, MIT OR Apache-2.0). `.crate` sha256 matches the index; not yanked. No build.rs, no network. On Linux it compiles no `unsafe` (all of it sits in the Windows and Apple backends) and reads the system CA certificates through rustls-native-certs 0.8.3, which honours `SSL_CERT_FILE`/`SSL_CERT_DIR`, read-only. NET-NEW SURFACE: none in Cargo.lock (already transitive); the lock diff is edges only. No RUSTSEC advisories. Not pinned: any version bump needs review, including the Linux backend's read of the system store.
 #   Re-reviewed @ 0.7.1 (2026-12-08): published 2026-09-24 by a rustls/rustls-platform-verifier owner, from git
