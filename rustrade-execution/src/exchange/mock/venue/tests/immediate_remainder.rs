@@ -1,7 +1,8 @@
 //! How the venue ends the part of an order that was asked to trade now and could not, under each
 //! [`ImmediateRemainder`]: a limit order's immediate-or-cancel or fill-or-kill remainder, and a
-//! market order's leftover. Only the order's last state differs between the two settings: each
-//! scenario runs under both, and the runs are compared.
+//! market order's leftover. Only how the order ended differs between the two settings (its last
+//! state, and so the answer to a later cancel of it): each scenario runs under both, and the runs
+//! are compared.
 
 use super::*;
 use crate::{fill::ImmediateRemainder, order::state::ExpiryReason};

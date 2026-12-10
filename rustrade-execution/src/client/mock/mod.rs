@@ -157,9 +157,10 @@ pub struct MockExecutionConfig {
     /// do. [`ImmediateRemainder::Expired`] ends them as expired instead, as Binance spot does, with
     /// an [`ExpiryReason`](crate::order::state::ExpiryReason) that names which. Its fills, the
     /// balances it holds and releases, and the events and their order are the same; the order's
-    /// last state differs, and so does the answer to a later cancel or lookup of it
-    /// ([`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) or
-    /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired)).
+    /// last state differs, which a later lookup reports, and a later cancel or amend of it is
+    /// answered with
+    /// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) or
+    /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) to match.
     #[serde(default)]
     pub immediate_remainder: ImmediateRemainder,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account

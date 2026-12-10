@@ -600,8 +600,8 @@ pub enum HaltPolicy {
 /// What the order filled, what it held and released, and the events and their order are the same
 /// under both settings. What differs is the order's last state, from
 /// [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) to
-/// [`Expired`](crate::order::state::InactiveOrderState::Expired), and so the answer to a later
-/// lookup of the order, and to a later cancel of it:
+/// [`Expired`](crate::order::state::InactiveOrderState::Expired), which a later lookup of the
+/// order reports, and so the answer to a later cancel or amend of it:
 /// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) under
 /// `Cancelled`, and
 /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) under `Expired`.
@@ -609,9 +609,9 @@ pub enum HaltPolicy {
 /// # What it does not cover
 /// Every other ending stays [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled)
 /// under both settings: a cancel the sender asked for, a post-only order that would have taken
-/// liquidity, an order the account could no longer afford, and one the venue could not price. An
-/// order that reaches its own deadline, the end of the run, or the venue's execution range expires
-/// with its own reason under both.
+/// liquidity, an order the account could no longer afford, one the venue could not price, and one
+/// a liquidation or an expiry sell-out cancels. An order that reaches its own deadline, the end of
+/// the run, or the venue's execution range expires with its own reason under both.
 ///
 /// `#[non_exhaustive]`: other venues' endings may be added.
 ///

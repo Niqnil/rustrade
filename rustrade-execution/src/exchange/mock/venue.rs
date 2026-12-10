@@ -3854,7 +3854,7 @@ impl SimulatedVenue {
 
     /// Fills one held market order, as a taker arriving at the price `release` gives it, and
     /// returns `[balance.., trade, cash flow.., order]`, or `[balance, cash flow.., order]` for one
-    /// it cancels, the cash flows reporting the interest its loans were charged, if any.
+    /// it ends unfilled, the cash flows reporting the interest its loans were charged, if any.
     ///
     /// What the order would cost was held when it arrived, at the price the venue held then. The
     /// release's price is another, so the hold is released and the fill costed afresh, as a
