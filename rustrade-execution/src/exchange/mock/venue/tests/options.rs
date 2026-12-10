@@ -693,8 +693,9 @@ fn expiry_retires_the_orders_still_working_on_the_option() {
         .expect("the resting order is retired");
     assert!(
         matches!(
-            retired.order.state,
-            UnindexedOrderState::Inactive(InactiveOrderState::Expired(_))
+            &retired.order.state,
+            UnindexedOrderState::Inactive(InactiveOrderState::Expired(expired))
+                if expired.reason == Some(ExpiryReason::InstrumentExpired)
         ),
         "{:?}",
         retired.order.state

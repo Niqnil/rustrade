@@ -1015,6 +1015,8 @@ impl BinanceMargin {
                     order_id: exchange_order_id,
                     time_exchange,
                     executed_qty: data.executed_qty.as_deref(),
+                    // The margin SDK's response model has no `expiryReason`.
+                    expiry_reason: None,
                     cumulative_quote_qty: data.cummulative_quote_qty.as_deref(),
                 },
             );

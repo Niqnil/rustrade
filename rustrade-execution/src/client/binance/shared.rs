@@ -36,7 +36,8 @@ use crate::{
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::UnindexedOrderResponseCancel,
         state::{
-            Cancelled, Expired, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState,
+            Cancelled, Expired, ExpiryReason, Filled, InactiveOrderState, Open, OrderState,
+            UnindexedOrderState,
         },
     },
     trade::{AssetFees, TimeSource, Trade, TradeId},
@@ -721,6 +722,26 @@ where
         match <Option<Millis> as serde::Deserialize>::deserialize(deserializer)? {
             Some(Millis::Integer(ms)) => Some(ms),
             Some(Millis::Other(_)) | None => None,
+        },
+    )
+}
+
+/// A key that should be a string, or `None` when it is not one (or is `null`): it only describes
+/// an order, so a malformed one must not cost the report around it, fill included.
+pub(crate) fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        String(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(
+        match <Option<Text> as serde::Deserialize>::deserialize(deserializer)? {
+            Some(Text::String(text)) => Some(text),
+            Some(Text::Other(_)) | None => None,
         },
     )
 }
@@ -1859,7 +1880,8 @@ pub(crate) fn parse_time_in_force(order_type: &str, tif: Option<&str>) -> TimeIn
 /// interchangeable -- the spot family carries substantially more fields than the margin one, and
 /// several fields share a name while differing in type -- but the fourteen named here are
 /// identical in name and type across all of them. The one that is not, `trailingDelta`, the margin
-/// structs lack entirely, so each impl says how it reads it.
+/// structs lack entirely, so each impl says how it reads it. `expiryReason` is likewise on the
+/// spot structs alone.
 ///
 /// Naming that read subset is what makes a single converter safe to share. The dependency surface
 /// is explicit, so an SDK change to any *other* field cannot silently alter order parsing, and a
@@ -1889,6 +1911,9 @@ pub(crate) trait BinanceOrderFields {
     /// `trailingDelta`. The margin order queries do not carry it (#541), so on those every order
     /// reads [`TrailingDelta::Unknown`].
     fn trailing_delta(&self) -> TrailingDelta;
+    /// `expiryReason`: why the order expired, where the response carries it. The spot queries do;
+    /// the margin SDK's models declare no such field, so a margin order reads `None`.
+    fn expiry_reason(&self) -> Option<&str>;
 }
 
 /// Implement [`BinanceOrderFields`] for SDK response types that share these field names.
@@ -1898,12 +1923,16 @@ pub(crate) trait BinanceOrderFields {
 /// names how its structs read `trailingDelta`.
 macro_rules! impl_binance_order_fields {
     (reports_trailing_delta: $($t:ty),* $(,)?) => {
-        impl_binance_order_fields!(@impl |order| TrailingDelta::from_reported(order.trailing_delta); $($t),*);
+        impl_binance_order_fields!(
+            @impl |order| TrailingDelta::from_reported(order.trailing_delta),
+            |order| order.expiry_reason.as_deref();
+            $($t),*
+        );
     };
     (omits_trailing_delta: $($t:ty),* $(,)?) => {
-        impl_binance_order_fields!(@impl |_order| TrailingDelta::Unknown; $($t),*);
+        impl_binance_order_fields!(@impl |_order| TrailingDelta::Unknown, |_order| None; $($t),*);
     };
-    (@impl |$order:ident| $trailing_delta:expr; $($t:ty),*) => {
+    (@impl |$order:ident| $trailing_delta:expr, |$expiring:ident| $expiry_reason:expr; $($t:ty),*) => {
         $(
             impl BinanceOrderFields for $t {
                 fn order_id(&self) -> Option<i64> { self.order_id }
@@ -1925,6 +1954,10 @@ macro_rules! impl_binance_order_fields {
                 fn trailing_delta(&self) -> TrailingDelta {
                     let $order = self;
                     $trailing_delta
+                }
+                fn expiry_reason(&self) -> Option<&str> {
+                    let $expiring = self;
+                    $expiry_reason
                 }
             }
         )*
@@ -2035,7 +2068,9 @@ pub(crate) fn convert_order_report<T: BinanceOrderFields>(
 /// `cummulativeQuoteQty`, or none where Binance reports that negative (not available for some
 /// historical orders); `CANCELED` becomes [`InactiveOrderState::Cancelled`], `EXPIRED` and
 /// `EXPIRED_IN_MATCH` (self-trade prevention) [`InactiveOrderState::Expired`], each with what
-/// filled before; and `REJECTED` becomes [`InactiveOrderState::OpenFailed`].
+/// filled before, and the reason Binance gave (see [`expiry_reason`]; the margin queries give
+/// none, as the SDK's margin models have no `expiryReason`); and `REJECTED` becomes
+/// [`InactiveOrderState::OpenFailed`].
 ///
 /// Returns `None` for an order still live, and, with a warning, for a row whose status is missing
 /// or unknown or that cannot be converted. A caller reads `None` as "not ended", so such an order
@@ -2063,6 +2098,7 @@ pub(crate) fn convert_ended_order<T: BinanceOrderFields>(
     let row = convert_order_row(o, exchange, instrument, &|_| recorded_kind)?;
     let Some(state) = ended_order_state(
         status,
+        || expiry_reason(exchange, Some(status), o.expiry_reason()),
         row.state.order_id.clone(),
         row.state.time_exchange,
         row.quantity,
@@ -2093,8 +2129,12 @@ pub(crate) fn convert_ended_order<T: BinanceOrderFields>(
 /// filled before, `None` when that is unknown; and `REJECTED` becomes
 /// [`InactiveOrderState::OpenFailed`]. Shared by the lookup of an order that ended
 /// ([`convert_ended_order`]) and the response to placing one ([`placed_order_state`]).
+///
+/// An expiry carries the reason `expiry_reason` works out, asked only then: see
+/// [`expiry_reason`].
 pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
     status: &str,
+    expiry_reason: impl FnOnce() -> Option<ExpiryReason>,
     order_id: OrderId,
     time_exchange: Timestamp,
     quantity: Decimal,
@@ -2115,13 +2155,67 @@ pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
         "CANCELED" => {
             InactiveOrderState::Cancelled(Cancelled::new(order_id, time_exchange, filled_qty))
         }
-        "EXPIRED" | "EXPIRED_IN_MATCH" => {
-            InactiveOrderState::Expired(Expired::new(order_id, time_exchange, filled_qty))
-        }
+        "EXPIRED" | "EXPIRED_IN_MATCH" => InactiveOrderState::Expired(
+            Expired::new(order_id, time_exchange, filled_qty).with_reason(expiry_reason()),
+        ),
         "REJECTED" => InactiveOrderState::OpenFailed(OrderError::Rejected(
             ApiError::OrderRejected(format!("Binance rejected order {order_id}")),
         )),
         _ => return None,
+    })
+}
+
+/// Why Binance says an order expired, from the order's `status` and its expiry reason code
+/// (`expiryReason` on REST, `eR` on the stream).
+///
+/// The status `EXPIRED_IN_MATCH` is self-trade prevention, and names no reason of its own (Binance
+/// sends no code with it), so it is read from the status alone. Otherwise the code decides: absent,
+/// empty and `NONE` are no reason, a code this version does not know is
+/// [`ExpiryReason::Other`] with the code as sent, warned about on its first occurrence and every
+/// 1000th after (see [`sampled`]), and the rest map as follows.
+///
+/// | Binance | [`ExpiryReason`] |
+/// |---|---|
+/// | `REJECTED` | `RejectedOnRelease` |
+/// | `EXCHANGE_CANCELED` | `ExchangeCancelled` |
+/// | `OCO_TRIGGER` | `LinkedOrderTriggered` |
+/// | `OTO_PHASE_ONE_EXPIRED` | `LinkedOrderExpired` |
+/// | `UNFILLED_IOC_QUANTITY_EXPIRED`, `UNFILLED_FOK_ORDER_EXPIRED` | `ImmediateUnfilled` |
+/// | `INSUFFICIENT_LIQUIDITY` | `InsufficientLiquidity` |
+/// | `EXECUTION_RULE_PRICE_RANGE_EXCEEDED` | `OutsideExecutionRange` |
+/// | `INSUFFICIENT_QUOTE_NOTIONAL_LIMIT` | `QuoteNotionalLimit` |
+/// | `EXHAUSTED` | `AmendedToFilled` |
+pub(crate) fn expiry_reason(
+    exchange: ExchangeId,
+    status: Option<&str>,
+    code: Option<&str>,
+) -> Option<ExpiryReason> {
+    if status == Some("EXPIRED_IN_MATCH") {
+        return Some(ExpiryReason::SelfTradePrevention);
+    }
+    Some(match code? {
+        "" | "NONE" => return None,
+        "REJECTED" => ExpiryReason::RejectedOnRelease,
+        "EXCHANGE_CANCELED" => ExpiryReason::ExchangeCancelled,
+        "OCO_TRIGGER" => ExpiryReason::LinkedOrderTriggered,
+        "OTO_PHASE_ONE_EXPIRED" => ExpiryReason::LinkedOrderExpired,
+        "UNFILLED_IOC_QUANTITY_EXPIRED" | "UNFILLED_FOK_ORDER_EXPIRED" => {
+            ExpiryReason::ImmediateUnfilled
+        }
+        "INSUFFICIENT_LIQUIDITY" => ExpiryReason::InsufficientLiquidity,
+        "EXECUTION_RULE_PRICE_RANGE_EXCEEDED" => ExpiryReason::OutsideExecutionRange,
+        "INSUFFICIENT_QUOTE_NOTIONAL_LIMIT" => ExpiryReason::QuoteNotionalLimit,
+        "EXHAUSTED" => ExpiryReason::AmendedToFilled,
+        other => {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let (count, warns) = sampled(&SEEN);
+            if warns {
+                warn!(%exchange, code = other, count, "Binance gave an expiry reason this version does not know, reporting it as `ExpiryReason::Other`; further ones are logged at debug, with a warning every 1000th");
+            } else {
+                debug!(%exchange, code = other, count, "Binance gave an expiry reason this version does not know");
+            }
+            ExpiryReason::Other(other.to_owned())
+        }
     })
 }
 
@@ -2196,6 +2290,9 @@ pub(crate) struct PlacementResponse<'a> {
     pub(crate) time_exchange: Timestamp,
     /// `executedQty`; absent from an `ACK` response.
     pub(crate) executed_qty: Option<&'a str>,
+    /// `expiryReason`, when the response carries one (spot only: the margin SDK's models have no
+    /// such field).
+    pub(crate) expiry_reason: Option<&'a str>,
     /// `cummulativeQuoteQty`.
     pub(crate) cumulative_quote_qty: Option<&'a str>,
 }
@@ -2220,6 +2317,7 @@ pub(crate) fn placed_order_state(
         time_exchange,
         executed_qty,
         cumulative_quote_qty,
+        expiry_reason: expiry_reason_code,
     } = response;
     // An `ACK` response reports neither, which is expected, so only that does not warn.
     let filled_qty = match (status, executed_qty) {
@@ -2231,6 +2329,7 @@ pub(crate) fn placed_order_state(
     if let Some(status) = status {
         if let Some(ended) = ended_order_state(
             status,
+            || expiry_reason(exchange, Some(status), expiry_reason_code),
             order_id.clone(),
             time_exchange,
             quantity,
@@ -2886,6 +2985,12 @@ pub(crate) struct ExecutionReport {
     /// `is`: whether the report is about an isolated-margin account. Margin only; spot sends none.
     #[serde(rename = "is")]
     pub(crate) is_isolated: Option<bool>,
+    /// `eR`: why an order expired, on the report that says so. Absent from every other report
+    /// (`NEW`, `CANCELED`, `TRADE`), and from a self-trade prevention one, which says so in its
+    /// status. It only describes the expiry, so a value that is not a string reads as absent
+    /// rather than failing the report.
+    #[serde(rename = "eR", default, deserialize_with = "lenient_string")]
+    pub(crate) expiry_reason: Option<String>,
 }
 
 impl ExecutionReport {
@@ -3032,6 +3137,13 @@ fn execution_report_time(
 /// A `TRADE` report genuinely carries two facts -- the execution print (`l`/`L`) and the order's
 /// new cumulative filled quantity (`z`) -- so it appends both a `Trade` and an `OrderSnapshot`.
 /// Every other execution type appends at most one event, and an unusable report appends none.
+///
+/// An order that ended other than by a requested cancel is reported as an `OrderSnapshot` of it as
+/// [`Expired`], whichever of `EXPIRED` (an IOC or FOK remainder, an expiry by the venue) or
+/// `TRADE_PREVENTION` (self-trade prevention) says so, with the reason Binance gave (see
+/// [`expiry_reason`]). Only a `CANCELED` report is an `OrderCancelled`. A report that cannot
+/// describe the order whole is an `OrderCancelled` too, with a warning, since the order has
+/// ended all the same.
 ///
 /// The `Trade` is always first. A fully-filled snapshot retires its order, and routing a fill
 /// against an order that has already been retired is a strictly harder problem than routing it
@@ -3191,7 +3303,7 @@ pub(crate) fn convert_execution_report(
                 );
             }
         }
-        "CANCELED" | "EXPIRED" => {
+        "CANCELED" => {
             buf.push(cancelled_event(
                 report,
                 exchange,
@@ -3201,19 +3313,45 @@ pub(crate) fn convert_execution_report(
                 time_exchange,
             ));
         }
+        "EXPIRED" => {
+            // Binance's own word for every ending that is not a requested cancel, an IOC or FOK
+            // remainder and an expiry by the venue among them, so it is reported as the expiry it
+            // is, with the reason `eR` gives, as a REST lookup of the order reports it.
+            let reason = expiry_reason(
+                exchange,
+                report.order_status.as_deref(),
+                report.expiry_reason.as_deref(),
+            );
+            buf.push(expired_event(
+                report,
+                exchange,
+                symbol,
+                cid,
+                order_id,
+                (time_exchange, time_source),
+                reason,
+            ));
+        }
         "TRADE_PREVENTION" => {
             // Self-trade prevention stopped the order matching another order of this account. In
             // the expire modes the order leaves the book (`EXPIRED_IN_MATCH`); in `DECREMENT` it
             // may stay live with less left to fill, which an order snapshot cannot express.
             match report.order_status.as_deref() {
-                Some(status) if report_left_nothing_to_fill(status) => buf.push(cancelled_event(
-                    report,
-                    exchange,
-                    symbol,
-                    cid,
-                    order_id,
-                    time_exchange,
-                )),
+                Some(status) if report_left_nothing_to_fill(status) => {
+                    // The execution type says self-trade prevention whatever the status adds.
+                    let reason =
+                        expiry_reason(exchange, Some(status), report.expiry_reason.as_deref())
+                            .or(Some(ExpiryReason::SelfTradePrevention));
+                    buf.push(expired_event(
+                        report,
+                        exchange,
+                        symbol,
+                        cid,
+                        order_id,
+                        (time_exchange, time_source),
+                        reason,
+                    ));
+                }
                 // Not sampled: each one leaves the engine holding a quantity the order no longer has.
                 Some(status) if rest_order_is_open(status) => warn!(
                     %exchange, %symbol, %order_id, status,
@@ -3274,8 +3412,10 @@ pub(crate) fn convert_execution_report(
                 .filter(|previous| !previous.is_empty() && *previous != cid.0.as_str())
                 .map(ClientOrderId::new);
             let ended = match report.order_status.as_deref() {
-                Some(status) if rest_order_is_open(status) => false,
-                Some(status) if report_left_nothing_to_fill(status) => true,
+                Some(status) if rest_order_is_open(status) => ReportedState::Working,
+                Some(status) if report_left_nothing_to_fill(status) => ReportedState::Expired(
+                    expiry_reason(exchange, Some(status), report.expiry_reason.as_deref()),
+                ),
                 // Any other status, or none, could describe a live order or an ended one, so it
                 // is taken as neither. Not sampled: each one leaves the engine holding the order
                 // as it was before the amend.
@@ -3321,10 +3461,8 @@ pub(crate) fn convert_execution_report(
     }
 }
 
-/// Build the `OrderCancelled` event shared by the `CANCELED`/`EXPIRED`/`TRADE_PREVENTION` arms.
-///
-/// All of them report an order leaving the book with whatever it had filled (`z`) at that point,
-/// and differ only in why -- which the caller has already established by matching on `x`.
+/// Build the `OrderCancelled` event for a `CANCELED` report, which is an order leaving the book
+/// with whatever it had filled (`z`) at that point. Also the fallback of [`expired_event`].
 fn cancelled_event(
     report: &ExecutionReport,
     exchange: ExchangeId,
@@ -3345,6 +3483,48 @@ fn cancelled_event(
     UnindexedAccountEvent::new(exchange, AccountEventKind::OrderCancelled(response))
 }
 
+/// Build the event for a report that ends an order as expired, with `reason`: an `OrderSnapshot`
+/// of the order as [`Expired`], as the amend that ends an order reports it.
+///
+/// A report that cannot describe the order whole (see [`build_order_report`], which warns of what
+/// it lacks) still ends it, as [`cancelled_event`] does, with a warning: dropping it would leave
+/// the engine holding an order the venue no longer has, and the reason is lost with the rest.
+fn expired_event(
+    report: &ExecutionReport,
+    exchange: ExchangeId,
+    symbol: InstrumentNameExchange,
+    cid: ClientOrderId,
+    order_id: OrderId,
+    times: (Timestamp, TimeSource),
+    reason: Option<ExpiryReason>,
+) -> UnindexedAccountEvent {
+    let ended = ReportedState::Expired(reason);
+    match build_order_report(
+        report,
+        exchange,
+        symbol.clone(),
+        cid.clone(),
+        order_id.clone(),
+        times,
+        ended,
+    ) {
+        Some(order) => UnindexedAccountEvent::new(
+            exchange,
+            AccountEventKind::OrderSnapshot(
+                rustrade_integration::collection::snapshot::Snapshot::new(order),
+            ),
+        ),
+        None => {
+            warn!(
+                %exchange, %symbol, %order_id,
+                "Binance expired-order report cannot describe the order whole, reporting it as \
+                 cancelled instead - the expiry and its reason are lost"
+            );
+            cancelled_event(report, exchange, symbol, cid, order_id, times.0)
+        }
+    }
+}
+
 /// Build the `OrderSnapshot` event for a report that leaves the order resting at the exchange.
 ///
 /// Serves both the `NEW` arm and the live half of the `TRADE` arm: the fields describing the
@@ -3361,7 +3541,15 @@ fn convert_order_snapshot(
     order_id: OrderId,
     times: (Timestamp, TimeSource),
 ) -> Option<UnindexedAccountEvent> {
-    let order = build_order_report(report, exchange, symbol, cid, order_id, times, false)?;
+    let order = build_order_report(
+        report,
+        exchange,
+        symbol,
+        cid,
+        order_id,
+        times,
+        ReportedState::Working,
+    )?;
     Some(UnindexedAccountEvent::new(
         exchange,
         AccountEventKind::OrderSnapshot(rustrade_integration::collection::snapshot::Snapshot::new(
@@ -3370,7 +3558,15 @@ fn convert_order_snapshot(
     ))
 }
 
-/// The order a report describes, stating the terms it carries: live, or, when `expired`, ended
+/// What a report says became of the order it describes, for [`build_order_report`].
+enum ReportedState {
+    /// The order is working at the exchange.
+    Working,
+    /// The order ended as expired, for the reason given, `None` when the report names none.
+    Expired(Option<ExpiryReason>),
+}
+
+/// The order a report describes, stating the terms it carries: live, or, as `state` says, ended
 /// as expired with what filled (`z`), as an amend that leaves nothing to fill ends it.
 ///
 /// Returns `None` when a field the report cannot be built without is missing or unparseable;
@@ -3382,7 +3578,7 @@ fn build_order_report(
     cid: ClientOrderId,
     order_id: OrderId,
     (time_exchange, time_source): (Timestamp, TimeSource),
-    expired: bool,
+    reported: ReportedState,
 ) -> Option<UnindexedOrderReport> {
     // parse_side already logs a warning on unknown values.
     let Some(side) = report.side.as_deref().and_then(parse_side) else {
@@ -3462,13 +3658,13 @@ fn build_order_report(
         }
     };
     let time_in_force = parse_time_in_force(order_type, report.time_in_force.as_deref());
-    let state = if expired {
+    let state = if let ReportedState::Expired(reason) = reported {
         let filled_qty = binance_filled_qty(
             exchange,
             &order_id,
             report.cumulative_filled_quantity.as_deref(),
         );
-        OrderState::expired(Expired::new(order_id, time_exchange, filled_qty))
+        OrderState::expired(Expired::new(order_id, time_exchange, filled_qty).with_reason(reason))
     } else {
         // Field `z`: the order's cumulative filled quantity. Usually 0 on a NEW, but read it
         // there too in case of an immediate partial fill on an aggressive order; on a TRADE it is
@@ -8102,16 +8298,15 @@ mod tests {
                     order_id: OrderId::new("7"),
                     time_exchange: time,
                     executed_qty: filled,
+                    expiry_reason: None,
                     cumulative_quote_qty: quote,
                 },
             )
         };
-        let expired = |filled| {
-            OrderState::Inactive(InactiveOrderState::Expired(Expired::new(
-                OrderId::new("7"),
-                time,
-                filled,
-            )))
+        let expired = |filled, reason| {
+            OrderState::Inactive(InactiveOrderState::Expired(
+                Expired::new(OrderId::new("7"), time, filled).with_reason(reason),
+            ))
         };
         let open = |filled| {
             OrderState::active(Open::new(
@@ -8123,17 +8318,17 @@ mod tests {
 
         assert_eq!(
             placed(Some("EXPIRED"), Some("0"), Some("0")),
-            expired(Some(Decimal::ZERO)),
-            "an IOC or FOK order that found no liquidity"
+            expired(Some(Decimal::ZERO), None),
+            "an IOC or FOK order that found no liquidity, and no reason given"
         );
         assert_eq!(
             placed(Some("EXPIRED"), Some("1"), Some("100")),
-            expired(Some(dec!(1))),
+            expired(Some(dec!(1)), None),
             "an IOC order that partly filled and expired the rest"
         );
         assert_eq!(
             placed(Some("EXPIRED_IN_MATCH"), Some("0"), None),
-            expired(Some(Decimal::ZERO)),
+            expired(Some(Decimal::ZERO), Some(ExpiryReason::SelfTradePrevention)),
             "expired by self-trade prevention"
         );
         assert_eq!(
@@ -8181,6 +8376,118 @@ mod tests {
         );
     }
 
+    /// Every expiry reason Binance documents maps to the reason it names, and the status
+    /// `EXPIRED_IN_MATCH` is self-trade prevention with no code at all.
+    #[test]
+    fn every_documented_expiry_code_maps_to_its_reason() {
+        let exchange = ExchangeId::BinanceSpot;
+        let expected = [
+            ("REJECTED", ExpiryReason::RejectedOnRelease),
+            ("EXCHANGE_CANCELED", ExpiryReason::ExchangeCancelled),
+            ("OCO_TRIGGER", ExpiryReason::LinkedOrderTriggered),
+            ("OTO_PHASE_ONE_EXPIRED", ExpiryReason::LinkedOrderExpired),
+            (
+                "UNFILLED_IOC_QUANTITY_EXPIRED",
+                ExpiryReason::ImmediateUnfilled,
+            ),
+            (
+                "UNFILLED_FOK_ORDER_EXPIRED",
+                ExpiryReason::ImmediateUnfilled,
+            ),
+            (
+                "INSUFFICIENT_LIQUIDITY",
+                ExpiryReason::InsufficientLiquidity,
+            ),
+            (
+                "EXECUTION_RULE_PRICE_RANGE_EXCEEDED",
+                ExpiryReason::OutsideExecutionRange,
+            ),
+            (
+                "INSUFFICIENT_QUOTE_NOTIONAL_LIMIT",
+                ExpiryReason::QuoteNotionalLimit,
+            ),
+            ("EXHAUSTED", ExpiryReason::AmendedToFilled),
+        ];
+        for (code, reason) in expected {
+            for status in [Some("EXPIRED"), Some("REJECTED"), None] {
+                assert_eq!(
+                    expiry_reason(exchange, status, Some(code)),
+                    Some(reason.clone()),
+                    "{code} on {status:?}"
+                );
+            }
+        }
+
+        // No reason: absent, empty, and the documented `NONE`.
+        for code in [None, Some(""), Some("NONE")] {
+            assert_eq!(
+                expiry_reason(exchange, Some("EXPIRED"), code),
+                None,
+                "{code:?}"
+            );
+        }
+        // Self-trade prevention is told by the status alone, which wins over any code.
+        for code in [None, Some("NONE"), Some("INSUFFICIENT_LIQUIDITY")] {
+            assert_eq!(
+                expiry_reason(exchange, Some("EXPIRED_IN_MATCH"), code),
+                Some(ExpiryReason::SelfTradePrevention),
+                "{code:?}"
+            );
+        }
+        // A code this version does not know is kept as the venue sent it, not lost or guessed.
+        // Codes are matched exactly.
+        for code in ["SOMETHING_NEW", "exhausted", " NONE"] {
+            assert_eq!(
+                expiry_reason(exchange, Some("EXPIRED"), Some(code)),
+                Some(ExpiryReason::Other(code.to_string())),
+                "{code}"
+            );
+        }
+    }
+
+    /// The placement response's `expiryReason`, as the order was placed: on the full answer to an
+    /// IOC or FOK order that traded nothing.
+    #[test]
+    fn a_placement_response_carries_its_expiry_reason() {
+        use rust_decimal_macros::dec;
+
+        let btc = InstrumentNameExchange::new("BTCUSDT");
+        let time = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+        for (code, reason) in [
+            (
+                Some("UNFILLED_IOC_QUANTITY_EXPIRED"),
+                Some(ExpiryReason::ImmediateUnfilled),
+            ),
+            (
+                Some("UNFILLED_FOK_ORDER_EXPIRED"),
+                Some(ExpiryReason::ImmediateUnfilled),
+            ),
+            (Some("NONE"), None),
+            (None, None),
+        ] {
+            let state = placed_order_state(
+                ExchangeId::BinanceSpot,
+                &btc,
+                dec!(2),
+                PlacementResponse {
+                    status: Some("EXPIRED"),
+                    order_id: OrderId::new("7"),
+                    time_exchange: time,
+                    executed_qty: Some("0"),
+                    expiry_reason: code,
+                    cumulative_quote_qty: Some("0"),
+                },
+            );
+            assert_eq!(
+                state,
+                OrderState::expired(
+                    Expired::new(OrderId::new("7"), time, Some(Decimal::ZERO)).with_reason(reason)
+                ),
+                "{code:?}"
+            );
+        }
+    }
+
     /// A placement response that does not say what filled leaves an ended order's fill unknown,
     /// not zero.
     #[test]
@@ -8199,6 +8506,7 @@ mod tests {
                     order_id: OrderId::new("7"),
                     time_exchange: time,
                     executed_qty: filled,
+                    expiry_reason: None,
                     cumulative_quote_qty: Some("201"),
                 },
             )

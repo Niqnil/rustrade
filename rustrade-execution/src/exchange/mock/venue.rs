@@ -45,7 +45,8 @@ use crate::{
             UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
         state::{
-            Cancelled, Expired, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState,
+            Cancelled, Expired, ExpiryReason, Filled, InactiveOrderState, Open, OrderState,
+            UnindexedOrderState,
         },
     },
     position::{Position, PositionReport},
@@ -2131,7 +2132,7 @@ impl SimulatedVenue {
             .collect();
         for cid in working {
             if let Some(resting) = self.account.remove_order(&cid) {
-                events.extend(self.retire_expired(resting, at));
+                events.extend(self.retire_expired(resting, at, ExpiryReason::InstrumentExpired));
             }
         }
     }
@@ -3012,7 +3013,11 @@ impl SimulatedVenue {
         for cid in expired {
             // Collected from this same index with nothing in between, so this always finds it.
             if let Some(resting) = self.account.remove_order(&cid) {
-                events.extend(self.retire_expired(resting, time_exchange));
+                events.extend(self.retire_expired(
+                    resting,
+                    time_exchange,
+                    ExpiryReason::TimeInForceElapsed,
+                ));
             }
         }
 
@@ -3027,8 +3032,9 @@ impl SimulatedVenue {
         &mut self,
         resting: RestingOrder,
         time_exchange: Timestamp,
+        reason: ExpiryReason,
     ) -> Vec<UnindexedAccountEvent> {
-        self.retire_expired_linked(resting, time_exchange, None)
+        self.retire_expired_linked(resting, time_exchange, reason, None)
     }
 
     /// [`retire_expired`](Self::retire_expired), its terminal snapshot linked to the order it
@@ -3039,6 +3045,7 @@ impl SimulatedVenue {
             order, reservation, ..
         }: RestingOrder,
         time_exchange: Timestamp,
+        reason: ExpiryReason,
         replaces: Option<Replaces>,
     ) -> Vec<UnindexedAccountEvent> {
         let flows = reservation
@@ -3068,6 +3075,7 @@ impl SimulatedVenue {
                 id: expired_id,
                 time_exchange,
                 filled_quantity: Some(order.state.filled_quantity),
+                reason: Some(reason),
             },
         };
 
@@ -3566,7 +3574,7 @@ impl SimulatedVenue {
         for cid in held {
             // Collected from this same index with nothing in between, so this always finds it.
             if let Some(resting) = self.account.remove_order(&cid) {
-                events.extend(self.retire_expired(resting, time_exchange));
+                events.extend(self.retire_expired(resting, time_exchange, ExpiryReason::RunEnded));
             }
         }
         self.refresh_next_interest_if_loans_changed();
@@ -4942,6 +4950,7 @@ impl SimulatedVenue {
                         id,
                         time_exchange,
                         filled_quantity,
+                        reason: Some(ExpiryReason::OutsideExecutionRange),
                     },
                 };
                 self.account.ack_expired(expired.clone());
@@ -5636,7 +5645,12 @@ impl SimulatedVenue {
             resting.order.key.cid = rename;
         }
         resting.order.quantity = resting.order.state.filled_quantity;
-        events.extend(self.retire_expired_linked(resting, time_exchange, link));
+        events.extend(self.retire_expired_linked(
+            resting,
+            time_exchange,
+            ExpiryReason::AmendedToFilled,
+            link,
+        ));
         Ok(())
     }
 
@@ -6687,7 +6701,9 @@ impl SimulatedVenue {
                 Disposition::FillOrNothing => {
                     self.fill_on_arrival(request, market, band, &terms, Remainder::Kill)
                 }
-                Disposition::Expire => self.expire_on_arrival(request, now),
+                Disposition::Expire => {
+                    self.expire_on_arrival(request, now, ExpiryReason::TimeInForceElapsed)
+                }
                 Disposition::FillAndRest | Disposition::CancelUnfilled | Disposition::Rest => {
                     self.cancel_on_arrival(request, now)
                 }
@@ -6727,7 +6743,9 @@ impl SimulatedVenue {
             // Nothing has traded, so the whole quantity is what rests.
             Disposition::Rest => self.rest_order(request, limit, &terms, Decimal::ZERO, deadline),
             Disposition::CancelUnfilled => self.cancel_on_arrival(request, now),
-            Disposition::Expire => self.expire_on_arrival(request, now),
+            Disposition::Expire => {
+                self.expire_on_arrival(request, now, ExpiryReason::TimeInForceElapsed)
+            }
         }
     }
 
@@ -7464,6 +7482,7 @@ impl SimulatedVenue {
         &mut self,
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
         now: Timestamp,
+        reason: ExpiryReason,
     ) -> (
         Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         Option<OpenOrderNotifications>,
@@ -7472,6 +7491,7 @@ impl SimulatedVenue {
             id: self.order_id_sequence_fetch_add(),
             time_exchange: now,
             filled_quantity: Some(Decimal::ZERO),
+            reason: Some(reason),
         };
 
         self.account.ack_expired(Order {
@@ -7654,7 +7674,11 @@ impl SimulatedVenue {
             .is_some()
         {
             self.slippage = slippage_before;
-            return self.expire_on_arrival(request, time_exchange);
+            return self.expire_on_arrival(
+                request,
+                time_exchange,
+                ExpiryReason::OutsideExecutionRange,
+            );
         }
 
         // Marketable on arrival, so this fill takes liquidity and is charged the taker rate.
@@ -14784,6 +14808,7 @@ mod tests {
             OrderState::Inactive(InactiveOrderState::Expired(ref expired)) => {
                 assert_eq!(expired.time_exchange, time(9));
                 assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
+                assert_eq!(expired.reason, Some(ExpiryReason::TimeInForceElapsed));
             }
             ref other => panic!("the order must be reported expired, got: {other:?}"),
         }
@@ -14882,6 +14907,7 @@ mod tests {
             OrderState::Inactive(InactiveOrderState::Expired(ref expired)) => {
                 assert_eq!(expired.time_exchange, time(9), "stamped when it was found");
                 assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
+                assert_eq!(expired.reason, Some(ExpiryReason::TimeInForceElapsed));
             }
             ref other => panic!("a stale deadline must expire, not {other:?}"),
         }
@@ -14916,6 +14942,7 @@ mod tests {
         match outcome.response.state {
             OrderState::Inactive(InactiveOrderState::Expired(ref expired)) => {
                 assert_eq!(expired.time_exchange, time(9), "stamped at the tick");
+                assert_eq!(expired.reason, Some(ExpiryReason::TimeInForceElapsed));
             }
             ref other => panic!("a deadline the tick reached must expire, not {other:?}"),
         }
@@ -17527,6 +17554,7 @@ mod tests {
                 OrderState::Inactive(InactiveOrderState::Expired(expired))
                     if expired.filled_quantity == Some(Decimal::ZERO)
                         && expired.time_exchange == time(5)
+                        && expired.reason == Some(ExpiryReason::RunEnded)
             ),
             "{:?}",
             order.state
@@ -17967,10 +17995,15 @@ mod tests {
 
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(balance_of(&events[0]).balance.free, d("10000"));
-        assert!(matches!(
-            order_of(&events[1]).state,
-            OrderState::Inactive(InactiveOrderState::Expired(_))
-        ));
+        assert!(
+            matches!(
+                &order_of(&events[1]).state,
+                OrderState::Inactive(InactiveOrderState::Expired(expired))
+                    if expired.reason == Some(ExpiryReason::RunEnded)
+            ),
+            "{:?}",
+            order_of(&events[1]).state
+        );
     }
 
     #[test]
@@ -18464,10 +18497,15 @@ mod tests {
         let events = venue.expire_held(time(30));
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(balance_of(&events[0]).balance.free, d("10000"));
-        assert!(matches!(
-            order_of(&events[1]).state,
-            OrderState::Inactive(InactiveOrderState::Expired(_))
-        ));
+        assert!(
+            matches!(
+                &order_of(&events[1]).state,
+                OrderState::Inactive(InactiveOrderState::Expired(expired))
+                    if expired.reason == Some(ExpiryReason::RunEnded)
+            ),
+            "{:?}",
+            order_of(&events[1]).state
+        );
         assert!(venue.account.orders().is_empty());
     }
 

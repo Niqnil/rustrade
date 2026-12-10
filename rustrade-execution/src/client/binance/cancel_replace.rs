@@ -270,6 +270,7 @@ struct Leg {
     status: Option<String>,
     executed_qty: Option<String>,
     cummulative_quote_qty: Option<String>,
+    expiry_reason: Option<String>,
 }
 
 impl From<OrderCancelReplaceResponseCancelResponse> for Leg {
@@ -282,6 +283,7 @@ impl From<OrderCancelReplaceResponseCancelResponse> for Leg {
             status: leg.status,
             executed_qty: leg.executed_qty,
             cummulative_quote_qty: leg.cummulative_quote_qty,
+            expiry_reason: leg.expiry_reason,
         }
     }
 }
@@ -296,6 +298,7 @@ impl From<OrderCancelReplaceResponseNewOrderResponse> for Leg {
             status: leg.status,
             executed_qty: leg.executed_qty,
             cummulative_quote_qty: leg.cummulative_quote_qty,
+            expiry_reason: leg.expiry_reason,
         }
     }
 }
@@ -380,6 +383,7 @@ pub(super) fn read_legs(
                         leg.transact_time,
                     ),
                     executed_qty: leg.executed_qty.as_deref(),
+                    expiry_reason: leg.expiry_reason.as_deref(),
                     cumulative_quote_qty: leg.cummulative_quote_qty.as_deref(),
                 },
             ),
