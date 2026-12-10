@@ -106,7 +106,8 @@ impl ReferenceBand {
             if window.is_zero() {
                 return Some("the trade mean's window is empty");
             }
-            // A window past any timestamp's range could hold no trade a venue can date.
+            // A window that is no signed duration cannot be taken from a timestamp, so a venue
+            // could not work out which trades it holds.
             if jiff::SignedDuration::try_from(window).is_err() {
                 return Some("the trade mean's window is too long");
             }

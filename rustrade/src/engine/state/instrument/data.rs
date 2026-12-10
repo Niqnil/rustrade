@@ -156,6 +156,7 @@ impl DefaultInstrumentMarketData {
     /// Whether a trade on an event stamped `time_exchange` is a print to count, one per trade: it
     /// is no older than the last traded price held. Unlike [`takes_trade`](Self::takes_trade), a
     /// trade at that price's own time counts, since several trades share an exchange timestamp.
+    /// A trade delivered twice at one instant cannot be told from two trades, so both count.
     pub(crate) fn counts_trade(&self, time_exchange: Timestamp) -> bool {
         self.last_traded_price
             .as_ref()

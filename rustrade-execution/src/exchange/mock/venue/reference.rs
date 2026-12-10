@@ -15,13 +15,14 @@ use std::collections::VecDeque;
 /// reported a reference, which wins from then on.
 ///
 /// The prices' running sum is kept as they are recorded and forgotten, so the mean at a time no
-/// earlier than the last trade costs only the trades the window has passed since then.
+/// earlier than the last trade costs only the trades the window has passed since that trade.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ReferenceInputs {
     /// Each trade's time and price, oldest first, none older than the window when last recorded.
     trades: VecDeque<(Timestamp, Decimal)>,
-    /// The sum of the prices in `trades`, or `None` once it went beyond a [`Decimal`]'s range,
-    /// until `trades` empties: [`reference`](Self::reference) then adds them up itself.
+    /// The sum of the prices in `trades`, or `None` while it holds none, and once it went beyond
+    /// a [`Decimal`]'s range until `trades` empties: [`reference`](Self::reference) then adds
+    /// them up itself.
     sum: Option<Decimal>,
     /// The reference the feed last reported, or `None` if it never has.
     reported: Option<VenueReferencePrice>,
