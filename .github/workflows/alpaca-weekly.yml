@@ -3,7 +3,7 @@ name: "Alpaca Weekly"
 on:
   schedule:
     # Wednesday 06:17 UTC, hours before the US regular session opens (13:30 or 14:30 UTC). GitHub
-    # starts scheduled runs late, lately by 15 hours or more, after the close, so the cron fires
+    # starts scheduled runs late, lately by about 15 to 17 hours, after the close, so the cron fires
     # early and the wait jobs below hold the tests until the next open, Thursday's when the run
     # starts after Wednesday's close. Off the hour, when fewer schedules are queued.
     - cron: "17 6 * * 3"
