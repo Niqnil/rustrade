@@ -4,6 +4,9 @@
 //! The spelling itself is [`OccSymbol`]'s. What this module adds is the providers' convention for
 //! the expiry: a [`MarketDataOptionContract`] carries an instant, and its symbol names that
 //! instant's UTC date.
+//!
+//! [`OccSymbol`]: rustrade_instrument::instrument::kind::option::occ::OccSymbol
+//! [`MarketDataOptionContract`]: rustrade_instrument::instrument::market_data::kind::MarketDataOptionContract
 
 use jiff::tz::Offset;
 use rustrade_instrument::instrument::{
