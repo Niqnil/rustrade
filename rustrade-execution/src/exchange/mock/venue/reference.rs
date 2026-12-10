@@ -107,13 +107,9 @@ impl ReferenceInputs {
             .iter()
             .map(|(at, price)| price.checked_div(ratio).map(|price| (*at, price)))
             .collect::<Option<_>>()?;
-        let sum = (!trades.is_empty())
-            .then(|| {
-                trades
-                    .iter()
-                    .try_fold(Decimal::ZERO, |sum, (_, price)| sum.checked_add(*price))
-            })
-            .flatten();
+        let sum = trades
+            .iter()
+            .try_fold(Decimal::ZERO, |sum, (_, price)| sum.checked_add(*price));
         let reported = match self.reported {
             Some(VenueReferencePrice::Price(price)) => {
                 Some(VenueReferencePrice::Price(price.checked_div(ratio)?))
@@ -265,6 +261,8 @@ mod tests {
         let mut inputs = recorded(&[(0, Decimal::MAX), (1, Decimal::MAX)]);
         assert_eq!(inputs.sum, None);
         assert_eq!(inputs.reference(mean(), at(1)), None);
+        // Added up afresh over `(0, 300]`, the window's open end leaves the first trade out.
+        assert_eq!(inputs.reference(mean(), at(300)), Some(Decimal::MAX));
 
         inputs.record_trade(at(400), dec!(100), SignedDuration::from_secs(300));
         assert_eq!(inputs.sum, Some(dec!(100)));
