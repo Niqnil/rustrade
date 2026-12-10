@@ -667,9 +667,13 @@ impl MockExecutionConfig {
         self
     }
 
-    /// This config checking orders on each instrument in `rules` against its rules, replacing any
-    /// rules it had: see [`order_rules`](Self::order_rules). Takes a map as a live client's
-    /// `load_rules` returns it, or one built by hand.
+    /// This config checking orders on each instrument in `rules` against its rules: see
+    /// [`order_rules`](Self::order_rules). Takes a map as a live client's `load_rules` returns it,
+    /// or one built by hand.
+    ///
+    /// It adds to the rules already set, instrument by instrument: an instrument in `rules`
+    /// has its earlier rules replaced, and an instrument not in `rules` keeps the rules it had.
+    /// To drop an instrument's rules, remove it from [`order_rules`](Self::order_rules).
     #[must_use]
     pub fn with_order_rules_from(
         mut self,
