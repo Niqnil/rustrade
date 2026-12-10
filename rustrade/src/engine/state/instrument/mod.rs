@@ -4839,6 +4839,30 @@ mod tests {
         assert_eq!(state.tear_sheet.fills_unmatched, 0);
     }
 
+    /// As for a cancel: an expiry ending an acknowledged order moves its routing to
+    /// `retired_routing` rather than re-indexing it, and a late fill still routes.
+    #[test]
+    fn a_late_fill_after_an_expiry_routes() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let cid = ClientOrderId::new("cid-a");
+        let oid = OrderId::new("oid-a");
+        let pos = PositionId::new("position-a");
+
+        rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::inactive(Expired::new(oid.clone(), TIME, Some(Decimal::ZERO))),
+        )));
+
+        assert!(!state.exchange_id_to_cid.contains_key(&oid));
+        assert_eq!(state.retired_routing.get(&oid), Some(&pos));
+
+        state.update_from_trade(&fill(oid, Side::Buy, dec!(4)));
+
+        assert_eq!(open_position_ids(&state), vec![pos]);
+        assert_eq!(state.tear_sheet.fills_unmatched, 0);
+    }
+
     #[test]
     fn a_late_fill_is_not_buffered_behind_an_unrelated_in_flight_order() {
         let mut state = instrument_state(OmsMode::Hedging);
