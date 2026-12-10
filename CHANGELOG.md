@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Reference-price bands in the simulated venue** (`rustrade-execution`, `rustrade`). A venue
+  such as Binance spot bounds orders and trades by a band around a reference price it works out
+  itself. `OrderRules::reference_band` (`ReferenceBand`) holds it: an entry band and an execution
+  range, each a pair of multipliers per side, and where the reference comes from
+  (`ReferenceSource::TradeMean { window }`, a plain mean of trade prices, or `Reported` only).
+  A `SimulatedVenue` given these rules:
+  - refuses an order, or an amend repricing one, whose limit price is outside the entry band, with
+    `ApiError::OutsidePriceBand`. Both sides are bounded;
+  - expires a taker that would trade outside the execution range (`Expired`, nothing traded),
+    whether it arrives, is released from a hold, or is a held limit order released into a crossed
+    market. An amend that would make an order take liquidity outside the range is refused;
+  - enforces neither band while the instrument has no reference, as Binance does.
+
+  The reference is the one the feed reports (`MarketObservation::reference`, a
+  `VenueReferencePrice`), else the mean of the trades observed (`MarketObservation::trade_price`)
+  over the window, trades sharing a timestamp each counted. A reported reference replaces the mean
+  for good. `VenueMarketUpdate` gains `trade_price` and `reference`, both `None` by default.
+  The `DataKind` implementation reports each public trade the state takes, so `SimRunner` and the
+  paper venues average trades with no further setup. `OrderRules::check_reference_band` checks the
+  entry band for a caller that holds a reference price. Rules a venue cannot enforce (a
+  multiplier that is not positive, a side whose low end is above its high end, an empty or
+  overlong window)
+  are refused at build with `InvalidOrderRules::ReferenceBand`.
+
 - **London Strategic Edge: the Kalshi prediction market** (`rustrade-data`, `lse`).
   `LseMarketCode::Kalshi` names the market the provider now lists as `kalshi`, under a paid tier.
   A contract's symbol (`ACPI-22-B3.5`) passes through `rest_symbol_for` unchanged, and

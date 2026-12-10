@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU32};
 use thiserror::Error;
 
+mod reference_band;
+pub use reference_band::{Multipliers, ReferenceBand, ReferenceSource, SideMultipliers};
+
 /// Whether a client checks an order against its instrument's [`OrderRules`] before sending it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
@@ -274,6 +277,15 @@ pub struct OrderRules {
     /// [`MockExecutionConfig::order_rules`](crate::client::mock::MockExecutionConfig::order_rules).
     #[serde(default)]
     pub amend: AmendRule,
+    /// The bands the venue computes around a reference price of its own: an entry band for an
+    /// order's prices and an execution range for a taker's trades. Off by default.
+    ///
+    /// [`check`](Self::check) does not apply it, since it needs the reference; see
+    /// [`check_reference_band`](Self::check_reference_band). No live client fills it yet: set it
+    /// from the venue's published rules. A
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) enforces both bands.
+    #[serde(default)]
+    pub reference_band: ReferenceBand,
 }
 
 /// Which amends an order on an instrument may take: [`OrderRules::amend`].
@@ -312,6 +324,7 @@ impl OrderRules {
             trailing_offset_above: ValueRule::default(),
             trailing_offset_below: ValueRule::default(),
             amend: AmendRule::Any,
+            reference_band: ReferenceBand::default(),
         }
     }
 
@@ -341,11 +354,23 @@ impl OrderRules {
         Self { amend, ..self }
     }
 
-    /// Whether these rules check nothing: every value rule is off and any amend is allowed.
+    /// These rules with [`reference_band`](Self::reference_band) as given.
+    #[must_use]
+    pub fn with_reference_band(self, reference_band: ReferenceBand) -> Self {
+        Self {
+            reference_band,
+            ..self
+        }
+    }
+
+    /// Whether these rules check nothing: every value rule is off, any amend is allowed and there
+    /// is no reference band.
     pub fn is_off(&self) -> bool {
         // Through `by_field`, whose destructuring makes a rule added to the struct fail to compile
         // until it is listed, so a new rule cannot be left out of this answer.
-        self.amend == AmendRule::Any && self.by_field().iter().all(|(_, rule)| rule.is_off())
+        self.amend == AmendRule::Any
+            && self.reference_band.is_off()
+            && self.by_field().iter().all(|(_, rule)| rule.is_off())
     }
 
     /// The largest quantity at or below `quantity` that an order of `kind` may have on the grid:
@@ -585,6 +610,24 @@ impl OrderRules {
         .check(OrderField::Notional, notional)
     }
 
+    /// Check an order's prices against [`reference_band`](Self::reference_band)'s entry band at
+    /// `reference`, for a caller that holds the venue's reference price or one it trusts to
+    /// stand for it: see [`ReferenceBand::check_entry`]. `reference` must be positive.
+    ///
+    /// # Errors
+    /// [`OrderError::Rejected`] with [`ApiError::OutsidePriceBand`](crate::error::ApiError::OutsidePriceBand)
+    /// for a price outside the band.
+    pub fn check_reference_band<AssetKey, InstrumentKey>(
+        &self,
+        side: Side,
+        kind: OrderKind,
+        price: Option<Decimal>,
+        reference: Decimal,
+    ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
+        self.reference_band
+            .check_entry(side, kind, price, reference)
+    }
+
     /// Each rule of these rules, with which one it is.
     pub(crate) fn by_field(&self) -> [(OrderRulesField, &ValueRule); 7] {
         // Destructured without `..`, so a rule added to the struct fails to compile here until it
@@ -597,8 +640,9 @@ impl OrderRules {
             market_notional,
             trailing_offset_above,
             trailing_offset_below,
-            // Not a value rule: `is_off` reads it itself.
+            // Not value rules: `is_off` reads them itself.
             amend: _,
+            reference_band: _,
         } = self;
         [
             (OrderRulesField::Price, price),
@@ -1869,5 +1913,48 @@ mod tests {
             Some(spec_with_steps(dec!(0.05), dec!(0.02))),
         );
         assert_eq!(instrument.quantity_step(), Some(dec!(0.1)));
+    }
+
+    /// The rules check an order against their own reference band, and a price within it passes.
+    #[test]
+    fn the_rules_check_an_order_against_their_reference_band() {
+        let banded = rules().with_reference_band(ReferenceBand::new(
+            SideMultipliers::new(
+                Multipliers::new(Some(dec!(0.8)), Some(dec!(1.2))),
+                Multipliers::default(),
+            ),
+            SideMultipliers::default(),
+        ));
+        let check = |price| {
+            banded.check_reference_band::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(price),
+                dec!(100),
+            )
+        };
+
+        assert_eq!(check(dec!(100)), Ok(()));
+        assert_eq!(
+            check(dec!(79)),
+            Err(OrderError::Rejected(
+                crate::error::ApiError::OutsidePriceBand(BoundsViolation::new(
+                    OrderField::Price,
+                    Bound::Min,
+                    dec!(80.0),
+                    dec!(79)
+                ))
+            ))
+        );
+        // Rules with no reference band take the same order.
+        assert_eq!(
+            rules().check_reference_band::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(79)),
+                dec!(100)
+            ),
+            Ok(())
+        );
     }
 }

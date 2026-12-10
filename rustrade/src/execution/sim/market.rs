@@ -10,7 +10,8 @@ use rustrade_data::{
     subscription::trading_status::TradingState,
 };
 use rustrade_execution::market::{
-    MarketBar, MarketDepth, MarketSnapshot, VenuePriceBand, VenueTradingState,
+    MarketBar, MarketDepth, MarketObservation, MarketSnapshot, VenuePriceBand, VenueReferencePrice,
+    VenueTradingState,
 };
 use rustrade_instrument::instrument::InstrumentIndex;
 use std::{
@@ -156,6 +157,74 @@ pub trait VenueMarketUpdate: Sized {
     ) -> Option<VenuePriceBand> {
         None
     }
+
+    /// The price of the trade `event` is, if folding it into `state` takes it, or `None` for any
+    /// other event — see [`MarketObservation::trade_price`].
+    ///
+    /// Asked **before** [`apply`](Self::apply) folds `event` in, as [`fresh`](Self::fresh) is. What
+    /// a simulated venue averages into a reference price for an instrument whose order rules hold
+    /// a [`ReferenceSource::TradeMean`].
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no trade prints, whose venue then has no trade to average.
+    ///
+    /// [`ReferenceSource::TradeMean`]: rustrade_execution::rules::ReferenceSource::TradeMean
+    fn trade_price(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<Decimal> {
+        None
+    }
+
+    /// The reference price `event` reports the venue publishing for the instrument, or `None`
+    /// for an event that reports none — see [`MarketObservation::reference`].
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no reference reports, whose venue works out its own reference, if its
+    /// rules say how, or has none.
+    fn reference(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenueReferencePrice> {
+        None
+    }
+}
+
+/// Folds `event` into `state` and returns the observation a simulated venue is given for it:
+/// [`VenueMarketUpdate::snapshot`] and [`depth`](VenueMarketUpdate::depth) after the fold, and
+/// what [`bar`](VenueMarketUpdate::bar), [`fresh`](VenueMarketUpdate::fresh),
+/// [`trading`](VenueMarketUpdate::trading), [`band`](VenueMarketUpdate::band),
+/// [`trade_price`](VenueMarketUpdate::trade_price) and
+/// [`reference`](VenueMarketUpdate::reference) answer before it.
+///
+/// One function for every driver, so that `SimRunner` and the paper venues observe the same
+/// event the same way.
+pub(crate) fn observe<Kind>(
+    state: &mut Kind::State,
+    event: &MarketEvent<InstrumentIndex, Kind>,
+) -> MarketObservation
+where
+    Kind: VenueMarketUpdate,
+{
+    // Asked before the fold, which is the only point at which the state can say whether the bar
+    // is new, or whether it takes the event at all.
+    let bar = Kind::bar(state, event);
+    let fresh = Kind::fresh(state, event);
+    let trading = Kind::trading(state, event);
+    let band = Kind::band(state, event);
+    let trade_price = Kind::trade_price(state, event);
+    let reference = Kind::reference(state, event);
+    Kind::apply(state, event);
+    MarketObservation::new(Kind::snapshot(state))
+        .with_depth(Kind::depth(state))
+        .with_bar(bar)
+        .with_fresh(fresh)
+        .with_trading(trading)
+        .with_band(band)
+        .with_trade_price(trade_price)
+        .with_reference(reference)
 }
 
 impl VenueMarketUpdate for DataKind {
@@ -295,6 +364,21 @@ impl VenueMarketUpdate for DataKind {
             return None;
         };
         Some(VenuePriceBand::new(band.upper, band.lower))
+    }
+
+    /// A [`Trade`](DataKind::Trade)'s price, unless it is older than the last trade the state has
+    /// taken, which makes it a late or replayed print. A trade at that trade's own time is a print
+    /// of its own: several trades often share an exchange timestamp.
+    fn trade_price(
+        state: &Self::State,
+        event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<Decimal> {
+        let DataKind::Trade(trade) = &event.kind else {
+            return None;
+        };
+        state
+            .counts_trade(event.time_exchange)
+            .then_some(trade.price)
     }
 }
 
@@ -623,6 +707,41 @@ mod tests {
         assert_eq!(band(trade(dec!(100))), None, "a trade reports no band");
     }
 
+    #[test]
+    fn a_trade_the_state_takes_is_a_print_and_nothing_else_is() {
+        let mut state = DefaultInstrumentMarketData::default();
+        let print = |state: &DefaultInstrumentMarketData, kind| {
+            <DataKind as VenueMarketUpdate>::trade_price(state, &event(5, kind))
+        };
+
+        assert_eq!(print(&state, trade(dec!(100))), Some(dec!(100)));
+        assert_eq!(print(&state, l1(5)), None, "a quote is no trade");
+        assert_eq!(print(&state, candle(5, Some(dec!(3)), Some(2))), None);
+
+        let _ = observe(&mut state, &event(6, trade(dec!(101))));
+        assert_eq!(
+            print(&state, trade(dec!(99))),
+            None,
+            "a trade older than one taken is not a new print"
+        );
+        assert_eq!(
+            <DataKind as VenueMarketUpdate>::trade_price(&state, &event(6, trade(dec!(102)))),
+            Some(dec!(102)),
+            "a trade at the same instant as the one taken is a print of its own"
+        );
+    }
+
+    #[test]
+    fn the_observation_carries_the_print_and_reports_no_reference_for_a_feed_with_none() {
+        let mut state = DefaultInstrumentMarketData::default();
+
+        let observation = observe(&mut state, &event(1, trade(dec!(100))));
+
+        assert_eq!(observation.trade_price, Some(dec!(100)));
+        assert_eq!(observation.reference, None);
+        assert_eq!(observation.snapshot.last_price, Some(dec!(100)));
+    }
+
     /// A kind that reports no price bands never limits a venue.
     #[test]
     fn a_kind_that_says_nothing_about_bands_reports_none() {
@@ -635,5 +754,27 @@ mod tests {
         };
 
         assert_eq!(<LastPrice as VenueMarketUpdate>::band(&None, &event), None);
+    }
+
+    /// A kind that says nothing about trades or references gives a venue no print to average and
+    /// no reference, so a reference band it is under bounds nothing.
+    #[test]
+    fn a_kind_that_says_nothing_about_trades_reports_no_print_and_no_reference() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::trade_price(&None, &event),
+            None
+        );
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::reference(&None, &event),
+            None
+        );
     }
 }

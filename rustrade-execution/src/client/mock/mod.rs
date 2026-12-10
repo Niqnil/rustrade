@@ -312,8 +312,13 @@ pub struct MockExecutionConfig {
     /// from an instrument's [`InstrumentSpec`](rustrade_instrument::instrument::spec::InstrumentSpec),
     /// which holds less than they do.
     ///
+    /// An entry's [`OrderRules::reference_band`] holds orders and trades to the bands the venue
+    /// computes around a reference price: see
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue)'s `# Reference-price bands`.
+    ///
     /// Building the venue refuses an entry for an instrument it does not trade, which would
-    /// otherwise check nothing unnoticed, and a rule whose minimum is above its maximum. See
+    /// otherwise check nothing unnoticed, a rule whose minimum is above its maximum, and a
+    /// reference band that cannot be enforced. See
     /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue)'s `# Order rules` for what the
     /// venue cannot match.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

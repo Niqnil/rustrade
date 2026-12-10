@@ -1433,6 +1433,45 @@ mod options_on_the_equity {
         }
     }
 
+    /// The inputs to a banded option's reference price are restated with its market, so its band
+    /// stays around its price at the new scale.
+    #[test]
+    fn a_standard_split_restates_a_banded_option_s_reference() {
+        use crate::rules::{
+            Multipliers, OrderRules, ReferenceBand, ReferenceSource, SideMultipliers,
+        };
+
+        let band = ReferenceBand::new(
+            SideMultipliers::new(
+                Multipliers::new(Some(d("0.5")), Some(d("1.2"))),
+                Multipliers::OFF,
+            ),
+            SideMultipliers::default(),
+        )
+        .with_reference(ReferenceSource::TradeMean {
+            window: std::time::Duration::from_secs(300),
+        });
+        let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+            *config = config.clone().with_order_rules(
+                option_name(),
+                OrderRules::default().with_reference_band(band),
+            );
+        });
+        let _ = venue.apply_market(
+            &option_name(),
+            MarketObservation::new(MarketSnapshot::default()).with_trade_price(Some(d("1.5"))),
+            time(2),
+        );
+
+        let _ = split_spy(&mut venue, "split-1", "2", 5);
+
+        let band = venue.reference_band(&option_name()).unwrap();
+        assert_eq!(
+            venue.reference_price(&option_name(), &band, time(5)),
+            Some(d("0.75"))
+        );
+    }
+
     #[test]
     fn a_non_standard_split_is_refused_while_the_account_holds_an_option_on_its_equity() {
         let mut venue = driven_venue(

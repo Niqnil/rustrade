@@ -32,7 +32,7 @@ use crate::{
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
     market::{
         MarketBar, MarketDepth, MarketObservation, MarketSnapshot, VenuePriceBand,
-        VenueTradingState,
+        VenueReferencePrice, VenueTradingState,
     },
     order::{
         Order, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrder, UnindexedOrderKey,
@@ -49,7 +49,7 @@ use crate::{
         },
     },
     position::{Position, PositionReport},
-    rules::{AmendRule, OrderRules},
+    rules::{AmendRule, OrderRules, ReferenceBand, ReferenceSource},
     short_option::{Collateral, ShortPutCollateral},
     shortability::ShortabilityProvider,
     slippage::Slippage,
@@ -86,6 +86,7 @@ mod expiry_rules;
 mod lapse;
 mod liquidation;
 mod price_window;
+mod reference;
 mod sell_out;
 mod session;
 mod snapshot;
@@ -986,6 +987,44 @@ pub enum VenueRegime {
 ///   [`apply_corporate_action`](Self::apply_corporate_action) applies a split.
 /// - **Seeded orders are not checked.** An order in `initial_state` stands for one the live venue
 ///   has already taken.
+///
+/// # Reference-price bands
+/// An instrument whose [`OrderRules::reference_band`] bounds something is held to the bands the
+/// venue computes around its reference price: see [`ReferenceBand`]. The reference is the last one
+/// the feed reported ([`MarketObservation::reference`]), else, for a
+/// [`ReferenceSource::TradeMean`], the plain mean of the trade prices observed
+/// ([`MarketObservation::trade_price`]) in the window up to now. Once the feed has reported a
+/// reference, the trades no longer count, even after a report that there is none. A trade price
+/// or reported reference that is not positive counts as none. With no reference, neither band is
+/// enforced, as on Binance. A request-priced venue observes no market, so it never has a
+/// reference and enforces neither band.
+///
+/// - **The entry band** refuses an arriving order, and an amend that reprices one, whose limit
+///   price is outside it, with [`ApiError::OutsidePriceBand`], before anything touches the ledger.
+///   It bounds both sides of the order: a buy priced far below the market is refused too.
+/// - **The execution range** stops a taker that would trade outside it: an arriving order, a held
+///   order released, or a held limit order released into a crossed market. Its trade price, after
+///   slippage, is compared with the range at that instant. Outside it, the order ends as
+///   [`Expired`] with what it had already filled, its reservation released, and no trade.
+///   Resting orders filled later are makers and not bounded.
+/// - **An amend** whose new price would make the order take liquidity outside the execution
+///   range is refused with [`ApiError::OutsidePriceBand`], naming the range's edge and the price
+///   it would have traded at, and the order stays as it was.
+///
+/// Known differences from Binance:
+/// - **One trade per taker.** This venue fills a taker in one trade at one price, so a taker the
+///   range stops has traded nothing on this arrival. On Binance it may sweep several levels first,
+///   and those fills stand.
+/// - **An amend is refused**, where Binance's cancel-replace would cancel the order and expire
+///   its replacement.
+/// - **Not confirmed on Binance:** whether a limit order's remainder expires or rests when the
+///   range stops it (this venue expires it, as Binance documents for a taker), how a market order
+///   is treated, and whether a stop order's prices are checked again when it triggers. This venue
+///   takes no stop order.
+/// - **The mean** covers the window `(now - window, now]` rather than Binance's buckets, whose
+///   oldest is prorated: see [`ReferenceSource::TradeMean`].
+/// - **Not in the venue snapshot.** A venue restored from one has heard no trade and no reported
+///   reference, so it enforces neither band until it has.
 #[derive(Debug)]
 pub struct SimulatedVenue {
     pub exchange: ExchangeId,
@@ -1025,6 +1064,11 @@ pub struct SimulatedVenue {
     /// window, as [`apply_market`](Self::apply_market) observed them. Empty without a window.
     /// See [`SpotMarginConfig`]'s `# Borrow price window`.
     borrow_prices: FnvHashMap<InstrumentNameExchange, PriceWindow>,
+    /// What each instrument's reference price is worked out from, for an instrument whose
+    /// [`OrderRules::reference_band`] bounds something: its recent trades and the feed's last
+    /// report, as [`apply_market`](Self::apply_market) observed them. Not in the venue snapshot,
+    /// so a restored venue has heard no trade and no report.
+    reference_inputs: FnvHashMap<InstrumentNameExchange, reference::ReferenceInputs>,
     /// The net position of each CFD and option this account holds one in.
     ///
     /// What decides how much of a CFD fill closes a position, returning its margin and realising
@@ -1415,6 +1459,7 @@ impl SimulatedVenue {
             account,
             market: FnvHashMap::default(),
             borrow_prices: FnvHashMap::default(),
+            reference_inputs: FnvHashMap::default(),
             positions,
             order_sequence: 0,
             order_id_start,
@@ -3192,7 +3237,12 @@ impl SimulatedVenue {
             fresh,
             trading: _,
             band,
+            trade_price,
+            reference,
         } = observation;
+        // Before anything matches, so a trade on this tick counts toward the reference its
+        // fills are bounded by.
+        self.observe_reference(instrument, trade_price, reference, time_exchange);
         let closed = self.session_gates(instrument, time_exchange, bar.as_ref());
         let entry = self.market.entry(instrument.clone()).or_default();
         entry.observe_trading(&observation, time_exchange);
@@ -3377,6 +3427,98 @@ impl SimulatedVenue {
         let (trading, resumed_at) = trading_after(trading, resumed_at, observation, time_exchange);
         let closed = self.session_would_gate(instrument, time_exchange, observation.bar.as_ref());
         self.bar_releases(observation, matches_in(trading, resumed_at) && !closed)
+    }
+
+    /// Records `trade_price` and `reference` toward `instrument`'s reference price, when its
+    /// [`OrderRules::reference_band`] bounds something: a trade only for a
+    /// [`ReferenceSource::TradeMean`], forgetting trades older than its window. A trade price that
+    /// is not positive says nothing traded, so it is not recorded.
+    fn observe_reference(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        trade_price: Option<Decimal>,
+        reference: Option<VenueReferencePrice>,
+        time_exchange: Timestamp,
+    ) {
+        let Some(band) = self.reference_band(instrument) else {
+            return;
+        };
+        let window = match band.reference {
+            ReferenceSource::TradeMean { window } => SignedDuration::try_from(window).ok(),
+            ReferenceSource::Reported => None,
+        };
+        let trade = trade_price
+            .filter(|price| *price > Decimal::ZERO)
+            .zip(window);
+        if trade.is_none() && reference.is_none() {
+            return;
+        }
+        // The name is cloned only on the instrument's first trade or report.
+        let inputs = match self.reference_inputs.get_mut(instrument) {
+            Some(inputs) => inputs,
+            None => self.reference_inputs.entry(instrument.clone()).or_default(),
+        };
+        if let Some(reference) = reference {
+            inputs.report(reference);
+        }
+        if let Some((price, window)) = trade {
+            inputs.record_trade(time_exchange, price, window);
+        }
+    }
+
+    /// `instrument`'s [`ReferenceBand`], or `None` when it bounds nothing.
+    fn reference_band(&self, instrument: &InstrumentNameExchange) -> Option<ReferenceBand> {
+        self.order_rules
+            .get(instrument)
+            .map(|rules| &rules.reference_band)
+            .filter(|band| !band.is_off())
+            .copied()
+    }
+
+    /// `instrument`'s reference price at `now` under `band`, or `None` while it has none.
+    fn reference_price(
+        &self,
+        instrument: &InstrumentNameExchange,
+        band: &ReferenceBand,
+        now: Timestamp,
+    ) -> Option<Decimal> {
+        self.reference_inputs
+            .get(instrument)?
+            .reference(band.reference, now)
+    }
+
+    /// `instrument`'s [`ReferenceBand`] and its reference price at `now`, for the entry check, or
+    /// `None` when the band's entry side bounds nothing or there is no reference.
+    fn entry_band(
+        &self,
+        instrument: &InstrumentNameExchange,
+        now: Timestamp,
+    ) -> Option<(ReferenceBand, Decimal)> {
+        let band = self
+            .reference_band(instrument)
+            .filter(|band| !band.entry.is_off())?;
+        let reference = self.reference_price(instrument, &band, now)?;
+        Some((band, reference))
+    }
+
+    /// The edge of `instrument`'s execution range a taker on `side` would break by trading at
+    /// `price` at `now`, or `None` when the trade is within it or no range applies. See
+    /// [`ReferenceBand::execution`]: the range is fixed when the order starts to take, which on
+    /// this venue, filling a taker in one trade, is the instant of that trade.
+    fn execution_range_violation(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        price: Decimal,
+        now: Timestamp,
+    ) -> Option<BoundsViolation> {
+        let band = self.reference_band(instrument)?;
+        let range = band.execution.for_side(side);
+        if range.is_off() {
+            return None;
+        }
+        let reference = self.reference_price(instrument, &band, now)?;
+        range.violation(OrderField::Price, reference, price)
     }
 
     /// `observation` as this venue applies it to `instrument`: for an option, without the prices
@@ -3772,6 +3914,17 @@ impl SimulatedVenue {
         let slippage_before = self.slippage.clone();
         let fill_price = clamp_to_band(side, self.slippage.apply(side, reference), band);
 
+        // Outside the venue's execution range, the taker expires unfilled, as on arrival.
+        if self
+            .execution_range_violation(&order.key.instrument, side, fill_price, time_exchange)
+            .is_some()
+        {
+            self.slippage = slippage_before;
+            let released =
+                reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
+            return self.expire_unfilled(order, released, time_exchange);
+        }
+
         let settlement = self.fill_settlement(
             terms,
             self.net_position(terms, &order.key.instrument),
@@ -3882,10 +4035,18 @@ impl SimulatedVenue {
     ) -> Vec<UnindexedAccountEvent> {
         let (committed, trade, remainder) =
             match self.reenter(&order, reservation, limit, release, terms, time_exchange) {
-                Reentry::Refused { reservation, .. } => {
+                Reentry::Refused { reservation, cause } => {
                     let released = reservation
                         .map(|reservation| self.release_reservation(reservation, time_exchange));
-                    return self.cancel_unfilled(order, released, time_exchange);
+                    return match cause {
+                        // A taker stopped by the execution range expires, as on arrival.
+                        Refusal::OutsideExecutionRange(_) => {
+                            self.expire_unfilled(order, released, time_exchange)
+                        }
+                        Refusal::PostOnly | Refusal::Unaffordable(_) => {
+                            self.cancel_unfilled(order, released, time_exchange)
+                        }
+                    };
                 }
                 Reentry::Entered {
                     committed,
@@ -4045,6 +4206,17 @@ impl SimulatedVenue {
             );
             (price, settlement)
         });
+        // Outside the venue's execution range, the order takes nothing, as on arrival.
+        if let Some((price, _)) = &fill
+            && let Some(violation) =
+                self.execution_range_violation(&order.key.instrument, side, *price, time_exchange)
+        {
+            self.slippage = slippage_before;
+            return Reentry::Refused {
+                reservation,
+                cause: Refusal::OutsideExecutionRange(violation),
+            };
+        }
 
         // What resting the rest will cost, priced as the fill that settles it will be: at the
         // limit, as the maker, against the position the fill leaves.
@@ -4706,6 +4878,29 @@ impl SimulatedVenue {
         released: Option<Released>,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
+        self.end_unfilled(order, released, time_exchange, Unfilled::Cancelled)
+    }
+
+    /// Expires an order the venue held whose trade would fall outside the execution range, and
+    /// reports it as [`cancel_unfilled`](Self::cancel_unfilled) does, as [`Expired`].
+    fn expire_unfilled(
+        &mut self,
+        order: OpenOrder,
+        released: Option<Released>,
+        time_exchange: Timestamp,
+    ) -> Vec<UnindexedAccountEvent> {
+        self.end_unfilled(order, released, time_exchange, Unfilled::Expired)
+    }
+
+    /// [`cancel_unfilled`](Self::cancel_unfilled) and [`expire_unfilled`](Self::expire_unfilled),
+    /// ending the order as `how` says.
+    fn end_unfilled(
+        &mut self,
+        order: OpenOrder,
+        released: Option<Released>,
+        time_exchange: Timestamp,
+        how: Unfilled,
+    ) -> Vec<UnindexedAccountEvent> {
         let flows = released
             .as_ref()
             .map_or(0, |released| released.interest.len());
@@ -4716,23 +4911,44 @@ impl SimulatedVenue {
         }
 
         let id = order.state.id.or_client_id(&order.key.cid);
-        let cancelled = Order {
-            key: order.key,
-            side: order.side,
-            price: order.price,
-            quantity: order.quantity,
-            kind: order.kind,
-            time_in_force: order.time_in_force,
-            state: Cancelled {
-                id,
-                time_exchange,
-                filled_quantity: Some(order.state.filled_quantity),
-            },
+        let filled_quantity = Some(order.state.filled_quantity);
+        let ended = match how {
+            Unfilled::Cancelled => {
+                let cancelled = Order {
+                    key: order.key,
+                    side: order.side,
+                    price: order.price,
+                    quantity: order.quantity,
+                    kind: order.kind,
+                    time_in_force: order.time_in_force,
+                    state: Cancelled {
+                        id,
+                        time_exchange,
+                        filled_quantity,
+                    },
+                };
+                self.account.ack_cancelled(cancelled.clone());
+                UnindexedOrder::from(cancelled)
+            }
+            Unfilled::Expired => {
+                let expired = Order {
+                    key: order.key,
+                    side: order.side,
+                    price: order.price,
+                    quantity: order.quantity,
+                    kind: order.kind,
+                    time_in_force: order.time_in_force,
+                    state: Expired {
+                        id,
+                        time_exchange,
+                        filled_quantity,
+                    },
+                };
+                self.account.ack_expired(expired.clone());
+                UnindexedOrder::from(expired)
+            }
         };
-        self.account.ack_cancelled(cancelled.clone());
-        events.push(
-            self.build_account_event(Snapshot(booked_report(UnindexedOrder::from(cancelled)))),
-        );
+        events.push(self.build_account_event(Snapshot(booked_report(ended))));
 
         events
     }
@@ -5601,6 +5817,10 @@ impl SimulatedVenue {
         let band = self.band_limit(instrument, order.side);
         if repriced {
             self.check_band(band, order.side, limit)?;
+            // A new price is checked against the venue's reference band as an arriving one is.
+            if let Some((reference_band, reference)) = self.entry_band(instrument, time_exchange) {
+                reference_band.check_entry(order.side, order.kind, Some(limit), reference)?;
+            }
         }
 
         // While the instrument does not match, an amend is refused under `HaltPolicy::Reject`,
@@ -5714,6 +5934,16 @@ impl SimulatedVenue {
                 return Err(UnindexedOrderError::Rejected(
                     self.insufficient_error(insufficient, order.side),
                 ));
+            }
+            // The amend would make the order take liquidity outside the execution range: refused,
+            // the order left as it was. See the type's `# Reference-price bands`.
+            Reentry::Refused {
+                cause: Refusal::OutsideExecutionRange(violation),
+                ..
+            } => {
+                return Err(UnindexedOrderError::Rejected(ApiError::OutsidePriceBand(
+                    violation,
+                )));
             }
         };
 
@@ -6257,6 +6487,20 @@ impl SimulatedVenue {
                 request.state.kind,
                 request.state.price,
                 request.state.quantity,
+            )
+        {
+            return (build_open_order_err_response(request, error), None);
+        }
+
+        // The band the venue keeps around its own reference price, where its rules are checked:
+        // an order priced outside it is refused before anything is held.
+        if let Some((band, reference)) =
+            self.entry_band(&request.key.instrument, self.time_exchange())
+            && let Err(error) = band.check_entry(
+                request.state.side,
+                request.state.kind,
+                request.state.price,
+                reference,
             )
         {
             return (build_open_order_err_response(request, error), None);
@@ -7402,6 +7646,16 @@ impl SimulatedVenue {
         // rate, however large, fills an order past its limit. The price band bounds it the same
         // way, a market order's included.
         let fill_price = bound.map_or(fill_price, |bound| clamp_to_limit(side, fill_price, bound));
+
+        // A trade outside the venue's execution range stops the taker: what it has not filled
+        // expires, which here is all of it, since an arrival fills in one trade.
+        if self
+            .execution_range_violation(&request.key.instrument, side, fill_price, time_exchange)
+            .is_some()
+        {
+            self.slippage = slippage_before;
+            return self.expire_on_arrival(request, time_exchange);
+        }
 
         // Marketable on arrival, so this fill takes liquidity and is charged the taker rate.
         let position = self.net_position(terms, &request.key.instrument);
@@ -8808,6 +9062,8 @@ fn priced_only(observation: MarketObservation) -> MarketObservation {
         fresh: observation.fresh && priced,
         trading: observation.trading,
         band: observation.band,
+        trade_price: observation.trade_price,
+        reference: observation.reference,
     }
 }
 
@@ -9531,6 +9787,15 @@ impl<'a> ShortSale<'a> {
     }
 }
 
+/// How [`SimulatedVenue::end_unfilled`] ends an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unfilled {
+    /// As [`Cancelled`].
+    Cancelled,
+    /// As [`Expired`]: a taker the execution range stopped.
+    Expired,
+}
+
 /// Why [`Reentry::Refused`] refused an order.
 #[derive(Debug)]
 enum Refusal {
@@ -9538,6 +9803,8 @@ enum Refusal {
     PostOnly,
     /// The account cannot afford it, as this says.
     Unaffordable(BalanceInsufficient),
+    /// It would trade outside the venue's execution range, at the edge this names.
+    OutsideExecutionRange(BoundsViolation),
 }
 
 /// How much of an arriving order traded, and at what price.
@@ -22113,6 +22380,7 @@ mod tests {
     mod liquidation;
     mod options;
     mod order_rules;
+    mod reference_band;
     mod sell_out;
     mod session_close;
     mod snapshot;

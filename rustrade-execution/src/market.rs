@@ -197,6 +197,24 @@ pub struct MarketObservation {
     /// order a driver delivers them, the last standing. See
     /// [`BandPolicy`](crate::fill::BandPolicy) for what a venue does at the band.
     pub band: Option<VenuePriceBand>,
+
+    /// The price of a trade printed at this observation's time, when this observation is one
+    /// trade, and `None` otherwise: a quote, a bar, or any other report.
+    ///
+    /// [`snapshot`](Self::snapshot)'s `last_price` cannot stand in for it: a driver may fill that
+    /// from a mid-price or a bar's close. A venue that works out a reference from trades, a
+    /// [`ReferenceSource::TradeMean`](crate::rules::ReferenceSource::TradeMean), counts these.
+    pub trade_price: Option<Decimal>,
+
+    /// The instrument's reference price as the venue publishes it, when this observation is a
+    /// report of it, and `None` when it says nothing about it.
+    ///
+    /// The reference a venue last heard stands until the next report, so `None` keeps it, and
+    /// [`VenueReferencePrice::Unavailable`] says the venue has none. A reported reference
+    /// overrides one the simulated venue would compute: see
+    /// [`ReferenceSource`](crate::rules::ReferenceSource). Read only for an instrument whose
+    /// [`OrderRules::reference_band`](crate::rules::OrderRules::reference_band) bounds something.
+    pub reference: Option<VenueReferencePrice>,
 }
 
 impl MarketObservation {
@@ -209,6 +227,8 @@ impl MarketObservation {
             fresh: true,
             trading: None,
             band: None,
+            trade_price: None,
+            reference: None,
         }
     }
 
@@ -242,6 +262,46 @@ impl MarketObservation {
     #[must_use]
     pub fn with_band(self, band: Option<VenuePriceBand>) -> Self {
         Self { band, ..self }
+    }
+
+    /// This observation, as a trade printed at `trade_price`, or as no trade for `None`. See
+    /// [`trade_price`](Self::trade_price).
+    #[must_use]
+    pub fn with_trade_price(self, trade_price: Option<Decimal>) -> Self {
+        Self {
+            trade_price,
+            ..self
+        }
+    }
+
+    /// This observation, reporting the instrument's reference price as `reference`, or reporting
+    /// none for `None`. See [`reference`](Self::reference).
+    #[must_use]
+    pub fn with_reference(self, reference: Option<VenueReferencePrice>) -> Self {
+        Self { reference, ..self }
+    }
+}
+
+/// An instrument's reference price as its venue publishes it: [`MarketObservation::reference`].
+/// Binance publishes one per symbol (`GET /api/v3/referencePrice`, the `<symbol>@referencePrice`
+/// stream), `null` while it has none.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueReferencePrice {
+    /// The venue's reference price.
+    Price(Decimal),
+    /// The venue has no reference price now, so it enforces no band built on one.
+    Unavailable,
+}
+
+impl VenueReferencePrice {
+    /// The price, or `None` while the venue has none.
+    pub fn price(&self) -> Option<Decimal> {
+        match self {
+            Self::Price(price) => Some(*price),
+            Self::Unavailable => None,
+        }
     }
 }
 

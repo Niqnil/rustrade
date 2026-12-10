@@ -8,7 +8,10 @@
 
 use crate::{
     engine::state::position::EngineCheckpoint,
-    execution::sim::{SimVenueOptions, market::VenueMarketUpdate},
+    execution::sim::{
+        SimVenueOptions,
+        market::{VenueMarketUpdate, observe},
+    },
 };
 use fnv::FnvHashMap;
 use futures::Stream;
@@ -206,20 +209,8 @@ where
         let update = match &item {
             Some(reconnect::Event::Item(event)) => {
                 let state = this.market.entry(event.instrument).or_default();
-                // Asked before the fold, which is the only point at which the state can say
-                // whether the bar is new, or whether it takes the event at all: as `SimRunner`
-                // routes it.
-                let bar = Kind::bar(state, event);
-                let fresh = Kind::fresh(state, event);
-                let trading = Kind::trading(state, event);
-                let band = Kind::band(state, event);
-                Kind::apply(state, event);
-                let observation = MarketObservation::new(Kind::snapshot(state))
-                    .with_depth(Kind::depth(state))
-                    .with_bar(bar)
-                    .with_fresh(fresh)
-                    .with_trading(trading)
-                    .with_band(band);
+                // As `SimRunner` routes it.
+                let observation = observe(state, event);
                 Some(PaperMarketUpdate::Observation {
                     instrument: event.instrument,
                     observation,
@@ -559,7 +550,8 @@ mod tests {
                 best_bid: None,
                 best_ask: None,
                 last_price: Some(price),
-            }),
+            })
+            .with_trade_price(Some(price)),
         };
         let mut sent = Vec::new();
         while let Ok(update) = updates.try_recv() {
