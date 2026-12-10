@@ -7673,6 +7673,40 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
+    /// Log lines written by [`capture_warnings`]'s subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs
+    /// on one thread, so this sees every event of code it awaits inline.
+    fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
     /// A time before the epoch is rounded down to its millisecond, not toward the epoch.
     #[test]
     fn a_time_is_rounded_down_to_its_millisecond_on_either_side_of_the_epoch() {
@@ -9173,7 +9207,14 @@ mod tests {
             qty: None,
             timestamp: Some("2025-04-18T14:30:00Z"),
         };
+        let (log, guard) = capture_warnings();
         let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+        drop(guard);
+        assert!(
+            !log.text().contains("neither expired nor canceled"),
+            "a canceled status is expected, so not logged: {}",
+            log.text()
+        );
         let AccountEventKind::OrderCancelled(response) = event.kind else {
             panic!("expected OrderCancelled, got {:?}", event.kind);
         };
@@ -9245,7 +9286,14 @@ mod tests {
                 qty: None,
                 timestamp: Some("2025-04-18T20:00:00Z"),
             };
+            let (log, guard) = capture_warnings();
             let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+            drop(guard);
+            assert!(
+                log.text().contains("neither expired nor canceled"),
+                "{event_name}: the unexpected status is logged: {}",
+                log.text()
+            );
             let AccountEventKind::OrderCancelled(response) = event.kind else {
                 panic!(
                     "{event_name}: expected OrderCancelled, got {:?}",
@@ -10963,6 +11011,7 @@ mod tests {
     // pagination loop and truncation logic without touching the real Alpaca API.
     mod http_tests {
         use super::super::*;
+        use super::capture_warnings;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -16285,40 +16334,6 @@ mod tests {
             order["replaces"] = serde_json::json!(replaces.map(|cid| format!("id-{cid}")));
             order["replaced_by"] = serde_json::json!(replaced_by.map(|cid| format!("id-{cid}")));
             order
-        }
-
-        /// Log lines written by [`capture_warnings`]'s subscriber.
-        #[derive(Clone, Default)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        impl CapturedLog {
-            fn text(&self) -> String {
-                String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-            }
-        }
-
-        /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs
-        /// on one thread, so this sees every event of code it awaits inline.
-        fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
-            let log = CapturedLog::default();
-            let writer = log.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            (log, tracing::subscriber::set_default(subscriber))
         }
 
         /// Serve `order` as `GET /v2/orders/id-{cid}`, expecting `calls` reads.
