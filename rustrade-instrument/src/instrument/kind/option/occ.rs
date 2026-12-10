@@ -208,7 +208,8 @@ fn check_root(root: &str) -> Result<(), OccSymbolError> {
 fn strike_thousandths(strike: Decimal) -> Result<u32, OccSymbolError> {
     strike
         .checked_mul(Decimal::ONE_THOUSAND)
-        .filter(|thousandths| thousandths.fract().is_zero() && thousandths.is_sign_positive())
+        // A negative strike fails at `to_u32`.
+        .filter(|thousandths| thousandths.fract().is_zero())
         .and_then(|thousandths| thousandths.to_u32())
         .filter(|thousandths| (1..=MAX_STRIKE_THOUSANDTHS).contains(thousandths))
         .ok_or(OccSymbolError::Strike)
@@ -343,6 +344,8 @@ mod tests {
         assert_eq!(unpadded.expiration(), date(2024, 1, 19));
         assert_eq!(unpadded.kind(), OptionKind::Put);
         assert_eq!(unpadded.strike(), dec!(150));
+        // Normalised: `150`, not the `150.000` its thousandths would give.
+        assert_eq!(unpadded.strike().to_string(), "150");
         assert_eq!(OccSymbol::parse("AAPL  240119P00150000").unwrap(), unpadded);
         assert_eq!("AAPL240119P00150000".parse(), Ok(unpadded));
     }
