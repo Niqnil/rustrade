@@ -3673,7 +3673,7 @@ mod tests {
                     {"symbol": "BTCUSDT", "rules": [range]},
                     {"symbol": "ETHBTC", "rules": [{"ruleType": "PRICE_RANGE",
                         "bidLimitMultUp": "1.3", "bidLimitMultDown": "0.7",
-                        "askLimitMultDown": "0.7"}]},
+                        "askLimitMultDown": "0"}]},
                     {"symbol": "NEWUSDT", "rules": [range]},
                 ]}),
             ))
@@ -3737,9 +3737,9 @@ mod tests {
             ethbtc.execution,
             SideMultipliers::new(
                 Multipliers::new(Some(Decimal::new(7, 1)), Some(Decimal::new(13, 1))),
-                Multipliers::new(Some(Decimal::new(7, 1)), None),
+                Multipliers::new(None, None),
             ),
-            "a missing multiplier leaves its end open"
+            "a missing or zero multiplier leaves its end open"
         );
 
         let newusdt = band("NEWUSDT");
@@ -3764,6 +3764,8 @@ mod tests {
             serde_json::json!({"symbol": "BTCUSDT", "calculationType": "MEDIAN"}),
             serde_json::json!({"symbol": "BTCUSDT", "calculationType": "ARITHMETIC_MEAN",
                 "bucketCount": 0, "bucketWidthMs": 3750}),
+            serde_json::json!({"symbol": "BTCUSDT", "calculationType": "ARITHMETIC_MEAN",
+                "bucketCount": 80, "bucketWidthMs": 0}),
         ] {
             let server = wiremock::MockServer::start().await;
             mount_listing(&server, &["BTCUSDT"]).await;
@@ -3786,6 +3788,35 @@ mod tests {
                 "{calculation}: {loaded:?}"
             );
         }
+    }
+
+    /// Only Binance's "no reference price" answer leaves a symbol on the average-price mean: a
+    /// calculation request refused for any other reason fails the load.
+    #[tokio::test]
+    async fn load_rules_with_reference_bands_fails_when_the_calculation_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing(&server, &["BTCUSDT"]).await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/executionRules"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"symbolRules": []})),
+            )
+            .mount(&server)
+            .await;
+        mount_calculation(
+            &server,
+            "BTCUSDT",
+            400,
+            serde_json::json!({"code": -1100, "msg": "Illegal characters found in parameter."}),
+        )
+        .await;
+        let client = client_loading_rules_from(&server);
+
+        let loaded = client
+            .load_rules_with_reference_bands(&[InstrumentNameExchange::new("BTCUSDT")])
+            .await;
+
+        assert!(loaded.is_err(), "{loaded:?}");
     }
 
     /// No instrument asks for nothing.
