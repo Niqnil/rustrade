@@ -5191,9 +5191,10 @@ mod tests {
         assert!(
             matches!(
                 last_order_state(&events),
-                OrderState::Inactive(InactiveOrderState::Expired(_))
+                OrderState::Inactive(InactiveOrderState::Expired(expired))
+                    if expired.reason == Some(rustrade_execution::order::state::ExpiryReason::RunEnded)
             ),
-            "{:?}",
+            "the run's end, not a venue's reason: {:?}",
             last_order_state(&events)
         );
         assert!(trade_prices(&events).is_empty());

@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An expired order says why** (`rustrade-execution`, `rustrade`, #1183). `Expired` gains
+  `reason: Option<ExpiryReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
+  `ExpiryReason` is `#[non_exhaustive]`: `TimeInForceElapsed`, `InstrumentExpired`,
+  `ImmediateUnfilled`, `InsufficientLiquidity`, `OutsideExecutionRange`, `QuoteNotionalLimit`,
+  `AmendedToFilled`, `SelfTradePrevention`, `LinkedOrderTriggered`, `LinkedOrderExpired`,
+  `RejectedOnRelease`, `ExchangeCancelled`, `RunEnded` (the simulated venue's data ended first), and
+  `Other(String)` for a reason a venue sent that has no variant. A state saved without the field
+  reads as `None`. Each variant's rustdoc says who reports it.
+  - The simulated venue sets it: `TimeInForceElapsed` for an order's own deadline (a
+    good-till-date time, a session close, or one already past on arrival), `InstrumentExpired`
+    for an option's expiry, `OutsideExecutionRange` for a taker the execution range stopped,
+    `AmendedToFilled` for an amend down to the fill, and `RunEnded` for an order still held when
+    the data ends. It still reports an IOC or FOK remainder as `Cancelled`, where Binance reports
+    it as expired.
+  - The Binance spot and margin clients read it from the account stream's `eR`, and the spot REST
+    order lookups, placement answers and cancel-replace legs from `expiryReason`. The status
+    `EXPIRED_IN_MATCH` is `SelfTradePrevention`, from the status alone: Binance sends no reason
+    with it. An unknown code is `Other` with the code as sent, warned about on its first
+    occurrence and every 1000th. Margin REST reads none: the SDK's margin models have no such
+    field. A malformed `eR` costs the reason alone, never the report.
+
 - **Reference-price bands in the simulated venue** (`rustrade-execution`, `rustrade`). A venue
   such as Binance spot bounds orders and trades by a band around a reference price it works out
   itself. `OrderRules::reference_band` (`ReferenceBand`) holds it: an entry band and an execution
@@ -219,6 +240,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is built on it.
 
 ### Changed
+
+- **`Expired` carries a reason, and the Binance stream reports an expiry as one**
+  (`rustrade-execution`, breaking, #1183). `Expired` is `#[non_exhaustive]` and no longer derives `Constructor`: build one
+  with `Expired::new(id, time_exchange, filled_quantity)`, as before, which sets no reason, and
+  `Expired::with_reason`; it cannot be built with a struct literal, or matched without `..`, outside
+  the crate. The Binance spot and margin streams reported an `EXPIRED` execution report (an IOC or
+  FOK remainder, an expiry by the venue) and a `TRADE_PREVENTION` one that left nothing to fill
+  (self-trade prevention) as `AccountEventKind::OrderCancelled` with a `Cancelled`, though a REST
+  lookup of the same order reads `Expired`. They are now an `OrderSnapshot` of the order as
+  `Expired`, with its reason. A report too short to describe the order whole is still an
+  `OrderCancelled`, with a warning, so the order is not left held live. A consumer that read an
+  expiry from `OrderCancelled` must read it from the snapshot. Such a snapshot is not deduplicated
+  as an `OrderCancelled` was. The simulated venue still ends an IOC or FOK remainder as
+  `Cancelled`, so for that ending a backtest and the live Binance stream now differ, where both
+  reported it as cancelled before.
 
 - **The Binance clients' `load_rules` read `PERCENT_PRICE_BY_SIDE`** (`rustrade-execution`,
   `binance`), or the older `PERCENT_PRICE`, into `OrderRules::reference_band`'s entry band,

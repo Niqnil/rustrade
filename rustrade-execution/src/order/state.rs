@@ -13,6 +13,7 @@ use rustrade_instrument::{
     instrument::{InstrumentIndex, name::InstrumentNameExchange},
 };
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Convenient type alias for an [`OrderState`] keyed with [`AssetNameExchange`]
 /// and [`InstrumentNameExchange`].
@@ -350,9 +351,11 @@ pub struct Cancelled {
 ///
 /// Includes `filled_quantity` to handle GTD (Good-Till-Date) orders
 /// that partially fill before expiration.
-#[derive(
-    Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Constructor,
-)]
+///
+/// `#[non_exhaustive]`: build one with [`Expired::new`], and add what a venue said of the expiry
+/// with [`Expired::with_reason`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct Expired {
     pub id: OrderId,
     pub time_exchange: Timestamp,
@@ -360,9 +363,149 @@ pub struct Expired {
     ///
     /// `None` is not zero: see [`Cancelled::filled_quantity`].
     pub filled_quantity: Option<Decimal>,
+    /// Why the order expired, as the venue reported it, or `None` when the venue gave no reason.
+    ///
+    /// `None` is not a reason of its own: it says only that the venue (or the client reading it)
+    /// named none. Alpaca and IBKR never name one. A state saved before this field existed reads
+    /// as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ExpiryReason>,
+}
+
+impl Expired {
+    /// An expiry with no reason reported.
+    #[must_use]
+    pub fn new(id: OrderId, time_exchange: Timestamp, filled_quantity: Option<Decimal>) -> Self {
+        Self {
+            id,
+            time_exchange,
+            filled_quantity,
+            reason: None,
+        }
+    }
+
+    /// This expiry with `reason` as its [`reason`](Self::reason): `None` where the venue gave
+    /// none.
+    #[must_use]
+    pub fn with_reason(mut self, reason: Option<ExpiryReason>) -> Self {
+        self.reason = reason;
+        self
+    }
+}
+
+/// Why an order expired, as the venue reports it: an [`Expired`]'s
+/// [`reason`](Expired::reason).
+///
+/// The variants name the venue's rule rather than its code, so that the simulated venue and each
+/// live client report the same thing in the same words. Each variant's docs say which of them
+/// report it. A reason the venue sent that has no variant is [`Other`](Self::Other), carrying the
+/// venue's own text.
+///
+/// `#[non_exhaustive]`: a venue adds reasons, so match with a wildcard arm.
+///
+/// Serialised as the variant's name (`"TimeInForceElapsed"`), and `Other` as `{"Other": "text"}`.
+/// The names are a stored format: they are not renamed. A state with a reason a build does not
+/// know does not deserialise in that build. The derived ordering follows declaration order and is
+/// not a stable contract: new variants are added before `Other`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+pub enum ExpiryReason {
+    /// The order's own time in force ran out: a good-till-date order reached its date, or a day
+    /// order its session's close.
+    ///
+    /// Reported by the simulated venue. Binance has no such order, and Alpaca and IBKR give
+    /// no reason.
+    TimeInForceElapsed,
+    /// The instrument itself expired (an option at its expiry), and with it every order working
+    /// on it.
+    ///
+    /// Reported by the simulated venue only.
+    InstrumentExpired,
+    /// The order asked to trade at once (immediate-or-cancel, fill-or-kill) and some or all of
+    /// its quantity could not. Which of the two it was is the order's own time in force.
+    ///
+    /// Reported by Binance. The simulated venue does not: it reports such a remainder as
+    /// [`Cancelled`] today, so a backtest and Binance differ on this ending.
+    ImmediateUnfilled,
+    /// The book held too little to match the order.
+    ///
+    /// Reported by Binance. The simulated venue never does.
+    InsufficientLiquidity,
+    /// The order would have traded at a price outside the venue's execution range, so what it had
+    /// not filled expired.
+    ///
+    /// Reported by Binance (its price range execution rule on spot) and by a simulated venue given
+    /// a reference band.
+    OutsideExecutionRange,
+    /// The order's quote-notional limit stopped the rest of it from trading or resting.
+    ///
+    /// Reported by Binance. The simulated venue never does.
+    QuoteNotionalLimit,
+    /// The order was amended down to the quantity it had filled, or less, which ended it.
+    ///
+    /// Reported by Binance and by the simulated venue.
+    AmendedToFilled,
+    /// The venue's self-trade prevention expired the order rather than let it trade against
+    /// another order of the same account.
+    ///
+    /// Reported by Binance, from the order's status, as it names no reason for this. The
+    /// simulated venue has no self-trade prevention.
+    SelfTradePrevention,
+    /// The order was a leg of an order list (one-cancels-the-other), and the other leg started
+    /// working, or the whole pair expired.
+    ///
+    /// Reported by Binance. The simulated venue never does.
+    LinkedOrderTriggered,
+    /// The order was part of an order list whose working order expired, which expired the whole
+    /// list.
+    ///
+    /// Reported by Binance. The simulated venue never does.
+    LinkedOrderExpired,
+    /// The order was held back until a condition was met, and the matching engine refused it when
+    /// it came to place it on the book (for want of funds, or a filter).
+    ///
+    /// Reported by Binance. The simulated venue never does.
+    RejectedOnRelease,
+    /// The venue itself ended the order, as in a liquidation or maintenance.
+    ///
+    /// Reported by Binance. The simulated venue never does.
+    ExchangeCancelled,
+    /// The simulated venue's data ended before the order could trade, so it was expired at the
+    /// last instant of the run.
+    ///
+    /// Reported only by a simulated venue, which has no live counterpart: no live venue ends an
+    /// order for want of data. A backtest's statistics may want to leave such orders out.
+    RunEnded,
+    /// A reason the venue sent that no other variant names: its own text.
+    ///
+    /// The text is the venue's, for a person to read, and may change without notice. A reason that
+    /// callers need to act on gets its own variant once a venue is seen to report it.
+    Other(String),
+}
+
+impl fmt::Display for ExpiryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimeInForceElapsed => f.write_str("time in force elapsed"),
+            Self::InstrumentExpired => f.write_str("instrument expired"),
+            Self::ImmediateUnfilled => f.write_str("immediate quantity unfilled"),
+            Self::InsufficientLiquidity => f.write_str("insufficient liquidity"),
+            Self::OutsideExecutionRange => f.write_str("outside the execution range"),
+            Self::QuoteNotionalLimit => f.write_str("quote notional limit"),
+            Self::AmendedToFilled => f.write_str("amended to the filled quantity"),
+            Self::SelfTradePrevention => f.write_str("self-trade prevention"),
+            Self::LinkedOrderTriggered => f.write_str("linked order triggered"),
+            Self::LinkedOrderExpired => f.write_str("linked order expired"),
+            Self::RejectedOnRelease => f.write_str("rejected on release"),
+            Self::ExchangeCancelled => f.write_str("cancelled by the exchange"),
+            Self::RunEnded => f.write_str("run ended"),
+            Self::Other(text) => write!(f, "other: {text}"),
+        }
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: a panic on bad input is the failure
 mod tests {
     use super::*;
     use jiff::SignedDuration;
@@ -465,5 +608,84 @@ mod tests {
     fn an_unmoved_cumulative_leaves_ordering_to_the_stamp() {
         assert!(!open(1, dec!(0.3)).is_superseded_by(&open(0, dec!(0.3))));
         assert!(open(0, dec!(0.3)).is_superseded_by(&open(1, dec!(0.3))));
+    }
+
+    fn expired() -> Expired {
+        Expired::new(
+            OrderId::new("1"),
+            Timestamp::from_second(1_700_000_000).unwrap(),
+            Some(dec!(0.5)),
+        )
+    }
+
+    /// An expiry built without a reason has none, and one given a reason keeps it.
+    #[test]
+    fn an_expiry_has_the_reason_it_was_given() {
+        assert_eq!(expired().reason, None);
+        let reasoned = expired().with_reason(Some(ExpiryReason::AmendedToFilled));
+        assert_eq!(reasoned.reason, Some(ExpiryReason::AmendedToFilled));
+        assert_eq!(reasoned.with_reason(None).reason, None);
+    }
+
+    /// A state saved before the reason existed reads as one without it, and one without a reason
+    /// writes as it did before, so stored states keep their shape.
+    #[test]
+    fn an_expiry_saved_without_a_reason_reads_and_writes_without_one() {
+        let saved = serde_json::json!({
+            "id": "1",
+            "time_exchange": "2023-11-14T22:13:20Z",
+            "filled_quantity": "0.5",
+        });
+        let read: Expired = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, expired());
+        assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+    }
+
+    /// A reason round-trips, as its variant's name, or as `Other` with the venue's text.
+    #[test]
+    fn an_expiry_reason_round_trips_by_name() {
+        for (reason, written) in [
+            (
+                ExpiryReason::TimeInForceElapsed,
+                serde_json::json!("TimeInForceElapsed"),
+            ),
+            (
+                ExpiryReason::Other("SOMETHING_NEW".into()),
+                serde_json::json!({"Other": "SOMETHING_NEW"}),
+            ),
+        ] {
+            let expired = expired().with_reason(Some(reason.clone()));
+            let value = serde_json::to_value(&expired).unwrap();
+            assert_eq!(value["reason"], written);
+            assert_eq!(serde_json::from_value::<Expired>(value).unwrap(), expired);
+        }
+    }
+
+    /// Each reason says something to a person reading a log, and none says the same as another.
+    #[test]
+    fn every_expiry_reason_displays_distinctly() {
+        let reasons = [
+            ExpiryReason::TimeInForceElapsed,
+            ExpiryReason::InstrumentExpired,
+            ExpiryReason::ImmediateUnfilled,
+            ExpiryReason::InsufficientLiquidity,
+            ExpiryReason::OutsideExecutionRange,
+            ExpiryReason::QuoteNotionalLimit,
+            ExpiryReason::AmendedToFilled,
+            ExpiryReason::SelfTradePrevention,
+            ExpiryReason::LinkedOrderTriggered,
+            ExpiryReason::LinkedOrderExpired,
+            ExpiryReason::RejectedOnRelease,
+            ExpiryReason::ExchangeCancelled,
+            ExpiryReason::RunEnded,
+            ExpiryReason::Other("text".into()),
+        ];
+        let shown: std::collections::BTreeSet<String> =
+            reasons.iter().map(ToString::to_string).collect();
+        assert_eq!(shown.len(), reasons.len(), "{shown:?}");
+        assert_eq!(
+            ExpiryReason::Other("text".into()).to_string(),
+            "other: text"
+        );
     }
 }

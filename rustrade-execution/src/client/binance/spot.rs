@@ -1888,6 +1888,7 @@ impl ExecutionClient for BinanceSpot {
                             order_id: exchange_order_id,
                             time_exchange,
                             executed_qty: data.executed_qty.as_deref(),
+                            expiry_reason: data.expiry_reason.as_deref(),
                             cumulative_quote_qty: data.cummulative_quote_qty.as_deref(),
                         },
                     );
@@ -3409,6 +3410,7 @@ mod tests {
     use crate::client::dedup::{DedupEventKind, DedupKey};
     use crate::error::StreamTerminationReason;
     use crate::order::report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport};
+    use crate::order::state::ExpiryReason;
     use crate::order::{TrailingOffsetType, id::ClientOrderId};
     use smol_str::SmolStr;
 
@@ -5450,41 +5452,145 @@ mod tests {
         assert_eq!(cancelled(Some("not a number")), None);
     }
 
+    /// An expiry report, as the stream sends it for an order that expired: the order, ended as
+    /// `Expired` with what filled and the reason `eR` gives, as a REST lookup of it reports it. The
+    /// frames are the shapes spot testnet sent.
     #[test]
-    fn test_convert_execution_report_expired() {
+    fn an_expired_report_ends_the_order_as_expired_with_its_reason() {
+        for (frame_reason, reason) in [
+            (
+                Some("UNFILLED_IOC_QUANTITY_EXPIRED"),
+                Some(ExpiryReason::ImmediateUnfilled),
+            ),
+            (
+                Some("UNFILLED_FOK_ORDER_EXPIRED"),
+                Some(ExpiryReason::ImmediateUnfilled),
+            ),
+            (Some("NONE"), None),
+            (None, None),
+            (
+                Some("A_FUTURE_REASON"),
+                Some(ExpiryReason::Other("A_FUTURE_REASON".into())),
+            ),
+        ] {
+            let mut frame = serde_json::json!({
+                "e": "executionReport", "E": 1_700_000_002_001_i64, "s": "BTCUSDT",
+                "c": "client-1", "S": "BUY", "o": "LIMIT", "f": "IOC", "q": "0.00150000",
+                "p": "50000.00", "x": "EXPIRED", "X": "EXPIRED", "r": "NONE", "i": 12345_i64,
+                "l": "0.00000000", "z": "0.00050000", "T": 1_700_000_002_000_i64, "C": "",
+            });
+            if let Some(code) = frame_reason {
+                frame["eR"] = code.into();
+            }
+            let report: ExecutionReport =
+                serde_json::from_value(frame).expect("an expiry report decodes");
+            let report = order_report(convert(report)).expect("an expiry ends the order");
+            assert_eq!(report.order.key.cid, ClientOrderId::new("client-1"));
+            assert_eq!(report.order.quantity, Decimal::new(15, 4));
+            assert_eq!(report.order.time_in_force, TimeInForce::ImmediateOrCancel);
+            assert_eq!(report.reported, ReportedTerms::ALL);
+            let expired = expired(&report);
+            assert_eq!(expired.id, OrderId::new("12345"));
+            assert_eq!(expired.filled_quantity, Some(Decimal::new(5, 4)));
+            assert_eq!(
+                expired.time_exchange,
+                Timestamp::from_millisecond(1_700_000_002_000).unwrap()
+            );
+            assert_eq!(expired.reason, reason, "eR = {frame_reason:?}");
+        }
+    }
+
+    /// An `eR` that is not a string costs the reason alone: the report still decodes, so a fill
+    /// reported with it is not dropped.
+    #[test]
+    fn an_expiry_reason_that_is_not_a_string_reads_as_absent() {
+        for odd in [
+            serde_json::json!(7),
+            serde_json::json!(null),
+            serde_json::json!(["EXHAUSTED"]),
+            serde_json::json!({"reason": "EXHAUSTED"}),
+        ] {
+            let frame = serde_json::json!({
+                "e": "executionReport", "s": "BTCUSDT", "c": "client-1", "x": "TRADE",
+                "X": "FILLED", "i": 12345_i64, "eR": odd,
+            });
+            let report: ExecutionReport = serde_json::from_value(frame)
+                .unwrap_or_else(|error| panic!("{odd} fails the report: {error}"));
+            assert_eq!(report.expiry_reason, None, "{odd}");
+            assert_eq!(report.order_id, Some(12345), "{odd}");
+        }
+    }
+
+    /// A report on which no expiry reason is sent (`NEW`, `CANCELED`, `TRADE`) reads none.
+    #[test]
+    fn a_report_without_an_expiry_key_has_no_expiry_reason() {
+        let frame = serde_json::json!({
+            "e": "executionReport", "s": "BTCUSDT", "c": "client-1", "x": "CANCELED",
+            "X": "CANCELED", "i": 12345_i64,
+        });
+        let report: ExecutionReport = serde_json::from_value(frame).unwrap();
+        assert_eq!(report.expiry_reason, None);
+    }
+
+    /// An expiry report that cannot describe the order whole (here, without its side) still ends
+    /// the order, as cancelled, and says so, rather than leave the engine holding an order the
+    /// venue no longer has.
+    #[test]
+    fn an_expired_report_that_cannot_describe_the_order_ends_it_as_cancelled() {
         let report = ExecutionReport {
             execution_type: Some("EXPIRED".to_string()),
+            order_status: Some("EXPIRED".to_string()),
+            expiry_reason: Some("UNFILLED_IOC_QUANTITY_EXPIRED".to_string()),
+            cumulative_filled_quantity: Some("0.0005".to_string()),
             ..make_base_report()
         };
-        let event = sole_event(convert(report)).expect("EXPIRED should produce Some");
+        let (events, logs) = rustrade_instrument::test_utils::logs::capture(|| convert(report));
+        let event = sole_event(events).expect("EXPIRED should produce an event");
+        let AccountEventKind::OrderCancelled(response) = event.kind else {
+            panic!("expected OrderCancelled, got {:?}", event.kind);
+        };
+        assert_eq!(response.key.cid, ClientOrderId::new("client-1"));
+        let Ok(cancelled) = response.state else {
+            panic!("expected Ok, got {:?}", response.state);
+        };
+        assert_eq!(cancelled.id, OrderId::new("12345"));
+        assert_eq!(cancelled.filled_quantity, Some(Decimal::new(5, 4)));
         assert!(
-            matches!(event.kind, AccountEventKind::OrderCancelled(ref r) if r.state.is_ok()),
-            "EXPIRED should yield OrderCancelled with Ok state"
+            logs.iter().any(|event| event
+                .message()
+                .contains("reporting it as cancelled instead")),
+            "the fallback is logged: {logs:?}"
         );
     }
 
-    /// Self-trade prevention that ends an order removes it; one that leaves it live (the
-    /// `DECREMENT` mode), or names no status or an unknown one, produces nothing.
+    /// Self-trade prevention that ends an order expires it, with the reason self-trade prevention,
+    /// whatever `eR` says (testnet sends none): the expired side's status is `EXPIRED_IN_MATCH`,
+    /// and `v` names the prevented match. One that leaves the order live (the `DECREMENT` mode),
+    /// or names no status or an unknown one, produces nothing.
     #[test]
-    fn a_trade_prevention_report_removes_the_order_only_once_it_has_ended() {
+    fn a_trade_prevention_report_expires_the_order_only_once_it_has_ended() {
         let prevented = |status: Option<&str>| {
             convert(ExecutionReport {
-                execution_type: Some("TRADE_PREVENTION".to_string()),
                 order_status: status.map(str::to_string),
-                ..make_base_report()
+                ..resting_report("TRADE_PREVENTION", "0.002")
             })
         };
 
         for ended in ["EXPIRED_IN_MATCH", "EXPIRED", "FILLED"] {
-            let event = sole_event(prevented(Some(ended))).expect(ended);
-            let AccountEventKind::OrderCancelled(response) = event.kind else {
-                panic!("{ended}: expected OrderCancelled, got {:?}", event.kind);
-            };
-            assert_eq!(response.key.cid, ClientOrderId::new("client-1"), "{ended}");
-            let Ok(cancelled) = response.state else {
-                panic!("{ended}: expected Ok, got {:?}", response.state);
-            };
-            assert_eq!(cancelled.id, OrderId::new("12345"), "{ended}");
+            let report = order_report(prevented(Some(ended))).expect(ended);
+            assert_eq!(
+                report.order.key.cid,
+                ClientOrderId::new("client-1"),
+                "{ended}"
+            );
+            let expired = expired(&report);
+            assert_eq!(expired.id, OrderId::new("12345"), "{ended}");
+            assert_eq!(expired.filled_quantity, Some(Decimal::ZERO), "{ended}");
+            assert_eq!(
+                expired.reason,
+                Some(ExpiryReason::SelfTradePrevention),
+                "{ended}"
+            );
         }
         for not_ended in [
             Some("NEW"),
@@ -5494,6 +5600,48 @@ mod tests {
         ] {
             assert!(prevented(not_ended).is_empty(), "{not_ended:?}");
         }
+    }
+
+    /// The frame spot testnet sends for the expired side of a self-trade prevention: `x`
+    /// `TRADE_PREVENTION`, `X` `EXPIRED_IN_MATCH`, `v` the prevented match, and no `eR`.
+    #[test]
+    fn the_observed_self_trade_prevention_frame_expires_the_order() {
+        let frame = serde_json::json!({
+            "e": "executionReport", "E": 1_700_000_002_001_i64, "s": "BTCUSDT",
+            "c": "client-1", "S": "BUY", "o": "LIMIT", "f": "GTC", "q": "0.00150000",
+            "p": "50000.00", "x": "TRADE_PREVENTION", "X": "EXPIRED_IN_MATCH", "r": "NONE",
+            "i": 12345_i64, "l": "0.00000000", "z": "0.00000000",
+            "T": 1_700_000_002_000_i64, "C": "", "v": 77_i64,
+        });
+        let report: ExecutionReport = serde_json::from_value(frame).expect("the frame decodes");
+        let report = order_report(convert(report)).expect("self-trade prevention ends the order");
+        let expired = expired(&report);
+        assert_eq!(expired.reason, Some(ExpiryReason::SelfTradePrevention));
+        assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
+    }
+
+    /// A self-trade prevention report that cannot describe the order whole still ends it, as
+    /// cancelled, and says so.
+    #[test]
+    fn a_trade_prevention_report_that_cannot_describe_the_order_ends_it_as_cancelled() {
+        let report = ExecutionReport {
+            execution_type: Some("TRADE_PREVENTION".to_string()),
+            order_status: Some("EXPIRED_IN_MATCH".to_string()),
+            ..make_base_report()
+        };
+        let (events, logs) = rustrade_instrument::test_utils::logs::capture(|| convert(report));
+        let event = sole_event(events).expect("an ended order produces an event");
+        assert!(
+            matches!(event.kind, AccountEventKind::OrderCancelled(ref r) if r.state.is_ok()),
+            "{:?}",
+            event.kind
+        );
+        assert!(
+            logs.iter().any(|event| event
+                .message()
+                .contains("reporting it as cancelled instead")),
+            "the fallback is logged: {logs:?}"
+        );
     }
 
     /// `EXPIRED_IN_MATCH` is an order status, never an execution type.
@@ -5762,6 +5910,7 @@ mod tests {
             let expired = expired(&report);
             assert_eq!(expired.id, OrderId::new("12345"));
             assert_eq!(expired.filled_quantity, Some(Decimal::new(15, 4)));
+            assert_eq!(expired.reason, Some(ExpiryReason::AmendedToFilled));
             assert_eq!(
                 expired.time_exchange,
                 Timestamp::from_millisecond(1_700_000_002_000).unwrap()
@@ -8731,7 +8880,7 @@ mod tests {
 
     #[test]
     fn an_ended_order_row_says_how_the_order_ended() {
-        use crate::order::state::{Expired, Filled, InactiveOrderState};
+        use crate::order::state::{Expired, ExpiryReason, Filled, InactiveOrderState};
         let key = spot_key("BTCUSDT", "a");
         let ended = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
         let id = OrderId::new("7");
@@ -8756,15 +8905,44 @@ mod tests {
                 Some(Decimal::ONE)
             )))
         );
-        for status in ["EXPIRED", "EXPIRED_IN_MATCH"] {
+        // Binance names no reason for a self-trade prevention, and an order queried before it
+        // began sending one, or on a venue that never does, has none.
+        for (status, reason) in [
+            ("EXPIRED", None),
+            ("EXPIRED_IN_MATCH", Some(ExpiryReason::SelfTradePrevention)),
+        ] {
             assert_eq!(
                 ended_state(&key, order_row("a", status)),
-                Some(InactiveOrderState::Expired(Expired::new(
-                    id.clone(),
-                    ended,
-                    Some(Decimal::ONE)
-                ))),
+                Some(InactiveOrderState::Expired(
+                    Expired::new(id.clone(), ended, Some(Decimal::ONE)).with_reason(reason)
+                )),
                 "{status}"
+            );
+        }
+        // The reason Binance gives, by whichever code, and `NONE` for no reason.
+        for (code, reason) in [
+            (
+                "UNFILLED_IOC_QUANTITY_EXPIRED",
+                Some(ExpiryReason::ImmediateUnfilled),
+            ),
+            (
+                "EXECUTION_RULE_PRICE_RANGE_EXCEEDED",
+                Some(ExpiryReason::OutsideExecutionRange),
+            ),
+            ("NONE", None),
+            (
+                "A_FUTURE_REASON",
+                Some(ExpiryReason::Other("A_FUTURE_REASON".into())),
+            ),
+        ] {
+            let mut row = order_row("a", "EXPIRED");
+            row["expiryReason"] = code.into();
+            assert_eq!(
+                ended_state(&key, row),
+                Some(InactiveOrderState::Expired(
+                    Expired::new(id.clone(), ended, Some(Decimal::ONE)).with_reason(reason)
+                )),
+                "{code}"
             );
         }
         assert!(matches!(

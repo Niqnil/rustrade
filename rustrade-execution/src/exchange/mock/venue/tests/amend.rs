@@ -1632,7 +1632,10 @@ fn an_external_amend_down_to_the_fill_ends_the_order() {
         assert_eq!(reported.reported, ReportedTerms::ALL, "{case}");
         assert_eq!(
             reported.order.state,
-            OrderState::expired(Expired::new(id.clone(), time(2), Some(d("0.4")))),
+            OrderState::expired(
+                Expired::new(id.clone(), time(2), Some(d("0.4")))
+                    .with_reason(Some(ExpiryReason::AmendedToFilled))
+            ),
             "{case}"
         );
         assert_eq!(
