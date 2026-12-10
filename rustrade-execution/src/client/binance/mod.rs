@@ -222,9 +222,9 @@
 //!   log one `error!`. That holds for the process's life.
 //! - **HTTP/1.1.** REST offers only `http/1.1`, as the SDK's default did.
 //! - **Not covered.** [`BinanceMargin`]'s account stream connects through this workspace's own
-//!   WebSocket stack, not binance-sdk's, and is unchanged. Binance's production spot WS-API
-//!   endpoint speaks TLS 1.2 only, so that connection stays classical until Binance moves it to
-//!   TLS 1.3.
+//!   WebSocket stack, not binance-sdk's, so it takes rustls's default order, which puts
+//!   `X25519MLKEM768` first from rustls 0.23.48. Binance's production spot WS-API endpoint speaks
+//!   TLS 1.2 only, so that connection stays classical until Binance moves it to TLS 1.3.
 //! - **OpenSSL stays linked**, since binance-sdk enables it unconditionally for its WebSocket.
 //!
 //! # Logging: `binance_sdk` writes request credentials at `DEBUG`

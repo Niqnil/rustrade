@@ -119,8 +119,9 @@ anyhow = { workspace = true, optional = true }                              # Re
 # agent can hand it a preconfigured config; the roots and the provider come with that config.
 reqwest012 = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"], optional = true }
 # The TLS handed to binance-sdk (see `client::binance::tls`). `aws_lc_rs` for its post-quantum
-# key exchange; no default features, so `prefer-post-quantum` and the rest stay off for the
-# whole graph and the group order is set in code.
+# key exchange; no default features, so `logging` stays off for the whole graph, and so does
+# `prefer-post-quantum` on a lock before 0.23.48 (a no-op from 0.23.48). The group order is set
+# in code, for those earlier locks.
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 # The tokio-tungstenite major binance-sdk connects its WebSocket with, to name its
