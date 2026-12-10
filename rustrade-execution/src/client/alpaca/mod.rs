@@ -9156,9 +9156,9 @@ mod tests {
         assert_eq!(ended("expired", "not a number"), expired(None));
     }
 
-    /// Alpaca sends `expired` for an immediate-or-cancel order's unfilled remainder while the
-    /// order says `canceled` (observed on paper for a crypto order, 2026-12-10), and a REST read
-    /// reports it cancelled: so does the stream.
+    /// On paper, Alpaca sent `expired` for a crypto immediate-or-cancel order that filled nothing
+    /// while the order said `canceled` (2026-12-10), and a REST read reports it cancelled: so does
+    /// the stream.
     #[test]
     fn an_expired_event_for_a_canceled_order_ends_it_cancelled() {
         let mut order = make_order_ws("ord-ioc", "BTC/USD", "buy", "0");
@@ -9246,10 +9246,27 @@ mod tests {
                 timestamp: Some("2025-04-18T20:00:00Z"),
             };
             let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+            let AccountEventKind::OrderCancelled(response) = event.kind else {
+                panic!(
+                    "{event_name}: expected OrderCancelled, got {:?}",
+                    event.kind
+                );
+            };
+            assert_eq!(
+                response.key.cid,
+                ClientOrderId::new("ord-y"),
+                "{event_name}"
+            );
             assert!(
-                matches!(&event.kind, AccountEventKind::OrderCancelled(response) if response.state.is_ok()),
+                matches!(
+                    response.state,
+                    Ok(Cancelled {
+                        filled_quantity: Some(filled),
+                        ..
+                    }) if filled == Decimal::ZERO
+                ),
                 "{event_name}: {:?}",
-                event.kind
+                response.state
             );
         }
     }
