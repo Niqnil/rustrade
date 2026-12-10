@@ -3771,6 +3771,39 @@ mod tests {
         }
     }
 
+    /// A venue may report an order's end twice (a stream replay, or the stream and a REST
+    /// lookup): a second expiry of an order already retired tracks nothing, retires nothing again
+    /// and logs at DEBUG only.
+    #[test]
+    fn a_repeated_expiry_of_a_retired_order_is_ignored() {
+        let cid = ClientOrderId::new("expired");
+        let mut state = orders([order(
+            cid.clone(),
+            ActiveOrderState::Open(open_assigned("A", Timestamp::MIN)),
+        )]);
+        let first =
+            state.update_from_state_only_snapshot(order_snapshot_expired(cid.clone()).as_ref());
+        assert!(first.retired, "the first expiry retires the order");
+
+        let (second, events) = rustrade_instrument::test_utils::logs::capture(|| {
+            state.update_from_state_only_snapshot(order_snapshot_expired(cid.clone()).as_ref())
+        });
+        assert!(!second.retired, "nothing is retired again");
+        assert!(state.0.is_empty(), "the order is not tracked again");
+        // `Level` orders by verbosity: anything louder than DEBUG compares below it.
+        let loud: Vec<_> = events
+            .iter()
+            .filter(|event| event.level < tracing::Level::DEBUG)
+            .collect();
+        assert!(loud.is_empty(), "logged above DEBUG: {loud:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.message().contains("already retired")),
+            "{events:?}"
+        );
+    }
+
     /// An order removed only because a cancel failed before its open was answered is not
     /// retired: the open response it still waits for must track it.
     #[test]

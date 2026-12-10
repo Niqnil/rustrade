@@ -404,8 +404,9 @@ impl Expired {
 /// `#[non_exhaustive]`: a venue adds reasons, so match with a wildcard arm.
 ///
 /// Serialised as the variant's name (`"TimeInForceElapsed"`), and `Other` as `{"Other": "text"}`.
-/// The names are a stored format: they are not renamed, and new variants are added after the
-/// existing ones. A state with a reason a build does not know does not deserialise in that build.
+/// The names are a stored format: they are not renamed. A state with a reason a build does not
+/// know does not deserialise in that build. The derived ordering follows declaration order and is
+/// not a stable contract: new variants are added before `Other`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub enum ExpiryReason {
@@ -451,7 +452,7 @@ pub enum ExpiryReason {
     /// simulated venue has no self-trade prevention.
     SelfTradePrevention,
     /// The order was a leg of an order list (one-cancels-the-other), and the other leg started
-    /// working.
+    /// working, or the whole pair expired.
     ///
     /// Reported by Binance. The simulated venue never does.
     LinkedOrderTriggered,

@@ -5621,7 +5621,7 @@ mod tests {
     }
 
     /// A self-trade prevention report that cannot describe the order whole still ends it, as
-    /// cancelled.
+    /// cancelled, and says so.
     #[test]
     fn a_trade_prevention_report_that_cannot_describe_the_order_ends_it_as_cancelled() {
         let report = ExecutionReport {
@@ -5629,11 +5629,18 @@ mod tests {
             order_status: Some("EXPIRED_IN_MATCH".to_string()),
             ..make_base_report()
         };
-        let event = sole_event(convert(report)).expect("an ended order produces an event");
+        let (events, logs) = rustrade_instrument::test_utils::logs::capture(|| convert(report));
+        let event = sole_event(events).expect("an ended order produces an event");
         assert!(
             matches!(event.kind, AccountEventKind::OrderCancelled(ref r) if r.state.is_ok()),
             "{:?}",
             event.kind
+        );
+        assert!(
+            logs.iter().any(|event| event
+                .message()
+                .contains("reporting it as cancelled instead")),
+            "the fallback is logged: {logs:?}"
         );
     }
 

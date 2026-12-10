@@ -1380,7 +1380,7 @@ mod tests {
         order::{
             ConditionalFamily, OrderKind, TrailingOffsetType,
             id::ClientOrderId,
-            state::{ActiveOrderState, OrderState},
+            state::{ActiveOrderState, ExpiryReason, InactiveOrderState, OrderState},
         },
     };
     use binance_sdk::common::config::ConfigurationRestApi;
@@ -1860,6 +1860,59 @@ mod tests {
                 assert_eq!(resp.key.cid, ClientOrderId::new("cid-3"));
             }
             other => panic!("expected OrderCancelled, got {other:?}"),
+        }
+    }
+
+    /// The expiry the margin stream reports, cross and isolated: an `OrderSnapshot` of the order
+    /// as expired, with its reason, an IOC remainder by `eR`, self-trade prevention by its status
+    /// alone. The isolated frame carries `is: true` and an empty `d`, as margin frames do.
+    #[test]
+    fn margin_ws_expiry_reports_an_expired_snapshot_with_its_reason() {
+        let ioc = serde_json::json!({
+            "e": "executionReport", "s": "BTCUSDT", "S": "BUY", "o": "LIMIT", "f": "IOC",
+            "x": "EXPIRED", "X": "EXPIRED", "eR": "UNFILLED_IOC_QUANTITY_EXPIRED",
+            "i": 8_i64, "c": "cid-3", "C": "", "d": "", "p": "48000", "q": "1", "z": "0.25",
+            "T": 1_700_000_000_000_i64,
+        });
+        let prevented = serde_json::json!({
+            "e": "executionReport", "s": "BTCUSDT", "S": "SELL", "o": "LIMIT", "f": "GTC",
+            "x": "TRADE_PREVENTION", "X": "EXPIRED_IN_MATCH", "v": 77_i64,
+            "i": 9_i64, "c": "cid-4", "C": "", "d": "", "p": "48000", "q": "1", "z": "0",
+            "T": 1_700_000_000_000_i64,
+        });
+        for (event, cid, filled, reason) in [
+            (ioc, "cid-3", dec!(0.25), ExpiryReason::ImmediateUnfilled),
+            (
+                prevented,
+                "cid-4",
+                dec!(0),
+                ExpiryReason::SelfTradePrevention,
+            ),
+        ] {
+            for (frame, account) in [
+                (push(event.clone()), StreamAccount::Cross),
+                (push_isolated("BTCUSDT", event.clone()), isolated()),
+            ] {
+                let (events, messages) = log_messages(|| delivered(&frame, &account));
+                assert_eq!(events.len(), 1, "{cid}: {events:?}");
+                let AccountEventKind::OrderSnapshot(snapshot) = &events[0].kind else {
+                    panic!("{cid}: expected OrderSnapshot, got {:?}", events[0].kind);
+                };
+                assert_eq!(snapshot.0.order.key.cid, ClientOrderId::new(cid));
+                let OrderState::Inactive(InactiveOrderState::Expired(expired)) =
+                    &snapshot.0.order.state
+                else {
+                    panic!("{cid}: expected Expired, got {:?}", snapshot.0.order.state);
+                };
+                assert_eq!(expired.filled_quantity, Some(filled), "{cid}");
+                assert_eq!(expired.reason, Some(reason.clone()), "{cid}");
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|m| m.contains("reporting it as cancelled")),
+                    "{cid}: no fallback: {messages:?}"
+                );
+            }
         }
     }
 

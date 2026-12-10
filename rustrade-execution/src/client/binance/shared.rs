@@ -1920,19 +1920,22 @@ pub(crate) trait BinanceOrderFields {
 ///
 /// Every struct listed below declares the fourteen shared fields with the same types, so those
 /// accessors are identical; a macro keeps them from drifting apart under hand-editing. Each list
-/// names how its structs read `trailingDelta`.
+/// names, one by one, whether its structs carry `trailingDelta` and `expiryReason` (`reported`) or
+/// lack them (`omitted`), so the SDK adding either field to a model is one word to change.
 macro_rules! impl_binance_order_fields {
-    (reports_trailing_delta: $($t:ty),* $(,)?) => {
-        impl_binance_order_fields!(
-            @impl |order| TrailingDelta::from_reported(order.trailing_delta),
-            |order| order.expiry_reason.as_deref();
-            $($t),*
-        );
+    (@trailing_delta reported $order:expr) => {
+        TrailingDelta::from_reported($order.trailing_delta)
     };
-    (omits_trailing_delta: $($t:ty),* $(,)?) => {
-        impl_binance_order_fields!(@impl |_order| TrailingDelta::Unknown, |_order| None; $($t),*);
+    (@trailing_delta omitted $order:expr) => {
+        TrailingDelta::Unknown
     };
-    (@impl |$order:ident| $trailing_delta:expr, |$expiring:ident| $expiry_reason:expr; $($t:ty),*) => {
+    (@expiry_reason reported $order:expr) => {
+        $order.expiry_reason.as_deref()
+    };
+    (@expiry_reason omitted $order:expr) => {
+        None
+    };
+    (trailing_delta: $trailing:ident, expiry_reason: $expiry:ident; $($t:ty),* $(,)?) => {
         $(
             impl BinanceOrderFields for $t {
                 fn order_id(&self) -> Option<i64> { self.order_id }
@@ -1952,12 +1955,10 @@ macro_rules! impl_binance_order_fields {
                 }
                 fn stop_price(&self) -> Option<&str> { self.stop_price.as_deref() }
                 fn trailing_delta(&self) -> TrailingDelta {
-                    let $order = self;
-                    $trailing_delta
+                    impl_binance_order_fields!(@trailing_delta $trailing self)
                 }
                 fn expiry_reason(&self) -> Option<&str> {
-                    let $expiring = self;
-                    $expiry_reason
+                    impl_binance_order_fields!(@expiry_reason $expiry self)
                 }
             }
         )*
@@ -1965,12 +1966,14 @@ macro_rules! impl_binance_order_fields {
 }
 
 impl_binance_order_fields!(
-    reports_trailing_delta: binance_sdk::spot::rest_api::AllOrdersResponseInner,
+    trailing_delta: reported, expiry_reason: reported;
+    binance_sdk::spot::rest_api::AllOrdersResponseInner,
     binance_sdk::spot::rest_api::GetOpenOrdersResponseInner,
     binance_sdk::spot::rest_api::GetOrderResponse,
 );
 impl_binance_order_fields!(
-    omits_trailing_delta: binance_sdk::margin_trading::rest_api::QueryMarginAccountsOpenOrdersResponseInner,
+    trailing_delta: omitted, expiry_reason: omitted;
+    binance_sdk::margin_trading::rest_api::QueryMarginAccountsOpenOrdersResponseInner,
     binance_sdk::margin_trading::rest_api::QueryMarginAccountsOrderResponse,
 );
 

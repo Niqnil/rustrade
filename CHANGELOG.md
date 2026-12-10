@@ -252,7 +252,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Expired`, with its reason. A report too short to describe the order whole is still an
   `OrderCancelled`, with a warning, so the order is not left held live. A consumer that read an
   expiry from `OrderCancelled` must read it from the snapshot. Such a snapshot is not deduplicated
-  as an `OrderCancelled` was.
+  as an `OrderCancelled` was. The simulated venue still ends an IOC or FOK remainder as
+  `Cancelled`, so for that ending a backtest and the live Binance stream now differ, where both
+  reported it as cancelled before.
 
 - **The Binance clients' `load_rules` read `PERCENT_PRICE_BY_SIDE`** (`rustrade-execution`,
   `binance`), or the older `PERCENT_PRICE`, into `OrderRules::reference_band`'s entry band,
