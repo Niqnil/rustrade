@@ -24,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The reference is the one the feed reports (`MarketObservation::reference`, a
   `VenueReferencePrice`), else the mean of the trades observed (`MarketObservation::trade_price`)
-  over the window. `VenueMarketUpdate` gains `trade_price` and `reference`, both `None` by default.
+  over the window, trades sharing a timestamp each counted. A reported reference replaces the mean
+  for good. `VenueMarketUpdate` gains `trade_price` and `reference`, both `None` by default.
   The `DataKind` implementation reports each public trade the state takes, so `SimRunner` and the
   paper venues average trades with no further setup. `OrderRules::check_reference_band` checks the
   entry band for a caller that holds a reference price. Rules a venue cannot enforce (a
-  multiplier that is not positive, a side whose low end is above its high end, an empty window)
+  multiplier that is not positive, a side whose low end is above its high end, an empty or
+  overlong window)
   are refused at build with `InvalidOrderRules::ReferenceBand`.
 
 - **London Strategic Edge: the Kalshi prediction market** (`rustrade-data`, `lse`).

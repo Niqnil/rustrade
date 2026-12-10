@@ -993,8 +993,11 @@ pub enum VenueRegime {
 /// venue computes around its reference price: see [`ReferenceBand`]. The reference is the last one
 /// the feed reported ([`MarketObservation::reference`]), else, for a
 /// [`ReferenceSource::TradeMean`], the plain mean of the trade prices observed
-/// ([`MarketObservation::trade_price`]) in the window up to now. With no reference, neither band
-/// is enforced, as on Binance.
+/// ([`MarketObservation::trade_price`]) in the window up to now. Once the feed has reported a
+/// reference, the trades no longer count, even after a report that there is none. A trade price
+/// or reported reference that is not positive counts as none. With no reference, neither band is
+/// enforced, as on Binance. A request-priced venue observes no market, so it never has a
+/// reference and enforces neither band.
 ///
 /// - **The entry band** refuses an arriving order, and an amend that reprices one, whose limit
 ///   price is outside it, with [`ApiError::OutsidePriceBand`], before anything touches the ledger.
@@ -3426,15 +3429,10 @@ impl SimulatedVenue {
         self.bar_releases(observation, matches_in(trading, resumed_at) && !closed)
     }
 
-    /// `observation` as this venue applies it to `instrument`: for an option, without the prices
-    /// it cannot trade at (see [`priced_only`]); for anything else, unchanged.
-    ///
-    /// One place for both [`apply_market`](Self::apply_market) and
-    /// [`fills_ahead_of`](Self::fills_ahead_of), so a driver asking ahead is answered about the
-    /// observation the venue will then apply.
     /// Records `trade_price` and `reference` toward `instrument`'s reference price, when its
     /// [`OrderRules::reference_band`] bounds something: a trade only for a
-    /// [`ReferenceSource::TradeMean`], forgetting trades older than its window.
+    /// [`ReferenceSource::TradeMean`], forgetting trades older than its window. A trade price that
+    /// is not positive says nothing traded, so it is not recorded.
     fn observe_reference(
         &mut self,
         instrument: &InstrumentNameExchange,
@@ -3442,23 +3440,24 @@ impl SimulatedVenue {
         reference: Option<VenueReferencePrice>,
         time_exchange: Timestamp,
     ) {
-        let Some(band) = self
-            .order_rules
-            .get(instrument)
-            .map(|rules| rules.reference_band)
-            .filter(|band| !band.is_off())
-        else {
+        let Some(band) = self.reference_band(instrument) else {
             return;
         };
         let window = match band.reference {
             ReferenceSource::TradeMean { window } => SignedDuration::try_from(window).ok(),
             ReferenceSource::Reported => None,
         };
-        let trade = trade_price.zip(window);
+        let trade = trade_price
+            .filter(|price| *price > Decimal::ZERO)
+            .zip(window);
         if trade.is_none() && reference.is_none() {
             return;
         }
-        let inputs = self.reference_inputs.entry(instrument.clone()).or_default();
+        // The name is cloned only on the instrument's first trade or report.
+        let inputs = match self.reference_inputs.get_mut(instrument) {
+            Some(inputs) => inputs,
+            None => self.reference_inputs.entry(instrument.clone()).or_default(),
+        };
         if let Some(reference) = reference {
             inputs.report(reference);
         }
@@ -3467,22 +3466,38 @@ impl SimulatedVenue {
         }
     }
 
-    /// `instrument`'s [`ReferenceBand`] and its reference price at `now`, or `None` when the band
-    /// bounds nothing or there is no reference, so neither of its checks applies.
-    fn reference_band(
+    /// `instrument`'s [`ReferenceBand`], or `None` when it bounds nothing.
+    fn reference_band(&self, instrument: &InstrumentNameExchange) -> Option<ReferenceBand> {
+        self.order_rules
+            .get(instrument)
+            .map(|rules| &rules.reference_band)
+            .filter(|band| !band.is_off())
+            .copied()
+    }
+
+    /// `instrument`'s reference price at `now` under `band`, or `None` while it has none.
+    fn reference_price(
+        &self,
+        instrument: &InstrumentNameExchange,
+        band: &ReferenceBand,
+        now: Timestamp,
+    ) -> Option<Decimal> {
+        self.reference_inputs
+            .get(instrument)?
+            .reference(band.reference, now)
+    }
+
+    /// `instrument`'s [`ReferenceBand`] and its reference price at `now`, for the entry check, or
+    /// `None` when the band's entry side bounds nothing or there is no reference.
+    fn entry_band(
         &self,
         instrument: &InstrumentNameExchange,
         now: Timestamp,
     ) -> Option<(ReferenceBand, Decimal)> {
         let band = self
-            .order_rules
-            .get(instrument)
-            .map(|rules| rules.reference_band)
-            .filter(|band| !band.is_off())?;
-        let reference = self
-            .reference_inputs
-            .get(instrument)?
-            .reference(band.reference, now)?;
+            .reference_band(instrument)
+            .filter(|band| !band.entry.is_off())?;
+        let reference = self.reference_price(instrument, &band, now)?;
         Some((band, reference))
     }
 
@@ -3497,12 +3512,21 @@ impl SimulatedVenue {
         price: Decimal,
         now: Timestamp,
     ) -> Option<BoundsViolation> {
-        let (band, reference) = self.reference_band(instrument, now)?;
-        band.execution
-            .for_side(side)
-            .violation(OrderField::Price, reference, price)
+        let band = self.reference_band(instrument)?;
+        let range = band.execution.for_side(side);
+        if range.is_off() {
+            return None;
+        }
+        let reference = self.reference_price(instrument, &band, now)?;
+        range.violation(OrderField::Price, reference, price)
     }
 
+    /// `observation` as this venue applies it to `instrument`: for an option, without the prices
+    /// it cannot trade at (see [`priced_only`]); for anything else, unchanged.
+    ///
+    /// One place for both [`apply_market`](Self::apply_market) and
+    /// [`fills_ahead_of`](Self::fills_ahead_of), so a driver asking ahead is answered about the
+    /// observation the venue will then apply.
     fn as_applied(
         &self,
         instrument: &InstrumentNameExchange,
@@ -5794,9 +5818,7 @@ impl SimulatedVenue {
         if repriced {
             self.check_band(band, order.side, limit)?;
             // A new price is checked against the venue's reference band as an arriving one is.
-            if let Some((reference_band, reference)) =
-                self.reference_band(instrument, time_exchange)
-            {
+            if let Some((reference_band, reference)) = self.entry_band(instrument, time_exchange) {
                 reference_band.check_entry(order.side, order.kind, Some(limit), reference)?;
             }
         }
@@ -6473,7 +6495,7 @@ impl SimulatedVenue {
         // The band the venue keeps around its own reference price, where its rules are checked:
         // an order priced outside it is refused before anything is held.
         if let Some((band, reference)) =
-            self.reference_band(&request.key.instrument, self.time_exchange())
+            self.entry_band(&request.key.instrument, self.time_exchange())
             && let Err(error) = band.check_entry(
                 request.state.side,
                 request.state.kind,
@@ -9040,9 +9062,7 @@ fn priced_only(observation: MarketObservation) -> MarketObservation {
         fresh: observation.fresh && priced,
         trading: observation.trading,
         band: observation.band,
-        trade_price: observation
-            .trade_price
-            .filter(|price| *price > Decimal::ZERO),
+        trade_price: observation.trade_price,
         reference: observation.reference,
     }
 }

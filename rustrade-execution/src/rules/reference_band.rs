@@ -79,7 +79,8 @@ impl ReferenceBand {
 
     /// Why a venue could not enforce this band as given, or `None` when it can: a multiplier that
     /// is not positive, a side whose `down` is above its `up` (so no price passes), or a
-    /// [`ReferenceSource::TradeMean`] over an empty window.
+    /// [`ReferenceSource::TradeMean`] over an empty window or one too long for a timestamp to
+    /// reach back across.
     pub fn problem(&self) -> Option<&'static str> {
         let sides = [
             self.entry.buy,
@@ -101,8 +102,14 @@ impl ReferenceBand {
         {
             return Some("a side's down multiplier is above its up multiplier");
         }
-        if matches!(self.reference, ReferenceSource::TradeMean { window } if window.is_zero()) {
-            return Some("the trade mean's window is empty");
+        if let ReferenceSource::TradeMean { window } = self.reference {
+            if window.is_zero() {
+                return Some("the trade mean's window is empty");
+            }
+            // A window past any timestamp's range could hold no trade a venue can date.
+            if jiff::SignedDuration::try_from(window).is_err() {
+                return Some("the trade mean's window is too long");
+            }
         }
         None
     }
@@ -114,6 +121,9 @@ impl ReferenceBand {
     /// [`OrderError::Rejected`] with [`ApiError::OutsidePriceBand`], naming the field, the band's
     /// edge and the order's price, for the first price outside the band: the trigger price, then
     /// the limit price.
+    ///
+    /// `reference` must be positive: at zero or below, the band's edges are too, and refuse every
+    /// positive price.
     pub fn check_entry<AssetKey, InstrumentKey>(
         &self,
         side: Side,
@@ -222,12 +232,7 @@ impl Multipliers {
     /// The lowest and highest price allowed at `reference`, each `None` where its end is open or
     /// the product is beyond a [`Decimal`]'s range (so beyond any price).
     pub fn bounds(&self, reference: Decimal) -> (Option<Decimal>, Option<Decimal>) {
-        // Normalised, so a refusal names `50` rather than `50.0` for 0.5 × 100.
-        let at = |multiplier: Option<Decimal>| {
-            multiplier?
-                .checked_mul(reference)
-                .map(|bound| bound.normalize())
-        };
+        let at = |multiplier: Option<Decimal>| multiplier?.checked_mul(reference);
         (at(self.down), at(self.up))
     }
 
@@ -245,12 +250,18 @@ impl Multipliers {
         reference: Decimal,
         value: Decimal,
     ) -> Option<BoundsViolation> {
+        // The edge normalised, so a refusal names `50` rather than `50.0` for 0.5 × 100.
         let (low, high) = self.bounds(reference);
         if let Some(low) = low.filter(|low| value < *low) {
-            return Some(BoundsViolation::new(field, Bound::Min, low, value));
+            return Some(BoundsViolation::new(
+                field,
+                Bound::Min,
+                low.normalize(),
+                value,
+            ));
         }
         high.filter(|high| value > *high)
-            .map(|high| BoundsViolation::new(field, Bound::Max, high, value))
+            .map(|high| BoundsViolation::new(field, Bound::Max, high.normalize(), value))
     }
 }
 
@@ -422,6 +433,13 @@ mod tests {
             window: Duration::ZERO,
         });
         assert_eq!(empty.problem(), Some("the trade mean's window is empty"));
+        let too_long = band().with_reference(ReferenceSource::TradeMean {
+            window: Duration::MAX,
+        });
+        assert_eq!(
+            too_long.problem(),
+            Some("the trade mean's window is too long")
+        );
     }
 
     #[test]

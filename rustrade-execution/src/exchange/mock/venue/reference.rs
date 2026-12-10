@@ -11,33 +11,56 @@ use std::collections::VecDeque;
 /// reference the feed last reported.
 ///
 /// Trades are recorded in non-decreasing time order, as the venue's clock, which never moves
-/// back, records them. Memory is the trades inside the window.
+/// back, records them. Memory is the trades inside the window, and none once the feed has
+/// reported a reference, which wins from then on.
+///
+/// The prices' running sum is kept as they are recorded and forgotten, so the mean at a time no
+/// earlier than the last trade costs only the trades the window has passed since then.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ReferenceInputs {
     /// Each trade's time and price, oldest first, none older than the window when last recorded.
     trades: VecDeque<(Timestamp, Decimal)>,
+    /// The sum of the prices in `trades`, or `None` once it went beyond a [`Decimal`]'s range,
+    /// until `trades` empties: [`reference`](Self::reference) then adds them up itself.
+    sum: Option<Decimal>,
     /// The reference the feed last reported, or `None` if it never has.
     reported: Option<VenueReferencePrice>,
 }
 
 impl ReferenceInputs {
     /// Records a trade at `price` at `time`, and forgets the trades no window of `window` up to
-    /// `time` or later reaches back to.
+    /// `time` or later reaches back to. Records nothing once the feed has reported a reference.
     pub(super) fn record_trade(&mut self, time: Timestamp, price: Decimal, window: SignedDuration) {
+        if self.reported.is_some() {
+            return;
+        }
         debug_assert!(
             self.trades.back().is_none_or(|(last, _)| *last <= time),
             "a trade recorded at {time}, before one already recorded"
         );
-        self.trades.push_back((time, price));
         let since = time.checked_sub(window).unwrap_or(Timestamp::MIN);
-        while self.trades.front().is_some_and(|(at, _)| *at <= since) {
+        while let Some((_, price)) = self.trades.front().copied().filter(|(at, _)| *at <= since) {
             self.trades.pop_front();
+            self.sum = self.sum.and_then(|sum| sum.checked_sub(price));
         }
+        if self.trades.is_empty() {
+            self.sum = Some(Decimal::ZERO);
+        }
+        self.trades.push_back((time, price));
+        self.sum = self.sum.and_then(|sum| sum.checked_add(price));
     }
 
-    /// Records the feed's report of the reference.
+    /// Records the feed's report of the reference, and forgets the trades, which it replaces for
+    /// good. A price that is not positive bounds nothing, so it is taken as no reference.
     pub(super) fn report(&mut self, reference: VenueReferencePrice) {
-        self.reported = Some(reference);
+        self.reported = Some(match reference {
+            VenueReferencePrice::Price(price) if price <= Decimal::ZERO => {
+                VenueReferencePrice::Unavailable
+            }
+            reference => reference,
+        });
+        self.trades = VecDeque::new();
+        self.sum = None;
     }
 
     /// The reference at `now` from `source`, or `None` when there is none: the feed's last report
@@ -54,13 +77,23 @@ impl ReferenceInputs {
             .ok()
             .and_then(|window| now.checked_sub(window).ok())
             .unwrap_or(Timestamp::MIN);
-        let (sum, count) = self
-            .trades
-            .iter()
-            .filter(|(at, _)| *at > since && *at <= now)
-            .try_fold((Decimal::ZERO, 0_u32), |(sum, count), (_, price)| {
-                Some((sum.checked_add(*price)?, count.checked_add(1)?))
-            })?;
+        let (sum, count) = match self.sum {
+            // Every trade is at or before `now`, so the window drops only the oldest ones.
+            Some(sum) if self.trades.back().is_none_or(|(last, _)| *last <= now) => self
+                .trades
+                .iter()
+                .take_while(|(at, _)| *at <= since)
+                .try_fold((sum, self.trades.len()), |(sum, count), (_, price)| {
+                    Some((sum.checked_sub(*price)?, count - 1))
+                })?,
+            _ => self
+                .trades
+                .iter()
+                .filter(|(at, _)| *at > since && *at <= now)
+                .try_fold((Decimal::ZERO, 0_usize), |(sum, count), (_, price)| {
+                    Some((sum.checked_add(*price)?, count + 1))
+                })?,
+        };
         (count > 0)
             .then(|| sum.checked_div(Decimal::from(count)))
             .flatten()
@@ -69,18 +102,29 @@ impl ReferenceInputs {
     /// These inputs with every price divided by `ratio`, as a split of `ratio` restates them, or
     /// `None` if a price does not fit a [`Decimal`].
     pub(super) fn rescaled(&self, ratio: Decimal) -> Option<Self> {
-        let trades = self
+        let trades: VecDeque<_> = self
             .trades
             .iter()
             .map(|(at, price)| price.checked_div(ratio).map(|price| (*at, price)))
             .collect::<Option<_>>()?;
+        let sum = (!trades.is_empty())
+            .then(|| {
+                trades
+                    .iter()
+                    .try_fold(Decimal::ZERO, |sum, (_, price)| sum.checked_add(*price))
+            })
+            .flatten();
         let reported = match self.reported {
             Some(VenueReferencePrice::Price(price)) => {
                 Some(VenueReferencePrice::Price(price.checked_div(ratio)?))
             }
             other => other,
         };
-        Some(Self { trades, reported })
+        Some(Self {
+            trades,
+            sum,
+            reported,
+        })
     }
 }
 
@@ -158,10 +202,9 @@ mod tests {
 
     #[test]
     fn a_split_divides_every_price() {
-        let mut inputs = recorded(&[(0, dec!(100)), (1, dec!(102))]);
-        inputs.report(VenueReferencePrice::Price(dec!(98)));
+        let inputs = recorded(&[(0, dec!(100)), (1, dec!(102))]);
         let rescaled = inputs.rescaled(dec!(2)).unwrap();
-        assert_eq!(rescaled.reference(mean(), at(1)), Some(dec!(49)));
+        assert_eq!(rescaled.reference(mean(), at(1)), Some(dec!(50.5)));
         assert_eq!(
             rescaled
                 .trades
@@ -170,5 +213,61 @@ mod tests {
                 .collect::<Vec<_>>(),
             [dec!(50), dec!(51)]
         );
+
+        let mut reported = ReferenceInputs::default();
+        reported.report(VenueReferencePrice::Price(dec!(98)));
+        assert_eq!(
+            reported.rescaled(dec!(2)).unwrap().reference(mean(), at(1)),
+            Some(dec!(49))
+        );
+    }
+
+    /// A rescaled window keeps its running sum, so later trades and the window's passing still
+    /// move the mean as they would have.
+    #[test]
+    fn a_rescaled_window_keeps_counting() {
+        let mut inputs = recorded(&[(0, dec!(100)), (10, dec!(102))])
+            .rescaled(dec!(2))
+            .unwrap();
+        inputs.record_trade(at(20), dec!(54), SignedDuration::from_secs(300));
+        assert_eq!(
+            inputs.reference(mean(), at(20)),
+            Some(dec!(51.666666666666666666666666667))
+        );
+        assert_eq!(inputs.reference(mean(), at(305)), Some(dec!(52.5)));
+    }
+
+    /// Once the feed reports a reference, the trades are forgotten and later ones not kept.
+    #[test]
+    fn a_report_replaces_the_trades_for_good() {
+        let mut inputs = recorded(&[(0, dec!(100))]);
+        inputs.report(VenueReferencePrice::Unavailable);
+        inputs.record_trade(at(1), dec!(101), SignedDuration::from_secs(300));
+
+        assert!(inputs.trades.is_empty());
+        assert_eq!(inputs.reference(mean(), at(1)), None);
+    }
+
+    #[test]
+    fn a_reported_price_that_is_not_positive_is_no_reference() {
+        for price in [dec!(0), dec!(-1)] {
+            let mut inputs = ReferenceInputs::default();
+            inputs.report(VenueReferencePrice::Price(price));
+            assert_eq!(inputs.reported, Some(VenueReferencePrice::Unavailable));
+            assert_eq!(inputs.reference(mean(), at(0)), None);
+        }
+    }
+
+    /// A sum beyond a `Decimal`'s range leaves the mean to be added up afresh, which then fails
+    /// too: no reference rather than a wrong one.
+    #[test]
+    fn a_sum_beyond_range_gives_no_reference_until_the_window_empties() {
+        let mut inputs = recorded(&[(0, Decimal::MAX), (1, Decimal::MAX)]);
+        assert_eq!(inputs.sum, None);
+        assert_eq!(inputs.reference(mean(), at(1)), None);
+
+        inputs.record_trade(at(400), dec!(100), SignedDuration::from_secs(300));
+        assert_eq!(inputs.sum, Some(dec!(100)));
+        assert_eq!(inputs.reference(mean(), at(400)), Some(dec!(100)));
     }
 }

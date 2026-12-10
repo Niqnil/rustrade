@@ -612,7 +612,7 @@ impl OrderRules {
 
     /// Check an order's prices against [`reference_band`](Self::reference_band)'s entry band at
     /// `reference`, for a caller that holds the venue's reference price or one it trusts to
-    /// stand for it: see [`ReferenceBand::check_entry`].
+    /// stand for it: see [`ReferenceBand::check_entry`]. `reference` must be positive.
     ///
     /// # Errors
     /// [`OrderError::Rejected`] with [`ApiError::OutsidePriceBand`](crate::error::ApiError::OutsidePriceBand)

@@ -387,6 +387,7 @@ fn a_held_market_order_released_outside_the_execution_range_expires() {
             .is_empty()
     );
     assert!(traded_at(&mut venue, 2, "100").is_empty());
+    let free = free_quote(&venue);
     let held = venue.open_order(market("held", Side::Buy, "1"));
     assert!(
         trade_prices(&held.events).is_empty(),
@@ -396,15 +397,59 @@ fn a_held_market_order_released_outside_the_execution_range_expires() {
     let events = venue.apply_market(&instrument_name(), bar("120"), time(3));
 
     assert!(trade_prices(&events).is_empty(), "the bar opened above 115");
-    let expired = events.iter().any(|event| {
+    assert_released_expired(&venue, &events, free);
+}
+
+/// Asserts `events` end with an order expired and the balance its hold was released to before
+/// it, the account's free quote back to `free`, and nothing held.
+fn assert_released_expired(
+    venue: &SimulatedVenue,
+    events: &[UnindexedAccountEvent],
+    free: Decimal,
+) {
+    let [.., balance, order] = events else {
+        panic!("expected [.., balance, order], got: {events:?}");
+    };
+    assert!(
+        matches!(balance.kind, AccountEventKind::BalanceSnapshot(_)),
+        "{balance:?}"
+    );
+    assert!(
         matches!(
-            &event.kind,
+            &order.kind,
             AccountEventKind::OrderSnapshot(report)
                 if matches!(report.0.order.state, OrderState::Inactive(InactiveOrderState::Expired(_)))
-        )
-    });
-    assert!(expired, "{events:?}");
+        ),
+        "{order:?}"
+    );
+    assert_eq!(free_quote(venue), free, "the hold is released");
     assert!(!venue.account.orders().holds(&instrument_name()));
+}
+
+/// A limit order held on a stale market, released into a market that crosses it outside the
+/// execution range, expires as an arriving one would, its hold released.
+#[test]
+fn a_held_limit_order_released_outside_the_execution_range_expires() {
+    let config = banded_config(binance_like()).with_stale_market(StaleMarketPolicy::Wait {
+        max_age: Duration::from_secs(10),
+    });
+    let mut venue = venue_configured(&config);
+    assert!(traded_at(&mut venue, 2, "100").is_empty());
+    advance(&mut venue, time(13));
+    let free = free_quote(&venue);
+    let held = venue.open_order(buy("held", "1", "118"));
+    assert!(
+        trade_prices(&held.events).is_empty(),
+        "held on the stale market"
+    );
+    assert!(free_quote(&venue) < free, "{held:?}");
+
+    // Fresh again, offering at 117: above the range's 115, so the order takes nothing.
+    let events = quoted(&mut venue, 14, "116", "117");
+
+    assert!(trade_prices(&events).is_empty(), "{events:?}");
+    assert_released_expired(&venue, &events, free);
+    assert_eq!(resting_price(&venue, "held"), None, "nothing rests");
 }
 
 #[test]

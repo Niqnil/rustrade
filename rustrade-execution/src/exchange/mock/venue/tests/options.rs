@@ -442,10 +442,9 @@ fn a_zero_option_trade_is_no_trade_for_the_reference() {
     let _ = venue.apply_market(&option_name(), trade("0"), time(2));
     let _ = venue.apply_market(&option_name(), trade("2"), time(3));
 
+    let band = venue.reference_band(&option_name()).unwrap();
     assert_eq!(
-        venue
-            .reference_band(&option_name(), time(3))
-            .map(|(_, reference)| reference),
+        venue.reference_price(&option_name(), &band, time(3)),
         Some(d("2"))
     );
 }
