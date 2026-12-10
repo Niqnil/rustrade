@@ -1026,9 +1026,9 @@ pub struct InstrumentState<
     /// When a fill arrives and no `Open`/`CancelInFlight` order matches the exchange
     /// `OrderId`, but at least one `OpenInFlight` order exists, the fill is buffered here.
     /// When an order's ack names its exchange `OrderId` -- reporting it `Open`, fully filled,
-    /// cancelled or expired -- or a report moves an acknowledged order to an exchange `OrderId` not
-    /// yet indexed (a replace followed, or an order adopted), fills with that `OrderId` are replayed
-    /// in order through the normal routing path.
+    /// cancelled or expired -- or a report moves an acknowledged order to an exchange `OrderId`
+    /// not yet indexed (a replace followed, or an order adopted), fills with that `OrderId` are
+    /// replayed in order through the normal routing path.
     ///
     /// In `OmsMode::Netting` this field is always empty (netting positions use a fixed key;
     /// fill-before-ack does not cause split slots).
