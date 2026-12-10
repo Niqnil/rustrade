@@ -3,9 +3,9 @@ name: "Alpaca Weekly"
 on:
   schedule:
     # Wednesday 06:17 UTC, hours before the US regular session opens (13:30 or 14:30 UTC). GitHub
-    # starts scheduled runs late, by up to several hours lately, so the cron fires early and the
-    # wait jobs below hold the tests until the session opens. Off the hour, when fewer schedules
-    # are queued.
+    # starts scheduled runs late, lately by 15 hours or more, after the close, so the cron fires
+    # early and the wait jobs below hold the tests until the next open, Thursday's when the run
+    # starts after Wednesday's close. Off the hour, when fewer schedules are queued.
     - cron: "17 6 * * 3"
   workflow_dispatch:
 
@@ -20,17 +20,40 @@ env:
   ALPACA_PAPER: "true"
 
 jobs:
-  # Two chained jobs wait for the open by Alpaca's paper clock, since a GitHub-hosted job ends at
-  # 360 minutes; together they cover a run that starts up to about 11 hours before it. Each fails
-  # at once when the next open is further away than the waiting left (a market holiday, or a run
-  # that started after the close). A run dispatched during the session passes straight through;
-  # one that waited for the open waits two minutes more, so an order placed next is not queued.
-  # Not when the open falls in the gap between the two jobs: each knows only what it saw.
+  # Four chained jobs wait for the open by Alpaca's paper clock, since a GitHub-hosted job ends at
+  # 360 minutes; together they cover a run that starts up to about 22 hours before it, so a run
+  # that starts after one day's close still reaches the next day's open (about 17.5 hours on).
+  # Each fails at once when the next open is further away than the waiting left (a market
+  # holiday, or a weekend). A run dispatched during the session passes straight through; one that
+  # waited for the open waits two minutes more, so an order placed next is not queued. Not when
+  # the open falls in the gap between two jobs: each knows only what it saw.
   #
   # Outside the paper-account concurrency group: waiting must not hold the account from the other
   # runs.
   wait-1:
-    name: Wait for the US regular session (1 of 2)
+    name: Wait for the US regular session (1 of 4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Wait
+        run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 1360
+
+  wait-2:
+    name: Wait for the US regular session (2 of 4)
+    needs: wait-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Wait
+        run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 1020
+
+  wait-3:
+    name: Wait for the US regular session (3 of 4)
+    needs: wait-2
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -39,9 +62,9 @@ jobs:
       - name: Wait
         run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 680
 
-  wait-2:
-    name: Wait for the US regular session (2 of 2)
-    needs: wait-1
+  wait-4:
+    name: Wait for the US regular session (4 of 4)
+    needs: wait-3
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -52,7 +75,7 @@ jobs:
 
   alpaca-tests:
     name: Alpaca full integration tests
-    needs: wait-2
+    needs: wait-4
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:

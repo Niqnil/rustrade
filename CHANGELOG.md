@@ -370,6 +370,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The weekly Alpaca live tests run when GitHub starts their schedule after the close** (CI).
+  GitHub was starting the `Alpaca Weekly` run 15 hours or more after its cron, after the US close,
+  and its waits covered only about 11 hours, so the run failed without testing. It now waits up to
+  about 22 hours, so a run that starts after one day's close tests at the next day's open.
 - **SEC EDGAR earnings releases filed before mid-2014 no longer fail the whole request**
   (`rustrade-data`, feature `sec-edgar`, #1164). `SecEdgarClient::earnings_releases` read each
   release's acceptance time from its filing header page, which SEC now answers with 404 for
