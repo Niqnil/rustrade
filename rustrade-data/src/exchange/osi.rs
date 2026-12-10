@@ -24,9 +24,9 @@ use smol_str::{SmolStr, ToSmolStr};
 /// midnight UTC names the right date; one set late on the New York evening falls on the next UTC
 /// day and names the wrong contract.
 ///
-/// `None` when [`OccSymbol::new`] refuses the contract: a root longer than six characters, or a
-/// strike OSI cannot carry in thousandths across eight digits (more than three decimal places,
-/// non-positive, or 100,000 or more).
+/// `None` when [`OccSymbol::new`] refuses the contract: a root longer than six characters, an
+/// expiry outside 2000–2099, or a strike OSI cannot carry in thousandths across eight digits
+/// (more than three decimal places, non-positive, or 100,000 or more).
 pub(crate) fn symbol(root: &str, contract: &MarketDataOptionContract) -> Option<SmolStr> {
     let expiration = Offset::UTC.to_datetime(contract.expiry).date();
     OccSymbol::new(root, expiration, contract.kind, contract.strike)
@@ -37,21 +37,12 @@ pub(crate) fn symbol(root: &str, contract: &MarketDataOptionContract) -> Option<
 /// The underlying's root of an OSI symbol, or `None` if `symbol` is not one.
 ///
 /// The root is whatever precedes the fixed-width suffix, so a root carrying a class suffix
-/// (`BRK.B`) or a digit survives. `None` for anything [`OccSymbol::parse`] refuses, including a
-/// symbol whose `YYMMDD` names no date or whose strike is zero.
+/// (`BRK.B`) or a digit survives, and a padded symbol gives its root without the spaces. `None`
+/// for anything [`OccSymbol::parse`] refuses, including a lower-case root, a symbol whose
+/// `YYMMDD` names no date, and one whose strike is zero.
 pub(crate) fn root(symbol: &str) -> Option<&str> {
     let parsed = OccSymbol::parse(symbol).ok()?;
     symbol.get(..parsed.root().len())
-}
-
-/// Read an OSI symbol back into its parts. Only the LSE connector reads contracts from symbols.
-///
-/// Exact by construction: the strike is a count of thousandths and the expiry a date, so no float
-/// is involved. Reading a contract from here rather than from a provider's separate fields is what
-/// guarantees [`symbol`] spells it back to the same symbol.
-#[cfg(feature = "lse")]
-pub(crate) fn parse(symbol: &str) -> Option<OccSymbol> {
-    OccSymbol::parse(symbol).ok()
 }
 
 #[cfg(test)]
@@ -119,6 +110,7 @@ mod tests {
     #[test]
     fn a_root_is_read_back_from_a_symbol() {
         assert_eq!(root("SPY260930C00700000"), Some("SPY"));
+        assert_eq!(root("SPY   260930C00700000"), Some("SPY"));
         assert_eq!(root("F261016P00002670"), Some("F"));
         assert_eq!(root("BRK.B261016C00450000"), Some("BRK.B"));
     }
@@ -135,47 +127,15 @@ mod tests {
             "SPY 260930C00700000",
             "SPY260931C00700000",
             "SPY260930C00000000",
+            "spy260930C00700000",
             "SPY (not an option contract: spot)",
         ] {
             assert_eq!(root(symbol), None, "{symbol}");
         }
     }
 
-    #[cfg(feature = "lse")]
-    #[test]
-    fn a_symbol_is_read_back_into_its_parts_exactly() {
-        let put = parse("SPY261130P00505000").unwrap();
-        assert_eq!(put.root(), "SPY");
-        assert_eq!(put.expiration(), jiff::civil::date(2026, 11, 30));
-        assert_eq!(put.kind(), OptionKind::Put);
-        // Normalised, so it prints and serialises as `505` rather than `505.000`.
-        assert_eq!(put.strike().to_string(), "505");
-
-        let call = parse("F261016C00002670").unwrap();
-        assert_eq!(call.kind(), OptionKind::Call);
-        assert_eq!(call.strike().to_string(), "2.67");
-
-        assert_eq!(parse("BRK.B261016C00450500").unwrap().root(), "BRK.B");
-    }
-
-    #[cfg(feature = "lse")]
-    #[test]
-    fn a_symbol_that_cannot_be_spelled_back_does_not_parse() {
-        for symbol in [
-            "SPY",
-            "SPY260930X00700000",
-            "SPY260930C0070000",
-            "SPY260931C00700000",
-            "SPY261330C00700000",
-            "SPY260930C00000000",
-        ] {
-            assert_eq!(parse(symbol), None, "{symbol}");
-        }
-    }
-
     /// The round trip the option-contract subscriptions depend on: a contract read from a symbol
     /// spells that same symbol back.
-    #[cfg(feature = "lse")]
     #[test]
     fn a_parsed_symbol_spells_itself_back() {
         for osi in [
@@ -183,7 +143,7 @@ mod tests {
             "F261016C00002670",
             "BRK.B261016C00450500",
         ] {
-            let parsed = parse(osi).unwrap();
+            let parsed = OccSymbol::parse(osi).unwrap();
             let contract = MarketDataOptionContract {
                 kind: parsed.kind(),
                 exercise: OptionExercise::American,

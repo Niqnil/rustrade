@@ -58,7 +58,6 @@ use crate::exchange::lse::historical::{
     CsvColumns, LseCandleRequest, cell, csv_records, parse_decimal, parse_provider_time, windows,
 };
 use crate::exchange::lse::market::LseMarketCode;
-use crate::exchange::osi;
 use crate::subscription::{
     candle::{Candle, CandleInterval},
     greeks::OptionGreeks,
@@ -73,7 +72,7 @@ use rustrade_instrument::{
     instrument::kind::option::{OptionKind, occ::OccSymbol},
 };
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, ToSmolStr};
 use tracing::debug;
 
 /// How long after a moment the provider's print tape is taken to be complete up to it.
@@ -119,18 +118,16 @@ impl LseOptionContract {
     /// ⚠️ The row's own `strike`, `contract_type` and `expiry` fields are deliberately not decoded:
     /// the strike is a JSON float that has carried noise, and the ticker carries all three exactly.
     /// `underlying` stays the row's: an adjusted contract's OSI root (`SPY1`) is not its
-    /// underlying's symbol.
+    /// underlying's symbol. The ticker is kept in its unpadded spelling, the one the WebSocket
+    /// stream keys a contract by, even if a row ever served it padded.
     fn from_row(ticker: SmolStr, underlying: SmolStr) -> Result<Self, LseError> {
-        let parsed = osi::parse(&ticker).ok_or_else(|| LseError::Deserialize {
-            message: format!(
-                "option ticker {ticker:?} is not an OSI contract symbol with a calendar expiry \
-                 and a positive strike"
-            ),
+        let parsed = OccSymbol::parse(&ticker).map_err(|error| LseError::Deserialize {
+            message: format!("option ticker {ticker:?} is not an OSI contract symbol: {error}"),
         })?;
         let (kind, strike, expiry) = (parsed.kind(), parsed.strike(), parsed.expiration());
 
         Ok(Self {
-            ticker,
+            ticker: parsed.to_smolstr(),
             underlying,
             kind,
             strike,
@@ -988,6 +985,19 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_ticker_is_kept_unpadded() {
+        let json = FLOW_ROW.replace(
+            "\"ticker\":\"TEST240105C00010500\"",
+            "\"ticker\":\"TEST  240105C00010500\"",
+        );
+        let row: FlowRow = serde_json::from_str(&json).unwrap();
+
+        let print = row.into_print(Timestamp::now()).unwrap();
+
+        assert_eq!(print.contract.ticker, "TEST240105C00010500");
+    }
+
+    #[test]
     fn the_rest_symbol_pads_the_root_to_six_characters() {
         assert_eq!(
             rest_symbol("SPY261127C00650000").unwrap(),
@@ -1002,6 +1012,11 @@ mod tests {
             "ABCDEF261127C00650000"
         );
         assert_eq!(print().contract.rest_symbol(), "TEST  240105C00010500");
+        // A ticker already padded is padded the same.
+        assert_eq!(
+            rest_symbol("SPY   261127C00650000").unwrap(),
+            "SPY   261127C00650000"
+        );
     }
 
     #[test]

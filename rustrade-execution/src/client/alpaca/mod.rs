@@ -1421,8 +1421,10 @@ impl AlpacaClient {
                 .iter()
                 .filter_map(|instrument| {
                     let symbol = SmolStr::from(upper_symbol(instrument.name().as_str()));
-                    let exempt = expired_before.is_some_and(|day| expires_before(&symbol, day));
-                    (!exempt && !listed.contains(&symbol) && asked.insert(symbol.clone()))
+                    // Listed first: it is the cheaper check, and a listed symbol needs no parse.
+                    let to_look_up = !listed.contains(&symbol)
+                        && !expired_before.is_some_and(|day| expires_before(&symbol, day));
+                    (to_look_up && asked.insert(symbol.clone()))
                         .then(|| (instrument.clone(), symbol))
                 })
                 .collect()
@@ -13611,6 +13613,9 @@ mod tests {
                 "BTC/USD",
                 "240301C00006500",
                 "QS240301X00006500",
+                // OCC-shaped, but no contract: a zero strike, a root of seven characters.
+                "QS240301C00000000",
+                "ABCDEFG240301C00006500",
             ] {
                 assert!(!is_occ_symbol(not_occ), "{not_occ}");
             }

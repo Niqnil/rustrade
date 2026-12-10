@@ -1,4 +1,3 @@
-/// OCC option symbols: [`OccSymbol`](occ::OccSymbol).
 pub mod occ;
 
 use jiff::Timestamp;

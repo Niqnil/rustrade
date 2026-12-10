@@ -39,6 +39,8 @@ const MAX_STRIKE_THOUSANDTHS: u32 = 99_999_999;
 ///
 /// Serialises as the unpadded string, and deserialises from either spelling.
 ///
+/// Ordered by root, then expiration, then kind (calls before puts), then strike.
+///
 /// ```
 /// use jiff::civil::date;
 /// use rust_decimal_macros::dec;
@@ -54,8 +56,8 @@ pub struct OccSymbol {
     root: SmolStr,
     expiration: Date,
     kind: OptionKind,
-    /// Normalised, so equal strikes compare equal whatever their scale.
-    strike: Decimal,
+    /// The strike in thousandths, as the symbol spells it: 1 to 99,999,999.
+    strike_thousandths: u32,
 }
 
 impl OccSymbol {
@@ -65,7 +67,7 @@ impl OccSymbol {
     ///
     /// # Errors
     /// - [`OccSymbolError::Root`] if `root` is empty, longer than six characters, or holds a
-    ///   character that is not ASCII or is whitespace;
+    ///   character that is not printable ASCII, whitespace included;
     /// - [`OccSymbolError::Expiration`] if `expiration` is outside 2000–2099, the century the
     ///   two-digit year names;
     /// - [`OccSymbolError::Strike`] if `strike` is not positive, has more than three decimal
@@ -81,12 +83,12 @@ impl OccSymbol {
         if !(2000..=2099).contains(&expiration.year()) {
             return Err(OccSymbolError::Expiration);
         }
-        strike_thousandths(strike)?;
+        let strike_thousandths = to_thousandths(strike)?;
         Ok(Self {
             root,
             expiration,
             kind,
-            strike: strike.normalize(),
+            strike_thousandths,
         })
     }
 
@@ -99,7 +101,7 @@ impl OccSymbol {
     /// - [`OccSymbolError::Format`] if `symbol` is not a root followed by `YYMMDD`, `C` or `P`,
     ///   and eight digits;
     /// - [`OccSymbolError::Root`] if the root is longer than six characters, or holds a lower-case
-    ///   letter, whitespace or a character that is not ASCII;
+    ///   letter or a character that is not printable ASCII, whitespace included;
     /// - [`OccSymbolError::Expiration`] if `YYMMDD` names no calendar date;
     /// - [`OccSymbolError::Strike`] if the strike is zero.
     pub fn parse(symbol: &str) -> Result<Self, OccSymbolError> {
@@ -147,8 +149,8 @@ impl OccSymbol {
         };
         let expiration = Date::new(2000 + i16::from(field(0..2)?), field(2..4)?, field(4..6)?)
             .map_err(|_| OccSymbolError::Expiration)?;
-        let thousandths = number(&suffix[7..]);
-        if thousandths == 0 {
+        let strike_thousandths = number(&suffix[7..]);
+        if strike_thousandths == 0 {
             return Err(OccSymbolError::Strike);
         }
 
@@ -156,7 +158,7 @@ impl OccSymbol {
             root: SmolStr::new(root),
             expiration,
             kind,
-            strike: Decimal::new(i64::from(thousandths), 3).normalize(),
+            strike_thousandths,
         })
     }
 
@@ -181,7 +183,7 @@ impl OccSymbol {
     /// The strike, normalised (`600`, not `600.000`).
     #[must_use]
     pub fn strike(&self) -> Decimal {
-        self.strike
+        Decimal::new(i64::from(self.strike_thousandths), 3).normalize()
     }
 
     /// The padded spelling, 21 characters: the root padded with spaces to six, as the OCC and
@@ -192,7 +194,7 @@ impl OccSymbol {
     }
 }
 
-/// Refuse a root that is empty, too long, or holds whitespace or a character that is not ASCII.
+/// Refuse a root that is empty, too long, or holds a character that is not printable ASCII.
 fn check_root(root: &str) -> Result<(), OccSymbolError> {
     let valid = !root.is_empty()
         && root.len() <= ROOT_WIDTH
@@ -205,7 +207,7 @@ fn check_root(root: &str) -> Result<(), OccSymbolError> {
 }
 
 /// The strike as the symbol's count of thousandths, or why it has none.
-fn strike_thousandths(strike: Decimal) -> Result<u32, OccSymbolError> {
+fn to_thousandths(strike: Decimal) -> Result<u32, OccSymbolError> {
     strike
         .checked_mul(Decimal::ONE_THOUSAND)
         // A negative strike fails at `to_u32`.
@@ -225,14 +227,13 @@ impl Display for Suffix<'_> {
             OptionKind::Call => 'C',
             OptionKind::Put => 'P',
         };
-        // Checked on construction: a symbol always has a strike it can spell.
-        let thousandths = strike_thousandths(symbol.strike).map_err(|_| std::fmt::Error)?;
         write!(
             f,
-            "{:02}{:02}{:02}{kind}{thousandths:08}",
+            "{:02}{:02}{:02}{kind}{:08}",
             symbol.expiration.year() % 100,
             symbol.expiration.month(),
             symbol.expiration.day(),
+            symbol.strike_thousandths,
         )
     }
 }
@@ -261,20 +262,23 @@ impl Serialize for OccSymbol {
 
 impl<'de> Deserialize<'de> for OccSymbol {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let symbol = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        let symbol = String::deserialize(deserializer)?;
         Self::parse(&symbol).map_err(serde::de::Error::custom)
     }
 }
 
 /// Why a contract has no OCC symbol, or a string is not one.
+///
+/// Each variant names the part at fault; the causes behind each, listed on it, may grow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum OccSymbolError {
     /// Not a root followed by `YYMMDD`, `C` or `P`, and eight digits.
     #[error("not an OCC option symbol: a root, then YYMMDD, C or P, and eight digits")]
     Format,
-    /// The root is empty, longer than six characters, or holds a character a root cannot.
-    #[error("the OCC root must be one to six upper-case ASCII characters without whitespace")]
+    /// The root is empty, longer than six characters, or holds a character that is not printable
+    /// ASCII; or, read from a symbol, holds a lower-case letter or is padded wrongly.
+    #[error("the OCC root must be one to six printable ASCII characters, upper-case, no spaces")]
     Root,
     /// The expiration is outside 2000–2099, or the symbol's `YYMMDD` names no date.
     #[error("the OCC expiration must be a calendar date in 2000-2099")]
@@ -314,6 +318,12 @@ mod tests {
             "SPY261218C99999999"
         );
         assert_eq!(spy(dec!(600.000)).unwrap().strike().to_string(), "600");
+        // One contract whatever the strike's scale: equal, and hashed alike.
+        let scales: std::collections::HashSet<_> = [dec!(600), dec!(600.0), dec!(600.000)]
+            .into_iter()
+            .map(|strike| spy(strike).unwrap())
+            .collect();
+        assert_eq!(scales.len(), 1);
         for no_symbol in [dec!(0), dec!(-1), dec!(0.0005), dec!(100000), Decimal::MAX] {
             assert_eq!(spy(no_symbol), Err(OccSymbolError::Strike), "{no_symbol}");
         }
@@ -351,6 +361,26 @@ mod tests {
     }
 
     #[test]
+    fn every_root_length_reads_back_from_both_spellings() {
+        for root in ["A", "AB", "ABC", "ABCD", "ABCDE", "ABCDEF"] {
+            let symbol =
+                OccSymbol::new(root, date(2026, 12, 18), OptionKind::Put, dec!(12.5)).unwrap();
+
+            assert_eq!(symbol.padded().len(), 21, "{root}");
+            assert_eq!(
+                OccSymbol::parse(&symbol.padded()).unwrap(),
+                symbol,
+                "{root}"
+            );
+            assert_eq!(
+                OccSymbol::parse(&symbol.to_string()).unwrap(),
+                symbol,
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unpadded_symbol_reads_back_to_itself() {
         for symbol in [
             "SPY261218C00600000",
@@ -370,6 +400,7 @@ mod tests {
             ("SPY", OccSymbolError::Format),
             ("261218C00600000", OccSymbolError::Format),
             ("SPY261218X00600000", OccSymbolError::Format),
+            ("SPY261218c00600000", OccSymbolError::Format),
             ("SPY2612l8C00600000", OccSymbolError::Format),
             ("SPY261218C0060000O", OccSymbolError::Format),
             ("SPY261218C006000000", OccSymbolError::Format),
@@ -401,5 +432,6 @@ mod tests {
             symbol
         );
         assert!(serde_json::from_str::<OccSymbol>(r#""SPY""#).is_err());
+        assert!(serde_json::from_str::<OccSymbol>(r#""spy261218C00600000""#).is_err());
     }
 }
