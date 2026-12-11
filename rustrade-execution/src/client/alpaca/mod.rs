@@ -2201,6 +2201,21 @@ impl ExecutionClient for AlpacaClient {
     /// stream is holding, and the stream then reports the replacement again, and the order
     /// replaced ending after it.
     ///
+    /// # Cancelled and expired orders
+    ///
+    /// A `canceled` or `expired` event ends its order as the order's own `status` in the event
+    /// says, as a REST read of it reports it, not as the event is named:
+    ///
+    /// - **`expired`**, such as a day order at the close: an [`AccountEventKind::OrderSnapshot`]
+    ///   of the order as [`Expired`], with what it filled and no reason, since Alpaca gives none.
+    ///   Like the snapshot of an order replaced, it states none of the order's terms
+    ///   ([`OrderReport::state_only`]). One whose side or type cannot be read is sent as an
+    ///   [`AccountEventKind::OrderCancelled`] instead, with a warning, so its end is not lost.
+    /// - **`canceled`**: an [`AccountEventKind::OrderCancelled`]. That includes an
+    ///   immediate-or-cancel crypto order that filled nothing, which Alpaca sent on paper as an
+    ///   `expired` event while the order said `canceled`. Any other status is reported as an
+    ///   [`AccountEventKind::OrderCancelled`] too, with a warning.
+    ///
     /// # Rejected orders
     ///
     /// Alpaca `rejected` events are delivered as `AccountEventKind::OrderCancelled` with
@@ -6087,9 +6102,18 @@ fn ws_order_snapshot(
     ))
 }
 
-/// The snapshot of `order`, from a `trade_updates` payload, ended as cancelled with what filled
-/// (`None` when unknown), under `cid` and `order_id`. For an order replaced, and for a replacement
-/// Alpaca rejected (see [`convert_trade_update_at`]).
+/// How [`ws_ended_snapshot`] ends the order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsEnding {
+    /// An order replaced, or a replacement Alpaca rejected.
+    Cancelled,
+    /// An `expired` status.
+    Expired,
+}
+
+/// The snapshot of `order`, from a `trade_updates` payload, ended as `ending` says with what filled
+/// (`None` when unknown), under `cid` and `order_id`. For an order replaced, for a replacement
+/// Alpaca rejected, and for an order whose status is `expired` (see [`convert_trade_update_at`]).
 ///
 /// The snapshot states none of its terms ([`OrderReport::state_only`]), as recovery reports an
 /// order that ended, and is linked to nothing: a reader follows a replace from a live report of the
@@ -6101,6 +6125,7 @@ fn ws_ended_snapshot(
     cid: ClientOrderId,
     order_id: OrderId,
     time_exchange: Timestamp,
+    ending: WsEnding,
 ) -> Option<UnindexedAccountEvent> {
     let side = parse_side(&order.side)?;
     let kind = parse_order_kind(
@@ -6128,7 +6153,14 @@ fn ws_ended_snapshot(
         quantity,
         kind,
         time_in_force: parse_time_in_force(&order.time_in_force),
-        state: OrderState::inactive(Cancelled::new(order_id, time_exchange, filled)),
+        state: match ending {
+            WsEnding::Cancelled => {
+                OrderState::inactive(Cancelled::new(order_id, time_exchange, filled))
+            }
+            WsEnding::Expired => {
+                OrderState::inactive(Expired::new(order_id, time_exchange, filled))
+            }
+        },
     };
     Some(UnindexedAccountEvent::new(
         ExchangeId::AlpacaBroker,
@@ -6139,8 +6171,8 @@ fn ws_ended_snapshot(
 }
 
 /// The cancel of `order`, from a `trade_updates` payload, with what filled (`None` when unknown),
-/// under `cid` and `order_id`: for a `canceled` or `expired` event, and for an ended order
-/// [`ws_ended_snapshot`] cannot build.
+/// under `cid` and `order_id`: for a `canceled` or `expired` event whose order's status is not
+/// `expired`, and for an ended order [`ws_ended_snapshot`] cannot build.
 fn ws_cancelled_event(
     order: &AlpacaOrderWs<'_>,
     instrument: InstrumentNameExchange,
@@ -6435,16 +6467,49 @@ fn convert_trade_update_at(
             ]
         }
 
-        "canceled" | "expired" => [
-            Some(ws_cancelled_event(
-                order,
-                instrument,
-                cid,
-                order_id,
-                time_exchange,
-            )),
-            None,
-        ],
+        "canceled" | "expired" => {
+            // Ended as the order's status says, as a REST read of it reports it, not as the event
+            // is named: on paper, Alpaca sent `expired` for a crypto immediate-or-cancel order
+            // that filled nothing while the order itself said `canceled`.
+            if order.status != "expired" && order.status != "canceled" {
+                warn!(
+                    order_id = %order.id,
+                    event = %event_str,
+                    status = %order.status,
+                    "Alpaca WS: an ended order's status is neither expired nor canceled, so its \
+                     end is reported as OrderCancelled"
+                );
+            }
+            if order.status == "expired" {
+                if let Some(expired) = ws_ended_snapshot(
+                    order,
+                    instrument.clone(),
+                    cid.clone(),
+                    order_id.clone(),
+                    time_exchange,
+                    WsEnding::Expired,
+                ) {
+                    return [Some(expired), None];
+                }
+                warn!(
+                    order_id = %order.id,
+                    side = %order.side,
+                    order_type = %order.order_type,
+                    "Alpaca WS: an expired order's side or type did not parse, so its end is \
+                     reported as OrderCancelled"
+                );
+            }
+            [
+                Some(ws_cancelled_event(
+                    order,
+                    instrument,
+                    cid,
+                    order_id,
+                    time_exchange,
+                )),
+                None,
+            ]
+        }
 
         "replaced" => {
             // The order replaced ends, and goes on as its replacement, a new order Alpaca reports
@@ -6458,6 +6523,7 @@ fn convert_trade_update_at(
                 cid.clone(),
                 order_id.clone(),
                 time_exchange,
+                WsEnding::Cancelled,
             );
             [
                 ended.or_else(|| {
@@ -6496,6 +6562,7 @@ fn convert_trade_update_at(
                     cid.clone(),
                     order_id.clone(),
                     time_exchange,
+                    WsEnding::Cancelled,
                 )
             {
                 return [Some(ended), None];
@@ -7594,6 +7661,40 @@ impl BracketOrderClient for AlpacaClient {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    /// Log lines written by [`capture_warnings`]'s subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs
+    /// on one thread, so this sees every event of code it awaits inline.
+    fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
 
     /// A time before the epoch is rounded down to its millisecond, not toward the epoch.
     #[test]
@@ -9042,6 +9143,177 @@ mod tests {
         assert_eq!(cancelled(Some("0")), Some(Decimal::ZERO));
         assert_eq!(cancelled(None), None);
         assert_eq!(cancelled(Some("not a number")), None);
+    }
+
+    /// An update for an order whose status is `expired` (and a `canceled` event naming one) ends it
+    /// as an `Expired` snapshot with what filled, stating no terms, as a REST read of it reports
+    /// it; the fill stays unknown when it does not parse.
+    #[test]
+    fn an_expired_order_ends_as_an_expired_snapshot() {
+        let ended = |event: &str, filled_qty: &'static str| {
+            let mut order = make_order_ws("ord-x", "AAPL", "buy", filled_qty);
+            order.client_order_id = Some(SmolStr::new("cid-x"));
+            order.status = SmolStr::new("expired");
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new(event),
+                execution_id: None,
+                previous_execution_id: None,
+                order,
+                price: None,
+                qty: None,
+                timestamp: Some("2025-04-18T20:00:00Z"),
+            };
+            let event =
+                sole_event(convert_trade_update(update)).expect("an expiry produces an event");
+            let AccountEventKind::OrderSnapshot(
+                rustrade_integration::collection::snapshot::Snapshot(report),
+            ) = event.kind
+            else {
+                panic!("expected an OrderSnapshot, got {:?}", event.kind);
+            };
+            assert_eq!(report, OrderReport::state_only(report.order.clone()));
+            assert_eq!(report.order.key.cid, ClientOrderId::new("cid-x"));
+            report.order.state
+        };
+        let Some(time) = parse_timestamp("2025-04-18T20:00:00Z") else {
+            panic!("the timestamp parses");
+        };
+        let expired =
+            |filled| OrderState::expired(Expired::new(OrderId::new("ord-x"), time, filled));
+
+        assert_eq!(ended("expired", "1"), expired(Some(Decimal::ONE)));
+        assert_eq!(ended("expired", "0"), expired(Some(Decimal::ZERO)));
+        assert_eq!(ended("canceled", "1"), expired(Some(Decimal::ONE)));
+        assert_eq!(ended("expired", "not a number"), expired(None));
+    }
+
+    /// On paper, Alpaca sent `expired` for a crypto immediate-or-cancel order that filled nothing
+    /// while the order said `canceled` (2026-12-10), and a REST read reports it cancelled: so does
+    /// the stream.
+    #[test]
+    fn an_expired_event_for_a_canceled_order_ends_it_cancelled() {
+        let mut order = make_order_ws("ord-ioc", "BTC/USD", "buy", "0");
+        order.status = SmolStr::new("canceled");
+        order.time_in_force = SmolStr::new("ioc");
+        let update = AlpacaTradeUpdate {
+            event: SmolStr::new("expired"),
+            execution_id: None,
+            previous_execution_id: None,
+            order,
+            price: None,
+            qty: None,
+            timestamp: Some("2025-04-18T14:30:00Z"),
+        };
+        let (log, guard) = capture_warnings();
+        let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+        drop(guard);
+        assert!(
+            !log.text().contains("neither expired nor canceled"),
+            "a canceled status is expected, so not logged: {}",
+            log.text()
+        );
+        let AccountEventKind::OrderCancelled(response) = event.kind else {
+            panic!("expected OrderCancelled, got {:?}", event.kind);
+        };
+        assert!(matches!(
+            response.state,
+            Ok(Cancelled {
+                filled_quantity: Some(filled),
+                ..
+            }) if filled == Decimal::ZERO
+        ));
+    }
+
+    /// An expired order whose side or type does not parse still ends, as a cancel with what it
+    /// filled, so its end is not lost.
+    #[test]
+    fn an_unreadable_expired_order_still_ends_as_a_cancel() {
+        for (side, order_type) in [("sideways", "limit"), ("buy", "iceberg")] {
+            let mut order = make_order_ws("ord-x", "AAPL", side, "1");
+            order.order_type = SmolStr::new(order_type);
+            order.status = SmolStr::new("expired");
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new("expired"),
+                execution_id: None,
+                previous_execution_id: None,
+                order,
+                price: None,
+                qty: None,
+                timestamp: Some("2025-04-18T20:00:00Z"),
+            };
+            let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+            let AccountEventKind::OrderCancelled(response) = event.kind else {
+                panic!(
+                    "{side}/{order_type}: expected OrderCancelled, got {:?}",
+                    event.kind
+                );
+            };
+            assert_eq!(
+                response.key.cid,
+                ClientOrderId::new("ord-x"),
+                "{side}/{order_type}"
+            );
+            assert!(
+                matches!(
+                    response.state,
+                    Ok(Cancelled {
+                        filled_quantity: Some(filled),
+                        ..
+                    }) if filled == Decimal::ONE
+                ),
+                "{side}/{order_type}: {:?}",
+                response.state
+            );
+        }
+    }
+
+    /// A `canceled` or `expired` event whose order's status is neither still ends the order, as
+    /// a cancel.
+    #[test]
+    fn an_ended_order_with_another_status_ends_as_a_cancel() {
+        for event_name in ["canceled", "expired"] {
+            let mut order = make_order_ws("ord-y", "AAPL", "buy", "0");
+            order.status = SmolStr::new("pending_cancel");
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new(event_name),
+                execution_id: None,
+                previous_execution_id: None,
+                order,
+                price: None,
+                qty: None,
+                timestamp: Some("2025-04-18T20:00:00Z"),
+            };
+            let (log, guard) = capture_warnings();
+            let event = sole_event(convert_trade_update(update)).expect("an end produces an event");
+            drop(guard);
+            assert!(
+                log.text().contains("neither expired nor canceled"),
+                "{event_name}: the unexpected status is logged: {}",
+                log.text()
+            );
+            let AccountEventKind::OrderCancelled(response) = event.kind else {
+                panic!(
+                    "{event_name}: expected OrderCancelled, got {:?}",
+                    event.kind
+                );
+            };
+            assert_eq!(
+                response.key.cid,
+                ClientOrderId::new("ord-y"),
+                "{event_name}"
+            );
+            assert!(
+                matches!(
+                    response.state,
+                    Ok(Cancelled {
+                        filled_quantity: Some(filled),
+                        ..
+                    }) if filled == Decimal::ZERO
+                ),
+                "{event_name}: {:?}",
+                response.state
+            );
+        }
     }
 
     /// An ended order whose `filled_qty` does not parse reports its fill unknown, not zero; a
@@ -10736,6 +11008,7 @@ mod tests {
     // pagination loop and truncation logic without touching the real Alpaca API.
     mod http_tests {
         use super::super::*;
+        use super::capture_warnings;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -16051,40 +16324,6 @@ mod tests {
             order["replaces"] = serde_json::json!(replaces.map(|cid| format!("id-{cid}")));
             order["replaced_by"] = serde_json::json!(replaced_by.map(|cid| format!("id-{cid}")));
             order
-        }
-
-        /// Log lines written by [`capture_warnings`]'s subscriber.
-        #[derive(Clone, Default)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        impl CapturedLog {
-            fn text(&self) -> String {
-                String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-            }
-        }
-
-        /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs
-        /// on one thread, so this sees every event of code it awaits inline.
-        fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
-            let log = CapturedLog::default();
-            let writer = log.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            (log, tracing::subscriber::set_default(subscriber))
         }
 
         /// Serve `order` as `GET /v2/orders/id-{cid}`, expecting `calls` reads.

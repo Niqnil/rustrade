@@ -355,6 +355,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `Cancelled`, so for that ending a backtest and the live Binance stream now differ, where both
   reported it as cancelled before. Setting `MockExecutionConfig::immediate_remainder` to `Expired`
   makes the simulated venue end it as Binance does (#1196).
+- **The Alpaca stream reports an expired order as `Expired`** (`rustrade-execution`, breaking,
+  #1199). A `trade_updates` event for an order whose status is `expired`, such as a day order at
+  the close, was an `AccountEventKind::OrderCancelled` with a `Cancelled`, though a REST read of
+  the same order reads `Expired`. It is now an `OrderSnapshot` of the order as `Expired`, with
+  what it filled and no reason (Alpaca gives none), stating none of its terms. A payload whose side
+  or type cannot be read is still an `OrderCancelled`, with a warning. The stream now ends an order
+  by its status, not by the event's name: on paper, Alpaca sent an `expired` event for a crypto
+  immediate-or-cancel order that filled nothing while the order said `canceled`, and that stays an
+  `OrderCancelled`, as REST reports it. A consumer that read an expiry from `OrderCancelled` must
+  read it from the snapshot.
 
 - **The Binance clients' `load_rules` read `PERCENT_PRICE_BY_SIDE`** (`rustrade-execution`,
   `binance`), or the older `PERCENT_PRICE`, into `OrderRules::reference_band`'s entry band,
