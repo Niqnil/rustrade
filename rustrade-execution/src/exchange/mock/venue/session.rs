@@ -308,7 +308,7 @@ impl SimulatedVenue {
     /// A bar of known length holds the sessions its span `(at - period, at]` overlaps, as a daily
     /// bar stamped at midnight holds its day's, and one stamped mid-session the end of the day
     /// before's as well. A bar of unknown or zero length holds the session open at `at`, if any.
-    /// So one stamped at the open holds nothing from it unless it is of unknown or zero length.
+    /// One of known length stamped at the open ends there, and holds nothing from it.
     ///
     /// A bar that began before the open and ends in the session holds it, and its open, which
     /// traded before the session, is taken as the session's first trade.
@@ -345,7 +345,8 @@ impl SimulatedVenue {
             Some(SessionWindow::Open { open, .. }) if start.is_none_or(|start| open <= start) => {
                 open
             }
-            // Closed since the bar began, and until after it: it holds no session.
+            // Closed since the bar began, and until after it: it holds no session. A shortcut:
+            // the calendar would find none.
             Some(SessionWindow::Closed { from, .. })
                 if start.is_some_and(|start| from <= start) =>
             {
