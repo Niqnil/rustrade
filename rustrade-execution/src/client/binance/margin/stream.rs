@@ -1380,7 +1380,7 @@ mod tests {
         order::{
             ConditionalFamily, OrderKind, TrailingOffsetType,
             id::ClientOrderId,
-            state::{ActiveOrderState, ExpiryReason, InactiveOrderState, OrderState},
+            state::{ActiveOrderState, EndReason, InactiveOrderState, OrderState},
         },
     };
     use binance_sdk::common::config::ConfigurationRestApi;
@@ -1856,7 +1856,12 @@ mod tests {
         assert_eq!(buf.len(), 1);
         match &buf[0].kind {
             AccountEventKind::OrderCancelled(resp) => {
-                assert!(resp.state.is_ok());
+                // Not `Requested`: a margin `CANCELED` may be a forced liquidation's.
+                assert!(
+                    matches!(&resp.state, Ok(cancelled) if cancelled.reason.is_none()),
+                    "{:?}",
+                    resp.state
+                );
                 assert_eq!(resp.key.cid, ClientOrderId::new("cid-3"));
             }
             other => panic!("expected OrderCancelled, got {other:?}"),
@@ -1881,13 +1886,8 @@ mod tests {
             "T": 1_700_000_000_000_i64,
         });
         for (event, cid, filled, reason) in [
-            (ioc, "cid-3", dec!(0.25), ExpiryReason::ImmediateUnfilled),
-            (
-                prevented,
-                "cid-4",
-                dec!(0),
-                ExpiryReason::SelfTradePrevention,
-            ),
+            (ioc, "cid-3", dec!(0.25), EndReason::ImmediateUnfilled),
+            (prevented, "cid-4", dec!(0), EndReason::SelfTradePrevention),
         ] {
             for (frame, account) in [
                 (push(event.clone()), StreamAccount::Cross),

@@ -95,7 +95,7 @@ use crate::{
             CancelReplaceAnswer, OnCancelFailure, OrderRequestAmend, OrderRequestCancel,
             OrderRequestOpen, UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
-        state::{Cancelled, Open, OrderState, UnindexedOrderState},
+        state::{Cancelled, EndReason, Open, OrderState, UnindexedOrderState},
     },
     parse_env_bool,
     position::PositionReport,
@@ -1665,7 +1665,8 @@ impl ExecutionClient for BinanceSpot {
                     self.known_live.lock().ended(&key.cid);
                     UnindexedOrderResponseCancel {
                         key,
-                        state: Ok(Cancelled::new(exchange_order_id, time_exchange, filled_qty)),
+                        state: Ok(Cancelled::new(exchange_order_id, time_exchange, filled_qty)
+                            .with_reason(Some(EndReason::Requested))),
                     }
                 }
                 Err(e) => UnindexedOrderResponseCancel {
@@ -3410,7 +3411,7 @@ mod tests {
     use crate::client::dedup::{DedupEventKind, DedupKey};
     use crate::error::StreamTerminationReason;
     use crate::order::report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport};
-    use crate::order::state::ExpiryReason;
+    use crate::order::state::EndReason;
     use crate::order::{TrailingOffsetType, id::ClientOrderId};
     use smol_str::SmolStr;
 
@@ -5379,8 +5380,13 @@ mod tests {
 
         let event = sole_event(convert(report)).expect("CANCELED should produce Some");
         assert!(
-            matches!(event.kind, AccountEventKind::OrderCancelled(ref r) if r.state.is_ok()),
-            "CANCELED should yield OrderCancelled with Ok state"
+            matches!(
+                event.kind,
+                AccountEventKind::OrderCancelled(ref r)
+                    if matches!(&r.state, Ok(c) if c.reason == Some(EndReason::Requested))
+            ),
+            "CANCELED should yield OrderCancelled, requested, as Binance spot documents: {:?}",
+            event.kind
         );
     }
 
@@ -5460,17 +5466,17 @@ mod tests {
         for (frame_reason, reason) in [
             (
                 Some("UNFILLED_IOC_QUANTITY_EXPIRED"),
-                Some(ExpiryReason::ImmediateUnfilled),
+                Some(EndReason::ImmediateUnfilled),
             ),
             (
                 Some("UNFILLED_FOK_ORDER_EXPIRED"),
-                Some(ExpiryReason::ImmediateUnfilled),
+                Some(EndReason::ImmediateUnfilled),
             ),
             (Some("NONE"), None),
             (None, None),
             (
                 Some("A_FUTURE_REASON"),
-                Some(ExpiryReason::Other("A_FUTURE_REASON".into())),
+                Some(EndReason::Other("A_FUTURE_REASON".into())),
             ),
         ] {
             let mut frame = serde_json::json!({
@@ -5555,6 +5561,10 @@ mod tests {
         };
         assert_eq!(cancelled.id, OrderId::new("12345"));
         assert_eq!(cancelled.filled_quantity, Some(Decimal::new(5, 4)));
+        assert_eq!(
+            cancelled.reason, None,
+            "an expiry is not a requested cancel"
+        );
         assert!(
             logs.iter().any(|event| event
                 .message()
@@ -5588,7 +5598,7 @@ mod tests {
             assert_eq!(expired.filled_quantity, Some(Decimal::ZERO), "{ended}");
             assert_eq!(
                 expired.reason,
-                Some(ExpiryReason::SelfTradePrevention),
+                Some(EndReason::SelfTradePrevention),
                 "{ended}"
             );
         }
@@ -5616,7 +5626,7 @@ mod tests {
         let report: ExecutionReport = serde_json::from_value(frame).expect("the frame decodes");
         let report = order_report(convert(report)).expect("self-trade prevention ends the order");
         let expired = expired(&report);
-        assert_eq!(expired.reason, Some(ExpiryReason::SelfTradePrevention));
+        assert_eq!(expired.reason, Some(EndReason::SelfTradePrevention));
         assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
     }
 
@@ -5910,7 +5920,7 @@ mod tests {
             let expired = expired(&report);
             assert_eq!(expired.id, OrderId::new("12345"));
             assert_eq!(expired.filled_quantity, Some(Decimal::new(15, 4)));
-            assert_eq!(expired.reason, Some(ExpiryReason::AmendedToFilled));
+            assert_eq!(expired.reason, Some(EndReason::AmendedToFilled));
             assert_eq!(
                 expired.time_exchange,
                 Timestamp::from_millisecond(1_700_000_002_000).unwrap()
@@ -7194,7 +7204,11 @@ mod tests {
         let client = client_with_ws_api(url);
         let instrument = InstrumentNameExchange::new("BTCUSDT");
         let response = client.cancel_order(cancel_request(&instrument)).await;
-        assert!(response.state.is_ok(), "{:?}", response.state);
+        assert!(
+            matches!(&response.state, Ok(cancelled) if cancelled.reason == Some(EndReason::Requested)),
+            "{:?}",
+            response.state
+        );
 
         client
             .rate_limiter
@@ -8849,11 +8863,9 @@ mod tests {
         for executed_qty in [None, Some("not a number")] {
             assert_eq!(
                 ended_state(&key, row("CANCELED", executed_qty)),
-                Some(InactiveOrderState::Cancelled(Cancelled::new(
-                    id.clone(),
-                    ended,
-                    None
-                ))),
+                Some(InactiveOrderState::Cancelled(
+                    Cancelled::new(id.clone(), ended, None).with_reason(Some(EndReason::Requested))
+                )),
                 "{executed_qty:?}"
             );
             assert_eq!(
@@ -8880,7 +8892,7 @@ mod tests {
 
     #[test]
     fn an_ended_order_row_says_how_the_order_ended() {
-        use crate::order::state::{Expired, ExpiryReason, Filled, InactiveOrderState};
+        use crate::order::state::{EndReason, Expired, Filled, InactiveOrderState};
         let key = spot_key("BTCUSDT", "a");
         let ended = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
         let id = OrderId::new("7");
@@ -8899,17 +8911,17 @@ mod tests {
         );
         assert_eq!(
             ended_state(&key, order_row("a", "CANCELED")),
-            Some(InactiveOrderState::Cancelled(Cancelled::new(
-                id.clone(),
-                ended,
-                Some(Decimal::ONE)
-            )))
+            Some(InactiveOrderState::Cancelled(
+                Cancelled::new(id.clone(), ended, Some(Decimal::ONE))
+                    .with_reason(Some(EndReason::Requested))
+            )),
+            "Binance spot documents CANCELED as a cancel the user asked for"
         );
         // Binance names no reason for a self-trade prevention, and an order queried before it
         // began sending one, or on a venue that never does, has none.
         for (status, reason) in [
             ("EXPIRED", None),
-            ("EXPIRED_IN_MATCH", Some(ExpiryReason::SelfTradePrevention)),
+            ("EXPIRED_IN_MATCH", Some(EndReason::SelfTradePrevention)),
         ] {
             assert_eq!(
                 ended_state(&key, order_row("a", status)),
@@ -8923,16 +8935,16 @@ mod tests {
         for (code, reason) in [
             (
                 "UNFILLED_IOC_QUANTITY_EXPIRED",
-                Some(ExpiryReason::ImmediateUnfilled),
+                Some(EndReason::ImmediateUnfilled),
             ),
             (
                 "EXECUTION_RULE_PRICE_RANGE_EXCEEDED",
-                Some(ExpiryReason::OutsideExecutionRange),
+                Some(EndReason::OutsideExecutionRange),
             ),
             ("NONE", None),
             (
                 "A_FUTURE_REASON",
-                Some(ExpiryReason::Other("A_FUTURE_REASON".into())),
+                Some(EndReason::Other("A_FUTURE_REASON".into())),
             ),
         ] {
             let mut row = order_row("a", "EXPIRED");

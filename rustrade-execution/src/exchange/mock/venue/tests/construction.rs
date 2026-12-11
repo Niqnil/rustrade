@@ -252,6 +252,7 @@ fn an_initial_state_seeding_one_order_twice_is_refused() {
             id: OrderId::new("seeded"),
             time_exchange: time(0),
             filled_quantity: None,
+            reason: None,
         }),
     };
     let mut config = spot_config_holding("10", "1000000", seeded.clone());

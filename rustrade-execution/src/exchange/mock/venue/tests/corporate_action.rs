@@ -60,10 +60,11 @@ fn cancelled_cids(events: &[UnindexedAccountEvent]) -> Vec<String> {
         .map(|order| {
             assert!(
                 matches!(
-                    order.state,
-                    OrderState::Inactive(InactiveOrderState::Cancelled(_))
+                    &order.state,
+                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                        if cancelled.reason == Some(EndReason::CorporateAction)
                 ),
-                "a split reports each order cancelled: {order:?}"
+                "a split reports each order cancelled, for the corporate action: {order:?}"
             );
             order.key.cid.to_string()
         })
@@ -100,6 +101,7 @@ fn a_split_cancels_every_order_on_its_instrument_releasing_each_hold() {
     };
     assert_eq!(state.time_exchange, time(5), "stamped at the split");
     assert_eq!(state.filled_quantity, Some(Decimal::ZERO));
+    assert_eq!(state.reason, Some(EndReason::CorporateAction));
     assert!(venue.orders_open(&[]).unwrap().is_empty());
 }
 

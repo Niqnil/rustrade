@@ -9,7 +9,7 @@ use crate::{
     UnindexedAccountEvent,
     fee::Liquidity,
     fill::FillContext,
-    order::id::StrategyId,
+    order::{id::StrategyId, state::EndReason},
     trade::{TimeSource, Trade, TradeOrigin},
 };
 use fnv::FnvHashMap;
@@ -189,7 +189,8 @@ impl SimulatedVenue {
             FeePricing::first(Liquidity::Taker, quantity, at),
         );
         let mut cancelled = Vec::new();
-        self.cancel_orders(|working| working == instrument, at, &mut cancelled);
+        let reason = EndReason::ExchangeCancelled;
+        self.cancel_orders(|working| working == instrument, at, &reason, &mut cancelled);
         let Ok(mut commitment) = self.commit(
             &settlement.settled(),
             Some(&settlement.credit),

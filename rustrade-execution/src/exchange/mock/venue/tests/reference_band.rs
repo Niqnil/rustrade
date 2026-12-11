@@ -161,7 +161,7 @@ fn expired_unfilled(venue: &SimulatedVenue, outcome: &OpenOutcome, cid: &str) {
     match &outcome.response.state {
         OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
             assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
-            assert_eq!(expired.reason, Some(ExpiryReason::OutsideExecutionRange));
+            assert_eq!(expired.reason, Some(EndReason::OutsideExecutionRange));
         }
         other => panic!("expected Expired, got: {other:?}"),
     }
@@ -422,7 +422,7 @@ fn assert_released_expired(
                 if matches!(
                     &report.0.order.state,
                     OrderState::Inactive(InactiveOrderState::Expired(expired))
-                        if expired.reason == Some(ExpiryReason::OutsideExecutionRange)
+                        if expired.reason == Some(EndReason::OutsideExecutionRange)
                 )
         ),
         "{order:?}"

@@ -2348,11 +2348,11 @@ mod tests {
             quantity: Default::default(),
             kind: OrderKind::Market,
             time_in_force: TimeInForce::GoodUntilEndOfDay,
-            state: OrderState::inactive(Cancelled {
-                id: OrderId(SmolStr::default()),
-                time_exchange: Default::default(),
-                filled_quantity: Default::default(),
-            }),
+            state: OrderState::inactive(Cancelled::new(
+                OrderId(SmolStr::default()),
+                Default::default(),
+                Default::default(),
+            )),
         })
     }
 
@@ -2547,11 +2547,11 @@ mod tests {
                 strategy: StrategyId::unknown(),
                 cid,
             },
-            state: Ok(Cancelled {
-                id: OrderId(SmolStr::default()),
-                time_exchange: Timestamp::MIN,
-                filled_quantity: Default::default(),
-            }),
+            state: Ok(Cancelled::new(
+                OrderId(SmolStr::default()),
+                Timestamp::MIN,
+                Default::default(),
+            )),
         }
     }
 
@@ -5675,11 +5675,7 @@ mod tests {
         }
 
         fn cancelled(venue_id: &str, secs: i64) -> OrderState<u64, u64> {
-            OrderState::inactive(Cancelled {
-                id: id(venue_id),
-                time_exchange: t(secs),
-                filled_quantity: Some(dec!(0.5)),
-            })
+            OrderState::inactive(Cancelled::new(id(venue_id), t(secs), Some(dec!(0.5))))
         }
 
         fn state_of(orders: &Orders<ExchangeId, u64>, cid: &ClientOrderId) -> ActiveOrderState {

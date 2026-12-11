@@ -9,14 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`OccSymbol`, an option contract's OCC symbol** (`rustrade-instrument`, #1202). It spells a
+  contract's root, expiration date, call or put, and strike as `SPY261218C00600000`, and reads
+  one back. `OccSymbol::new` refuses what the symbol cannot carry: a root that is empty, longer
+  than six characters or holds anything but printable ASCII (whitespace included), an
+  expiration outside 2000–2099, or a strike that is
+  not positive, finer than a thousandth, or 100,000 or more. `OccSymbol::parse` (and `FromStr`)
+  reads the unpadded spelling and the padded one, where the root is padded with spaces to six
+  characters. `Display` writes the unpadded spelling and `padded()` the padded one. The
+  expiration is a calendar date (`jiff::civil::Date`): a caller holding an expiry instant
+  converts it in the time zone it means. It serialises as the unpadded string. The Alpaca
+  client, and the London Strategic Edge and Massive connectors, now read and write their
+  symbols through it, which changes a few edge cases:
+  - Alpaca treats a symbol as an option contract only when it names a real date and a positive
+    strike, in any letter case: `aapl250620c00200000` is now an option order, while an OCC-shaped
+    symbol with month 13 is no longer looked up as an option contract.
+  - `lse::options::rest_symbol` also takes a padded ticker, and an option row whose ticker is
+    not an OSI symbol fails to decode with the reason.
+  - A Massive or London Strategic Edge option instrument whose root is longer than six
+    characters, or whose expiry falls outside 2000–2099, has no symbol, as one whose strike
+    cannot be spelled already had none.
+  - On their streams, a symbol counts as an option contract only when its root is upper-case
+    printable ASCII of at most six characters, its `YYMMDD` names a real date and its strike is
+    positive; a padded symbol now counts too.
+
 - **An expired order says why** (`rustrade-execution`, `rustrade`, #1183). `Expired` gains
-  `reason: Option<ExpiryReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
-  `ExpiryReason` is `#[non_exhaustive]`: `TimeInForceElapsed`, `InstrumentExpired`,
+  `reason: Option<EndReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
+  `EndReason` is `#[non_exhaustive]`: `TimeInForceElapsed`, `InstrumentExpired`,
   `ImmediateUnfilled`, `InsufficientLiquidity`, `OutsideExecutionRange`, `QuoteNotionalLimit`,
   `AmendedToFilled`, `SelfTradePrevention`, `LinkedOrderTriggered`, `LinkedOrderExpired`,
   `RejectedOnRelease`, `ExchangeCancelled`, `RunEnded` (the simulated venue's data ended first), and
   `Other(String)` for a reason a venue sent that has no variant. A state saved without the field
-  reads as `None`. Each variant's rustdoc says who reports it.
+  reads as `None`. Each variant's rustdoc says who reports it. `Cancelled` carries the same type
+  (#1195, below).
   - The simulated venue sets it: `TimeInForceElapsed` for an order's own deadline (a
     good-till-date time, a session close, or one already past on arrival), `InstrumentExpired`
     for an option's expiry, `OutsideExecutionRange` for a taker the execution range stopped,
@@ -31,14 +56,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     occurrence and every 1000th. Margin REST reads none: the SDK's margin models have no such
     field. A malformed `eR` costs the reason alone, never the report.
 
+- **A cancelled order says why** (`rustrade-execution`, `rustrade`, #1195). `Cancelled` gains
+  `reason: Option<EndReason>`, the type `Expired` carries, since venues disagree on which of the
+  two a cause ends an order as (a self-trade prevention, a liquidation, a linked order, an
+  immediate-or-cancel remainder). `InactiveOrderState::end_reason` reads the reason of either.
+  `EndReason::Requested` is a cancel the account asked for; any other reason is the venue's own
+  cancel; `None` says no cause was named. A state saved without the field reads as `None`.
+  `EndReason` gains `Requested`, `DeadMansSwitch`, `InsufficientFunds`, `Liquidation`,
+  `ReduceOnlyWouldIncrease`, `OpenInterestCap`, `Delisted`, `VaultWithdrawal`, `CorporateAction`,
+  `PostOnlyWouldTake` and `Unpriceable`; `LinkedOrderTriggered` also covers a take-profit and
+  stop-loss pair whose other order filled.
+  - Every client's answer to its own cancel request, and the engine's answer to a cancel of an
+    open it never sent, is `Requested`.
+  - Hyperliquid: `canceled` is `Requested`, and each cause it reports as a status has its reason
+    (`scheduledCancel`, `marginCanceled`, `selfTradeCanceled`, `reduceOnlyCanceled`,
+    `siblingFilledCanceled`, `delistedCanceled`, `liquidatedCanceled`,
+    `openInterestCapCanceled`, `vaultWithdrawalCanceled`); another status ending in `Canceled`
+    is `Other` with the status as sent.
+  - Binance spot: `CANCELED` from the account stream or a lookup is `Requested`, as Binance
+    documents it. Binance margin's has no reason: how a forced liquidation ends a margin
+    account's orders is not documented.
+  - IBKR: `Cancelled` is `Requested` when this client sent the cancel, else no reason.
+  - Alpaca: `canceled` and `replaced` from the stream or a lookup have no reason, since Alpaca
+    reports both for its own actions as well as the account's.
+  - The simulated venue: `Requested` for a cancel and for the order an amend replaced,
+    `PostOnlyWouldTake`, `InsufficientFunds` for a fill the account can no longer afford,
+    `Unpriceable` for a held order the market can no longer price, `Liquidation`,
+    `CorporateAction` for a split's cancels, and `ExchangeCancelled` for the orders on an option it
+    sells out before expiry. An immediate-or-cancel remainder ended as `Cancelled` has no reason,
+    as Alpaca and IBKR report it.
+
 - **A simulated venue can end an immediate remainder as expired** (`rustrade-execution`, #1196).
   The new `MockExecutionConfig::immediate_remainder` (`ImmediateRemainder`, with
   `with_immediate_remainder`) says how the venue ends the part of an order that was asked to
   trade now and could not. `Cancelled`, the default, is today's behaviour, as Alpaca and IBKR
   report it. `Expired` is Binance spot's: the order's last state is `Expired`, with
-  `ExpiryReason::ImmediateUnfilled` for an immediate-or-cancel or fill-or-kill limit order's
+  `EndReason::ImmediateUnfilled` for an immediate-or-cancel or fill-or-kill limit order's
   unfilled part (not marketable on arrival, a partial fill, a fill-or-kill the book was too thin
-  for) and `ExpiryReason::InsufficientLiquidity` for a market order's leftover the book had no
+  for) and `EndReason::InsufficientLiquidity` for a market order's leftover the book had no
   size for. It applies on arrival and to a market order held for the next bar or for a fresh
   market, including one a bar with nothing traded in it drops. Fills, balances, reservations and
   the order of the events are the same under both settings; the order's last state differs, so a
@@ -259,6 +314,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The simulated venue fills a resting limit order on a trade through its limit, and on a
+  bar's low or high** (`rustrade-execution`, breaking for backtest results, #1205). Results
+  change for a backtest that rests limit orders on a feed of trades or bars:
+  - **A trade print at the limit no longer fills it** by default. On a feed with no book, a
+    resting buy fills only on a print below its limit, a sell only on one above it: a trade at
+    the limit may have been an order ahead of this one in the queue at that price. The new
+    `MockExecutionConfig::resting_fill` setting (`RestingFill`, in `fill`) selects the rule:
+    `TradeThrough` (the default) or `Touch`, which fills on a print at the limit as before.
+  - **A bar's low or high fills it, replacing its close.** A resting buy is tested against the
+    bar's low, a sell against its high, under the same setting, so a bar that dips through the
+    limit and closes above it now fills the order. There is no setting for the old close-only
+    test. The order still fills at its limit. The exception: on the first bar of a session (from
+    `MockExecutionConfig::sessions`) that opens through the limit, an order that rested over the
+    gap fills at the open. A bar counts only for orders that joined their queue by the time it
+    began, from its `period`, else the venue's previous observation. An order placed during a
+    bar is tested against that bar's close, which traded after it arrived. With a
+    `VenueLatency` above zero, that includes an order sent on a bar's close, which arrives after
+    the next bar began: its low and high count for the order from the bar after.
+  - **Unchanged:** a book still fills a resting order at the touch (an offer at a buy's limit),
+    under either setting; an order marketable on arrival takes as before; market orders.
+
+- **`Cancelled` is `#[non_exhaustive]`** (`rustrade-execution`, breaking, #1195). It no longer
+  derives `Constructor`: build one with `Cancelled::new(id, time_exchange, filled_quantity)`, as
+  before, which sets no reason, and `Cancelled::with_reason`; it cannot be built with a struct
+  literal, or matched without `..`, outside the crate.
+
 - **`Expired` carries a reason, and the Binance stream reports an expiry as one**
   (`rustrade-execution`, breaking, #1183). `Expired` is `#[non_exhaustive]` and no longer derives `Constructor`: build one
   with `Expired::new(id, time_exchange, filled_quantity)`, as before, which sets no reason, and
@@ -341,7 +422,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without an extra round trip. On a host with no readable CA certificate the clients keep the SDK's
   default TLS and log one error. On Linux the trust store is read once per process, when the first
   client is constructed. REST stays on HTTP/1.1. The margin account stream, which does not connect
-  through binance-sdk, is unchanged. OpenSSL stays linked: binance-sdk enables it unconditionally
+  through binance-sdk, keeps the workspace's own WebSocket TLS (post-quantum first from rustls
+  0.23.48). OpenSSL stays linked: binance-sdk enables it unconditionally
   for its WebSocket.
 
 - **Alpaca streams decode a trade frame about a third faster** (`rustrade-data`). The trade,
@@ -552,6 +634,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature's dependency tree; the default features do not. A `RawValue` read out of a `Map` also
   skipped validation; this library reads its raw values from text, which that advisory does not
   affect. An application that locks its own dependencies should update `serde_json` too.
+
+- **`Cargo.lock` takes `rustls` 0.23.48, whose TLS connections offer the post-quantum hybrid
+  key exchange first.** With 0.23.46 the HTTPS and WebSocket clients built on `reqwest` and
+  `tokio-tungstenite` offered X25519MLKEM768 last and sent no key share for it, so a server that
+  accepted the X25519 share it was sent settled on a classical exchange, which recorded traffic
+  could be decrypted against once quantum computers break it. 0.23.48 offers X25519MLKEM768
+  first in every build, and then SECP384R1 ahead of X25519. That reaches the Alpaca clients, the
+  data providers' clients, the Hyperliquid market-data stream and the Binance margin account
+  stream; Binance's REST and WS-API clients already offered it first through their own rustls
+  configuration, and Hyperliquid's execution and historical clients use the Hyperliquid SDK's
+  older TLS stack, which this does not change. The hybrid key share makes the ClientHello about
+  1.2 KB larger, so a server or middlebox that cannot handle it now fails to connect; an
+  application that needs the old order can build its own rustls configuration. The lock file is
+  not published with the library: an application that locks its own dependencies takes this with
+  `cargo update -p rustls`.
+
+- **`Cargo.lock` takes `pin-project-lite` 0.2.19.** Every release from 0.2.7 to 0.2.18,
+  including the locked 0.2.17, is yanked: the macro accepted a `project_replace` together with a
+  `PinnedDrop`, which can break the pinning drop guarantee, and accepted a handwritten `Drop`
+  beside a `PinnedDrop` disabled by `cfg`, which bypasses its checks. No crate in this workspace
+  uses `pin-project-lite` directly; only dependencies do.
 
 ## [0.24.0] - 2026-12-03
 

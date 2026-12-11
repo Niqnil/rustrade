@@ -82,8 +82,8 @@ use crate::{
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::{OrderRequestCancel, OrderRequestOpen, ReduceOnly, UnindexedOrderResponseCancel},
         state::{
-            ActiveOrderState, Cancelled, Expired, Filled, InactiveOrderState, Open, OrderState,
-            UnindexedOrderState,
+            ActiveOrderState, Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open,
+            OrderState, UnindexedOrderState,
         },
     },
     parse_env_bool,
@@ -106,7 +106,13 @@ use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     exchange::ExchangeId,
-    instrument::{kind::InstrumentKindDiscriminant, name::InstrumentNameExchange},
+    instrument::{
+        kind::{
+            InstrumentKindDiscriminant,
+            option::{OptionKind, occ::OccSymbol},
+        },
+        name::InstrumentNameExchange,
+    },
 };
 use rustrade_integration::protocol::websocket::{WebSocket, WsMessage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1415,8 +1421,10 @@ impl AlpacaClient {
                 .iter()
                 .filter_map(|instrument| {
                     let symbol = SmolStr::from(upper_symbol(instrument.name().as_str()));
-                    let exempt = expired_before.is_some_and(|day| expires_before(&symbol, day));
-                    (!exempt && !listed.contains(&symbol) && asked.insert(symbol.clone()))
+                    // Listed first: it is the cheaper check, and a listed symbol needs no parse.
+                    let to_look_up = !listed.contains(&symbol)
+                        && !expired_before.is_some_and(|day| expires_before(&symbol, day));
+                    (to_look_up && asked.insert(symbol.clone()))
                         .then(|| (instrument.clone(), symbol))
                 })
                 .collect()
@@ -1446,7 +1454,7 @@ impl AlpacaClient {
                 "Alpaca lists nothing under an empty name, `.` or `..`",
             ));
         }
-        let url = if occ_contract(&symbol).is_some() {
+        let url = if is_occ_symbol(&symbol) {
             rest_url(self.base_url(), &["v2", "options", "contracts", &symbol])
         } else {
             rest_url(self.base_url(), &["v2", "assets", &symbol])
@@ -2381,7 +2389,8 @@ impl ExecutionClient for AlpacaClient {
                 // here; the account stream's `canceled` update reports it.
                 crate::order::request::OrderResponseCancel {
                     key,
-                    state: Ok(Cancelled::new(exchange_order_id, Timestamp::now(), None)),
+                    state: Ok(Cancelled::new(exchange_order_id, Timestamp::now(), None)
+                        .with_reason(Some(EndReason::Requested))),
                 }
             }
             Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
@@ -5468,6 +5477,9 @@ fn ended_order_state<AssetKey, InstrumentKey>(
             filled_qty.unwrap_or(quantity),
             alpaca_avg_price(filled_avg_price),
         )),
+        // Alpaca names no cause for either: it reports `canceled` both for a cancel the account
+        // asked for and for one it or an exchange made itself, and `replaced` both for the
+        // account's own replace and for an update it made itself on a market event.
         "canceled" | "replaced" => {
             InactiveOrderState::Cancelled(Cancelled::new(order_id, time_exchange, filled_qty))
         }
@@ -6785,8 +6797,8 @@ struct OptionLeg<'a> {
     created: bool,
     /// `None` for the share leg (`OPTRD`), whose origin is its pair's.
     origin: Option<TradeOrigin>,
-    /// On an exercise or assignment, its contract as [`occ_contract`] reads it.
-    contract: Option<(&'a str, bool, Decimal)>,
+    /// On an exercise or assignment, its contract, read from its OCC symbol.
+    contract: Option<OccSymbol>,
 }
 
 impl OptionLeg<'_> {
@@ -6868,7 +6880,7 @@ fn option_leg(activity: &AlpacaNonTradeActivity) -> Option<OptionLeg<'_>> {
         origin,
         Some(TradeOrigin::Exercise | TradeOrigin::Assignment)
     )
-    .then(|| occ_contract(symbol))
+    .then(|| OccSymbol::parse(symbol).ok())
     .flatten();
     Some(OptionLeg {
         id,
@@ -6883,46 +6895,23 @@ fn option_leg(activity: &AlpacaNonTradeActivity) -> Option<OptionLeg<'_>> {
     })
 }
 
-/// The root symbol, whether it is a call, and the strike of a contract, from its OCC symbol: the
-/// root, then the expiry as `YYMMDD`, `C` or `P`, and the strike in thousandths over eight digits.
-fn occ_contract(symbol: &str) -> Option<(&str, bool, Decimal)> {
-    let split = symbol.len().checked_sub(15)?;
-    let (root, tail) = (
-        symbol.get(..split)?.trim_end(),
-        symbol.get(split..)?.as_bytes(),
-    );
-    let is_call = match tail[6] {
-        b'C' => true,
-        b'P' => false,
-        _ => return None,
-    };
-    if root.is_empty() || !tail[..6].iter().chain(&tail[7..]).all(u8::is_ascii_digit) {
-        return None;
-    }
-    let strike = std::str::from_utf8(&tail[7..]).ok()?.parse::<i64>().ok()?;
-    Some((root, is_call, Decimal::new(strike, 3)))
-}
-
-/// The expiry of a contract from its OCC symbol (see [`occ_contract`]): `YYMMDD` read as a date in
-/// 2000–2099, or `None` when the symbol is not an OCC symbol or the date does not exist.
-fn occ_expiry(symbol: &str) -> Option<Date> {
-    occ_contract(symbol)?;
-    let yymmdd = symbol.get(symbol.len() - 15..symbol.len() - 9)?;
-    let field = |range: std::ops::Range<usize>| yymmdd.get(range)?.parse::<i8>().ok();
-    Date::new(2000 + i16::from(field(0..2)?), field(2..4)?, field(4..6)?).ok()
+/// Whether `symbol` is an OCC option symbol, in either spelling (see [`OccSymbol::parse`]).
+fn is_occ_symbol(symbol: &str) -> bool {
+    OccSymbol::parse(symbol).is_ok()
 }
 
 /// Whether `symbol` is an OCC symbol whose contract expired before `day`.
 fn expires_before(symbol: &str, day: Date) -> bool {
-    occ_expiry(symbol).is_some_and(|expiry| expiry < day)
+    OccSymbol::parse(symbol).is_ok_and(|contract| contract.expiration() < day)
 }
 
 /// Whether `contract`, an exercise or assignment, is the one `shares`, an `OPTRD`, is the share
 /// leg of. See [`AlpacaClient::fetch_option_events`].
 fn is_share_leg_of(shares: &OptionLeg<'_>, contract: &OptionLeg<'_>) -> bool {
-    let Some((root, is_call, strike)) = contract.contract else {
+    let Some(occ) = &contract.contract else {
         return false;
     };
+    let is_call = occ.kind() == OptionKind::Call;
     // Exercising a call, or being assigned on a put, buys the shares.
     let buys = match contract.origin {
         Some(TradeOrigin::Exercise) => is_call,
@@ -6931,8 +6920,8 @@ fn is_share_leg_of(shares: &OptionLeg<'_>, contract: &OptionLeg<'_>) -> bool {
     };
     shares.date.is_some()
         && shares.date == contract.date
-        && shares.symbol == root
-        && shares.price == Some(strike)
+        && shares.symbol == occ.root()
+        && shares.price == Some(occ.strike())
         && shares.quantity.is_sign_positive() == buys
 }
 
@@ -7067,7 +7056,7 @@ enum OrderAssetClass {
 impl OrderAssetClass {
     /// An OCC symbol is an option, a `BASE/QUOTE` pair is crypto, and any other is an equity.
     fn of(symbol: &str) -> Self {
-        if occ_contract(symbol).is_some() {
+        if is_occ_symbol(&upper_symbol(symbol)) {
             Self::Option
         } else if is_options_or_equity_symbol(symbol) {
             Self::Equity
@@ -8162,6 +8151,11 @@ mod tests {
             OrderAssetClass::of("AAPL250620C00200000"),
             OrderAssetClass::Option
         );
+        // The order's symbol as the caller spelled it: Alpaca takes it in any case.
+        assert_eq!(
+            OrderAssetClass::of("aapl250620c00200000"),
+            OrderAssetClass::Option
+        );
         assert_eq!(OrderAssetClass::of("BTC/USD"), OrderAssetClass::Crypto);
         assert_eq!(OrderAssetClass::of("AAPL"), OrderAssetClass::Equity);
     }
@@ -9116,7 +9110,8 @@ mod tests {
         assert!(response.state.is_ok());
     }
 
-    /// A `canceled` update carries what filled, and an unknown fill stays unknown, not zero.
+    /// A `canceled` update carries what filled, and an unknown fill stays unknown, not zero. It
+    /// names no reason, as Alpaca names none for any cancel.
     #[test]
     fn a_canceled_update_carries_its_fill_or_none() {
         let cancelled = |filled_qty: Option<&'static str>| {
@@ -9139,6 +9134,8 @@ mod tests {
             let Ok(cancelled) = response.state else {
                 panic!("expected Ok, got {:?}", response.state);
             };
+            // Alpaca names no cause for a cancel, whoever asked for it.
+            assert_eq!(cancelled.reason, None);
             cancelled.filled_quantity
         };
 
@@ -11384,7 +11381,7 @@ mod tests {
         /// the options-contracts lookup, any other on the asset lookup.
         async fn mount_listings(server: &MockServer, symbols: &[&str]) {
             for symbol in symbols {
-                let url = if occ_contract(symbol).is_some() {
+                let url = if is_occ_symbol(symbol) {
                     rest_url(&server.uri(), &["v2", "options", "contracts", symbol])
                 } else {
                     rest_url(&server.uri(), &["v2", "assets", symbol])
@@ -13882,34 +13879,25 @@ mod tests {
         }
 
         #[test]
-        fn occ_contract_reads_the_root_kind_and_strike() {
-            assert_eq!(
-                occ_contract("QS240301C00006500"),
-                Some(("QS", true, Decimal::new(65, 1)))
-            );
-            assert_eq!(
-                occ_contract("AAPL240119P00150000"),
-                Some(("AAPL", false, Decimal::from(150)))
-            );
+        fn an_occ_symbol_is_recognised_in_either_spelling() {
+            for occ in [
+                "QS240301C00006500",
+                "AAPL240119P00150000",
+                "QS    240301C00006500",
+            ] {
+                assert!(is_occ_symbol(occ), "{occ}");
+            }
             for not_occ in [
                 "QS",
+                "SPY",
+                "BTC/USD",
                 "240301C00006500",
                 "QS240301X00006500",
-                "QS2403O1C00006500",
+                // OCC-shaped, but no contract: a zero strike, a root of seven characters.
+                "QS240301C00000000",
+                "ABCDEFG240301C00006500",
             ] {
-                assert_eq!(occ_contract(not_occ), None, "{not_occ}");
-            }
-        }
-
-        #[test]
-        fn occ_expiry_reads_the_date_after_the_root() {
-            let date = |y, m, d| Date::new(y, m, d).ok();
-            assert_eq!(occ_expiry("AAPL210115C00150000"), date(2021, 1, 15));
-            assert_eq!(occ_expiry("QS991231P00006500"), date(2099, 12, 31));
-            // An OCC root padded to six characters, as the OCC's own symbology spells it.
-            assert_eq!(occ_expiry("QS    240301C00006500"), date(2024, 3, 1));
-            for no_date in ["SPY", "BTC/USD", "QS241301C00006500", "QS240230C00006500"] {
-                assert_eq!(occ_expiry(no_date), None, "{no_date}");
+                assert!(!is_occ_symbol(not_occ), "{not_occ}");
             }
         }
 
@@ -16108,6 +16096,8 @@ mod tests {
             );
             assert_eq!(expiry.filled_quantity, Some(dec!(1)));
             assert_eq!(replacement.filled_quantity, Some(Decimal::ZERO));
+            // Alpaca names no cause for either: both also report its own actions.
+            assert_eq!((&cancelled.reason, &replacement.reason), (&None, &None));
             assert_eq!(
                 cancelled.time_exchange,
                 parse_timestamp("2026-10-01T15:00:00Z").unwrap(),
@@ -16865,6 +16855,7 @@ mod tests {
                 cancelled.filled_quantity, None,
                 "the DELETE response has no body, so what filled is unknown"
             );
+            assert_eq!(cancelled.reason, Some(EndReason::Requested));
             assert!(
                 client
                     .known_live

@@ -2454,7 +2454,7 @@ dependencies = [
  "http 1.5.0",
  "hyper 1.9.0",
  "hyper-util",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls 0.26.4",
@@ -3637,9 +3637,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -3846,7 +3846,7 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rustc-hash",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "socket2 0.6.3",
  "thiserror 2.0.21",
  "tokio",
@@ -3868,7 +3868,7 @@ dependencies = [
  "rand_pcg",
  "ring 0.17.14",
  "rustc-hash",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.21",
@@ -4172,7 +4172,7 @@ dependencies = [
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -4211,7 +4211,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "quinn",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "rustls-platform-verifier",
  "serde",
@@ -4411,9 +4411,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -4465,7 +4465,7 @@ dependencies = [
  "jni",
  "log",
  "once_cell",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-native-certs",
  "rustls-platform-verifier-android",
  "rustls-webpki 0.103.16",
@@ -4604,7 +4604,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rust_decimal",
  "rust_decimal_macros",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-platform-verifier",
  "rustrade-instrument",
  "rustrade-integration",
@@ -5682,7 +5682,7 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "tokio",
 ]
 
@@ -5735,7 +5735,7 @@ dependencies = [
  "futures-util",
  "log",
  "native-tls",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "tokio",
  "tokio-native-tls",
@@ -5752,7 +5752,7 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls 0.26.4",
@@ -6020,7 +6020,7 @@ dependencies = [
  "log",
  "native-tls",
  "rand 0.9.3",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "sha1 0.10.6",
  "thiserror 2.0.21",
@@ -6039,7 +6039,7 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.4",
- "rustls 0.23.46",
+ "rustls 0.23.48",
  "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",

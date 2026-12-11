@@ -110,7 +110,7 @@ use crate::{
         UnindexedOrderKey,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
-        state::{Cancelled, Open, OrderState, UnindexedOrderState},
+        state::{Cancelled, EndReason, Open, OrderState, UnindexedOrderState},
     },
     position::PositionReport,
     shortability::Shortability,
@@ -1470,7 +1470,8 @@ impl ExecutionClient for BinanceMargin {
         self.known_live.lock().ended(&key.cid);
         UnindexedOrderResponseCancel {
             key,
-            state: Ok(Cancelled::new(exchange_order_id, time_exchange, filled_qty)),
+            state: Ok(Cancelled::new(exchange_order_id, time_exchange, filled_qty)
+                .with_reason(Some(EndReason::Requested))),
         }
     }
 
@@ -7739,6 +7740,8 @@ mod tests {
             panic!("expected Ok, got {cancelled:?}");
         };
         assert_eq!(cancelled.filled_quantity, None);
+        // The answer to this client's own cancel, whatever a margin `CANCELED` elsewhere means.
+        assert_eq!(cancelled.reason, Some(EndReason::Requested));
     }
 
     /// Binance's `FULL` answer to an order that borrowed, with the borrowed amount as the decimal

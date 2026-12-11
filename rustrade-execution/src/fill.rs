@@ -376,22 +376,23 @@ pub enum StaleMarketPolicy {
     /// filled nothing.
     ///
     /// # Resting orders
-    /// A limit order already resting is filled at its limit when a fresh observation crosses it,
-    /// as without this policy. An observation that is not fresh, such as a bar reported with zero
-    /// volume, still moves the price the venue holds but fills no resting order, however far it
-    /// moves: it is not evidence that anything traded there.
+    /// A limit order already resting is filled, as without this policy, when a fresh observation
+    /// reaches it under [`RestingFill`]. An observation that is not fresh, such as a bar reported
+    /// with zero volume, still moves the price the venue holds but fills no resting order, however
+    /// far it moves: it is not evidence that anything traded there.
     ///
     /// # With [`MarketOrderTiming::NextBar`]
     /// Every market order already waits for its instrument's next bar and fills at that bar's
     /// price, so a fresh market changes nothing for one. A limit order arriving on a stale market
     /// waits for the next bar too, and is decided against that bar's price as a market order is
-    /// priced from it. What it does not trade there rests at its limit, where the rest of that bar
-    /// can cross it as it crosses any resting order. On a fresh market a limit order is decided on
-    /// arrival, as without this policy. A bar reported with zero volume releases nothing: the
-    /// orders held for it wait for the next bar something traded in, except an immediate-or-cancel
-    /// or fill-or-kill order, which the bar ends as [`ImmediateRemainder`] says, since it had
-    /// nothing to trade. An
-    /// immediate-or-cancel or fill-or-kill order arriving on a stale market is rejected, as above.
+    /// priced from it. What it does not trade there rests at its limit, joining its queue at that
+    /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and its low and high
+    /// count for it from the next bar on, which began once it was queued. On a fresh market a
+    /// limit order is decided on arrival, as without this policy. A bar reported with zero volume
+    /// releases nothing: the orders held for it wait for the next bar something traded in, except
+    /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]
+    /// says, since it had nothing to trade. An immediate-or-cancel or fill-or-kill order arriving
+    /// on a stale market is rejected, as above.
     ///
     /// # Needs a market feed
     /// A [`RequestPriced`](crate::exchange::mock::venue::VenueRegime::RequestPriced) venue, the
@@ -524,7 +525,8 @@ pub enum BandPolicy {
 /// **No reopening auction is modelled.** A venue that reopens with a single-price cross fills
 /// every order that crosses at that one price. Here a held market order fills at the first trade
 /// or quote after the resume, which in US equity data is the reopening print, and a resting limit
-/// order fills at its own limit, as any resting order does here.
+/// order fills at its own limit, as a resting order inside a session does here (see
+/// [`RestingFill`]).
 ///
 /// # What it does not cover
 /// - **Trades the venue starts itself:** a
@@ -643,9 +645,83 @@ pub enum ImmediateRemainder {
     ///   covers a market order the venue's price band ([`BandPolicy`]) stops, and a held
     ///   immediate market order that a bar with nothing traded in it, or a halted bar, drops.
     ///
-    /// [`ImmediateUnfilled`]: crate::order::state::ExpiryReason::ImmediateUnfilled
-    /// [`InsufficientLiquidity`]: crate::order::state::ExpiryReason::InsufficientLiquidity
+    /// [`ImmediateUnfilled`]: crate::order::state::EndReason::ImmediateUnfilled
+    /// [`InsufficientLiquidity`]: crate::order::state::EndReason::InsufficientLiquidity
     Expired,
+}
+
+/// What trade price a simulated venue takes as having filled a resting limit order, as
+/// [`MockExecutionConfig::resting_fill`] selects. Defaults to [`TradeThrough`](Self::TradeThrough).
+///
+/// # What it covers
+/// The trade prices a venue sees, which say what traded but not whose order it was:
+/// - **a trade print**, on a feed with no book: the observation's
+///   [`last_price`](crate::market::MarketSnapshot::last_price);
+/// - **a bar's extreme**: its [`low`](crate::market::MarketBar::low) for a resting buy, its
+///   [`high`](crate::market::MarketBar::high) for a resting sell.
+///
+/// Orders at one price fill in the order they arrived. A trade **at** a resting order's limit shows
+/// that some of the queue at that price traded, not that this order did; a trade **through** it
+/// shows that the whole queue at that price was taken first.
+///
+/// # Which bars count for an order
+/// A bar counts for an order only if it began once the order had joined its queue at the venue:
+/// what traded before the order arrived could not have filled it, and a bar does not say when in
+/// it its low or high traded. An order the venue receives during a bar is tested against that
+/// bar's close, which traded after it arrived, and against the low and high of the bars after it.
+///
+/// With [`VenueLatency`](crate::client::mock::VenueLatency) above zero, that includes an order
+/// sent on a bar's close: it reaches the venue just after the next bar began, so the next bar
+/// tests it on its close alone, and its low and high count from the bar after that. A strategy
+/// that rests limit orders in reaction to bars sees that one-bar delay on a feed of bars. It
+/// errs towards fewer fills: live, such an order misses only what traded in the first moments of
+/// the next bar, before it arrived.
+///
+/// # What it does not cover
+/// A book is judged at the touch under both settings: an offer at or below a resting buy's limit
+/// fills it. A book cannot be locked, so an offer resting at the buy's own price means every bid
+/// at that price, this one included, was taken first.
+///
+/// Nor does it change an order that is marketable on arrival, which takes against the market it
+/// arrives to as before: on a feed with no book, an order arriving with the last trade at its limit
+/// still fills at once.
+///
+/// `#[non_exhaustive]`: other rules may be added.
+///
+/// Serialised as the variant's name (`"TradeThrough"`, `"Touch"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+///
+/// [`MockExecutionConfig::resting_fill`]: crate::client::mock::MockExecutionConfig::resting_fill
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum RestingFill {
+    /// Only a trade strictly through the limit fills it: below a buy's limit, above a sell's.
+    ///
+    /// The cautious reading: a trade at the limit may have been an order ahead of this one in the
+    /// queue at that price.
+    #[default]
+    TradeThrough,
+
+    /// A trade at the limit fills it too.
+    ///
+    /// The optimistic reading, as if this order were first in the queue at its price. Running a
+    /// backtest under both settings shows how much of a result depends on fills at the limit.
+    Touch,
+}
+
+impl RestingFill {
+    /// Whether a trade at `price` fills an order resting on `side` at `limit`, under this rule.
+    pub(crate) fn fills(self, side: Side, limit: Decimal, price: Decimal) -> bool {
+        match (self, side) {
+            (Self::TradeThrough, Side::Buy) => price < limit,
+            (Self::TradeThrough, Side::Sell) => price > limit,
+            (Self::Touch, Side::Buy) => price <= limit,
+            (Self::Touch, Side::Sell) => price >= limit,
+        }
+    }
 }
 
 impl NextBarPrice {

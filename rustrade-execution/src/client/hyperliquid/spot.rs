@@ -789,7 +789,10 @@ impl ExecutionClient for HyperliquidSpotClient {
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
     ) -> UnindexedOrderResponseCancel {
-        use crate::order::{request::OrderResponseCancel, state::Cancelled};
+        use crate::order::{
+            request::OrderResponseCancel,
+            state::{Cancelled, EndReason},
+        };
         use hyperliquid_rust_sdk::{ClientCancelRequest, ClientCancelRequestCloid};
         use uuid::Uuid;
 
@@ -918,7 +921,8 @@ impl ExecutionClient for HyperliquidSpotClient {
                         Timestamp::now(),
                         // Nor does it carry the filled quantity.
                         None,
-                    )),
+                    )
+                    .with_reason(Some(EndReason::Requested))),
                 }
             }
             // Not reported ended: if the order did end, the account stream or a lookup says how.
@@ -2783,7 +2787,14 @@ mod tests {
         async fn a_success_status_cancels_the_spot_order() {
             let (response, live) =
                 cancel_answered(cancel_answer(serde_json::json!(["success"]))).await;
-            assert!(response.state.is_ok(), "{:?}", response.state);
+            assert!(
+                matches!(
+                    &response.state,
+                    Ok(cancelled) if cancelled.reason == Some(crate::order::state::EndReason::Requested)
+                ),
+                "{:?}",
+                response.state
+            );
             assert!(!live, "a cancelled order is no longer held live");
         }
 
