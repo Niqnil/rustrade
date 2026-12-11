@@ -743,3 +743,63 @@ fn a_bar_holding_the_end_of_an_observed_session_does_not_open_the_next() {
         filled("buy", "95")
     );
 }
+
+#[test]
+fn an_order_sent_on_a_bar_s_close_with_latency_waits_a_bar_for_extremes() {
+    // Sent at 60, as the bar ending there closes, and reaching the venue 50ms later: after the
+    // next bar began.
+    let mut venue = venue_under(RestingFill::TradeThrough);
+    assert!(observe(&mut venue, minute_bar("100", "100", "100", "100"), time(60)).is_empty());
+    advance(
+        &mut venue,
+        time(60)
+            .checked_add(jiff::SignedDuration::from_millis(50))
+            .unwrap(),
+    );
+    order(&mut venue, "buy", Side::Buy, "95");
+
+    assert!(
+        observe(&mut venue, minute_bar("100", "101", "94", "100"), time(120)).is_empty(),
+        "the bar began before the order arrived: only its close tests it"
+    );
+    assert_eq!(
+        observe(&mut venue, minute_bar("100", "101", "94", "100"), time(180)),
+        filled("buy", "95")
+    );
+}
+
+#[test]
+fn a_bar_of_unknown_length_stamped_while_closed_does_not_open_a_session() {
+    let mut venue = session_venue_when_closed(
+        RestingFill::TradeThrough,
+        TUE_CLOSE,
+        ClosedSessionPolicy::Off,
+    );
+    order(&mut venue, "buy", Side::Buy, "95");
+    let overnight = MarketObservation::new(traded("91")).with_bar(Some(MarketBar::new(
+        d("90"),
+        d("92"),
+        d("89"),
+        d("91"),
+    )));
+
+    assert_eq!(
+        observe(&mut venue, overnight, at("2023-11-15T02:00:00Z")),
+        filled("buy", "95"),
+        "nothing says it holds a session, so its open is no session's first trade"
+    );
+}
+
+#[test]
+fn a_bar_of_no_length_at_the_open_opens_the_session() {
+    let mut venue = session_venue(RestingFill::TradeThrough, TUE_CLOSE);
+    order(&mut venue, "buy", Side::Buy, "95");
+    let opening = MarketObservation::new(traded("90")).with_bar(Some(
+        MarketBar::new(d("90"), d("90"), d("90"), d("90")).with_period(Duration::ZERO),
+    ));
+
+    assert_eq!(
+        observe(&mut venue, opening, at(WED_OPEN)),
+        filled("buy", "90")
+    );
+}

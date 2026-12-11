@@ -376,10 +376,10 @@ pub enum StaleMarketPolicy {
     /// filled nothing.
     ///
     /// # Resting orders
-    /// A limit order already resting is filled when a fresh observation reaches it, as
-    /// [`RestingFill`] says, as without this policy. An observation that is not fresh, such as a bar reported with zero
-    /// volume, still moves the price the venue holds but fills no resting order, however far it
-    /// moves: it is not evidence that anything traded there.
+    /// A limit order already resting is filled, as without this policy, when a fresh observation
+    /// reaches it under [`RestingFill`]. An observation that is not fresh, such as a bar reported
+    /// with zero volume, still moves the price the venue holds but fills no resting order, however
+    /// far it moves: it is not evidence that anything traded there.
     ///
     /// # With [`MarketOrderTiming::NextBar`]
     /// Every market order already waits for its instrument's next bar and fills at that bar's
@@ -387,12 +387,12 @@ pub enum StaleMarketPolicy {
     /// waits for the next bar too, and is decided against that bar's price as a market order is
     /// priced from it. What it does not trade there rests at its limit, joining its queue at that
     /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and its low and high
-    /// count for it from the next bar on, which began once it was queued. On a fresh market a limit order is decided on
-    /// arrival, as without this policy. A bar reported with zero volume releases nothing: the
-    /// orders held for it wait for the next bar something traded in, except an immediate-or-cancel
-    /// or fill-or-kill order, which the bar ends as [`ImmediateRemainder`] says, since it had
-    /// nothing to trade. An
-    /// immediate-or-cancel or fill-or-kill order arriving on a stale market is rejected, as above.
+    /// count for it from the next bar on, which began once it was queued. On a fresh market a
+    /// limit order is decided on arrival, as without this policy. A bar reported with zero volume
+    /// releases nothing: the orders held for it wait for the next bar something traded in, except
+    /// an immediate-or-cancel or fill-or-kill order, which the bar ends as [`ImmediateRemainder`]
+    /// says, since it had nothing to trade. An immediate-or-cancel or fill-or-kill order arriving
+    /// on a stale market is rejected, as above.
     ///
     /// # Needs a market feed
     /// A [`RequestPriced`](crate::exchange::mock::venue::VenueRegime::RequestPriced) venue, the
@@ -663,6 +663,19 @@ pub enum ImmediateRemainder {
 /// Orders at one price fill in the order they arrived. A trade **at** a resting order's limit shows
 /// that some of the queue at that price traded, not that this order did; a trade **through** it
 /// shows that the whole queue at that price was taken first.
+///
+/// # Which bars count for an order
+/// A bar counts for an order only if it began once the order had joined its queue at the venue:
+/// what traded before the order arrived could not have filled it, and a bar does not say when in
+/// it its low or high traded. An order the venue receives during a bar is tested against that
+/// bar's close, which traded after it arrived, and against the low and high of the bars after it.
+///
+/// With [`VenueLatency`](crate::client::mock::VenueLatency) above zero, that includes an order
+/// sent on a bar's close: it reaches the venue just after the next bar began, so the next bar
+/// tests it on its close alone, and its low and high count from the bar after that. A strategy
+/// that rests limit orders in reaction to bars sees that one-bar delay on a feed of bars. It
+/// errs towards fewer fills: live, such an order misses only what traded in the first moments of
+/// the next bar, before it arrived.
 ///
 /// # What it does not cover
 /// A book is judged at the touch under both settings: an offer at or below a resting buy's limit

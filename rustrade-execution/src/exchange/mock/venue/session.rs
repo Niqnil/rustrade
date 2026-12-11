@@ -238,22 +238,6 @@ pub(super) fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
     at.checked_sub(period).ok()
 }
 
-/// The open of the first of `calendar`'s sessions overlapping `[start, end)`, or `None` if none
-/// does.
-///
-/// # Errors
-/// The calendar's [`CalendarError`] if it cannot say.
-fn first_open(
-    calendar: &dyn SessionCalendar,
-    start: Timestamp,
-    end: Timestamp,
-) -> Result<Option<Timestamp>, CalendarError> {
-    Ok(calendar
-        .sessions_between(start, end)?
-        .first()
-        .map(|session| session.open()))
-}
-
 /// Whether the market a venue last observed, stamped `at` and carrying `bar` if any, holds
 /// anything from the session that opened at `open`: stamped after the open, or at it unless it is
 /// a bar of known length, which ends at the open and so holds only what came before it.
@@ -324,7 +308,10 @@ impl SimulatedVenue {
     /// A bar of known length holds the sessions its span `(at - period, at]` overlaps, as a daily
     /// bar stamped at midnight holds its day's, and one stamped mid-session the end of the day
     /// before's as well. A bar of unknown or zero length holds the session open at `at`, if any.
-    /// One stamped at the open holds nothing from it unless it is a bar of no known length.
+    /// So one stamped at the open holds nothing from it unless it is of unknown or zero length.
+    ///
+    /// A bar that began before the open and ends in the session holds it, and its open, which
+    /// traded before the session, is taken as the session's first trade.
     ///
     /// `false` for an instrument trading around the clock, which has no sessions to open, and,
     /// with a warning the first time for the instrument, when its calendar cannot place `at`.
@@ -358,6 +345,12 @@ impl SimulatedVenue {
             Some(SessionWindow::Open { open, .. }) if start.is_none_or(|start| open <= start) => {
                 open
             }
+            // Closed since the bar began, and until after it: it holds no session.
+            Some(SessionWindow::Closed { from, .. })
+                if start.is_some_and(|start| from <= start) =>
+            {
+                return false;
+            }
             // Begun before this session opened, or stamped after a close: the bar may hold more
             // than one session, and its open is from the first. One stamped at the open, which
             // ends there, holds none.
@@ -365,9 +358,11 @@ impl SimulatedVenue {
                 let Some(start) = start else {
                     return false;
                 };
-                match first_open(calendar.as_ref(), start, at) {
-                    Ok(Some(open)) => open,
-                    Ok(None) => return false,
+                match calendar.sessions_between(start, at) {
+                    Ok(sessions) => match sessions.first() {
+                        Some(session) => session.open(),
+                        None => return false,
+                    },
                     Err(error) => {
                         session_cache.warn_once(instrument, at, &error);
                         return false;

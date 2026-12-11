@@ -113,7 +113,9 @@ impl MarketSnapshot {
 /// could not have filled it. A bar with no period is taken to have begun at the venue's previous
 /// observation of the instrument, which is exact for a feed of contiguous bars and nothing else.
 /// If the instrument's first observation is a bar with no period, its low and high count for no
-/// resting order.
+/// resting order. An order that reaches the venue after a bar began, latency included, is tested
+/// against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which bars
+/// count for an order".
 ///
 /// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
 /// so build one with [`new`](Self::new).

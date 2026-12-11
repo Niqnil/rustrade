@@ -298,7 +298,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `MockExecutionConfig::sessions`) that opens through the limit, an order that rested over the
     gap fills at the open. A bar counts only for orders that joined their queue by the time it
     began, from its `period`, else the venue's previous observation. An order placed during a
-    bar is tested against that bar's close, which traded after it arrived.
+    bar is tested against that bar's close, which traded after it arrived. With a
+    `VenueLatency` above zero, that includes an order sent on a bar's close, which arrives after
+    the next bar began: its low and high count for the order from the bar after.
   - **Unchanged:** a book still fills a resting order at the touch (an offer at a buy's limit),
     under either setting; an order marketable on arrival takes as before; market orders.
 
