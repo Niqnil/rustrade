@@ -82,8 +82,8 @@ use crate::{
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::{OrderRequestCancel, OrderRequestOpen, ReduceOnly, UnindexedOrderResponseCancel},
         state::{
-            ActiveOrderState, Cancelled, Expired, Filled, InactiveOrderState, Open, OrderState,
-            UnindexedOrderState,
+            ActiveOrderState, Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open,
+            OrderState, UnindexedOrderState,
         },
     },
     parse_env_bool,
@@ -2374,7 +2374,8 @@ impl ExecutionClient for AlpacaClient {
                 // here; the account stream's `canceled` update reports it.
                 crate::order::request::OrderResponseCancel {
                     key,
-                    state: Ok(Cancelled::new(exchange_order_id, Timestamp::now(), None)),
+                    state: Ok(Cancelled::new(exchange_order_id, Timestamp::now(), None)
+                        .with_reason(Some(EndReason::Requested))),
                 }
             }
             Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
@@ -5461,6 +5462,9 @@ fn ended_order_state<AssetKey, InstrumentKey>(
             filled_qty.unwrap_or(quantity),
             alpaca_avg_price(filled_avg_price),
         )),
+        // Alpaca names no cause for either: it reports `canceled` both for a cancel the account
+        // asked for and for one it or an exchange made itself, and `replaced` both for the
+        // account's own replace and for an update it made itself on a market event.
         "canceled" | "replaced" => {
             InactiveOrderState::Cancelled(Cancelled::new(order_id, time_exchange, filled_qty))
         }
@@ -16607,6 +16611,7 @@ mod tests {
                 cancelled.filled_quantity, None,
                 "the DELETE response has no body, so what filled is unknown"
             );
+            assert_eq!(cancelled.reason, Some(EndReason::Requested));
             assert!(
                 client
                     .known_live

@@ -9,7 +9,7 @@ use rustrade_execution::{
             CancelThenOpen, OrderRequestAmend, OrderRequestCancel, OrderRequestOpen,
             OrderResponseCancel,
         },
-        state::{Cancelled, OrderState},
+        state::{Cancelled, EndReason, OrderState},
     },
 };
 use rustrade_instrument::{exchange::ExchangeIndex, instrument::InstrumentIndex};
@@ -96,7 +96,8 @@ pub(crate) fn dropped_open<ExchangeKey, AssetKey, InstrumentKey>(
 /// The answer to a cancel of an open that was never sent, a held open of a [`CancelThenOpen`]
 /// group, under `key` at `time`: cancelled, with nothing filled. The venue never assigned the
 /// order an identifier, so the answer carries its client order id in that place, as a client does
-/// for an order a venue knows only by that id.
+/// for an order a venue knows only by that id. The cancel was asked for, so its reason is
+/// [`EndReason::Requested`].
 pub(crate) fn cancelled_unsent<ExchangeKey, AssetKey, InstrumentKey>(
     key: OrderKey<ExchangeKey, InstrumentKey>,
     time: jiff::Timestamp,
@@ -104,7 +105,9 @@ pub(crate) fn cancelled_unsent<ExchangeKey, AssetKey, InstrumentKey>(
     let id = OrderId(key.cid.0.clone());
     OrderEvent {
         key,
-        state: Ok(Cancelled::new(id, time, Some(Decimal::ZERO))),
+        state: Ok(
+            Cancelled::new(id, time, Some(Decimal::ZERO)).with_reason(Some(EndReason::Requested))
+        ),
     }
 }
 
@@ -175,11 +178,10 @@ mod tests {
         assert_eq!(answer.key, key);
         assert_eq!(
             answer.state,
-            Ok(Cancelled::new(
-                OrderId::new("s2"),
-                time,
-                Some(Decimal::ZERO)
-            ))
+            Ok(
+                Cancelled::new(OrderId::new("s2"), time, Some(Decimal::ZERO))
+                    .with_reason(Some(EndReason::Requested))
+            )
         );
     }
 }

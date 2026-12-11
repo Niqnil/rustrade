@@ -17,7 +17,7 @@ use crate::{
     order::{
         Order, OrderKind,
         id::ClientOrderId,
-        state::{Open, OrderState},
+        state::{EndReason, Open, OrderState},
     },
 };
 use fnv::FnvHashSet;
@@ -623,7 +623,7 @@ impl SimulatedVenue {
             put_collateral,
         } = plan;
 
-        self.cancel_each(cancel, time_exchange, events);
+        self.cancel_each(cancel, time_exchange, &EndReason::CorporateAction, events);
 
         if let Some(SplitHolding {
             after_cancels,
@@ -808,7 +808,8 @@ impl SimulatedVenue {
                         );
                         // The refusal left the order holding what it held, so it is cancelled as
                         // the plan's cancels were.
-                        self.cancel_each(vec![cid], time_exchange, events);
+                        let reason = EndReason::CorporateAction;
+                        self.cancel_each(vec![cid], time_exchange, &reason, events);
                         return;
                     }
                 }

@@ -155,7 +155,7 @@ pub struct MockExecutionConfig {
     ///
     /// Defaults to [`ImmediateRemainder::Cancelled`]: it ends them as cancelled, as Alpaca and IBKR
     /// do. [`ImmediateRemainder::Expired`] ends them as expired instead, as Binance spot does, with
-    /// an [`ExpiryReason`](crate::order::state::ExpiryReason) that names which. Its fills, the
+    /// an [`EndReason`](crate::order::state::EndReason) that names which. Its fills, the
     /// balances it holds and releases, and the events and their order are the same; the order's
     /// last state differs, which a later lookup reports, and a later cancel or amend of it is
     /// answered with

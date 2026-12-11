@@ -5,17 +5,18 @@
 //! are compared.
 
 use super::*;
-use crate::{fill::ImmediateRemainder, order::state::ExpiryReason};
+use crate::{fill::ImmediateRemainder, order::state::EndReason};
 
 /// How an order ended, with what it carried.
 #[derive(Debug, PartialEq)]
 enum Ending {
     Cancelled {
         filled: Option<Decimal>,
+        reason: Option<EndReason>,
     },
     Expired {
         filled: Option<Decimal>,
-        reason: Option<ExpiryReason>,
+        reason: Option<EndReason>,
     },
     Other(String),
 }
@@ -24,6 +25,7 @@ fn ending_of(state: &InactiveOrderState<AssetNameExchange, InstrumentNameExchang
     match state {
         InactiveOrderState::Cancelled(cancelled) => Ending::Cancelled {
             filled: cancelled.filled_quantity,
+            reason: cancelled.reason.clone(),
         },
         InactiveOrderState::Expired(expired) => Ending::Expired {
             filled: expired.filled_quantity,
@@ -115,7 +117,7 @@ impl Run {
 fn assert_only_the_ending_differs(
     scenario: impl Fn(ImmediateRemainder) -> Run,
     filled: &str,
-    reason: ExpiryReason,
+    reason: EndReason,
 ) {
     let cancelled = scenario(ImmediateRemainder::Cancelled);
     let expired = scenario(ImmediateRemainder::Expired);
@@ -123,7 +125,9 @@ fn assert_only_the_ending_differs(
     assert_eq!(
         cancelled.ended,
         Ending::Cancelled {
-            filled: Some(d(filled))
+            filled: Some(d(filled)),
+            // Alpaca and IBKR, whose ending this is, name no reason for it.
+            reason: None
         }
     );
     assert_eq!(
@@ -219,7 +223,7 @@ fn a_non_marketable_immediate_order_expires_as_unfilled_and_a_fill_or_kill_the_s
                 run
             },
             "0",
-            ExpiryReason::ImmediateUnfilled,
+            EndReason::ImmediateUnfilled,
         );
     }
 }
@@ -249,7 +253,7 @@ fn an_immediate_or_cancel_order_the_book_fills_in_part_expires_carrying_the_part
             run
         },
         "0.4",
-        ExpiryReason::ImmediateUnfilled,
+        EndReason::ImmediateUnfilled,
     );
 }
 
@@ -267,7 +271,7 @@ fn a_fill_or_kill_order_the_book_is_too_thin_for_expires_having_traded_nothing()
             run
         },
         "0",
-        ExpiryReason::ImmediateUnfilled,
+        EndReason::ImmediateUnfilled,
     );
 }
 
@@ -289,7 +293,7 @@ fn a_sell_ends_as_a_buy_does() {
             )
         },
         "0.4",
-        ExpiryReason::ImmediateUnfilled,
+        EndReason::ImmediateUnfilled,
     );
     assert_only_the_ending_differs(
         |policy| {
@@ -306,7 +310,7 @@ fn a_sell_ends_as_a_buy_does() {
             )
         },
         "0",
-        ExpiryReason::ImmediateUnfilled,
+        EndReason::ImmediateUnfilled,
     );
 }
 
@@ -331,7 +335,7 @@ fn a_market_order_the_book_fills_in_part_expires_for_want_of_liquidity() {
                 arrival(policy, sized("0.4"), request)
             },
             filled,
-            ExpiryReason::InsufficientLiquidity,
+            EndReason::InsufficientLiquidity,
         );
     }
 }
@@ -345,7 +349,7 @@ fn a_market_order_the_book_has_no_size_for_expires_having_traded_nothing() {
             run
         },
         "0",
-        ExpiryReason::InsufficientLiquidity,
+        EndReason::InsufficientLiquidity,
     );
 }
 
@@ -384,7 +388,8 @@ fn a_post_only_order_that_would_take_liquidity_is_cancelled_under_either_setting
         assert_eq!(
             run.ended,
             Ending::Cancelled {
-                filled: Some(Decimal::ZERO)
+                filled: Some(Decimal::ZERO),
+                reason: Some(EndReason::PostOnlyWouldTake)
             },
             "{policy:?}"
         );
@@ -411,7 +416,8 @@ fn a_cancel_the_sender_asked_for_is_cancelled_under_either_setting() {
         assert_eq!(
             ending_of(&ended.state),
             Ending::Cancelled {
-                filled: Some(Decimal::ZERO)
+                filled: Some(Decimal::ZERO),
+                reason: Some(EndReason::Requested)
             },
             "{policy:?}"
         );
@@ -481,7 +487,7 @@ fn an_order_the_execution_range_stops_keeps_its_own_reason_under_either_setting(
             run.ended,
             Ending::Expired {
                 filled: Some(Decimal::ZERO),
-                reason: Some(ExpiryReason::OutsideExecutionRange)
+                reason: Some(EndReason::OutsideExecutionRange)
             },
             "{policy:?}"
         );
@@ -519,7 +525,7 @@ fn the_default_ends_every_immediate_remainder_as_cancelled() {
     assert!(
         matches!(
             ending(&partial.response.state),
-            Ending::Cancelled { filled: Some(filled) } if filled == d("0.4")
+            Ending::Cancelled { filled: Some(filled), reason: None } if filled == d("0.4")
         ),
         "{:?}",
         partial.response.state
@@ -577,7 +583,7 @@ fn a_held_market_order_a_thin_bar_fills_in_part_expires_for_want_of_liquidity() 
                 run
             },
             "0.4",
-            ExpiryReason::InsufficientLiquidity,
+            EndReason::InsufficientLiquidity,
         );
     }
 }
@@ -597,7 +603,7 @@ fn a_held_fill_or_kill_order_a_thin_bar_cannot_fill_whole_expires_having_traded_
             run
         },
         "0",
-        ExpiryReason::InsufficientLiquidity,
+        EndReason::InsufficientLiquidity,
     );
 }
 
@@ -606,7 +612,7 @@ fn a_held_market_order_a_bar_with_no_size_cannot_fill_expires_having_traded_noth
     assert_only_the_ending_differs(
         |policy| released_by_a_bar(policy, TimeInForce::ImmediateOrCancel, sized("0")),
         "0",
-        ExpiryReason::InsufficientLiquidity,
+        EndReason::InsufficientLiquidity,
     );
 }
 
@@ -653,7 +659,7 @@ fn a_held_immediate_order_an_idle_bar_drops_expires_having_traded_nothing() {
                 run
             },
             "0",
-            ExpiryReason::InsufficientLiquidity,
+            EndReason::InsufficientLiquidity,
         );
     }
 }
@@ -687,7 +693,8 @@ fn a_held_order_the_account_can_no_longer_afford_is_cancelled_under_either_setti
         assert_eq!(
             run.ended,
             Ending::Cancelled {
-                filled: Some(Decimal::ZERO)
+                filled: Some(Decimal::ZERO),
+                reason: Some(EndReason::InsufficientFunds)
             },
             "{policy:?}"
         );
@@ -738,7 +745,8 @@ fn a_held_market_order_the_release_cannot_price_is_cancelled_under_either_settin
         assert_eq!(
             run.ended,
             Ending::Cancelled {
-                filled: Some(Decimal::ZERO)
+                filled: Some(Decimal::ZERO),
+                reason: Some(EndReason::Unpriceable)
             },
             "{policy:?}"
         );
@@ -796,7 +804,8 @@ fn an_order_a_liquidation_cancels_is_cancelled_under_either_setting() {
         assert_eq!(
             cancelled,
             [Ending::Cancelled {
-                filled: Some(Decimal::ZERO)
+                filled: Some(Decimal::ZERO),
+                reason: Some(EndReason::Liquidation)
             }],
             "{policy:?}"
         );
@@ -838,6 +847,6 @@ fn a_market_order_the_price_band_stops_expires_for_want_of_liquidity() {
             Run::arrived(venue, outcome)
         },
         "0",
-        ExpiryReason::InsufficientLiquidity,
+        EndReason::InsufficientLiquidity,
     );
 }

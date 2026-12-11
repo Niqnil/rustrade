@@ -645,8 +645,8 @@ pub enum ImmediateRemainder {
     ///   covers a market order the venue's price band ([`BandPolicy`]) stops, and a held
     ///   immediate market order that a bar with nothing traded in it, or a halted bar, drops.
     ///
-    /// [`ImmediateUnfilled`]: crate::order::state::ExpiryReason::ImmediateUnfilled
-    /// [`InsufficientLiquidity`]: crate::order::state::ExpiryReason::InsufficientLiquidity
+    /// [`ImmediateUnfilled`]: crate::order::state::EndReason::ImmediateUnfilled
+    /// [`InsufficientLiquidity`]: crate::order::state::EndReason::InsufficientLiquidity
     Expired,
 }
 

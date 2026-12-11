@@ -154,7 +154,7 @@ fn a_day_limit_rests_through_the_close_and_expires_the_instant_after_it() {
         OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
             assert_eq!(expired.time_exchange, just_after(tuesday_close()));
             assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
-            assert_eq!(expired.reason, Some(ExpiryReason::TimeInForceElapsed));
+            assert_eq!(expired.reason, Some(EndReason::TimeInForceElapsed));
         }
         other => panic!("the order must be reported expired, got: {other:?}"),
     }
@@ -261,7 +261,7 @@ fn a_partly_filled_day_order_rests_its_remainder_then_expires_keeping_its_fills(
     match &expired[0].state {
         OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
             assert_eq!(expired.filled_quantity, Some(d("0.4")));
-            assert_eq!(expired.reason, Some(ExpiryReason::TimeInForceElapsed));
+            assert_eq!(expired.reason, Some(EndReason::TimeInForceElapsed));
         }
         other => panic!("expected expired, got: {other:?}"),
     }

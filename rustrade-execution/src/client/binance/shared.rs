@@ -36,7 +36,7 @@ use crate::{
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::UnindexedOrderResponseCancel,
         state::{
-            Cancelled, Expired, ExpiryReason, Filled, InactiveOrderState, Open, OrderState,
+            Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open, OrderState,
             UnindexedOrderState,
         },
     },
@@ -2102,6 +2102,7 @@ pub(crate) fn convert_ended_order<T: BinanceOrderFields>(
     let Some(state) = ended_order_state(
         status,
         || expiry_reason(exchange, Some(status), o.expiry_reason()),
+        canceled_reason(exchange),
         row.state.order_id.clone(),
         row.state.time_exchange,
         row.quantity,
@@ -2123,6 +2124,19 @@ pub(crate) fn convert_ended_order<T: BinanceOrderFields>(
     Some(order)
 }
 
+/// The reason a `CANCELED` order of `exchange` carries, read from a lookup or the account stream.
+///
+/// [`EndReason::Requested`] on spot, where Binance documents `CANCELED` as a cancel the user asked
+/// for and ends every order it cancels itself as `EXPIRED` or `EXPIRED_IN_MATCH`. None on margin,
+/// whose documentation does not say how a forced liquidation ends the account's open orders, so a
+/// `CANCELED` there may not be the account's own.
+fn canceled_reason(exchange: ExchangeId) -> Option<EndReason> {
+    match exchange {
+        ExchangeId::BinanceSpot => Some(EndReason::Requested),
+        _ => None,
+    }
+}
+
 /// How an order ended, from its Binance `status`, or `None` for a status that does not end it.
 ///
 /// `FILLED` becomes [`InactiveOrderState::FullyFilled`] with the reported fill, or the whole
@@ -2134,10 +2148,11 @@ pub(crate) fn convert_ended_order<T: BinanceOrderFields>(
 /// ([`convert_ended_order`]) and the response to placing one ([`placed_order_state`]).
 ///
 /// An expiry carries the reason `expiry_reason` works out, asked only then: see
-/// [`expiry_reason`].
+/// [`expiry_reason`]. A cancel carries `cancel_reason`.
 pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
     status: &str,
-    expiry_reason: impl FnOnce() -> Option<ExpiryReason>,
+    expiry_reason: impl FnOnce() -> Option<EndReason>,
+    cancel_reason: Option<EndReason>,
     order_id: OrderId,
     time_exchange: Timestamp,
     quantity: Decimal,
@@ -2155,9 +2170,9 @@ pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
                 avg_price(filled_qty),
             ))
         }
-        "CANCELED" => {
-            InactiveOrderState::Cancelled(Cancelled::new(order_id, time_exchange, filled_qty))
-        }
+        "CANCELED" => InactiveOrderState::Cancelled(
+            Cancelled::new(order_id, time_exchange, filled_qty).with_reason(cancel_reason),
+        ),
         "EXPIRED" | "EXPIRED_IN_MATCH" => InactiveOrderState::Expired(
             Expired::new(order_id, time_exchange, filled_qty).with_reason(expiry_reason()),
         ),
@@ -2174,10 +2189,10 @@ pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
 /// The status `EXPIRED_IN_MATCH` is self-trade prevention, and names no reason of its own (Binance
 /// sends no code with it), so it is read from the status alone. Otherwise the code decides: absent,
 /// empty and `NONE` are no reason, a code this version does not know is
-/// [`ExpiryReason::Other`] with the code as sent, warned about on its first occurrence and every
+/// [`EndReason::Other`] with the code as sent, warned about on its first occurrence and every
 /// 1000th after (see [`sampled`]), and the rest map as follows.
 ///
-/// | Binance | [`ExpiryReason`] |
+/// | Binance | [`EndReason`] |
 /// |---|---|
 /// | `REJECTED` | `RejectedOnRelease` |
 /// | `EXCHANGE_CANCELED` | `ExchangeCancelled` |
@@ -2192,32 +2207,32 @@ pub(crate) fn expiry_reason(
     exchange: ExchangeId,
     status: Option<&str>,
     code: Option<&str>,
-) -> Option<ExpiryReason> {
+) -> Option<EndReason> {
     if status == Some("EXPIRED_IN_MATCH") {
-        return Some(ExpiryReason::SelfTradePrevention);
+        return Some(EndReason::SelfTradePrevention);
     }
     Some(match code? {
         "" | "NONE" => return None,
-        "REJECTED" => ExpiryReason::RejectedOnRelease,
-        "EXCHANGE_CANCELED" => ExpiryReason::ExchangeCancelled,
-        "OCO_TRIGGER" => ExpiryReason::LinkedOrderTriggered,
-        "OTO_PHASE_ONE_EXPIRED" => ExpiryReason::LinkedOrderExpired,
+        "REJECTED" => EndReason::RejectedOnRelease,
+        "EXCHANGE_CANCELED" => EndReason::ExchangeCancelled,
+        "OCO_TRIGGER" => EndReason::LinkedOrderTriggered,
+        "OTO_PHASE_ONE_EXPIRED" => EndReason::LinkedOrderExpired,
         "UNFILLED_IOC_QUANTITY_EXPIRED" | "UNFILLED_FOK_ORDER_EXPIRED" => {
-            ExpiryReason::ImmediateUnfilled
+            EndReason::ImmediateUnfilled
         }
-        "INSUFFICIENT_LIQUIDITY" => ExpiryReason::InsufficientLiquidity,
-        "EXECUTION_RULE_PRICE_RANGE_EXCEEDED" => ExpiryReason::OutsideExecutionRange,
-        "INSUFFICIENT_QUOTE_NOTIONAL_LIMIT" => ExpiryReason::QuoteNotionalLimit,
-        "EXHAUSTED" => ExpiryReason::AmendedToFilled,
+        "INSUFFICIENT_LIQUIDITY" => EndReason::InsufficientLiquidity,
+        "EXECUTION_RULE_PRICE_RANGE_EXCEEDED" => EndReason::OutsideExecutionRange,
+        "INSUFFICIENT_QUOTE_NOTIONAL_LIMIT" => EndReason::QuoteNotionalLimit,
+        "EXHAUSTED" => EndReason::AmendedToFilled,
         other => {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let (count, warns) = sampled(&SEEN);
             if warns {
-                warn!(%exchange, code = other, count, "Binance gave an expiry reason this version does not know, reporting it as `ExpiryReason::Other`; further ones are logged at debug, with a warning every 1000th");
+                warn!(%exchange, code = other, count, "Binance gave an expiry reason this version does not know, reporting it as `EndReason::Other`; further ones are logged at debug, with a warning every 1000th");
             } else {
                 debug!(%exchange, code = other, count, "Binance gave an expiry reason this version does not know");
             }
-            ExpiryReason::Other(other.to_owned())
+            EndReason::Other(other.to_owned())
         }
     })
 }
@@ -2333,6 +2348,9 @@ pub(crate) fn placed_order_state(
         if let Some(ended) = ended_order_state(
             status,
             || expiry_reason(exchange, Some(status), expiry_reason_code),
+            // An order cancelled in the answer to placing it cannot be one the account asked to
+            // cancel, and Binance documents no other cause for `CANCELED`, so it names none.
+            None,
             order_id.clone(),
             time_exchange,
             quantity,
@@ -3314,6 +3332,7 @@ pub(crate) fn convert_execution_report(
                 cid,
                 order_id,
                 time_exchange,
+                canceled_reason(exchange),
             ));
         }
         "EXPIRED" => {
@@ -3344,7 +3363,7 @@ pub(crate) fn convert_execution_report(
                     // The execution type says self-trade prevention whatever the status adds.
                     let reason =
                         expiry_reason(exchange, Some(status), report.expiry_reason.as_deref())
-                            .or(Some(ExpiryReason::SelfTradePrevention));
+                            .or(Some(EndReason::SelfTradePrevention));
                     buf.push(expired_event(
                         report,
                         exchange,
@@ -3465,7 +3484,8 @@ pub(crate) fn convert_execution_report(
 }
 
 /// Build the `OrderCancelled` event for a `CANCELED` report, which is an order leaving the book
-/// with whatever it had filled (`z`) at that point. Also the fallback of [`expired_event`].
+/// with whatever it had filled (`z`) at that point, for `reason`. Also the fallback of
+/// [`expired_event`], with no reason.
 fn cancelled_event(
     report: &ExecutionReport,
     exchange: ExchangeId,
@@ -3473,6 +3493,7 @@ fn cancelled_event(
     cid: ClientOrderId,
     order_id: OrderId,
     time_exchange: Timestamp,
+    reason: Option<EndReason>,
 ) -> UnindexedAccountEvent {
     let filled_qty = binance_filled_qty(
         exchange,
@@ -3481,7 +3502,7 @@ fn cancelled_event(
     );
     let response = UnindexedOrderResponseCancel {
         key: OrderKey::new(exchange, symbol, StrategyId::unknown(), cid),
-        state: Ok(Cancelled::new(order_id, time_exchange, filled_qty)),
+        state: Ok(Cancelled::new(order_id, time_exchange, filled_qty).with_reason(reason)),
     };
     UnindexedAccountEvent::new(exchange, AccountEventKind::OrderCancelled(response))
 }
@@ -3499,7 +3520,7 @@ fn expired_event(
     cid: ClientOrderId,
     order_id: OrderId,
     times: (Timestamp, TimeSource),
-    reason: Option<ExpiryReason>,
+    reason: Option<EndReason>,
 ) -> UnindexedAccountEvent {
     let ended = ReportedState::Expired(reason);
     match build_order_report(
@@ -3523,7 +3544,7 @@ fn expired_event(
                 "Binance expired-order report cannot describe the order whole, reporting it as \
                  cancelled instead - the expiry and its reason are lost"
             );
-            cancelled_event(report, exchange, symbol, cid, order_id, times.0)
+            cancelled_event(report, exchange, symbol, cid, order_id, times.0, None)
         }
     }
 }
@@ -3566,7 +3587,7 @@ enum ReportedState {
     /// The order is working at the exchange.
     Working,
     /// The order ended as expired, for the reason given, `None` when the report names none.
-    Expired(Option<ExpiryReason>),
+    Expired(Option<EndReason>),
 }
 
 /// The order a report describes, stating the terms it carries: live, or, as `state` says, ended
@@ -6256,7 +6277,12 @@ mod tests {
                     trigger_price
                 }
             );
-            assert!(matches!(order.state, InactiveOrderState::Cancelled(_)));
+            // Not `Requested`: a margin `CANCELED` may be a forced liquidation's.
+            assert!(
+                matches!(&order.state, InactiveOrderState::Cancelled(cancelled) if cancelled.reason.is_none()),
+                "{:?}",
+                order.state
+            );
         }
 
         // With the kind the client holds the order with, that kind is reported, trigger or not.
@@ -8331,7 +8357,7 @@ mod tests {
         );
         assert_eq!(
             placed(Some("EXPIRED_IN_MATCH"), Some("0"), None),
-            expired(Some(Decimal::ZERO), Some(ExpiryReason::SelfTradePrevention)),
+            expired(Some(Decimal::ZERO), Some(EndReason::SelfTradePrevention)),
             "expired by self-trade prevention"
         );
         assert_eq!(
@@ -8385,31 +8411,25 @@ mod tests {
     fn every_documented_expiry_code_maps_to_its_reason() {
         let exchange = ExchangeId::BinanceSpot;
         let expected = [
-            ("REJECTED", ExpiryReason::RejectedOnRelease),
-            ("EXCHANGE_CANCELED", ExpiryReason::ExchangeCancelled),
-            ("OCO_TRIGGER", ExpiryReason::LinkedOrderTriggered),
-            ("OTO_PHASE_ONE_EXPIRED", ExpiryReason::LinkedOrderExpired),
+            ("REJECTED", EndReason::RejectedOnRelease),
+            ("EXCHANGE_CANCELED", EndReason::ExchangeCancelled),
+            ("OCO_TRIGGER", EndReason::LinkedOrderTriggered),
+            ("OTO_PHASE_ONE_EXPIRED", EndReason::LinkedOrderExpired),
             (
                 "UNFILLED_IOC_QUANTITY_EXPIRED",
-                ExpiryReason::ImmediateUnfilled,
+                EndReason::ImmediateUnfilled,
             ),
-            (
-                "UNFILLED_FOK_ORDER_EXPIRED",
-                ExpiryReason::ImmediateUnfilled,
-            ),
-            (
-                "INSUFFICIENT_LIQUIDITY",
-                ExpiryReason::InsufficientLiquidity,
-            ),
+            ("UNFILLED_FOK_ORDER_EXPIRED", EndReason::ImmediateUnfilled),
+            ("INSUFFICIENT_LIQUIDITY", EndReason::InsufficientLiquidity),
             (
                 "EXECUTION_RULE_PRICE_RANGE_EXCEEDED",
-                ExpiryReason::OutsideExecutionRange,
+                EndReason::OutsideExecutionRange,
             ),
             (
                 "INSUFFICIENT_QUOTE_NOTIONAL_LIMIT",
-                ExpiryReason::QuoteNotionalLimit,
+                EndReason::QuoteNotionalLimit,
             ),
-            ("EXHAUSTED", ExpiryReason::AmendedToFilled),
+            ("EXHAUSTED", EndReason::AmendedToFilled),
         ];
         for (code, reason) in expected {
             for status in [Some("EXPIRED"), Some("REJECTED"), None] {
@@ -8433,7 +8453,7 @@ mod tests {
         for code in [None, Some("NONE"), Some("INSUFFICIENT_LIQUIDITY")] {
             assert_eq!(
                 expiry_reason(exchange, Some("EXPIRED_IN_MATCH"), code),
-                Some(ExpiryReason::SelfTradePrevention),
+                Some(EndReason::SelfTradePrevention),
                 "{code:?}"
             );
         }
@@ -8442,7 +8462,7 @@ mod tests {
         for code in ["SOMETHING_NEW", "exhausted", " NONE"] {
             assert_eq!(
                 expiry_reason(exchange, Some("EXPIRED"), Some(code)),
-                Some(ExpiryReason::Other(code.to_string())),
+                Some(EndReason::Other(code.to_string())),
                 "{code}"
             );
         }
@@ -8459,11 +8479,11 @@ mod tests {
         for (code, reason) in [
             (
                 Some("UNFILLED_IOC_QUANTITY_EXPIRED"),
-                Some(ExpiryReason::ImmediateUnfilled),
+                Some(EndReason::ImmediateUnfilled),
             ),
             (
                 Some("UNFILLED_FOK_ORDER_EXPIRED"),
-                Some(ExpiryReason::ImmediateUnfilled),
+                Some(EndReason::ImmediateUnfilled),
             ),
             (Some("NONE"), None),
             (None, None),
