@@ -352,6 +352,8 @@ fn a_better_order_passed_over_by_a_bar_does_not_stop_a_worse_earlier_one_filling
 const TUE_LAST_MINUTE: &str = "2023-11-14T20:59:00Z";
 /// Tuesday's close.
 const TUE_CLOSE: &str = "2023-11-14T21:00:00Z";
+/// Wednesday, at the open: the end of the minute bar before the session.
+const WED_OPEN: &str = "2023-11-15T14:30:00Z";
 /// Wednesday, a minute after the open: the end of the session's first minute bar.
 const WED_FIRST_MINUTE: &str = "2023-11-15T14:31:00Z";
 /// Wednesday, two minutes after the open.
@@ -364,6 +366,15 @@ fn at(text: &str) -> Timestamp {
 /// A venue under `rule` in New York's hours, with orders kept resting while closed, whose BTCUSDT
 /// last traded at 100 with a minute bar ending at `now`.
 fn session_venue(rule: RestingFill, now: &str) -> SimulatedVenue {
+    session_venue_when_closed(rule, now, ClosedSessionPolicy::Hold)
+}
+
+/// [`session_venue`] with `when_closed` as its policy outside the session.
+fn session_venue_when_closed(
+    rule: RestingFill,
+    now: &str,
+    when_closed: ClosedSessionPolicy,
+) -> SimulatedVenue {
     let calendar = SessionCalendarConfig::Daily(
         DailySession::new(
             Time::new(9, 30, 0, 0).unwrap(),
@@ -373,7 +384,7 @@ fn session_venue(rule: RestingFill, now: &str) -> SimulatedVenue {
         .unwrap(),
     );
     let config = spot_config("10", "10000", FeeModelConfig::default())
-        .with_sessions(SessionConfig::new(calendar).with_when_closed(ClosedSessionPolicy::Hold))
+        .with_sessions(SessionConfig::new(calendar).with_when_closed(when_closed))
         .with_resting_fill(rule);
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
     advance(&mut venue, at(now));
@@ -499,5 +510,76 @@ fn an_order_placed_during_the_session_first_bar_is_not_filled_at_its_open() {
         ),
         filled("during", "95"),
         "the open traded before it arrived; the close, after, fills it at its limit"
+    );
+}
+
+#[test]
+fn a_bar_ending_at_the_open_does_not_open_the_session() {
+    // Off trades at every hour, so the bar before the session matches; it holds nothing from the
+    // session, so it fills the order as the maker, at its limit.
+    let mut venue = session_venue_when_closed(
+        RestingFill::TradeThrough,
+        TUE_CLOSE,
+        ClosedSessionPolicy::Off,
+    );
+    order(&mut venue, "buy", Side::Buy, "95");
+
+    assert_eq!(
+        observe(&mut venue, minute_bar("90", "92", "89", "91"), at(WED_OPEN)),
+        filled("buy", "95")
+    );
+}
+
+#[test]
+fn the_bar_after_one_ending_at_the_open_opens_the_session() {
+    let mut venue = session_venue_when_closed(
+        RestingFill::TradeThrough,
+        TUE_CLOSE,
+        ClosedSessionPolicy::Off,
+    );
+    order(&mut venue, "buy", Side::Buy, "95");
+    assert!(
+        observe(
+            &mut venue,
+            minute_bar("100", "100", "100", "100"),
+            at(WED_OPEN)
+        )
+        .is_empty()
+    );
+
+    assert_eq!(
+        observe(
+            &mut venue,
+            minute_bar("90", "92", "89", "91"),
+            at(WED_FIRST_MINUTE)
+        ),
+        filled("buy", "90"),
+        "the bar before held nothing from the session, so this one is its first"
+    );
+}
+
+#[test]
+fn a_first_observation_of_unknown_length_counts_only_its_close() {
+    let config = spot_config("10", "10000", FeeModelConfig::default());
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(0));
+    order(&mut venue, "buy", Side::Buy, "95");
+    let bar = |close: &str| {
+        MarketObservation::new(traded(close)).with_bar(Some(MarketBar::new(
+            d("100"),
+            d("101"),
+            d("90"),
+            d(close),
+        )))
+    };
+
+    assert!(
+        observe(&mut venue, bar("100"), time(60)).is_empty(),
+        "nothing says when the bar began, so its low may have traded before the order arrived"
+    );
+    assert_eq!(
+        observe(&mut venue, bar("100"), time(120)),
+        filled("buy", "95"),
+        "the next bar began at the first observation, after the order"
     );
 }

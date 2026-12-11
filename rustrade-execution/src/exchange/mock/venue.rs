@@ -9263,9 +9263,10 @@ enum Reach {
 /// - **The book, at the touch:** the far side's best price at or through `bound`, whatever `rule`
 ///   says. A book cannot be locked, so an offer at a resting buy's price means every bid at that
 ///   price, this one included, was taken first.
-/// - **The bar's extreme, under `rule`:** its low for a buy, its high for a sell. Only a bar that
-///   began at or after `queued_at` counts: the order did not exist for what traded before it, and
-///   the order of the prices within the bar is unknown.
+/// - **The bar's extreme, under `rule`:** its low for a buy, its high for a sell. Only a bar known
+///   to have begun at or after `queued_at` counts: the order did not exist for what traded before
+///   it, and the order of the prices within the bar is unknown. A bar whose start is unknown (no
+///   period, and no earlier observation) does not count.
 /// - **The last trade, under `rule`,** on a feed whose snapshot has no far side. For an order the
 ///   bar does not count for, this is the bar's close, which traded after the order joined.
 ///
@@ -9304,8 +9305,9 @@ fn resting_reach(
         return Reach::PassedOver;
     }
     match counted {
+        // The guard puts the open at or through `bound`, so it needs no clamping to the limit.
         Some(bar) if bar.opens_session && rule.fills(side, bound, bar.bar.open) => {
-            Reach::Fills(clamp_to_limit(side, bar.bar.open, bound))
+            Reach::Fills(bar.bar.open)
         }
         _ => Reach::Fills(bound),
     }

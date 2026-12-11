@@ -112,6 +112,8 @@ impl MarketSnapshot {
 /// for: only those that joined their queue by then, since what traded before an order arrived
 /// could not have filled it. A bar with no period is taken to have begun at the venue's previous
 /// observation of the instrument, which is exact for a feed of contiguous bars and nothing else.
+/// If the instrument's first observation is a bar with no period, its low and high count for no
+/// resting order.
 ///
 /// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
 /// so build one with [`new`](Self::new).
