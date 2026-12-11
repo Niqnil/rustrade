@@ -241,7 +241,7 @@ use crate::{
             OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, OrderResponseCancel,
             UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
-        state::{Cancelled, Expired, Filled, Open, OrderState, UnindexedOrderState},
+        state::{Cancelled, EndReason, Expired, Filled, Open, OrderState, UnindexedOrderState},
     },
     position::PositionReport,
     trade::{Trade, TradeOrigin, TradesRead},
@@ -3228,15 +3228,9 @@ impl ExecutionClient for IbkrClient {
                 // correlate any fill events that arrive between now and when IB
                 // confirms the cancel. Removal happens in account_stream when
                 // OrderStatus::Cancelled is received.
-                // IBKR cancel_order returns no filled qty, so it is unknown here; the
-                // subsequent OrderStatus events report it.
                 OrderResponseCancel {
                     key,
-                    state: Ok(Cancelled::new(
-                        OrderId::new(format_smolstr!("{}", ib_order_id)),
-                        self.clock.now(),
-                        None,
-                    )),
+                    state: Ok(cancel_accepted(ib_order_id, self.clock.now())),
                 }
             }
             Ok(Err(e)) => {
@@ -4361,6 +4355,17 @@ fn cancelled_at_expiry(user_cancel: bool, time_in_force: &TimeInForce, at: Times
         }
 }
 
+/// The answer to a cancel IB accepted: cancelled at the account's request. IB's cancel call
+/// returns no filled quantity, so it is unknown here; the order statuses that follow report it.
+fn cancel_accepted(ib_order_id: i32, time_exchange: Timestamp) -> Cancelled {
+    Cancelled::new(
+        OrderId::new(format_smolstr!("{ib_order_id}")),
+        time_exchange,
+        None,
+    )
+    .with_reason(Some(EndReason::Requested))
+}
+
 /// Build an Order from IB OrderStatus using stored OrderContext.
 ///
 /// # IBKR Status Mapping
@@ -4438,10 +4443,15 @@ fn make_order_from_status(
             )))
         }
         OrderStatusKind::Cancelled => {
-            if cancelled_at_expiry(pending_cancels.remove(ib_id), &ctx.time_in_force, now) {
+            let requested = pending_cancels.remove(ib_id);
+            if cancelled_at_expiry(requested, &ctx.time_in_force, now) {
                 OrderState::inactive(Expired::new(order_id, now, reported_fill))
             } else {
-                OrderState::inactive(Cancelled::new(order_id, now, reported_fill))
+                // IB names no cause in the status, so only a cancel this client sent has one.
+                let reason = requested.then_some(EndReason::Requested);
+                OrderState::inactive(
+                    Cancelled::new(order_id, now, reported_fill).with_reason(reason),
+                )
             }
         }
         OrderStatusKind::Filled => {
@@ -4931,6 +4941,16 @@ mod order_status_tests {
     use crate::order::state::ActiveOrderState;
     use ibapi::orders::{OrderStatus, OrderStatusKind, PlaceOrder};
 
+    #[test]
+    fn an_accepted_cancel_is_answered_as_requested_with_its_fill_unknown() {
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        let cancelled = cancel_accepted(42, now);
+        assert_eq!(cancelled.id, OrderId::new("42"));
+        assert_eq!(cancelled.time_exchange, now);
+        assert_eq!(cancelled.filled_quantity, None);
+        assert_eq!(cancelled.reason, Some(EndReason::Requested));
+    }
+
     fn status(kind: OrderStatusKind, filled: f64) -> Result<PlaceOrder, ibapi::Error> {
         Ok(PlaceOrder::OrderStatus(OrderStatus {
             order_id: 42,
@@ -5310,6 +5330,38 @@ mod order_status_tests {
             cancelled_at(Timestamp::now() + SignedDuration::from_hours(1)),
             OrderState::Inactive(InactiveOrderState::Cancelled(_))
         ));
+    }
+
+    /// A cancelled order this client asked to cancel was cancelled at its request; one it did not
+    /// names no cause, as IB's status gives none.
+    #[test]
+    fn a_cancel_this_client_sent_is_requested_and_another_names_no_cause() {
+        let reason = |pending: &PendingCancels| {
+            let raw = OrderStatus {
+                order_id: 42,
+                status: OrderStatusKind::Cancelled,
+                ..OrderStatus::default()
+            };
+            match make_order_from_status(
+                &raw,
+                ClientOrderId::new("cid-1"),
+                &ctx(),
+                pending,
+                Timestamp::now(),
+            )
+            .state
+            {
+                OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(
+                    cancelled,
+                )) => cancelled.reason,
+                other => panic!("expected Cancelled, got {other:?}"),
+            }
+        };
+        let pending = PendingCancels::new();
+        assert_eq!(reason(&pending), None);
+        pending.insert(42);
+        assert_eq!(reason(&pending), Some(EndReason::Requested));
+        assert_eq!(reason(&pending), None, "the pending cancel was consumed");
     }
 
     /// An unmodelled status must not consume a pending cancel: the entry has to

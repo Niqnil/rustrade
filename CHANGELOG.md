@@ -34,13 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     positive; a padded symbol now counts too.
 
 - **An expired order says why** (`rustrade-execution`, `rustrade`, #1183). `Expired` gains
-  `reason: Option<ExpiryReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
-  `ExpiryReason` is `#[non_exhaustive]`: `TimeInForceElapsed`, `InstrumentExpired`,
+  `reason: Option<EndReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
+  `EndReason` is `#[non_exhaustive]`: `TimeInForceElapsed`, `InstrumentExpired`,
   `ImmediateUnfilled`, `InsufficientLiquidity`, `OutsideExecutionRange`, `QuoteNotionalLimit`,
   `AmendedToFilled`, `SelfTradePrevention`, `LinkedOrderTriggered`, `LinkedOrderExpired`,
   `RejectedOnRelease`, `ExchangeCancelled`, `RunEnded` (the simulated venue's data ended first), and
   `Other(String)` for a reason a venue sent that has no variant. A state saved without the field
-  reads as `None`. Each variant's rustdoc says who reports it.
+  reads as `None`. Each variant's rustdoc says who reports it. `Cancelled` carries the same type
+  (#1195, below).
   - The simulated venue sets it: `TimeInForceElapsed` for an order's own deadline (a
     good-till-date time, a session close, or one already past on arrival), `InstrumentExpired`
     for an option's expiry, `OutsideExecutionRange` for a taker the execution range stopped,
@@ -55,14 +56,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     occurrence and every 1000th. Margin REST reads none: the SDK's margin models have no such
     field. A malformed `eR` costs the reason alone, never the report.
 
+- **A cancelled order says why** (`rustrade-execution`, `rustrade`, #1195). `Cancelled` gains
+  `reason: Option<EndReason>`, the type `Expired` carries, since venues disagree on which of the
+  two a cause ends an order as (a self-trade prevention, a liquidation, a linked order, an
+  immediate-or-cancel remainder). `InactiveOrderState::end_reason` reads the reason of either.
+  `EndReason::Requested` is a cancel the account asked for; any other reason is the venue's own
+  cancel; `None` says no cause was named. A state saved without the field reads as `None`.
+  `EndReason` gains `Requested`, `DeadMansSwitch`, `InsufficientFunds`, `Liquidation`,
+  `ReduceOnlyWouldIncrease`, `OpenInterestCap`, `Delisted`, `VaultWithdrawal`, `CorporateAction`,
+  `PostOnlyWouldTake` and `Unpriceable`; `LinkedOrderTriggered` also covers a take-profit and
+  stop-loss pair whose other order filled.
+  - Every client's answer to its own cancel request, and the engine's answer to a cancel of an
+    open it never sent, is `Requested`.
+  - Hyperliquid: `canceled` is `Requested`, and each cause it reports as a status has its reason
+    (`scheduledCancel`, `marginCanceled`, `selfTradeCanceled`, `reduceOnlyCanceled`,
+    `siblingFilledCanceled`, `delistedCanceled`, `liquidatedCanceled`,
+    `openInterestCapCanceled`, `vaultWithdrawalCanceled`); another status ending in `Canceled`
+    is `Other` with the status as sent.
+  - Binance spot: `CANCELED` from the account stream or a lookup is `Requested`, as Binance
+    documents it. Binance margin's has no reason: how a forced liquidation ends a margin
+    account's orders is not documented.
+  - IBKR: `Cancelled` is `Requested` when this client sent the cancel, else no reason.
+  - Alpaca: `canceled` and `replaced` from the stream or a lookup have no reason, since Alpaca
+    reports both for its own actions as well as the account's.
+  - The simulated venue: `Requested` for a cancel and for the order an amend replaced,
+    `PostOnlyWouldTake`, `InsufficientFunds` for a fill the account can no longer afford,
+    `Unpriceable` for a held order the market can no longer price, `Liquidation`,
+    `CorporateAction` for a split's cancels, and `ExchangeCancelled` for the orders on an option it
+    sells out before expiry. An immediate-or-cancel remainder ended as `Cancelled` has no reason,
+    as Alpaca and IBKR report it.
+
 - **A simulated venue can end an immediate remainder as expired** (`rustrade-execution`, #1196).
   The new `MockExecutionConfig::immediate_remainder` (`ImmediateRemainder`, with
   `with_immediate_remainder`) says how the venue ends the part of an order that was asked to
   trade now and could not. `Cancelled`, the default, is today's behaviour, as Alpaca and IBKR
   report it. `Expired` is Binance spot's: the order's last state is `Expired`, with
-  `ExpiryReason::ImmediateUnfilled` for an immediate-or-cancel or fill-or-kill limit order's
+  `EndReason::ImmediateUnfilled` for an immediate-or-cancel or fill-or-kill limit order's
   unfilled part (not marketable on arrival, a partial fill, a fill-or-kill the book was too thin
-  for) and `ExpiryReason::InsufficientLiquidity` for a market order's leftover the book had no
+  for) and `EndReason::InsufficientLiquidity` for a market order's leftover the book had no
   size for. It applies on arrival and to a market order held for the next bar or for a fresh
   market, including one a bar with nothing traded in it drops. Fills, balances, reservations and
   the order of the events are the same under both settings; the order's last state differs, so a
@@ -303,6 +334,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the next bar began: its low and high count for the order from the bar after.
   - **Unchanged:** a book still fills a resting order at the touch (an offer at a buy's limit),
     under either setting; an order marketable on arrival takes as before; market orders.
+
+- **`Cancelled` is `#[non_exhaustive]`** (`rustrade-execution`, breaking, #1195). It no longer
+  derives `Constructor`: build one with `Cancelled::new(id, time_exchange, filled_quantity)`, as
+  before, which sets no reason, and `Cancelled::with_reason`; it cannot be built with a struct
+  literal, or matched without `..`, outside the crate.
 
 - **`Expired` carries a reason, and the Binance stream reports an expiry as one**
   (`rustrade-execution`, breaking, #1183). `Expired` is `#[non_exhaustive]` and no longer derives `Constructor`: build one

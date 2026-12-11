@@ -6803,11 +6803,11 @@ fn send_cancel_ack(engine: &mut TestEngine, cid: ClientOrderId, exchange_order_i
                 strategy: strategy_id(),
                 cid,
             },
-            state: Ok(Cancelled {
-                id: exchange_order_id,
-                time_exchange: time_plus_days(STARTING_TIMESTAMP, 1),
-                filled_quantity: Some(dec!(0)),
-            }),
+            state: Ok(Cancelled::new(
+                exchange_order_id,
+                time_plus_days(STARTING_TIMESTAMP, 1),
+                Some(dec!(0)),
+            )),
         }),
     }));
     engine.process(event);

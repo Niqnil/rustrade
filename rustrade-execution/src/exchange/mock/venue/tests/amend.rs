@@ -1096,6 +1096,7 @@ fn a_venue_that_restarts_a_reassigned_order_reports_the_old_one_cancelled_after_
             id: old_id,
             time_exchange: answer.open.time_exchange,
             filled_quantity: Some(d("0.4")),
+            reason: Some(EndReason::Requested),
         })
     );
     // The book holds the order under its new id, in totals.
@@ -1634,7 +1635,7 @@ fn an_external_amend_down_to_the_fill_ends_the_order() {
             reported.order.state,
             OrderState::expired(
                 Expired::new(id.clone(), time(2), Some(d("0.4")))
-                    .with_reason(Some(ExpiryReason::AmendedToFilled))
+                    .with_reason(Some(EndReason::AmendedToFilled))
             ),
             "{case}"
         );

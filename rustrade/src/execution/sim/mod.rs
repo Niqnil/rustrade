@@ -5192,7 +5192,7 @@ mod tests {
             matches!(
                 last_order_state(&events),
                 OrderState::Inactive(InactiveOrderState::Expired(expired))
-                    if expired.reason == Some(rustrade_execution::order::state::ExpiryReason::RunEnded)
+                    if expired.reason == Some(rustrade_execution::order::state::EndReason::RunEnded)
             ),
             "the run's end, not a venue's reason: {:?}",
             last_order_state(&events)

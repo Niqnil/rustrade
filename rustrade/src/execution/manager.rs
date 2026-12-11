@@ -2138,7 +2138,7 @@ mod tests {
             amend::{AmendAllowed, AmendPatch, AmendSupport, AmendTarget, RequestAmend},
             id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
             request::{OnCancelFailure, RequestCancel, RequestOpen},
-            state::{ActiveOrderState, Cancelled, InactiveOrderState, Open},
+            state::{ActiveOrderState, Cancelled, EndReason, InactiveOrderState, Open},
         },
         position::PositionReport,
         trade::{AssetFees, Trade, TradeId, TradesRead},
@@ -5356,7 +5356,8 @@ mod tests {
             assert_eq!(response.key, key("s2"));
             assert_eq!(
                 response.state,
-                Ok(Cancelled::new(OrderId::new("s2"), time, Some(dec!(0))))
+                Ok(Cancelled::new(OrderId::new("s2"), time, Some(dec!(0)))
+                    .with_reason(Some(EndReason::Requested)))
             );
         }
 

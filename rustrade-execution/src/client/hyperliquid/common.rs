@@ -11,7 +11,9 @@ use crate::error::{ApiError, OrderError, UnindexedClientError, UnindexedOrderErr
 use crate::order::{
     Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind,
     id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-    state::{Cancelled, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState},
+    state::{
+        Cancelled, EndReason, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState,
+    },
 };
 use crate::{
     InstrumentAccountSnapshot, UnindexedAccountEvent,
@@ -736,6 +738,27 @@ impl OrderStatus {
             _ => None,
         }
     }
+
+    /// Why an order the status classifies as [`Cancelled`](Self::Cancelled) was cancelled.
+    ///
+    /// `canceled` is a cancel the account asked for, by Hyperliquid's own description. Each named
+    /// cause has its [`EndReason`]; one ending in `Canceled` that is not among them, which
+    /// Hyperliquid may add, is [`EndReason::Other`] carrying the status as sent.
+    fn cancel_reason(status: &str) -> EndReason {
+        match status {
+            "canceled" => EndReason::Requested,
+            "scheduledCancel" => EndReason::DeadMansSwitch,
+            "marginCanceled" => EndReason::InsufficientFunds,
+            "selfTradeCanceled" => EndReason::SelfTradePrevention,
+            "reduceOnlyCanceled" => EndReason::ReduceOnlyWouldIncrease,
+            "siblingFilledCanceled" => EndReason::LinkedOrderTriggered,
+            "delistedCanceled" => EndReason::Delisted,
+            "liquidatedCanceled" => EndReason::Liquidation,
+            "openInterestCapCanceled" => EndReason::OpenInterestCap,
+            "vaultWithdrawalCanceled" => EndReason::VaultWithdrawal,
+            other => EndReason::Other(other.to_owned()),
+        }
+    }
 }
 
 /// Convert one `orderUpdates` message's records into order snapshot events, handing each to
@@ -975,9 +998,10 @@ pub(super) fn order_update_to_order(
             filled => OrderState::inactive(Cancelled::new(order_id, time_exchange, filled)),
         },
         // An unparseable remaining size leaves the fill unknown, not the cancel.
-        OrderStatus::Cancelled => {
-            OrderState::inactive(Cancelled::new(order_id, time_exchange, filled_quantity()))
-        }
+        OrderStatus::Cancelled => OrderState::inactive(
+            Cancelled::new(order_id, time_exchange, filled_quantity())
+                .with_reason(Some(OrderStatus::cancel_reason(&update.status))),
+        ),
         OrderStatus::Rejected => {
             OrderState::inactive(OrderError::Rejected(order_rejection(update.status.clone())))
         }
@@ -2359,6 +2383,37 @@ pub(super) mod info_tests {
         assert_eq!(OrderStatus::classify("unknown_status"), None);
     }
 
+    /// Each documented cancel status says why, as the order's reason; a cancel status Hyperliquid
+    /// adds later still ends the order, keeping the status as sent.
+    #[test]
+    fn a_cancelled_record_carries_the_reason_its_status_names() {
+        for (status, reason) in [
+            ("canceled", EndReason::Requested),
+            ("scheduledCancel", EndReason::DeadMansSwitch),
+            ("marginCanceled", EndReason::InsufficientFunds),
+            ("selfTradeCanceled", EndReason::SelfTradePrevention),
+            ("reduceOnlyCanceled", EndReason::ReduceOnlyWouldIncrease),
+            ("siblingFilledCanceled", EndReason::LinkedOrderTriggered),
+            ("delistedCanceled", EndReason::Delisted),
+            ("liquidatedCanceled", EndReason::Liquidation),
+            ("openInterestCapCanceled", EndReason::OpenInterestCap),
+            ("vaultWithdrawalCanceled", EndReason::VaultWithdrawal),
+            (
+                "somethingNewCanceled",
+                EndReason::Other("somethingNewCanceled".into()),
+            ),
+        ] {
+            let update = order_update(status, &format!(r#""{CLOID}""#), "0.005");
+            match convert_one(&update).unwrap().order.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    assert_eq!(cancelled.reason, Some(reason), "{status}");
+                    assert_eq!(cancelled.filled_quantity, Some(dec!(0.0025)), "{status}");
+                }
+                other => panic!("{status}: expected Cancelled, got {other:?}"),
+            }
+        }
+    }
+
     fn order_update(status: &str, cloid: &str, sz: &str) -> hyperliquid_rust_sdk::OrderUpdate {
         serde_json::from_str(&format!(
             r#"{{"order": {{"coin": "ETH", "side": "B", "limitPx": "1605.0", "sz": "{sz}",
@@ -2867,6 +2922,8 @@ pub(super) mod info_tests {
             OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(cancelled)) => {
                 assert_eq!(cancelled.id, OrderId::new("7001"));
                 assert_eq!(cancelled.filled_quantity, Some(dec!(0.0025)));
+                // Hyperliquid's `filled` names no cause for the remainder.
+                assert_eq!(cancelled.reason, None);
             }
             other => panic!("expected Cancelled, got {other:?}"),
         }

@@ -17,7 +17,7 @@ use crate::{
     order::{
         id::{ClientOrderId, OrderId, VenueOrderId},
         request::OnCancelFailure,
-        state::{Cancelled, OrderState, UnindexedOrderState},
+        state::{Cancelled, EndReason, OrderState, UnindexedOrderState},
     },
 };
 use binance_sdk::{
@@ -352,7 +352,7 @@ pub(super) fn read_legs(
                     "cancel_replace",
                     leg.transact_time,
                 );
-                Ok(Cancelled::new(order_id, time, filled))
+                Ok(Cancelled::new(order_id, time, filled).with_reason(Some(EndReason::Requested)))
             }
             None => Err(unreadable(
                 "cancel-replace cancel succeeded without an orderId",
@@ -517,6 +517,7 @@ mod tests {
         let cancelled = cancel.as_ref().expect("the cancel succeeded");
         assert_eq!(cancelled.id, OrderId::new("11"));
         assert_eq!(cancelled.filled_quantity, Some(dec!(0.25)));
+        assert_eq!(cancelled.reason, Some(EndReason::Requested));
     }
 
     fn assert_placed(open: Option<&UnindexedOrderState>) {

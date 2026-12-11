@@ -397,6 +397,19 @@ fn the_orders_working_on_the_option_are_cancelled_before_it_is_sold() {
         .expect("the option is sold");
     assert!(cancelled < sold, "{events:?}");
     assert_eq!(option_position(&venue), None);
+    // The venue's own cancel, for no rule of the order's: the option has not expired yet.
+    let AccountEventKind::OrderSnapshot(report) = &events[cancelled].kind else {
+        unreachable!("found as a snapshot above");
+    };
+    assert!(
+        matches!(
+            &report.0.order.state,
+            OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                if cancelled.reason == Some(EndReason::ExchangeCancelled)
+        ),
+        "{:?}",
+        report.0.order.state
+    );
 }
 
 /// On a venue that lends, a call's exercise may borrow what the free cash lacks, so the account

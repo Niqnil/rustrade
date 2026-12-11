@@ -316,13 +316,28 @@ pub enum InactiveOrderState<AssetKey, InstrumentKey> {
     Expired(Expired),
 }
 
+impl<AssetKey, InstrumentKey> InactiveOrderState<AssetKey, InstrumentKey> {
+    /// Why the order was cancelled or expired, whichever of the two the venue called it: the
+    /// [`Cancelled`]'s or [`Expired`]'s reason. `None` for a filled or refused order, and for a
+    /// cancel or expiry with no reason named.
+    pub fn end_reason(&self) -> Option<&EndReason> {
+        match self {
+            Self::Cancelled(cancelled) => cancelled.reason.as_ref(),
+            Self::Expired(expired) => expired.reason.as_ref(),
+            Self::FullyFilled(_) | Self::OpenFailed(_) => None,
+        }
+    }
+}
+
 /// Metadata for a cancelled order.
 ///
 /// Includes `filled_quantity` to handle IOC (Immediate-Or-Cancel) orders
 /// that partially fill before the remainder is cancelled.
-#[derive(
-    Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Constructor,
-)]
+///
+/// `#[non_exhaustive]`: build one with [`Cancelled::new`], and add what a venue said of the cancel
+/// with [`Cancelled::with_reason`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct Cancelled {
     pub id: OrderId,
     /// Cancellation timestamp.
@@ -345,6 +360,40 @@ pub struct Cancelled {
     /// [`OrderStatusClient::fetch_ended_orders`](crate::client::OrderStatusClient::fetch_ended_orders)
     /// where the client implements it.
     pub filled_quantity: Option<Decimal>,
+    /// Why the order was cancelled, or `None` when neither the venue nor the client knows.
+    ///
+    /// [`EndReason::Requested`] when the account asked for the cancel; any other reason is one the
+    /// venue gave for cancelling the order itself.
+    ///
+    /// `None` is not a reason of its own: it says only that no cause was named. Alpaca's stream
+    /// and order lookups name no cause for any cancel, so they read `None` even for one this
+    /// client asked for; only the answer to that request reads `Requested`. An
+    /// immediate-or-cancel remainder cancelled by Alpaca, IBKR or a simulated venue has none, as
+    /// those venues name none. So the same order can read [`Requested`](EndReason::Requested) in
+    /// the answer to the cancel request and `None` in a report the stream sent first. A state
+    /// saved before this field existed reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EndReason>,
+}
+
+impl Cancelled {
+    /// A cancel with no reason reported.
+    #[must_use]
+    pub fn new(id: OrderId, time_exchange: Timestamp, filled_quantity: Option<Decimal>) -> Self {
+        Self {
+            id,
+            time_exchange,
+            filled_quantity,
+            reason: None,
+        }
+    }
+
+    /// This cancel with `reason` as its [`reason`](Self::reason): `None` where none is known.
+    #[must_use]
+    pub fn with_reason(mut self, reason: Option<EndReason>) -> Self {
+        self.reason = reason;
+        self
+    }
 }
 
 /// Metadata for an expired order.
@@ -369,7 +418,7 @@ pub struct Expired {
     /// named none. Alpaca and IBKR never name one. A state saved before this field existed reads
     /// as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<ExpiryReason>,
+    pub reason: Option<EndReason>,
 }
 
 impl Expired {
@@ -387,19 +436,24 @@ impl Expired {
     /// This expiry with `reason` as its [`reason`](Self::reason): `None` where the venue gave
     /// none.
     #[must_use]
-    pub fn with_reason(mut self, reason: Option<ExpiryReason>) -> Self {
+    pub fn with_reason(mut self, reason: Option<EndReason>) -> Self {
         self.reason = reason;
         self
     }
 }
 
-/// Why an order expired, as the venue reports it: an [`Expired`]'s
-/// [`reason`](Expired::reason).
+/// Why an order was cancelled or expired: a [`Cancelled`]'s [`reason`](Cancelled::reason) or an
+/// [`Expired`]'s [`reason`](Expired::reason).
+///
+/// One type for both, because venues disagree on which of the two a cause ends an order as: a
+/// self-trade prevention, a liquidation, a linked order and an immediate-or-cancel remainder
+/// expire the order on one venue and cancel it on another. The state says what the venue called
+/// the ending; the reason says why. [`InactiveOrderState::end_reason`] reads it from either.
 ///
 /// The variants name the venue's rule rather than its code, so that the simulated venue and each
-/// live client report the same thing in the same words. Each variant's docs say which of them
-/// report it. A reason the venue sent that has no variant is [`Other`](Self::Other), carrying the
-/// venue's own text.
+/// live client report the same thing in the same words. Each variant's docs say which venues
+/// report it, and with which ending where only one applies. A reason the venue sent that has no
+/// variant is [`Other`](Self::Other), carrying the venue's own text.
 ///
 /// `#[non_exhaustive]`: a venue adds reasons, so match with a wildcard arm.
 ///
@@ -409,7 +463,7 @@ impl Expired {
 /// not a stable contract: new variants are added before `Other`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
-pub enum ExpiryReason {
+pub enum EndReason {
     /// The order's own time in force ran out: a good-till-date order reached its date, or a day
     /// order its session's close.
     ///
@@ -454,13 +508,15 @@ pub enum ExpiryReason {
     /// The venue's self-trade prevention expired the order rather than let it trade against
     /// another order of the same account.
     ///
-    /// Reported by Binance, from the order's status, as it names no reason for this. The
-    /// simulated venue has no self-trade prevention.
+    /// Reported by Binance as an expiry, from the order's status, as it names no reason for
+    /// this, and by Hyperliquid as a cancel. The simulated venue has no self-trade prevention.
     SelfTradePrevention,
-    /// The order was a leg of an order list (one-cancels-the-other), and the other leg started
-    /// working, or the whole pair expired.
+    /// The order was linked to another (one-cancels-the-other, or a take-profit and stop-loss
+    /// pair), and the other one triggered or filled, or the whole pair expired.
     ///
-    /// Reported by Binance. The simulated venue never does.
+    /// Reported by Binance as an expiry, when the other leg of an order list started working, and
+    /// by Hyperliquid as a cancel, when the other order of a take-profit and stop-loss pair
+    /// filled. The simulated venue never does.
     LinkedOrderTriggered,
     /// The order was part of an order list whose working order expired, which expired the whole
     /// list.
@@ -472,9 +528,12 @@ pub enum ExpiryReason {
     ///
     /// Reported by Binance. The simulated venue never does.
     RejectedOnRelease,
-    /// The venue itself ended the order, as in a liquidation or maintenance.
+    /// The venue itself ended the order, for a cause it does not name more narrowly, as in a
+    /// liquidation or maintenance.
     ///
-    /// Reported by Binance. The simulated venue never does.
+    /// Reported by Binance as an expiry. A simulated venue reports it as a cancel for the orders
+    /// on a long option it sells out before expiry, for want of the funds to exercise it (see
+    /// [`ExpirySellOut`](crate::expiry::ExpirySellOut)).
     ExchangeCancelled,
     /// The simulated venue's data ended before the order could trade, so it was expired at the
     /// last instant of the run.
@@ -482,6 +541,73 @@ pub enum ExpiryReason {
     /// Reported only by a simulated venue, which has no live counterpart: no live venue ends an
     /// order for want of data. A backtest's statistics may want to leave such orders out.
     RunEnded,
+    /// The account asked for the cancel: through this client, or another channel to the same
+    /// account, such as another session or the venue's website.
+    ///
+    /// Only ever a [`Cancelled`]'s. Set on the answer to a cancel request by every client and by
+    /// the simulated venue, which also sets it on the old order an amend replaced. Read from
+    /// Hyperliquid's `canceled` status and Binance spot's `CANCELED`, which those venues report
+    /// only for a cancel the account asked for, and from IBKR's `Cancelled` when this client
+    /// asked for it. Not from Binance margin's `CANCELED`, nor from Alpaca's `canceled` or
+    /// `replaced` on the stream or a lookup, which those venues do not say only the account
+    /// causes.
+    Requested,
+    /// The account set a deadline for its orders to be cancelled unless renewed (a dead man's
+    /// switch), and it passed.
+    ///
+    /// Reported by Hyperliquid (`scheduledCancel`), as a cancel.
+    DeadMansSwitch,
+    /// The account could no longer pay for, or margin, the order's fill.
+    ///
+    /// Reported by Hyperliquid (`marginCanceled`), and by a simulated venue for a resting or held
+    /// order whose fill the account could no longer afford when it came to fill it, both as a
+    /// cancel.
+    InsufficientFunds,
+    /// The account was liquidated, which cancelled its open orders.
+    ///
+    /// Reported by Hyperliquid (`liquidatedCanceled`) and by a simulated venue liquidating a margin
+    /// account, both as a cancel. Binance names no liquidation cause: an order it ends itself may
+    /// be reported as an expiry with [`ExchangeCancelled`](Self::ExchangeCancelled).
+    Liquidation,
+    /// The order was reduce-only and would no longer reduce the position, as when the position
+    /// closed while it rested.
+    ///
+    /// Reported by Hyperliquid (`reduceOnlyCanceled`), as a cancel.
+    ReduceOnlyWouldIncrease,
+    /// The order would have increased open interest on an instrument whose open interest was at
+    /// the venue's cap, at a price the venue judged too aggressive.
+    ///
+    /// Reported by Hyperliquid (`openInterestCapCanceled`), as a cancel.
+    OpenInterestCap,
+    /// The instrument was delisted, which cancelled the orders working on it.
+    ///
+    /// Reported by Hyperliquid (`delistedCanceled`), as a cancel.
+    Delisted,
+    /// A withdrawal from the vault the account trades for needed the order's funds.
+    ///
+    /// Reported by Hyperliquid (`vaultWithdrawalCanceled`), for a vault's orders only, as a
+    /// cancel.
+    VaultWithdrawal,
+    /// A corporate action on the instrument, such as a stock split, cancelled the order rather
+    /// than adjust it, or could not adjust it.
+    ///
+    /// Reported by a simulated venue, as a cancel, for the orders a split cancels under its
+    /// [`SplitAction`](crate::client::mock::SplitAction), for every order on an option of the
+    /// equity, and for an order the split would adjust whose hold the account can no longer afford
+    /// at the adjusted terms. No live client reads it
+    /// yet: Alpaca and IBKR name no reason for such a cancel.
+    CorporateAction,
+    /// The order was post-only and would have taken liquidity.
+    ///
+    /// Reported by a simulated venue, as a cancel: on arrival, or for a held order on its
+    /// release. Binance and Hyperliquid refuse such an order instead.
+    PostOnlyWouldTake,
+    /// The market could no longer price a held order that the venue had accepted, as when a
+    /// quote arrived with only the other side of the book.
+    ///
+    /// Reported by a simulated venue, as a cancel, which has no live counterpart: a live venue
+    /// does not hold an order for data.
+    Unpriceable,
     /// A reason the venue sent that no other variant names: its own text.
     ///
     /// The text is the venue's, for a person to read, and may change without notice. A reason that
@@ -489,7 +615,7 @@ pub enum ExpiryReason {
     Other(String),
 }
 
-impl fmt::Display for ExpiryReason {
+impl fmt::Display for EndReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TimeInForceElapsed => f.write_str("time in force elapsed"),
@@ -505,6 +631,17 @@ impl fmt::Display for ExpiryReason {
             Self::RejectedOnRelease => f.write_str("rejected on release"),
             Self::ExchangeCancelled => f.write_str("cancelled by the exchange"),
             Self::RunEnded => f.write_str("run ended"),
+            Self::Requested => f.write_str("requested"),
+            Self::DeadMansSwitch => f.write_str("dead man's switch"),
+            Self::InsufficientFunds => f.write_str("insufficient funds"),
+            Self::Liquidation => f.write_str("liquidation"),
+            Self::ReduceOnlyWouldIncrease => f.write_str("reduce-only would increase the position"),
+            Self::OpenInterestCap => f.write_str("open interest cap"),
+            Self::Delisted => f.write_str("delisted"),
+            Self::VaultWithdrawal => f.write_str("vault withdrawal"),
+            Self::CorporateAction => f.write_str("corporate action"),
+            Self::PostOnlyWouldTake => f.write_str("post-only would take"),
+            Self::Unpriceable => f.write_str("unpriceable"),
             Self::Other(text) => write!(f, "other: {text}"),
         }
     }
@@ -628,8 +765,8 @@ mod tests {
     #[test]
     fn an_expiry_has_the_reason_it_was_given() {
         assert_eq!(expired().reason, None);
-        let reasoned = expired().with_reason(Some(ExpiryReason::AmendedToFilled));
-        assert_eq!(reasoned.reason, Some(ExpiryReason::AmendedToFilled));
+        let reasoned = expired().with_reason(Some(EndReason::AmendedToFilled));
+        assert_eq!(reasoned.reason, Some(EndReason::AmendedToFilled));
         assert_eq!(reasoned.with_reason(None).reason, None);
     }
 
@@ -649,14 +786,14 @@ mod tests {
 
     /// A reason round-trips, as its variant's name, or as `Other` with the venue's text.
     #[test]
-    fn an_expiry_reason_round_trips_by_name() {
+    fn an_end_reason_round_trips_by_name() {
         for (reason, written) in [
             (
-                ExpiryReason::TimeInForceElapsed,
+                EndReason::TimeInForceElapsed,
                 serde_json::json!("TimeInForceElapsed"),
             ),
             (
-                ExpiryReason::Other("SOMETHING_NEW".into()),
+                EndReason::Other("SOMETHING_NEW".into()),
                 serde_json::json!({"Other": "SOMETHING_NEW"}),
             ),
         ] {
@@ -669,29 +806,98 @@ mod tests {
 
     /// Each reason says something to a person reading a log, and none says the same as another.
     #[test]
-    fn every_expiry_reason_displays_distinctly() {
+    fn every_end_reason_displays_distinctly() {
         let reasons = [
-            ExpiryReason::TimeInForceElapsed,
-            ExpiryReason::InstrumentExpired,
-            ExpiryReason::ImmediateUnfilled,
-            ExpiryReason::InsufficientLiquidity,
-            ExpiryReason::OutsideExecutionRange,
-            ExpiryReason::QuoteNotionalLimit,
-            ExpiryReason::AmendedToFilled,
-            ExpiryReason::SelfTradePrevention,
-            ExpiryReason::LinkedOrderTriggered,
-            ExpiryReason::LinkedOrderExpired,
-            ExpiryReason::RejectedOnRelease,
-            ExpiryReason::ExchangeCancelled,
-            ExpiryReason::RunEnded,
-            ExpiryReason::Other("text".into()),
+            EndReason::TimeInForceElapsed,
+            EndReason::InstrumentExpired,
+            EndReason::ImmediateUnfilled,
+            EndReason::InsufficientLiquidity,
+            EndReason::OutsideExecutionRange,
+            EndReason::QuoteNotionalLimit,
+            EndReason::AmendedToFilled,
+            EndReason::SelfTradePrevention,
+            EndReason::LinkedOrderTriggered,
+            EndReason::LinkedOrderExpired,
+            EndReason::RejectedOnRelease,
+            EndReason::ExchangeCancelled,
+            EndReason::RunEnded,
+            EndReason::Requested,
+            EndReason::DeadMansSwitch,
+            EndReason::InsufficientFunds,
+            EndReason::Liquidation,
+            EndReason::ReduceOnlyWouldIncrease,
+            EndReason::OpenInterestCap,
+            EndReason::Delisted,
+            EndReason::VaultWithdrawal,
+            EndReason::CorporateAction,
+            EndReason::PostOnlyWouldTake,
+            EndReason::Unpriceable,
+            EndReason::Other("text".into()),
         ];
         let shown: std::collections::BTreeSet<String> =
             reasons.iter().map(ToString::to_string).collect();
         assert_eq!(shown.len(), reasons.len(), "{shown:?}");
+        assert_eq!(EndReason::Other("text".into()).to_string(), "other: text");
+    }
+
+    fn cancelled() -> Cancelled {
+        Cancelled::new(
+            OrderId::new("1"),
+            Timestamp::from_second(1_700_000_000).unwrap(),
+            Some(dec!(0.5)),
+        )
+    }
+
+    /// A cancel built without a reason has none, and one given a reason keeps it.
+    #[test]
+    fn a_cancel_has_the_reason_it_was_given() {
+        assert_eq!(cancelled().reason, None);
+        let reasoned = cancelled().with_reason(Some(EndReason::Requested));
+        assert_eq!(reasoned.reason, Some(EndReason::Requested));
+        assert_eq!(reasoned.with_reason(None).reason, None);
+    }
+
+    /// A cancel saved before the reason existed reads as one without it, one without a reason
+    /// writes as it did before, and one with a reason round-trips it by name.
+    #[test]
+    fn a_cancel_saved_without_a_reason_reads_and_writes_without_one() {
+        let saved = serde_json::json!({
+            "id": "1",
+            "time_exchange": "2023-11-14T22:13:20Z",
+            "filled_quantity": "0.5",
+        });
+        let read: Cancelled = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, cancelled());
+        assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+
+        let reasoned = cancelled().with_reason(Some(EndReason::Liquidation));
+        let value = serde_json::to_value(&reasoned).unwrap();
+        assert_eq!(value["reason"], serde_json::json!("Liquidation"));
         assert_eq!(
-            ExpiryReason::Other("text".into()).to_string(),
-            "other: text"
+            serde_json::from_value::<Cancelled>(value).unwrap(),
+            reasoned
         );
+    }
+
+    /// The reason of a cancel or an expiry reads the same through the inactive state, whichever
+    /// of the two the venue called the ending; a fill and a refusal have none.
+    #[test]
+    fn the_end_reason_reads_from_a_cancel_or_an_expiry() {
+        type State = InactiveOrderState<u8, u8>;
+        let stp = Some(EndReason::SelfTradePrevention);
+        assert_eq!(
+            State::Cancelled(cancelled().with_reason(stp.clone())).end_reason(),
+            stp.as_ref()
+        );
+        assert_eq!(
+            State::Expired(expired().with_reason(stp.clone())).end_reason(),
+            stp.as_ref()
+        );
+        assert_eq!(State::Cancelled(cancelled()).end_reason(), None);
+        assert_eq!(State::Expired(expired()).end_reason(), None);
+        let filled = Filled::new(OrderId::new("1"), Timestamp::MIN, dec!(1), None);
+        assert_eq!(State::FullyFilled(filled).end_reason(), None);
+        let refused = OrderError::Rejected(crate::error::ApiError::OrderRejected("no".into()));
+        assert_eq!(State::OpenFailed(refused).end_reason(), None);
     }
 }
