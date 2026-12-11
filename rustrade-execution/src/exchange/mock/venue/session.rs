@@ -238,6 +238,22 @@ pub(super) fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
     at.checked_sub(period).ok()
 }
 
+/// The open of the first of `calendar`'s sessions overlapping `[start, end)`, or `None` if none
+/// does.
+///
+/// # Errors
+/// The calendar's [`CalendarError`] if it cannot say.
+fn first_open(
+    calendar: &dyn SessionCalendar,
+    start: Timestamp,
+    end: Timestamp,
+) -> Result<Option<Timestamp>, CalendarError> {
+    Ok(calendar
+        .sessions_between(start, end)?
+        .first()
+        .map(|session| session.open()))
+}
+
 /// Whether the market a venue last observed, stamped `at` and carrying `bar` if any, holds
 /// anything from the session that opened at `open`: stamped after the open, or at it unless it is
 /// a bar of known length, which ends at the open and so holds only what came before it.
@@ -301,9 +317,14 @@ impl SimulatedVenue {
     }
 
     /// Whether `bar`, observed for `instrument` at `at`, is the first observation of a session of
-    /// the instrument's calendar: it holds something from the session open at `at`, and nothing
-    /// the venue observed of the instrument before it does. Asked before the observation replaces
-    /// what the venue last observed.
+    /// the instrument's calendar, so that its open is that session's first trade: the first
+    /// session the bar holds anything from is one `previous`, the instant and bar the venue last
+    /// observed of the instrument, if any, holds nothing from.
+    ///
+    /// A bar of known length holds the sessions its span `(at - period, at]` overlaps, as a daily
+    /// bar stamped at midnight holds its day's, and one stamped mid-session the end of the day
+    /// before's as well. A bar of unknown or zero length holds the session open at `at`, if any.
+    /// One stamped at the open holds nothing from it unless it is a bar of no known length.
     ///
     /// `false` for an instrument trading around the clock, which has no sessions to open, and,
     /// with a warning the first time for the instrument, when its calendar cannot place `at`.
@@ -314,12 +335,12 @@ impl SimulatedVenue {
         instrument: &InstrumentNameExchange,
         at: Timestamp,
         bar: &MarketBar,
+        previous: Option<(Timestamp, Option<MarketBar>)>,
     ) -> bool {
         let Self {
             session_rule,
             session_rules,
             session_cache,
-            market,
             ..
         } = self;
         let Some(calendar) = session_rules
@@ -329,15 +350,33 @@ impl SimulatedVenue {
         else {
             return false;
         };
-        let Some(SessionWindow::Open { open, .. }) =
-            session_cache.window(instrument, calendar.as_ref(), at)
-        else {
-            return false;
+        // A bar of no length begins at `at`, and so holds no session but the one open there.
+        let start = bar.period.and_then(|period| bar_start(at, period));
+        let open = match session_cache.window(instrument, calendar.as_ref(), at) {
+            // Begun in this session, or of unknown length: the only session it holds. A shortcut:
+            // the calendar would name the same one.
+            Some(SessionWindow::Open { open, .. }) if start.is_none_or(|start| open <= start) => {
+                open
+            }
+            // Begun before this session opened, or stamped after a close: the bar may hold more
+            // than one session, and its open is from the first. One stamped at the open, which
+            // ends there, holds none.
+            Some(_) => {
+                let Some(start) = start else {
+                    return false;
+                };
+                match first_open(calendar.as_ref(), start, at) {
+                    Ok(Some(open)) => open,
+                    Ok(None) => return false,
+                    Err(error) => {
+                        session_cache.warn_once(instrument, at, &error);
+                        return false;
+                    }
+                }
+            }
+            None => return false,
         };
-        observed_since(open, at, Some(bar))
-            && !market
-                .get(instrument)
-                .is_some_and(|last| observed_since(open, last.time_exchange, last.bar.as_ref()))
+        !previous.is_some_and(|(time, bar)| observed_since(open, time, bar.as_ref()))
     }
 
     /// Whether `instrument`'s session stops an observation stamped `at`, carrying `bar` if any,

@@ -814,7 +814,9 @@ pub enum VenueRegime {
 ///   says. At the open, held orders fill against the first observation in the session, not at a
 ///   single opening price. The nearest the venue comes is a resting order on a bar feed, which the
 ///   session's first bar fills at its open when the open trades through the limit; a print or a
-///   book at the open fills a resting order at its limit.
+///   book at the open fills a resting order at its limit. Only the first bar does: if it matches
+///   nothing (the instrument halted, or a bar with zero volume under
+///   [`StaleMarketPolicy::Wait`]), the bar after it fills the order at its limit.
 /// - **No path within a bar.** A bar says how low and high the market went, not when, nor whether
 ///   the low came before the high. A resting order the bar's extreme reaches fills, however
 ///   briefly the price was there, and one a bar reaches on both sides fills on each.
@@ -3376,14 +3378,18 @@ impl SimulatedVenue {
         bar: MarketBar,
         at: Timestamp,
     ) -> RestingBar {
+        let previous = self
+            .market
+            .get(instrument)
+            .map(|last| (last.time_exchange, last.bar));
         let began = match bar.period {
             Some(period) => session::bar_start(at, period),
-            None => self.market.get(instrument).map(|last| last.time_exchange),
+            None => previous.map(|(time, _)| time),
         };
         RestingBar {
             bar,
             began,
-            opens_session: self.opens_session(instrument, at, &bar),
+            opens_session: self.opens_session(instrument, at, &bar, previous),
         }
     }
 

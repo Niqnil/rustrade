@@ -376,8 +376,8 @@ pub enum StaleMarketPolicy {
     /// filled nothing.
     ///
     /// # Resting orders
-    /// A limit order already resting is filled at its limit when a fresh observation crosses it,
-    /// as without this policy. An observation that is not fresh, such as a bar reported with zero
+    /// A limit order already resting is filled when a fresh observation reaches it, as
+    /// [`RestingFill`] says, as without this policy. An observation that is not fresh, such as a bar reported with zero
     /// volume, still moves the price the venue holds but fills no resting order, however far it
     /// moves: it is not evidence that anything traded there.
     ///
@@ -385,8 +385,9 @@ pub enum StaleMarketPolicy {
     /// Every market order already waits for its instrument's next bar and fills at that bar's
     /// price, so a fresh market changes nothing for one. A limit order arriving on a stale market
     /// waits for the next bar too, and is decided against that bar's price as a market order is
-    /// priced from it. What it does not trade there rests at its limit, where the rest of that bar
-    /// can cross it as it crosses any resting order. On a fresh market a limit order is decided on
+    /// priced from it. What it does not trade there rests at its limit, joining its queue at that
+    /// bar's instant: the bar's close can fill it, as [`RestingFill`] says, and its low and high
+    /// count for it from the next bar on, which began once it was queued. On a fresh market a limit order is decided on
     /// arrival, as without this policy. A bar reported with zero volume releases nothing: the
     /// orders held for it wait for the next bar something traded in, except an immediate-or-cancel
     /// or fill-or-kill order, which the bar ends as [`ImmediateRemainder`] says, since it had
@@ -524,7 +525,8 @@ pub enum BandPolicy {
 /// **No reopening auction is modelled.** A venue that reopens with a single-price cross fills
 /// every order that crosses at that one price. Here a held market order fills at the first trade
 /// or quote after the resume, which in US equity data is the reopening print, and a resting limit
-/// order fills at its own limit, as any resting order does here.
+/// order fills at its own limit, as a resting order inside a session does here (see
+/// [`RestingFill`]).
 ///
 /// # What it does not cover
 /// - **Trades the venue starts itself:** a

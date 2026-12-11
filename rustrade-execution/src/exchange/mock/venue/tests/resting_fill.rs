@@ -583,3 +583,163 @@ fn a_first_observation_of_unknown_length_counts_only_its_close() {
         "the next bar began at the first observation, after the order"
     );
 }
+
+#[test]
+fn an_order_arriving_while_the_session_is_closed_fills_at_the_next_open() {
+    let mut venue = session_venue(RestingFill::TradeThrough, TUE_CLOSE);
+    // Overnight, held for the open under `Hold`.
+    advance(&mut venue, at("2023-11-15T02:00:00Z"));
+    order(&mut venue, "overnight", Side::Buy, "95");
+
+    assert_eq!(
+        observe(
+            &mut venue,
+            minute_bar("90", "92", "89", "91"),
+            at(WED_FIRST_MINUTE)
+        ),
+        filled("overnight", "90")
+    );
+}
+
+/// A daily bar of `open`, `high`, `low` and `close`, with its close as the last trade.
+fn daily_bar(open: &str, high: &str, low: &str, close: &str) -> MarketObservation {
+    MarketObservation::new(traded(close)).with_bar(Some(
+        MarketBar::new(d(open), d(high), d(low), d(close)).with_period(DAY),
+    ))
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[test]
+fn a_daily_bar_opening_through_the_limit_fills_at_the_open_however_it_is_stamped() {
+    // At the close, and at midnight after it: both hold the whole session.
+    for stamp in ["2023-11-15T21:00:00Z", "2023-11-16T05:00:00Z"] {
+        let mut venue = session_venue(RestingFill::TradeThrough, TUE_CLOSE);
+        order(&mut venue, "buy", Side::Buy, "95");
+
+        assert_eq!(
+            observe(&mut venue, daily_bar("90", "96", "89", "93"), at(stamp)),
+            filled("buy", "90"),
+            "stamped {stamp}"
+        );
+    }
+}
+
+#[test]
+fn a_band_tighter_than_the_limit_bounds_the_open_fill() {
+    let banded = |observation: MarketObservation| {
+        observation.with_band(Some(VenuePriceBand::new(Some(d("93")), None)))
+    };
+
+    // Opening through the band's limit: at the open, which is better than either.
+    let mut venue = session_venue(RestingFill::TradeThrough, TUE_CLOSE);
+    order(&mut venue, "buy", Side::Buy, "95");
+    assert_eq!(
+        observe(
+            &mut venue,
+            banded(minute_bar("90", "92", "89", "91")),
+            at(WED_FIRST_MINUTE)
+        ),
+        filled("buy", "90")
+    );
+    assert_eq!(
+        venue.balances(&[quote()])[0].balance.total,
+        d("9910"),
+        "it paid the open, not its limit"
+    );
+
+    // Opening inside the order's limit but beyond the band's: at the band's limit, as the maker.
+    let mut venue = session_venue(RestingFill::TradeThrough, TUE_CLOSE);
+    order(&mut venue, "buy", Side::Buy, "95");
+    assert_eq!(
+        observe(
+            &mut venue,
+            banded(minute_bar("94", "94", "92", "93")),
+            at(WED_FIRST_MINUTE)
+        ),
+        filled("buy", "93")
+    );
+}
+
+#[test]
+fn a_bar_of_no_length_counts_for_an_order_queued_at_its_instant() {
+    let mut venue = venue_under(RestingFill::TradeThrough);
+    advance(&mut venue, time(60));
+    order(&mut venue, "buy", Side::Buy, "95");
+    let instant = MarketObservation::new(traded("100")).with_bar(Some(
+        MarketBar::new(d("100"), d("100"), d("94"), d("100")).with_period(Duration::ZERO),
+    ));
+
+    assert_eq!(observe(&mut venue, instant, time(60)), filled("buy", "95"));
+}
+
+#[test]
+fn an_amend_that_keeps_the_order_s_place_keeps_the_bars_that_count_for_it() {
+    let mut venue = venue_under(RestingFill::TradeThrough);
+    order(&mut venue, "buy", Side::Buy, "95");
+    advance(&mut venue, time(30));
+    super::amend::amended(&super::amend::amend(
+        &mut venue,
+        "buy",
+        AmendPatch::default().with_quantity(d("0.5")),
+    ));
+
+    assert_eq!(
+        observe(&mut venue, minute_bar("100", "101", "94", "100"), time(60)),
+        filled("buy", "95"),
+        "a smaller quantity keeps its place, queued at 0, when the bar began"
+    );
+}
+
+#[test]
+fn an_amend_that_loses_the_order_s_place_loses_the_bar_it_was_amended_in() {
+    let mut venue = venue_under(RestingFill::TradeThrough);
+    order(&mut venue, "buy", Side::Buy, "95");
+    advance(&mut venue, time(30));
+    super::amend::amended(&super::amend::amend(
+        &mut venue,
+        "buy",
+        super::amend::price("96"),
+    ));
+
+    assert!(
+        observe(&mut venue, minute_bar("100", "101", "94", "100"), time(60)).is_empty(),
+        "a new price requeues it at 30, inside the bar"
+    );
+    assert_eq!(
+        observe(&mut venue, minute_bar("100", "101", "94", "100"), time(120)),
+        filled("buy", "96")
+    );
+}
+
+#[test]
+fn a_bar_holding_the_end_of_an_observed_session_does_not_open_the_next() {
+    // Tuesday noon in New York, inside the session; the order rests from there.
+    const TUE_NOON: &str = "2023-11-14T17:00:00Z";
+    let long_bar = |period: Duration| {
+        MarketObservation::new(traded("93")).with_bar(Some(
+            MarketBar::new(d("90"), d("96"), d("89"), d("93")).with_period(period),
+        ))
+    };
+
+    // A day long, stamped at Wednesday noon: its open traded at Tuesday noon, mid-session.
+    let mut venue = session_venue(RestingFill::TradeThrough, TUE_NOON);
+    order(&mut venue, "buy", Side::Buy, "95");
+    assert_eq!(
+        observe(&mut venue, long_bar(DAY), at("2023-11-15T17:00:00Z")),
+        filled("buy", "95")
+    );
+
+    // Thirty-six hours long, stamped at Thursday midnight, after Wednesday's close: it holds the
+    // end of Tuesday's session and all of Wednesday's, and its open is from Tuesday's.
+    let mut venue = session_venue(RestingFill::TradeThrough, TUE_NOON);
+    order(&mut venue, "buy", Side::Buy, "95");
+    assert_eq!(
+        observe(
+            &mut venue,
+            long_bar(Duration::from_secs(36 * 60 * 60)),
+            at("2023-11-16T05:00:00Z")
+        ),
+        filled("buy", "95")
+    );
+}
