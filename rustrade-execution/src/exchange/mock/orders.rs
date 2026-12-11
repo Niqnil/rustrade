@@ -708,13 +708,23 @@ impl OpenOrders {
         instrument: &InstrumentNameExchange,
         side: Side,
     ) -> impl Iterator<Item = &OpenOrder> + '_ {
+        self.resting_entries(instrument, side)
+            .map(|resting| &resting.order)
+    }
+
+    /// [`resting`](Self::resting), each order with what the book keeps beside it, such as when it
+    /// joined its queue ([`RestingOrder::queued_at`]).
+    pub fn resting_entries(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+    ) -> impl Iterator<Item = &RestingOrder> + '_ {
         self.queues
             .get(&(instrument.clone(), side))
             .into_iter()
             .flat_map(|queue| queue.values())
             // `by_id` and `queues` are written only together, so a queued id is always present.
             .filter_map(|cid| self.by_id.get(cid))
-            .map(|resting| &resting.order)
     }
 
     /// Takes `order` out of the held index, if it is still there.

@@ -12,7 +12,7 @@ use crate::{
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
     fill::{
-        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, SimFillConfig,
+        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, RestingFill, SimFillConfig,
         StaleMarketPolicy,
     },
     margin::SpotMarginConfig,
@@ -163,6 +163,15 @@ pub struct MockExecutionConfig {
     /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) to match.
     #[serde(default)]
     pub immediate_remainder: ImmediateRemainder,
+    /// What trade price the mock exchange takes as having filled a resting limit order: a print
+    /// on a feed with no book, and a bar's low or high.
+    ///
+    /// Defaults to [`RestingFill::TradeThrough`]: only a trade strictly through the limit fills
+    /// it, since a trade at the limit may have been an order ahead of it in the queue.
+    /// [`RestingFill::Touch`] fills it on a trade at the limit too. A book is judged at the touch
+    /// under both: see [`RestingFill`].
+    #[serde(default)]
+    pub resting_fill: RestingFill,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -366,6 +375,9 @@ pub struct MockExecutionConfig {
 ///   and cancels race, so a fixed value suits testing strategy logic and accounting better than
 ///   estimating fill rates against other participants.
 /// - Every request pays the same `to_venue`: a cancel is not faster or slower than a new order.
+/// - On a feed of bars, an order sent on a bar's close reaches the venue after the next bar began,
+///   so that bar's low and high do not count for it if it rests: see
+///   [`RestingFill`]'s "Which bars count for an order".
 /// - Market data has no leg here. Data replayed at the venue's own timestamps reaches the strategy
 ///   with no delay; data replayed at the times it was recorded as received already carries the
 ///   recorder's delay, so adding to it would count that delay twice.
@@ -443,6 +455,7 @@ impl MockExecutionConfig {
             halt_policy: HaltPolicy::default(),
             band_policy: BandPolicy::default(),
             immediate_remainder: ImmediateRemainder::default(),
+            resting_fill: RestingFill::default(),
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -530,6 +543,15 @@ impl MockExecutionConfig {
     pub fn with_immediate_remainder(self, immediate_remainder: ImmediateRemainder) -> Self {
         Self {
             immediate_remainder,
+            ..self
+        }
+    }
+
+    /// This config with its [`resting_fill`](Self::resting_fill) set to `resting_fill`.
+    #[must_use]
+    pub fn with_resting_fill(self, resting_fill: RestingFill) -> Self {
+        Self {
+            resting_fill,
             ..self
         }
     }
@@ -1914,6 +1936,30 @@ mod tests {
         json.as_object_mut().unwrap().remove("immediate_remainder");
         let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
         assert_eq!(read.immediate_remainder, ImmediateRemainder::Cancelled);
+    }
+
+    #[test]
+    fn a_stored_config_without_a_resting_fill_trades_through() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        );
+        assert_eq!(config.resting_fill, RestingFill::TradeThrough);
+
+        let config = config.with_resting_fill(RestingFill::Touch);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["resting_fill"], serde_json::json!("Touch"));
+        let read: MockExecutionConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.resting_fill, RestingFill::Touch);
+
+        json.as_object_mut().unwrap().remove("resting_fill");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.resting_fill, RestingFill::TradeThrough);
     }
 
     #[test]
