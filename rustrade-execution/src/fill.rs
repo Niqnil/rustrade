@@ -648,6 +648,67 @@ pub enum ImmediateRemainder {
     Expired,
 }
 
+/// What trade price a simulated venue takes as having filled a resting limit order, as
+/// [`MockExecutionConfig::resting_fill`] selects. Defaults to [`TradeThrough`](Self::TradeThrough).
+///
+/// # What it covers
+/// The trade prices a venue sees, which say what traded but not whose order it was:
+/// - **a trade print**, on a feed with no book: the observation's
+///   [`last_price`](crate::market::MarketSnapshot::last_price);
+/// - **a bar's extreme**: its [`low`](crate::market::MarketBar::low) for a resting buy, its
+///   [`high`](crate::market::MarketBar::high) for a resting sell.
+///
+/// Orders at one price fill in the order they arrived. A trade **at** a resting order's limit shows
+/// that some of the queue at that price traded, not that this order did; a trade **through** it
+/// shows that the whole queue at that price was taken first.
+///
+/// # What it does not cover
+/// A book is judged at the touch under both settings: an offer at or below a resting buy's limit
+/// fills it. A book cannot be locked, so an offer resting at the buy's own price means every bid
+/// at that price, this one included, was taken first.
+///
+/// Nor does it change an order that is marketable on arrival, which takes against the market it
+/// arrives to as before: on a feed with no book, an order arriving with the last trade at its limit
+/// still fills at once.
+///
+/// `#[non_exhaustive]`: other rules may be added.
+///
+/// Serialised as the variant's name (`"TradeThrough"`, `"Touch"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+///
+/// [`MockExecutionConfig::resting_fill`]: crate::client::mock::MockExecutionConfig::resting_fill
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum RestingFill {
+    /// Only a trade strictly through the limit fills it: below a buy's limit, above a sell's.
+    ///
+    /// The cautious reading: a trade at the limit may have been an order ahead of this one in the
+    /// queue at that price.
+    #[default]
+    TradeThrough,
+
+    /// A trade at the limit fills it too.
+    ///
+    /// The optimistic reading, as if this order were first in the queue at its price. Running a
+    /// backtest under both settings shows how much of a result depends on fills at the limit.
+    Touch,
+}
+
+impl RestingFill {
+    /// Whether a trade at `price` fills an order resting on `side` at `limit`, under this rule.
+    pub(crate) fn fills(self, side: Side, limit: Decimal, price: Decimal) -> bool {
+        match (self, side) {
+            (Self::TradeThrough, Side::Buy) => price < limit,
+            (Self::TradeThrough, Side::Sell) => price > limit,
+            (Self::Touch, Side::Buy) => price <= limit,
+            (Self::Touch, Side::Sell) => price >= limit,
+        }
+    }
+}
+
 impl NextBarPrice {
     /// The reference price `bar` gives an order on `side`.
     pub fn reference(self, side: Side, bar: &MarketBar) -> Decimal {

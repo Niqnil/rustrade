@@ -25,7 +25,7 @@ use crate::{
     },
     fill::{
         BandPolicy, FillContext, FillModel, HaltPolicy, ImmediateRemainder, MarketOrderTiming,
-        NextBarPrice, StaleMarketPolicy,
+        NextBarPrice, RestingFill, StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
@@ -757,7 +757,11 @@ pub enum VenueRegime {
 ///   limit is better (see below), and never reaches the
 ///   [`FillModel`] or the slippage. Deriving a better price from the book would credit price
 ///   improvement no resting order can obtain: a maker is paid the price it quoted, and improvement
-///   accrues to the aggressor that crossed it. Charged [`Liquidity::Maker`].
+///   accrues to the aggressor that crossed it. Charged [`Liquidity::Maker`]. The one exception is
+///   the first bar of a session that opens through the limit: an order that rested over the gap
+///   fills at the open, as an opening auction fills it. See [`RestingFill`] for what reaches a
+///   resting order: a book at the touch, and a print or a bar's low or high under the configured
+///   rule (trade-through by default), counting a bar only if it began once the order was queued.
 /// - **A market order held for the next bar**, under
 ///   [`MarketOrderTiming::NextBar`] — priced like a market order, but from the next bar's
 ///   reference price rather than the market it arrived to: the [`FillModel`] is handed that price
@@ -767,11 +771,14 @@ pub enum VenueRegime {
 ///   releases it, by the rules above: a market order as a market order, a limit order as one
 ///   marketable on arrival if that market crosses it and as a resting one if not.
 ///
-/// The marketable and resting rules agree exactly at the crossing point — an order arriving when
-/// `best_ask == limit` fills at the limit either way — and diverge only where the order genuinely
-/// is, or is not, marketable. Marketability is judged on `best_ask`/`best_bid`, falling back to
-/// `last_price` when the feed supplies no book: with the default `LastPriceFillModel` and a
-/// trades-only feed there is no book at all, so a book-only rule would never match anything.
+/// On a book the marketable and resting rules agree exactly at the crossing point — an order
+/// arriving when `best_ask == limit` fills at the limit either way — and diverge only where the
+/// order genuinely is, or is not, marketable. Marketability is judged on `best_ask`/`best_bid`,
+/// falling back to `last_price` when the feed supplies no book: with the default
+/// `LastPriceFillModel` and a trades-only feed there is no book at all, so a book-only rule would
+/// never match anything. On such a feed the two rules part at the limit itself under
+/// [`RestingFill::TradeThrough`]: an order arriving with the last trade at its limit takes at once,
+/// while one already resting there waits for a trade through it.
 ///
 /// An instrument's price band, where its feed reports one, tightens each of these rules: an
 /// order's limit is taken as no worse than the band's, a market order's as the band's own, so
@@ -805,7 +812,12 @@ pub enum VenueRegime {
 /// - **No opening auction.** Under a [`ClosedSessionPolicy`] other than `Off`, nothing matches
 ///   outside the instrument's session, and orders arriving then are held or refused as the policy
 ///   says. At the open, held orders fill against the first observation in the session, not at a
-///   single opening price.
+///   single opening price. The nearest the venue comes is a resting order on a bar feed, which the
+///   session's first bar fills at its open when the open trades through the limit; a print or a
+///   book at the open fills a resting order at its limit.
+/// - **No path within a bar.** A bar says how low and high the market went, not when, nor whether
+///   the low came before the high. A resting order the bar's extreme reaches fills, however
+///   briefly the price was there, and one a bar reaches on both sides fills on each.
 /// - **No reopening auction.** While a feed reports an instrument halted, paused or quoting only,
 ///   nothing on it matches, and orders arriving are held or refused as [`HaltPolicy`] says. At the
 ///   resume, orders fill against the first observation after it, not at a single cross price.
@@ -1163,6 +1175,9 @@ pub struct SimulatedVenue {
     /// How an order's unfilled immediate part ends. Fixed at construction from
     /// [`MockExecutionConfig::immediate_remainder`].
     immediate_remainder: ImmediateRemainder,
+    /// What trade price fills a resting limit order. Fixed at construction from
+    /// [`MockExecutionConfig::resting_fill`].
+    resting_fill: RestingFill,
     /// What this venue lends a spot order, or `None` for a cash account. Fixed at construction
     /// from [`MockExecutionConfig::spot_margin`]: turning it off would strand the loans it made.
     spot_margin: Option<SpotMarginConfig>,
@@ -1487,6 +1502,7 @@ impl SimulatedVenue {
             halt_policy: config.halt_policy,
             band_policy: config.band_policy,
             immediate_remainder: config.immediate_remainder,
+            resting_fill: config.resting_fill,
             spot_margin: config.spot_margin.clone(),
             fee_asset: config.fee_asset.clone(),
             margin_interest: None,
@@ -3264,6 +3280,9 @@ impl SimulatedVenue {
         // fills are bounded by.
         self.observe_reference(instrument, trade_price, reference, time_exchange);
         let closed = self.session_gates(instrument, time_exchange, bar.as_ref());
+        // Before the observation replaces what the venue last observed, which says where a bar of
+        // unknown length began and whether this one is the first of its session.
+        let resting_bar = bar.map(|bar| self.resting_bar(instrument, bar, time_exchange));
         let entry = self.market.entry(instrument.clone()).or_default();
         entry.observe_trading(&observation, time_exchange);
         // Before anything matches, so an observation that moves the band crosses against it.
@@ -3315,6 +3334,7 @@ impl SimulatedVenue {
                     events.append(&mut self.match_resting(
                         instrument,
                         snapshot,
+                        resting_bar.as_ref(),
                         band,
                         time_exchange,
                     ));
@@ -3325,6 +3345,7 @@ impl SimulatedVenue {
                     events.append(&mut self.match_resting(
                         instrument,
                         snapshot,
+                        resting_bar.as_ref(),
                         band,
                         time_exchange,
                     ));
@@ -3345,6 +3366,25 @@ impl SimulatedVenue {
         self.refresh_next_interest_if_loans_changed();
         self.report_debt_changes(&mut events);
         events
+    }
+
+    /// `bar`, observed for `instrument` at `at`, as its resting orders see it: see
+    /// [`RestingBar`]. Asked before the observation replaces what the venue last observed.
+    fn resting_bar(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        bar: MarketBar,
+        at: Timestamp,
+    ) -> RestingBar {
+        let began = match bar.period {
+            Some(period) => session::bar_start(at, period),
+            None => self.market.get(instrument).map(|last| last.time_exchange),
+        };
+        RestingBar {
+            bar,
+            began,
+            opens_session: self.opens_session(instrument, at, &bar),
+        }
     }
 
     /// Adds what `snapshot` and `bar` say `instrument` traded at, at `time_exchange`, to its
@@ -3594,11 +3634,14 @@ impl SimulatedVenue {
         events
     }
 
-    /// Fills every resting order on `instrument` that `snapshot` has moved to or through.
+    /// Fills every resting order on `instrument` that `snapshot`, and `bar` if the observation
+    /// carries one, have reached: see [`resting_reach`].
     ///
-    /// Walks each side best-first and stops at the first order that does not cross, which
-    /// [`OpenOrders::resting`]'s price-time ordering makes correct: the crossing test is monotone
-    /// in price down a side, so the first order that fails it is followed only by worse ones.
+    /// Walks each side best-first and stops at the first order nothing in the observation reaches,
+    /// which [`OpenOrders::resting`]'s price-time ordering makes correct: that test is monotone in
+    /// price down a side, so the first order that fails it is followed only by worse ones. An
+    /// order the observation reaches only through a bar that began before the order joined its
+    /// queue is passed over, and the walk goes on.
     ///
     /// # What crosses is the remainder
     /// A crossing order fills what is **left** of it: its quantity less whatever
@@ -3613,6 +3656,7 @@ impl SimulatedVenue {
         &mut self,
         instrument: &InstrumentNameExchange,
         snapshot: MarketSnapshot,
+        bar: Option<&RestingBar>,
         band: VenuePriceBand,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
@@ -3624,17 +3668,25 @@ impl SimulatedVenue {
         // That price is the order's limit, tightened by the price band's: an order priced through
         // the band crosses only a market within it, and fills at the band's limit, since its own
         // would trade beyond the band. Tightening keeps the crossing test monotone down a side.
+        let rule = self.resting_fill;
         let mut crossing: Vec<(ClientOrderId, Decimal)> = Vec::new();
         for side in [Side::Buy, Side::Sell] {
             let side_limit = band.limit_for(side);
             crossing.extend(
                 self.account
                     .orders()
-                    .resting(instrument, side)
-                    .map_while(|order| {
+                    .resting_entries(instrument, side)
+                    .map_while(|resting| {
+                        let order = &resting.order;
                         let bound = banded(side, order.price, side_limit)?;
-                        crosses(side, bound, &snapshot).then(|| (order.key.cid.clone(), bound))
-                    }),
+                        let queued_at = resting.queued_at();
+                        match resting_reach(rule, side, bound, &snapshot, bar, queued_at) {
+                            Reach::Beyond => None,
+                            Reach::PassedOver => Some(None),
+                            Reach::Fills(price) => Some(Some((order.key.cid.clone(), price))),
+                        }
+                    })
+                    .flatten(),
             );
         }
 
@@ -9158,7 +9210,8 @@ fn mid_or_last(snapshot: &MarketSnapshot) -> Option<Decimal> {
     }
 }
 
-/// Whether the market has moved to or through `limit` for an order resting on `side`.
+/// Whether the market has moved to or through `limit` for an order on `side` arriving to it:
+/// whether that order is marketable. A resting order is judged by [`resting_reach`] instead.
 ///
 /// Judged on the far side of the book -- an offer for a buy, a bid for a sell -- because that is
 /// what an order on this side trades against. A feed supplying no book at all falls back to
@@ -9175,6 +9228,86 @@ fn crosses(side: Side, limit: Decimal, market: &MarketSnapshot) -> bool {
             Some(best_bid) => best_bid >= limit,
             None => market.last_price.is_some_and(|last| last >= limit),
         },
+    }
+}
+
+/// A bar as the resting orders on its instrument see it. See [`resting_reach`].
+#[derive(Debug, Clone, Copy)]
+struct RestingBar {
+    bar: MarketBar,
+    /// When the bar began: its observation's instant less its
+    /// [`period`](MarketBar::period), else, for a bar of unknown length, the venue's previous
+    /// observation of the instrument. `None` if neither says.
+    began: Option<Timestamp>,
+    /// Whether the bar is the first observation of a session of the instrument's calendar: see
+    /// [`SimulatedVenue::opens_session`].
+    opens_session: bool,
+}
+
+/// How an observation meets one resting order. See [`resting_reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Nothing in the observation reaches the order, so nothing reaches a worse one on its side.
+    Beyond,
+    /// Only the bar reaches the order, and the bar began before the order joined its queue, so it
+    /// does not count for it. A worse order on its side, queued earlier, may still fill.
+    PassedOver,
+    /// The order fills, at this price.
+    Fills(Decimal),
+}
+
+/// How `market`, and `bar` if the observation carries one, meet an order resting on `side` at
+/// `bound`, which joined its queue at `queued_at`.
+///
+/// The order fills if any of these reach it:
+/// - **The book, at the touch:** the far side's best price at or through `bound`, whatever `rule`
+///   says. A book cannot be locked, so an offer at a resting buy's price means every bid at that
+///   price, this one included, was taken first.
+/// - **The bar's extreme, under `rule`:** its low for a buy, its high for a sell. Only a bar that
+///   began at or after `queued_at` counts: the order did not exist for what traded before it, and
+///   the order of the prices within the bar is unknown.
+/// - **The last trade, under `rule`,** on a feed whose snapshot has no far side. For an order the
+///   bar does not count for, this is the bar's close, which traded after the order joined.
+///
+/// It fills at `bound`, its limit or the band's better one, as the maker. The exception is a bar
+/// that opens a session and opens at or through `bound` under `rule`: an order that rested over
+/// the session's gap fills at the open, as an opening auction would fill it.
+fn resting_reach(
+    rule: RestingFill,
+    side: Side,
+    bound: Decimal,
+    market: &MarketSnapshot,
+    bar: Option<&RestingBar>,
+    queued_at: Timestamp,
+) -> Reach {
+    let far = match side {
+        Side::Buy => market.best_ask,
+        Side::Sell => market.best_bid,
+    };
+    let book = far.is_some_and(|far| RestingFill::Touch.fills(side, bound, far));
+    let last = far.is_none()
+        && market
+            .last_price
+            .is_some_and(|last| rule.fills(side, bound, last));
+    let extreme = bar.is_some_and(|bar| {
+        let extreme = match side {
+            Side::Buy => bar.bar.low,
+            Side::Sell => bar.bar.high,
+        };
+        rule.fills(side, bound, extreme)
+    });
+    if !(book || last || extreme) {
+        return Reach::Beyond;
+    }
+    let counted = bar.filter(|bar| bar.began.is_some_and(|began| queued_at <= began));
+    if !(book || last || (extreme && counted.is_some())) {
+        return Reach::PassedOver;
+    }
+    match counted {
+        Some(bar) if bar.opens_session && rule.fills(side, bound, bar.bar.open) => {
+            Reach::Fills(clamp_to_limit(side, bar.bar.open, bound))
+        }
+        _ => Reach::Fills(bound),
     }
 }
 
@@ -22511,6 +22644,7 @@ mod tests {
     mod options;
     mod order_rules;
     mod reference_band;
+    mod resting_fill;
     mod sell_out;
     mod session_close;
     mod snapshot;

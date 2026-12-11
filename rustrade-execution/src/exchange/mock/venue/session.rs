@@ -233,7 +233,7 @@ fn gates(
 }
 
 /// Where a bar ending at `at` that lasted `period` began, or `None` if before the clock reaches.
-fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
+pub(super) fn bar_start(at: Timestamp, period: Duration) -> Option<Timestamp> {
     let period = SignedDuration::try_from(period).ok()?;
     at.checked_sub(period).ok()
 }
@@ -298,6 +298,46 @@ impl SimulatedVenue {
                 .filter(|market| !observed_since(open, market.time_exchange, market.bar.as_ref()))
                 .map(|_| SessionHalt::Unobserved { opened: open }),
         }
+    }
+
+    /// Whether `bar`, observed for `instrument` at `at`, is the first observation of a session of
+    /// the instrument's calendar: it holds something from the session open at `at`, and nothing
+    /// the venue observed of the instrument before it does. Asked before the observation replaces
+    /// what the venue last observed.
+    ///
+    /// `false` for an instrument trading around the clock, which has no sessions to open, and,
+    /// with a warning the first time for the instrument, when its calendar cannot place `at`.
+    /// Read whatever the [`ClosedSessionPolicy`], since a calendar's sessions open under every
+    /// policy.
+    pub(super) fn opens_session(
+        &mut self,
+        instrument: &InstrumentNameExchange,
+        at: Timestamp,
+        bar: &MarketBar,
+    ) -> bool {
+        let Self {
+            session_rule,
+            session_rules,
+            session_cache,
+            market,
+            ..
+        } = self;
+        let Some(calendar) = session_rules
+            .get(instrument)
+            .or(session_rule.as_ref())
+            .and_then(SessionRule::calendar)
+        else {
+            return false;
+        };
+        let Some(SessionWindow::Open { open, .. }) =
+            session_cache.window(instrument, calendar.as_ref(), at)
+        else {
+            return false;
+        };
+        observed_since(open, at, Some(bar))
+            && !market
+                .get(instrument)
+                .is_some_and(|last| observed_since(open, last.time_exchange, last.bar.as_ref()))
     }
 
     /// Whether `instrument`'s session stops an observation stamped `at`, carrying `bar` if any,

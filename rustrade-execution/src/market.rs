@@ -89,8 +89,9 @@ impl MarketSnapshot {
 ///
 /// Carried **alongside** a [`MarketSnapshot`], like [`MarketDepth`], and only by a feed that has
 /// bars. A snapshot says where the market is now. A bar also says where it went over the period
-/// it covers, which is what a venue holding a market order for the next bar prices it from — see
-/// [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar).
+/// it covers: a venue fills a resting limit order on the bar's low or high (see
+/// [`RestingFill`](crate::fill::RestingFill)), and prices a market order it holds for the next bar
+/// from it (see [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar)).
 ///
 /// No volume: a venue does not need it to price a fill. A bar's instant is the observation's own,
 /// given beside it, and is when the bar **ended**: a completed bar is known only once its period is
@@ -106,6 +107,11 @@ impl MarketSnapshot {
 /// ending at the open, or beginning at the close, only touches the session and is outside it. A
 /// bar with a zero period is judged at its instant, as a print is. A bar with no period is taken
 /// as in the session whatever its instant, since its instant alone cannot say.
+///
+/// The period also says when the bar began, and so which resting orders its low and high count
+/// for: only those that joined their queue by then, since what traded before an order arrived
+/// could not have filled it. A bar with no period is taken to have begun at the venue's previous
+/// observation of the instrument, which is exact for a feed of contiguous bars and nothing else.
 ///
 /// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
 /// so build one with [`new`](Self::new).

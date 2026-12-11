@@ -283,6 +283,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The simulated venue fills a resting limit order on a trade through its limit, and on a
+  bar's low or high** (`rustrade-execution`, breaking for backtest results, #1205). Results
+  change for a backtest that rests limit orders on a feed of trades or bars:
+  - **A trade print at the limit no longer fills it** by default. On a feed with no book, a
+    resting buy fills only on a print below its limit, a sell only on one above it: a trade at
+    the limit may have been an order ahead of this one in the queue at that price. The new
+    `MockExecutionConfig::resting_fill` setting (`RestingFill`, in `fill`) selects the rule:
+    `TradeThrough` (the default) or `Touch`, which fills on a print at the limit as before.
+  - **A bar's low or high fills it, replacing its close.** A resting buy is tested against the
+    bar's low, a sell against its high, under the same setting, so a bar that dips through the
+    limit and closes above it now fills the order. There is no setting for the old close-only
+    test. The order still fills at its limit. The exception: on the first bar of a session (from
+    `MockExecutionConfig::sessions`) that opens through the limit, an order that rested over the
+    gap fills at the open. A bar counts only for orders that joined their queue by the time it
+    began, from its `period`, else the venue's previous observation. An order placed during a
+    bar is tested against that bar's close, which traded after it arrived.
+  - **Unchanged:** a book still fills a resting order at the touch (an offer at a buy's limit),
+    under either setting; an order marketable on arrival takes as before; market orders.
+
 - **`Expired` carries a reason, and the Binance stream reports an expiry as one**
   (`rustrade-execution`, breaking, #1183). `Expired` is `#[non_exhaustive]` and no longer derives `Constructor`: build one
   with `Expired::new(id, time_exchange, filled_quantity)`, as before, which sets no reason, and
