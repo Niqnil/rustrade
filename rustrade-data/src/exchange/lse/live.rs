@@ -382,7 +382,8 @@ pub(super) fn check_listings(exchange: ExchangeId, markets: &[SmolStr]) -> Resul
 ///
 /// # Errors
 /// Returns [`SocketError::Subscribe`] naming every requested symbol that is not an OSI contract
-/// symbol — an instrument that is not an option, or whose strike OSI cannot carry.
+/// symbol — an instrument that is not an option, or whose root, expiry or strike OSI cannot
+/// carry.
 pub(super) fn option_underlyings(
     exchange: ExchangeId,
     markets: &[SmolStr],

@@ -474,10 +474,10 @@ pub enum LseSymbolShape {
     /// [`MarketDataInstrumentKind::Option`] contract; the quote asset plays no part. The expiry is
     /// read as a UTC date, so an instant on the New York evening names the next day's contract.
     ///
-    /// An instrument that is not an option, or whose strike OSI cannot carry (more than three
-    /// decimal places, not positive, or 100,000 or more), has no OSI symbol. It is given a
-    /// descriptive non-OSI one instead, which the subscriber rejects by name before anything is
-    /// sent.
+    /// An instrument that is not an option, or whose contract OSI cannot carry (a root longer than
+    /// six characters, an expiry outside 2000–2099, or a strike with more than three decimal
+    /// places, not positive, or 100,000 or more), has no OSI symbol. It is given a descriptive
+    /// non-OSI one instead, which the subscriber rejects by name before anything is sent.
     OptionContract,
 }
 

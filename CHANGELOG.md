@@ -29,9 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A Massive or London Strategic Edge option instrument whose root is longer than six
     characters, or whose expiry falls outside 2000–2099, has no symbol, as one whose strike
     cannot be spelled already had none.
-  - On their streams, a symbol counts as an option contract only when its root is upper-case and
-    at most six characters, its `YYMMDD` names a real date and its strike is positive; a padded
-    symbol now counts too.
+  - On their streams, a symbol counts as an option contract only when its root is upper-case
+    printable ASCII of at most six characters, its `YYMMDD` names a real date and its strike is
+    positive; a padded symbol now counts too.
 
 - **An expired order says why** (`rustrade-execution`, `rustrade`, #1183). `Expired` gains
   `reason: Option<ExpiryReason>`, `None` where the venue gave none (Alpaca and IBKR never do).
