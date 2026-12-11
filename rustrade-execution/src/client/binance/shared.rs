@@ -2147,8 +2147,9 @@ fn canceled_reason(exchange: ExchangeId) -> Option<EndReason> {
 /// [`InactiveOrderState::OpenFailed`]. Shared by the lookup of an order that ended
 /// ([`convert_ended_order`]) and the response to placing one ([`placed_order_state`]).
 ///
-/// An expiry carries the reason `expiry_reason` works out, asked only then: see
-/// [`expiry_reason`]. A cancel carries `cancel_reason`.
+/// An expiry carries the reason `expiry_reason` works out, asked only then, because working it
+/// out logs an unknown code: see [`expiry_reason`]. A cancel carries `cancel_reason`, a plain value
+/// the caller already has.
 pub(crate) fn ended_order_state<AssetKey, InstrumentKey>(
     status: &str,
     expiry_reason: impl FnOnce() -> Option<EndReason>,

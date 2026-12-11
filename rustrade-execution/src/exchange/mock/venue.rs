@@ -4910,10 +4910,9 @@ impl SimulatedVenue {
     }
 
     /// Cancels every open order, resting or held, on an instrument `on` selects, for `reason`,
-    /// releasing what
-    /// each held, as `[balance, cash flow.., order]` per order, or `[order]` for one that held
-    /// nothing. The cash flows report the interest an order's loan was charged when it was placed,
-    /// if it borrowed. By client order id, so every run cancels in the same order.
+    /// releasing what each held, as `[balance, cash flow.., order]` per order, or `[order]` for
+    /// one that held nothing. The cash flows report the interest an order's loan was charged when
+    /// it was placed, if it borrowed. By client order id, so every run cancels in the same order.
     fn cancel_orders(
         &mut self,
         on: impl Fn(&InstrumentNameExchange) -> bool,
@@ -4933,8 +4932,7 @@ impl SimulatedVenue {
     }
 
     /// Cancels each order of `cids` the venue holds, in that order, for `reason`, releasing what
-    /// each held, and
-    /// reports each as [`cancel_unfilled`](Self::cancel_unfilled) does.
+    /// each held, and reports each as [`cancel_unfilled`](Self::cancel_unfilled) does.
     fn cancel_each(
         &mut self,
         cids: Vec<ClientOrderId>,
@@ -4959,9 +4957,8 @@ impl SimulatedVenue {
     }
 
     /// Cancels an order the venue held and will not fill, for `reason`, and reports it: a resting
-    /// order whose
-    /// fill the account can no longer afford, a held order the market cannot price, or one a
-    /// liquidation or an expiry sell-out cancelled. An order the book had no size for ends as
+    /// order whose fill the account can no longer afford, a held order the market cannot price, or
+    /// one a liquidation or an expiry sell-out cancelled. An order the book had no size for ends as
     /// [`end_immediate`](Self::end_immediate) says instead.
     ///
     /// The released hold restates first, so a consumer applying the events in order never sees the

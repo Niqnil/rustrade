@@ -365,12 +365,13 @@ pub struct Cancelled {
     /// [`EndReason::Requested`] when the account asked for the cancel; any other reason is one the
     /// venue gave for cancelling the order itself.
     ///
-    /// `None` is not a reason of its own: it says only that no cause was named. Alpaca reports
-    /// none for a cancel it did not answer to this client's request, and an immediate-or-cancel
-    /// remainder cancelled by Alpaca, IBKR or a simulated venue has none, as those venues name
-    /// none. So the same order can read [`Requested`](EndReason::Requested) in the answer to the
-    /// cancel request and `None` in a report the stream sent first. A state saved before this
-    /// field existed reads as `None`.
+    /// `None` is not a reason of its own: it says only that no cause was named. Alpaca's stream
+    /// and order lookups name no cause for any cancel, so they read `None` even for one this
+    /// client asked for; only the answer to that request reads `Requested`. An
+    /// immediate-or-cancel remainder cancelled by Alpaca, IBKR or a simulated venue has none, as
+    /// those venues name none. So the same order can read [`Requested`](EndReason::Requested) in
+    /// the answer to the cancel request and `None` in a report the stream sent first. A state
+    /// saved before this field existed reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }
@@ -565,8 +566,8 @@ pub enum EndReason {
     /// The account was liquidated, which cancelled its open orders.
     ///
     /// Reported by Hyperliquid (`liquidatedCanceled`) and by a simulated venue liquidating a margin
-    /// account, both as a cancel. Binance reports a liquidation's ending as
-    /// [`ExchangeCancelled`](Self::ExchangeCancelled).
+    /// account, both as a cancel. Binance names no liquidation cause: its own cancels, as in a
+    /// liquidation, may read [`ExchangeCancelled`](Self::ExchangeCancelled).
     Liquidation,
     /// The order was reduce-only and would no longer reduce the position, as when the position
     /// closed while it rested.
@@ -588,11 +589,12 @@ pub enum EndReason {
     /// cancel.
     VaultWithdrawal,
     /// A corporate action on the instrument, such as a stock split, cancelled the order rather
-    /// than adjust it.
+    /// than adjust it, or could not adjust it.
     ///
     /// Reported by a simulated venue, as a cancel, for the orders a split cancels under its
-    /// [`SplitAction`](crate::client::mock::SplitAction). No live client reads it yet: Alpaca and
-    /// IBKR name no reason for such a cancel.
+    /// [`SplitAction`](crate::client::mock::SplitAction), and for an order the split would adjust
+    /// whose hold the account can no longer afford at the adjusted terms. No live client reads it
+    /// yet: Alpaca and IBKR name no reason for such a cancel.
     CorporateAction,
     /// The order was post-only and would have taken liquidity.
     ///

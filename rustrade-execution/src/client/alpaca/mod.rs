@@ -9032,6 +9032,8 @@ mod tests {
             let Ok(cancelled) = response.state else {
                 panic!("expected Ok, got {:?}", response.state);
             };
+            // Alpaca names no cause for a cancel, whoever asked for it.
+            assert_eq!(cancelled.reason, None);
             cancelled.filled_quantity
         };
 
@@ -15820,6 +15822,8 @@ mod tests {
             );
             assert_eq!(expiry.filled_quantity, Some(dec!(1)));
             assert_eq!(replacement.filled_quantity, Some(Decimal::ZERO));
+            // Alpaca names no cause for either: both also report its own actions.
+            assert_eq!((&cancelled.reason, &replacement.reason), (&None, &None));
             assert_eq!(
                 cancelled.time_exchange,
                 parse_timestamp("2026-10-01T15:00:00Z").unwrap(),
