@@ -18674,6 +18674,42 @@ mod tests {
         );
     }
 
+    /// A limit order held below a stale market is held at its limit with the maker's fee. Released
+    /// into a market that crosses it, it would take and pay the taker's fee, which an account
+    /// holding only the maker's hold cannot afford, so it is cancelled for want of funds.
+    #[test]
+    fn a_held_limit_order_the_account_cannot_afford_as_a_taker_is_cancelled_for_want_of_funds() {
+        // 95 at the maker's 0.02% is 95.019: all the account has.
+        let config = spot_config("10", "95.019", maker_taker_fee())
+            .with_stale_market(StaleMarketPolicy::Wait { max_age: MAX_AGE });
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        advance(&mut venue, time(1));
+        assert!(observe(&mut venue, 1, traded("100")).is_empty());
+        advance(&mut venue, time(12));
+        let outcome = venue.open_order(limit_request("held", Side::Buy, "1", "95", gtc()));
+        assert_eq!(
+            balance_of(&outcome.events[0]).balance.free,
+            Decimal::ZERO,
+            "held at its limit, as a maker"
+        );
+
+        // A trade at 95 crosses it: taking 1 at 95 costs 95.095 with the taker's 0.1%.
+        let events = observe(&mut venue, 20, traded("95"));
+
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(balance_of(&events[0]).balance.free, d("95.019"));
+        assert!(
+            matches!(
+                &order_of(&events[1]).state,
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                    if cancelled.filled_quantity == Some(Decimal::ZERO)
+                        && cancelled.reason == Some(EndReason::InsufficientFunds)
+            ),
+            "{events:?}"
+        );
+        assert!(resting_on(&venue, Side::Buy).is_empty());
+    }
+
     #[test]
     fn an_immediate_or_cancel_or_fill_or_kill_limit_on_a_stale_market_is_rejected_whether_or_not_it_crosses()
      {

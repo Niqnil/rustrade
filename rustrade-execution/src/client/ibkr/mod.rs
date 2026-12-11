@@ -3228,16 +3228,9 @@ impl ExecutionClient for IbkrClient {
                 // correlate any fill events that arrive between now and when IB
                 // confirms the cancel. Removal happens in account_stream when
                 // OrderStatus::Cancelled is received.
-                // IBKR cancel_order returns no filled qty, so it is unknown here; the
-                // subsequent OrderStatus events report it.
                 OrderResponseCancel {
                     key,
-                    state: Ok(Cancelled::new(
-                        OrderId::new(format_smolstr!("{}", ib_order_id)),
-                        self.clock.now(),
-                        None,
-                    )
-                    .with_reason(Some(EndReason::Requested))),
+                    state: Ok(cancel_accepted(ib_order_id, self.clock.now())),
                 }
             }
             Ok(Err(e)) => {
@@ -4362,6 +4355,17 @@ fn cancelled_at_expiry(user_cancel: bool, time_in_force: &TimeInForce, at: Times
         }
 }
 
+/// The answer to a cancel IB accepted: cancelled at the account's request. IB's cancel call
+/// returns no filled quantity, so it is unknown here; the order statuses that follow report it.
+fn cancel_accepted(ib_order_id: i32, time_exchange: Timestamp) -> Cancelled {
+    Cancelled::new(
+        OrderId::new(format_smolstr!("{ib_order_id}")),
+        time_exchange,
+        None,
+    )
+    .with_reason(Some(EndReason::Requested))
+}
+
 /// Build an Order from IB OrderStatus using stored OrderContext.
 ///
 /// # IBKR Status Mapping
@@ -4936,6 +4940,16 @@ mod order_status_tests {
     use super::*;
     use crate::order::state::ActiveOrderState;
     use ibapi::orders::{OrderStatus, OrderStatusKind, PlaceOrder};
+
+    #[test]
+    fn an_accepted_cancel_is_answered_as_requested_with_its_fill_unknown() {
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        let cancelled = cancel_accepted(42, now);
+        assert_eq!(cancelled.id, OrderId::new("42"));
+        assert_eq!(cancelled.time_exchange, now);
+        assert_eq!(cancelled.filled_quantity, None);
+        assert_eq!(cancelled.reason, Some(EndReason::Requested));
+    }
 
     fn status(kind: OrderStatusKind, filled: f64) -> Result<PlaceOrder, ibapi::Error> {
         Ok(PlaceOrder::OrderStatus(OrderStatus {
