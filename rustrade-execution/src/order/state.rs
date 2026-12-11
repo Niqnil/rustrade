@@ -566,8 +566,8 @@ pub enum EndReason {
     /// The account was liquidated, which cancelled its open orders.
     ///
     /// Reported by Hyperliquid (`liquidatedCanceled`) and by a simulated venue liquidating a margin
-    /// account, both as a cancel. Binance names no liquidation cause: its own cancels, as in a
-    /// liquidation, may read [`ExchangeCancelled`](Self::ExchangeCancelled).
+    /// account, both as a cancel. Binance names no liquidation cause: an order it ends itself may
+    /// be reported as an expiry with [`ExchangeCancelled`](Self::ExchangeCancelled).
     Liquidation,
     /// The order was reduce-only and would no longer reduce the position, as when the position
     /// closed while it rested.
@@ -592,8 +592,9 @@ pub enum EndReason {
     /// than adjust it, or could not adjust it.
     ///
     /// Reported by a simulated venue, as a cancel, for the orders a split cancels under its
-    /// [`SplitAction`](crate::client::mock::SplitAction), and for an order the split would adjust
-    /// whose hold the account can no longer afford at the adjusted terms. No live client reads it
+    /// [`SplitAction`](crate::client::mock::SplitAction), for every order on an option of the
+    /// equity, and for an order the split would adjust whose hold the account can no longer afford
+    /// at the adjusted terms. No live client reads it
     /// yet: Alpaca and IBKR name no reason for such a cancel.
     CorporateAction,
     /// The order was post-only and would have taken liquidity.

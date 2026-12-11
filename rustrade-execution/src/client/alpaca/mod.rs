@@ -9009,7 +9009,8 @@ mod tests {
         assert!(response.state.is_ok());
     }
 
-    /// A `canceled` update carries what filled, and an unknown fill stays unknown, not zero.
+    /// A `canceled` update carries what filled, and an unknown fill stays unknown, not zero. It
+    /// names no reason, as Alpaca names none for any cancel.
     #[test]
     fn a_canceled_update_carries_its_fill_or_none() {
         let cancelled = |filled_qty: Option<&'static str>| {
