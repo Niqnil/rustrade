@@ -190,6 +190,28 @@ fn after_a_split_a_market_order_is_refused_rather_than_held_for_the_next_bar() {
     assert!(venue.account.orders().is_empty());
 }
 
+/// A split restates the volume of the bar the venue holds as it restates a size: multiplied by the
+/// ratio, as the same trading counted in the new shares.
+#[test]
+fn a_split_restates_the_held_bars_volume() {
+    let mut venue = quoted_venue();
+    advance(&mut venue, time(2));
+    let _ = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("49000", "49100")).with_bar(Some(
+            MarketBar::new(d("49000"), d("49200"), d("48900"), d("49050"))
+                .with_volume(Some(d("10"))),
+        )),
+        time(2),
+    );
+
+    let _ = apply_split(&mut venue, "split-1", 3);
+
+    let bar = venue.market(&instrument_name()).unwrap().bar.unwrap();
+    assert_eq!(bar.volume, Some(d("20")));
+    assert_eq!(bar.close, d("24525"));
+}
+
 #[test]
 fn after_a_split_the_market_values_holdings_but_trades_nothing_until_observed_again() {
     let mut venue = quoted_venue();

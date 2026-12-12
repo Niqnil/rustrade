@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::{
+    fee::{CompositeFeeModel, FeeBasis, FeeComponent},
     fill::{BarShare, BarShareError, RestingFill, RestingLiquidity},
     market::MarketTrade,
     order::state::Filled,
@@ -407,6 +408,101 @@ fn a_part_fill_reprices_what_the_remainder_holds_under_a_fee_charged_on_the_fill
     assert_eq!(free(&venue, quote()), d("9524.905"));
 }
 
+/// A fee capped per order is charged on the parts until the cap is reached, and the remainder
+/// holds only what is left of the cap: free cash stays at what the order held when it rested, part
+/// after part.
+#[test]
+fn a_remainder_holds_only_what_is_left_of_a_fee_capped_per_order() {
+    let capped_fee = FeeModelConfig::Composite(
+        CompositeFeeModel::new(vec![
+            FeeComponent::new(FeeBasis::PerContract(d("1"))).with_max_per_order(d("4")),
+        ])
+        .unwrap(),
+    );
+    let mut venue = venue_with(
+        spot_config("10", "10000", capped_fee),
+        RestingFill::TradeThrough,
+        capped("0.1"),
+    );
+    rest(&mut venue, "buy", Side::Buy, "5", "95");
+    // 5 * 95, and the fee of 5 capped at 4.
+    assert_eq!(free(&venue, quote()), d("9521"));
+
+    let events = observe(&mut venue, print("94", "2"), time(1));
+    assert_eq!(trades_in(&events)[0].fees.fees, d("2"));
+    // 2 * 95 and 2 paid; the 3 left hold 3 * 95 and the 2 left of the cap.
+    assert_eq!(total(&venue, quote()), d("9808"));
+    assert_eq!(free(&venue, quote()), d("9521"));
+
+    let events = observe(&mut venue, print("94", "1"), time(2));
+    assert_eq!(trades_in(&events)[0].fees.fees, d("1"));
+    // The 2 left hold 2 * 95 and the 1 left of the cap.
+    assert_eq!(total(&venue, quote()), d("9712"));
+    assert_eq!(free(&venue, quote()), d("9521"));
+}
+
+/// A part the account can no longer afford, its fee having risen since the order rested, cancels
+/// the order, as a whole fill that cannot be afforded does, and fills nothing.
+#[test]
+fn a_part_the_account_cannot_afford_after_a_fee_rise_cancels_the_order() {
+    let mut venue = venue_with(
+        spot_config("0", "2.5", fee_change_at_2("1", "2")),
+        RestingFill::TradeThrough,
+        capped("0.1"),
+    );
+    // 1 and the fee of 1 in effect now.
+    rest(&mut venue, "buy", Side::Buy, "1", "1");
+
+    // Half of it would cost 0.5 and a fee of 1, and the half left would hold 0.5 and 1: 3 in all.
+    let events = observe(&mut venue, print("0.9", "0.5"), time(3));
+
+    assert!(fills(&events).is_empty(), "{events:?}");
+    match last_order(&events) {
+        OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+            assert_eq!(cancelled.reason, Some(EndReason::InsufficientFunds));
+        }
+        other => panic!("expected the order cancelled, got: {other:?}"),
+    }
+    assert_eq!(free(&venue, quote()), d("2.5"));
+    assert!(resting_on(&venue, Side::Buy).is_empty());
+}
+
+/// An order cancelled because it can no longer pay for its part spends nothing of the print, so
+/// the order behind it still gets the size.
+#[test]
+fn a_part_cancelled_for_want_of_funds_leaves_the_print_to_the_next_order() {
+    let mut venue = venue_with(
+        spot_config("0", "3.5", fee_change_at_2("0", "1")),
+        RestingFill::TradeThrough,
+        capped("0.1"),
+    );
+    // Both rest at no fee: 2 and 1 held, 0.5 free.
+    rest(&mut venue, "first", Side::Buy, "2", "1");
+    rest(&mut venue, "second", Side::Buy, "1", "1");
+
+    // First's part of 1 would cost 1 and a fee of 1, and the 1 left would hold 1 and 1: 4, more
+    // than its 2 and the 0.5 free. Cancelled, it leaves the print's 1 to the second, which costs 2.
+    let events = observe(&mut venue, print("0.9", "1"), time(3));
+
+    assert_eq!(fills(&events), [fill("second", "1", "1")]);
+    assert!(resting_on(&venue, Side::Buy).is_empty());
+}
+
+/// A print is the evidence only if it reaches the order itself: a print above a resting buy says
+/// nothing traded at its limit, whatever last price the observation carries.
+#[test]
+fn a_print_that_does_not_reach_the_order_fills_nothing_under_the_cap() {
+    let mut venue = capped_venue();
+    rest(&mut venue, "buy", Side::Buy, "5", "95");
+
+    let observation = MarketObservation::new(traded("94"))
+        .with_trade(Some(MarketTrade::new(d("96")).with_size(Some(d("10")))));
+    let events = observe(&mut venue, observation, time(1));
+
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(resting_on(&venue, Side::Buy).len(), 1);
+}
+
 // --- Bars --------------------------------------------------------------------------------------
 
 #[test]
@@ -523,6 +619,26 @@ fn an_order_the_bar_does_not_count_for_is_given_the_bars_share_on_its_close() {
 
 // --- Book --------------------------------------------------------------------------------------
 
+/// An order the bar does not count for is reached by the bar's close or not at all: a last price
+/// the bar's close did not reach is not evidence that anything traded at its limit.
+#[test]
+fn an_order_the_bar_does_not_count_for_fills_nothing_on_a_last_price_its_close_did_not_reach() {
+    let mut venue = capped_venue();
+    rest(&mut venue, "buy", Side::Buy, "5", "95");
+
+    // The minute began before the order joined, its close is above the limit, and the last price
+    // the observation carries is below it.
+    let observation = MarketObservation::new(traded("94")).with_bar(Some(
+        MarketBar::new(d("96"), d("97"), d("93"), d("96"))
+            .with_period(MINUTE)
+            .with_volume(Some(d("100"))),
+    ));
+    let events = observe(&mut venue, observation, time(30));
+
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(resting_on(&venue, Side::Buy).len(), 1);
+}
+
 #[test]
 fn a_book_is_never_capped() {
     let mut venue = capped_venue();
@@ -633,6 +749,41 @@ fn a_part_fill_is_rounded_down_to_the_quantity_step_and_less_than_a_step_fills_n
     assert_eq!(filled_state(&events).filled_quantity, d("5"));
 }
 
+/// A print of at least what is left fills it whole, though what is left is off the quantity step:
+/// only a part is rounded down to the grid.
+#[test]
+fn a_print_of_at_least_the_remainder_fills_it_whole_off_the_quantity_step() {
+    // 0.01, below a step of 1, seeded from a live account.
+    let config = spot_config_holding(
+        "10",
+        "10000",
+        seeded_gtd("seeded", "95", time(0), time(1000)),
+    )
+    .with_order_rules(
+        instrument_name(),
+        OrderRules::new(
+            ValueRule::new(d("0"), d("0"), d("0")),
+            ValueRule::new(d("0"), d("0"), d("1")),
+            ValueRule::new(d("0"), d("0"), d("0")),
+            ValueRule::new(d("0"), d("0"), d("0")),
+        ),
+    )
+    .with_resting_fill(RestingFill::TradeThrough)
+    .with_resting_liquidity(capped("0.1"));
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(0));
+    let _ = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(traded("100")),
+        time(0),
+    );
+
+    let events = observe(&mut venue, print("94", "0.015"), time(1));
+
+    assert_eq!(fills(&events), [fill("seeded", "0.01", "95")]);
+    assert_eq!(filled_state(&events).filled_quantity, d("0.01"));
+}
+
 // --- How an order ends -------------------------------------------------------------------------
 
 #[test]
@@ -716,4 +867,24 @@ fn a_seeded_order_part_fills_and_its_remainder_stays_unheld() {
     assert_eq!(fills(&events), [fill("seeded", "0.006", "95")]);
     assert_eq!(total(&venue, quote()), d("9999.05"));
     assert_eq!(filled_state(&events).avg_price, None);
+}
+
+/// A seeded spot order held nothing, so a part it cannot pay for is a fixture that misstates the
+/// account, as for a whole fill of one.
+#[test]
+#[should_panic(expected = "seeded by `initial_state`")]
+fn a_part_of_a_seeded_order_the_account_cannot_pay_for_panics() {
+    let config = spot_config_holding("10", "0.1", seeded_gtd("seeded", "95", time(0), time(1000)))
+        .with_resting_fill(RestingFill::TradeThrough)
+        .with_resting_liquidity(capped("0.1"));
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(0));
+    let _ = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(traded("100")),
+        time(0),
+    );
+
+    // 0.004 at 95 is 0.38, more than the 0.1 the account has.
+    let _ = observe(&mut venue, print("94", "0.004"), time(1));
 }
