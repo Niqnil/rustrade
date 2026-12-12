@@ -365,13 +365,14 @@ pub struct Cancelled {
     /// [`EndReason::Requested`] when the account asked for the cancel; any other reason is one the
     /// venue gave for cancelling the order itself.
     ///
-    /// `None` is not a reason of its own: it says only that no cause was named. Alpaca's stream
-    /// and order lookups name no cause for any cancel, so they read `None` even for one this
-    /// client asked for; only the answer to that request reads `Requested`. An
-    /// immediate-or-cancel remainder cancelled by Alpaca, IBKR or a simulated venue has none, as
-    /// those venues name none. So the same order can read [`Requested`](EndReason::Requested) in
-    /// the answer to the cancel request and `None` in a report the stream sent first. A state
-    /// saved before this field existed reads as `None`.
+    /// `None` is not a reason of its own: it says only that no cause was named. Alpaca names no
+    /// cause for any cancel, so its stream and order lookups read
+    /// [`Requested`](EndReason::Requested) only for an order this client, any clone of it, has
+    /// asked Alpaca to cancel, and `None` for every other: a cancel from another session or
+    /// Alpaca's web app, one Alpaca or an exchange made itself, and one this client asked for
+    /// whose record has been forgotten, after more than 8,192 later cancel requests. An immediate-or-cancel remainder cancelled by Alpaca, IBKR or a
+    /// simulated venue has none, as those venues name none. A state saved before this field
+    /// existed reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }
@@ -551,9 +552,11 @@ pub enum EndReason {
     /// the simulated venue, which also sets it on the old order an amend replaced. Read from
     /// Hyperliquid's `canceled` status and Binance spot's `CANCELED`, which those venues report
     /// only for a cancel the account asked for, and from IBKR's `Cancelled` when this client
-    /// asked for it. Not from Binance margin's `CANCELED`, nor from Alpaca's `canceled` or
-    /// `replaced` on the stream or a lookup, which those venues do not say only the account
-    /// causes.
+    /// asked for it. Read from Alpaca's `canceled` on the stream or a lookup only for an order
+    /// this client asked Alpaca to cancel: Alpaca reports it for a cancel it or an exchange made
+    /// itself too, so a cancel asked for from another session or its web app reads no reason
+    /// there. Not from Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those
+    /// venues do not say only the account causes.
     Requested,
     /// The account set a deadline for its orders to be cancelled unless renewed (a dead man's
     /// switch), and it passed.

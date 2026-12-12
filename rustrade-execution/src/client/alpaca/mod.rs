@@ -121,10 +121,12 @@ use std::{borrow::Cow, num::NonZeroUsize, pin::Pin, str::FromStr, sync::Arc, tim
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
+mod cancel;
 mod exercise;
 mod origin;
 mod replace;
 
+use cancel::CancelsRequested;
 use origin::{OriginTracker, PlacedOrders, Route, Update};
 use replace::{ReplaceEvent, ReplaceFacts, ReplaceTracker};
 
@@ -1291,6 +1293,10 @@ pub struct AlpacaClient {
     /// The orders this client placed or saw listed open, whose fills the account stream reports
     /// without reading their origin. Shared by every clone and every account stream.
     placed: PlacedOrders,
+    /// The orders this client has asked Alpaca to cancel, whose `canceled` the account stream and
+    /// the lookups of an ended order report as [`EndReason::Requested`]. Shared by every clone and
+    /// every account stream.
+    cancels: CancelsRequested,
     /// The symbols a lookup found Alpaca lists, upper-cased, so a filtered read asks about each
     /// name once per client. Shared by every clone. Only listings are kept: a name Alpaca did not
     /// list is asked about again, in case it has been listed since.
@@ -1805,10 +1811,13 @@ where
 
 /// Execute a DELETE request, returning an order error on rejection.
 ///
-/// Handles 204 No Content (success) and other 4xx (API rejection, see [`parse_cancel_error`]).
-/// A 404 is read as the order not found only when it is Alpaca's not-found answer (see
-/// [`AlpacaApiError::is_not_found`]); any other is refused as [`not_found_refusal`] says. It
-/// waits and retries, and refuses a redirect, as [`send_rate_limited`] says.
+/// Handles 204 No Content (success) and other 4xx (API rejection, see [`parse_cancel_error`]). A
+/// 5xx is [`OrderError::Connectivity`], not a rejection: Alpaca may have carried the cancel out
+/// before it failed, so the outcome is unknown. A [`OrderError::Rejected`] answer therefore says
+/// the cancel was not carried out. A 404 is read as the order not found only when it is Alpaca's
+/// not-found answer (see [`AlpacaApiError::is_not_found`]); any other is refused as
+/// [`not_found_refusal`] says. It waits and retries, and refuses a redirect, as
+/// [`send_rate_limited`] says.
 async fn rest_delete_with_retry(
     rate_limiter: &RateLimitTracker,
     build_request: impl FnMut() -> reqwest::RequestBuilder,
@@ -1842,6 +1851,12 @@ async fn rest_delete_with_retry(
     // other 404 more likely means a wrong base URL, and must not read as an order already gone.
     if status == reqwest::StatusCode::NOT_FOUND && !api_err.is_not_found() {
         return Err(UnindexedOrderError::Rejected(not_found_refusal(&api_err)));
+    }
+
+    if status.is_server_error() {
+        return Err(UnindexedOrderError::Connectivity(
+            ConnectivityError::Socket(format!("Alpaca cancel error {status}: {}", api_err.message)),
+        ));
     }
 
     Err(parse_cancel_error(status, api_err.code, &api_err.message))
@@ -1881,6 +1896,7 @@ impl ExecutionClient for AlpacaClient {
             orders_url,
             known_live: KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
             placed: PlacedOrders::default(),
+            cancels: CancelsRequested::default(),
             listed: Arc::default(),
         }
     }
@@ -2213,8 +2229,11 @@ impl ExecutionClient for AlpacaClient {
     ///   [`AccountEventKind::OrderCancelled`] instead, with a warning, so its end is not lost.
     /// - **`canceled`**: an [`AccountEventKind::OrderCancelled`]. That includes an
     ///   immediate-or-cancel crypto order that filled nothing, which Alpaca sent on paper as an
-    ///   `expired` event while the order said `canceled`. Any other status is reported as an
-    ///   [`AccountEventKind::OrderCancelled`] too, with a warning.
+    ///   `expired` event while the order said `canceled`. Its reason is
+    ///   [`EndReason::Requested`] when this client asked Alpaca to cancel the order (see
+    ///   [`cancel_order`](ExecutionClient::cancel_order)), and none otherwise, as Alpaca names no
+    ///   cause: a cancel from another session or its web app reads none. Any other status is
+    ///   reported as an [`AccountEventKind::OrderCancelled`] too, with a warning, and no reason.
     ///
     /// # Rejected orders
     ///
@@ -2299,6 +2318,7 @@ impl ExecutionClient for AlpacaClient {
         let rate_limiter = self.rate_limiter.clone();
         let known = self.known_live.clone();
         let placed = self.placed.clone();
+        let cancels = self.cancels.clone();
         let instruments = instruments.to_vec();
 
         let cm_handle = tokio::spawn(connection_manager(
@@ -2309,6 +2329,7 @@ impl ExecutionClient for AlpacaClient {
             rate_limiter,
             known,
             placed,
+            cancels,
             instruments,
             Some(initial_ws),
         ));
@@ -2347,6 +2368,25 @@ impl ExecutionClient for AlpacaClient {
     /// cancelable), as [`ApiError::OrderNotLive`], so look the order up before treating it as
     /// cancelled. A repeat cancel of an order already cancelled is answered with success, as the
     /// first was.
+    ///
+    /// # An outcome unknown
+    ///
+    /// A request that fails in transport, times out, or is answered with a 5xx is
+    /// [`OrderError::Connectivity`]: Alpaca may have taken the cancel, so reconcile (the stream, or
+    /// [`ExecutionClient::fetch_open_orders`]) before sending it again. Only a refusal is
+    /// [`OrderError::Rejected`], and the cancel was not carried out.
+    ///
+    /// # Cancels asked for
+    ///
+    /// The client records the order as cancel-requested before it sends the request, so a
+    /// `canceled` on the account stream that arrives ahead of the request's answer is read too.
+    /// The record stands unless the request is refused, or an earlier one stood, and covers every
+    /// clone of the client and every account stream. A `canceled` for a recorded order, from the
+    /// stream or a lookup ([`OrderStatusClient::fetch_ended_orders`], a reconnect's check), is
+    /// reported with [`EndReason::Requested`]. Any other `canceled` has no reason, as Alpaca names
+    /// none: one asked for from another session or Alpaca's web app, one Alpaca or an exchange made
+    /// itself (time in force, a bracket's other legs), and one asked for by this client whose
+    /// record was forgotten after more than 8,192 later cancel requests.
     async fn cancel_order(
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
@@ -2382,6 +2422,9 @@ impl ExecutionClient for AlpacaClient {
         let http = self.http.clone();
         let url = format!("{base}/v2/orders/{order_id}");
 
+        // Recorded before the request is sent: the stream's `canceled` can arrive before the
+        // request's answer, and is reported as asked for only if the order is already recorded.
+        let requested = self.cancels.request(&order_id);
         match rest_delete_with_retry(&self.rate_limiter, || http.delete(&url)).await {
             Ok(()) => {
                 let exchange_order_id = OrderId(order_id);
@@ -2393,7 +2436,17 @@ impl ExecutionClient for AlpacaClient {
                         .with_reason(Some(EndReason::Requested))),
                 }
             }
-            Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
+            Err(e) => {
+                // An answer that refused the request shows this cancel did not happen: it was a
+                // 4xx, a redirect, or a 429 on every attempt, none of which Alpaca carried out. Any
+                // other error leaves the outcome unknown, a transport failure, a timeout or a
+                // 5xx, and the cancel may have landed, so the record stands. Without the refusal
+                // it stands in any case, which also keeps it if this future is dropped.
+                if matches!(e, UnindexedOrderError::Rejected(_)) {
+                    requested.refused();
+                }
+                crate::order::request::OrderResponseCancel { key, state: Err(e) }
+            }
         }
     }
 
@@ -3776,6 +3829,7 @@ async fn connection_manager(
     rate_limiter: Arc<RateLimitTracker>,
     known: SharedKnownLiveOrders,
     placed: PlacedOrders,
+    cancels: CancelsRequested,
     instruments: Vec<InstrumentNameExchange>,
     initial_ws: Option<WebSocket>,
 ) {
@@ -3897,8 +3951,15 @@ async fn connection_manager(
         // disconnect seen, from the start. Fill recovery has finished or given up above, so the
         // fills come first. Dropping this when the stream loop ends loses nothing, since each
         // lookup and each check is settled in one step as soon as it ends.
-        let order_checks =
-            run_order_checks(&http, &rate_limiter, &config, &known, &mut unchecked, &tx);
+        let order_checks = run_order_checks(
+            &http,
+            &rate_limiter,
+            &config,
+            &known,
+            &cancels,
+            &mut unchecked,
+            &tx,
+        );
         tokio::pin!(order_checks);
 
         // Resets the rolling heartbeat deadline, records the receive moment, and clears
@@ -3995,6 +4056,7 @@ async fn connection_manager(
                                 &tx,
                                 &dedup,
                                 &known,
+                                &cancels,
                                 &mut clock,
                                 &mut replaces,
                                 &mut origins,
@@ -4014,6 +4076,7 @@ async fn connection_manager(
                                         &tx,
                                         &dedup,
                                         &known,
+                                        &cancels,
                                         &mut clock,
                                         &mut replaces,
                                         &mut origins,
@@ -4398,6 +4461,9 @@ fn check_listen_ack(text: &str) -> bool {
 /// ending and a reconnect's check of it reach the consumer in the order they were decided, and the
 /// check reports only an order not already reported.
 ///
+/// A `canceled` event of an order in `cancels` is reported with [`EndReason::Requested`]: a cancel
+/// this client asked for (see [`convert_trade_update_at`]).
+///
 /// The time Alpaca stamped on a `trade_updates` event, of any kind, samples `clock` (see
 /// [`trade_update_time`]), duplicates included: each was stamped by Alpaca's clock before it
 /// arrived. A time this host filled in does not.
@@ -4415,6 +4481,7 @@ fn process_ws_text(
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
     dedup: &SharedDedupCache,
     known: &SharedKnownLiveOrders,
+    cancels: &CancelsRequested,
     clock: &mut VenueClock,
     replaces: &mut ReplaceTracker,
     origins: &mut OriginTracker,
@@ -4492,14 +4559,14 @@ fn process_ws_text(
             ) {
                 Route::Hold => {
                     let id = update.order.id.clone();
-                    let events = convert_trade_update_at(update, time)
+                    let events = convert_trade_update_at(update, time, cancels)
                         .into_iter()
                         .flatten()
                         .collect();
                     origins.hold(id, Update { facts, events }, tokio::time::Instant::now());
                 }
                 Route::Pass(origin) => {
-                    let converted = convert_trade_update_at(update, time)
+                    let converted = convert_trade_update_at(update, time, cancels)
                         .into_iter()
                         .flatten()
                         .map(|mut event| {
@@ -5112,11 +5179,12 @@ async fn fetch_order_lookup(
     http: reqwest::Client,
     rate_limiter: Arc<RateLimitTracker>,
     config: Arc<AlpacaConfig>,
+    cancels: CancelsRequested,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     Ok(
         match fetch_order_by_cid(&http, &rate_limiter, &config, &key).await? {
-            Some(order) => lookup_from_order(&order, &key),
+            Some(order) => lookup_from_order(&order, &key, &cancels),
             None => OrderLookup::Unknown,
         },
     )
@@ -5129,15 +5197,18 @@ async fn fetch_order_lookup_following_replaces(
     http: reqwest::Client,
     rate_limiter: Arc<RateLimitTracker>,
     config: Arc<AlpacaConfig>,
+    cancels: CancelsRequested,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     let Some(order) = fetch_order_by_cid(&http, &rate_limiter, &config, &key).await? else {
         return Ok(OrderLookup::Unknown);
     };
-    if let Some(found) = follow_replaces(&http, &rate_limiter, &config, &key, &order).await? {
+    if let Some(found) =
+        follow_replaces(&http, &rate_limiter, &config, &cancels, &key, &order).await?
+    {
         return Ok(found);
     }
-    Ok(lookup_from_order(&order, &key))
+    Ok(lookup_from_order(&order, &key, &cancels))
 }
 
 /// The order Alpaca holds under `key`'s client order id, read with
@@ -5176,8 +5247,12 @@ async fn fetch_order_by_cid(
 }
 
 /// How the order `order`, found under `key`, ended, if it has.
-fn lookup_from_order(order: &AlpacaOrderResponse, key: &UnindexedOrderKey) -> OrderLookup {
-    convert_ended_order(order, key).map_or(OrderLookup::NotEnded, |order| {
+fn lookup_from_order(
+    order: &AlpacaOrderResponse,
+    key: &UnindexedOrderKey,
+    cancels: &CancelsRequested,
+) -> OrderLookup {
+    convert_ended_order(order, key, cancels).map_or(OrderLookup::NotEnded, |order| {
         OrderLookup::Ended(Box::new(order))
     })
 }
@@ -5207,6 +5282,7 @@ async fn follow_replaces(
     http: &reqwest::Client,
     rate_limiter: &RateLimitTracker,
     config: &AlpacaConfig,
+    cancels: &CancelsRequested,
     key: &UnindexedOrderKey,
     asked: &AlpacaOrderResponse,
 ) -> Result<Option<OrderLookup>, UnindexedClientError> {
@@ -5238,7 +5314,7 @@ async fn follow_replaces(
                 warn_replacement_unnamed(key, asked, &order.id);
                 return Ok(None);
             }
-            _ => return Ok(Some(replacement_lookup(&order, key, asked))),
+            _ => return Ok(Some(replacement_lookup(&order, key, asked, cancels))),
         }
     }
     warn!(
@@ -5272,6 +5348,7 @@ fn replacement_lookup(
     order: &AlpacaOrderResponse,
     key: &UnindexedOrderKey,
     asked: &AlpacaOrderResponse,
+    cancels: &CancelsRequested,
 ) -> OrderLookup {
     let renamed = UnindexedOrderKey {
         cid: alpaca_cid(order.client_order_id.as_deref(), &order.id),
@@ -5283,7 +5360,7 @@ fn replacement_lookup(
             listed.into_report()
         })
     } else {
-        convert_ended_order(order, &renamed)
+        convert_ended_order(order, &renamed, cancels)
             .map(|ended| OrderReport::state_only(ended.map_state(OrderState::Inactive)))
     };
     let Some(report) = report else {
@@ -5328,6 +5405,7 @@ async fn recover_alpaca_ended_orders(
     rate_limiter: &Arc<RateLimitTracker>,
     config: &Arc<AlpacaConfig>,
     known: &SharedKnownLiveOrders,
+    cancels: &CancelsRequested,
     unchecked: &mut UncheckedOrders,
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
 ) {
@@ -5354,6 +5432,7 @@ async fn recover_alpaca_ended_orders(
                 http.clone(),
                 rate_limiter.clone(),
                 config.clone(),
+                cancels.clone(),
                 key,
             )
         },
@@ -5370,6 +5449,7 @@ async fn run_order_checks(
     rate_limiter: &Arc<RateLimitTracker>,
     config: &Arc<AlpacaConfig>,
     known: &SharedKnownLiveOrders,
+    cancels: &CancelsRequested,
     unchecked: &mut UncheckedOrders,
     tx: &mpsc::UnboundedSender<UnindexedAccountEvent>,
 ) {
@@ -5382,12 +5462,14 @@ async fn run_order_checks(
             Some(due) => tokio::time::sleep_until(due).await,
             None => return std::future::pending().await,
         }
-        recover_alpaca_ended_orders(http, rate_limiter, config, known, unchecked, tx).await;
+        recover_alpaca_ended_orders(http, rate_limiter, config, known, cancels, unchecked, tx)
+            .await;
     }
 }
 
 /// How an order that has ended did end, from its REST order under `key`, the key it was asked for
-/// (see [`ended_order_state`]).
+/// (see [`ended_order_state`]). A `canceled` order in `cancels` is cancelled with
+/// [`EndReason::Requested`]: a cancel this client asked for.
 ///
 /// Returns `None` for an order still live (see [`order_status_is_live`]), including
 /// `done_for_day`, and, with a warning, for an order whose status is missing or unknown or that
@@ -5396,6 +5478,7 @@ async fn run_order_checks(
 fn convert_ended_order(
     o: &AlpacaOrderResponse,
     key: &UnindexedOrderKey,
+    cancels: &CancelsRequested,
 ) -> Option<UnindexedInactiveOrder> {
     let instrument = &key.instrument;
     let Some(status) = o.status.as_deref() else {
@@ -5419,6 +5502,8 @@ fn convert_ended_order(
         order.quantity,
         filled_qty,
         o.filled_avg_price.as_deref(),
+        // Read for a `canceled` order only: no other status is a cancel's end.
+        status == "canceled" && cancels.contains(&o.id),
     ) else {
         warn!(%instrument, cid = %key.cid, order_id = %o.id, status, "Alpaca order has a status this version does not know, treating it as not ended");
         return None;
@@ -5461,6 +5546,10 @@ fn order_status_is_live(status: &str) -> bool {
 /// what filled before, `None` when that is unknown; and `rejected` becomes
 /// [`InactiveOrderState::OpenFailed`]. Shared by the lookup of an order that ended
 /// ([`convert_ended_order`]) and the response to placing one ([`placed_order_state`]).
+///
+/// `cancel_requested` says this client asked Alpaca to cancel the order: a `canceled` order is then
+/// cancelled with [`EndReason::Requested`], and without a reason otherwise. It is not read for any
+/// other status. A placement's response cannot follow a cancel request, so it passes `false`.
 fn ended_order_state<AssetKey, InstrumentKey>(
     status: &str,
     order_id: OrderId,
@@ -5468,6 +5557,7 @@ fn ended_order_state<AssetKey, InstrumentKey>(
     quantity: Decimal,
     filled_qty: Option<Decimal>,
     filled_avg_price: Option<&str>,
+    cancel_requested: bool,
 ) -> Option<InactiveOrderState<AssetKey, InstrumentKey>> {
     Some(match status {
         // A filled order filled its whole quantity, whether or not `filled_qty` said so.
@@ -5477,10 +5567,15 @@ fn ended_order_state<AssetKey, InstrumentKey>(
             filled_qty.unwrap_or(quantity),
             alpaca_avg_price(filled_avg_price),
         )),
-        // Alpaca names no cause for either: it reports `canceled` both for a cancel the account
-        // asked for and for one it or an exchange made itself, and `replaced` both for the
-        // account's own replace and for an update it made itself on a market event.
-        "canceled" | "replaced" => {
+        // Alpaca names no cause: it reports `canceled` both for a cancel the account asked for
+        // and for one it or an exchange made itself, so only a cancel this client asked for is
+        // known (`cancel_requested`). `replaced` is reported both for the account's own replace
+        // and for an update Alpaca made itself on a market event, and has no reason.
+        "canceled" => InactiveOrderState::Cancelled(
+            Cancelled::new(order_id, time_exchange, filled_qty)
+                .with_reason(cancel_requested.then_some(EndReason::Requested)),
+        ),
+        "replaced" => {
             InactiveOrderState::Cancelled(Cancelled::new(order_id, time_exchange, filled_qty))
         }
         "expired" => InactiveOrderState::Expired(Expired::new(order_id, time_exchange, filled_qty)),
@@ -5520,6 +5615,7 @@ fn placed_order_state(
                 quantity,
                 filled_qty,
                 filled_avg_price,
+                false,
             ) {
                 return OrderState::Inactive(ended);
             }
@@ -6171,14 +6267,15 @@ fn ws_ended_snapshot(
 }
 
 /// The cancel of `order`, from a `trade_updates` payload, with what filled (`None` when unknown),
-/// under `cid` and `order_id`: for a `canceled` or `expired` event whose order's status is not
-/// `expired`, and for an ended order [`ws_ended_snapshot`] cannot build.
+/// under `cid` and `order_id`, and `reason`: for a `canceled` or `expired` event whose order's
+/// status is not `expired`, and for an ended order [`ws_ended_snapshot`] cannot build.
 fn ws_cancelled_event(
     order: &AlpacaOrderWs<'_>,
     instrument: InstrumentNameExchange,
     cid: ClientOrderId,
     order_id: OrderId,
     time_exchange: Timestamp,
+    reason: Option<EndReason>,
 ) -> UnindexedAccountEvent {
     let filled_qty = alpaca_filled_qty(&order.id, order.filled_qty);
     let response = crate::order::request::OrderResponseCancel {
@@ -6188,7 +6285,7 @@ fn ws_cancelled_event(
             StrategyId::unknown(),
             cid,
         ),
-        state: Ok(Cancelled::new(order_id, time_exchange, filled_qty)),
+        state: Ok(Cancelled::new(order_id, time_exchange, filled_qty).with_reason(reason)),
     };
     UnindexedAccountEvent::new(
         ExchangeId::AlpacaBroker,
@@ -6308,11 +6405,21 @@ fn trade_update_time(update: &AlpacaTradeUpdate<'_>) -> (Timestamp, TimeSource) 
     (Timestamp::now(), TimeSource::Host)
 }
 
-/// [`convert_trade_update_at`], reading the event's time itself.
+/// [`convert_trade_update_at`], reading the event's time itself, for a client that has asked for no
+/// cancel.
 #[cfg(test)]
 fn convert_trade_update(update: AlpacaTradeUpdate<'_>) -> [Option<UnindexedAccountEvent>; 2] {
+    convert_trade_update_with(update, &CancelsRequested::default())
+}
+
+/// [`convert_trade_update_at`], reading the event's time itself.
+#[cfg(test)]
+fn convert_trade_update_with(
+    update: AlpacaTradeUpdate<'_>,
+    cancels: &CancelsRequested,
+) -> [Option<UnindexedAccountEvent>; 2] {
     let time = trade_update_time(&update);
-    convert_trade_update_at(update, time)
+    convert_trade_update_at(update, time, cancels)
 }
 
 /// Convert a WebSocket trade_update event into rustrade AccountEvents.
@@ -6326,9 +6433,14 @@ fn convert_trade_update(update: AlpacaTradeUpdate<'_>) -> [Option<UnindexedAccou
 /// against a live one; emitting the execution first keeps the easy ordering.
 ///
 /// The events are stamped with the event's time and its source, read by [`trade_update_time`].
+///
+/// An order whose status is `canceled` is cancelled with [`EndReason::Requested`] if its order id
+/// is in `cancels`, a cancel this client asked for, and without a reason otherwise: Alpaca names
+/// none. An `expired` or `replaced` order never has one here.
 fn convert_trade_update_at(
     update: AlpacaTradeUpdate<'_>,
     (time_exchange, time_source): (Timestamp, TimeSource),
+    cancels: &CancelsRequested,
 ) -> [Option<UnindexedAccountEvent>; 2] {
     // Early exit for unrecognised event types before incurring allocations for
     // instrument/order_id/cid — those are wasted for unknown events.
@@ -6499,6 +6611,11 @@ fn convert_trade_update_at(
                      reported as OrderCancelled"
                 );
             }
+            // Read for a `canceled` status only, as a lookup is: an order whose status is neither
+            // that nor `expired` has no known cause, and an `expired` one that did not parse is
+            // still an expiry.
+            let reason = (order.status == "canceled" && cancels.contains(&order.id))
+                .then_some(EndReason::Requested);
             [
                 Some(ws_cancelled_event(
                     order,
@@ -6506,6 +6623,7 @@ fn convert_trade_update_at(
                     cid,
                     order_id,
                     time_exchange,
+                    reason,
                 )),
                 None,
             ]
@@ -6533,6 +6651,7 @@ fn convert_trade_update_at(
                         cid,
                         order_id,
                         time_exchange,
+                        None,
                     ))
                 }),
                 None,
@@ -7326,7 +7445,9 @@ impl OrderStatusClient for AlpacaClient {
     /// Looks each order up with `GET /v2/orders:by_client_order_id`, up to 8 at a time.
     ///
     /// `filled` is reported as fully filled with `filled_avg_price`, `canceled` and `replaced` as
-    /// cancelled, `expired` as expired and `rejected` as open failed. An order replaced is not
+    /// cancelled (`canceled` with [`EndReason::Requested`] if this client asked Alpaca to cancel
+    /// the order, see [`cancel_order`](ExecutionClient::cancel_order), and `replaced` without a
+    /// reason), `expired` as expired and `rejected` as open failed. An order replaced is not
     /// followed to its replacement, which has ids of its own, as each order returned carries the
     /// key it was asked for: an [`account_snapshot`](ExecutionClient::account_snapshot) lists the
     /// replacement linked to it while it is open, and the reconnect's check of
@@ -7343,6 +7464,7 @@ impl OrderStatusClient for AlpacaClient {
                 self.http.clone(),
                 self.rate_limiter.clone(),
                 self.config.clone(),
+                self.cancels.clone(),
                 key,
             )
         })
@@ -9111,7 +9233,7 @@ mod tests {
     }
 
     /// A `canceled` update carries what filled, and an unknown fill stays unknown, not zero. It
-    /// names no reason, as Alpaca names none for any cancel.
+    /// names no reason when this client asked for no cancel, as Alpaca names none.
     #[test]
     fn a_canceled_update_carries_its_fill_or_none() {
         let cancelled = |filled_qty: Option<&'static str>| {
@@ -9134,7 +9256,7 @@ mod tests {
             let Ok(cancelled) = response.state else {
                 panic!("expected Ok, got {:?}", response.state);
             };
-            // Alpaca names no cause for a cancel, whoever asked for it.
+            // Alpaca names no cause for a cancel, and this client asked for none.
             assert_eq!(cancelled.reason, None);
             cancelled.filled_quantity
         };
@@ -9143,6 +9265,176 @@ mod tests {
         assert_eq!(cancelled(Some("0")), Some(Decimal::ZERO));
         assert_eq!(cancelled(None), None);
         assert_eq!(cancelled(Some("not a number")), None);
+    }
+
+    /// The end the stream reports for `event` on the order `id`, whose status is `status`, as
+    /// converted by a client that has asked to cancel the orders in `cancels`: what kind of report
+    /// it is, and its reason.
+    fn end_reported(
+        event: &str,
+        status: &str,
+        id: &str,
+        cancels: &CancelsRequested,
+    ) -> (&'static str, Option<EndReason>) {
+        let mut order = make_order_ws(id, "AAPL", "buy", "1");
+        order.status = SmolStr::new(status);
+        let update = AlpacaTradeUpdate {
+            event: SmolStr::new(event),
+            execution_id: None,
+            previous_execution_id: None,
+            order,
+            price: None,
+            qty: None,
+            timestamp: Some("2025-04-18T14:30:00Z"),
+        };
+        let event = sole_event(convert_trade_update_with(update, cancels))
+            .expect("an end produces an event");
+        match event.kind {
+            AccountEventKind::OrderCancelled(response) => match response.state {
+                Ok(cancelled) => ("cancel", cancelled.reason),
+                Err(error) => panic!("expected a cancel, got {error:?}"),
+            },
+            AccountEventKind::OrderSnapshot(
+                rustrade_integration::collection::snapshot::Snapshot(report),
+            ) => match report.order.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    ("cancelled snapshot", cancelled.reason)
+                }
+                OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
+                    ("expired snapshot", expired.reason)
+                }
+                state => panic!("expected an ended order, got {state:?}"),
+            },
+            kind => panic!("expected an end, got {kind:?}"),
+        }
+    }
+
+    /// A `canceled` order is cancelled with `Requested` when this client asked Alpaca to cancel
+    /// it, and without a reason when it did not: another session's or Alpaca's own cancel.
+    #[test]
+    fn a_canceled_update_is_requested_only_for_an_order_this_client_asked_to_cancel() {
+        let cancels = CancelsRequested::default();
+        drop(cancels.request("asked"));
+        assert_eq!(
+            end_reported("canceled", "canceled", "asked", &cancels),
+            ("cancel", Some(EndReason::Requested))
+        );
+        assert_eq!(
+            end_reported("canceled", "canceled", "not-asked", &cancels),
+            ("cancel", None)
+        );
+        // Recorded before the request is answered, and still while it is in flight.
+        let in_flight = cancels.request("in-flight");
+        assert_eq!(
+            end_reported("canceled", "canceled", "in-flight", &cancels),
+            ("cancel", Some(EndReason::Requested))
+        );
+        drop(in_flight);
+        // A refused request did not cancel the order.
+        cancels.request("refused").refused();
+        assert_eq!(
+            end_reported("canceled", "canceled", "refused", &cancels),
+            ("cancel", None)
+        );
+        // Reading the end does not forget the record: a lookup may read the order after.
+        assert_eq!(
+            end_reported("canceled", "canceled", "asked", &cancels),
+            ("cancel", Some(EndReason::Requested))
+        );
+    }
+
+    /// An expiry and a replace never read `Requested` on the stream, even for an order this client
+    /// asked to cancel: an order that expired was not cancelled, and Alpaca reports `replaced` for
+    /// its own updates too. An end whose status is neither names no cause either.
+    #[test]
+    fn an_expired_or_replaced_update_has_no_reason_even_for_an_order_asked_to_cancel() {
+        let cancels = CancelsRequested::default();
+        drop(cancels.request("asked"));
+        assert_eq!(
+            end_reported("expired", "expired", "asked", &cancels),
+            ("expired snapshot", None)
+        );
+        // A `canceled` event naming an order whose status is `expired` is an expiry.
+        assert_eq!(
+            end_reported("canceled", "expired", "asked", &cancels),
+            ("expired snapshot", None)
+        );
+        assert_eq!(
+            end_reported("replaced", "replaced", "asked", &cancels),
+            ("cancelled snapshot", None)
+        );
+        assert_eq!(
+            end_reported("canceled", "pending_cancel", "asked", &cancels),
+            ("cancel", None)
+        );
+        assert_eq!(
+            end_reported("expired", "pending_cancel", "asked", &cancels),
+            ("cancel", None)
+        );
+    }
+
+    /// An end reported as a cancel because its payload does not parse keeps its status's reading:
+    /// a replace has no reason.
+    #[test]
+    fn a_replaced_update_that_does_not_parse_has_no_reason_even_for_an_order_asked_to_cancel() {
+        let cancels = CancelsRequested::default();
+        drop(cancels.request("asked"));
+        let mut order = make_order_ws("asked", "AAPL", "sideways", "0");
+        order.status = SmolStr::new("replaced");
+        let update = AlpacaTradeUpdate {
+            event: SmolStr::new("replaced"),
+            execution_id: None,
+            previous_execution_id: None,
+            order,
+            price: None,
+            qty: None,
+            timestamp: Some("2025-04-18T14:30:00Z"),
+        };
+        let event = sole_event(convert_trade_update_with(update, &cancels))
+            .expect("an end produces an event");
+        let AccountEventKind::OrderCancelled(response) = event.kind else {
+            panic!("expected OrderCancelled, got {:?}", event.kind);
+        };
+        assert_eq!(response.state.map(|cancelled| cancelled.reason), Ok(None));
+    }
+
+    /// The account stream reports a `canceled` frame of an order this client asked to cancel as
+    /// `Requested`, through the same set the client's `cancel_order` records into.
+    #[test]
+    fn the_stream_reads_a_canceled_frame_against_the_clients_cancel_requests() {
+        let frame = |id: &str| {
+            format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"canceled","order":{{"id":"{id}","client_order_id":"c-{id}","symbol":"SPY","qty":"2","filled_qty":"0","side":"buy","type":"limit","limit_price":"100","time_in_force":"day","status":"canceled"}},"timestamp":"2025-04-18T14:31:00Z"}}}}"#
+            )
+        };
+        let cancels = CancelsRequested::default();
+        drop(cancels.request("asked"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dedup = new_dedup_cache();
+        let known = KnownLiveOrders::shared(ExchangeId::AlpacaBroker);
+        let mut clock = VenueClock::new();
+        let mut replaces = ReplaceTracker::default();
+        for id in ["asked", "not-asked"] {
+            process_ws_text(
+                &frame(id),
+                &tx,
+                &dedup,
+                &known,
+                &cancels,
+                &mut clock,
+                &mut replaces,
+                &mut origins_placing(&frame(id)),
+            );
+        }
+        let reasons: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| {
+                let AccountEventKind::OrderCancelled(response) = event.kind else {
+                    panic!("expected OrderCancelled, got {:?}", event.kind);
+                };
+                response.state.map(|cancelled| cancelled.reason)
+            })
+            .collect();
+        assert_eq!(reasons, [Ok(Some(EndReason::Requested)), Ok(None)]);
     }
 
     /// An update for an order whose status is `expired` (and a `canceled` event naming one) ends it
@@ -9316,6 +9608,63 @@ mod tests {
         }
     }
 
+    /// The state a lookup of the order `id`, found in `status`, reports, read against `cancels`.
+    fn looked_up_end(
+        id: &str,
+        status: &str,
+        cancels: &CancelsRequested,
+    ) -> Option<InactiveOrderState<AssetNameExchange, InstrumentNameExchange>> {
+        let key = OrderKey::new(
+            ExchangeId::AlpacaBroker,
+            InstrumentNameExchange::new("AAPL"),
+            StrategyId::new("strategy"),
+            ClientOrderId::new("c"),
+        );
+        let mut order = make_order_response(id, "AAPL");
+        order.status = Some(status.to_string());
+        convert_ended_order(&order, &key, cancels).map(|order| order.state)
+    }
+
+    /// A lookup of a `canceled` order reads `Requested` for an order this client asked Alpaca to
+    /// cancel, and no reason for any other. The order's other ends are read as before, whatever
+    /// the set holds: a `replaced` order, an expiry and a fill are not a cancel this client asked
+    /// for.
+    #[test]
+    fn a_looked_up_canceled_order_is_requested_only_if_this_client_asked_to_cancel_it() {
+        let cancels = CancelsRequested::default();
+        drop(cancels.request("asked"));
+        let reason = |id: &str, status: &str| match looked_up_end(id, status, &cancels) {
+            Some(InactiveOrderState::Cancelled(cancelled)) => Some(("cancelled", cancelled.reason)),
+            Some(InactiveOrderState::Expired(expired)) => Some(("expired", expired.reason)),
+            Some(InactiveOrderState::FullyFilled(_)) => Some(("filled", None)),
+            other => panic!("{status}: {other:?}"),
+        };
+
+        assert_eq!(
+            reason("asked", "canceled"),
+            Some(("cancelled", Some(EndReason::Requested)))
+        );
+        assert_eq!(reason("another", "canceled"), Some(("cancelled", None)));
+        assert_eq!(reason("asked", "replaced"), Some(("cancelled", None)));
+        assert_eq!(reason("asked", "expired"), Some(("expired", None)));
+        assert_eq!(reason("asked", "filled"), Some(("filled", None)));
+        // An order still live has not ended, asked to cancel or not.
+        assert!(looked_up_end("asked", "pending_cancel", &cancels).is_none());
+    }
+
+    /// An order's placement response cannot follow a cancel request of it, so an order that ended
+    /// in it reads without a reason.
+    #[test]
+    fn a_placement_response_that_ends_the_order_as_canceled_has_no_reason() {
+        let mut resp = make_order_response("placed", "AAPL");
+        resp.status = Some("canceled".to_string());
+        let state = placed_order_state(&resp, &InstrumentNameExchange::new("AAPL"), Decimal::ONE);
+        let OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) = state else {
+            panic!("expected a cancel, got {state:?}");
+        };
+        assert_eq!(cancelled.reason, None);
+    }
+
     /// An ended order whose `filled_qty` does not parse reports its fill unknown, not zero; a
     /// filled one filled its whole quantity regardless.
     #[test]
@@ -9330,7 +9679,7 @@ mod tests {
             let mut order = make_order_response("o1", "AAPL");
             order.status = Some(status.to_string());
             order.filled_qty = "not a number".to_string();
-            convert_ended_order(&order, &key).map(|order| order.state)
+            convert_ended_order(&order, &key, &CancelsRequested::default()).map(|order| order.state)
         };
 
         assert!(matches!(
@@ -10160,6 +10509,7 @@ mod tests {
                 &tx,
                 &new_dedup_cache(),
                 &known,
+                &CancelsRequested::default(),
                 &mut clock,
                 &mut ReplaceTracker::default(),
                 &mut origins_placing(frame),
@@ -10390,6 +10740,7 @@ mod tests {
                     &tx,
                     &dedup,
                     &known,
+                    &CancelsRequested::default(),
                     &mut VenueClock::new(),
                     &mut ReplaceTracker::default(),
                     &mut origins_placing(frame),
@@ -10417,6 +10768,7 @@ mod tests {
             &tx,
             &dedup,
             &known,
+            &CancelsRequested::default(),
             &mut VenueClock::new(),
             &mut ReplaceTracker::default(),
             &mut origins_placing(json),
@@ -10458,6 +10810,7 @@ mod tests {
                 &tx,
                 &new_dedup_cache(),
                 &known,
+                &CancelsRequested::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut origins_placing(&frame(field)),
@@ -10503,6 +10856,7 @@ mod tests {
                 &tx,
                 &dedup,
                 &known,
+                &CancelsRequested::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut origins_placing(frame),
@@ -12436,6 +12790,182 @@ mod tests {
             );
         }
 
+        /// The request to cancel the order `id`, of AAPL.
+        fn cancel_of<'a>(
+            instrument: &'a InstrumentNameExchange,
+            id: &str,
+        ) -> crate::order::request::OrderRequestCancel<ExchangeId, &'a InstrumentNameExchange>
+        {
+            crate::order::request::OrderRequestCancel {
+                key: OrderKey::new(
+                    ExchangeId::AlpacaBroker,
+                    instrument,
+                    StrategyId::new("test-strategy"),
+                    ClientOrderId::new("test-cid"),
+                ),
+                state: crate::order::request::RequestCancel {
+                    id: Some(VenueOrderId::Assigned(OrderId::new(id))),
+                },
+            }
+        }
+
+        /// Answer the one cancel of the order `id` with `answer`.
+        async fn mount_cancel(server: &MockServer, id: &str, answer: impl Respond + 'static) {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/v2/orders/{id}")))
+                .respond_with(answer)
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+
+        /// A cancel is recorded before it is sent, so a `canceled` on the stream that overtakes
+        /// the DELETE's answer is read as asked for, and the record stands once Alpaca has
+        /// accepted it.
+        #[tokio::test]
+        async fn a_cancel_is_recorded_before_it_is_sent_and_stands_once_accepted() {
+            use crate::client::ExecutionClient;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let server = MockServer::start().await;
+            let client = client_for(&server);
+            // Read when Alpaca receives the DELETE, before it answers.
+            let recorded_when_sent = Arc::new(AtomicBool::new(false));
+            let (cancels, seen) = (client.cancels.clone(), recorded_when_sent.clone());
+            mount_cancel(&server, "id-1", move |_: &Request| {
+                seen.store(cancels.contains("id-1"), Ordering::SeqCst);
+                ResponseTemplate::new(204)
+            })
+            .await;
+            assert!(!client.cancels.contains("id-1"));
+
+            let instrument = InstrumentNameExchange::new("AAPL");
+            let cancel = client.cancel_order(cancel_of(&instrument, "id-1")).await;
+
+            assert!(cancel.state.is_ok(), "{cancel:?}");
+            assert!(recorded_when_sent.load(Ordering::SeqCst), "recorded first");
+            assert!(client.cancels.contains("id-1"), "recorded once accepted");
+        }
+
+        /// The record is held while the DELETE is in flight, so the stream's `canceled` reads
+        /// `Requested` even when it arrives before the DELETE's answer.
+        #[tokio::test]
+        async fn a_canceled_event_that_overtakes_the_cancels_answer_reads_requested() {
+            use crate::client::ExecutionClient;
+            use crate::client::alpaca::tests::end_reported;
+
+            let server = MockServer::start().await;
+            let client = client_for(&server);
+            mount_cancel(
+                &server,
+                "id-1",
+                ResponseTemplate::new(204).set_delay(Duration::from_millis(500)),
+            )
+            .await;
+
+            let instrument = InstrumentNameExchange::new("AAPL");
+            let sending = {
+                let client = client.clone();
+                tokio::spawn(
+                    async move { client.cancel_order(cancel_of(&instrument, "id-1")).await },
+                )
+            };
+            let started = tokio::time::Instant::now();
+            while !client.cancels.contains("id-1") {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the cancel is recorded"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!sending.is_finished(), "recorded before the answer arrived");
+            assert_eq!(
+                end_reported("canceled", "canceled", "id-1", &client.cancels),
+                ("cancel", Some(EndReason::Requested))
+            );
+
+            let cancel = sending.await.unwrap();
+            assert!(cancel.state.is_ok(), "{cancel:?}");
+        }
+
+        /// A cancel Alpaca refuses was not carried out, so it is not recorded, and a `canceled`
+        /// that follows (by another session, or Alpaca) reads no reason. A record an earlier
+        /// request left stands.
+        #[tokio::test]
+        async fn a_cancel_alpaca_refuses_is_not_recorded() {
+            use crate::client::ExecutionClient;
+
+            let body = |code: i64, message: &str| {
+                ResponseTemplate::new(if code == 40410000 { 404 } else { 422 })
+                    .set_body_json(serde_json::json!({"code": code, "message": message}))
+            };
+            let refusals = [
+                (
+                    "filled",
+                    body(42210000, r#"order is already in "filled" state"#),
+                ),
+                ("not cancelable", body(42210000, "order not cancelable")),
+                ("unknown order", body(40410000, "order not found for id-1")),
+            ];
+            let instrument = InstrumentNameExchange::new("AAPL");
+            for (case, refusal) in refusals {
+                for earlier in [false, true] {
+                    let server = MockServer::start().await;
+                    let client = client_for(&server);
+                    mount_cancel(&server, "id-1", refusal.clone()).await;
+                    if earlier {
+                        drop(client.cancels.request("id-1"));
+                    }
+
+                    let cancel = client.cancel_order(cancel_of(&instrument, "id-1")).await;
+
+                    assert!(
+                        matches!(cancel.state, Err(OrderError::Rejected(_))),
+                        "{case}: {cancel:?}"
+                    );
+                    assert_eq!(
+                        client.cancels.contains("id-1"),
+                        earlier,
+                        "{case}, an earlier request: {earlier}"
+                    );
+                }
+            }
+        }
+
+        /// A cancel whose outcome is unknown stays recorded, as Alpaca may have carried it out: a
+        /// server error, and a request that timed out.
+        #[tokio::test]
+        async fn a_cancel_with_an_unknown_outcome_stays_recorded() {
+            use crate::client::ExecutionClient;
+
+            let instrument = InstrumentNameExchange::new("AAPL");
+
+            let server = MockServer::start().await;
+            let client = client_for(&server);
+            mount_cancel(
+                &server,
+                "id-1",
+                ResponseTemplate::new(500).set_body_json(serde_json::json!({"message": "oops"})),
+            )
+            .await;
+            let cancel = client.cancel_order(cancel_of(&instrument, "id-1")).await;
+            assert!(
+                matches!(cancel.state, Err(OrderError::Connectivity(_))),
+                "a server error is not a refusal: {cancel:?}"
+            );
+            assert!(client.cancels.contains("id-1"), "after a 5xx");
+
+            let server = MockServer::start().await;
+            let client = client_timing_out_after(&server, Duration::from_millis(200));
+            mount_cancel(&server, "id-1", too_slow(ResponseTemplate::new(204))).await;
+            let cancel = client.cancel_order(cancel_of(&instrument, "id-1")).await;
+            assert_eq!(
+                cancel.state,
+                Err(OrderError::Connectivity(ConnectivityError::Timeout))
+            );
+            assert!(client.cancels.contains("id-1"), "after a timeout");
+        }
+
         /// A mock server that would accept anything, and so records whether a redirect to it was
         /// followed.
         async fn redirect_target() -> MockServer {
@@ -12943,6 +13473,7 @@ mod tests {
                 Arc::new(RateLimitTracker::new()),
                 KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 PlacedOrders::default(),
+                CancelsRequested::default(),
                 Vec::new(),
                 None,
             ));
@@ -12989,6 +13520,7 @@ mod tests {
                 Arc::new(RateLimitTracker::new()),
                 KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 PlacedOrders::default(),
+                CancelsRequested::default(),
                 Vec::new(),
                 None,
             )
@@ -13085,6 +13617,7 @@ mod tests {
                 Arc::new(RateLimitTracker::new()),
                 KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 PlacedOrders::default(),
+                CancelsRequested::default(),
                 Vec::new(),
                 None,
             ));
@@ -15871,6 +16404,7 @@ mod tests {
                 &tx,
                 &dedup,
                 &known,
+                &CancelsRequested::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&super::amendment_frame(
@@ -16096,7 +16630,8 @@ mod tests {
             );
             assert_eq!(expiry.filled_quantity, Some(dec!(1)));
             assert_eq!(replacement.filled_quantity, Some(Decimal::ZERO));
-            // Alpaca names no cause for either: both also report its own actions.
+            // This client asked for no cancel, and Alpaca names no cause for either: both also
+            // report its own actions.
             assert_eq!((&cancelled.reason, &replacement.reason), (&None, &None));
             assert_eq!(
                 cancelled.time_exchange,
@@ -16115,6 +16650,107 @@ mod tests {
                         && order.key.instrument == InstrumentNameExchange::new("spy")),
                 "each carries the key it was asked for"
             );
+        }
+
+        /// A lookup reads a `canceled` order as `Requested` when this client asked Alpaca to cancel
+        /// it, through the client's own `cancel_order`, and without a reason when it did not.
+        #[tokio::test]
+        async fn fetch_ended_orders_reads_a_cancel_this_client_asked_for_as_requested() {
+            let server = MockServer::start().await;
+            for (cid, status) in [
+                ("asked", "canceled"),
+                ("another", "canceled"),
+                ("asked-replaced", "replaced"),
+            ] {
+                mount_lookup(&server, cid, ok(order_json(cid, "SPY", status, "0")), 1).await;
+            }
+            let client = client_for(&server);
+            for cid in ["asked", "asked-replaced"] {
+                drop(client.cancels.request(&format!("id-{cid}")));
+            }
+
+            let keys: Vec<_> = ["asked", "another", "asked-replaced"]
+                .into_iter()
+                .map(|cid| alpaca_key("SPY", cid))
+                .collect();
+            let ended = client.fetch_ended_orders(&keys).await.unwrap();
+
+            let mut reasons: Vec<_> = ended
+                .iter()
+                .map(|order| {
+                    let InactiveOrderState::Cancelled(cancelled) = &order.state else {
+                        panic!("a cancel: {order:?}");
+                    };
+                    (order.key.cid.0.as_str(), cancelled.reason.clone())
+                })
+                .collect();
+            reasons.sort_by_key(|(cid, _)| *cid);
+            assert_eq!(
+                reasons,
+                [
+                    ("another", None),
+                    ("asked", Some(EndReason::Requested)),
+                    ("asked-replaced", None),
+                ]
+            );
+        }
+
+        /// The reconnect's check reads an order held as live that ended `canceled` the same way,
+        /// and so does an order it follows a replace to.
+        #[tokio::test]
+        async fn the_reconnect_check_reads_a_cancel_this_client_asked_for_as_requested() {
+            let reason_of = |report: &UnindexedOrderReport| match &report.order.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    cancelled.reason.clone()
+                }
+                state => panic!("a cancel: {state:?}"),
+            };
+            let held = alpaca_key("SPY", "a");
+
+            // An order held as live that ended `canceled`.
+            for (asked, expected) in [(true, Some(EndReason::Requested)), (false, None)] {
+                let server = MockServer::start().await;
+                mount_spy_listing(&server, serde_json::json!([])).await;
+                mount_lookup(&server, "a", ok(order_json("a", "SPY", "canceled", "0")), 1).await;
+                let known = KnownLiveOrders::shared(ExchangeId::AlpacaBroker);
+                hold(&known, &held);
+                let cancels = CancelsRequested::default();
+                if asked {
+                    drop(cancels.request("id-a"));
+                }
+                let reported = check_once_with(&server, &known, &cancels).await;
+                let [report] = reported.as_slice() else {
+                    panic!("one report: {reported:?}");
+                };
+                assert_eq!(reason_of(report), expected, "asked: {asked}");
+            }
+
+            // An order replaced, whose replacement this client asked to cancel.
+            let server = MockServer::start().await;
+            mount_spy_listing(&server, serde_json::json!([])).await;
+            mount_lookup(
+                &server,
+                "a",
+                ok(chained_order_json("a", "replaced", None, Some("b"))),
+                1,
+            )
+            .await;
+            mount_read(
+                &server,
+                "b",
+                ok(chained_order_json("b", "canceled", Some("a"), None)),
+                1,
+            )
+            .await;
+            let known = KnownLiveOrders::shared(ExchangeId::AlpacaBroker);
+            hold(&known, &held);
+            let cancels = CancelsRequested::default();
+            drop(cancels.request("id-b"));
+            let reported = check_once_with(&server, &known, &cancels).await;
+            let [report] = reported.as_slice() else {
+                panic!("one report: {reported:?}");
+            };
+            assert_eq!(reason_of(report), Some(EndReason::Requested));
         }
 
         #[tokio::test]
@@ -16227,6 +16863,7 @@ mod tests {
                 &Arc::new(RateLimitTracker::new()),
                 &config,
                 &known,
+                &CancelsRequested::default(),
                 &mut unchecked,
                 &tx,
             )
@@ -16283,6 +16920,7 @@ mod tests {
                 &Arc::new(RateLimitTracker::new()),
                 &config,
                 &known,
+                &CancelsRequested::default(),
                 &mut unchecked,
                 &tx,
             )
@@ -16354,6 +16992,15 @@ mod tests {
             server: &MockServer,
             known: &SharedKnownLiveOrders,
         ) -> Vec<UnindexedOrderReport> {
+            check_once_with(server, known, &CancelsRequested::default()).await
+        }
+
+        /// [`check_once`] by a client that has asked to cancel the orders in `cancels`.
+        async fn check_once_with(
+            server: &MockServer,
+            known: &SharedKnownLiveOrders,
+            cancels: &CancelsRequested,
+        ) -> Vec<UnindexedOrderReport> {
             let mut unchecked = UncheckedOrders::default();
             unchecked.open(known.lock().instruments());
             let config = Arc::new(AlpacaConfig::with_base_url(
@@ -16367,6 +17014,7 @@ mod tests {
                 &Arc::new(RateLimitTracker::new()),
                 &config,
                 known,
+                cancels,
                 &mut unchecked,
                 &tx,
             )
@@ -17063,6 +17711,7 @@ mod tests {
                 &tx,
                 &dedup,
                 &known,
+                &CancelsRequested::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&frame("new", "0")),
@@ -17074,6 +17723,7 @@ mod tests {
                 &tx,
                 &dedup,
                 &known,
+                &CancelsRequested::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&frame("done_for_day", "1")),
@@ -17085,6 +17735,7 @@ mod tests {
                 &tx,
                 &dedup,
                 &known,
+                &CancelsRequested::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&frame("canceled", "1")),
@@ -17174,6 +17825,7 @@ mod tests {
                     &Arc::new(RateLimitTracker::new()),
                     &config,
                     &known,
+                    &CancelsRequested::default(),
                     &mut unchecked,
                     &tx,
                 ),
@@ -17220,6 +17872,7 @@ mod tests {
                     &Arc::new(RateLimitTracker::new()),
                     &config,
                     &known,
+                    &CancelsRequested::default(),
                     &mut unchecked,
                     &tx,
                 ),
@@ -17796,6 +18449,7 @@ mod tests {
             Arc::new(RateLimitTracker::new()),
             KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
             placed,
+            CancelsRequested::default(),
             Vec::new(),
             None,
         ));
@@ -18115,6 +18769,7 @@ mod tests {
                     &self.tx,
                     &self.dedup,
                     &self.known,
+                    &CancelsRequested::default(),
                     &mut self.clock,
                     &mut self.replaces,
                     &mut origins_placing(frame),

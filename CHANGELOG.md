@@ -154,8 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     documents it. Binance margin's has no reason: how a forced liquidation ends a margin
     account's orders is not documented.
   - IBKR: `Cancelled` is `Requested` when this client sent the cancel, else no reason.
-  - Alpaca: `canceled` and `replaced` from the stream or a lookup have no reason, since Alpaca
-    reports both for its own actions as well as the account's.
+  - Alpaca: `canceled` from the stream or a lookup is `Requested` for an order this client (any
+    clone of it) asked Alpaca to cancel, and has no reason otherwise, since Alpaca reports it for
+    its own actions and another session's as well as this client's. The client remembers its
+    last 8,192 cancel requests, each recorded before the request is sent, so a `canceled` that
+    arrives before the request's answer is read too. `replaced` has no reason.
   - The simulated venue: `Requested` for a cancel and for the order an amend replaced,
     `PostOnlyWouldTake`, `InsufficientFunds` for a fill the account can no longer afford,
     `Unpriceable` for a held order the market can no longer price, `Liquidation`,
@@ -628,6 +631,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs no code change where `EngineStateBuildError` is matched, since it is `#[non_exhaustive]`.
 
 ### Fixed
+
+- **An Alpaca cancel answered with a server error is reported as an unknown outcome**
+  (`rustrade-execution`, feature `alpaca`, #1214). A 5xx to `cancel_order` was reported as
+  `OrderError::Rejected(ApiError::OrderRejected(..))`, which reads as the cancel refused and the
+  order still working. Alpaca may have carried the cancel out before it failed, so it is now
+  `OrderError::Connectivity`, as a failure in transport is. Only a refusal (a 4xx, a redirect, a
+  429 on every attempt) is `Rejected`.
 
 - **A fill that arrives before an order's placement answer reaches the order's position when
   that answer ends the order part filled** (`rustrade`, #1208). An immediate-or-cancel order can
