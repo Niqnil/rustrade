@@ -657,13 +657,18 @@ pub enum ImmediateRemainder {
 /// # What it covers
 /// The trade prices a venue sees, which say what traded but not whose order it was:
 /// - **a trade print**, on a feed with no book: the observation's
-///   [`last_price`](crate::market::MarketSnapshot::last_price);
+///   [`last_price`](crate::market::MarketSnapshot::last_price). Under
+///   [`QueueModel::Displayed`] a print is also evidence on a feed with a book: see [`QueueModel`];
 /// - **a bar's extreme**: its [`low`](crate::market::MarketBar::low) for a resting buy, its
 ///   [`high`](crate::market::MarketBar::high) for a resting sell.
 ///
 /// Orders at one price fill in the order they arrived. A trade **at** a resting order's limit shows
 /// that some of the queue at that price traded, not that this order did; a trade **through** it
 /// shows that the whole queue at that price was taken first.
+///
+/// An order whose queue is known under [`QueueModel::Displayed`] is not judged by this rule for a
+/// print at or through its limit: the queue is, and `Touch` and `TradeThrough` do not differ for
+/// it. This rule then governs the orders whose queue is unknown, and bars.
 ///
 /// # Which bars count for an order
 /// A bar counts for an order only if it began once the order had joined its queue at the venue:
@@ -682,6 +687,10 @@ pub enum ImmediateRemainder {
 /// How much fills. A reached order fills its whole remainder unless the venue is configured with
 /// [`RestingLiquidity::Capped`], which limits it to what traded in the print or bar that reached
 /// it.
+///
+/// A trade at the limit is given to the order as if it were first in line at its price, unless the
+/// venue is configured with [`QueueModel::Displayed`], which puts the size the feed displays there
+/// ahead of it.
 ///
 /// A book is judged at the touch under both settings: an offer at or below a resting buy's limit
 /// fills it. A book cannot be locked, so an offer resting at the buy's own price means every bid
@@ -763,7 +772,8 @@ impl RestingFill {
 ///   both settings, since the size a book shows is what is left after trading, not what traded.
 ///   So a feed with a book, whether of quotes alone or of quotes and trades, fills a resting
 ///   order whole once its book reaches it, and the cap changes nothing there. It bites on a feed
-///   of trades with no book, and on a feed of bars.
+///   of trades with no book, on a feed of bars, and, under [`QueueModel::Displayed`], on the
+///   prints of a feed that has a book.
 /// - **An unsized print or bar is not capped, and warns.** A print whose size is not given, or a
 ///   bar whose volume is not, reaches the order as it does under `Unlimited`. The venue logs a
 ///   rate-limited warning, since a cap that quietly does not apply is not the one asked for.
@@ -775,8 +785,9 @@ impl RestingFill {
 ///   the cap needs a driver that reports each trade's size or each bar's volume.
 ///
 /// # Known limitations
-/// - **No queue.** What traded at or through a limit is given to this account's order as if it
-///   were first in line at its price.
+/// - **No queue**, unless the venue is configured with [`QueueModel::Displayed`]. What traded at
+///   or through a limit is given to this account's order as if it were first in line at its
+///   price.
 /// - **A bar's volume is not split by price.** The share is taken of the whole bar, whatever
 ///   part of it traded near the low or high, and a bar does not say when in it each price
 ///   traded.
@@ -805,6 +816,112 @@ pub enum RestingLiquidity {
         /// The share of a bar's volume that this account's resting orders may fill between them.
         bar_share: BarShare,
     },
+}
+
+/// Whether a simulated venue models what stands ahead of a resting limit order at its price, as
+/// [`MockExecutionConfig::resting_queue`] selects. Defaults to [`Ignored`](Self::Ignored).
+///
+/// Which prices reach an order is [`RestingFill`]'s question, and how much of its remainder fills
+/// is [`RestingLiquidity`]'s. This one is whose volume at its price fills first. The three are set
+/// separately and combine freely: [`RestingLiquidity::Unlimited`] with the queue on is meaningful,
+/// since the queue then decides how much of what traded at the price is this account's.
+///
+/// # What `Displayed` does
+/// An order that starts resting **at the touch or better**, on a feed that says the size displayed
+/// there, records that size as the quantity ahead of it. The feed's book is taken not to include
+/// this account's own orders, so they are not counted. While the order rests:
+/// - **A trade print at its price** spends what is ahead of it first, and the order fills only
+///   from the volume beyond: a print of 5 behind 3 ahead gives the order 2. What a print gave the
+///   queue stays spent, and the order keeps its place for the next one.
+///   For an order whose queue is known, this is how a print at its limit is judged whatever
+///   [`RestingFill`] says: `Touch` and `TradeThrough` no longer differ for it. [`RestingFill`]
+///   governs only the orders whose queue is unknown, and bars.
+/// - **A trade print through its price** shows the whole queue at that price was taken: it
+///   reaches the order, and clears what was ahead of it.
+/// - **A fall in the size displayed at its price** caps the quantity ahead at the new size.
+///   Whatever left the queue is assumed to have been behind the order, the cautious reading. The
+///   touch moving away from its price, so that its level is no longer displayed, clears it.
+/// - **A book at or through its limit** fills it whole as before, and is never capped.
+/// - **A bar** is judged as before, by [`RestingFill`] and [`RestingLiquidity`]: a bar carries
+///   no queue information.
+/// - **An amend that loses the order's priority** starts its queue again from the book as it
+///   then stands; one that keeps its place keeps the quantity ahead.
+/// - **This account's own orders at one price** share the print's size in the order they joined,
+///   so a later one is given what an earlier one leaves.
+///
+/// A fill leaves the order with nothing ahead of it: what it did not fill is first in line.
+///
+/// # When the quantity ahead is unknown
+/// An order is judged by [`RestingFill`] and [`RestingLiquidity`] as if the queue were ignored,
+/// and nothing moves until it is known, when:
+/// - it rests **behind the touch**, and it is not promoted when the book later moves to it;
+/// - the feed gives **no size** at its price, or no book at all;
+/// - it was **seeded** by the account's initial state: the venue never saw the book it joined.
+///   (An order restored from a snapshot of a venue that modelled the queue keeps the quantity it
+///   recorded.);
+/// - it was placed or amended while its instrument was halted or its session closed: a venue
+///   holds only the book it last observed, which is then stale;
+/// - a split restated its terms, which leaves the size it recorded in other units.
+///
+/// # What changes, and what does not
+/// - **On a feed with only a book, it changes no fills,** provided the snapshots carry no last
+///   price. A book reaches an order when the far side is at or through its limit, which is when
+///   the level it queued at is gone, and a shrinking queue fills nothing without a print. A
+///   snapshot with a last price beside a one-sided book, one side missing, is a price held, not
+///   a print: without the queue it can fill an order under [`RestingFill`], and an order with a
+///   known queue is not filled by it.
+/// - **On a feed with a book and trades, it adds fills.** Without the queue a print is evidence
+///   only on a feed that has no book, so a feed whose observations carry both fills a resting
+///   order only on a book cross. With the queue on, a print at or through an order's limit is
+///   evidence too: through it fills as under [`RestingFill`], and at it fills what the queue
+///   leaves. So `Displayed` makes fills more realistic, and it can make a backtest fill more,
+///   not less. An unknown queue falls back to [`RestingFill`] for a print too.
+/// - **A known queue is not filled by a price the venue merely holds.** A last price that no
+///   print or bar of the observation traded at moves no queue and fills no order whose queue is
+///   known.
+///
+/// # What a driver must do
+/// - **Deliver a print before the book update it belongs to.** A trade that takes size from the
+///   touch shows twice, as the print and as the smaller size the book then displays. The venue
+///   applies the print to the queue first, then caps it at the book, so in that order the size
+///   is counted once. The other way round counts it twice and fills the order too late. The
+///   venue does not guard against the other order.
+/// - **Report each print's size.** A print at an order's price that says no size fills nothing
+///   and moves no queue, and the venue logs a rate-limited warning: how much of it was ahead of
+///   the order is unknowable. Its size is what gives a queue anything to spend.
+/// - **Report the book's own size at the touch**, on the observations that carry the touch, and
+///   not a book that includes this account's orders.
+///
+/// # What it cannot see
+/// - **Hidden liquidity**, and an order's priority within a level beyond arrival time: the
+///   displayed size is the only measure of what is ahead.
+/// - **Cancellations ahead of the order** are taken as behind it, and so is every decrease of
+///   the displayed size, which is the cautious reading: the order waits for more traded volume.
+/// - **Only the touch.** The size at a level beyond it is not read, and an order behind the touch
+///   is never promoted to a known queue as the market moves to its price.
+/// - **How this account's own orders at one level stand to one another** beyond the order they
+///   joined in: a later order's quantity ahead leaves out an earlier one.
+///
+/// `#[non_exhaustive]`: other models may be added.
+///
+/// Serialised as the variant's name (`"Ignored"`, `"Displayed"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+///
+/// [`MockExecutionConfig::resting_queue`]: crate::client::mock::MockExecutionConfig::resting_queue
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum QueueModel {
+    /// No queue: what traded at or through a limit is given to this account's order as if it were
+    /// first in line at its price.
+    #[default]
+    Ignored,
+
+    /// What the feed displays at the touch is ahead of an order that joins there: see the type's
+    /// "What `Displayed` does".
+    Displayed,
 }
 
 /// A share of a bar's volume: more than zero, and at most one.

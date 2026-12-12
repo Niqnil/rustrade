@@ -285,6 +285,15 @@ impl AccountState {
         self.orders_open.queue_until(cid, until);
     }
 
+    /// Sets what stands ahead of the order resting under `cid` in its queue: see
+    /// [`OpenOrders::set_queue_ahead`].
+    ///
+    /// # Panics
+    /// As [`OpenOrders::set_queue_ahead`].
+    pub(crate) fn set_queue_ahead(&mut self, cid: &ClientOrderId, queue_ahead: Option<Decimal>) {
+        self.orders_open.set_queue_ahead(cid, queue_ahead);
+    }
+
     /// Counts one more client amend made to the order resting under `cid`: see
     /// [`OpenOrders::count_amend`].
     pub(crate) fn count_amend(&mut self, cid: &ClientOrderId) {

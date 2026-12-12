@@ -12,7 +12,7 @@ use crate::{
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
     fill::{
-        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, RestingFill,
+        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, QueueModel, RestingFill,
         RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
     margin::SpotMarginConfig,
@@ -181,6 +181,18 @@ pub struct MockExecutionConfig {
     /// [`RestingLiquidity`] for what it caps and what it leaves uncapped.
     #[serde(default)]
     pub resting_liquidity: RestingLiquidity,
+    /// Whether the mock exchange models what stands ahead of a resting limit order at its price.
+    ///
+    /// Defaults to [`QueueModel::Ignored`]: what traded at or through the limit goes to this
+    /// account's order as if it were first in line. [`QueueModel::Displayed`] puts the size the
+    /// feed displays at the touch ahead of an order that joins there, and fills it only from the
+    /// volume that trades beyond it. It needs a driver that reports the book's sizes and each
+    /// print's size, and delivers a print before the book update it belongs to: see
+    /// [`QueueModel`] for what it changes and what it cannot see. Set separately from
+    /// [`resting_fill`](Self::resting_fill) and [`resting_liquidity`](Self::resting_liquidity),
+    /// and combines with each.
+    #[serde(default)]
+    pub resting_queue: QueueModel,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -466,6 +478,7 @@ impl MockExecutionConfig {
             immediate_remainder: ImmediateRemainder::default(),
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
+            resting_queue: QueueModel::default(),
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -572,6 +585,15 @@ impl MockExecutionConfig {
     pub fn with_resting_liquidity(self, resting_liquidity: RestingLiquidity) -> Self {
         Self {
             resting_liquidity,
+            ..self
+        }
+    }
+
+    /// This config with its [`resting_queue`](Self::resting_queue) set to `resting_queue`.
+    #[must_use]
+    pub fn with_resting_queue(self, resting_queue: QueueModel) -> Self {
+        Self {
+            resting_queue,
             ..self
         }
     }
