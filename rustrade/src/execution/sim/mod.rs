@@ -2152,7 +2152,7 @@ mod tests {
         balance::{AssetBalance, Balance},
         client::mock::{MockExecutionConfig, VenueLatency},
         exchange::mock::VenueInstrumentMarket,
-        fill::{MarketOrderTiming, NextBarPrice, StaleMarketPolicy},
+        fill::{BarShare, MarketOrderTiming, NextBarPrice, RestingLiquidity, StaleMarketPolicy},
         holding_cost::DayCount,
         market::MarketSnapshot,
         order::{
@@ -5311,6 +5311,71 @@ mod tests {
                 "market",
                 "after_drain"
             ],
+        );
+    }
+
+    /// A trade of `amount` at `price`, `millis` in.
+    fn sized_market(millis: i64, price: Decimal, amount: Decimal) -> Timed<EngineEvent<DataKind>> {
+        Timed::new(
+            EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+                time_exchange: at(millis),
+                time_received: at(millis),
+                exchange: EXCHANGE,
+                instrument: instrument_key(),
+                kind: DataKind::Trade(PublicTrade {
+                    id: "t".into(),
+                    price,
+                    amount,
+                    side: None,
+                }),
+            })),
+            at(millis),
+        )
+    }
+
+    /// Under a volume cap, a feed's trade sizes reach the venue through the runner: a resting
+    /// order a small print reaches fills that much and keeps resting, and a later print fills the
+    /// rest and ends it.
+    #[tokio::test]
+    async fn a_capped_resting_order_fills_in_parts_from_the_sizes_of_the_feeds_trades() {
+        let config = config(0).with_resting_liquidity(RestingLiquidity::Capped {
+            bar_share: BarShare::new(dec!(0.1)).unwrap(),
+        });
+        let mut harness = Harness::with_config(
+            config,
+            vec![
+                market(10, dec!(200)),
+                sized_market(20, dec!(90), dec!(0.004)),
+                sized_market(30, dec!(90), dec!(5)),
+            ],
+        );
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        // 200 traded, so a bid at 100 rests, for 0.01.
+        harness.clock.advance_to(at(10));
+        harness.send_limit(dec!(100));
+
+        let events = harness.rest_events().await;
+        let quantities: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+                    kind: AccountEventKind::Trade(trade),
+                    ..
+                })) => Some(trade.quantity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quantities, vec![dec!(0.004), dec!(0.006)]);
+        assert_eq!(trade_prices(&events), vec![dec!(100), dec!(100)]);
+        assert!(
+            matches!(
+                last_order_state(&events),
+                OrderState::Inactive(InactiveOrderState::FullyFilled(_))
+            ),
+            "{:?}",
+            last_order_state(&events)
         );
     }
 

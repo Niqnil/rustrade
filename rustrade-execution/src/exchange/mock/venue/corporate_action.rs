@@ -1,7 +1,7 @@
 //! A corporate action applied to the venue. See [`SimulatedVenue::apply_corporate_action`].
 
 use super::{
-    NetPosition, Reentry, Release, SimulatedVenue, VenueInstrumentMarket, VenueOutcome,
+    NetPosition, Part, Reentry, Release, SimulatedVenue, VenueInstrumentMarket, VenueOutcome,
     booked_report, mid_or_last,
 };
 use crate::{
@@ -786,11 +786,11 @@ impl SimulatedVenue {
                     }
                 };
                 match reentry {
-                    Reentry::Entered {
+                    Reentry::Entered(Part {
                         committed,
                         trade,
                         remainder,
-                    } => {
+                    }) => {
                         debug_assert!(trade.is_none(), "an empty market crossed {cid}");
                         self.push_committed(events, committed, trade);
                         let Some(remainder) = remainder else {
@@ -992,6 +992,7 @@ fn restate_market(market: &VenueInstrumentMarket, ratio: Decimal) -> Option<Venu
             high: bar.high.checked_div(ratio)?,
             low: bar.low.checked_div(ratio)?,
             close: bar.close.checked_div(ratio)?,
+            volume: size(bar.volume)?,
             ..bar
         }),
         None => None,

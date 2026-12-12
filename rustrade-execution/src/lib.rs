@@ -149,7 +149,7 @@ pub use margin::{
 pub mod margin_debt;
 pub use margin_debt::{MarginDebtKind, MarginDebtUpdate};
 pub mod market;
-pub use market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot};
+pub use market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot, MarketTrade};
 pub mod notice;
 pub use notice::{AccountNotice, NoticeKind};
 pub mod order;

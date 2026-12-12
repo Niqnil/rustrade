@@ -93,10 +93,12 @@ impl MarketSnapshot {
 /// [`RestingFill`](crate::fill::RestingFill)), and prices a market order it holds for the next bar
 /// from it (see [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar)).
 ///
-/// No volume: a venue does not need it to price a fill. A bar's instant is the observation's own,
-/// given beside it, and is when the bar **ended**: a completed bar is known only once its period is
-/// over, so an observation stamped earlier would show prices from its own future. The four prices
-/// are taken as given: nothing checks that `low` and `high` bound the other two.
+/// A bar's [`volume`](Self::volume) is optional, and a venue prices a fill without it. Only a
+/// venue configured to cap what a resting order may fill reads it: see
+/// [`RestingLiquidity`](crate::fill::RestingLiquidity). A bar's instant is the observation's
+/// own, given beside it, and is when the bar **ended**: a completed bar is known only once its
+/// period is over, so an observation stamped earlier would show prices from its own future. The
+/// four prices are taken as given: nothing checks that `low` and `high` bound the other two.
 ///
 /// # The period
 /// How long the bar lasted, if the feed says: see [`with_period`](Self::with_period). A venue
@@ -134,6 +136,14 @@ pub struct MarketBar {
     /// not say. See the type's `# The period`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<Duration>,
+    /// How much traded over the bar's period, in the instrument's base units, if the feed says.
+    ///
+    /// `None` is "the feed does not say", which is not zero: some feeds (spot FX) publish no
+    /// volume at all. A bar that says `Some(0)` says nothing traded in it. A venue that caps a
+    /// resting order's fill by the bar's volume fills it uncapped from a bar with `None`, and
+    /// warns: see [`RestingLiquidity`](crate::fill::RestingLiquidity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Decimal>,
 }
 
 impl MarketBar {
@@ -145,6 +155,7 @@ impl MarketBar {
             low,
             close,
             period: None,
+            volume: None,
         }
     }
 
@@ -157,14 +168,51 @@ impl MarketBar {
             ..self
         }
     }
+
+    /// This bar, in which `volume` traded, or whose volume is unknown for `None`. See
+    /// [`volume`](Self::volume).
+    #[must_use]
+    pub fn with_volume(self, volume: Option<Decimal>) -> Self {
+        Self { volume, ..self }
+    }
+}
+
+/// One trade print: its price, and its size if the feed says. See [`MarketObservation::trade`].
+///
+/// `#[non_exhaustive]`, so build one with [`new`](Self::new).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct MarketTrade {
+    /// The price the trade printed at.
+    pub price: Decimal,
+    /// How much traded, in the instrument's base units, if the feed says.
+    ///
+    /// `None` is "the feed does not say", which a feed that publishes no sizes reports on every
+    /// print. It is not zero. A venue that caps a resting order's fill by the size traded fills
+    /// it uncapped from a print with `None`, and warns: see
+    /// [`RestingLiquidity`](crate::fill::RestingLiquidity).
+    pub size: Option<Decimal>,
+}
+
+impl MarketTrade {
+    /// A trade printed at `price`, of unknown size.
+    pub fn new(price: Decimal) -> Self {
+        Self { price, size: None }
+    }
+
+    /// This trade, of `size`, or of unknown size for `None`. See [`size`](Self::size).
+    #[must_use]
+    pub fn with_size(self, size: Option<Decimal>) -> Self {
+        Self { size, ..self }
+    }
 }
 
 /// One observation of one instrument's market, as a driver feeds it to a simulated venue through
 /// [`SimulatedVenue::apply_market`](crate::exchange::mock::SimulatedVenue::apply_market).
 ///
 /// Only [`snapshot`](Self::snapshot) is required. Everything else describes what the feed knows
-/// beyond it, and defaults to "nothing more": no size, no bar, and a live observation. Built
-/// with [`new`](Self::new) and the `with_` methods.
+/// beyond it, and defaults to "nothing more": no size, no trade, no bar, and a live observation.
+/// Built with [`new`](Self::new) and the `with_` methods.
 ///
 /// `#[non_exhaustive]`: what a feed can tell a venue grows, and each addition arrives as a new
 /// field with a default rather than as a new argument every driver must pass.
@@ -179,6 +227,10 @@ pub struct MarketObservation {
 
     /// The completed bar this observation carries, from a feed that has bars, and `None` from
     /// every other observation. See [`MarketBar`].
+    ///
+    /// An observation is a bar or a [`trade`](Self::trade), not both: under
+    /// [`RestingLiquidity::Capped`](crate::fill::RestingLiquidity::Capped) each draws its own
+    /// pool of size, so one carrying both would let a resting order trade more than either gave.
     pub bar: Option<MarketBar>,
 
     /// Whether this observation shows the market trading or quoting: a trade, a quote, or a bar
@@ -208,13 +260,15 @@ pub struct MarketObservation {
     /// [`BandPolicy`](crate::fill::BandPolicy) for what a venue does at the band.
     pub band: Option<VenuePriceBand>,
 
-    /// The price of a trade printed at this observation's time, when this observation is one
-    /// trade, and `None` otherwise: a quote, a bar, or any other report.
+    /// The trade this observation is, when it is one trade, and `None` otherwise: a quote, a bar,
+    /// or any other report.
     ///
-    /// [`snapshot`](Self::snapshot)'s `last_price` cannot stand in for it: a driver may fill that
-    /// from a mid-price or a bar's close. A venue that works out a reference from trades, a
-    /// [`ReferenceSource::TradeMean`](crate::rules::ReferenceSource::TradeMean), counts these.
-    pub trade_price: Option<Decimal>,
+    /// [`snapshot`](Self::snapshot)'s `last_price` cannot stand in for its price: a driver may
+    /// fill that from a mid-price or a bar's close. A venue that works out a reference from
+    /// trades, a [`ReferenceSource::TradeMean`](crate::rules::ReferenceSource::TradeMean), counts
+    /// these. A venue that caps a resting order's fill by what traded reads its size: see
+    /// [`RestingLiquidity`](crate::fill::RestingLiquidity).
+    pub trade: Option<MarketTrade>,
 
     /// The instrument's reference price as the venue publishes it, when this observation is a
     /// report of it, and `None` when it says nothing about it.
@@ -237,7 +291,7 @@ impl MarketObservation {
             fresh: true,
             trading: None,
             band: None,
-            trade_price: None,
+            trade: None,
             reference: None,
         }
     }
@@ -274,14 +328,10 @@ impl MarketObservation {
         Self { band, ..self }
     }
 
-    /// This observation, as a trade printed at `trade_price`, or as no trade for `None`. See
-    /// [`trade_price`](Self::trade_price).
+    /// This observation, as `trade`, or as no trade for `None`. See [`trade`](Self::trade).
     #[must_use]
-    pub fn with_trade_price(self, trade_price: Option<Decimal>) -> Self {
-        Self {
-            trade_price,
-            ..self
-        }
+    pub fn with_trade(self, trade: Option<MarketTrade>) -> Self {
+        Self { trade, ..self }
     }
 
     /// This observation, reporting the instrument's reference price as `reference`, or reporting

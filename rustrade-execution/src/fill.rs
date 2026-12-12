@@ -3,6 +3,7 @@ use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Debug, time::Duration};
+use thiserror::Error;
 
 /// Everything a [`FillModel`] may price from.
 ///
@@ -678,6 +679,10 @@ pub enum ImmediateRemainder {
 /// the next bar, before it arrived.
 ///
 /// # What it does not cover
+/// How much fills. A reached order fills its whole remainder unless the venue is configured with
+/// [`RestingLiquidity::Capped`], which limits it to what traded in the print or bar that reached
+/// it.
+///
 /// A book is judged at the touch under both settings: an offer at or below a resting buy's limit
 /// fills it. A book cannot be locked, so an offer resting at the buy's own price means every bid
 /// at that price, this one included, was taken first.
@@ -722,6 +727,139 @@ impl RestingFill {
             (Self::Touch, Side::Sell) => price >= limit,
         }
     }
+}
+
+/// How much of a resting limit order a simulated venue fills when the market reaches it, as
+/// [`MockExecutionConfig::resting_liquidity`] selects. Defaults to [`Unlimited`](Self::Unlimited).
+///
+/// Which prices reach an order is [`RestingFill`]'s question. This one is how much of the
+/// order's remainder they fill.
+///
+/// # What the cap measures
+/// Under [`Capped`](Self::Capped), a resting order that a trade print or a bar reaches fills at
+/// most what traded, shared by this account's resting orders on the instrument and spent
+/// once per observation:
+/// - **A trade print** gives the print's [`size`](crate::market::MarketTrade::size) to the
+///   orders it reaches under [`RestingFill`], best price first within a side. A size reached at
+///   the limit under [`RestingFill::Touch`] goes whole to this account's orders: with no queue
+///   modelled, nothing else is ahead of them.
+/// - **A bar** gives a share of its [`volume`](crate::market::MarketBar::volume), the
+///   [`bar_share`](Self::Capped::bar_share), to the orders its low or high reaches, or its close
+///   where the bar does not count for an order. The share is one pool for the whole bar, both
+///   sides together, so a bar reaching a resting buy at its low and a resting sell at its high
+///   gives the two at most that share between them, spent by whichever side's next order joined
+///   its queue earlier, each side still best price first. This account never trades more than
+///   the share of one bar's volume.
+///
+/// An order given less than its remainder fills that much and keeps resting, in its place in its
+/// queue: the rest is tested again on later observations until it fills or is cancelled. Each
+/// partial fill is reported as it happens, as a trade and the order's new open state. A fill of
+/// exactly the remainder ends the order as filled. Where the instrument has a quantity step (see
+/// [`OrderRules`](crate::rules::OrderRules)), a share is rounded down to it, and an order given
+/// less than a step is not filled.
+///
+/// # Where it does not cap
+/// - **A book is never capped.** An offer at or below a resting buy's limit fills it whole under
+///   both settings, since the size a book shows is what is left after trading, not what traded.
+///   So a feed with a book, whether of quotes alone or of quotes and trades, fills a resting
+///   order whole once its book reaches it, and the cap changes nothing there. It bites on a feed
+///   of trades with no book, and on a feed of bars.
+/// - **An unsized print or bar is not capped, and warns.** A print whose size is not given, or a
+///   bar whose volume is not, reaches the order as it does under `Unlimited`. The venue logs a
+///   rate-limited warning, since a cap that quietly does not apply is not the one asked for.
+/// - **A price with nothing traded at it does not fill.** The venue holds the last price it was
+///   told. An observation that is neither a print nor a bar leaves that price where it was, and
+///   is no evidence that more traded at it, so it fills nothing: otherwise an order part-filled
+///   by one print would fill the rest on the next quote. So a feed that reports prices alone, with
+///   no prints, bars or book, never fills a resting order under `Capped`, and nothing is logged:
+///   the cap needs a driver that reports each trade's size or each bar's volume.
+///
+/// # Known limitations
+/// - **No queue.** What traded at or through a limit is given to this account's order as if it
+///   were first in line at its price.
+/// - **A bar's volume is not split by price.** The share is taken of the whole bar, whatever
+///   part of it traded near the low or high, and a bar does not say when in it each price
+///   traded.
+/// - **An order the venue receives during a bar** is tested against that bar's close, and given
+///   the bar's whole share, though only what traded after it arrived could have filled it.
+///
+/// `#[non_exhaustive]`: other models may be added.
+///
+/// Serialised as the variant's name (`"Unlimited"`) or as `{"Capped": {"bar_share": "0.1"}}`.
+/// The names are a stored format: they are not renamed. A config naming a variant a build does
+/// not know does not deserialise in that build.
+///
+/// [`MockExecutionConfig::resting_liquidity`]: crate::client::mock::MockExecutionConfig::resting_liquidity
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum RestingLiquidity {
+    /// A resting order fills its whole remainder as soon as the market reaches it, however
+    /// little traded.
+    #[default]
+    Unlimited,
+
+    /// A resting order fills at most what traded: see the type's "What the cap measures".
+    Capped {
+        /// The share of a bar's volume that this account's resting orders may fill between them.
+        bar_share: BarShare,
+    },
+}
+
+/// A share of a bar's volume: more than zero, and at most one.
+///
+/// Zero would fill nothing, ever, and more than one would fill more than the bar traded.
+/// [`new`](Self::new) refuses either, and so does deserialising one. Serialised as a decimal
+/// string (`"0.1"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(try_from = "BarShareRepr", into = "BarShareRepr")]
+pub struct BarShare(Decimal);
+
+/// The serialised form of a [`BarShare`], before validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct BarShareRepr(#[serde(with = "rust_decimal::serde::str")] Decimal);
+
+impl BarShare {
+    /// The share `share`: `0.1` for a tenth of a bar's volume.
+    ///
+    /// # Errors
+    /// Returns [`BarShareError`] if `share` is zero or below, or above one.
+    pub fn new(share: Decimal) -> Result<Self, BarShareError> {
+        Self::try_from(BarShareRepr(share))
+    }
+
+    /// The share, as a fraction of a bar's volume.
+    pub fn get(&self) -> Decimal {
+        self.0
+    }
+}
+
+impl TryFrom<BarShareRepr> for BarShare {
+    type Error = BarShareError;
+
+    fn try_from(repr: BarShareRepr) -> Result<Self, Self::Error> {
+        match repr.0 > Decimal::ZERO && repr.0 <= Decimal::ONE {
+            true => Ok(Self(repr.0)),
+            false => Err(BarShareError::OutOfRange(repr.0)),
+        }
+    }
+}
+
+impl From<BarShare> for BarShareRepr {
+    fn from(share: BarShare) -> Self {
+        Self(share.0)
+    }
+}
+
+/// Why a [`BarShare`] was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum BarShareError {
+    /// A share of zero or below, which fills nothing, or above one, which fills more than the bar
+    /// traded.
+    #[error("bar share {0} is not above 0 and at most 1")]
+    OutOfRange(Decimal),
 }
 
 impl NextBarPrice {

@@ -24,14 +24,14 @@ use crate::{
         SpotFeeAsset,
     },
     fill::{
-        BandPolicy, FillContext, FillModel, HaltPolicy, ImmediateRemainder, MarketOrderTiming,
-        NextBarPrice, RestingFill, StaleMarketPolicy,
+        BandPolicy, BarShare, FillContext, FillModel, HaltPolicy, ImmediateRemainder,
+        MarketOrderTiming, NextBarPrice, RestingFill, RestingLiquidity, StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
     margin_debt::{MarginDebtKind, MarginDebtUpdate},
     market::{
-        MarketBar, MarketDepth, MarketObservation, MarketSnapshot, VenuePriceBand,
+        MarketBar, MarketDepth, MarketObservation, MarketSnapshot, MarketTrade, VenuePriceBand,
         VenueReferencePrice, VenueTradingState,
     },
     order::{
@@ -715,8 +715,10 @@ pub enum VenueRegime {
 ///   **part-filled**, carrying an [`Open::filled_quantity`] this venue did not produce: only the
 ///   remainder ever trades here, and a fill that completes it reports no `avg_price`, because the
 ///   price of the part that traded elsewhere is not something this venue can know. An order **this** venue part-filled
-///   before resting is the same shape, and reports no `avg_price` for the same reason — the two
-///   fills were struck at different prices and this state carries one of them.
+///   before resting, or part-filled while resting under [`RestingLiquidity::Capped`], is the same
+///   shape, and reports no `avg_price` for the same reason — the fills were struck at different
+///   prices, or may have been, and this state carries one of them. A caller who wants the mean
+///   price of such an order has its trades.
 /// - **A CFD position seeded by `initial_state` is where the venue's ledger starts, and must carry
 ///   an entry price.** Closing it credits the margin and realised PnL measured from that price, so
 ///   a position with `entry_price: None` is a mis-specified fixture, which
@@ -790,18 +792,24 @@ pub enum VenueRegime {
 ///   them by price then arrival, so *which* of them fills first is reproducible, but they are
 ///   matched against a book with no other participants in it — an order that crosses is never
 ///   waiting behind anyone.
-/// - **Only a taker is capped by size.** An order aggressing on arrival fills at most what
-///   [`VenueInstrumentMarket::depth`] says is on offer, and draws that down as it takes it. A
-///   **resting** order is not capped: when the market reaches it, it fills its whole remaining
-///   quantity at its limit however little traded there. Capping it honestly would need the volume
-///   that actually printed through the limit, which this venue's feed does not carry — a
-///   [`MarketSnapshot`] is a view of the market, not a record of what traded — and capping it by
+/// - **A taker is capped by the book's size, a resting order by what traded, and only if asked.**
+///   An order aggressing on arrival fills at most what [`VenueInstrumentMarket::depth`] says is on
+///   offer, and draws that down as it takes it. A **resting** order is capped only under
+///   [`RestingLiquidity::Capped`], an opt-in off by default: when the market reaches it, it then
+///   fills at most the size of the trade print, or the share of the bar's volume, that reached
+///   it, shared by this account's resting orders and spent once per observation, and keeps the
+///   rest resting in its place. Under the default, [`RestingLiquidity::Unlimited`], it fills its
+///   whole remaining quantity at its limit however little traded there. A book never caps it,
+///   whichever setting: a book shows what is left after trading, not what traded, and capping by
 ///   the size on the *opposite* side would be a number shaped like a cap that measures nothing a
-///   cap should.
-/// - **A capped taker's remainder is a maker, and makers are not capped.** So an order the book
-///   could only partly fill rests the rest, and the very next tick that still crosses it fills
-///   that remainder in full. The cap bounds what one order takes from one observation; it does not
-///   make liquidity scarce for longer than that.
+///   cap should. A feed with a book therefore fills a resting order whole when its book reaches
+///   it, trades or not, and the cap bites on a feed of trades alone or of bars. See
+///   [`RestingLiquidity`] for what it measures and what it leaves uncapped.
+/// - **A capped taker's remainder is a maker, and makers are not capped by the book.** So an order
+///   the book could only partly fill rests the rest, and the very next tick that still crosses it
+///   fills that remainder in full. The cap bounds what one order takes from one observation; it
+///   does not make liquidity scarce for longer than that. Only a print's size or a bar's volume
+///   keeps scarcity across observations, under [`RestingLiquidity::Capped`].
 /// - **Absent size means unlimited, not unfillable.** A feed with no sizes — trades only, candles,
 ///   a price-only export, or a [`RequestPriced`](VenueRegime::RequestPriced) venue, which has no
 ///   market at all — caps nothing. See [`MarketDepth`].
@@ -931,9 +939,12 @@ pub enum VenueRegime {
 /// settles and holds nothing; one that rests holds and settles nothing; one the book fills in part
 /// does both at once, settling what traded and holding against the remainder it leaves resting. An
 /// order that rests emits one more restatement later, when the market reaches it and the hold is
-/// settled — never an intermediate balance the account did not hold. A configured reservation is
-/// carried through untouched: settling lowers `total` by the settled amount and leaves the rest
-/// held.
+/// settled — never an intermediate balance the account did not hold. Under
+/// [`RestingLiquidity::Capped`] it may fill in parts, and each part is one more commitment of that
+/// shape: the part that traded is settled and the remainder held anew, at the order's own limit and
+/// priced as the fills after it will be, so a part is never a share of the old hold. A configured
+/// reservation is carried through untouched: settling lowers `total` by the settled amount and
+/// leaves the rest held.
 ///
 /// **An order is funded whole or refused whole.** The two legs of a part-filled arrival are asked
 /// for together, so an account that cannot cover both has the order rejected with nothing moved.
@@ -1014,7 +1025,7 @@ pub enum VenueRegime {
 /// venue computes around its reference price: see [`ReferenceBand`]. The reference is the last one
 /// the feed reported ([`MarketObservation::reference`]), else, for a
 /// [`ReferenceSource::TradeMean`], the plain mean of the trade prices observed
-/// ([`MarketObservation::trade_price`]) in the window up to now. Once the feed has reported a
+/// ([`MarketObservation::trade`]) in the window up to now. Once the feed has reported a
 /// reference, the trades no longer count, even after a report that there is none. A trade price
 /// or reported reference that is not positive counts as none. With no reference, neither band is
 /// enforced, as on Binance. A request-priced venue observes no market, so it never has a
@@ -1180,6 +1191,13 @@ pub struct SimulatedVenue {
     /// What trade price fills a resting limit order. Fixed at construction from
     /// [`MockExecutionConfig::resting_fill`].
     resting_fill: RestingFill,
+    /// How much of a resting limit order a reaching print or bar fills. Fixed at construction from
+    /// [`MockExecutionConfig::resting_liquidity`].
+    resting_liquidity: RestingLiquidity,
+    /// How many resting fills this venue has let through uncapped under
+    /// [`RestingLiquidity::Capped`], because the print or bar that reached them carried no size.
+    /// What its warning is rate-limited by. Not part of a snapshot.
+    uncapped_unsized: u64,
     /// What this venue lends a spot order, or `None` for a cash account. Fixed at construction
     /// from [`MockExecutionConfig::spot_margin`]: turning it off would strand the loans it made.
     spot_margin: Option<SpotMarginConfig>,
@@ -1505,6 +1523,8 @@ impl SimulatedVenue {
             band_policy: config.band_policy,
             immediate_remainder: config.immediate_remainder,
             resting_fill: config.resting_fill,
+            resting_liquidity: config.resting_liquidity,
+            uncapped_unsized: 0,
             spot_margin: config.spot_margin.clone(),
             fee_asset: config.fee_asset.clone(),
             margin_interest: None,
@@ -3275,12 +3295,17 @@ impl SimulatedVenue {
             fresh,
             trading: _,
             band,
-            trade_price,
+            trade,
             reference,
         } = observation;
         // Before anything matches, so a trade on this tick counts toward the reference its
         // fills are bounded by.
-        self.observe_reference(instrument, trade_price, reference, time_exchange);
+        self.observe_reference(
+            instrument,
+            trade.map(|trade| trade.price),
+            reference,
+            time_exchange,
+        );
         let closed = self.session_gates(instrument, time_exchange, bar.as_ref());
         // Before the observation replaces what the venue last observed, which says where a bar of
         // unknown length began and whether this one is the first of its session.
@@ -3337,6 +3362,7 @@ impl SimulatedVenue {
                         instrument,
                         snapshot,
                         resting_bar.as_ref(),
+                        trade,
                         band,
                         time_exchange,
                     ));
@@ -3348,6 +3374,7 @@ impl SimulatedVenue {
                         instrument,
                         snapshot,
                         resting_bar.as_ref(),
+                        trade,
                         band,
                         time_exchange,
                     ));
@@ -3640,8 +3667,8 @@ impl SimulatedVenue {
         events
     }
 
-    /// Fills every resting order on `instrument` that `snapshot`, and `bar` if the observation
-    /// carries one, have reached: see [`resting_reach`].
+    /// Fills every resting order on `instrument` that `snapshot`, and `bar` and `trade` if the
+    /// observation carries them, have reached: see [`resting_reach`].
     ///
     /// Walks each side best-first and stops at the first order nothing in the observation reaches,
     /// which [`OpenOrders::resting`]'s price-time ordering makes correct: that test is monotone in
@@ -3651,11 +3678,23 @@ impl SimulatedVenue {
     ///
     /// # What crosses is the remainder
     /// A crossing order fills what is **left** of it: its quantity less whatever
-    /// [`Open::filled_quantity`] says has already traded. That is its whole quantity for every
-    /// order this venue books itself, which fills nothing before it rests -- but not for one a
-    /// configured `initial_state` seeds, which may arrive carrying a live account's partial fill.
-    /// Settling and printing the whole quantity of such an order would double-count the part that
-    /// traded elsewhere, in the balance ledger and in the trade ledger alike.
+    /// [`Open::filled_quantity`] says has already traded. That is its whole quantity for an order
+    /// this venue books itself that has not traded, but not for one a configured `initial_state`
+    /// seeds, which may arrive carrying a live account's partial fill, nor for one that has
+    /// part-filled here under [`RestingLiquidity::Capped`]. Settling and printing the whole
+    /// quantity of such an order would double-count the part that traded already, in the balance
+    /// ledger and in the trade ledger alike.
+    ///
+    /// # What the remainder may be filled with
+    /// Under [`RestingLiquidity::Unlimited`], all of it. Under [`RestingLiquidity::Capped`], what
+    /// the evidence that reached the order allows (see [`RestingBudget`]), spent in the order the
+    /// orders are walked: one pool per observation, shared by this account's resting orders on
+    /// both sides, so two of them cannot spend the same traded size. Orders are walked best price
+    /// first within a side, and across the sides by whichever side's next order joined its queue
+    /// earlier, since a bar has one volume for both. An order given less than its remainder fills
+    /// that much and keeps resting, in its place ([`fill_resting_part`](Self::fill_resting_part));
+    /// one given exactly its remainder ends as filled; one given nothing is untouched, and
+    /// nothing is reported.
     ///
     /// [`OpenOrders::resting`]: super::orders::OpenOrders::resting
     fn match_resting(
@@ -3663,6 +3702,7 @@ impl SimulatedVenue {
         instrument: &InstrumentNameExchange,
         snapshot: MarketSnapshot,
         bar: Option<&RestingBar>,
+        trade: Option<MarketTrade>,
         band: VenuePriceBand,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
@@ -3675,8 +3715,11 @@ impl SimulatedVenue {
         // the band crosses only a market within it, and fills at the band's limit, since its own
         // would trade beyond the band. Tightening keeps the crossing test monotone down a side.
         let rule = self.resting_fill;
-        let mut crossing: Vec<(ClientOrderId, Decimal)> = Vec::new();
-        for side in [Side::Buy, Side::Sell] {
+        // Read again below to build the budget: `RestingBudget::available` relies on the two
+        // agreeing, as nothing reached by the last price alone is walked under a cap.
+        let capped = matches!(self.resting_liquidity, RestingLiquidity::Capped { .. });
+        let mut sides: [Vec<Crossing>; 2] = [Vec::new(), Vec::new()];
+        for (side, crossing) in [Side::Buy, Side::Sell].into_iter().zip(&mut sides) {
             let side_limit = band.limit_for(side);
             crossing.extend(
                 self.account
@@ -3686,15 +3729,46 @@ impl SimulatedVenue {
                         let order = &resting.order;
                         let bound = banded(side, order.price, side_limit)?;
                         let queued_at = resting.queued_at();
-                        match resting_reach(rule, side, bound, &snapshot, bar, queued_at) {
+                        match resting_reach(rule, side, bound, &snapshot, bar, trade, queued_at) {
                             Reach::Beyond => None,
                             Reach::PassedOver => Some(None),
-                            Reach::Fills(price) => Some(Some((order.key.cid.clone(), price))),
+                            // Nothing in the observation says anything traded at the price that
+                            // reaches it, so a cap fills nothing on it: skipped, not stopped at,
+                            // since a worse order on the side, queued earlier, may still be
+                            // reached by a counted bar.
+                            Reach::Fills {
+                                evidence: Evidence::Last,
+                                ..
+                            } if capped => Some(None),
+                            Reach::Fills { price, evidence } => Some(Some(Crossing {
+                                cid: order.key.cid.clone(),
+                                price,
+                                evidence,
+                                queued_at,
+                            })),
                         }
                     })
                     .flatten(),
             );
         }
+        let [buys, sells] = sides;
+
+        // Without a cap nothing is shared, so the walk's order decides only the order of the
+        // events. With one, it decides who gets the size: the earlier of the two sides' next
+        // orders across them, the book's own priority within one, and the buy first at one instant.
+        let (crossing, mut budget) = match self.resting_liquidity {
+            RestingLiquidity::Capped { bar_share } => (
+                buys.into_iter()
+                    .merge_by(sells, |buy, sell| buy.queued_at <= sell.queued_at)
+                    .collect::<Vec<_>>(),
+                Some(RestingBudget::new(bar_share, trade, bar)),
+            ),
+            RestingLiquidity::Unlimited => {
+                let mut crossing = buys;
+                crossing.extend(sells);
+                (crossing, None)
+            }
+        };
 
         if crossing.is_empty() {
             return Vec::new();
@@ -3713,7 +3787,68 @@ impl SimulatedVenue {
 
         let mut events = Vec::with_capacity(crossing.len() * 4);
 
-        for (cid, price) in crossing {
+        for Crossing {
+            cid,
+            price,
+            evidence,
+            ..
+        } in crossing
+        {
+            // Collected from this same book with nothing in between, so this always finds it.
+            let Some(resting) = self.account.orders().resting_order(&cid) else {
+                continue;
+            };
+            // Only what has not already traded crosses. An order can reach this book carrying a
+            // filled quantity -- a configured `initial_state` seeds one straight out of a live
+            // account, and a capped order keeps one between partial fills -- and settling or
+            // printing the whole of it again would charge the ledger a second time for a portion
+            // that traded before.
+            let remaining = resting
+                .order
+                .state
+                .quantity_remaining(resting.order.quantity);
+
+            debug_assert!(
+                remaining > Decimal::ZERO,
+                "resting order {cid} arrived with {} of {} already filled, so crossing it trades \
+                 nothing: an order with no quantity left to trade does not belong on the book",
+                resting.order.state.filled_quantity,
+                resting.order.quantity
+            );
+
+            let granted = match budget.as_ref().map(|budget| budget.available(evidence)) {
+                None | Some(Available::Whole) => remaining,
+                Some(Available::Unsized(source)) => {
+                    self.note_uncapped(instrument, source);
+                    remaining
+                }
+                Some(Available::Up(size)) if size >= remaining => remaining,
+                // Less than the order has left, so it trades what the instrument's grid allows of
+                // it: a live venue fills in whole lots, and the rest stays resting on the grid.
+                Some(Available::Up(size)) => self.on_quantity_grid(instrument, size),
+            };
+            if granted <= Decimal::ZERO {
+                continue;
+            }
+            if granted < remaining {
+                // Collected from this same book with nothing in between, so this always finds it.
+                let Some(resting) = self.account.orders().resting_order(&cid).cloned() else {
+                    continue;
+                };
+                let traded = self.fill_resting_part(
+                    resting,
+                    price,
+                    granted,
+                    &terms,
+                    time_exchange,
+                    &mut events,
+                );
+                if traded && let Some(budget) = budget.as_mut() {
+                    budget.spend(evidence, granted);
+                }
+                continue;
+            }
+
             // Collected from this same book with nothing in between, so this always finds it.
             let Some(RestingOrder {
                 order, reservation, ..
@@ -3721,20 +3856,6 @@ impl SimulatedVenue {
             else {
                 continue;
             };
-
-            // Only what has not already traded crosses. An order can reach this book carrying a
-            // filled quantity -- a configured `initial_state` seeds one straight out of a live
-            // account -- and settling or printing the whole of it again would charge the ledger a
-            // second time for a portion that traded before this venue ever held the order.
-            let remaining = order.state.quantity_remaining(order.quantity);
-
-            debug_assert!(
-                remaining > Decimal::ZERO,
-                "resting order {cid} arrived with {} of {} already filled, so crossing it trades \
-                 nothing: an order with no quantity left to trade does not belong on the book",
-                order.state.filled_quantity,
-                order.quantity
-            );
 
             // A resting order fills at its own limit, never at a price derived from the book --
             // see the type's `# How an order is priced` -- unless the price band's is better, and
@@ -3788,6 +3909,9 @@ impl SimulatedVenue {
                 time_exchange,
             );
             let order_id = trade.order_id.clone();
+            if let Some(budget) = budget.as_mut() {
+                budget.spend(evidence, remaining);
+            }
 
             // The order is terminal, and says so as `Inactive(FullyFilled)` rather than as an
             // `Open` carrying a complete fill. Both denote the same fact, but only this one can
@@ -3795,10 +3919,11 @@ impl SimulatedVenue {
             //
             // `filled_quantity` is the order's whole quantity -- what it has done in total, not
             // what this cross did -- while `avg_price` is reported only when this venue struck
-            // every fill behind it, which is exactly an order that reached the book with nothing
-            // done. An order that arrived part-filled took that part at a price this venue never
-            // saw, so it reports no average rather than passing one fill's price off as the mean
-            // of two. That is what `Filled::avg_price` being optional is for.
+            // every fill behind it in one trade, which is exactly an order that reached the book
+            // with nothing done and filled whole. An order that arrived part-filled, or that
+            // part-filled here before, took that part at a price this state does not carry, so it
+            // reports no average rather than passing one fill's price off as the mean of
+            // several. That is what `Filled::avg_price` being optional is for.
             let filled = Order {
                 key: order.key,
                 side: order.side,
@@ -3821,6 +3946,182 @@ impl SimulatedVenue {
         }
 
         events
+    }
+
+    /// Fills `quantity` of `resting`, an order on the book that has more left than that, at
+    /// `price`, as the maker, and keeps the rest of it resting. Pushes the events onto `events`,
+    /// `[balance.., trade, cash flow.., order]`, the order being its new `Open` state carrying what
+    /// it has now filled, and returns whether the order traded: not if the account could no longer
+    /// afford it, which cancels it as a whole fill that cannot be afforded does.
+    ///
+    /// What the order holds is released and the fill and the hold of the remainder committed in
+    /// its place, as one move with one restatement per asset ([`commit_part`](Self::commit_part)),
+    /// never the proportion of the old hold: a fee charged once per order, or bounded per order,
+    /// makes the remainder cost other than a share of what was held. The remainder is held at the
+    /// order's own limit, as when it rested, and priced as the fills after this one will be.
+    ///
+    /// The order stays where it was in its queue, which is why it is not taken off the book:
+    /// see [`OpenOrders::record_partial_fill`](super::orders::OpenOrders::record_partial_fill).
+    ///
+    /// An order seeded by a configured `initial_state` holds nothing, and its remainder stays
+    /// unheld: the fill debits the ledger now, as a whole fill of one does.
+    ///
+    /// # Panics
+    /// If a seeded spot order cannot be afforded, as for [`settle_resting`](Self::settle_resting).
+    fn fill_resting_part(
+        &mut self,
+        RestingOrder {
+            order, reservation, ..
+        }: RestingOrder,
+        price: Decimal,
+        quantity: Decimal,
+        terms: &InstrumentTerms,
+        time_exchange: Timestamp,
+        events: &mut Vec<UnindexedAccountEvent>,
+    ) -> bool {
+        // A copy rather than the order taken: it stays on the book, in its place, unless the
+        // account cannot afford this fill.
+        let cid = order.key.cid.clone();
+        let cid = &cid;
+        let Some(limit) = order.price else {
+            unreachable!("SimulatedVenue part-filled {cid}, which only a priced order can be");
+        };
+        let side = order.side;
+        let seeded = reservation.is_none();
+        let remainder = order.state.quantity_remaining(order.quantity) - quantity;
+        let position = self.net_position(terms, &order.key.instrument);
+
+        let settlement = self.fill_settlement(
+            terms,
+            position,
+            side,
+            quantity,
+            price,
+            FeePricing::maker(order.state.filled_quantity, order.quantity, time_exchange),
+        );
+        // What resting the rest will cost, priced as the fill that settles it will be: at the
+        // limit, as the maker, against the position this fill leaves.
+        let held = (!seeded).then(|| {
+            let position = self.behind_resting(
+                terms,
+                &order.key.instrument,
+                side,
+                position.after(side, quantity, price),
+                Some(cid),
+            );
+            self.settlement(
+                terms,
+                position,
+                side,
+                remainder,
+                limit,
+                FeePricing::maker(
+                    order.state.filled_quantity + quantity,
+                    order.quantity,
+                    time_exchange,
+                ),
+            )
+        });
+        // A spot fill of a seeded order is the one an unaffordable account is a mis-specified
+        // fixture for, as `settle_resting` has it.
+        let must_afford = seeded
+            && !terms.holds_position()
+            && !settlement.fee_apart
+            && matches!(&settlement.credit, Credit::Delivery(delivery) if !delivery.amount.is_sign_negative());
+
+        let (committed, trade, remainder) = match self.commit_part(
+            &order,
+            terms,
+            reservation,
+            Some((price, settlement)),
+            quantity,
+            held,
+            time_exchange,
+        ) {
+            Ok(Part {
+                committed,
+                trade,
+                remainder,
+            }) => (committed, trade, remainder),
+            Err(unaffordable) => {
+                let Unaffordable {
+                    reservation,
+                    insufficient,
+                } = *unaffordable;
+                if must_afford {
+                    panic!(
+                        "SimulatedVenue cannot afford the fill of resting order {cid}, which was \
+                         seeded by `initial_state` and so reserved nothing: {} of {} free, {} \
+                         required",
+                        insufficient.free, insufficient.asset, insufficient.required
+                    );
+                }
+                let released = reservation
+                    .map(|reservation| self.release_reservation(reservation, time_exchange));
+                // Collected from this same book with nothing in between, so this always finds it.
+                let _ = self.account.remove_order(cid);
+                events.extend(self.cancel_unfilled(
+                    order,
+                    released,
+                    time_exchange,
+                    EndReason::InsufficientFunds,
+                ));
+                return false;
+            }
+        };
+        let Some(trade) = trade else {
+            unreachable!("a part-fill that was committed traded");
+        };
+
+        // Carrying what it has now done, stamped with when it did it: an `Open` reports when the
+        // venue last reported it, and the queue keeps the instant the order joined.
+        let open = Open::new(
+            order.state.id.clone(),
+            time_exchange,
+            order.state.filled_quantity + quantity,
+        );
+        self.account
+            .record_partial_fill(cid, open.clone(), remainder);
+        let resting = Order {
+            key: order.key,
+            side,
+            price: order.price,
+            quantity: order.quantity,
+            kind: order.kind,
+            time_in_force: order.time_in_force,
+            state: open,
+        };
+
+        self.push_committed(events, committed, Some(trade));
+        events.push(self.build_account_event(Snapshot(booked_report(
+            resting.map_state(OrderState::active),
+        ))));
+        true
+    }
+
+    /// `quantity` rounded down to the grid of `instrument`'s order rules, if it has a quantity
+    /// step, and as it is if not. Zero if the grid cannot hold it.
+    fn on_quantity_grid(&self, instrument: &InstrumentNameExchange, quantity: Decimal) -> Decimal {
+        match self.order_rules.get(instrument) {
+            Some(rules) => rules.quantity.round_down(quantity).unwrap_or(Decimal::ZERO),
+            None => quantity,
+        }
+    }
+
+    /// Counts a resting fill let through uncapped under [`RestingLiquidity::Capped`], because the
+    /// print or bar that reached it says no size, and warns on the first and then each time the
+    /// count doubles.
+    fn note_uncapped(&mut self, instrument: &InstrumentNameExchange, source: &'static str) {
+        self.uncapped_unsized += 1;
+        if self.uncapped_unsized.is_power_of_two() {
+            warn!(
+                instrument = %instrument,
+                uncapped = self.uncapped_unsized,
+                "SimulatedVenue filled a resting order uncapped under RestingLiquidity::Capped, \
+                 because the {source} that reached it carries no size to cap it by. This warning \
+                 is rate-limited; `uncapped` is the running total for this venue"
+            );
+        }
     }
 
     /// Releases every order held on `instrument`, earliest arrival first, priced from `release`:
@@ -4132,11 +4433,11 @@ impl SimulatedVenue {
                         }
                     };
                 }
-                Reentry::Entered {
+                Reentry::Entered(Part {
                     committed,
                     trade,
                     remainder,
-                } => (committed, trade, remainder),
+                }) => (committed, trade, remainder),
             };
 
         let terminal = match remainder {
@@ -4329,6 +4630,62 @@ impl SimulatedVenue {
                 ),
             )
         });
+
+        match self.commit_part(
+            order,
+            terms,
+            reservation,
+            fill,
+            filled_quantity,
+            held,
+            time_exchange,
+        ) {
+            Ok(part) => {
+                // Drawn only now that the order has traded, and handed back if the ledger refused
+                // it.
+                if part.trade.is_some() {
+                    self.consume_depth(&order.key.instrument, side, filled_quantity);
+                }
+                Reentry::Entered(part)
+            }
+            Err(unaffordable) => {
+                let Unaffordable {
+                    reservation,
+                    insufficient,
+                } = *unaffordable;
+                self.slippage = slippage_before;
+                Reentry::Refused {
+                    reservation,
+                    cause: Refusal::Unaffordable(insufficient),
+                }
+            }
+        }
+    }
+
+    /// Commits the part of `order` that trades now and what holds the rest, in place of the hold
+    /// `reservation` it holds, as one ledger move with one restatement per asset.
+    ///
+    /// `fill` is the price and settlement of `filled_quantity`, if any of the order trades, and
+    /// `held` is what its remainder costs to rest, if any is left. The order trades as `fill`
+    /// says, taker or maker: this prices nothing. A refusal is [`Unaffordable`], moving nothing,
+    /// and handing the reservation back whole.
+    ///
+    /// The caller draws nothing from the market's depth: a taker does that after this returns.
+    ///
+    /// # Panics
+    /// If neither `fill` nor `held` is given: an order that neither trades nor rests is not one
+    /// the venue holds.
+    #[allow(clippy::too_many_arguments)] // Each is one fact of the commit; a struct would only rename them.
+    fn commit_part(
+        &mut self,
+        order: &OpenOrder,
+        terms: &InstrumentTerms,
+        reservation: Option<Reservation>,
+        fill: Option<(Decimal, Settlement)>,
+        filled_quantity: Decimal,
+        held: Option<Settlement>,
+        time_exchange: Timestamp,
+    ) -> Result<Part, Box<Unaffordable>> {
         // One order pays with one asset, which a call sale whose fill only closes a long, while its
         // remainder opens a short, would not.
         let fill = match &held {
@@ -4341,7 +4698,7 @@ impl SimulatedVenue {
             (Some((_, fill)), None) => (fill.settled(), Some(&fill.credit)),
             (None, Some(held)) => (held.reserved(), None),
             (None, None) => unreachable!(
-                "SimulatedVenue released {} with nothing to trade or rest: it holds only an order \
+                "SimulatedVenue committed {} with nothing to trade or rest: it holds only an order \
                  with a positive quantity, which `open_order_inner` checks, and such an order \
                  either trades or rests some of it",
                 order.key.cid
@@ -4372,17 +4729,17 @@ impl SimulatedVenue {
                 reservation,
                 insufficient,
             } => {
-                self.slippage = slippage_before;
-                return Reentry::Refused {
+                // Boxed: a refusal is the rare path, and the error would otherwise make every
+                // `Result` this returns as large as the reservation it hands back.
+                return Err(Box::new(Unaffordable {
                     reservation,
-                    cause: Refusal::Unaffordable(insufficient),
-                };
+                    insufficient,
+                }));
             }
         };
 
         let trade = fill.map(|(price, settlement)| {
             self.take_fee_apart(&settlement, &mut committed, time_exchange);
-            self.consume_depth(&order.key.instrument, side, filled_quantity);
             let fill = Fill {
                 quantity: filled_quantity,
                 price,
@@ -4412,11 +4769,11 @@ impl SimulatedVenue {
             }
         });
 
-        Reentry::Entered {
+        Ok(Part {
             committed,
             trade,
             remainder,
-        }
+        })
     }
 
     /// Records `fill` of `order`, an order this venue already holds, and returns the trade it
@@ -6041,11 +6398,11 @@ impl SimulatedVenue {
             &terms,
             time_exchange,
         ) {
-            Reentry::Entered {
+            Reentry::Entered(Part {
                 committed,
                 trade,
                 remainder,
-            } => (committed, trade, remainder),
+            }) => (committed, trade, remainder),
             // Checked above against the same market, so not reached; answered as that check
             // answers it rather than asserted.
             Reentry::Refused {
@@ -9230,7 +9587,7 @@ fn priced_only(observation: MarketObservation) -> MarketObservation {
         fresh: observation.fresh && priced,
         trading: observation.trading,
         band: observation.band,
-        trade_price: observation.trade_price,
+        trade: observation.trade,
         reference: observation.reference,
     }
 }
@@ -9285,12 +9642,132 @@ enum Reach {
     /// Only the bar reaches the order, and the bar began before the order joined its queue, so it
     /// does not count for it. A worse order on its side, queued earlier, may still fill.
     PassedOver,
-    /// The order fills, at this price.
-    Fills(Decimal),
+    /// The order fills, at this price, on this evidence.
+    Fills { price: Decimal, evidence: Evidence },
 }
 
-/// How `market`, and `bar` if the observation carries one, meet an order resting on `side` at
-/// `bound`, which joined its queue at `queued_at`.
+/// What in an observation reached a resting order, which is what says how much of it may fill
+/// under [`RestingLiquidity::Capped`]. See [`RestingBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// The book, at the touch. A book shows what is left after trading, not what traded, so it
+    /// does not cap.
+    Book,
+    /// A trade print, at or through the order's limit under the venue's [`RestingFill`].
+    Print,
+    /// A bar: its low or high for an order it counts for, else its close.
+    Bar,
+    /// Only the last price the venue holds. No print and no bar in this observation traded at it,
+    /// so nothing in it says that anything more traded, and a cap fills nothing on it.
+    Last,
+}
+
+/// One resting order an observation reaches: see [`SimulatedVenue::match_resting`].
+#[derive(Debug, Clone)]
+struct Crossing {
+    cid: ClientOrderId,
+    /// The price it fills at.
+    price: Decimal,
+    evidence: Evidence,
+    /// When it joined its queue, which orders it across the two sides under a cap.
+    queued_at: Timestamp,
+}
+
+/// What a source of size lets a resting order fill: see [`RestingBudget::available`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Available {
+    /// Whatever it has left: the evidence is not a measure of what traded.
+    Whole,
+    /// Whatever it has left, though the evidence is one that measures it, because the feed does
+    /// not say the size. Named for the warning.
+    Unsized(&'static str),
+    /// Up to this much of what it has left.
+    Up(Decimal),
+}
+
+/// What is left of one source of size, spent as this account's resting orders fill from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    Unsized,
+    Left(Decimal),
+}
+
+impl Pool {
+    fn available(self, source: &'static str) -> Available {
+        match self {
+            Self::Unsized => Available::Unsized(source),
+            Self::Left(size) => Available::Up(size),
+        }
+    }
+
+    fn spend(&mut self, quantity: Decimal) {
+        if let Self::Left(size) = self {
+            *size = (*size - quantity).max(Decimal::ZERO);
+        }
+    }
+}
+
+/// What one observation lets this account's resting orders on an instrument fill between them
+/// under [`RestingLiquidity::Capped`], built fresh for each observation: nothing carries over to
+/// the next.
+///
+/// There is one pool for the print and one for the bar, each shared by every order it reaches on
+/// both sides, so two orders cannot spend the same traded size, and an order is given what
+/// is left of the pool by those walked before it. A book-reached order draws on neither. An
+/// order reached by the last price alone has nothing to draw on, and is never walked.
+///
+/// The two pools are independent of each other, which is why an observation is a trade or a bar,
+/// not both (see [`MarketObservation`]).
+///
+/// This is the point where how much of an order may fill is decided: a budget of what traded,
+/// which [`available`](Self::available) turns into a share of it for one order.
+#[derive(Debug, Clone, Copy)]
+struct RestingBudget {
+    print: Pool,
+    bar: Pool,
+}
+
+impl RestingBudget {
+    /// The budget of an observation carrying `trade` and `bar`, where a bar gives `bar_share` of
+    /// its volume.
+    fn new(bar_share: BarShare, trade: Option<MarketTrade>, bar: Option<&RestingBar>) -> Self {
+        Self {
+            print: trade
+                .and_then(|trade| trade.size)
+                .map_or(Pool::Unsized, Pool::Left),
+            bar: bar
+                .and_then(|bar| bar.bar.volume)
+                // A share is at most one, so the product cannot exceed the volume it came from.
+                .map_or(Pool::Unsized, |volume| Pool::Left(volume * bar_share.get())),
+        }
+    }
+
+    /// What an order reached by `evidence` may fill.
+    fn available(&self, evidence: Evidence) -> Available {
+        match evidence {
+            Evidence::Book => Available::Whole,
+            Evidence::Print => self.print.available("trade print"),
+            Evidence::Bar => self.bar.available("bar"),
+            Evidence::Last => unreachable!(
+                "an order reached only by the last price is skipped under a cap, so it is never \
+                 given a share of one"
+            ),
+        }
+    }
+
+    /// Takes `quantity`, which an order reached by `evidence` has filled, out of the pool it drew
+    /// on.
+    fn spend(&mut self, evidence: Evidence, quantity: Decimal) {
+        match evidence {
+            Evidence::Print => self.print.spend(quantity),
+            Evidence::Bar => self.bar.spend(quantity),
+            Evidence::Book | Evidence::Last => {}
+        }
+    }
+}
+
+/// How `market`, and `bar` and `trade` if the observation carries them, meet an order resting on
+/// `side` at `bound`, which joined its queue at `queued_at`.
 ///
 /// The order fills if any of these reach it:
 /// - **The book, at the touch:** the far side's best price at or through `bound`, whatever `rule`
@@ -9306,12 +9783,18 @@ enum Reach {
 /// It fills at `bound`, its limit or the band's better one, as the maker. The exception is a bar
 /// that opens a session and opens at or through `bound` under `rule`: an order that rested over
 /// the session's gap fills at the open, as an opening auction would fill it.
+///
+/// The [`Evidence`] it fills on is what a cap is measured by. The book is the first of these, then
+/// a counted bar's extreme. The last price comes after, and is a print if `trade` is one that
+/// reaches the order under `rule`, a bar's close if `bar` is one that does, and otherwise nothing
+/// but a price the venue holds from before: [`Evidence::Last`].
 fn resting_reach(
     rule: RestingFill,
     side: Side,
     bound: Decimal,
     market: &MarketSnapshot,
     bar: Option<&RestingBar>,
+    trade: Option<MarketTrade>,
     queued_at: Timestamp,
 ) -> Reach {
     let far = match side {
@@ -9337,13 +9820,23 @@ fn resting_reach(
     if !(book || last || (extreme && counted.is_some())) {
         return Reach::PassedOver;
     }
-    match counted {
+    let evidence = if book {
+        Evidence::Book
+    } else if extreme && counted.is_some() {
+        Evidence::Bar
+    } else if trade.is_some_and(|trade| rule.fills(side, bound, trade.price)) {
+        Evidence::Print
+    } else if bar.is_some_and(|bar| rule.fills(side, bound, bar.bar.close)) {
+        Evidence::Bar
+    } else {
+        Evidence::Last
+    };
+    let price = match counted {
         // The guard puts the open at or through `bound`, so it needs no clamping to the limit.
-        Some(bar) if bar.opens_session && rule.fills(side, bound, bar.bar.open) => {
-            Reach::Fills(bar.bar.open)
-        }
-        _ => Reach::Fills(bound),
-    }
+        Some(bar) if bar.opens_session && rule.fills(side, bound, bar.bar.open) => bar.bar.open,
+        _ => bound,
+    };
+    Reach::Fills { price, evidence }
 }
 
 /// The worst price an order on `side` may trade at: its own `limit`, if it has one, tightened by
@@ -10004,14 +10497,25 @@ enum Reentry {
         reservation: Option<Reservation>,
         cause: Refusal,
     },
-    /// Committed in place of the order's hold, restating these balances, having printed `trade`
-    /// if the order traded. `remainder` is what the venue now holds against what is left of the
-    /// order, or `None` if the trade filled it.
-    Entered {
-        committed: Commitment,
-        trade: Option<Trade<AssetNameExchange, InstrumentNameExchange>>,
-        remainder: Option<Reservation>,
-    },
+    /// Committed in place of the order's hold, restating these balances, having printed a trade
+    /// if the order traded.
+    Entered(Part),
+}
+
+/// What [`SimulatedVenue::commit_part`] committed: the balances it restated, the trade it printed
+/// if any of the order traded, and what the venue now holds against the rest of it, if any is
+/// left (`None` if the trade filled it).
+struct Part {
+    committed: Commitment,
+    trade: Option<Trade<AssetNameExchange, InstrumentNameExchange>>,
+    remainder: Option<Reservation>,
+}
+
+/// Why [`SimulatedVenue::commit_part`] committed nothing: the account cannot cover it, as
+/// `insufficient` says. The order's reservation, if it held one, is handed back whole.
+struct Unaffordable {
+    reservation: Option<Reservation>,
+    insufficient: BalanceInsufficient,
 }
 
 /// A sale [`check_shortability`](SimulatedVenue::check_shortability) judges: an arriving
@@ -22722,6 +23226,7 @@ mod tests {
     mod order_rules;
     mod reference_band;
     mod resting_fill;
+    mod resting_volume;
     mod sell_out;
     mod session_close;
     mod snapshot;

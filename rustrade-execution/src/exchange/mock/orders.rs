@@ -105,9 +105,10 @@ pub struct RestingOrder {
     pub deadline: Option<Timestamp>,
     /// When the order joined its price's queue, where that is not its [`Open::time_exchange`].
     ///
-    /// An amend that keeps the order's place still stamps [`Open::time_exchange`] with when the
-    /// venue made it, so the place is kept here. `None` for every other order, which joined its
-    /// queue at its `time_exchange`: see [`queued_at`](Self::queued_at).
+    /// An amend that keeps the order's place, and a partial fill, still stamp
+    /// [`Open::time_exchange`] with when the venue made them, so the place is kept here. `None`
+    /// for every other order, which joined its queue at its `time_exchange`: see
+    /// [`queued_at`](Self::queued_at).
     ///
     /// Read only for an order on a queue: [`OpenOrders::insert`] and
     /// [`OpenOrders::from_entries`] rank a queued order by it as given, and ignore it for a held
@@ -498,6 +499,49 @@ impl OpenOrders {
         }
         self.by_id.insert(cid, amended);
         Ok(replaced)
+    }
+
+    /// Records that the order queued under `cid` has filled in part, and rests what is left of it:
+    /// its state becomes `state`, which carries the quantity filled so far, and what is held
+    /// against it becomes `reservation`, which covers the unfilled remainder alone.
+    ///
+    /// The order keeps its place in its queue, its deadline and everything else it carries.
+    /// [`Open::time_exchange`] moves to when the venue made the fill, as a state reports when it
+    /// was last reported, so the instant the order joined its queue is kept as
+    /// [`RestingOrder::kept_place_since`], as [`Rank::Kept`] keeps it for an amend. Nothing is
+    /// taken off the queue and filed again, which would give the order a later insertion sequence
+    /// and lose it its tie against an order that joined at the same instant.
+    ///
+    /// # Panics
+    /// If no order is queued under `cid`, or if `state` is not a partial fill of it: its
+    /// [`Open::filled_quantity`] must be above what the order has filled and below its quantity.
+    /// The caller has just read the order off this book, so either is a bug in the venue.
+    pub fn record_partial_fill(
+        &mut self,
+        cid: &ClientOrderId,
+        state: Open,
+        reservation: Option<Reservation>,
+    ) {
+        assert!(
+            self.is_queued(cid),
+            "OpenOrders recorded a partial fill of {cid}, which is not queued"
+        );
+        let Some(resting) = self.by_id.get_mut(cid) else {
+            unreachable!("OpenOrders found {cid} queued, which only an order in by_id is");
+        };
+        assert!(
+            state.filled_quantity > resting.order.state.filled_quantity
+                && state.filled_quantity < resting.order.quantity,
+            "OpenOrders recorded {} filled of {}, which is not a partial fill of {cid}, which had \
+             filled {}",
+            state.filled_quantity,
+            resting.order.quantity,
+            resting.order.state.filled_quantity
+        );
+        let queued_at = resting.queued_at();
+        resting.kept_place_since = (queued_at != state.time_exchange).then_some(queued_at);
+        resting.order.state = state;
+        resting.reservation = reservation;
     }
 
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market
@@ -1369,6 +1413,102 @@ mod tests {
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
         }
+    }
+
+    /// `cid`'s state having filled `filled` of it, as the venue stamps it at `millis`.
+    fn filled_state(cid: &str, filled: Decimal, millis: i64) -> Open {
+        Open {
+            id: VenueOrderId::Assigned(OrderId::new(cid)),
+            time_exchange: at(millis),
+            filled_quantity: filled,
+        }
+    }
+
+    /// A part-filled order keeps the place it joined its queue in, ahead of an order that joined
+    /// after it, through further partial fills, the book's entries and a save and restore: the
+    /// stamp moves with each fill, the place does not.
+    #[test]
+    fn a_part_filled_order_keeps_its_place_through_fills_and_a_restore() {
+        let mut open = book([
+            order("first", Side::Buy, Some(dec!(100)), 1_000),
+            order("second", Side::Buy, Some(dec!(100)), 2_000),
+        ]);
+        let first = ClientOrderId::new("first");
+
+        open.record_partial_fill(
+            &first,
+            filled_state("first", dec!(0.25), 3_000),
+            Some(reservation(dec!(75))),
+        );
+
+        let resting = open.resting_order(&first).unwrap();
+        assert_eq!(resting.order.state.filled_quantity, dec!(0.25));
+        assert_eq!(resting.order.state.time_exchange, at(3_000));
+        assert_eq!(resting.reservation, Some(reservation(dec!(75))));
+        assert_eq!(resting.kept_place_since, Some(at(1_000)));
+        assert_eq!(resting.queued_at(), at(1_000));
+        assert_eq!(resting_cids(&open, Side::Buy), ["first", "second"]);
+
+        // A second part keeps the first place, not the first part's stamp.
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 4_000), None);
+        let resting = open.resting_order(&first).unwrap();
+        assert_eq!(resting.kept_place_since, Some(at(1_000)));
+        assert_eq!(resting.reservation, None);
+        assert_eq!(resting_cids(&open, Side::Buy), ["first", "second"]);
+
+        let saved = serde_json::to_string(&open.entries()).unwrap();
+        let restored =
+            OpenOrders::from_entries(serde_json::from_str::<Vec<OpenOrderEntry>>(&saved).unwrap())
+                .unwrap();
+        assert_eq!(resting_cids(&restored, Side::Buy), ["first", "second"]);
+        let resting = restored.resting_order(&first).unwrap();
+        assert_eq!(resting.order.state.filled_quantity, dec!(0.5));
+        assert_eq!(resting.queued_at(), at(1_000));
+    }
+
+    /// A part stamped at the instant its order joined needs no place kept: it is where it joined.
+    #[test]
+    fn a_part_filled_at_the_instant_the_order_joined_keeps_no_place() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+        let first = ClientOrderId::new("first");
+
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 1_000), None);
+
+        assert_eq!(open.resting_order(&first).unwrap().kept_place_since, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "which is not queued")]
+    fn a_partial_fill_of_an_order_that_is_not_queued_is_a_bug() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+
+        open.record_partial_fill(
+            &ClientOrderId::new("absent"),
+            filled_state("absent", dec!(0.5), 2_000),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "which is not a partial fill")]
+    fn a_partial_fill_that_fills_the_whole_order_is_a_bug() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+
+        open.record_partial_fill(
+            &ClientOrderId::new("first"),
+            filled_state("first", dec!(1), 2_000),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "which is not a partial fill")]
+    fn a_partial_fill_that_fills_no_more_than_before_is_a_bug() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+        let first = ClientOrderId::new("first");
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 2_000), None);
+
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 3_000), None);
     }
 
     #[test]

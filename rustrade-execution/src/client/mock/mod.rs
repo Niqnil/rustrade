@@ -12,8 +12,8 @@ use crate::{
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
     fill::{
-        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, RestingFill, SimFillConfig,
-        StaleMarketPolicy,
+        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, RestingFill,
+        RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
     margin::SpotMarginConfig,
     order::{
@@ -172,6 +172,15 @@ pub struct MockExecutionConfig {
     /// under both: see [`RestingFill`].
     #[serde(default)]
     pub resting_fill: RestingFill,
+    /// How much of a resting limit order the mock exchange fills when the market reaches it.
+    ///
+    /// Defaults to [`RestingLiquidity::Unlimited`]: its whole remainder, however little traded.
+    /// [`RestingLiquidity::Capped`] fills at most what traded in the trade print or the bar that
+    /// reaches it, and keeps the rest resting. It needs a driver that reports each trade's size
+    /// and each bar's volume, as `SimRunner` does from a feed that has them: see
+    /// [`RestingLiquidity`] for what it caps and what it leaves uncapped.
+    #[serde(default)]
+    pub resting_liquidity: RestingLiquidity,
     /// Whether the mock exchange lends a spot order what the account lacks, as a margin account
     /// does.
     ///
@@ -456,6 +465,7 @@ impl MockExecutionConfig {
             band_policy: BandPolicy::default(),
             immediate_remainder: ImmediateRemainder::default(),
             resting_fill: RestingFill::default(),
+            resting_liquidity: RestingLiquidity::default(),
             spot_margin: None,
             fee_asset: None,
             long_option_expiry: LongOptionExpiry::default(),
@@ -552,6 +562,16 @@ impl MockExecutionConfig {
     pub fn with_resting_fill(self, resting_fill: RestingFill) -> Self {
         Self {
             resting_fill,
+            ..self
+        }
+    }
+
+    /// This config with its [`resting_liquidity`](Self::resting_liquidity) set to
+    /// `resting_liquidity`.
+    #[must_use]
+    pub fn with_resting_liquidity(self, resting_liquidity: RestingLiquidity) -> Self {
+        Self {
+            resting_liquidity,
             ..self
         }
     }

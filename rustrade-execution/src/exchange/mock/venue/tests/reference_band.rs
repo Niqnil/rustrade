@@ -67,7 +67,7 @@ fn quoted(
 fn traded_at(venue: &mut SimulatedVenue, seconds: i64, price: &str) -> Vec<UnindexedAccountEvent> {
     venue.apply_market(
         &instrument_name(),
-        MarketObservation::new(held_snapshot(venue)).with_trade_price(Some(d(price))),
+        MarketObservation::new(held_snapshot(venue)).with_trade(Some(MarketTrade::new(d(price)))),
         time(seconds),
     )
 }
