@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   volume cap with the queue on is meaningful.
   - **The quantity ahead** is the displayed size for an order at the touch, and none for one
     better than it. It is not known for an order behind the touch, one whose feed gives no size,
-    a seeded one (unless its state carries one), or one placed while the instrument is halted or
+    a seeded one, or one placed while the instrument is halted or
     its session closed, and such an order is judged by `resting_fill` and `resting_liquidity` as
     before. An order is not promoted to a known queue when the book later moves to it, and only
     the touch is read. For an order whose queue is known, a print at its limit is judged by the

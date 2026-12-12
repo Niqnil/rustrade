@@ -803,7 +803,7 @@ pub enum VenueRegime {
 ///   update it belongs to, and the book it reports must not hold this account's own orders. On a
 ///   feed with only a book it changes no fills, if its snapshots carry no last price; with a book
 ///   and trades it adds the fills prints give. An order whose queue is not known, because it rests
-///   behind the touch, the feed gives no size, it was seeded without one or was placed while the
+///   behind the touch, the feed gives no size, it was seeded or was placed while the
 ///   instrument was halted or its session closed, is judged as if the queue were ignored. See
 ///   [`QueueModel`] for the rest.
 /// - **A taker is capped by the book's size, a resting order by what traded, and only if asked.**
@@ -3718,7 +3718,9 @@ impl SimulatedVenue {
     /// which [`OpenOrders::resting`]'s price-time ordering makes correct: that test is monotone in
     /// price down a side, so the first order that fails it is followed only by worse ones. An
     /// order the observation reaches only through a bar that began before the order joined its
-    /// queue is passed over, and the walk goes on.
+    /// queue is passed over, and the walk goes on; so is an order of unknown queue that a print
+    /// touches at its limit without filling it, since a later order at the price may have a queue
+    /// the print spends.
     ///
     /// # What crosses is the remainder
     /// A crossing order fills what is **left** of it: its quantity less whatever
@@ -9833,7 +9835,9 @@ enum Reach {
     /// Nothing in the observation reaches the order, so nothing reaches a worse one on its side.
     Beyond,
     /// Only the bar reaches the order, and the bar began before the order joined its queue, so it
-    /// does not count for it. A worse order on its side, queued earlier, may still fill.
+    /// does not count for it. Or a print at the limit of an order whose queue is unknown touches
+    /// it without filling it. A worse order on its side, queued earlier, may still fill, and so may
+    /// a later one at the same price whose queue the print spends.
     PassedOver,
     /// A print at the order's price, which spends the queue ahead of the order and fills it only
     /// from what is left of the print: see [`QueueModel`]. Whether anything is, is decided where

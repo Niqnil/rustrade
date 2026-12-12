@@ -1161,7 +1161,8 @@ fn an_order_with_no_known_queue_does_not_hide_a_later_one_at_its_price_whose_que
 #[test]
 fn an_order_with_no_known_queue_that_a_print_fills_does_not_hide_a_later_one_either() {
     // Under touch the seeded order is filled by the print at its price, with the 0.01 it has left,
-    // and the order queued after it spends what is left of the print.
+    // and the order queued after it spends what is left of the print. The walk goes on here even
+    // without the pass-over, so this pins how the pool is shared, not the walk.
     let mut venue = seeded_then_known(RestingFill::Touch);
 
     let events = observe(&mut venue, print("99", "4"), time(1));
@@ -1616,7 +1617,7 @@ fn a_snapshot_edited_to_a_negative_queue_restores_as_a_queue_of_nothing() {
             .expect("an edited snapshot restores");
     assert_eq!(ahead(&restored, "touch"), some("-1"), "kept as written");
 
-    // A book at the touch caps it, and a print at the price fills from the first unit.
+    // A book at the touch leaves it as written, and a print at the price fills from the first unit.
     assert!(observe(&mut restored, standard(), time(1)).is_empty());
     let events = observe(&mut restored, print("99", "0.4"), time(2));
     assert_eq!(fills(&events), [fill("touch", "0.4", "99")]);

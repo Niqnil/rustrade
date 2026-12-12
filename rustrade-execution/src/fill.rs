@@ -856,8 +856,9 @@ pub enum RestingLiquidity {
 /// and nothing moves until it is known, when:
 /// - it rests **behind the touch**, and it is not promoted when the book later moves to it;
 /// - the feed gives **no size** at its price, or no book at all;
-/// - it was **seeded** by the account's initial state, unless the state it was seeded with
-///   carries a quantity ahead;
+/// - it was **seeded** by the account's initial state: the venue never saw the book it joined.
+///   (An order restored from a snapshot of a venue that modelled the queue keeps the quantity it
+///   recorded.);
 /// - it was placed or amended while its instrument was halted or its session closed: a venue
 ///   holds only the book it last observed, which is then stale;
 /// - a split restated its terms, which leaves the size it recorded in other units.
