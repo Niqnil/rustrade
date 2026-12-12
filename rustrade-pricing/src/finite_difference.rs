@@ -101,10 +101,11 @@ pub enum FiniteDifferenceConfigError {
 /// above.
 ///
 /// With a large negative rate the time step limits accuracy too: the error grows quickly with
-/// `dt·|r|`, where `dt` is about `time_to_expiry / time_steps`. A five-year at-the-money put at a
-/// −40% rate, on 400 space steps, prices 3% high with 10 time steps (`dt·|r|` = 0.2), 22% high
-/// with 4, and at more than twice its value with 2. The default time steps keep `dt·|r|` about
-/// 0.01 for a five-year option at that rate.
+/// `dt·|r|`, where `dt` is about `time_to_expiry / time_steps`, and compounds over the option's
+/// life. A five-year at-the-money put at a −40% rate, on 400 space steps, prices 3% high with 10
+/// time steps (`dt·|r|` = 0.2); with 4 or 2 its price passes the most a put can be worth, and the
+/// model refuses it (see Errors). The default time steps keep `dt·|r|` about 0.01 for a five-year
+/// option at that rate.
 ///
 /// Results depend on the grid: two models with different settings give slightly different prices
 /// and implied volatilities for the same inputs. Use one configuration everywhere a result must
@@ -118,9 +119,26 @@ pub enum FiniteDifferenceConfigError {
 /// digits, so build every system whose results must match from one lock file.
 ///
 /// # Errors
-/// Besides the inputs' own validation ([`OptionInputs::validate`]), valid but extreme inputs whose
-/// grid cannot be represented in `f64`, or whose solve gives a non-finite value, are refused with
-/// [`PricingError::OutsideModelRange`].
+/// Besides the inputs' own validation ([`OptionInputs::validate`]), valid but extreme inputs are
+/// refused with [`PricingError::OutsideModelRange`], whose [`ModelRangeReason`] says why:
+/// - [`UnrepresentableGrid`](ModelRangeReason::UnrepresentableGrid): the grid's stock prices
+///   cannot be represented in `f64`.
+/// - [`TimeStepTooLong`](ModelRangeReason::TimeStepTooLong), before solving: a negative rate
+///   with `dt·|r|` of 2 or more, where a step's implicit matrix loses its dominant diagonal and
+///   its discount factor turns singular or negative. More time steps fix it.
+/// - [`NonFiniteResult`](ModelRangeReason::NonFiniteResult): the solve gives a non-finite price
+///   or Greek.
+/// - [`OutsideNoArbitrageBounds`](ModelRangeReason::OutsideNoArbitrageBounds): the price lies
+///   more than 1% of its upper bound outside the model-free bounds: below the discounted forward
+///   intrinsic value (or an American option's exercise value), or above the most it can pay,
+///   discounted (`K·e^{-rT}` for a European put, `S·e^{-qT}` for a European call, and for an
+///   American option the larger of that and `K` or `S`). On the default grid, ordinary inputs
+///   with lives up to about ten years stay within a few millionths of these bounds; a refusal
+///   means the grid is too coarse for the inputs: a few dozen steps or fewer, a large negative
+///   rate against the time steps, or a high volatility over a long life. A price within the
+///   bounds can still be inaccurate.
+///
+/// Vega, rho and the Greeks refuse when any of their solves does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FiniteDifferenceModel {
     space_steps: usize,
@@ -194,7 +212,9 @@ impl FiniteDifferenceModel {
         self.std_devs
     }
 
-    /// Solves at `volatility` and `rate` on `grid`, refusing a non-finite result.
+    /// Solves at `volatility` and `rate` on `grid`. Refuses a time step too long for the rate
+    /// before solving, and after it a non-finite result or a price outside the no-arbitrage
+    /// bounds.
     fn solve_at(
         &self,
         problem: &Problem,
@@ -202,27 +222,31 @@ impl FiniteDifferenceModel {
         rate: f64,
         grid: &Grid,
     ) -> Result<Valuation, PricingError> {
-        let valuation = Solver {
+        let refuse = |reason| Err(PricingError::OutsideModelRange { reason });
+        let solver = Solver {
             problem,
             grid,
             volatility,
             rate,
             model: self,
+        };
+        if !solver.steps_keep_diagonal_dominance() {
+            return refuse(ModelRangeReason::TimeStepTooLong);
         }
-        .solve();
+        let valuation = solver.solve();
         let Valuation {
             price,
             delta,
             gamma,
             theta,
         } = valuation;
-        if [price, delta, gamma, theta].iter().all(|x| x.is_finite()) {
-            Ok(valuation)
-        } else {
-            Err(PricingError::OutsideModelRange {
-                reason: ModelRangeReason::NonFiniteResult,
-            })
+        if ![price, delta, gamma, theta].iter().all(|x| x.is_finite()) {
+            return refuse(ModelRangeReason::NonFiniteResult);
         }
+        if !solver.within_bounds(price) {
+            return refuse(ModelRangeReason::OutsideNoArbitrageBounds);
+        }
+        Ok(valuation)
     }
 }
 
@@ -327,7 +351,8 @@ impl Problem {
     }
 }
 
-/// A uniform grid in `y = ln(S) + shift·τ`, with each node's `exp(y)` precomputed.
+/// A uniform grid in `y = ln(S) + shift·τ`, with each node's `exp(y)` precomputed, and its time
+/// segments.
 #[derive(Debug)]
 struct Grid {
     y_min: f64,
@@ -335,6 +360,8 @@ struct Grid {
     /// The `c` in `y = ln(S) + c·τ`; see the module docs.
     shift: f64,
     exp_y: Vec<f64>,
+    /// The time segments between ex-dividend instants, in the order the solve runs them.
+    segments: Vec<Segment>,
 }
 
 impl Grid {
@@ -415,6 +442,7 @@ impl Grid {
             dy,
             shift,
             exp_y,
+            segments: segments(problem, model.time_steps),
         })
     }
 
@@ -446,6 +474,20 @@ impl Solver<'_> {
             - self.problem.dividend_yield
             - 0.5 * self.volatility * self.volatility
             - self.grid.shift
+    }
+
+    /// The space operator at this solve's volatility and rate on its grid.
+    fn operator(&self) -> Operator {
+        // On the grid, exp(y)'s second difference is exp(y)·4·sinh²(dy/2) and its central
+        // difference exp(y)·2·sinh(dy), not exp(y)·dy² and exp(y)·2·dy. Dividing by those makes
+        // the scheme exact for the stock price itself (and for constants).
+        let dy = self.grid.dy;
+        let half_sinh = libm::sinh(0.5 * dy);
+        Operator {
+            diffusion: 0.5 * self.volatility * self.volatility / (4.0 * half_sinh * half_sinh),
+            convection: self.residual_drift() / (2.0 * libm::sinh(dy)),
+            rate: self.rate,
+        }
     }
 
     /// The factor turning a node's `exp(y)` into its stock price at `tau` years before expiry.
@@ -485,28 +527,97 @@ impl Solver<'_> {
         }
     }
 
-    /// The option's value when the stock is worth nothing at `tau` years before expiry.
+    /// The option's value when the stock is worth nothing at `tau` years before expiry: nothing
+    /// for a call; for a European put the strike at expiry, discounted; for an American put the
+    /// larger of that and the strike now (with a negative rate the strike at expiry is worth more,
+    /// so the holder waits).
     fn value_at_zero(&self, tau: f64) -> f64 {
+        let strike = self.problem.strike;
         match self.problem.kind {
             OptionKind::Call => 0.0,
-            OptionKind::Put if self.problem.american => self.problem.strike,
-            OptionKind::Put => self.problem.strike * libm::exp(-self.rate * tau),
+            OptionKind::Put => {
+                let held = strike * libm::exp(-self.rate * tau);
+                if self.problem.american {
+                    held.max(strike)
+                } else {
+                    held
+                }
+            }
         }
     }
 
-    fn solve(&self) -> Valuation {
+    /// Whether every step's implicit matrix keeps its diagonal larger than its off-diagonals'
+    /// total, as far as the time step decides it.
+    ///
+    /// The implicit weight is `dt/2` in a Crank-Nicolson step and in a damped half step alike
+    /// ([`Operator::implicit_matrix`]), so the diagonal is `1 + dt/2·(2D + r)` and the
+    /// off-diagonals total `dt·D`, with `D` the diffusion weight. The diagonal is the larger
+    /// exactly while `1 + dt·r/2 > 0`: always for a non-negative rate, and for a negative one while
+    /// `dt·|r| < 2`. At `dt·r = -2` the step's discount factor for a value that does not vary in
+    /// the stock, `(1 - dt·r/2) / (1 + dt·r/2)`, is singular, and beyond it negative, so the solve
+    /// has no meaning. The off-diagonals' signs are the grid's concern, not the time step's: its
+    /// shift keeps them non-positive at the volatility it was laid out for, and the matrix is then
+    /// an M-matrix. (A Crank-Nicolson step's explicit half is not monotone at the grid's spacing
+    /// whatever the rate; the damped steps at expiry deal with that.)
+    fn steps_keep_diagonal_dominance(&self) -> bool {
+        self.grid
+            .segments
+            .iter()
+            .all(|segment| 1.0 + 0.5 * segment.dt * self.rate > 0.0)
+    }
+
+    /// The model-free bounds on the option's price at valuation, at this solve's rate, as
+    /// `(lower, upper)`.
+    ///
+    /// The lower bound is the discounted forward intrinsic value, and for an American option at
+    /// least the exercise value. A stock pays at most what it is worth, so its discounted forward
+    /// lies between the one with every dividend paid in full and the one with none paid: a call's
+    /// bound takes the first, a put's the second, so neither bound assumes a dividend the stock
+    /// may not pay. The upper bound is the most the option can pay, discounted: `K·e^{-rT}` for a
+    /// European put and `S·e^{-qT}` for a European call (the stock's value at expiry, with no
+    /// dividend paid). An American option can also pay now, so its bound is the larger of that
+    /// and `K` or `S`: a negative rate makes `K` at expiry worth more than `K` now.
+    fn price_bounds(&self) -> (f64, f64) {
         let problem = self.problem;
+        let (spot, expiry) = (problem.spot, problem.expiry);
+        let discounted_strike = problem.strike * libm::exp(-self.rate * expiry);
+        let undivided = spot * libm::exp(-problem.dividend_yield * expiry);
+        let (european, at_expiry, now) = match problem.kind {
+            OptionKind::Call => {
+                let dividends = problem.dividends.iter().copied();
+                let forward =
+                    discounted_forward(spot, expiry, self.rate, problem.dividend_yield, dividends);
+                (forward.max(0.0) - discounted_strike, undivided, spot)
+            }
+            OptionKind::Put => (
+                discounted_strike - undivided,
+                discounted_strike,
+                problem.strike,
+            ),
+        };
+        let (exercise, upper) = if problem.american {
+            (self.exercise_value(spot), at_expiry.max(now))
+        } else {
+            (0.0, at_expiry)
+        };
+        // `f64::max` drops a NaN, so the lower bound is never NaN. One arises only from `inf -
+        // inf`, when the upper bound is infinite too, and `within_bounds` refuses that.
+        (european.max(exercise).max(0.0), upper)
+    }
+
+    /// Whether `price` lies within [`price_bounds`](Self::price_bounds), give or take
+    /// [`BOUND_TOLERANCE`] of the upper bound for the grid's error. False for a NaN price or an
+    /// upper bound that is not finite, so a meaningless result is never let through.
+    fn within_bounds(&self, price: f64) -> bool {
+        let (lower, upper) = self.price_bounds();
+        let slack = BOUND_TOLERANCE * upper;
+        upper.is_finite() && price >= lower - slack && price <= upper + slack
+    }
+
+    fn solve(&self) -> Valuation {
         let grid = self.grid;
         let n = grid.len() - 1;
-        // On the grid, exp(y)'s second difference is exp(y)·4·sinh²(dy/2) and its central
-        // difference exp(y)·2·sinh(dy), not exp(y)·dy² and exp(y)·2·dy. Dividing by those makes
-        // the scheme exact for the stock price itself (and for constants).
-        let half_sinh = libm::sinh(0.5 * grid.dy);
-        let operator = Operator {
-            diffusion: 0.5 * self.volatility * self.volatility / (4.0 * half_sinh * half_sinh),
-            convection: self.residual_drift() / (2.0 * libm::sinh(grid.dy)),
-            rate: self.rate,
-        };
+        let operator = self.operator();
 
         // At expiry the value is the payoff, and the stock price at each node is exp(y).
         let mut values: Vec<f64> = grid
@@ -516,22 +627,15 @@ impl Solver<'_> {
             .collect();
         let mut scratch = Scratch::new(n);
 
-        // Segment ends in tau: each ex-dividend instant (latest first, as tau runs backward), then
-        // the valuation instant.
-        let mut stops: Vec<(f64, Option<f64>)> = problem
-            .dividends
-            .iter()
-            .rev()
-            .map(|&(time, amount)| (problem.expiry - time, Some(amount)))
-            .collect();
-        stops.push((problem.expiry, None));
-
         let mut tau = 0.0;
         let mut steps_taken = 0;
-        for (stop, dividend) in stops {
-            let length = stop - tau;
-            let steps = segment_steps(length, problem.expiry, self.model.time_steps);
-            let dt = length / steps as f64;
+        for &Segment {
+            stop,
+            steps,
+            dt,
+            dividend,
+        } in &grid.segments
+        {
             let mut start = tau;
             for step in 1..=steps {
                 // The last step lands exactly on the stop, so rounding never skips the dividend
@@ -596,10 +700,7 @@ impl Solver<'_> {
         let factor = self.stock_factor(tau);
         let low = self.edge_value(tau, self.grid.exp_y[0] * factor);
         let high = self.edge_value(tau, self.grid.exp_y[n] * factor);
-        // The operator's weights on a node's lower and upper neighbours.
-        let to_lower = operator.diffusion - operator.convection;
-        let to_upper = operator.diffusion + operator.convection;
-        let to_self = 2.0 * operator.diffusion + operator.rate;
+        let (to_lower, to_self, to_upper) = operator.weights();
 
         // Right-hand side over the interior nodes 1..n-1.
         let rhs = &mut scratch.rhs;
@@ -617,11 +718,7 @@ impl Solver<'_> {
                 *exercise = self.exercise_value(exp_y * factor);
             }
         }
-        let matrix = Tridiagonal {
-            lower: -implicit * to_lower,
-            diagonal: 1.0 + implicit * to_self,
-            upper: -implicit * to_upper,
-        };
+        let matrix = operator.implicit_matrix(implicit);
         // The Brennan-Schwartz floor inside the solve is exact where the exercise region is one
         // interval at the grid's in-the-money end. Where it can split, policy iteration corrects
         // the result, from the right-hand side kept before the solve overwrites it.
@@ -755,6 +852,24 @@ impl Solver<'_> {
     }
 }
 
+/// One stretch of the backward solve, from the previous segment's end (or expiry) to `stop`.
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    /// Where the segment ends, in years before expiry.
+    stop: f64,
+    /// Its time steps, all of length `dt`.
+    steps: usize,
+    /// The length of each of its steps, in years.
+    dt: f64,
+    /// The cash dividend paid at `stop`, or `None` at the valuation instant.
+    dividend: Option<f64>,
+}
+
+/// The share of the upper no-arbitrage bound by which a solved price may pass either bound before
+/// it is refused. It absorbs the grid's error on a coarse grid; a result outside it is not an
+/// inaccurate price but a meaningless one.
+const BOUND_TOLERANCE: f64 = 1e-2;
+
 /// How close to its exercise value, relative to the strike, an American option's price must be
 /// for it to count as being exercised (theta zero).
 const EXERCISE_TOLERANCE: f64 = 1e-12;
@@ -792,11 +907,11 @@ impl Scratch {
 /// from the Brennan-Schwartz result it starts from, in practice. The fitted operator gives such a
 /// matrix at the volatility and rate the grid was built for whenever `dt·|r| < 2`: the implicit
 /// weight is `dt/2` (in a Crank-Nicolson step and in a damped half step alike), so the diagonal
-/// `1 + dt/2·(2D + r)` exceeds the off-diagonals' total `dt·D` while `dt·r > -2`.
+/// `1 + dt/2·(2D + r)` exceeds the off-diagonals' total `dt·D` while `dt·r > -2`. A solve with a
+/// longer step is refused before it starts ([`Solver::steps_keep_diagonal_dominance`]).
 ///
-/// At a time step that long against a negative rate, two policies can cycle; the last iterate is
-/// then kept. The price there is far from the exact value whatever the floor does (see the
-/// accuracy notes on [`FiniteDifferenceModel`]).
+/// Where the matrix is still not a dominant M-matrix, two policies can cycle; the last iterate is
+/// then kept.
 ///
 /// Its buffers are sized on first use, so a solve that never needs it allocates nothing.
 #[derive(Debug, Default)]
@@ -890,6 +1005,29 @@ struct Operator {
     diffusion: f64,
     convection: f64,
     rate: f64,
+}
+
+impl Operator {
+    /// The operator's weights on a node's lower neighbour, on the node itself (taken away), and
+    /// on its upper neighbour.
+    fn weights(&self) -> (f64, f64, f64) {
+        (
+            self.diffusion - self.convection,
+            2.0 * self.diffusion + self.rate,
+            self.diffusion + self.convection,
+        )
+    }
+
+    /// The matrix a theta-scheme step solves, `I - implicit·L`, for the step's implicit weight
+    /// (`theta·dt`).
+    fn implicit_matrix(&self, implicit: f64) -> Tridiagonal {
+        let (to_lower, to_self, to_upper) = self.weights();
+        Tridiagonal {
+            lower: -implicit * to_lower,
+            diagonal: 1.0 + implicit * to_self,
+            upper: -implicit * to_upper,
+        }
+    }
 }
 
 /// A tridiagonal matrix with constant diagonals.
@@ -1028,6 +1166,31 @@ fn natural_spline_curvatures(values: &[f64]) -> Vec<f64> {
 
 /// Steps for a segment of `length` out of an option life of `expiry`, so the whole life gets about
 /// `time_steps`; at least one.
+/// The solve's segments between ex-dividend instants, in the order it runs them (tau increasing):
+/// each ex-dividend instant, latest first, then the valuation instant. They depend on neither the
+/// volatility nor the rate, so every solve on one grid shares them.
+fn segments(problem: &Problem, time_steps: usize) -> Vec<Segment> {
+    let mut start = 0.0;
+    problem
+        .dividends
+        .iter()
+        .rev()
+        .map(|&(time, amount)| (problem.expiry - time, Some(amount)))
+        .chain(std::iter::once((problem.expiry, None)))
+        .map(|(stop, dividend)| {
+            let length = stop - start;
+            let steps = segment_steps(length, problem.expiry, time_steps);
+            start = stop;
+            Segment {
+                stop,
+                steps,
+                dt: length / steps as f64,
+                dividend,
+            }
+        })
+        .collect()
+}
+
 fn segment_steps(length: f64, expiry: f64, time_steps: usize) -> usize {
     index_below((time_steps as f64 * length / expiry).round()).max(1)
 }
@@ -1459,12 +1622,15 @@ mod tests {
             }
         }
 
-        // A grid that is representable, but a rate so negative that the solve overflows.
+        // A grid that is representable and steps short enough for the rate, but a rate so negative
+        // that the solve overflows.
         let overflowing = OptionInputs {
             rate: -1450.0,
             ..base.clone()
         };
-        let result = model().value(&overflowing, 0.2);
+        let result = FiniteDifferenceModel::new(DEFAULT_SPACE_STEPS, 2000)
+            .unwrap()
+            .value(&overflowing, 0.2);
         assert!(
             matches!(
                 result,
@@ -1646,14 +1812,32 @@ mod tests {
     }
 
     #[test]
-    fn a_time_step_long_against_a_negative_rate_prices_without_panicking() {
+    fn a_time_step_long_against_a_negative_rate_is_refused_and_solves_without_panicking() {
         // One step over six years at r = -40% (dt·|r| about 2.5) on 4 space steps: the step's
         // matrix is no longer an M-matrix, and policy iteration does not settle on this input.
-        // The settle check must not fire there, and the coarse price is returned.
+        // The model refuses it before solving.
         let model = FiniteDifferenceModel::new(4, 1).unwrap();
         let inputs = OptionInputs::new(Call, American, 49.5039, 283.856, 6.2468, -0.40478)
             .with_dividend_yield(-0.11441);
-        assert!(model.price(&inputs, 0.8527).unwrap().is_finite());
+        let volatility = 0.8527;
+        assert_eq!(
+            model.price(&inputs, volatility),
+            Err(PricingError::OutsideModelRange {
+                reason: ModelRangeReason::TimeStepTooLong
+            })
+        );
+        // Solved anyway, the settle check must not fire where the matrix is not dominant.
+        let problem = Problem::new(&inputs, volatility).unwrap();
+        let grid = Grid::new(&problem, volatility, &model).unwrap();
+        let solver = Solver {
+            problem: &problem,
+            grid: &grid,
+            volatility,
+            rate: problem.rate,
+            model: &model,
+        };
+        assert!(!solver.steps_keep_diagonal_dominance());
+        assert!(solver.solve().price.is_finite());
     }
 
     #[test]
@@ -2038,10 +2222,325 @@ mod tests {
         with_solver(&american, 0.2, |solver| {
             assert_eq!(solver.value_at_zero(0.5), 110.0)
         });
+        // With a negative rate the strike at expiry is worth more than the strike now: an American
+        // put waits, as a European one must.
+        for exercise in [European, American] {
+            let negative = OptionInputs {
+                exercise,
+                rate: -0.5,
+                ..put.clone()
+            };
+            with_solver(&negative, 0.2, |solver| {
+                assert_close(
+                    solver.value_at_zero(0.5),
+                    110.0 * 0.25_f64.exp(),
+                    1e-12,
+                    &format!("{exercise:?} at a negative rate"),
+                )
+            });
+        }
         let call = OptionInputs { kind: Call, ..put };
         with_solver(&call, 0.2, |solver| {
             assert_eq!(solver.value_at_zero(0.5), 0.0)
         });
+    }
+
+    #[test]
+    fn an_american_put_on_a_stock_a_dividend_can_wipe_out_keeps_its_bound_at_a_negative_rate() {
+        // The stock's median at the dividend is far below the dividend, so most paths reach zero
+        // there. Valuing those at the strike instead of the strike at expiry, discounted, priced
+        // this put at less than half its lower bound.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 5.0, -0.5)
+            .with_dividends(vec![CashDividend::new(2.5, 2.0)]);
+        let price = model().price(&inputs, 2.0).unwrap();
+        let lower = 100.0 * 2.5_f64.exp() - 100.0;
+        assert!(price >= lower, "{price} below {lower}");
+    }
+
+    #[test]
+    fn a_time_step_too_long_for_a_negative_rate_is_refused_before_solving() {
+        let refused_for_the_step = |result: &Result<f64, PricingError>| {
+            matches!(
+                result,
+                Err(PricingError::OutsideModelRange {
+                    reason: ModelRangeReason::TimeStepTooLong
+                })
+            )
+        };
+        // Half a year in 200 steps: dt·|r| passes 2 between rates of -790 and -810. The reported
+        // band, -1000 to -1375, gave finite prices with no meaning (0.0, 1e295, a call at 80).
+        for kind in [Put, Call] {
+            for exercise in [American, European] {
+                let base = OptionInputs::new(kind, exercise, 100.0, 100.0, 0.5, 0.0);
+                // -800 sits on dt·|r| = 2 itself, where rounding decides; it is left out.
+                for rate in [-810.0, -900.0, -1000.0, -1200.0, -1375.0] {
+                    let inputs = OptionInputs {
+                        rate,
+                        ..base.clone()
+                    };
+                    let label = format!("{kind:?} {exercise:?} at {rate}");
+                    for result in [
+                        model().value(&inputs, 0.2).map(|valuation| valuation.price),
+                        model().vega(&inputs, 0.2),
+                        model().rho(&inputs, 0.2),
+                        model().greeks(&inputs, 0.2).map(|greeks| greeks.price),
+                    ] {
+                        assert!(refused_for_the_step(&result), "{label}: {result:?}");
+                    }
+                    // More time steps are the remedy.
+                    let finer = FiniteDifferenceModel::new(DEFAULT_SPACE_STEPS, 2000).unwrap();
+                    let result = finer.price(&inputs, 0.2);
+                    assert!(!refused_for_the_step(&result), "{label} finer: {result:?}");
+                }
+                let inputs = OptionInputs {
+                    rate: -790.0,
+                    ..base
+                };
+                let result = model().price(&inputs, 0.2);
+                assert!(
+                    !refused_for_the_step(&result),
+                    "{kind:?} at -790: {result:?}"
+                );
+            }
+        }
+
+        // The check covers the longest step. A dividend 0.15 years before expiry splits a year in
+        // four steps into one of 0.15 and three of 0.2833: at -7.5, the even 0.25 gives dt·|r| =
+        // 1.875, the longest 2.125.
+        let coarse = FiniteDifferenceModel::new(DEFAULT_SPACE_STEPS, 4).unwrap();
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 1.0, -7.5);
+        assert!(!refused_for_the_step(&coarse.price(&inputs, 0.2)));
+        let split = inputs.with_dividends(vec![CashDividend::new(0.85, 1.0)]);
+        assert!(refused_for_the_step(&coarse.price(&split, 0.2)));
+    }
+
+    /// Runs `check` on a solver at `rate` whose grid's segments are replaced by steps of the
+    /// given lengths.
+    fn with_steps(rate: f64, lengths: &[f64], check: impl FnOnce(&Solver<'_>)) {
+        let inputs = OptionInputs::new(Put, European, 100.0, 100.0, 1.0, rate);
+        let model = model();
+        let problem = Problem::new(&inputs, 0.2).unwrap();
+        let mut grid = Grid::new(&problem, 0.2, &model).unwrap();
+        grid.segments = lengths
+            .iter()
+            .map(|&dt| Segment {
+                stop: 1.0,
+                steps: 1,
+                dt,
+                dividend: None,
+            })
+            .collect();
+        check(&Solver {
+            problem: &problem,
+            grid: &grid,
+            volatility: 0.2,
+            rate,
+            model: &model,
+        });
+    }
+
+    #[test]
+    fn steps_keep_diagonal_dominance_by_rate_and_longest_step() {
+        for rate in [0.0, 0.05, 5.0] {
+            with_steps(rate, &[1.0, 1e6], |solver| {
+                assert!(solver.steps_keep_diagonal_dominance());
+            });
+        }
+        with_steps(-4.0, &[0.49], |solver| {
+            assert!(solver.steps_keep_diagonal_dominance())
+        });
+        with_steps(-4.0, &[0.49, 0.5], |solver| {
+            assert!(!solver.steps_keep_diagonal_dominance())
+        });
+        with_steps(-4.0, &[0.51], |solver| {
+            assert!(!solver.steps_keep_diagonal_dominance())
+        });
+    }
+
+    #[test]
+    fn the_step_check_agrees_with_the_matrix_a_step_solves() {
+        // On a real grid, whose off-diagonals are non-positive, the scalar check and the matrix
+        // `advance` builds (implicit weight dt/2 for both step kinds) agree either side of
+        // dt·|r| = 2.
+        for rate in [-4.0, -40.0] {
+            for share in [0.9, 0.999, 1.001, 1.1] {
+                let dt = share * 2.0 / -rate;
+                with_steps(rate, &[dt], |solver| {
+                    let operator = solver.operator();
+                    let crank_nicolson = operator.implicit_matrix(0.5 * dt);
+                    let damped_half = operator.implicit_matrix(1.0 * (0.5 * dt));
+                    assert_eq!(crank_nicolson, damped_half);
+                    assert!(crank_nicolson.lower <= 0.0 && crank_nicolson.upper <= 0.0);
+                    assert_eq!(
+                        crank_nicolson.is_dominant_m_matrix(),
+                        solver.steps_keep_diagonal_dominance(),
+                        "rate {rate}, dt·|r| = {}",
+                        2.0 * share
+                    );
+                    assert_eq!(solver.steps_keep_diagonal_dominance(), share < 1.0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn segments_run_from_expiry_through_each_dividend_to_valuation() {
+        // Dividends 0.25 and 0.75 years from valuation, in a one-year life of 8 steps: segments
+        // end 0.25 and 0.75 years before expiry, then at the valuation instant.
+        let inputs =
+            OptionInputs::new(Put, American, 100.0, 100.0, 1.0, 0.05).with_dividends(vec![
+                CashDividend::new(0.25, 1.0),
+                CashDividend::new(0.75, 2.0),
+            ]);
+        let problem = Problem::new(&inputs, 0.2).unwrap();
+        let segments = segments(&problem, 8);
+        let stops: Vec<f64> = segments.iter().map(|segment| segment.stop).collect();
+        assert_eq!(stops, [0.25, 0.75, 1.0]);
+        let dividends: Vec<Option<f64>> = segments.iter().map(|segment| segment.dividend).collect();
+        assert_eq!(dividends, [Some(2.0), Some(1.0), None]);
+        let steps: Vec<usize> = segments.iter().map(|segment| segment.steps).collect();
+        assert_eq!(steps, [2, 4, 2]);
+        let mut start = 0.0;
+        for segment in &segments {
+            assert_close(
+                segment.dt * segment.steps as f64,
+                segment.stop - start,
+                1e-15,
+                "segment length",
+            );
+            start = segment.stop;
+        }
+    }
+
+    #[test]
+    fn price_bounds_by_kind_exercise_and_rate() {
+        let (r, q, t) = (0.05, 0.02, 1.0);
+        let dividends = vec![CashDividend::new(0.5, 3.0)];
+        let put = OptionInputs::new(Put, European, 100.0, 110.0, t, r)
+            .with_dividend_yield(q)
+            .with_dividends(dividends);
+        // A put's lower bound assumes no dividend is paid: the stock may not pay it.
+        // A European option's upper bound is the most it pays at expiry, discounted.
+        with_solver(&put, 0.2, |solver| {
+            let (lower, upper) = solver.price_bounds();
+            let expected = 110.0 * (-r * t).exp() - 100.0 * (-q * t).exp();
+            assert_close(lower, expected, 1e-12, "put lower");
+            assert_close(upper, 110.0 * (-r * t).exp(), 1e-12, "put upper");
+        });
+        // A call's assumes every dividend is paid in full.
+        let call = OptionInputs {
+            kind: Call,
+            strike: 90.0,
+            ..put.clone()
+        };
+        with_solver(&call, 0.2, |solver| {
+            let (lower, upper) = solver.price_bounds();
+            let forward = 100.0 * (-q * t).exp() - 3.0 * (-r * 0.5 - q * 0.5).exp();
+            assert_close(lower, forward - 90.0 * (-r * t).exp(), 1e-12, "call lower");
+            assert_close(upper, 100.0 * (-q * t).exp(), 1e-12, "call upper");
+        });
+        // An American option can pay now: its bound is at least the strike or the spot.
+        for kind in [Put, Call] {
+            let american = OptionInputs {
+                kind,
+                exercise: American,
+                ..put.clone()
+            };
+            let expected = match kind {
+                Put => 110.0,
+                Call => 100.0,
+            };
+            with_solver(&american, 0.2, |solver| {
+                assert_eq!(solver.price_bounds().1, expected, "{kind:?}");
+            });
+        }
+        // Out of the money the lower bound is zero; an American option's is at least its exercise
+        // value.
+        let out = OptionInputs {
+            strike: 50.0,
+            ..put.clone()
+        };
+        with_solver(&out, 0.2, |solver| assert_eq!(solver.price_bounds().0, 0.0));
+        let american = OptionInputs {
+            exercise: American,
+            rate: 0.3,
+            ..put
+        };
+        with_solver(&american, 0.2, |solver| {
+            assert!(110.0 * (-0.3_f64).exp() - 100.0 * (-q * t).exp() < 10.0);
+            assert_eq!(solver.price_bounds().0, 10.0);
+        });
+        // Negative carry raises an American option's bound above the strike or the spot: K·e^{-rT}
+        // for a put, S·e^{-qT} for a call.
+        let negative_put = OptionInputs::new(Put, American, 100.0, 110.0, t, -0.1);
+        with_solver(&negative_put, 0.2, |solver| {
+            assert_close(solver.price_bounds().1, 110.0 * 0.1_f64.exp(), 1e-12, "put");
+        });
+        let negative_call =
+            OptionInputs::new(Call, American, 100.0, 110.0, t, 0.05).with_dividend_yield(-0.1);
+        with_solver(&negative_call, 0.2, |solver| {
+            assert_close(
+                solver.price_bounds().1,
+                100.0 * 0.1_f64.exp(),
+                1e-12,
+                "call",
+            );
+        });
+    }
+
+    #[test]
+    fn within_bounds_allows_the_tolerance_and_refuses_beyond_it() {
+        let inputs = OptionInputs::new(Put, European, 100.0, 110.0, 1.0, 0.05);
+        with_solver(&inputs, 0.2, |solver| {
+            let (lower, upper) = solver.price_bounds();
+            let slack = BOUND_TOLERANCE * upper;
+            assert!(
+                lower > 1.01 * slack,
+                "the lower bound is above zero by more than the slack"
+            );
+            assert!(solver.within_bounds(lower - 0.99 * slack));
+            assert!(!solver.within_bounds(lower - 1.01 * slack));
+            assert!(solver.within_bounds(upper + 0.99 * slack));
+            assert!(!solver.within_bounds(upper + 1.01 * slack));
+            assert!(!solver.within_bounds(f64::NAN));
+        });
+        // An upper bound that overflows refuses every price.
+        let overflowing = OptionInputs {
+            rate: -1450.0,
+            time_to_expiry: 0.5,
+            ..inputs
+        };
+        with_solver(&overflowing, 0.2, |solver| {
+            assert!(!solver.price_bounds().1.is_finite());
+            assert!(!solver.within_bounds(0.0));
+            assert!(!solver.within_bounds(f64::MAX));
+        });
+    }
+
+    #[test]
+    fn a_price_outside_the_no_arbitrage_bounds_is_refused() {
+        let outside = |result: &Result<f64, PricingError>| {
+            matches!(
+                result,
+                Err(PricingError::OutsideModelRange {
+                    reason: ModelRangeReason::OutsideNoArbitrageBounds
+                })
+            )
+        };
+        // Steps short enough for the rate, but the error compounds over a life of T·|r| = 687:
+        // the put solves to about 1000 times its upper bound.
+        let finer = FiniteDifferenceModel::new(DEFAULT_SPACE_STEPS, 2000).unwrap();
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, -1375.0);
+        assert!(outside(&finer.price(&inputs, 0.2)));
+        // A grid far too coarse for its inputs: this call solves to about 6e12 against a stock of
+        // 100.
+        let coarse = FiniteDifferenceModel::new(MIN_SPACE_STEPS, 1).unwrap();
+        let inputs = OptionInputs::new(Call, American, 100.0, 400.0, 5.0, 0.3)
+            .with_dividend_yield(0.2)
+            .with_dividends(vec![CashDividend::new(2.5, 2.0)]);
+        assert!(outside(&coarse.price(&inputs, 2.0)));
+        assert!(outside(&coarse.vega(&inputs, 2.0)));
+        assert!(outside(&coarse.rho(&inputs, 2.0)));
     }
 
     #[test]

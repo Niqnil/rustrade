@@ -642,6 +642,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the in-flight deadline flags it; a caller that treated a 5xx cancel as refused must look the
   order up instead.
 
+- **`FiniteDifferenceModel` refuses a meaningless result instead of returning it**
+  (`rustrade-pricing`, #1189). With a large negative rate it returned finite prices with no
+  meaning (0.0 or about 1e295 for a half-year at-the-money American put at rates of −1000 to
+  −1375, that is −100,000% to −137,500% a year), and a grid of a few dozen steps or fewer could
+  give prices many times what the option can be worth. Two new `ModelRangeReason` variants refuse them with
+  `PricingError::OutsideModelRange`:
+  - **`TimeStepTooLong`**, before solving: a time step `dt` with `dt·|r|` of 2 or more against a
+    negative rate, where the step's implicit matrix loses its dominant diagonal and its discount
+    factor turns singular or negative. More time steps fix it.
+  - **`OutsideNoArbitrageBounds`**, after solving: a price more than 1% of its upper bound
+    outside the model-free bounds. These are the discounted forward intrinsic value (or an
+    American option's exercise value) below, and the most the option can pay, discounted, above
+    (`K·e^{-rT}` for a European put and `S·e^{-qT}` for a European call; for an American option
+    the larger of that and `K` or `S`). Results on the default grid at ordinary inputs with lives
+    up to about ten years stay well inside the tolerance. A long-dated option at a high
+    volatility can now be refused where it was priced above what it can be worth.
+- **An American put on a stock that can fall to nothing at an ex-dividend instant is priced
+  correctly at a negative rate** (`rustrade-pricing`). Where a dividend took the stock to zero,
+  `FiniteDifferenceModel` valued the put at its strike, but with a negative rate the strike at
+  expiry is worth more and the holder waits. Such puts priced far too low (a five-year put at a
+  −50% rate and 200% volatility at less than half its lower bound); they are now valued at the
+  strike at expiry, discounted.
+
 - **A fill that arrives before an order's placement answer reaches the order's position when
   that answer ends the order part filled** (`rustrade`, #1208). An immediate-or-cancel order can
   come back from its placement already `Expired` (Binance, Alpaca) or `Cancelled` (Alpaca, IBKR)
