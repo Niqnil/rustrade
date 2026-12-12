@@ -3691,9 +3691,10 @@ impl SimulatedVenue {
     /// orders are walked: one pool per observation, shared by this account's resting orders on
     /// both sides, so two of them cannot spend the same traded size. Orders are walked best price
     /// first within a side, and across the sides by whichever side's next order joined its queue
-    /// earlier, since a bar has one volume for both. An order given less than its remainder fills that much and keeps
-    /// resting, in its place ([`fill_resting_part`](Self::fill_resting_part)); one given exactly
-    /// its remainder ends as filled; one given nothing is untouched, and nothing is reported.
+    /// earlier, since a bar has one volume for both. An order given less than its remainder fills
+    /// that much and keeps resting, in its place ([`fill_resting_part`](Self::fill_resting_part));
+    /// one given exactly its remainder ends as filled; one given nothing is untouched, and
+    /// nothing is reported.
     ///
     /// [`OpenOrders::resting`]: super::orders::OpenOrders::resting
     fn match_resting(
@@ -3714,6 +3715,8 @@ impl SimulatedVenue {
         // the band crosses only a market within it, and fills at the band's limit, since its own
         // would trade beyond the band. Tightening keeps the crossing test monotone down a side.
         let rule = self.resting_fill;
+        // Read again below to build the budget: `RestingBudget::available` relies on the two
+        // agreeing, as nothing reached by the last price alone is walked under a cap.
         let capped = matches!(self.resting_liquidity, RestingLiquidity::Capped { .. });
         let mut sides: [Vec<Crossing>; 2] = [Vec::new(), Vec::new()];
         for (side, crossing) in [Side::Buy, Side::Sell].into_iter().zip(&mut sides) {
@@ -3730,8 +3733,9 @@ impl SimulatedVenue {
                             Reach::Beyond => None,
                             Reach::PassedOver => Some(None),
                             // Nothing in the observation says anything traded at the price that
-                            // reaches it, so a cap fills nothing on it: skipped, not walked, and a
-                            // worse order on the side is reached by that price too.
+                            // reaches it, so a cap fills nothing on it: skipped, not stopped at,
+                            // since a worse order on the side, queued earlier, may still be
+                            // reached by a counted bar.
                             Reach::Fills {
                                 evidence: Evidence::Last,
                                 ..
@@ -4429,11 +4433,11 @@ impl SimulatedVenue {
                         }
                     };
                 }
-                Reentry::Entered {
+                Reentry::Entered(Part {
                     committed,
                     trade,
                     remainder,
-                } => (committed, trade, remainder),
+                }) => (committed, trade, remainder),
             };
 
         let terminal = match remainder {
@@ -4642,11 +4646,7 @@ impl SimulatedVenue {
                 if part.trade.is_some() {
                     self.consume_depth(&order.key.instrument, side, filled_quantity);
                 }
-                Reentry::Entered {
-                    committed: part.committed,
-                    trade: part.trade,
-                    remainder: part.remainder,
-                }
+                Reentry::Entered(part)
             }
             Err(unaffordable) => {
                 let Unaffordable {
@@ -6398,11 +6398,11 @@ impl SimulatedVenue {
             &terms,
             time_exchange,
         ) {
-            Reentry::Entered {
+            Reentry::Entered(Part {
                 committed,
                 trade,
                 remainder,
-            } => (committed, trade, remainder),
+            }) => (committed, trade, remainder),
             // Checked above against the same market, so not reached; answered as that check
             // answers it rather than asserted.
             Reentry::Refused {
@@ -10497,19 +10497,14 @@ enum Reentry {
         reservation: Option<Reservation>,
         cause: Refusal,
     },
-    /// Committed in place of the order's hold, restating these balances, having printed `trade`
-    /// if the order traded. `remainder` is what the venue now holds against what is left of the
-    /// order, or `None` if the trade filled it.
-    Entered {
-        committed: Commitment,
-        trade: Option<Trade<AssetNameExchange, InstrumentNameExchange>>,
-        remainder: Option<Reservation>,
-    },
+    /// Committed in place of the order's hold, restating these balances, having printed a trade
+    /// if the order traded.
+    Entered(Part),
 }
 
 /// What [`SimulatedVenue::commit_part`] committed: the balances it restated, the trade it printed
 /// if any of the order traded, and what the venue now holds against the rest of it, if any is
-/// left.
+/// left (`None` if the trade filled it).
 struct Part {
     committed: Commitment,
     trade: Option<Trade<AssetNameExchange, InstrumentNameExchange>>,

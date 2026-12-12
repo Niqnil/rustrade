@@ -358,6 +358,32 @@ fn a_last_price_alone_fills_nothing_under_the_cap_and_everything_without_it() {
     assert_eq!(fills(&events), [fill("buy", "5", "95")]);
 }
 
+/// An order reached by the last price alone is passed by, not stopped at: a worse one behind it,
+/// which the bar counts for, still fills.
+#[test]
+fn an_order_only_the_last_price_reaches_does_not_hide_a_worse_one_the_bar_counts_for() {
+    let mut venue = capped_venue();
+    rest(&mut venue, "worse", Side::Buy, "5", "95");
+    advance(&mut venue, time(30));
+    rest(&mut venue, "better", Side::Buy, "5", "96");
+
+    // The minute began with `worse` on the book and before `better` joined, and closed above both
+    // limits, with a last price the observation carries below both.
+    let observation = MarketObservation::new(traded("94")).with_bar(Some(
+        MarketBar::new(d("98"), d("99"), d("94"), d("98"))
+            .with_period(MINUTE)
+            .with_volume(Some(d("100"))),
+    ));
+    let events = observe(&mut venue, observation, time(60));
+
+    assert_eq!(fills(&events), [fill("worse", "5", "95")]);
+    assert_eq!(
+        resting_on(&venue, Side::Buy).len(),
+        1,
+        "`better` still rests"
+    );
+}
+
 #[test]
 fn a_print_at_the_limit_fills_under_touch_and_not_under_trade_through() {
     let mut venue = venue_under(RestingFill::TradeThrough, capped("0.1"));
@@ -1032,7 +1058,8 @@ fn the_parts_of_a_cfd_sale_that_closes_a_long_and_opens_a_short_add_up_to_the_wh
 /// A buy that rests at its limit and fills at a better price the venue's band allows fills its
 /// parts at that price, and its remainder, held at the limit, is costed afresh at the last.
 #[test]
-fn the_parts_of_a_buy_at_a_band_improved_price_fill_at_it_and_the_last_is_costed_afresh() {
+fn the_parts_of_a_buy_at_a_band_improved_price_fill_at_it_while_the_remainder_stays_held_at_the_limit()
+ {
     let mut venue = capped_venue();
     rest(&mut venue, "buy", Side::Buy, "10", "95");
     assert_eq!(free(&venue, quote()), d("9050"), "950 held at the limit");

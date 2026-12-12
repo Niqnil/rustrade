@@ -740,14 +740,16 @@ impl RestingFill {
 /// most what traded, shared by this account's resting orders on the instrument and spent
 /// once per observation:
 /// - **A trade print** gives the print's [`size`](crate::market::MarketTrade::size) to the
-///   orders it reaches under [`RestingFill`], best price first within a side. A size reached at the limit under [`RestingFill::Touch`] goes whole to this
-///   account's orders: with no queue modelled, nothing else is ahead of them.
+///   orders it reaches under [`RestingFill`], best price first within a side. A size reached at
+///   the limit under [`RestingFill::Touch`] goes whole to this account's orders: with no queue
+///   modelled, nothing else is ahead of them.
 /// - **A bar** gives a share of its [`volume`](crate::market::MarketBar::volume), the
 ///   [`bar_share`](Self::Capped::bar_share), to the orders its low or high reaches, or its close
 ///   where the bar does not count for an order. The share is one pool for the whole bar, both
 ///   sides together, so a bar reaching a resting buy at its low and a resting sell at its high
 ///   gives the two at most that share between them, spent by whichever side's next order joined
-///   its queue earlier, each side still best price first. This account never trades more than the share of one bar's volume.
+///   its queue earlier, each side still best price first. This account never trades more than
+///   the share of one bar's volume.
 ///
 /// An order given less than its remainder fills that much and keeps resting, in its place in its
 /// queue: the rest is tested again on later observations until it fills or is cancelled. Each
