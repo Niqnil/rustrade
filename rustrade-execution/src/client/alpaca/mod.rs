@@ -2386,7 +2386,9 @@ impl ExecutionClient for AlpacaClient {
     /// reported with [`EndReason::Requested`]. Any other `canceled` has no reason, as Alpaca names
     /// none: one asked for from another session or Alpaca's web app, one Alpaca or an exchange made
     /// itself (time in force, a bracket's other legs), and one asked for by this client whose
-    /// record was forgotten after more than 8,192 later cancel requests.
+    /// record was forgotten after more than 8,192 later cancel requests. A `canceled` Alpaca or an
+    /// exchange made itself while this client's cancel of the order was in flight is reported as
+    /// [`EndReason::Requested`] too, since the two cannot be told apart.
     async fn cancel_order(
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
