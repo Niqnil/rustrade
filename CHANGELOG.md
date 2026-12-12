@@ -646,8 +646,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`rustrade-pricing`, #1189). With a large negative rate it returned finite prices with no
   meaning (0.0 or about 1e295 for a half-year at-the-money American put at rates of −1000 to
   −1375, that is −100,000% to −137,500% a year), and a grid of a few dozen steps or fewer could
-  give prices many times what the option can be worth. Two new `ModelRangeReason` variants refuse them with
-  `PricingError::OutsideModelRange`:
+  give prices many times what the option can be worth. Two new `ModelRangeReason` variants
+  refuse them with `PricingError::OutsideModelRange`:
   - **`TimeStepTooLong`**, before solving: a time step `dt` with `dt·|r|` of 2 or more against a
     negative rate, where the step's implicit matrix loses its dominant diagonal and its discount
     factor turns singular or negative. More time steps fix it.
@@ -658,6 +658,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the larger of that and `K` or `S`). Results on the default grid at ordinary inputs with lives
     up to about ten years stay well inside the tolerance. A long-dated option at a high
     volatility can now be refused where it was priced above what it can be worth.
+  - The implied-volatility search can price the option at `max_volatility` while it widens its
+    bracket, so with this model a call with a life of more than about ten years and a high
+    implied volatility can now give `Pricing(OutsideModelRange)` at the default `max_volatility`
+    of 4.0; a lower `max_volatility` avoids it. The search will step its bracket down past such a
+    refusal (#1222).
 - **An American put on a stock that can fall to nothing at an ex-dividend instant is priced
   correctly at a negative rate** (`rustrade-pricing`). Where a dividend took the stock to zero,
   `FiniteDifferenceModel` valued the put at its strike, but with a negative rate the strike at

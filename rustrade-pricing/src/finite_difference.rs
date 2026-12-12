@@ -133,7 +133,7 @@ pub enum FiniteDifferenceConfigError {
 ///   intrinsic value (or an American option's exercise value), or above the most it can pay,
 ///   discounted (`K·e^{-rT}` for a European put, `S·e^{-qT}` for a European call, and for an
 ///   American option the larger of that and `K` or `S`). On the default grid, ordinary inputs
-///   with lives up to about ten years stay within a few millionths of these bounds; a refusal
+///   with lives up to about ten years stay within about 1e-3 of the upper bound; a refusal
 ///   means the grid is too coarse for the inputs: a few dozen steps or fewer, a large negative
 ///   rate against the time steps, or a high volatility over a long life. A price within the
 ///   bounds can still be inaccurate.
@@ -557,8 +557,8 @@ impl Solver<'_> {
     /// the stock, `(1 - dt·r/2) / (1 + dt·r/2)`, is singular, and beyond it negative, so the solve
     /// has no meaning. The off-diagonals' signs are the grid's concern, not the time step's: its
     /// shift keeps them non-positive at the volatility it was laid out for, and the matrix is then
-    /// an M-matrix. (A Crank-Nicolson step's explicit half is not monotone at the grid's spacing
-    /// whatever the rate; the damped steps at expiry deal with that.)
+    /// an M-matrix. (A Crank-Nicolson step's explicit half is not monotone when `dt` exceeds
+    /// about `dy²/σ²`, as on the default grid; the damped steps at expiry deal with that.)
     fn steps_keep_diagonal_dominance(&self) -> bool {
         self.grid
             .segments
@@ -1164,8 +1164,6 @@ fn natural_spline_curvatures(values: &[f64]) -> Vec<f64> {
     curvature
 }
 
-/// Steps for a segment of `length` out of an option life of `expiry`, so the whole life gets about
-/// `time_steps`; at least one.
 /// The solve's segments between ex-dividend instants, in the order it runs them (tau increasing):
 /// each ex-dividend instant, latest first, then the valuation instant. They depend on neither the
 /// volatility nor the rate, so every solve on one grid shares them.
@@ -1191,6 +1189,8 @@ fn segments(problem: &Problem, time_steps: usize) -> Vec<Segment> {
         .collect()
 }
 
+/// Steps for a segment of `length` out of an option life of `expiry`, so the whole life gets about
+/// `time_steps`; at least one.
 fn segment_steps(length: f64, expiry: f64, time_steps: usize) -> usize {
     index_below((time_steps as f64 * length / expiry).round()).max(1)
 }
@@ -2360,16 +2360,15 @@ mod tests {
     #[test]
     fn the_step_check_agrees_with_the_matrix_a_step_solves() {
         // On a real grid, whose off-diagonals are non-positive, the scalar check and the matrix
-        // `advance` builds (implicit weight dt/2 for both step kinds) agree either side of
-        // dt·|r| = 2.
+        // `advance` builds agree either side of dt·|r| = 2. `advance` passes `theta·dt` as the
+        // implicit weight, which is dt/2 for both step kinds (a Crank-Nicolson step, and each
+        // half of a damped step), so one matrix covers both.
         for rate in [-4.0, -40.0] {
             for share in [0.9, 0.999, 1.001, 1.1] {
                 let dt = share * 2.0 / -rate;
                 with_steps(rate, &[dt], |solver| {
                     let operator = solver.operator();
                     let crank_nicolson = operator.implicit_matrix(0.5 * dt);
-                    let damped_half = operator.implicit_matrix(1.0 * (0.5 * dt));
-                    assert_eq!(crank_nicolson, damped_half);
                     assert!(crank_nicolson.lower <= 0.0 && crank_nicolson.upper <= 0.0);
                     assert_eq!(
                         crank_nicolson.is_dominant_m_matrix(),

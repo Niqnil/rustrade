@@ -263,8 +263,8 @@ pub enum ModelRangeReason {
     /// A time step is too long for the rate: with a negative rate `r` and a step of length `dt`,
     /// `dt·|r|` reaches 2, where the step's implicit matrix loses its dominant diagonal and its
     /// discount factor, `(1 + dt·|r|/2) / (1 - dt·|r|/2)`, turns singular and then negative, so
-    /// its result has no meaning. More time steps fix it: a model with more than `T·|r|` time steps, for an option
-    /// `T` years from expiry, never meets it, whatever its dividends.
+    /// its result has no meaning. More time steps fix it: a model with more than `T·|r|` time
+    /// steps, for an option `T` years from expiry, never meets it, whatever its dividends.
     #[error("a time step is too long for the rate; use more time steps")]
     TimeStepTooLong,
     /// The solved price breaks a model-free no-arbitrage bound: below the option's discounted

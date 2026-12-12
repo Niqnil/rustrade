@@ -219,6 +219,16 @@ pub enum ImpliedVolatilityError {
 ///
 /// The result is deterministic: the same model, inputs, price and settings give the same
 /// volatility.
+///
+/// A refusal by the model at any volatility the search prices ends the search with
+/// [`Pricing`](ImpliedVolatilityError::Pricing). The search can price the option at the highest
+/// volatility: [`implied_volatility_seeded`] when it widens its bracket that far from the guess,
+/// and this function when the price's European volatility is near it. On its default grid, a
+/// [`FiniteDifferenceModel`](crate::FiniteDifferenceModel) refuses a call with a life of more than
+/// about ten years at the default `max_volatility` of 4.0, as
+/// [`OutsideNoArbitrageBounds`](crate::ModelRangeReason::OutsideNoArbitrageBounds), so such a
+/// call with a high implied volatility can give `Pricing` instead of an answer. A lower
+/// `max_volatility` avoids it.
 pub fn implied_volatility<M: OptionModel + ?Sized>(
     model: &M,
     inputs: &OptionInputs,
