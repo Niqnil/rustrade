@@ -2381,14 +2381,19 @@ impl ExecutionClient for AlpacaClient {
     /// The client records the order as cancel-requested before it sends the request, so a
     /// `canceled` on the account stream that arrives ahead of the request's answer is read too.
     /// The record stands unless the request is refused, or an earlier one stood, and covers every
-    /// clone of the client and every account stream. A `canceled` for a recorded order, from the
-    /// stream or a lookup ([`OrderStatusClient::fetch_ended_orders`], a reconnect's check), is
-    /// reported with [`EndReason::Requested`]. Any other `canceled` has no reason, as Alpaca names
-    /// none: one asked for from another session or Alpaca's web app, one Alpaca or an exchange made
-    /// itself (time in force, a bracket's other legs), and one asked for by this client whose
-    /// record was forgotten after more than 8,192 later cancel requests. A `canceled` Alpaca or an
-    /// exchange made itself while this client's cancel of the order was in flight is reported as
-    /// [`EndReason::Requested`] too, since the two cannot be told apart.
+    /// clone of the client and every account stream. A request whose future the caller drops (on
+    /// its own timeout, say) stands too, even if it had not yet been sent. A `canceled` for a
+    /// recorded order, from the stream or a lookup ([`OrderStatusClient::fetch_ended_orders`], a
+    /// reconnect's check), is reported with [`EndReason::Requested`]. Any other `canceled` has no
+    /// reason, as Alpaca names none: one asked for from another session or Alpaca's web app, one
+    /// Alpaca or an exchange made itself (time in force, a bracket's other legs), and one asked for
+    /// by this client whose record was forgotten after more than 8,192 later cancel requests.
+    ///
+    /// [`EndReason::Requested`] here says this client asked Alpaca to cancel the order, not that
+    /// its request is what cancelled it: Alpaca does not say which did. So a `canceled` Alpaca or
+    /// an exchange made itself reads [`EndReason::Requested`] too when this client's cancel of the
+    /// order was in flight, had an unknown outcome, or was answered with success after the order
+    /// had already ended, as a repeat cancel is.
     async fn cancel_order(
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
@@ -2426,7 +2431,7 @@ impl ExecutionClient for AlpacaClient {
 
         // Recorded before the request is sent: the stream's `canceled` can arrive before the
         // request's answer, and is reported as asked for only if the order is already recorded.
-        let requested = self.cancels.request(&order_id);
+        let requested = self.cancels.request(order_id.clone());
         match rest_delete_with_retry(&self.rate_limiter, || http.delete(&url)).await {
             Ok(()) => {
                 let exchange_order_id = OrderId(order_id);
@@ -7297,7 +7302,8 @@ fn already_in_status(code: Option<i64>, message: &str, lower: &str) -> Option<Un
 ///
 /// Used by `rest_with_retry` (for general REST calls) and, through [`parse_cancel_error`], by
 /// `rest_delete_with_retry` (for cancels), so every REST path classifies errors alike, except
-/// the cancel's 422 that [`parse_cancel_error`] describes.
+/// the cancel's 422 that [`parse_cancel_error`] describes and the cancel's 5xx, which
+/// `rest_delete_with_retry` reports as a connectivity failure before it gets here.
 ///
 /// `code` is the body's Alpaca error code, where it has one. It is prefixed to the message of a
 /// refusal, so a caller can see it, except on a 404, whose message says the order was not found.
@@ -9316,7 +9322,7 @@ mod tests {
     #[test]
     fn a_canceled_update_is_requested_only_for_an_order_this_client_asked_to_cancel() {
         let cancels = CancelsRequested::default();
-        drop(cancels.request("asked"));
+        drop(cancels.request("asked".into()));
         assert_eq!(
             end_reported("canceled", "canceled", "asked", &cancels),
             ("cancel", Some(EndReason::Requested))
@@ -9326,14 +9332,14 @@ mod tests {
             ("cancel", None)
         );
         // Recorded before the request is answered, and still while it is in flight.
-        let in_flight = cancels.request("in-flight");
+        let in_flight = cancels.request("in-flight".into());
         assert_eq!(
             end_reported("canceled", "canceled", "in-flight", &cancels),
             ("cancel", Some(EndReason::Requested))
         );
         drop(in_flight);
         // A refused request did not cancel the order.
-        cancels.request("refused").refused();
+        cancels.request("refused".into()).refused();
         assert_eq!(
             end_reported("canceled", "canceled", "refused", &cancels),
             ("cancel", None)
@@ -9351,7 +9357,7 @@ mod tests {
     #[test]
     fn an_expired_or_replaced_update_has_no_reason_even_for_an_order_asked_to_cancel() {
         let cancels = CancelsRequested::default();
-        drop(cancels.request("asked"));
+        drop(cancels.request("asked".into()));
         assert_eq!(
             end_reported("expired", "expired", "asked", &cancels),
             ("expired snapshot", None)
@@ -9380,7 +9386,7 @@ mod tests {
     #[test]
     fn a_replaced_update_that_does_not_parse_has_no_reason_even_for_an_order_asked_to_cancel() {
         let cancels = CancelsRequested::default();
-        drop(cancels.request("asked"));
+        drop(cancels.request("asked".into()));
         let mut order = make_order_ws("asked", "AAPL", "sideways", "0");
         order.status = SmolStr::new("replaced");
         let update = AlpacaTradeUpdate {
@@ -9410,7 +9416,7 @@ mod tests {
             )
         };
         let cancels = CancelsRequested::default();
-        drop(cancels.request("asked"));
+        drop(cancels.request("asked".into()));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let dedup = new_dedup_cache();
         let known = KnownLiveOrders::shared(ExchangeId::AlpacaBroker);
@@ -9634,7 +9640,7 @@ mod tests {
     #[test]
     fn a_looked_up_canceled_order_is_requested_only_if_this_client_asked_to_cancel_it() {
         let cancels = CancelsRequested::default();
-        drop(cancels.request("asked"));
+        drop(cancels.request("asked".into()));
         let reason = |id: &str, status: &str| match looked_up_end(id, status, &cancels) {
             Some(InactiveOrderState::Cancelled(cancelled)) => Some(("cancelled", cancelled.reason)),
             Some(InactiveOrderState::Expired(expired)) => Some(("expired", expired.reason)),
@@ -12916,7 +12922,7 @@ mod tests {
                     let client = client_for(&server);
                     mount_cancel(&server, "id-1", refusal.clone()).await;
                     if earlier {
-                        drop(client.cancels.request("id-1"));
+                        drop(client.cancels.request("id-1".into()));
                     }
 
                     let cancel = client.cancel_order(cancel_of(&instrument, "id-1")).await;
@@ -12966,6 +12972,29 @@ mod tests {
                 Err(OrderError::Connectivity(ConnectivityError::Timeout))
             );
             assert!(client.cancels.contains("id-1"), "after a timeout");
+        }
+
+        /// A cancel whose future the caller drops before its answer, as the order manager does on
+        /// its own timeout, stays recorded, as Alpaca may have taken it.
+        #[tokio::test]
+        async fn a_cancel_whose_future_is_dropped_before_its_answer_stays_recorded() {
+            use crate::client::ExecutionClient;
+
+            let instrument = InstrumentNameExchange::new("AAPL");
+            let server = MockServer::start().await;
+            let client = client_for(&server);
+            mount_cancel(&server, "id-1", too_slow(ResponseTemplate::new(204))).await;
+
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(200),
+                client.cancel_order(cancel_of(&instrument, "id-1")),
+            )
+            .await;
+            assert!(
+                dropped.is_err(),
+                "the answer comes after the caller gave up"
+            );
+            assert!(client.cancels.contains("id-1"));
         }
 
         /// A mock server that would accept anything, and so records whether a redirect to it was
@@ -16668,7 +16697,7 @@ mod tests {
             }
             let client = client_for(&server);
             for cid in ["asked", "asked-replaced"] {
-                drop(client.cancels.request(&format!("id-{cid}")));
+                drop(client.cancels.request(format!("id-{cid}").into()));
             }
 
             let keys: Vec<_> = ["asked", "another", "asked-replaced"]
@@ -16718,7 +16747,7 @@ mod tests {
                 hold(&known, &held);
                 let cancels = CancelsRequested::default();
                 if asked {
-                    drop(cancels.request("id-a"));
+                    drop(cancels.request("id-a".into()));
                 }
                 let reported = check_once_with(&server, &known, &cancels).await;
                 let [report] = reported.as_slice() else {
@@ -16747,7 +16776,7 @@ mod tests {
             let known = KnownLiveOrders::shared(ExchangeId::AlpacaBroker);
             hold(&known, &held);
             let cancels = CancelsRequested::default();
-            drop(cancels.request("id-b"));
+            drop(cancels.request("id-b".into()));
             let reported = check_once_with(&server, &known, &cancels).await;
             let [report] = reported.as_slice() else {
                 panic!("one report: {reported:?}");

@@ -633,11 +633,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **An Alpaca cancel answered with a server error is reported as an unknown outcome**
-  (`rustrade-execution`, feature `alpaca`, #1214). A 5xx to `cancel_order` was reported as
-  `OrderError::Rejected(ApiError::OrderRejected(..))`, which reads as the cancel refused and the
-  order still working. Alpaca may have carried the cancel out before it failed, so it is now
-  `OrderError::Connectivity`, as a failure in transport is. Only a refusal (a 4xx, a redirect, a
-  429 on every attempt) is `Rejected`.
+  (`rustrade-execution`, feature `alpaca`, #1214; **breaking**). A 5xx to `cancel_order` was
+  reported as `OrderError::Rejected(ApiError::OrderRejected(..))`, which reads as the cancel
+  refused and the order still working. Alpaca may have carried the cancel out before it failed,
+  so it is now `OrderError::Connectivity`, as a failure in transport is. Only a refusal (a 4xx, a
+  redirect, a 429 on every attempt) is `Rejected`. The engine now keeps such an order's cancel in
+  flight until its state is looked up, rather than returning it to open; a caller that treated a
+  5xx cancel as refused must look the order up instead.
 
 - **A fill that arrives before an order's placement answer reaches the order's position when
   that answer ends the order part filled** (`rustrade`, #1208). An immediate-or-cancel order can

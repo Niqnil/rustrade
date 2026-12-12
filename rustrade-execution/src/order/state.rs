@@ -370,8 +370,9 @@ pub struct Cancelled {
     /// [`Requested`](EndReason::Requested) only for an order this client, any clone of it, has
     /// asked Alpaca to cancel, and `None` for every other: a cancel from another session or
     /// Alpaca's web app, one Alpaca or an exchange made itself, and one this client asked for
-    /// whose record has been forgotten, after more than 8,192 later cancel requests. An immediate-or-cancel remainder cancelled by Alpaca, IBKR or a
-    /// simulated venue has none, as those venues name none. A state saved before this field
+    /// whose record it has since forgotten (see the Alpaca client's `cancel_order`). An
+    /// immediate-or-cancel remainder cancelled by Alpaca, IBKR or a simulated venue has none, as
+    /// those venues name none. A state saved before this field
     /// existed reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
@@ -555,8 +556,9 @@ pub enum EndReason {
     /// asked for it. Read from Alpaca's `canceled` on the stream or a lookup only for an order
     /// this client asked Alpaca to cancel: Alpaca reports it for a cancel it or an exchange made
     /// itself too, so a cancel asked for from another session or its web app reads no reason
-    /// there. Not from Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those
-    /// venues do not say only the account causes.
+    /// there, and one Alpaca made itself while this client was asking reads `Requested`. Not from
+    /// Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those venues do not say
+    /// only the account causes.
     Requested,
     /// The account set a deadline for its orders to be cancelled unless renewed (a dead man's
     /// switch), and it passed.

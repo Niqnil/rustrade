@@ -13,6 +13,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 /// How many order ids [`CancelsRequested`] remembers, before it forgets the least recently used.
 ///
 /// An order forgotten reads as cancelled without a reason, as a cancel asked for elsewhere does.
+/// `cancel_order`'s rustdoc and the CHANGELOG quote this number.
 const CANCELS_REQUESTED: NonZeroUsize = match NonZeroUsize::new(8_192) {
     Some(capacity) => capacity,
     None => panic!("a non-zero literal"),
@@ -26,7 +27,9 @@ const CANCELS_REQUESTED: NonZeroUsize = match NonZeroUsize::new(8_192) {
 /// end is seen, since a lookup may read the same order after the stream did, and is forgotten only
 /// when the set is full, the least recently used first, past [`CANCELS_REQUESTED`] orders.
 ///
-/// A cancel asked for by another session or Alpaca's web app is not known to this client.
+/// A cancel asked for by another session or Alpaca's web app is not known to this client. A
+/// record forgotten while its request is in flight, after the bound of other requests, is kept
+/// on a best-effort basis: it is recorded again when the request settles.
 #[derive(Debug, Clone)]
 pub(super) struct CancelsRequested(Arc<parking_lot::Mutex<LruCache<SmolStr, Request>>>);
 
@@ -56,13 +59,14 @@ impl CancelsRequested {
     /// on it first. A request whose future is dropped before its answer, so that Alpaca may have
     /// taken it, therefore stands. A refusal removes the record only if no other request for the
     /// order is in flight or stood before, so it cannot erase another request's.
-    pub(super) fn request(&self, id: &str) -> CancelRequest<'_> {
+    pub(super) fn request(&self, id: SmolStr) -> CancelRequest<'_> {
         let mut requests = self.0.lock();
-        match requests.get_mut(id) {
+        match requests.get_mut(id.as_str()) {
             Some(request) => request.in_flight = request.in_flight.saturating_add(1),
             None => {
+                // A clone of an id longer than `SmolStr` holds inline shares its allocation.
                 requests.put(
-                    SmolStr::new(id),
+                    id.clone(),
                     Request {
                         in_flight: 1,
                         stands: false,
@@ -72,7 +76,7 @@ impl CancelsRequested {
         }
         CancelRequest {
             set: self,
-            id: SmolStr::new(id),
+            id,
             stands: true,
         }
     }
@@ -133,7 +137,7 @@ mod tests {
 
     fn fill(set: &CancelsRequested, from: usize, count: usize) {
         for n in from..from + count {
-            drop(set.request(&format!("filler-{n}")));
+            drop(set.request(format!("filler-{n}").into()));
         }
     }
 
@@ -141,7 +145,7 @@ mod tests {
     fn a_request_is_recorded_while_in_flight_and_after_it_succeeds() {
         let set = CancelsRequested::default();
         assert!(!set.contains("a"));
-        let request = set.request("a");
+        let request = set.request("a".into());
         assert!(set.contains("a"), "recorded before the answer");
         drop(request);
         assert!(set.contains("a"), "recorded once answered");
@@ -150,14 +154,14 @@ mod tests {
     #[test]
     fn a_request_that_is_dropped_before_its_answer_stands() {
         let set = CancelsRequested::default();
-        drop(set.request("a"));
+        drop(set.request("a".into()));
         assert!(set.contains("a"), "Alpaca may have taken it");
     }
 
     #[test]
     fn a_refused_request_is_recorded_while_in_flight_and_removed_after() {
         let set = CancelsRequested::default();
-        let request = set.request("a");
+        let request = set.request("a".into());
         assert!(set.contains("a"));
         request.refused();
         assert!(!set.contains("a"));
@@ -166,24 +170,24 @@ mod tests {
     #[test]
     fn a_refusal_leaves_the_record_of_an_earlier_request() {
         let set = CancelsRequested::default();
-        drop(set.request("a"));
-        set.request("a").refused();
+        drop(set.request("a".into()));
+        set.request("a".into()).refused();
         assert!(set.contains("a"));
     }
 
     #[test]
     fn a_refusal_leaves_the_record_of_a_request_in_flight() {
         let set = CancelsRequested::default();
-        let first = set.request("a");
-        set.request("a").refused();
+        let first = set.request("a".into());
+        set.request("a".into()).refused();
         assert!(set.contains("a"), "the first is still in flight");
         // The first one is answered with success, or its outcome is unknown.
         drop(first);
         assert!(set.contains("a"));
         // The first one is refused too, with nothing else standing.
         let set = CancelsRequested::default();
-        let first = set.request("a");
-        let second = set.request("a");
+        let first = set.request("a".into());
+        let second = set.request("a".into());
         first.refused();
         assert!(set.contains("a"), "the second is still in flight");
         second.refused();
@@ -194,15 +198,15 @@ mod tests {
     fn a_clone_shares_the_set() {
         let set = CancelsRequested::default();
         let clone = set.clone();
-        drop(set.request("a"));
+        drop(set.request("a".into()));
         assert!(clone.contains("a"));
     }
 
     #[test]
     fn the_least_recently_used_order_is_forgotten_past_the_bound() {
         let set = CancelsRequested::default();
-        drop(set.request("first"));
-        drop(set.request("kept"));
+        drop(set.request("first".into()));
+        drop(set.request("kept".into()));
         fill(&set, 0, CANCELS_REQUESTED.get() - 2);
         // The set is full. Reading `kept` marks it recently used, so the next request forgets
         // `first`, the least recently used.
@@ -216,13 +220,13 @@ mod tests {
     #[test]
     fn a_request_forgotten_in_flight_is_recorded_again_if_it_stands() {
         let set = CancelsRequested::default();
-        let request = set.request("a");
+        let request = set.request("a".into());
         fill(&set, 0, CANCELS_REQUESTED.get());
         assert!(!set.contains("a"), "forgotten in flight");
         drop(request);
         assert!(set.contains("a"));
 
-        let request = set.request("b");
+        let request = set.request("b".into());
         fill(&set, CANCELS_REQUESTED.get(), CANCELS_REQUESTED.get());
         request.refused();
         assert!(!set.contains("b"));
