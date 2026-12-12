@@ -137,11 +137,34 @@ pub struct RestingOrder {
     /// venue refuses every client amend of a seeded order.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub amends: u32,
+    /// How much was displayed at the order's price ahead of it when it joined its queue, less what
+    /// has traded or left since, if the venue models the queue and knows it: see
+    /// [`QueueModel`](crate::fill::QueueModel).
+    ///
+    /// Excludes this account's own orders, which are ranked by [`queued_at`](Self::queued_at). `None`
+    /// is "not known", which is not zero: the order is judged as if the queue were ignored. Zero
+    /// is a known queue with nothing left ahead, as an order has that has part-filled, or joined
+    /// at a better price than the book displayed. A venue that does not model the queue reads
+    /// none, and writes none.
+    ///
+    /// Kept by an amend that keeps the order's place and by a part fill, which sets a known
+    /// quantity to zero; reset by an amend that loses it ([`Rank::Lost`]), which the venue then
+    /// works out afresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ahead: Option<Decimal>,
 }
 
 /// Whether `count` is zero: serde's test for leaving an [`RestingOrder::amends`] of zero out.
 fn is_zero(count: &u32) -> bool {
     *count == 0
+}
+
+/// Refuses a quantity ahead of an order that is below zero: see [`RestingOrder::queue_ahead`].
+fn assert_queue_ahead(queue_ahead: Option<Decimal>) {
+    assert!(
+        queue_ahead.is_none_or(|ahead| ahead >= Decimal::ZERO),
+        "a quantity ahead of an order in its queue is {queue_ahead:?}, below zero"
+    );
 }
 
 impl RestingOrder {
@@ -154,6 +177,7 @@ impl RestingOrder {
             kept_place_since: None,
             queued_until: None,
             amends: 0,
+            queue_ahead: None,
         }
     }
 
@@ -161,6 +185,20 @@ impl RestingOrder {
     #[must_use]
     pub fn with_deadline(self, deadline: Option<Timestamp>) -> Self {
         Self { deadline, ..self }
+    }
+
+    /// This order with `queue_ahead` ahead of it in its queue: see
+    /// [`queue_ahead`](Self::queue_ahead).
+    ///
+    /// # Panics
+    /// If `queue_ahead` is below zero: nothing is ahead of an order by less than nothing.
+    #[must_use]
+    pub fn with_queue_ahead(self, queue_ahead: Option<Decimal>) -> Self {
+        assert_queue_ahead(queue_ahead);
+        Self {
+            queue_ahead,
+            ..self
+        }
     }
 
     /// When the order joined its price's queue, which ranks it behind the orders at its price that
@@ -400,9 +438,11 @@ impl OpenOrders {
     ///
     /// - [`Rank::Kept`] leaves it where it was in its queue. Its price must be the queued order's,
     ///   which is where it was filed. Its [`Open::time_exchange`] may move: the instant it joined
-    ///   the queue is kept as [`RestingOrder::kept_place_since`].
+    ///   the queue is kept as [`RestingOrder::kept_place_since`], and what stands ahead of it
+    ///   ([`RestingOrder::queue_ahead`]) stays.
     /// - [`Rank::Lost`] files it behind every order queued at its price and
-    ///   [`Open::time_exchange`], as [`insert`](Self::insert) files an arriving order.
+    ///   [`Open::time_exchange`], as [`insert`](Self::insert) files an arriving order. What stood
+    ///   ahead of it is no longer known: the caller sets what stands ahead of it now.
     ///
     /// # Errors
     /// [`NotQueued`], carrying `order` and `reservation` back untouched, if no order is queued
@@ -477,6 +517,11 @@ impl OpenOrders {
             kept_place_since: None,
             queued_until: replaced.queued_until,
             amends: replaced.amends,
+            // What stood ahead of the order stays ahead of it only where it keeps its place.
+            queue_ahead: match rank {
+                Rank::Kept => replaced.queue_ahead,
+                Rank::Lost => None,
+            },
         };
         match rank {
             Rank::Kept => {
@@ -505,7 +550,9 @@ impl OpenOrders {
     /// its state becomes `state`, which carries the quantity filled so far, and what is held
     /// against it becomes `reservation`, which covers the unfilled remainder alone.
     ///
-    /// The order keeps its place in its queue, its deadline and everything else it carries.
+    /// The order keeps its place in its queue, its deadline and everything else it carries,
+    /// except that a known [`queue_ahead`](RestingOrder::queue_ahead) becomes zero: an order that
+    /// has traded has nothing left in front of it. An unknown one stays unknown.
     /// [`Open::time_exchange`] moves to when the venue made the fill, as a state reports when it
     /// was last reported, so the instant the order joined its queue is kept as
     /// [`RestingOrder::kept_place_since`], as [`Rank::Kept`] keeps it for an amend. Nothing is
@@ -542,6 +589,21 @@ impl OpenOrders {
         resting.kept_place_since = (queued_at != state.time_exchange).then_some(queued_at);
         resting.order.state = state;
         resting.reservation = reservation;
+        resting.queue_ahead = resting.queue_ahead.map(|_| Decimal::ZERO);
+    }
+
+    /// Sets what stands ahead of the order queued under `cid` to `queue_ahead`: see
+    /// [`RestingOrder::queue_ahead`]. Moves nothing on the book.
+    ///
+    /// # Panics
+    /// If no order rests under `cid`, or if `queue_ahead` is below zero. The caller has just read
+    /// the order off this book, so the first is a bug in the venue.
+    pub(crate) fn set_queue_ahead(&mut self, cid: &ClientOrderId, queue_ahead: Option<Decimal>) {
+        assert_queue_ahead(queue_ahead);
+        let Some(resting) = self.by_id.get_mut(cid) else {
+            panic!("OpenOrders set the queue ahead of {cid}, which rests nowhere");
+        };
+        resting.queue_ahead = queue_ahead;
     }
 
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market

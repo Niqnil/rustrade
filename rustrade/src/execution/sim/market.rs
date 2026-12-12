@@ -164,9 +164,11 @@ pub trait VenueMarketUpdate: Sized {
     /// Asked **before** [`apply`](Self::apply) folds `event` in, as [`fresh`](Self::fresh) is. What
     /// a simulated venue averages into a reference price for an instrument whose order rules hold
     /// a [`ReferenceSource::TradeMean`], and what it caps a resting order's fill by under
-    /// [`RestingLiquidity::Capped`]. A kind whose trades carry no size, or a zero one, reports
-    /// [`MarketTrade::size`] as `None`: a zero is how a feed that publishes no sizes looks, as
-    /// for [`depth`](Self::depth), and not a trade of nothing.
+    /// [`RestingLiquidity::Capped`], and what it spends the queue ahead of a resting order with
+    /// under [`QueueModel::Displayed`], which needs the book's sizes ([`depth`](Self::depth)) and
+    /// each print delivered before the book update it belongs to. A kind whose trades carry no
+    /// size, or a zero one, reports [`MarketTrade::size`] as `None`: a zero is how a feed that
+    /// publishes no sizes looks, as for [`depth`](Self::depth), and not a trade of nothing.
     ///
     /// # Default body
     ///
@@ -175,6 +177,7 @@ pub trait VenueMarketUpdate: Sized {
     ///
     /// [`ReferenceSource::TradeMean`]: rustrade_execution::rules::ReferenceSource::TradeMean
     /// [`RestingLiquidity::Capped`]: rustrade_execution::fill::RestingLiquidity::Capped
+    /// [`QueueModel::Displayed`]: rustrade_execution::fill::QueueModel::Displayed
     fn trade(
         _state: &Self::State,
         _event: &MarketEvent<InstrumentIndex, Self>,

@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An opt-in queue model for a simulated resting limit order** (`rustrade-execution`, #1207).
+  A resting order fills as if it were first in line at its price, however much was displayed
+  there when it joined. `MockExecutionConfig::resting_queue` selects `QueueModel::Ignored`, the
+  default and no change, or `QueueModel::Displayed`, which sets the size displayed at the touch
+  ahead of an order that joins there, and fills it only from the volume that trades beyond it. It
+  is set apart from `resting_fill` and `resting_liquidity`, and combines with each: an unlimited
+  volume cap with the queue on is meaningful.
+  - **The quantity ahead** is the displayed size for an order at the touch, and none for one
+    better than it. It is not known for an order behind the touch, one whose feed gives no size,
+    a seeded one, or one placed while the instrument is halted or its session closed, and such
+    an order is judged by `resting_fill` and `resting_liquidity` as before. An order is not
+    promoted to a known queue when the book later moves to it, and only the touch is read.
+  - **A trade print at the order's price** spends the quantity ahead first, and the order fills
+    only from what is left, shared by this account's orders at the price in the order they
+    joined. A print through its price fills it. A fall in the displayed size caps the quantity
+    ahead at the new size, the level leaving the touch or a print through the price clears it,
+    and an amend that loses the order's priority starts again from the book. A print at the
+    price that says no size fills nothing and spends nothing, and warns, rate-limited. A bar is
+    judged as before.
+  - **What it changes.** On a feed with only a book it changes no fills. On a feed with a book
+    and trades it adds the fills prints give, since without the queue a print is evidence only on
+    a feed with no book. A driver must deliver a print before the book update it belongs to: the
+    other order counts what traded twice. It cannot see hidden liquidity, or how this account's
+    own orders at one level stand to one another beyond the order they joined in.
+  - `RestingOrder` gains `queue_ahead`, which a venue snapshot carries when the queue is known
+    and leaves out when it is not, so older snapshots restore as they were.
+
 - **An opt-in volume cap on a simulated resting limit order, with partial fills**
   (`rustrade-execution`, `rustrade`, #1206). A resting order fills its whole remainder when the
   market reaches it, however little traded. `MockExecutionConfig::resting_liquidity` selects

@@ -190,7 +190,10 @@ pub struct MarketTrade {
     /// `None` is "the feed does not say", which a feed that publishes no sizes reports on every
     /// print. It is not zero. A venue that caps a resting order's fill by the size traded fills
     /// it uncapped from a print with `None`, and warns: see
-    /// [`RestingLiquidity`](crate::fill::RestingLiquidity).
+    /// [`RestingLiquidity`](crate::fill::RestingLiquidity). A venue that models the queue at a
+    /// price spends the size on what stands ahead of an order resting at the print's price, and
+    /// fills nothing from a print of unknown size there: see
+    /// [`QueueModel`](crate::fill::QueueModel).
     pub size: Option<Decimal>,
 }
 
@@ -267,7 +270,9 @@ pub struct MarketObservation {
     /// fill that from a mid-price or a bar's close. A venue that works out a reference from
     /// trades, a [`ReferenceSource::TradeMean`](crate::rules::ReferenceSource::TradeMean), counts
     /// these. A venue that caps a resting order's fill by what traded reads its size: see
-    /// [`RestingLiquidity`](crate::fill::RestingLiquidity).
+    /// [`RestingLiquidity`](crate::fill::RestingLiquidity). So does one that models the queue
+    /// ahead of a resting order, which also reads the print beside a book, and needs it delivered
+    /// before the book update it belongs to: see [`QueueModel`](crate::fill::QueueModel).
     pub trade: Option<MarketTrade>,
 
     /// The instrument's reference price as the venue publishes it, when this observation is a
