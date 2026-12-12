@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::{
-    client::mock::{ClosedSessionPolicy, SessionCalendarConfig, SessionConfig},
+    client::mock::{ClosedSessionPolicy, SessionCalendarConfig, SessionConfig, SplitConfig},
     fill::{BarShare, QueueModel, RestingFill, RestingLiquidity, StaleMarketPolicy},
     market::{MarketDepth, MarketTrade, VenuePriceBand, VenueTradingState},
     order::amend::AmendPatch,
@@ -19,6 +19,7 @@ use crate::{
 };
 use rustrade_instrument::{
     calendar::DailySession,
+    corporate_action::{CorporateActionKind, SplitRatio, SplitRoundingPolicy},
     instrument::kind::option::{OptionKind, OptionSettlement},
 };
 use std::time::Duration;
@@ -253,7 +254,7 @@ fn the_queue_is_ignored_by_default_and_a_stored_config_round_trips() {
 }
 
 #[test]
-fn the_queue_sits_beside_the_fill_rule_and_the_cap_and_changes_neither() {
+fn the_queue_is_a_setting_of_its_own_beside_the_fill_rule_and_the_cap() {
     let config = spot_config("10", "10000", FeeModelConfig::default())
         .with_resting_fill(RestingFill::Touch)
         .with_resting_liquidity(capped("0.1"))
@@ -1110,6 +1111,153 @@ fn this_accounts_buy_and_sell_at_one_price_share_a_print_in_the_order_they_joine
     }
 }
 
+#[test]
+fn a_known_queue_judges_a_print_at_its_limit_the_same_under_either_fill_rule() {
+    for rule in [RestingFill::TradeThrough, RestingFill::Touch] {
+        let mut venue = venue_under(QueueModel::Displayed, rule, RestingLiquidity::Unlimited);
+        rest(&mut venue, "buy", Side::Buy, "1", "99");
+
+        assert!(
+            observe(&mut venue, print("99", "4"), time(1)).is_empty(),
+            "{rule:?}"
+        );
+        assert_eq!(ahead(&venue, "buy"), some("6"), "{rule:?}");
+        let events = observe(&mut venue, print("99", "7"), time(2));
+        assert_eq!(fills(&events), [fill("buy", "1", "99")], "{rule:?}");
+    }
+}
+
+/// An order resting at the touch of a venue that started with `seeded` in its initial state, which
+/// has no queue, followed by one with a known queue at the same price.
+fn seeded_then_known(rule: RestingFill) -> SimulatedVenue {
+    let config = spot_config_holding(
+        "10",
+        "10000",
+        seeded_gtd("seeded", "99", time(0), time(1000)),
+    )
+    .with_resting_fill(rule)
+    .with_resting_queue(QueueModel::Displayed);
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    assert!(observe(&mut venue, standard(), time(0)).is_empty());
+    assert_eq!(ahead(&venue, "seeded"), None);
+    rest(&mut venue, "known", Side::Buy, "1", "99");
+    assert_eq!(ahead(&venue, "known"), some("10"));
+    venue
+}
+
+#[test]
+fn an_order_with_no_known_queue_does_not_hide_a_later_one_at_its_price_whose_queue_is_known() {
+    // Under trade-through a print at the seeded order's price does not fill it, and the walk goes
+    // on to the order queued after it, whose queue the print spends.
+    let mut venue = seeded_then_known(RestingFill::TradeThrough);
+
+    assert!(observe(&mut venue, print("99", "4"), time(1)).is_empty());
+    assert_eq!(ahead(&venue, "known"), some("6"));
+
+    let events = observe(&mut venue, print("99", "6.5"), time(2));
+    assert_eq!(fills(&events), [fill("known", "0.5", "99")]);
+}
+
+#[test]
+fn an_order_with_no_known_queue_that_a_print_fills_does_not_hide_a_later_one_either() {
+    // Under touch the seeded order is filled by the print at its price, with the 0.01 it has left,
+    // and the order queued after it spends what is left of the print.
+    let mut venue = seeded_then_known(RestingFill::Touch);
+
+    let events = observe(&mut venue, print("99", "4"), time(1));
+
+    assert_eq!(fills(&events), [fill("seeded", "0.01", "99")]);
+    assert_eq!(ahead(&venue, "known"), some("6.01"));
+}
+
+#[test]
+fn a_last_price_beside_a_one_sided_book_fills_an_order_with_no_queue_and_not_one_with_a_known_queue()
+ {
+    for (queue, fills_whole) in [(QueueModel::Ignored, true), (QueueModel::Displayed, false)] {
+        let mut venue = venue_under(queue, RestingFill::Touch, RestingLiquidity::Unlimited);
+        rest(&mut venue, "buy", Side::Buy, "1", "99");
+
+        // No offer is shown, and the last price is the limit: a price held, and no print.
+        let held = MarketObservation::new(MarketSnapshot {
+            best_bid: Some(d("99")),
+            best_ask: None,
+            last_price: Some(d("99")),
+        })
+        .with_depth(MarketDepth::new(Some(d("10")), None));
+        let events = observe(&mut venue, held, time(1));
+
+        assert_eq!(fills(&events).len(), usize::from(fills_whole), "{queue:?}");
+    }
+}
+
+// --- Corporate actions ---------------------------------------------------------------------------
+
+#[test]
+fn a_split_that_adjusts_an_order_with_a_known_queue_leaves_it_judged_by_the_fill_rule() {
+    let config = spot_config("10", "10000", FeeModelConfig::default())
+        .with_split(SplitConfig::ADJUST_FORWARD)
+        .with_resting_fill(RestingFill::Touch)
+        .with_resting_queue(QueueModel::Displayed);
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    assert!(observe(&mut venue, standard(), time(0)).is_empty());
+    rest(&mut venue, "buy", Side::Buy, "1", "99");
+    assert_eq!(ahead(&venue, "buy"), some("10"));
+
+    advance(&mut venue, time(5));
+    let split = CorporateActionKind::StockSplit {
+        ratio: SplitRatio::new(d("2")).unwrap(),
+    };
+    let outcome = venue.apply_corporate_action(
+        "split-1",
+        &instrument_name(),
+        &split,
+        SplitRoundingPolicy::Fractional,
+        time(5),
+    );
+    assert_eq!(outcome.response, CorporateActionResponse::Applied);
+    assert_eq!(resting(&venue, "buy").order.price, Some(d("49.5")));
+    assert_eq!(
+        ahead(&venue, "buy"),
+        None,
+        "the size recorded was in the units before the split"
+    );
+
+    // At its new limit, under `Touch`, a print fills it whole: no queue is read for it.
+    let events = observe(
+        &mut venue,
+        print_in("49", "51", "49.5", Some("0.001")),
+        time(6),
+    );
+    assert_eq!(fills(&events), [fill("buy", "2", "49.5")]);
+}
+
+// --- Amends that trade ----------------------------------------------------------------------------
+
+#[test]
+fn a_repriced_amend_that_part_fills_on_arrival_rests_the_remainder_with_nothing_ahead() {
+    let mut venue = displayed();
+    rest(&mut venue, "buy", Side::Buy, "12", "98");
+    assert_eq!(ahead(&venue, "buy"), None, "behind the touch");
+
+    // At 101 it takes the 10 offered there, and rests the other 2 above the bid.
+    let outcome = amend(
+        &mut venue,
+        "buy",
+        AmendPatch::default().with_price(d("101")),
+    );
+    amended(&outcome);
+    assert_eq!(trades_in(&outcome.events).len(), 1, "{:?}", outcome.events);
+    assert_eq!(resting(&venue, "buy").order.state.filled_quantity, d("10"));
+    assert_eq!(ahead(&venue, "buy"), some("0"));
+
+    let events = observe(
+        &mut venue,
+        print_in("99", "102", "101", Some("0.5")),
+        time(1),
+    );
+    assert_eq!(fills(&events), [fill("buy", "0.5", "101")]);
+}
+
 // --- Bars ----------------------------------------------------------------------------------------
 
 #[test]
@@ -1427,6 +1575,52 @@ fn a_known_queue_survives_a_snapshot_and_an_unknown_one_is_left_out_of_it() {
     let restored = SimulatedVenue::from_snapshot(&displayed_config(), spot_instruments(), old)
         .expect("an older snapshot restores");
     assert_eq!(ahead(&restored, "touch"), None);
+}
+
+/// Every object in `json` with its `key` set to `value`, where it has the key.
+fn set_key(json: &mut serde_json::Value, key: &str, value: &serde_json::Value) -> usize {
+    match json {
+        serde_json::Value::Object(map) => {
+            let own = match map.get_mut(key) {
+                Some(slot) => {
+                    *slot = value.clone();
+                    1
+                }
+                None => 0,
+            };
+            own + map
+                .values_mut()
+                .map(|inner| set_key(inner, key, value))
+                .sum::<usize>()
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .map(|inner| set_key(inner, key, value))
+            .sum::<usize>(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_snapshot_edited_to_a_negative_queue_restores_as_a_queue_of_nothing() {
+    let mut venue = displayed();
+    rest(&mut venue, "touch", Side::Buy, "1", "99");
+    let mut json = serde_json::to_value(venue.snapshot()).unwrap();
+    assert_eq!(
+        set_key(&mut json, "queue_ahead", &serde_json::json!("-1")),
+        1
+    );
+    let edited = serde_json::from_value::<SimulatedVenueSnapshot>(json).unwrap();
+    let mut restored =
+        SimulatedVenue::from_snapshot(&displayed_config(), spot_instruments(), edited)
+            .expect("an edited snapshot restores");
+    assert_eq!(ahead(&restored, "touch"), some("-1"), "kept as written");
+
+    // A book at the touch caps it, and a print at the price fills from the first unit.
+    assert!(observe(&mut restored, standard(), time(1)).is_empty());
+    let events = observe(&mut restored, print("99", "0.4"), time(2));
+    assert_eq!(fills(&events), [fill("touch", "0.4", "99")]);
+    assert_eq!(ahead(&restored, "touch"), some("0"));
 }
 
 #[test]
@@ -1907,6 +2101,11 @@ mod arithmetic {
             Standing::Ahead(d("4"))
         );
         assert_eq!(Standing::Ahead(d("4")).ahead(), ahead);
+        assert_eq!(
+            Standing::of(QueueModel::Displayed, Some(d("-1"))),
+            Standing::Ahead(d("0")),
+            "below zero is read as zero"
+        );
         assert_eq!(Standing::Unknown.ahead(), None);
         assert_eq!(Standing::Unmodelled.ahead(), None);
     }

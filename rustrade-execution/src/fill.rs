@@ -666,6 +666,10 @@ pub enum ImmediateRemainder {
 /// that some of the queue at that price traded, not that this order did; a trade **through** it
 /// shows that the whole queue at that price was taken first.
 ///
+/// An order whose queue is known under [`QueueModel::Displayed`] is not judged by this rule for a
+/// print at or through its limit: the queue is, and `Touch` and `TradeThrough` do not differ for
+/// it. This rule then governs the orders whose queue is unknown, and bars.
+///
 /// # Which bars count for an order
 /// A bar counts for an order only if it began once the order had joined its queue at the venue:
 /// what traded before the order arrived could not have filled it, and a bar does not say when in
@@ -829,6 +833,9 @@ pub enum RestingLiquidity {
 /// - **A trade print at its price** spends what is ahead of it first, and the order fills only
 ///   from the volume beyond: a print of 5 behind 3 ahead gives the order 2. What a print gave the
 ///   queue stays spent, and the order keeps its place for the next one.
+///   For an order whose queue is known, this is how a print at its limit is judged whatever
+///   [`RestingFill`] says: `Touch` and `TradeThrough` no longer differ for it. [`RestingFill`]
+///   governs only the orders whose queue is unknown, and bars.
 /// - **A trade print through its price** shows the whole queue at that price was taken: it
 ///   reaches the order, and clears what was ahead of it.
 /// - **A fall in the size displayed at its price** caps the quantity ahead at the new size.
@@ -849,15 +856,19 @@ pub enum RestingLiquidity {
 /// and nothing moves until it is known, when:
 /// - it rests **behind the touch**, and it is not promoted when the book later moves to it;
 /// - the feed gives **no size** at its price, or no book at all;
-/// - it was **seeded** by the account's initial state;
+/// - it was **seeded** by the account's initial state, unless the state it was seeded with
+///   carries a quantity ahead;
 /// - it was placed or amended while its instrument was halted or its session closed: a venue
 ///   holds only the book it last observed, which is then stale;
 /// - a split restated its terms, which leaves the size it recorded in other units.
 ///
 /// # What changes, and what does not
-/// - **On a feed with only a book, it changes no fills.** A book reaches an order when the far
-///   side is at or through its limit, which is when the level it queued at is gone, and a
-///   shrinking queue fills nothing without a print.
+/// - **On a feed with only a book, it changes no fills,** provided the snapshots carry no last
+///   price. A book reaches an order when the far side is at or through its limit, which is when
+///   the level it queued at is gone, and a shrinking queue fills nothing without a print. A
+///   snapshot with a last price beside a one-sided book, one side missing, is a price held, not
+///   a print: without the queue it can fill an order under [`RestingFill`], and an order with a
+///   known queue is not filled by it.
 /// - **On a feed with a book and trades, it adds fills.** Without the queue a print is evidence
 ///   only on a feed that has no book, so a feed whose observations carry both fills a resting
 ///   order only on a book cross. With the queue on, a print at or through an order's limit is

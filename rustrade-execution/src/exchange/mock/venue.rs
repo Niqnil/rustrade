@@ -801,10 +801,11 @@ pub enum VenueRegime {
 ///   liquidity, a level beyond the touch, or how this account's own orders at one level stand to
 ///   one another beyond the order they joined in. A driver must deliver a print before the book
 ///   update it belongs to, and the book it reports must not hold this account's own orders. On a
-///   feed with only a book it changes no fills; with a book and trades it adds the fills prints
-///   give. An order whose queue is not known, because it rests behind the touch, the feed gives no
-///   size, it was seeded or was placed while the instrument was halted or its session closed, is
-///   judged as if the queue were ignored. See [`QueueModel`] for the rest.
+///   feed with only a book it changes no fills, if its snapshots carry no last price; with a book
+///   and trades it adds the fills prints give. An order whose queue is not known, because it rests
+///   behind the touch, the feed gives no size, it was seeded without one or was placed while the
+///   instrument was halted or its session closed, is judged as if the queue were ignored. See
+///   [`QueueModel`] for the rest.
 /// - **A taker is capped by the book's size, a resting order by what traded, and only if asked.**
 ///   An order aggressing on arrival fills at most what [`VenueInstrumentMarket::depth`] says is on
 ///   offer, and draws that down as it takes it. A **resting** order is capped only under
@@ -3835,11 +3836,11 @@ impl SimulatedVenue {
                 crossing
             }
         };
-        let mut budget = RestingBudget::new(self.resting_liquidity, trade, bar);
 
         if crossing.is_empty() {
             return Vec::new();
         }
+        let mut budget = RestingBudget::new(self.resting_liquidity, trade, bar);
 
         // One lookup for the whole instrument: every crossing order is on it by construction.
         let terms = match self.instrument_terms(instrument) {
@@ -9985,7 +9986,7 @@ impl RestingBudget {
 
 /// A count of one kind of event whose warning is rate-limited: logged on the first, and then each
 /// time the count doubles.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Throttled(u64);
 
 impl Throttled {
@@ -10032,6 +10033,10 @@ struct Place {
 ///   Behind it, it says nothing. Such an order is not reached by a last price that no print
 ///   traded at.
 ///
+/// A print at the limit of an order whose queue is **unknown**, which `rule` does not take, is
+/// [`Reach::PassedOver`], not [`Reach::Beyond`]: an order queued after it at the same price may
+/// have a queue the print spends.
+///
 /// The [`Evidence`] it fills on is what a cap is measured by. The book is the first of these, then
 /// a counted bar's extreme. The last price comes after, and is a print if `trade` is one that
 /// reaches the order, a bar's close if `bar` is one that does, and otherwise nothing but a price
@@ -10060,16 +10065,20 @@ fn resting_reach(
         .and(trade)
         .map(|trade| queue::meets(side, bound, trade.price));
     let through = print == Some(Meets::Through);
-    let last_price = market
-        .last_price
-        .is_some_and(|last| rule.fills(side, bound, last));
-    let print_reaches = trade.is_some_and(|trade| rule.fills(side, bound, trade.price));
+    // Read only by the arms that need them, so a venue that ignores the queue pays for no more
+    // than it did.
+    let last_price = || {
+        market
+            .last_price
+            .is_some_and(|last| rule.fills(side, bound, last))
+    };
+    let print_reaches = || trade.is_some_and(|trade| rule.fills(side, bound, trade.price));
     let last = match standing {
-        Standing::Unmodelled => far.is_none() && last_price,
+        Standing::Unmodelled => far.is_none() && last_price(),
         // The queue is modelled, so a print is evidence whatever else the snapshot shows.
-        Standing::Unknown => (far.is_none() && last_price) || print_reaches,
+        Standing::Unknown => (far.is_none() && last_price()) || print_reaches(),
         // A known queue judges the print itself, and takes no price that nothing traded at.
-        Standing::Ahead(_) => far.is_none() && trade.is_none() && last_price,
+        Standing::Ahead(_) => far.is_none() && trade.is_none() && last_price(),
     };
     let extreme = bar.is_some_and(|bar| {
         let extreme = match side {
@@ -10080,7 +10089,19 @@ fn resting_reach(
     });
     let queued = print == Some(Meets::At);
     if !(book || last || extreme || through) {
-        return if queued { Reach::Queued } else { Reach::Beyond };
+        if queued {
+            return Reach::Queued;
+        }
+        // A print at the limit of an order whose queue is unknown, which the fill rule does not
+        // take, reaches nothing worse than it, but a later order at the same price may have a
+        // queue the print spends: it is passed over, not stopped at.
+        let at_the_limit = standing == Standing::Unknown
+            && trade.is_some_and(|trade| queue::meets(side, bound, trade.price) == Meets::At);
+        return if at_the_limit {
+            Reach::PassedOver
+        } else {
+            Reach::Beyond
+        };
     }
     let counted = bar.filter(|bar| bar.began.is_some_and(|began| queued_at <= began));
     if !(book || last || through || (extreme && counted.is_some())) {
@@ -10094,7 +10115,7 @@ fn resting_reach(
         Evidence::Book
     } else if extreme && counted.is_some() {
         Evidence::Bar
-    } else if through || (print.is_none() && print_reaches) {
+    } else if through || (print.is_none() && print_reaches()) {
         Evidence::Print
     } else if bar.is_some_and(|bar| rule.fills(side, bound, bar.bar.close)) {
         Evidence::Bar

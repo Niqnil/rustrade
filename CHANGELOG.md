@@ -18,9 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   volume cap with the queue on is meaningful.
   - **The quantity ahead** is the displayed size for an order at the touch, and none for one
     better than it. It is not known for an order behind the touch, one whose feed gives no size,
-    a seeded one, or one placed while the instrument is halted or its session closed, and such
-    an order is judged by `resting_fill` and `resting_liquidity` as before. An order is not
-    promoted to a known queue when the book later moves to it, and only the touch is read.
+    a seeded one (unless its state carries one), or one placed while the instrument is halted or
+    its session closed, and such an order is judged by `resting_fill` and `resting_liquidity` as
+    before. An order is not promoted to a known queue when the book later moves to it, and only
+    the touch is read. For an order whose queue is known, a print at its limit is judged by the
+    queue whatever `resting_fill` says: `Touch` and `TradeThrough` no longer differ for it, and
+    `resting_fill` governs only the orders whose queue is unknown, and bars.
   - **A trade print at the order's price** spends the quantity ahead first, and the order fills
     only from what is left, shared by this account's orders at the price in the order they
     joined. A print through its price fills it. A fall in the displayed size caps the quantity
@@ -28,9 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and an amend that loses the order's priority starts again from the book. A print at the
     price that says no size fills nothing and spends nothing, and warns, rate-limited. A bar is
     judged as before.
-  - **What it changes.** On a feed with only a book it changes no fills. On a feed with a book
-    and trades it adds the fills prints give, since without the queue a print is evidence only on
-    a feed with no book. A driver must deliver a print before the book update it belongs to: the
+  - **What it changes.** On a feed with only a book it changes no fills, as long as its snapshots
+    carry no last price: a last price beside a one-sided book can fill an order under
+    `resting_fill` without the queue, and does not fill one with a known queue. On a feed with a
+    book and trades it adds the fills prints give, since without the queue a print is evidence only
+    on a feed with no book. A driver must deliver a print before the book update it belongs to: the
     other order counts what traded twice. It cannot see hidden liquidity, or how this account's
     own orders at one level stand to one another beyond the order they joined in.
   - `RestingOrder` gains `queue_ahead`, which a venue snapshot carries when the queue is known

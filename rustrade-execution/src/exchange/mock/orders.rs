@@ -144,8 +144,11 @@ pub struct RestingOrder {
     /// Excludes this account's own orders, which are ranked by [`queued_at`](Self::queued_at). `None`
     /// is "not known", which is not zero: the order is judged as if the queue were ignored. Zero
     /// is a known queue with nothing left ahead, as an order has that has part-filled, or joined
-    /// at a better price than the book displayed. A venue that does not model the queue reads
-    /// none, and writes none.
+    /// at a better price than the book displayed. A quantity below zero, which only an edited
+    /// snapshot holds, is read as zero.
+    ///
+    /// A venue that does not model the queue books every order with none, and carries what an
+    /// order holds unchanged, as a snapshot restored into it may: it reads it as unknown.
     ///
     /// Kept by an amend that keeps the order's place and by a part fill, which sets a known
     /// quantity to zero; reset by an amend that loses it ([`Rank::Lost`]), which the venue then

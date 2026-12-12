@@ -25,12 +25,13 @@ pub(super) enum Standing {
 
 impl Standing {
     /// The standing of an order that records `queue_ahead`, on a venue modelling the queue as
-    /// `model` says. A venue that does not model it reads nothing an order records.
+    /// `model` says. A venue that does not model it reads nothing an order records. A quantity
+    /// below zero, which only an edited snapshot holds, is read as zero.
     pub(super) fn of(model: QueueModel, queue_ahead: Option<Decimal>) -> Self {
         match (model, queue_ahead) {
             (QueueModel::Ignored, _) => Self::Unmodelled,
             (QueueModel::Displayed, None) => Self::Unknown,
-            (QueueModel::Displayed, Some(ahead)) => Self::Ahead(ahead),
+            (QueueModel::Displayed, Some(ahead)) => Self::Ahead(ahead.max(Decimal::ZERO)),
         }
     }
 
