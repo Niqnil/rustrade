@@ -236,9 +236,10 @@ pub enum PricingError {
     /// The model does not price this exercise style.
     #[error("exercise style {0} is not supported")]
     UnsupportedExercise(OptionExercise),
-    /// The inputs are valid but too extreme for the model to represent in `f64`: for example a
-    /// volatility or time to expiry so large that the grid's stock prices overflow, or so small
-    /// that its nodes coincide. Returned instead of a non-finite or meaningless result.
+    /// The inputs are valid but too extreme for the model: for example a volatility or time to
+    /// expiry so large that the grid's stock prices overflow, or so small that its nodes coincide,
+    /// or a rate so negative that the solve's result means nothing. Returned instead of a
+    /// non-finite or meaningless result.
     #[error("inputs outside the model's range: {reason}")]
     OutsideModelRange {
         /// What could not be represented.
@@ -246,7 +247,7 @@ pub enum PricingError {
     },
 }
 
-/// What a model could not represent in `f64`, in [`PricingError::OutsideModelRange`].
+/// Why a model refused valid inputs, in [`PricingError::OutsideModelRange`].
 ///
 /// A closed set of values rather than text, so a caller can match on it, and store it and read
 /// it back by variant. `Display` gives a short description.
@@ -259,6 +260,20 @@ pub enum ModelRangeReason {
     /// The grid's stock prices overflow, or its nodes coincide.
     #[error("the grid's stock prices cannot be represented")]
     UnrepresentableGrid,
+    /// A time step is too long for the rate: with a negative rate `r` and a step of length `dt`,
+    /// `dt·|r|` reaches 2, where the scheme's step stops being monotone and its result has no
+    /// meaning. More time steps fix it: a model with more than `T·|r|` time steps, for an option
+    /// `T` years from expiry, never meets it, whatever its dividends.
+    #[error("a time step is too long for the rate; use more time steps")]
+    TimeStepTooLong,
+    /// The solved price breaks a model-free no-arbitrage bound: below the option's discounted
+    /// forward intrinsic value (or an American option's exercise value), or above what the option
+    /// can pay at most, by more than the model allows for the grid's error. The grid is too coarse
+    /// for the inputs: a few dozen steps or fewer, a large negative rate (whose error compounds
+    /// over the option's life), or an extreme volatility over a long life. More steps reduce the
+    /// error.
+    #[error("the solved price is outside the no-arbitrage bounds")]
+    OutsideNoArbitrageBounds,
 }
 
 #[cfg(test)]
