@@ -242,7 +242,7 @@ pub enum PricingError {
     /// non-finite or meaningless result.
     #[error("inputs outside the model's range: {reason}")]
     OutsideModelRange {
-        /// What could not be represented.
+        /// Why the model refused the inputs.
         reason: ModelRangeReason,
     },
 }
@@ -261,8 +261,9 @@ pub enum ModelRangeReason {
     #[error("the grid's stock prices cannot be represented")]
     UnrepresentableGrid,
     /// A time step is too long for the rate: with a negative rate `r` and a step of length `dt`,
-    /// `dt·|r|` reaches 2, where the scheme's step stops being monotone and its result has no
-    /// meaning. More time steps fix it: a model with more than `T·|r|` time steps, for an option
+    /// `dt·|r|` reaches 2, where the step's implicit matrix loses its dominant diagonal and its
+    /// discount factor, `(1 + dt·|r|/2) / (1 - dt·|r|/2)`, turns singular and then negative, so
+    /// its result has no meaning. More time steps fix it: a model with more than `T·|r|` time steps, for an option
     /// `T` years from expiry, never meets it, whatever its dividends.
     #[error("a time step is too long for the rate; use more time steps")]
     TimeStepTooLong,
@@ -270,8 +271,8 @@ pub enum ModelRangeReason {
     /// forward intrinsic value (or an American option's exercise value), or above what the option
     /// can pay at most, by more than the model allows for the grid's error. The grid is too coarse
     /// for the inputs: a few dozen steps or fewer, a large negative rate (whose error compounds
-    /// over the option's life), or an extreme volatility over a long life. More steps reduce the
-    /// error.
+    /// over the option's life), or a high volatility over a long life. More steps reduce the
+    /// error, though not enough for every extreme input.
     #[error("the solved price is outside the no-arbitrage bounds")]
     OutsideNoArbitrageBounds,
 }
@@ -460,6 +461,14 @@ mod tests {
             (
                 ModelRangeReason::UnrepresentableGrid,
                 "the grid's stock prices cannot be represented",
+            ),
+            (
+                ModelRangeReason::TimeStepTooLong,
+                "a time step is too long for the rate; use more time steps",
+            ),
+            (
+                ModelRangeReason::OutsideNoArbitrageBounds,
+                "the solved price is outside the no-arbitrage bounds",
             ),
         ] {
             assert_eq!(reason.to_string(), text);
