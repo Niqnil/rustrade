@@ -1625,6 +1625,31 @@ fn a_snapshot_edited_to_a_negative_queue_restores_as_a_queue_of_nothing() {
 }
 
 #[test]
+fn a_print_that_outlasts_the_queue_fills_a_restored_remainder_off_the_lot_grid_whole() {
+    // Rested where no lot rule applied, then restored under one: the restored order is not checked
+    // against the rules, so it keeps a quantity off their grid, and its known queue with it.
+    let mut venue = displayed();
+    rest(&mut venue, "touch", Side::Buy, "0.015", "99");
+    let config = displayed_config().with_order_rules(
+        instrument_name(),
+        OrderRules::new(
+            ValueRule::new(d("0"), d("0"), d("0")),
+            ValueRule::new(d("0"), d("0"), d("0.01")),
+            ValueRule::new(d("0"), d("0"), d("0")),
+            ValueRule::new(d("0"), d("0"), d("0")),
+        ),
+    );
+    let mut restored = SimulatedVenue::from_snapshot(&config, spot_instruments(), venue.snapshot())
+        .expect("a venue's own snapshot restores");
+    assert_eq!(ahead(&restored, "touch"), some("10"));
+
+    // 10 ahead, then 1 beyond it: more than the order has left, so it fills whole, as a print
+    // through the price would. Only a part smaller than the remainder is cut to the grid.
+    let events = observe(&mut restored, print("99", "11"), time(1));
+    assert_eq!(fills(&events), [fill("touch", "0.015", "99")]);
+}
+
+#[test]
 fn a_venue_that_does_not_model_the_queue_writes_none_and_ignores_one_it_restores() {
     let ignored = venue_under(
         QueueModel::Ignored,
