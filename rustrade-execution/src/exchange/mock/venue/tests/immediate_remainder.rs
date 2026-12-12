@@ -460,7 +460,8 @@ fn an_order_the_execution_range_stops_keeps_its_own_reason_under_either_setting(
             venue
                 .apply_market(
                     &instrument_name(),
-                    MarketObservation::new(book("99", "101")).with_trade_price(Some(d("100"))),
+                    MarketObservation::new(book("99", "101"))
+                        .with_trade(Some(MarketTrade::new(d("100")))),
                     time(2)
                 )
                 .is_empty()

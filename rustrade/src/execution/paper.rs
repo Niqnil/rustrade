@@ -508,7 +508,7 @@ mod tests {
         event::{DataKind, MarketEvent},
         subscription::trade::PublicTrade,
     };
-    use rustrade_execution::market::MarketSnapshot;
+    use rustrade_execution::market::{MarketSnapshot, MarketTrade};
     use rustrade_instrument::exchange::ExchangeId;
 
     fn trade(
@@ -551,7 +551,7 @@ mod tests {
                 best_ask: None,
                 last_price: Some(price),
             })
-            .with_trade_price(Some(price)),
+            .with_trade(Some(MarketTrade::new(price).with_size(Some(dec!(1))))),
         };
         let mut sent = Vec::new();
         while let Ok(update) = updates.try_recv() {

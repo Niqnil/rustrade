@@ -3177,6 +3177,52 @@ mod tests {
         );
     }
 
+    /// The sequence a simulated venue reports for a resting limit order it fills in parts, as its
+    /// volume cap makes it: the order's open state, then one open state per part-fill carrying the
+    /// cumulative so far and stamped when the part traded, then a terminal fill for the last part.
+    /// Each part replaces the state held, the order stays tracked while any of it is left, and the
+    /// terminal fill ends it.
+    #[test]
+    fn an_order_filled_in_parts_follows_each_open_state_and_ends_at_its_last_fill() {
+        let time_base = Timestamp::MIN;
+        let cid = ClientOrderId::default();
+        let snapshot = |state: OrderState<u64, u64>| {
+            let mut snapshot = order(cid.clone(), state);
+            snapshot.quantity = dec!(1);
+            Snapshot(snapshot)
+        };
+        let mut state = orders([order(cid.clone(), ActiveOrderState::Open(open(time_base)))]);
+
+        for (second, filled) in [(1, dec!(0.25)), (2, dec!(0.5)), (3, dec!(0.75))] {
+            state.update_from_state_only_snapshot(
+                snapshot(OrderState::active(open_filled(
+                    time_plus_secs(time_base, second),
+                    filled,
+                )))
+                .as_ref(),
+            );
+            let Some(tracked) = state.0.get(&cid) else {
+                panic!("the order is still working");
+            };
+            assert_eq!(
+                tracked.order.state,
+                ActiveOrderState::Open(open_filled(time_plus_secs(time_base, second), filled)),
+            );
+        }
+
+        // The last part: reported as the terminal fill, and the order stops being tracked.
+        state.update_from_state_only_snapshot(
+            snapshot(OrderState::fully_filled(Filled::new(
+                OrderId(SmolStr::default()),
+                time_plus_secs(time_base, 4),
+                dec!(1),
+                None,
+            )))
+            .as_ref(),
+        );
+        assert!(state.0.is_empty(), "a fully filled order is not tracked");
+    }
+
     /// A snapshot resolves to a tracked order by `ClientOrderId` alone, so two exchange orders
     /// sharing one client id land in the same slot. Where both name a venue order and the two
     /// disagree, applying the update would write one order's price, quantity and cumulative fill

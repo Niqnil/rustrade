@@ -1461,7 +1461,8 @@ mod options_on_the_equity {
         });
         let _ = venue.apply_market(
             &option_name(),
-            MarketObservation::new(MarketSnapshot::default()).with_trade_price(Some(d("1.5"))),
+            MarketObservation::new(MarketSnapshot::default())
+                .with_trade(Some(MarketTrade::new(d("1.5")))),
             time(2),
         );
 

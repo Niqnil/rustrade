@@ -437,7 +437,8 @@ fn a_zero_option_trade_is_no_trade_for_the_reference() {
         );
     });
     let trade = |price: &str| {
-        MarketObservation::new(MarketSnapshot::default()).with_trade_price(Some(d(price)))
+        MarketObservation::new(MarketSnapshot::default())
+            .with_trade(Some(MarketTrade::new(d(price))))
     };
     let _ = venue.apply_market(&option_name(), trade("0"), time(2));
     let _ = venue.apply_market(&option_name(), trade("2"), time(3));

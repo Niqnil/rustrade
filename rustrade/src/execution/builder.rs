@@ -1531,7 +1531,7 @@ mod tests {
             streams::reconnect,
             subscription::trade::PublicTrade,
         };
-        use rustrade_execution::market::{MarketObservation, MarketSnapshot};
+        use rustrade_execution::market::{MarketObservation, MarketSnapshot, MarketTrade};
 
         let instrument_on = |exchange, base: &str, quote: &str| {
             let name = format!("{base}_{quote}");
@@ -1603,7 +1603,7 @@ mod tests {
                         best_ask: None,
                         last_price: Some(dec!(4)),
                     })
-                    .with_trade_price(Some(dec!(4))),
+                    .with_trade(Some(MarketTrade::new(dec!(4)).with_size(Some(dec!(1))))),
                 },
                 MarketFeedEvent::Stale {
                     instruments: vec![InstrumentNameExchange::from("spx500_usd")],

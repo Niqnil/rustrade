@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An opt-in volume cap on a simulated resting limit order, with partial fills**
+  (`rustrade-execution`, `rustrade`, #1206). A resting order fills its whole remainder when the
+  market reaches it, however little traded. `MockExecutionConfig::resting_liquidity` selects
+  `RestingLiquidity::Unlimited`, the default and no change, or `RestingLiquidity::Capped {
+  bar_share }`, under which a reached order fills at most what traded and keeps resting:
+  - **A trade print** gives the order its `MarketTrade::size`, and **a bar** a `bar_share` of
+    its `MarketBar::volume`, for both sides together as one pool. The orders it reaches share
+    the pool and spend it once per observation, best price first within a side and in the order
+    they joined their queues across the two. `BarShare` is above zero and at most one, checked
+    when built and when deserialised.
+  - **Each part is reported as it happens**, as a trade and the order's new `Open` state carrying
+    its filled quantity. The order keeps its place in its queue, and what it holds is the
+    remainder alone. A part is rounded down to the instrument's quantity step where its order
+    rules set one, and an order given less than a step is not filled. A fill of exactly the
+    remainder ends the order as filled, with no `avg_price` after more than one fill.
+  - **A book is never capped**, whatever the setting, so a feed with a book fills a resting order
+    whole when its book reaches it. A print or bar with no size fills uncapped and warns,
+    rate-limited. Under the cap, a last price no print or bar of the observation traded at
+    fills nothing: otherwise a part-filled order would fill the rest on the next quote.
+  - `MarketBar` gains `volume: Option<Decimal>` (`with_volume`), read off a `Candle`'s volume
+    by `rustrade`'s `DataKind` implementation, and `MarketTrade`, a print's price and optional
+    size, is new.
+
 - **`OccSymbol`, an option contract's OCC symbol** (`rustrade-instrument`, #1202). It spells a
   contract's root, expiration date, call or put, and strike as `SPY261218C00600000`, and reads
   one back. `OccSymbol::new` refuses what the symbol cannot carry: a root that is empty, longer
@@ -117,9 +140,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - enforces neither band while the instrument has no reference, as Binance does.
 
   The reference is the one the feed reports (`MarketObservation::reference`, a
-  `VenueReferencePrice`), else the mean of the trades observed (`MarketObservation::trade_price`)
+  `VenueReferencePrice`), else the mean of the trades observed (`MarketObservation::trade`)
   over the window, trades sharing a timestamp each counted. A reported reference replaces the mean
-  for good. `VenueMarketUpdate` gains `trade_price` and `reference`, both `None` by default.
+  for good. `VenueMarketUpdate` gains `trade` and `reference`, both `None` by default.
   The `DataKind` implementation reports each public trade the state takes, so `SimRunner` and the
   paper venues average trades with no further setup. `OrderRules::check_reference_band` checks the
   entry band for a caller that holds a reference price. Rules a venue cannot enforce (a
@@ -313,6 +336,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is built on it.
 
 ### Changed
+
+- **`MarketObservation::trade_price` is replaced by `trade`** (`rustrade-execution`,
+  `rustrade`, #1206, breaking for the unreleased field only). `trade: Option<MarketTrade>`
+  carries a print's price and, where the feed says, its size (`with_trade` replaces
+  `with_trade_price`), so a size cannot be given without a price. `VenueMarketUpdate::trade_price`
+  becomes `trade`, returning the `MarketTrade`; `DataKind`'s reports a trade's amount as its
+  size, and a zero amount as no size. `trade_price` was added after 0.24.0 and never released,
+  so only code built on `develop` is affected.
 
 - **The simulated venue fills a resting limit order on a trade through its limit, and on a
   bar's low or high** (`rustrade-execution`, breaking for backtest results, #1205). Results

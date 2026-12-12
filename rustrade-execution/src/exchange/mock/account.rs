@@ -230,6 +230,25 @@ impl AccountState {
         Ok(replaced)
     }
 
+    /// Records that the order queued under `cid` has filled in part, and keeps resting what is
+    /// left of it: see [`OpenOrders::record_partial_fill`].
+    ///
+    /// The caller has already committed `reservation` in place of the order's own, and reported
+    /// the earlier one's [`unreported_interest`](Reservation::unreported_interest) or carried it
+    /// into `reservation`: dropped, that charge is never reported.
+    ///
+    /// # Panics
+    /// As [`OpenOrders::record_partial_fill`].
+    pub fn record_partial_fill(
+        &mut self,
+        cid: &ClientOrderId,
+        state: Open,
+        reservation: Option<Reservation>,
+    ) {
+        self.orders_open
+            .record_partial_fill(cid, state, reservation);
+    }
+
     /// Puts `resting` on the book, the order holding its reservation until its deadline if it has
     /// one, unless an order is already resting under its [`ClientOrderId`].
     ///

@@ -500,6 +500,49 @@ impl OpenOrders {
         Ok(replaced)
     }
 
+    /// Records that the order queued under `cid` has filled in part, and rests what is left of it:
+    /// its state becomes `state`, which carries the quantity filled so far, and what is held
+    /// against it becomes `reservation`, which covers the unfilled remainder alone.
+    ///
+    /// The order keeps its place in its queue, its deadline and everything else it carries.
+    /// [`Open::time_exchange`] moves to when the venue made the fill, as a state reports when it
+    /// was last reported, so the instant the order joined its queue is kept as
+    /// [`RestingOrder::kept_place_since`], as [`Rank::Kept`] keeps it for an amend. Nothing is
+    /// taken off the queue and filed again, which would give the order a later insertion sequence
+    /// and lose it its tie against an order that joined at the same instant.
+    ///
+    /// # Panics
+    /// If no order is queued under `cid`, or if `state` is not a partial fill of it: its
+    /// [`Open::filled_quantity`] must be above what the order has filled and below its quantity.
+    /// The caller has just read the order off this book, so either is a bug in the venue.
+    pub fn record_partial_fill(
+        &mut self,
+        cid: &ClientOrderId,
+        state: Open,
+        reservation: Option<Reservation>,
+    ) {
+        assert!(
+            self.is_queued(cid),
+            "OpenOrders recorded a partial fill of {cid}, which is not queued"
+        );
+        let Some(resting) = self.by_id.get_mut(cid) else {
+            unreachable!("OpenOrders found {cid} queued, which only an order in by_id is");
+        };
+        assert!(
+            state.filled_quantity > resting.order.state.filled_quantity
+                && state.filled_quantity < resting.order.quantity,
+            "OpenOrders recorded {} filled of {}, which is not a partial fill of {cid}, which had \
+             filled {}",
+            state.filled_quantity,
+            resting.order.quantity,
+            resting.order.state.filled_quantity
+        );
+        let queued_at = resting.queued_at();
+        resting.kept_place_since = (queued_at != state.time_exchange).then_some(queued_at);
+        resting.order.state = state;
+        resting.reservation = reservation;
+    }
+
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market
     /// order, or a limit order that arrived on a stale market.
     ///
