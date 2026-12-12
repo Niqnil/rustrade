@@ -95,10 +95,10 @@ impl MarketSnapshot {
 ///
 /// A bar's [`volume`](Self::volume) is optional, and a venue prices a fill without it. Only a
 /// venue configured to cap what a resting order may fill reads it: see
-/// [`RestingLiquidity`](crate::fill::RestingLiquidity). A bar's instant is the
-/// observation's own, given beside it, and is when the bar **ended**: a completed bar is known only once its period is
-/// over, so an observation stamped earlier would show prices from its own future. The four prices
-/// are taken as given: nothing checks that `low` and `high` bound the other two.
+/// [`RestingLiquidity`](crate::fill::RestingLiquidity). A bar's instant is the observation's
+/// own, given beside it, and is when the bar **ended**: a completed bar is known only once its
+/// period is over, so an observation stamped earlier would show prices from its own future. The
+/// four prices are taken as given: nothing checks that `low` and `high` bound the other two.
 ///
 /// # The period
 /// How long the bar lasted, if the feed says: see [`with_period`](Self::with_period). A venue
@@ -211,8 +211,8 @@ impl MarketTrade {
 /// [`SimulatedVenue::apply_market`](crate::exchange::mock::SimulatedVenue::apply_market).
 ///
 /// Only [`snapshot`](Self::snapshot) is required. Everything else describes what the feed knows
-/// beyond it, and defaults to "nothing more": no size, no trade, no bar, and a live observation. Built
-/// with [`new`](Self::new) and the `with_` methods.
+/// beyond it, and defaults to "nothing more": no size, no trade, no bar, and a live observation.
+/// Built with [`new`](Self::new) and the `with_` methods.
 ///
 /// `#[non_exhaustive]`: what a feed can tell a venue grows, and each addition arrives as a new
 /// field with a default rather than as a new argument every driver must pass.
@@ -227,6 +227,10 @@ pub struct MarketObservation {
 
     /// The completed bar this observation carries, from a feed that has bars, and `None` from
     /// every other observation. See [`MarketBar`].
+    ///
+    /// An observation is a bar or a [`trade`](Self::trade), not both: under
+    /// [`RestingLiquidity::Capped`](crate::fill::RestingLiquidity::Capped) each draws its own
+    /// pool of size, so one carrying both would let a resting order trade more than either gave.
     pub bar: Option<MarketBar>,
 
     /// Whether this observation shows the market trading or quoting: a trade, a quote, or a bar

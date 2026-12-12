@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bar_share }`, under which a reached order fills at most what traded and keeps resting:
   - **A trade print** gives the order its `MarketTrade::size`, and **a bar** a `bar_share` of
     its `MarketBar::volume`, for both sides together as one pool. The orders it reaches share
-    the pool and spend it once per observation, best price first within a side and in the order
-    they joined their queues across the two. `BarShare` is above zero and at most one, checked
+    the pool and spend it once per observation, best price first within a side, and across the
+    two sides by whichever side's next order joined its queue earlier. `BarShare` is above zero and at most one, checked
     when built and when deserialised.
   - **Each part is reported as it happens**, as a trade and the order's new `Open` state carrying
     its filled quantity. The order keeps its place in its queue, and what it holds is the

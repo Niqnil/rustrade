@@ -7,7 +7,9 @@ use crate::{
     fee::{CompositeFeeModel, FeeBasis, FeeComponent},
     fill::{BarShare, BarShareError, RestingFill, RestingLiquidity},
     market::MarketTrade,
+    market::VenuePriceBand,
     order::state::Filled,
+    order::{amend::AmendPatch, request::RequestCancel},
     rules::{OrderRules, ValueRule},
 };
 use std::time::Duration;
@@ -509,8 +511,6 @@ fn a_print_that_does_not_reach_the_order_fills_nothing_under_the_cap() {
 fn a_bar_gives_a_share_of_its_volume_and_the_rest_is_tested_on_later_bars() {
     let mut venue = capped_venue();
     rest(&mut venue, "buy", Side::Buy, "25", "95");
-    // Cheap enough to hold the whole 25 at 95.
-    let _ = &venue;
 
     let events = observe(
         &mut venue,
@@ -538,7 +538,7 @@ fn a_bar_gives_a_share_of_its_volume_and_the_rest_is_tested_on_later_bars() {
 }
 
 #[test]
-fn one_pool_covers_both_sides_of_a_bar_in_the_order_the_orders_joined() {
+fn one_pool_covers_both_sides_of_a_bar_spent_by_the_earlier_arrival() {
     // The buy joined first, so it takes its eight, and the sell what is left of the ten.
     let mut venue = capped_venue();
     rest(&mut venue, "buy", Side::Buy, "8", "95");
@@ -617,8 +617,6 @@ fn an_order_the_bar_does_not_count_for_is_given_the_bars_share_on_its_close() {
     assert_eq!(fills(&events), [fill("buy", "10", "95")]);
 }
 
-// --- Book --------------------------------------------------------------------------------------
-
 /// An order the bar does not count for is reached by the bar's close or not at all: a last price
 /// the bar's close did not reach is not evidence that anything traded at its limit.
 #[test]
@@ -638,6 +636,8 @@ fn an_order_the_bar_does_not_count_for_fills_nothing_on_a_last_price_its_close_d
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(resting_on(&venue, Side::Buy).len(), 1);
 }
+
+// --- Book --------------------------------------------------------------------------------------
 
 #[test]
 fn a_book_is_never_capped() {
@@ -887,4 +887,214 @@ fn a_part_of_a_seeded_order_the_account_cannot_pay_for_panics() {
 
     // 0.004 at 95 is 0.38, more than the 0.1 the account has.
     let _ = observe(&mut venue, print("94", "0.004"), time(1));
+}
+
+// --- Every kind of settlement -------------------------------------------------------------------
+//
+// A part is one ledger move whatever the order holds, so the parts of an order add up to what
+// the whole fill does.
+
+/// A maker sell that borrows base to rest holds the loan against what is left of it: a part
+/// delivers what it sold, and a cancel repays only the loan the remainder still holds.
+#[test]
+fn a_part_of_a_margin_sell_holds_the_loan_against_the_remainder() {
+    let mut venue = venue_with(
+        margin_config("0", "100000", "3"),
+        RestingFill::TradeThrough,
+        capped("0.1"),
+    );
+    rest(&mut venue, "sell", Side::Sell, "1", "105");
+    assert_eq!(
+        balance_now(&venue, base()),
+        Balance::new_margin(d("1"), Decimal::ZERO, d("1"), Decimal::ZERO),
+        "all of it borrowed and held"
+    );
+
+    let events = observe(&mut venue, print("106", "0.4"), time(1));
+
+    assert_eq!(fills(&events), [fill("sell", "0.4", "105")]);
+    assert_eq!(open_filled(&events), d("0.4"));
+    assert_eq!(
+        balance_now(&venue, base()),
+        Balance::new_margin(d("0.6"), Decimal::ZERO, d("1"), Decimal::ZERO),
+        "0.4 delivered, 0.6 held against the rest, the whole loan still owed"
+    );
+    assert_eq!(total(&venue, quote()), d("100042"));
+
+    let key = limit_request("sell", Side::Sell, "1", "105", gtc()).key;
+    let cancelled = venue.cancel_order(OrderRequestCancel {
+        key,
+        state: RequestCancel { id: None },
+    });
+    assert!(cancelled.response.state.is_ok());
+    assert_eq!(
+        balance_now(&venue, base()),
+        Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("0.4"), Decimal::ZERO),
+        "the cancel repays the 0.6 the remainder held, and the 0.4 sold stays owed"
+    );
+}
+
+#[test]
+fn the_parts_of_a_margin_sell_keep_the_whole_loan_when_the_last_fills() {
+    let mut venue = venue_with(
+        margin_config("0", "100000", "3"),
+        RestingFill::TradeThrough,
+        capped("0.1"),
+    );
+    rest(&mut venue, "sell", Side::Sell, "1", "105");
+    let _ = observe(&mut venue, print("106", "0.4"), time(1));
+
+    let events = observe(&mut venue, print("106", "5"), time(2));
+
+    assert_eq!(fills(&events), [fill("sell", "0.6", "105")]);
+    assert_eq!(filled_state(&events).filled_quantity, d("1"));
+    assert_eq!(
+        balance_now(&venue, base()),
+        Balance::new_margin(Decimal::ZERO, Decimal::ZERO, d("1"), Decimal::ZERO)
+    );
+    assert_eq!(total(&venue, quote()), d("100105"));
+}
+
+/// A CFD sale that closes a long and opens a short fills in parts, each closing what it can and
+/// opening the rest, and ends where the same sale filled whole does.
+#[test]
+fn the_parts_of_a_cfd_sale_that_closes_a_long_and_opens_a_short_add_up_to_the_whole() {
+    let cfd = |liquidity: RestingLiquidity| {
+        let config =
+            config_from_balances(vec![funded(usd(), d("300000"))], FeeModelConfig::default())
+                .with_resting_fill(RestingFill::TradeThrough)
+                .with_resting_liquidity(liquidity);
+        let mut venue =
+            SimulatedVenue::new_market_driven(&config, instruments_of(cfd_instrument()));
+        advance(&mut venue, time(1));
+        assert!(cfd_market(&mut venue, "4990", "5000", "5000").is_empty());
+        cfd_market_fill(&mut venue, Side::Buy, "1");
+        // Closes the long and opens a short of one, whose margin its hold covers.
+        let rested = venue.open_order(cfd_limit("sale", Side::Sell, "2", "5200"));
+        assert!(rested_open(&rested).filled_quantity.is_zero());
+        venue
+    };
+    let print_of = |size: &str, at: i64, venue: &mut SimulatedVenue| {
+        advance(venue, time(at));
+        venue.apply_market(
+            &cfd_instrument_name(),
+            MarketObservation::new(MarketSnapshot {
+                best_bid: None,
+                best_ask: None,
+                last_price: Some(d("5201")),
+            })
+            .with_trade(Some(MarketTrade::new(d("5201")).with_size(Some(d(size))))),
+            time(at),
+        )
+    };
+
+    let mut whole = cfd(RestingLiquidity::Unlimited);
+    let events = print_of("0.1", 2, &mut whole);
+    assert_eq!(fills(&events), [fill("sale", "2", "5200")]);
+
+    let mut parts = cfd(capped("0.1"));
+    assert_eq!(
+        (total_usd(&parts), free_usd(&parts)),
+        (d("175000"), d("175000")),
+        "the sale holds nothing: closing the long pays for opening the short"
+    );
+    // Closes 0.75 of the long's 1: nothing opens yet.
+    let events = print_of("0.75", 2, &mut parts);
+    assert_eq!(fills(&events), [fill("sale", "0.75", "5200")]);
+    assert_eq!(open_filled(&events), d("0.75"));
+    assert_eq!(
+        cfd_position(&parts).map(|(quantity, _)| quantity),
+        Some(d("0.25"))
+    );
+    assert_eq!(
+        (total_usd(&parts), free_usd(&parts)),
+        (d("272500"), d("175000")),
+        "the 93,750 margin and 3,750 profit of the 0.75 closed go to hold the rest, which opens \
+         a short of 1 against the 0.25 it closes: 130,000 less 32,500"
+    );
+    // Closes the last 0.25, and opens a short of 0.5.
+    let events = print_of("0.75", 3, &mut parts);
+    assert_eq!(fills(&events), [fill("sale", "0.75", "5200")]);
+    assert_eq!(
+        cfd_position(&parts).map(|(quantity, _)| quantity),
+        Some(d("-0.5"))
+    );
+    // The rest.
+    let events = print_of("5", 4, &mut parts);
+    assert_eq!(fills(&events), [fill("sale", "0.5", "5200")]);
+    assert_eq!(filled_state(&events).filled_quantity, d("2"));
+
+    assert_eq!(cfd_position(&parts), cfd_position(&whole));
+    assert_eq!(total_usd(&parts), total_usd(&whole));
+    assert_eq!(free_usd(&parts), free_usd(&whole));
+}
+
+/// A buy that rests at its limit and fills at a better price the venue's band allows fills its
+/// parts at that price, and its remainder, held at the limit, is costed afresh at the last.
+#[test]
+fn the_parts_of_a_buy_at_a_band_improved_price_fill_at_it_and_the_last_is_costed_afresh() {
+    let mut venue = capped_venue();
+    rest(&mut venue, "buy", Side::Buy, "10", "95");
+    assert_eq!(free(&venue, quote()), d("9050"), "950 held at the limit");
+    let band = MarketObservation::new(traded("100"))
+        .with_fresh(false)
+        .with_band(Some(VenuePriceBand::new(Some(d("93")), None)));
+    assert!(observe(&mut venue, band, time(1)).is_empty());
+
+    let events = observe(&mut venue, print("92", "4"), time(2));
+    assert_eq!(fills(&events), [fill("buy", "4", "93")]);
+    assert_eq!(
+        (total(&venue, quote()), free(&venue, quote())),
+        (d("9628"), d("9058")),
+        "372 paid, and the remaining 6 held at the limit of 95: 570"
+    );
+
+    let events = observe(&mut venue, print("92", "6"), time(3));
+    assert_eq!(fills(&events), [fill("buy", "6", "93")]);
+    assert_eq!(filled_state(&events).filled_quantity, d("10"));
+    assert_eq!(
+        (total(&venue, quote()), free(&venue, quote())),
+        (d("9070"), d("9070")),
+        "the 570 held is released and the remaining 558 paid"
+    );
+    assert_eq!(total(&venue, base()), d("20"));
+}
+
+/// An amend that keeps an order's place, of one that has part-filled, applies to what is left of
+/// it: the hold is re-costed for the remainder alone, and the parts after it add up to the new
+/// quantity.
+#[test]
+fn an_amend_of_a_part_filled_order_applies_to_what_is_left_of_it() {
+    let mut venue = capped_venue();
+    rest(&mut venue, "buy", Side::Buy, "10", "95");
+    let events = observe(&mut venue, print("94", "4"), time(1));
+    assert_eq!(open_filled(&events), d("4"));
+    assert_eq!(free(&venue, quote()), d("9050"), "570 held for the 6 left");
+    // The market is back above the limit, so the amend does not cross it.
+    assert!(observe(&mut venue, MarketObservation::new(traded("100")), time(2)).is_empty());
+
+    let outcome = super::amend::amend(
+        &mut venue,
+        "buy",
+        AmendPatch::default().with_quantity(d("8")),
+    );
+    super::amend::amended(&outcome);
+    assert_eq!(
+        (total(&venue, quote()), free(&venue, quote())),
+        (d("9620"), d("9240")),
+        "4 bought for 380, and the 4 left held at 95"
+    );
+
+    let events = observe(&mut venue, print("94", "1"), time(3));
+    assert_eq!(fills(&events), [fill("buy", "1", "95")]);
+    assert_eq!(open_filled(&events), d("5"));
+
+    let events = observe(&mut venue, print("94", "10"), time(4));
+    assert_eq!(fills(&events), [fill("buy", "3", "95")]);
+    assert_eq!(filled_state(&events).filled_quantity, d("8"));
+    assert_eq!(
+        (total(&venue, quote()), free(&venue, quote())),
+        (d("9240"), d("9240"))
+    );
+    assert_eq!(total(&venue, base()), d("18"));
 }

@@ -740,15 +740,14 @@ impl RestingFill {
 /// most what traded, shared by this account's resting orders on the instrument and spent
 /// once per observation:
 /// - **A trade print** gives the print's [`size`](crate::market::MarketTrade::size) to the
-///   orders it reaches under [`RestingFill`], best price first, then in the order they joined
-///   their queue. A size reached at the limit under [`RestingFill::Touch`] goes whole to this
+///   orders it reaches under [`RestingFill`], best price first within a side. A size reached at the limit under [`RestingFill::Touch`] goes whole to this
 ///   account's orders: with no queue modelled, nothing else is ahead of them.
 /// - **A bar** gives a share of its [`volume`](crate::market::MarketBar::volume), the
 ///   [`bar_share`](Self::Capped::bar_share), to the orders its low or high reaches, or its close
 ///   where the bar does not count for an order. The share is one pool for the whole bar, both
 ///   sides together, so a bar reaching a resting buy at its low and a resting sell at its high
-///   gives the two at most that share between them, spent in the order the orders joined their
-///   queues. This account never trades more than the share of one bar's volume.
+///   gives the two at most that share between them, spent by whichever side's next order joined
+///   its queue earlier, each side still best price first. This account never trades more than the share of one bar's volume.
 ///
 /// An order given less than its remainder fills that much and keeps resting, in its place in its
 /// queue: the rest is tested again on later observations until it fills or is cancelled. Each
@@ -769,7 +768,9 @@ impl RestingFill {
 /// - **A price with nothing traded at it does not fill.** The venue holds the last price it was
 ///   told. An observation that is neither a print nor a bar leaves that price where it was, and
 ///   is no evidence that more traded at it, so it fills nothing: otherwise an order part-filled
-///   by one print would fill the rest on the next quote.
+///   by one print would fill the rest on the next quote. So a feed that reports prices alone, with
+///   no prints, bars or book, never fills a resting order under `Capped`, and nothing is logged:
+///   the cap needs a driver that reports each trade's size or each bar's volume.
 ///
 /// # Known limitations
 /// - **No queue.** What traded at or through a limit is given to this account's order as if it

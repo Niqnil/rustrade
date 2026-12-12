@@ -6,6 +6,8 @@ use crate::{
     client::mock::TimeInForceRules,
     expiry::LongOptionExpiry,
     fee::PerContractFeeModel,
+    fill::{BarShare, RestingLiquidity},
+    market::MarketTrade,
     order::{
         TimeInForceKind,
         request::{RequestCancel, RequestOpen},
@@ -1575,6 +1577,66 @@ fn a_resting_sale_to_open_reserves_its_collateral_until_it_fills() {
         totals(&venue, usd()),
         (d("10200"), d("200")),
         "filled at its limit of 2"
+    );
+}
+
+/// A resting sale that opens a short holds its collateral, and a capped part of it posts the
+/// collateral of the short it has opened while the rest stays held: the parts end where the sale
+/// filled whole does.
+#[test]
+fn the_parts_of_a_resting_sale_to_open_post_their_collateral_and_hold_the_rest() {
+    let driven = |liquidity: RestingLiquidity| {
+        let mut venue = driven_venue(
+            OptionKind::Put,
+            OptionSettlement::Physical,
+            |config: &mut MockExecutionConfig| {
+                funds("30000", "0")(config);
+                config.resting_liquidity = liquidity;
+            },
+        );
+        feed(&mut venue, "100", "1.5", time(2));
+        let rested = venue.open_order(limit(option_name(), Side::Sell, "2", "3", "ask"));
+        assert!(
+            rested.response.state.is_accepted(),
+            "{:?}",
+            rested.response.state
+        );
+        assert_eq!(totals(&venue, usd()), (d("30000"), Decimal::ZERO));
+        venue
+    };
+    let print = |venue: &mut SimulatedVenue, size: &str, at: i64| {
+        let trade = MarketTrade::new(d("2.5")).with_size(Some(d(size)));
+        venue.apply_market(
+            &option_name(),
+            MarketObservation::new(traded("2.5")).with_trade(Some(trade)),
+            time(at),
+        )
+    };
+
+    let mut whole = driven(RestingLiquidity::Unlimited);
+    let _ = print(&mut whole, "0.1", 3);
+    assert_eq!(option_position(&whole), Some(d("-3")));
+
+    let mut parts = driven(RestingLiquidity::Capped {
+        bar_share: BarShare::new(d("0.1")).unwrap(),
+    });
+    let events = print(&mut parts, "1", 3);
+    assert_eq!(trades(&events).len(), 1);
+    assert_eq!(option_position(&parts), Some(d("-1")));
+    assert_eq!(
+        totals(&parts, usd()),
+        (d("30200"), d("200")),
+        "the premium of one at its limit of 2, the collateral of the short it opened posted, and \
+         the collateral of the 2 still to sell held"
+    );
+
+    let events = print(&mut parts, "5", 4);
+    assert_eq!(trades(&events).len(), 1);
+    assert_eq!(option_position(&parts), option_position(&whole));
+    assert_eq!(totals(&parts, usd()), totals(&whole, usd()));
+    assert_eq!(
+        parts.collateral_held(&option_name()),
+        whole.collateral_held(&option_name())
     );
 }
 
