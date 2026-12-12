@@ -1474,6 +1474,7 @@ pub(super) fn spot_base_quote(instrument: &InstrumentNameExchange) -> Option<(&s
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::error::OpenRefusal;
     use rust_decimal_macros::dec;
 
     fn fills_at(times: impl IntoIterator<Item = u64>) -> Vec<UserFill> {
@@ -1699,6 +1700,44 @@ mod tests {
                 assert_eq!(cancelled.filled_quantity, Some(dec!(0.0063)));
             }
             other => panic!("expected a cancelled order, got {other:?}"),
+        }
+    }
+
+    /// Hyperliquid answers a refusal of the order's terms as the error of its status, or of the
+    /// whole answer, with a suffix on the text as seen on testnet.
+    #[test]
+    fn a_placement_refused_against_the_market_is_an_open_refusal() {
+        for (text, kind, expected) in [
+            (
+                "Post only order would have immediately matched, bbo was 47747@47756. asset=3",
+                WireKind::Limit { tif: "Alo" },
+                OpenRefusal::WouldTakeLiquidity,
+            ),
+            (
+                "Order could not immediately match against any resting orders. asset=3",
+                IOC,
+                OpenRefusal::ImmediateUnfilled,
+            ),
+        ] {
+            let per_order = placed(serde_json::json!({ "error": text }), kind);
+            let whole: ExchangeResponseStatus =
+                serde_json::from_value(serde_json::json!({"status": "err", "response": text}))
+                    .unwrap();
+            let whole = placement_state(
+                whole,
+                kind,
+                dec!(0.0127),
+                &ClientOrderId::new("cid"),
+                ExchangeId::HyperliquidPerp,
+            );
+            for state in [per_order, whole] {
+                match state {
+                    OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                        OrderError::Rejected(ApiError::OpenRefused(refusal)),
+                    )) => assert_eq!(refusal, expected, "{text}"),
+                    other => panic!("{text}: expected an open refusal, got {other:?}"),
+                }
+            }
         }
     }
 
@@ -1934,7 +1973,7 @@ mod tests {
 #[allow(clippy::unwrap_used)]
 pub(super) mod info_tests {
     use super::*;
-    use crate::error::ApiError;
+    use crate::error::{ApiError, OpenRefusal};
     use crate::order::state::ActiveOrderState;
     use rust_decimal_macros::dec;
     use wiremock::matchers::{method, path};
@@ -2977,13 +3016,36 @@ pub(super) mod info_tests {
 
     #[test]
     fn a_rejection_ends_the_order_and_names_the_reason() {
-        let update = order_update("badAloPxRejected", &format!(r#""{CLOID}""#), "0.0075");
+        let update = order_update("tickRejected", &format!(r#""{CLOID}""#), "0.0075");
         let order = convert_one(&update).unwrap().order;
         match order.state {
             OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
                 OrderError::Rejected(ApiError::OrderRejected(reason)),
-            )) => assert_eq!(reason, "badAloPxRejected"),
+            )) => assert_eq!(reason, "tickRejected"),
             other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    /// A status naming a refusal of the order's terms against the market ends the order as the
+    /// typed refusal a caller acts on, not as a plain rejection.
+    #[test]
+    fn a_status_refusing_the_terms_against_the_market_is_an_open_refusal() {
+        for (status, refusal) in [
+            ("badAloPxRejected", OpenRefusal::WouldTakeLiquidity),
+            ("iocCancelRejected", OpenRefusal::ImmediateUnfilled),
+            (
+                "marketOrderNoLiquidityRejected",
+                OpenRefusal::InsufficientLiquidity,
+            ),
+        ] {
+            let update = order_update(status, &format!(r#""{CLOID}""#), "0.0075");
+            let order = convert_one(&update).unwrap().order;
+            match order.state {
+                OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                    OrderError::Rejected(ApiError::OpenRefused(reason)),
+                )) => assert_eq!(reason, refusal, "{status}"),
+                other => panic!("{status}: expected an open refusal, got {other:?}"),
+            }
         }
     }
 

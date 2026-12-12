@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A simulated venue can refuse a crossing post-only order and a no-fill immediate order as the
+  venues that refuse them do** (`rustrade-execution`, #1198). Three new `OpenRefusal` variants,
+  carried by `ApiError::OpenRefused`, say which rule refused an order on arrival:
+  `WouldTakeLiquidity` (a post-only order the market would have filled at once: re-price and
+  resend), `ImmediateUnfilled` (an immediate-or-cancel or fill-or-kill limit order with nothing to
+  match at its limit) and `InsufficientLiquidity` (an order with no limit of its own that found no
+  size to trade).
+  - **`MockExecutionConfig::post_only_crossing`** (`PostOnlyCrossing`, with
+    `with_post_only_crossing`) says what the venue does with a post-only order the market crosses
+    when it arrives: `Refused` (the default), as Binance spot and Hyperliquid do, or `Cancelled`,
+    as a venue that accepts the order and then cancels it does.
+  - **`ImmediateRemainder::RefusedWhenUnfilled`** refuses an immediate order, an immediate-or-cancel
+    or fill-or-kill limit order or a market order, that trades nothing on arrival, as Hyperliquid
+    does, with `ImmediateUnfilled` for a limit order and `InsufficientLiquidity` for a market
+    order. One that trades in part keeps its fill and has the rest cancelled with no reason, as
+    under `Cancelled`.
+  - **Neither refuses an order the venue already acknowledged.** A held order (for a stale market,
+    a halt, a closed session or the next bar) that would take liquidity or trade nothing when it
+    is released ends as cancelled, as before, and an amend that would make a post-only order take
+    liquidity is still refused as `AmendRefusal::WouldTakeLiquidity`.
+  - A refusal reserves nothing and uses no order id, as any other refusal on arrival.
+
 - **An opt-in queue model for a simulated resting limit order** (`rustrade-execution`, #1207).
   A resting order fills as if it were first in line at its price, however much was displayed
   there when it joined. `MockExecutionConfig::resting_queue` selects `QueueModel::Ignored`, the
@@ -368,6 +390,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is built on it.
 
 ### Changed
+
+- **The simulated venue refuses a post-only order the market would fill at once, and the Binance
+  and Hyperliquid clients report these refusals as `OpenRefused`** (`rustrade-execution`,
+  breaking, #1198).
+  - **Simulated venue.** A post-only limit order that crosses the market on arrival is now refused
+    with `OrderError::Rejected(ApiError::OpenRefused(OpenRefusal::WouldTakeLiquidity))`, where it
+    was accepted and cancelled with `EndReason::PostOnlyWouldTake`, so a backtest that stands in
+    for Binance spot or Hyperliquid sees the refusal its live client reports. Set
+    `MockExecutionConfig::post_only_crossing` to `PostOnlyCrossing::Cancelled` for the old
+    behaviour. A held post-only order that would take when it is released is still cancelled with
+    `PostOnlyWouldTake`.
+  - **Binance spot and margin.** The `-2010` text "Order would immediately match and take." (a
+    `LIMIT_MAKER` order the book would fill at once) is `ApiError::OpenRefused(
+    OpenRefusal::WouldTakeLiquidity)`, where it was `ApiError::OrderRejected`. Any other `-2010`
+    text classifies as before. The wording was confirmed on spot; margin reads the same
+    classifier.
+  - **Hyperliquid.** A post-only order that would match (`badAloPxRejected`, or the text "Post only
+    order would have immediately matched"), an immediate-or-cancel order that matches nothing
+    (`iocCancelRejected`, "Order could not immediately match against any resting orders") and a
+    triggered market order with no liquidity (`marketOrderNoLiquidityRejected`, "No liquidity
+    available for market order") are `OpenRefused(WouldTakeLiquidity)`, `OpenRefused(
+    ImmediateUnfilled)` and `OpenRefused(InsufficientLiquidity)`, where each was
+    `ApiError::OrderRejected` carrying the venue's text. The error no longer carries the venue's
+    text (a placement answer's is still logged). A caller that matched these as `OrderRejected`
+    must match `OpenRefused`.
+  - `ApiError::OpenRefused`'s and `OpenRefusal`'s documentation now covers every variant, not
+    only the expiry-day cutoff: only that one means a closing order may still be accepted.
 
 - **`MarketObservation::trade_price` is replaced by `trade`** (`rustrade-execution`,
   `rustrade`, #1206, breaking for the unreleased field only). `trade: Option<MarketTrade>`

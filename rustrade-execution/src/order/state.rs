@@ -481,6 +481,9 @@ pub enum EndReason {
     /// Reported by Binance. A simulated venue reports it under
     /// [`ImmediateRemainder::Expired`](crate::fill::ImmediateRemainder::Expired), for a limit
     /// order; by default it reports such a remainder as [`Cancelled`], as Alpaca and IBKR do.
+    /// Hyperliquid refuses an order that trades nothing instead, and so does a simulated venue
+    /// under
+    /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled).
     ImmediateUnfilled,
     /// The book held too little to match the order.
     ///
@@ -599,8 +602,11 @@ pub enum EndReason {
     CorporateAction,
     /// The order was post-only and would have taken liquidity.
     ///
-    /// Reported by a simulated venue, as a cancel: on arrival, or for a held order on its
-    /// release. Binance and Hyperliquid refuse such an order instead.
+    /// Reported by a simulated venue, as a cancel: on arrival under
+    /// [`PostOnlyCrossing::Cancelled`](crate::fill::PostOnlyCrossing::Cancelled), or for a held
+    /// order on its release under either setting. By default a simulated venue refuses such an
+    /// order on arrival, as Binance spot and Hyperliquid do:
+    /// [`OpenRefusal::WouldTakeLiquidity`](crate::error::OpenRefusal::WouldTakeLiquidity).
     PostOnlyWouldTake,
     /// The market could no longer price a held order that the venue had accepted, as when a
     /// quote arrived with only the other side of the book.

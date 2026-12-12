@@ -10,7 +10,7 @@ use crate::{
     },
     error::{
         AmendRefusal, ApiError, BorrowReject, BorrowRejectReason, Bound, BoundsViolation,
-        OrderError, OrderField, UnindexedApiError, UnindexedOrderError,
+        OpenRefusal, OrderError, OrderField, UnindexedApiError, UnindexedOrderError,
     },
     exchange::mock::{
         account::{AccountState, BalanceInsufficient, Committed, Credit, Debit, Delivery, Lending},
@@ -25,7 +25,8 @@ use crate::{
     },
     fill::{
         BandPolicy, FillContext, FillModel, HaltPolicy, ImmediateRemainder, MarketOrderTiming,
-        NextBarPrice, QueueModel, RestingFill, RestingLiquidity, StaleMarketPolicy,
+        NextBarPrice, PostOnlyCrossing, QueueModel, RestingFill, RestingLiquidity,
+        StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
@@ -853,7 +854,7 @@ pub enum VenueRegime {
 /// | [`TimeInForce`] | [`OrderKind::Limit`] | [`OrderKind::Market`] |
 /// |---|---|---|
 /// | `GoodUntilCancelled { post_only: false }` | rests, or fills if marketable | fills |
-/// | `GoodUntilCancelled { post_only: true }` | rests, or **cancels** if marketable | **rejected** |
+/// | `GoodUntilCancelled { post_only: true }` | rests, or **refused**\*\* if marketable | **rejected** |
 /// | `ImmediateOrCancel` / `FillOrKill` | fills if marketable, else **cancels**\* | fills |
 /// | `GoodTillDate { expiry }` | rests until `expiry`, then **expires** | fills |
 /// | `GoodUntilEndOfDay` with a session calendar | rests until the close, then **expires** | fills |
@@ -864,8 +865,23 @@ pub enum VenueRegime {
 /// [`MockExecutionConfig::immediate_remainder`]'s to say: **cancelled** by default, as Alpaca and
 /// IBKR report it, or **expired** under [`ImmediateRemainder::Expired`], as Binance spot does. It
 /// covers an immediate-or-cancel or fill-or-kill limit order's unfilled part, in whole or in part,
-/// and a market order's leftover where the book had no size for all of it. A `post_only` order
-/// that would have taken liquidity is cancelled under both.
+/// and a market order's leftover where the book had no size for all of it. Under
+/// [`ImmediateRemainder::RefusedWhenUnfilled`] an order that trades nothing on arrival is
+/// **refused** instead, as Hyperliquid does, with
+/// [`ApiError::OpenRefused`] carrying [`OpenRefusal::ImmediateUnfilled`] for a limit order and
+/// [`OpenRefusal::InsufficientLiquidity`] for a market order; a part-filled one still ends as
+/// cancelled, and so does one the venue held on arrival (for a stale market, a halt, a closed
+/// session, or the next bar) that then trades nothing.
+///
+/// \*\* What a post-only order the market crosses on arrival becomes is
+/// [`MockExecutionConfig::post_only_crossing`]'s to say: **refused** by default, as Binance spot
+/// and Hyperliquid refuse it, with [`ApiError::OpenRefused`] carrying
+/// [`OpenRefusal::WouldTakeLiquidity`], or **cancelled** under [`PostOnlyCrossing::Cancelled`], as
+/// a venue that accepts the order and then cancels it does. Neither setting changes a post-only
+/// order the venue held on arrival (for a stale market, a halt, a closed session, or the next bar)
+/// that would take liquidity when it is released: it was acknowledged, so it is cancelled with
+/// [`EndReason::PostOnlyWouldTake`]. Nor does either change an amend that would make a resting
+/// post-only order take liquidity, which is refused with [`AmendRefusal::WouldTakeLiquidity`].
 ///
 /// Every rejection here is [`OrderError::UnsupportedTimeInForce`].
 /// [`MockExecutionConfig::time_in_force`] narrows the table per instrument kind, so the venue also
@@ -1202,6 +1218,9 @@ pub struct SimulatedVenue {
     /// How an order's unfilled immediate part ends. Fixed at construction from
     /// [`MockExecutionConfig::immediate_remainder`].
     immediate_remainder: ImmediateRemainder,
+    /// What an order does that is post-only and would trade at once on arrival. Fixed at
+    /// construction from [`MockExecutionConfig::post_only_crossing`].
+    post_only_crossing: PostOnlyCrossing,
     /// What trade price fills a resting limit order. Fixed at construction from
     /// [`MockExecutionConfig::resting_fill`].
     resting_fill: RestingFill,
@@ -1543,6 +1562,7 @@ impl SimulatedVenue {
             halt_policy: config.halt_policy,
             band_policy: config.band_policy,
             immediate_remainder: config.immediate_remainder,
+            post_only_crossing: config.post_only_crossing,
             resting_fill: config.resting_fill,
             resting_liquidity: config.resting_liquidity,
             resting_queue: config.resting_queue,
@@ -4545,7 +4565,9 @@ impl SimulatedVenue {
     ///   its slippage and capped at its limit, up to the size the market has, and what is left of
     ///   it joins the book at its limit;
     /// - one the market does not cross joins the book whole, at its limit;
-    /// - a post-only one the market crosses is cancelled, having traded nothing.
+    /// - a post-only one the market crosses is cancelled, having traded nothing, whatever the
+    ///   venue's [`PostOnlyCrossing`]: it was acknowledged when it was held, so it cannot be
+    ///   refused.
     ///
     /// A bar's reference price is handed over as the only price there is, as for a held market
     /// order — see [`fill_held`](Self::fill_held).
@@ -7312,7 +7334,7 @@ impl SimulatedVenue {
         let Some(limit) = limit else {
             // Only the two aggressing arms an order with no limit price can reach, and `Expire`,
             // are reachable: `Rest` and `FillAndRest` need somewhere to rest, which such an order
-            // has not got, `CancelUnfilled` needs `post_only`, which the static gate already
+            // has not got, `PostOnlyCrossed` needs `post_only`, which the static gate already
             // refused on a market order, and `EndImmediate` needs the order not to be marketable,
             // which a market order always is. The remaining arms retire the order unfilled rather
             // than asserting, because filling an order this function could not account for is
@@ -7340,7 +7362,7 @@ impl SimulatedVenue {
                     self.expire_on_arrival(request, now, EndReason::TimeInForceElapsed)
                 }
                 Disposition::FillAndRest
-                | Disposition::CancelUnfilled
+                | Disposition::PostOnlyCrossed
                 | Disposition::EndImmediate
                 | Disposition::Rest => self.cancel_on_arrival(request, now, None),
             };
@@ -7378,11 +7400,23 @@ impl SimulatedVenue {
             }
             // Nothing has traded, so the whole quantity is what rests.
             Disposition::Rest => self.rest_order(request, limit, &terms, Decimal::ZERO, deadline),
-            // A post-only order that would have taken liquidity is cancelled whatever the venue
-            // does with an immediate remainder: it never asked to trade now.
-            Disposition::CancelUnfilled => {
-                self.cancel_on_arrival(request, now, Some(EndReason::PostOnlyWouldTake))
-            }
+            // A post-only order that would have taken liquidity is ended as the venue's
+            // `PostOnlyCrossing` says, whatever it does with an immediate remainder: it never
+            // asked to trade now. Nothing was reserved, so a refusal owes the ledger nothing.
+            Disposition::PostOnlyCrossed => match self.post_only_crossing {
+                PostOnlyCrossing::Refused => (
+                    build_open_order_err_response(
+                        request,
+                        UnindexedOrderError::Rejected(ApiError::OpenRefused(
+                            OpenRefusal::WouldTakeLiquidity,
+                        )),
+                    ),
+                    None,
+                ),
+                PostOnlyCrossing::Cancelled => {
+                    self.cancel_on_arrival(request, now, Some(EndReason::PostOnlyWouldTake))
+                }
+            },
             Disposition::EndImmediate => self.end_immediate_on_arrival(request, now),
             Disposition::Expire => {
                 self.expire_on_arrival(request, now, EndReason::TimeInForceElapsed)
@@ -8069,7 +8103,8 @@ impl SimulatedVenue {
 
     /// Retires an order that asked to work only on arrival and could not, having traded nothing.
     ///
-    /// Reached by a `post_only` order that would have taken liquidity, and by the venue's
+    /// Reached by a `post_only` order that would have taken liquidity under
+    /// [`PostOnlyCrossing::Cancelled`], and by the venue's
     /// [`ImmediateRemainder::Cancelled`] ending of an order that could not trade at once (see
     /// [`end_immediate_on_arrival`](Self::end_immediate_on_arrival)). Nothing was reserved and
     /// nothing traded, so this owes no balance restatement -- only the terminal response.
@@ -8113,13 +8148,17 @@ impl SimulatedVenue {
         )
     }
 
-    /// Retires an order that asked to trade at once on arrival and traded nothing, as the venue's
-    /// [`ImmediateRemainder`] says: [`cancel_on_arrival`](Self::cancel_on_arrival), or
-    /// [`expire_on_arrival`](Self::expire_on_arrival) with the reason [`immediate_ending`] gives.
+    /// Ends an order that asked to trade at once on arrival and traded nothing, as the venue's
+    /// [`ImmediateRemainder`] says: [`cancel_on_arrival`](Self::cancel_on_arrival),
+    /// [`expire_on_arrival`](Self::expire_on_arrival) with the reason [`immediate_ending`] gives,
+    /// or a refusal under [`ImmediateRemainder::RefusedWhenUnfilled`], which reserves nothing and
+    /// consumes no order id, as any other refusal on arrival.
     ///
     /// Reached by a non-marketable [`TimeInForce::ImmediateOrCancel`] or
     /// [`TimeInForce::FillOrKill`], and by an order of either time in force, or a market order,
-    /// whose book had no size to give it.
+    /// whose book had no size to give it. This is the only place an arrival can be refused for
+    /// that: an order the venue held, or part filled, was acknowledged and is ended through
+    /// [`immediate_ending`] instead.
     fn end_immediate_on_arrival(
         &mut self,
         request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
@@ -8128,6 +8167,17 @@ impl SimulatedVenue {
         Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>,
         Option<OpenOrderNotifications>,
     ) {
+        if self.immediate_remainder == ImmediateRemainder::RefusedWhenUnfilled {
+            let refusal = immediate_refusal(request.state.kind);
+            return (
+                build_open_order_err_response(
+                    request,
+                    UnindexedOrderError::Rejected(ApiError::OpenRefused(refusal)),
+                ),
+                None,
+            );
+        }
+
         match immediate_ending(self.immediate_remainder, request.state.kind) {
             Unfilled::Cancelled(reason) => self.cancel_on_arrival(request, now, reason),
             Unfilled::Expired(reason) => self.expire_on_arrival(request, now, reason),
@@ -10303,10 +10353,11 @@ enum Disposition {
     FillOrNothing,
     /// Join the book and wait to be crossed.
     Rest,
-    /// Retire immediately having traded nothing, because a `post_only` order would have taken
-    /// liquidity. Always [`Cancelled`], whatever the venue's [`ImmediateRemainder`].
-    CancelUnfilled,
-    /// Retire immediately having traded nothing, because an `ImmediateOrCancel` or `FillOrKill`
+    /// End immediately having traded nothing, because a `post_only` order would have taken
+    /// liquidity. Refused or [`Cancelled`] as the venue's [`PostOnlyCrossing`] says, whatever its
+    /// [`ImmediateRemainder`].
+    PostOnlyCrossed,
+    /// End immediately having traded nothing, because an `ImmediateOrCancel` or `FillOrKill`
     /// order asked to work only now and was not marketable. Ended as the venue's
     /// [`ImmediateRemainder`] says.
     EndImmediate,
@@ -10340,7 +10391,7 @@ fn disposition(
     match time_in_force {
         // Post-only means "never take liquidity", so being marketable is what disqualifies it.
         TimeInForce::GoodUntilCancelled { post_only: true } if marketable => {
-            Disposition::CancelUnfilled
+            Disposition::PostOnlyCrossed
         }
 
         // A deadline already reached retires the order whatever the book is doing. Checked before
@@ -10850,32 +10901,61 @@ enum Unfilled {
     Expired(EndReason),
 }
 
+/// Whether `kind` carries a limit price of its own, which decides what an immediate order that
+/// could not trade is reported as ([`immediate_ending`], [`immediate_refusal`]).
+///
+/// This venue takes only market and limit orders today; the other kinds are sorted the same way so
+/// that one added later cannot fall into the wrong reason unnoticed.
+fn carries_own_limit(kind: OrderKind) -> bool {
+    match kind {
+        OrderKind::Limit
+        | OrderKind::StopLimit { .. }
+        | OrderKind::TakeProfitLimit { .. }
+        | OrderKind::TrailingStopLimit { .. }
+        | OrderKind::TrailingStopFixedLimit { .. } => true,
+        // `ConditionalUnresolved` is only read back from a venue, never placed, so it never
+        // reaches a venue's matching; it sits with the kinds that carry no limit of their own.
+        OrderKind::Market
+        | OrderKind::Stop { .. }
+        | OrderKind::TakeProfit { .. }
+        | OrderKind::TrailingStop { .. }
+        | OrderKind::ConditionalUnresolved { .. } => false,
+    }
+}
+
 /// How the venue ends an order's part that could not trade at once, under `policy`: a limit
 /// order's with an immediate time in force, or a market order's.
 ///
 /// The reason follows whether the order carries a limit price: one that does asked to trade now
 /// at that price and could not ([`EndReason::ImmediateUnfilled`]), and one that does not left
 /// what the book had no size for ([`EndReason::InsufficientLiquidity`]), whatever its time in
-/// force. This venue takes only market and limit orders today; the other kinds are sorted the same
-/// way so that one added later cannot fall into the wrong reason unnoticed.
+/// force.
+///
+/// [`ImmediateRemainder::RefusedWhenUnfilled`] refuses only an order that traded nothing on
+/// arrival, which [`SimulatedVenue::end_immediate_on_arrival`] decides before it asks this. Every
+/// other caller ends an order the venue already acknowledged, held or part filled, which cannot be
+/// refused, so under that policy it ends as cancelled with no reason, as under
+/// [`ImmediateRemainder::Cancelled`].
 fn immediate_ending(policy: ImmediateRemainder, kind: OrderKind) -> Unfilled {
     match policy {
         // Alpaca and IBKR, whose ending this is, name no reason for it.
-        ImmediateRemainder::Cancelled => Unfilled::Cancelled(None),
-        ImmediateRemainder::Expired => Unfilled::Expired(match kind {
-            OrderKind::Limit
-            | OrderKind::StopLimit { .. }
-            | OrderKind::TakeProfitLimit { .. }
-            | OrderKind::TrailingStopLimit { .. }
-            | OrderKind::TrailingStopFixedLimit { .. } => EndReason::ImmediateUnfilled,
-            // `ConditionalUnresolved` is only read back from a venue, never placed, so it never
-            // reaches a venue's matching; it sits with the kinds that carry no limit of their own.
-            OrderKind::Market
-            | OrderKind::Stop { .. }
-            | OrderKind::TakeProfit { .. }
-            | OrderKind::TrailingStop { .. }
-            | OrderKind::ConditionalUnresolved { .. } => EndReason::InsufficientLiquidity,
+        ImmediateRemainder::Cancelled | ImmediateRemainder::RefusedWhenUnfilled => {
+            Unfilled::Cancelled(None)
+        }
+        ImmediateRemainder::Expired => Unfilled::Expired(match carries_own_limit(kind) {
+            true => EndReason::ImmediateUnfilled,
+            false => EndReason::InsufficientLiquidity,
         }),
+    }
+}
+
+/// Why the venue refuses an order of `kind` that asked to trade at once and traded nothing on
+/// arrival, under [`ImmediateRemainder::RefusedWhenUnfilled`]: the same split as
+/// [`immediate_ending`]'s reason.
+fn immediate_refusal(kind: OrderKind) -> OpenRefusal {
+    match carries_own_limit(kind) {
+        true => OpenRefusal::ImmediateUnfilled,
+        false => OpenRefusal::InsufficientLiquidity,
     }
 }
 
@@ -15670,11 +15750,14 @@ mod tests {
 
     /// Post-only means "never take liquidity", so being marketable is what disqualifies the order.
     ///
-    /// It retires having traded nothing rather than being rejected: the request was valid, and the
-    /// venue did exactly what `post_only` asked of it.
+    /// Under [`PostOnlyCrossing::Cancelled`] it retires having traded nothing rather than being
+    /// refused, as a venue that accepts such an order and then cancels it does.
     #[test]
     fn a_post_only_order_that_would_take_liquidity_is_cancelled_having_traded_nothing() {
-        let mut venue = make_market_venue("10", "1000000");
+        let config =
+            spot_config_with_fill("10", "1000000", maker_taker_fee(), SimFillConfig::default())
+                .with_post_only_crossing(PostOnlyCrossing::Cancelled);
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
         advance(&mut venue, time(1));
         assert!(
             venue
@@ -23519,6 +23602,7 @@ mod tests {
     mod liquidation;
     mod options;
     mod order_rules;
+    mod post_only_crossing;
     mod reference_band;
     mod resting_fill;
     mod resting_queue;

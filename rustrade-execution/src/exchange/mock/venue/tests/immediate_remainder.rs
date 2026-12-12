@@ -5,7 +5,11 @@
 //! are compared.
 
 use super::*;
-use crate::{fill::ImmediateRemainder, order::state::EndReason};
+use crate::{
+    error::OpenRefusal,
+    fill::{ImmediateRemainder, PostOnlyCrossing},
+    order::state::EndReason,
+};
 
 /// How an order ended, with what it carried.
 #[derive(Debug, PartialEq)]
@@ -177,13 +181,20 @@ fn assert_only_the_ending_differs(
 
 /// A venue under `policy`, fed one book offering 47900 with `depth`.
 fn offering(policy: ImmediateRemainder, depth: MarketDepth) -> SimulatedVenue {
-    let config = spot_config_with_fill(
-        "10",
-        "1000000",
-        maker_taker_fee(),
-        SimFillConfig::BidAsk(BidAskFillModel),
+    offering_under(
+        spot_config_with_fill(
+            "10",
+            "1000000",
+            maker_taker_fee(),
+            SimFillConfig::BidAsk(BidAskFillModel),
+        )
+        .with_immediate_remainder(policy),
+        depth,
     )
-    .with_immediate_remainder(policy);
+}
+
+/// A venue under `config`, fed one book offering 47900 with `depth`.
+fn offering_under(config: MockExecutionConfig, depth: MarketDepth) -> SimulatedVenue {
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
     advance(&mut venue, time(1));
     assert!(
@@ -377,14 +388,26 @@ fn an_order_the_book_fills_whole_ends_as_filled_under_either_setting() {
     }
 }
 
+/// What becomes of a crossing post-only order is [`PostOnlyCrossing`]'s to say, whatever the
+/// venue does with an immediate remainder: it never asked to trade now.
 #[test]
-fn a_post_only_order_that_would_take_liquidity_is_cancelled_under_either_setting() {
-    for policy in [ImmediateRemainder::Cancelled, ImmediateRemainder::Expired] {
-        let run = arrival(
-            policy,
-            sized("5"),
-            limit_request("post", Side::Buy, "1", "48000", post_only()),
-        );
+fn a_post_only_order_that_would_take_liquidity_is_cancelled_under_every_immediate_remainder() {
+    for policy in [
+        ImmediateRemainder::Cancelled,
+        ImmediateRemainder::Expired,
+        ImmediateRemainder::RefusedWhenUnfilled,
+    ] {
+        let config = spot_config_with_fill(
+            "10",
+            "1000000",
+            maker_taker_fee(),
+            SimFillConfig::BidAsk(BidAskFillModel),
+        )
+        .with_immediate_remainder(policy)
+        .with_post_only_crossing(PostOnlyCrossing::Cancelled);
+        let mut venue = offering_under(config, sized("5"));
+        let outcome = venue.open_order(limit_request("post", Side::Buy, "1", "48000", post_only()));
+        let run = Run::arrived(venue, outcome);
         assert_eq!(
             run.ended,
             Ending::Cancelled {
@@ -850,4 +873,257 @@ fn a_market_order_the_price_band_stops_expires_for_want_of_liquidity() {
         "0",
         EndReason::InsufficientLiquidity,
     );
+}
+
+// -------------------------------------------------------------------------------------------
+// Refused when unfilled.
+// -------------------------------------------------------------------------------------------
+
+/// What an arrival refused by the venue answered, or a panic naming what it answered instead.
+fn refusal_of(outcome: &OpenOutcome) -> OpenRefusal {
+    match &outcome.response.state {
+        OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+            ApiError::OpenRefused(refusal),
+        ))) => *refusal,
+        other => panic!("expected an open refusal, got: {other:?}"),
+    }
+}
+
+/// Opens `request` on a venue under [`ImmediateRemainder::RefusedWhenUnfilled`] offering `depth`,
+/// and checks it is refused for `expected`, with nothing reserved, traded, booked or reported, and
+/// no order id used.
+fn assert_refused(
+    depth: MarketDepth,
+    request: OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
+    expected: OpenRefusal,
+) {
+    let mut venue = offering(ImmediateRemainder::RefusedWhenUnfilled, depth);
+    let cid = request.key.cid.clone();
+    let before = format!("{:?}", venue.balances(&[]));
+
+    let outcome = venue.open_order(request);
+
+    assert_eq!(refusal_of(&outcome), expected);
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+    assert_eq!(format!("{:?}", venue.balances(&[])), before);
+    assert!(venue.orders_open(&[]).unwrap().is_empty());
+    assert!(venue.trades(time(0)).is_empty());
+    assert!(!venue.account.orders().contains(&cid));
+    assert!(
+        venue.account.order_ended(&cid).is_none(),
+        "a refusal leaves no record of the order, as any other refusal on arrival"
+    );
+
+    // The refusal took no order id, so the next order gets the one it would have on a venue that
+    // refused nothing, and its client order id is free to use.
+    let resting = || limit_request(cid.0.as_str(), Side::Buy, "1", "47000", gtc());
+    let after = venue.open_order(resting());
+    let control =
+        offering(ImmediateRemainder::RefusedWhenUnfilled, sized("5")).open_order(resting());
+    assert_eq!(rested_open(&after).id, rested_open(&control).id);
+}
+
+#[test]
+fn an_immediate_limit_order_the_market_does_not_cross_is_refused_as_unfilled() {
+    for time_in_force in [TimeInForce::ImmediateOrCancel, TimeInForce::FillOrKill] {
+        // Below the offer of 47900.
+        assert_refused(
+            sized("5"),
+            limit_request("ioc", Side::Buy, "1", "47000", time_in_force),
+            OpenRefusal::ImmediateUnfilled,
+        );
+        // A sell above the bid of 47800.
+        assert_refused(
+            sized("5"),
+            limit_request("ioc", Side::Sell, "1", "48000", time_in_force),
+            OpenRefusal::ImmediateUnfilled,
+        );
+    }
+}
+
+#[test]
+fn an_immediate_limit_order_the_book_has_no_size_for_is_refused_as_unfilled() {
+    for time_in_force in [TimeInForce::ImmediateOrCancel, TimeInForce::FillOrKill] {
+        assert_refused(
+            sized("0"),
+            limit_request("ioc", Side::Buy, "1", "48000", time_in_force),
+            OpenRefusal::ImmediateUnfilled,
+        );
+    }
+}
+
+#[test]
+fn a_fill_or_kill_order_the_book_is_too_thin_for_is_refused_having_traded_nothing() {
+    assert_refused(
+        sized("0.4"),
+        limit_request("fok", Side::Buy, "1", "48000", TimeInForce::FillOrKill),
+        OpenRefusal::ImmediateUnfilled,
+    );
+}
+
+#[test]
+fn a_market_order_the_book_has_no_size_for_is_refused_for_want_of_liquidity() {
+    // The reason follows the kind, whatever the time in force the market order carries.
+    for time_in_force in [
+        TimeInForce::ImmediateOrCancel,
+        TimeInForce::FillOrKill,
+        gtc(),
+    ] {
+        let mut request = buy_request("1", None);
+        request.state.time_in_force = time_in_force;
+        assert_refused(sized("0"), request, OpenRefusal::InsufficientLiquidity);
+    }
+    // A fill-or-kill market order the book is too thin for trades nothing, and is refused too.
+    let mut request = buy_request("1", None);
+    request.state.time_in_force = TimeInForce::FillOrKill;
+    assert_refused(sized("0.4"), request, OpenRefusal::InsufficientLiquidity);
+}
+
+#[test]
+fn a_market_order_the_price_band_stops_is_refused_for_want_of_liquidity() {
+    let config = spot_config("10", "10000", FeeModelConfig::default())
+        .with_immediate_remainder(ImmediateRemainder::RefusedWhenUnfilled);
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(1));
+    let snapshot = book("99", "101");
+    assert!(
+        venue
+            .apply_market(
+                &instrument_name(),
+                MarketObservation::new(snapshot),
+                time(1)
+            )
+            .is_empty()
+    );
+    // The band tops out at 100, and the 101 offer is beyond it.
+    assert!(
+        venue
+            .apply_market(
+                &instrument_name(),
+                MarketObservation::new(snapshot)
+                    .with_fresh(false)
+                    .with_band(Some(VenuePriceBand::new(Some(d("100")), Some(d("98"))))),
+                time(2)
+            )
+            .is_empty()
+    );
+
+    let outcome = venue.open_order(buy_request("1", None));
+
+    assert_eq!(refusal_of(&outcome), OpenRefusal::InsufficientLiquidity);
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+}
+
+/// What the order filled stays filled: only the part that could not trade is ended, as
+/// [`ImmediateRemainder::Cancelled`] ends it, with no reason.
+#[test]
+fn an_order_the_book_fills_in_part_keeps_its_fill_and_has_the_rest_cancelled_without_a_reason() {
+    for request in [
+        limit_request(
+            "ioc",
+            Side::Buy,
+            "1",
+            "48000",
+            TimeInForce::ImmediateOrCancel,
+        ),
+        buy_request("1", None),
+    ] {
+        let run = arrival(
+            ImmediateRemainder::RefusedWhenUnfilled,
+            sized("0.4"),
+            request,
+        );
+        assert_eq!(
+            run.ended,
+            Ending::Cancelled {
+                filled: Some(d("0.4")),
+                reason: None
+            }
+        );
+        assert_eq!(
+            run.events.len(),
+            3,
+            "both balances and the trade: {:?}",
+            run.events
+        );
+        assert_eq!(trade_of(&run.events[2]).quantity, d("0.4"));
+        assert!(run.ledger_agrees());
+        assert!(run.venue.orders_open(&[]).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn an_order_the_book_fills_whole_is_filled_under_refused_when_unfilled() {
+    for request in [
+        buy_request("0.4", None),
+        limit_request(
+            "ioc",
+            Side::Buy,
+            "0.4",
+            "48000",
+            TimeInForce::ImmediateOrCancel,
+        ),
+        limit_request("fok", Side::Buy, "0.4", "48000", TimeInForce::FillOrKill),
+    ] {
+        let run = arrival(
+            ImmediateRemainder::RefusedWhenUnfilled,
+            sized("0.4"),
+            request,
+        );
+        assert!(
+            matches!(run.ended, Ending::Other(ref state) if state.contains("FullyFilled")),
+            "{:?}",
+            run.ended
+        );
+    }
+}
+
+/// An order the venue held was acknowledged, so it cannot be refused when it is released: one that
+/// then trades nothing is ended as [`ImmediateRemainder::Cancelled`] ends it.
+#[test]
+fn a_held_order_that_trades_nothing_at_its_release_is_cancelled_not_refused() {
+    let cases = [
+        (TimeInForce::ImmediateOrCancel, sized("0")),
+        (TimeInForce::FillOrKill, sized("0.4")),
+        (TimeInForce::ImmediateOrCancel, sized("0.4")),
+    ];
+    for (time_in_force, depth) in cases {
+        let refused = released_by_a_bar(
+            ImmediateRemainder::RefusedWhenUnfilled,
+            time_in_force,
+            depth,
+        );
+        let cancelled = released_by_a_bar(ImmediateRemainder::Cancelled, time_in_force, depth);
+        assert!(
+            matches!(refused.ended, Ending::Cancelled { reason: None, .. }),
+            "{time_in_force:?}: {:?}",
+            refused.ended
+        );
+        assert_eq!(refused.ended, cancelled.ended, "{time_in_force:?}");
+        assert_eq!(
+            format!("{:?}", refused.events),
+            format!("{:?}", cancelled.events),
+            "{time_in_force:?}"
+        );
+        assert!(refused.ledger_agrees());
+    }
+}
+
+#[test]
+fn a_held_immediate_order_an_idle_bar_drops_is_cancelled_not_refused() {
+    for time_in_force in [TimeInForce::ImmediateOrCancel, TimeInForce::FillOrKill] {
+        let mut venue = holding(ImmediateRemainder::RefusedWhenUnfilled, "10000", true);
+        let _ = venue.open_order(market_order("held", Side::Buy, "1", time_in_force));
+        let events = idle_bar(&mut venue);
+        let run = Run::held(venue, events, "held");
+        assert_eq!(
+            run.ended,
+            Ending::Cancelled {
+                filled: Some(Decimal::ZERO),
+                reason: None
+            },
+            "{time_in_force:?}"
+        );
+        assert!(run.ledger_agrees());
+    }
 }

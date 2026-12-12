@@ -24,9 +24,9 @@ use crate::{
     AccountEventKind, UnindexedAccountEvent,
     client::listed_order::ListedOrder,
     error::{
-        ApiError, BorrowReject, BorrowRejectReason, ConnectivityError, OrderError, OrderField,
-        PrecisionLimit, PrecisionViolation, StreamTerminationReason, UnindexedClientError,
-        UnindexedOrderError,
+        ApiError, BorrowReject, BorrowRejectReason, ConnectivityError, OpenRefusal, OrderError,
+        OrderField, PrecisionLimit, PrecisionViolation, StreamTerminationReason,
+        UnindexedClientError, UnindexedOrderError,
     },
     fill_recovery::{FillRecoveryFailure, FillRecoveryGap, FillRecoveryScope},
     order::{
@@ -3828,6 +3828,10 @@ fn borrow_reject_code(msg: &str) -> Option<(&'static str, BorrowRejectReason)> {
 /// depends on binance-sdk's internal error formatting (not a public API contract).
 /// If the SDK changes its error message format, these string matches may silently stop working.
 /// Matches numeric error codes first (stable), then falls back to message text heuristics.
+///
+/// A `-2010` whose text says the order "would immediately match and take" is a post-only order the
+/// book would have filled at once: [`ApiError::OpenRefused`] with
+/// [`OpenRefusal::WouldTakeLiquidity`].
 pub(crate) fn parse_binance_api_error(
     error_msg: String,
     instrument: &InstrumentNameExchange,
@@ -3872,6 +3876,12 @@ pub(crate) fn parse_binance_api_error(
         // phrase, since -1102's "Duplicate values for a parameter detected." is a malformed
         // request, not a taken id.
         ApiError::DuplicateClientOrderId(error_msg)
+    } else if contains_ignore_case(&error_msg, "would immediately match and take") {
+        // -2010's "Order would immediately match and take.": a `LIMIT_MAKER` order the book
+        // would have filled at once. Matched on the whole phrase, since "Order would trigger
+        // immediately." is a stop whose trigger is already met, which no re-pricing of a
+        // post-only order cures.
+        ApiError::OpenRefused(OpenRefusal::WouldTakeLiquidity)
     } else if contains_ignore_case(&error_msg, "insufficient")
         || contains_ignore_case(&error_msg, "not enough")
     {
@@ -7372,7 +7382,7 @@ mod tests {
     /// the WS API; both must read it the same way.
     #[test]
     fn a_2010_rejection_is_read_by_its_message() {
-        let cases: [(&str, fn(&UnindexedOrderError) -> bool); 4] = [
+        let cases: [(&str, fn(&UnindexedOrderError) -> bool); 5] = [
             (
                 "Account has insufficient balance for requested action.",
                 |err| {
@@ -7396,6 +7406,13 @@ mod tests {
                 "Trailing stop orders are not supported for this symbol.",
                 |err| matches!(err, OrderError::Rejected(ApiError::OrderRejected(_))),
             ),
+            // A `LIMIT_MAKER` order the book would fill at once, as the spot testnet reports it.
+            ("Order would immediately match and take.", |err| {
+                matches!(
+                    err,
+                    OrderError::Rejected(ApiError::OpenRefused(OpenRefusal::WouldTakeLiquidity))
+                )
+            }),
         ];
         for (msg, expected) in cases {
             let rest = classify_err(sdk_errors::rest_refusal(400, Some(-2010), msg));
