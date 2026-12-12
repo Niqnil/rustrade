@@ -364,7 +364,8 @@ pub enum StaleMarketPolicy {
     /// - A limit order that market crosses trades the same way, capped at its limit, up to the
     ///   size the market has, and the rest of it joins the book at its limit. One that market does
     ///   not cross joins the book whole, at its limit. A post-only one that market crosses is
-    ///   cancelled, as it would have been on arrival.
+    ///   cancelled, whatever the venue's [`PostOnlyCrossing`]: it was acknowledged when it was
+    ///   held, so it cannot be refused as it would have been on arrival.
     ///
     /// A fill is stamped at the observation's instant and follows the fills of orders already
     /// resting, which the observation crossed first; a limit order joining the book then is not
@@ -601,20 +602,26 @@ pub enum HaltPolicy {
 ///   price to rest at.
 ///
 /// What the order filled, what it held and released, and the events and their order are the same
-/// under both settings. What differs is the order's last state, from
-/// [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) to
+/// under [`Cancelled`](Self::Cancelled) and [`Expired`](Self::Expired). What differs is the order's
+/// last state, from [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) to
 /// [`Expired`](crate::order::state::InactiveOrderState::Expired), which a later lookup of the
 /// order reports, and so the answer to a later cancel or amend of it:
 /// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) under
 /// `Cancelled`, and
 /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) under `Expired`.
 ///
+/// [`RefusedWhenUnfilled`](Self::RefusedWhenUnfilled) differs for an order that traded nothing on
+/// arrival: the venue refuses it instead of accepting it and ending it.
+///
 /// # What it does not cover
 /// Every other ending stays [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled)
-/// under both settings: a cancel the sender asked for, a post-only order that would have taken
-/// liquidity, an order the account could no longer afford, one the venue could not price, and one
-/// a liquidation or an expiry sell-out cancels. An order that reaches its own deadline, the end of
-/// the run, or the venue's execution range expires with its own reason under both.
+/// under every setting: a cancel the sender asked for, an order the account could no longer afford,
+/// one the venue could not price, and one a liquidation or an expiry sell-out cancels. An order
+/// that reaches its own deadline, the end of the run, or the venue's execution range expires with
+/// its own reason under all of them.
+///
+/// A post-only order that would have taken liquidity is not ended by this setting either:
+/// [`PostOnlyCrossing`] decides it.
 ///
 /// `#[non_exhaustive]`: other venues' endings may be added.
 ///
@@ -649,6 +656,75 @@ pub enum ImmediateRemainder {
     /// [`ImmediateUnfilled`]: crate::order::state::EndReason::ImmediateUnfilled
     /// [`InsufficientLiquidity`]: crate::order::state::EndReason::InsufficientLiquidity
     Expired,
+
+    /// Refuse an order that trades nothing on arrival, as Hyperliquid does; end one that traded
+    /// in part as [`Cancelled`](Self::Cancelled) does, with no reason.
+    ///
+    /// An immediate-or-cancel or fill-or-kill order that finds nothing to match, a fill-or-kill
+    /// order the book cannot fill whole, and a market order the book has no size for, are
+    /// rejected with [`ApiError::OpenRefused`](crate::error::ApiError::OpenRefused). Nothing is
+    /// reserved and no order id is consumed, as for any other refusal on arrival. The refusal's
+    /// reason follows the order's kind:
+    /// - **A limit order** (immediate-or-cancel or fill-or-kill) is refused with
+    ///   [`OpenRefusal::ImmediateUnfilled`](crate::error::OpenRefusal::ImmediateUnfilled).
+    /// - **A market order** is refused with
+    ///   [`OpenRefusal::InsufficientLiquidity`](crate::error::OpenRefusal::InsufficientLiquidity).
+    ///
+    /// An order that traded in part keeps its fill, and what it could not fill ends as
+    /// [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) with no reason.
+    ///
+    /// Only an arrival that trades nothing can be refused. An order the venue held on arrival
+    /// (for a stale market, a halt, a closed session, or the next bar under
+    /// [`MarketOrderTiming::NextBar`]) was accepted, so one that then trades nothing when it is
+    /// released ends as [`Cancelled`](Self::Cancelled) does, with no reason.
+    RefusedWhenUnfilled,
+}
+
+/// What a simulated venue does with a post-only order that would trade at once when it arrives, as
+/// [`MockExecutionConfig::post_only_crossing`] selects. Defaults to [`Refused`](Self::Refused).
+///
+/// A post-only order promises never to take liquidity, so one the market already crosses cannot be
+/// placed as it asked. Venues differ in how they say so: Binance spot and Hyperliquid refuse the
+/// order, and some venues accept it and cancel it.
+///
+/// # What it covers
+/// A post-only limit order that the market crosses at the moment it arrives, having traded
+/// nothing.
+///
+/// # What it does not cover
+/// An order the venue *held* on arrival (for a stale market, a halt, a closed session, or the next
+/// bar) was acknowledged, so one that would take liquidity when it is released cannot be refused:
+/// it is cancelled with
+/// [`EndReason::PostOnlyWouldTake`](crate::order::state::EndReason::PostOnlyWouldTake) under both
+/// settings. An amend that would make a resting post-only order take liquidity is refused with
+/// [`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity) under both
+/// as well.
+///
+/// `#[non_exhaustive]`: other venues' endings may be added.
+///
+/// Serialised as the variant's name (`"Refused"`, `"Cancelled"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+///
+/// [`MockExecutionConfig::post_only_crossing`]: crate::client::mock::MockExecutionConfig::post_only_crossing
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum PostOnlyCrossing {
+    /// Refuse the order, as Binance spot and Hyperliquid do: it is rejected with
+    /// [`ApiError::OpenRefused`](crate::error::ApiError::OpenRefused) carrying
+    /// [`OpenRefusal::WouldTakeLiquidity`](crate::error::OpenRefusal::WouldTakeLiquidity).
+    ///
+    /// Nothing is reserved and no order id is consumed, as for any other refusal on arrival. The
+    /// sender can re-price and resend.
+    #[default]
+    Refused,
+
+    /// Accept the order and cancel it at once, having traded nothing, with
+    /// [`EndReason::PostOnlyWouldTake`](crate::order::state::EndReason::PostOnlyWouldTake), as a
+    /// venue that accepts such an order and then cancels it does.
+    Cancelled,
 }
 
 /// What trade price a simulated venue takes as having filled a resting limit order, as

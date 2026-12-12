@@ -432,20 +432,27 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     #[error("borrow rejected: {0}")]
     BorrowRejected(BorrowReject),
 
-    /// Order refused because part of it would open or increase a position, under a venue rule that
-    /// takes only orders that close one. An order that only closes is not refused this way.
+    /// Order refused on arrival by a venue rule that [`OpenRefusal`] names: the venue's cutoff on
+    /// an option's expiry day, a post-only order the market would have filled at once, or an
+    /// immediate order that found nothing to trade.
     ///
-    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that reducing the
-    /// position is still allowed, and from [`BalanceInsufficient`](Self::BalanceInsufficient):
-    /// the account could pay for the order. [`OpenRefusal`] says which rule refused it.
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can act on the rule: only
+    /// [`OpenRefusal::ExpiryDayCutoff`] means that part of the order would open or increase a
+    /// position and that an order that only closes it may still be accepted. It is distinct from
+    /// [`BalanceInsufficient`](Self::BalanceInsufficient) too: the account could pay for the order.
     ///
-    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), under its
-    /// [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff). Other clients report such refusals as
-    /// [`OrderRejected`](Self::OrderRejected) until their venue's wording is confirmed, so a caller
-    /// trading live must handle that refusal there too.
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) for every
+    /// [`OpenRefusal`], under its [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff),
+    /// [`PostOnlyCrossing`](crate::fill::PostOnlyCrossing) and
+    /// [`ImmediateRemainder`](crate::fill::ImmediateRemainder); by the Binance spot and margin
+    /// clients for [`OpenRefusal::WouldTakeLiquidity`]; and by the Hyperliquid client for
+    /// [`OpenRefusal::WouldTakeLiquidity`], [`OpenRefusal::ImmediateUnfilled`] and
+    /// [`OpenRefusal::InsufficientLiquidity`]. Other clients report such refusals as
+    /// [`OrderRejected`](Self::OrderRejected) until their venue's wording is confirmed, so a
+    /// caller trading live must handle that refusal there too.
     ///
-    /// Not transient while the rule holds — the same order fails identically. An order that only
-    /// closes the position may be accepted.
+    /// Not transient while the rule holds: the same order fails identically. A post-only order
+    /// can be re-priced and sent again.
     #[error("open refused: {0}")]
     OpenRefused(OpenRefusal),
 
@@ -519,7 +526,7 @@ impl<AssetKey, InstrumentKey> ApiError<AssetKey, InstrumentKey> {
     }
 }
 
-/// Which rule refused an order that would open or increase a position, as carried by
+/// Which venue rule refused an order request on arrival, as carried by
 /// [`ApiError::OpenRefused`].
 #[non_exhaustive]
 #[derive(
@@ -537,6 +544,33 @@ pub enum OpenRefusal {
         /// The instant from which the venue refuses the option's opening orders.
         cutoff: Timestamp,
     },
+
+    /// A post-only order the market would have filled at once: it asked never to take liquidity,
+    /// and the venue refuses it rather than place it. Re-price it and send it again.
+    ///
+    /// Reported by the simulated venue under
+    /// [`PostOnlyCrossing::Refused`](crate::fill::PostOnlyCrossing::Refused), and by the Binance
+    /// spot and margin and Hyperliquid clients.
+    #[error("a post-only order would have taken liquidity at once")]
+    WouldTakeLiquidity,
+
+    /// An immediate-or-cancel or fill-or-kill limit order with nothing to match at its limit: it
+    /// asked to trade now or not at all, and the venue refuses it rather than end it unfilled.
+    ///
+    /// Reported by the simulated venue under
+    /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled),
+    /// and by the Hyperliquid client.
+    #[error("an immediate order found nothing to match at its limit")]
+    ImmediateUnfilled,
+
+    /// An order with no limit price of its own, such as a market order, that found no size to
+    /// trade against.
+    ///
+    /// Reported by the simulated venue under
+    /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled),
+    /// and by the Hyperliquid client.
+    #[error("an order with no limit price found no liquidity to trade against")]
+    InsufficientLiquidity,
 }
 
 /// Why a venue refused an exercise instruction, as carried by [`ApiError::ExerciseRefused`].

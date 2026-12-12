@@ -12,8 +12,8 @@ use crate::{
     expiry::{ExpiryDayCutoff, ExpirySellOut, LapseDeadline, LongOptionExpiry},
     fee::{FeeAssetConfig, FeeModelConfig, FeeModelOverrides, SpotFeeAsset},
     fill::{
-        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, QueueModel, RestingFill,
-        RestingLiquidity, SimFillConfig, StaleMarketPolicy,
+        BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, PostOnlyCrossing,
+        QueueModel, RestingFill, RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
     margin::SpotMarginConfig,
     order::{
@@ -161,8 +161,22 @@ pub struct MockExecutionConfig {
     /// answered with
     /// [`ApiError::OrderAlreadyCancelled`](crate::error::ApiError::OrderAlreadyCancelled) or
     /// [`ApiError::OrderAlreadyExpired`](crate::error::ApiError::OrderAlreadyExpired) to match.
+    /// [`ImmediateRemainder::RefusedWhenUnfilled`] refuses an order that traded nothing on arrival
+    /// instead, as Hyperliquid does, with
+    /// [`ApiError::OpenRefused`](crate::error::ApiError::OpenRefused).
     #[serde(default)]
     pub immediate_remainder: ImmediateRemainder,
+    /// What the mock exchange does with a post-only order that would trade at once when it
+    /// arrives.
+    ///
+    /// Defaults to [`PostOnlyCrossing::Refused`]: it refuses the order with
+    /// [`ApiError::OpenRefused`](crate::error::ApiError::OpenRefused), as Binance spot and
+    /// Hyperliquid do. [`PostOnlyCrossing::Cancelled`] accepts it and cancels it at once instead,
+    /// as a venue that does so would. An order the venue held on arrival that would take
+    /// liquidity when released is cancelled under both, and an amend that would make a resting
+    /// post-only order take liquidity is refused under both: see [`PostOnlyCrossing`].
+    #[serde(default)]
+    pub post_only_crossing: PostOnlyCrossing,
     /// What trade price the mock exchange takes as having filled a resting limit order: a print
     /// on a feed with no book, and a bar's low or high.
     ///
@@ -476,6 +490,7 @@ impl MockExecutionConfig {
             halt_policy: HaltPolicy::default(),
             band_policy: BandPolicy::default(),
             immediate_remainder: ImmediateRemainder::default(),
+            post_only_crossing: PostOnlyCrossing::default(),
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
             resting_queue: QueueModel::default(),
@@ -566,6 +581,16 @@ impl MockExecutionConfig {
     pub fn with_immediate_remainder(self, immediate_remainder: ImmediateRemainder) -> Self {
         Self {
             immediate_remainder,
+            ..self
+        }
+    }
+
+    /// This config with its [`post_only_crossing`](Self::post_only_crossing) set to
+    /// `post_only_crossing`.
+    #[must_use]
+    pub fn with_post_only_crossing(self, post_only_crossing: PostOnlyCrossing) -> Self {
+        Self {
+            post_only_crossing,
             ..self
         }
     }
@@ -1978,6 +2003,42 @@ mod tests {
         json.as_object_mut().unwrap().remove("immediate_remainder");
         let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
         assert_eq!(read.immediate_remainder, ImmediateRemainder::Cancelled);
+
+        let config = config.with_immediate_remainder(ImmediateRemainder::RefusedWhenUnfilled);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["immediate_remainder"],
+            serde_json::json!("RefusedWhenUnfilled")
+        );
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            read.immediate_remainder,
+            ImmediateRemainder::RefusedWhenUnfilled
+        );
+    }
+
+    #[test]
+    fn a_stored_config_without_a_post_only_crossing_refuses() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        );
+        assert_eq!(config.post_only_crossing, PostOnlyCrossing::Refused);
+
+        let config = config.with_post_only_crossing(PostOnlyCrossing::Cancelled);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["post_only_crossing"], serde_json::json!("Cancelled"));
+        let read: MockExecutionConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.post_only_crossing, PostOnlyCrossing::Cancelled);
+
+        json.as_object_mut().unwrap().remove("post_only_crossing");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.post_only_crossing, PostOnlyCrossing::Refused);
     }
 
     #[test]
@@ -2233,6 +2294,7 @@ mod tests {
         .with_stale_market(stale_market)
         .with_halt_policy(HaltPolicy::Reject)
         .with_immediate_remainder(ImmediateRemainder::Expired)
+        .with_post_only_crossing(PostOnlyCrossing::Cancelled)
         .with_spot_margin(spot_margin.clone())
         .with_fee_asset(fee_asset.clone())
         .with_long_option_expiry(LongOptionExpiry::Lapse)
@@ -2263,6 +2325,7 @@ mod tests {
         assert_eq!(config.stale_market, stale_market);
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);
+        assert_eq!(config.post_only_crossing, PostOnlyCrossing::Cancelled);
         assert_eq!(config.spot_margin, Some(spot_margin));
         assert_eq!(config.fee_asset, Some(fee_asset));
         assert_eq!(config.long_option_expiry, LongOptionExpiry::Lapse);
