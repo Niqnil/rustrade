@@ -154,8 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     documents it. Binance margin's has no reason: how a forced liquidation ends a margin
     account's orders is not documented.
   - IBKR: `Cancelled` is `Requested` when this client sent the cancel, else no reason.
-  - Alpaca: `canceled` and `replaced` from the stream or a lookup have no reason, since Alpaca
-    reports both for its own actions as well as the account's.
+  - Alpaca: `canceled` from the stream or a lookup is `Requested` for an order this client (any
+    clone of it) asked Alpaca to cancel, and has no reason otherwise, since Alpaca reports it for
+    its own actions and another session's as well as this client's. The client remembers its
+    last 8,192 cancel requests, each recorded before the request is sent, so a `canceled` that
+    arrives before the request's answer is read too. `replaced` has no reason.
   - The simulated venue: `Requested` for a cancel and for the order an amend replaced,
     `PostOnlyWouldTake`, `InsufficientFunds` for a fill the account can no longer afford,
     `Unpriceable` for a held order the market can no longer price, `Liquidation`,
@@ -629,6 +632,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An Alpaca cancel answered with a server error is reported as an unknown outcome**
+  (`rustrade-execution`, feature `alpaca`, #1214; **breaking**). A 5xx to `cancel_order` was
+  reported as `OrderError::Rejected(ApiError::OrderRejected(..))`, which reads as the cancel
+  refused and the order still working. Alpaca may have carried the cancel out before it failed,
+  so it is now `OrderError::Connectivity`, as a failure in transport is. Only a refusal (a 4xx, a
+  redirect, a 429 on every attempt) is `Rejected`. The engine now keeps such an order's cancel in
+  flight, rather than returning it to open, until the execution manager's lookup settles it or
+  the in-flight deadline flags it; a caller that treated a 5xx cancel as refused must look the
+  order up instead.
 - **`FiniteDifferenceModel` refuses a meaningless result instead of returning it**
   (`rustrade-pricing`, #1189). With a large negative rate it returned finite prices with no
   meaning (0.0 or about 1e295 for a half-year at-the-money American put at rates of −1000% to
