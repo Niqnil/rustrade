@@ -193,7 +193,7 @@ pub(super) fn order_outcome_unknown(why: &str) -> UnindexedOrderError {
 ///   `insufficientSpotBalanceRejected` status.
 ///
 /// Three refusals of an order's terms against the market are [`ApiError::OpenRefused`], by status
-/// or by the leading phrase of the text, which carries a suffix such as `asset=3` and is matched
+/// or by a phrase of the text, which carries a suffix such as `asset=3` and is matched
 /// without regard to case:
 /// - [`OpenRefusal::WouldTakeLiquidity`]: the `badAloPxRejected` status, or "Post only order would
 ///   have immediately matched, bbo was ...";
@@ -203,7 +203,8 @@ pub(super) fn order_outcome_unknown(why: &str) -> UnindexedOrderError {
 ///   liquidity available for market order". The client refuses a plain market order before
 ///   sending it, so this arises for a triggered market order.
 ///
-/// The venue's text is not kept for these, since the variant says all of it.
+/// The variant names the rule, and the venue's text is not kept in it; the placement answer's
+/// text, which for a post-only order also gives the best bid and offer, is logged.
 ///
 /// Anything else (minimum notional, reduce-only, open-interest caps, oracle, margin-tier limit,
 /// ...) is [`ApiError::OrderRejected`], and the venue's text is kept.
@@ -218,17 +219,17 @@ pub(super) fn order_rejection(reason: String) -> UnindexedApiError {
         return ApiError::BalanceInsufficient(None, reason);
     }
 
-    let would_take = reason == "badAloPxRejected"
-        || lower.contains("post only order would have immediately matched");
-    let unmatched = reason == "iocCancelRejected"
-        || lower.contains("order could not immediately match against any resting orders");
-    let no_liquidity = reason == "marketOrderNoLiquidityRejected"
-        || lower.contains("no liquidity available for market order");
-    if would_take {
+    if reason == "badAloPxRejected"
+        || lower.contains("post only order would have immediately matched")
+    {
         ApiError::OpenRefused(OpenRefusal::WouldTakeLiquidity)
-    } else if unmatched {
+    } else if reason == "iocCancelRejected"
+        || lower.contains("order could not immediately match against any resting orders")
+    {
         ApiError::OpenRefused(OpenRefusal::ImmediateUnfilled)
-    } else if no_liquidity {
+    } else if reason == "marketOrderNoLiquidityRejected"
+        || lower.contains("no liquidity available for market order")
+    {
         ApiError::OpenRefused(OpenRefusal::InsufficientLiquidity)
     } else {
         ApiError::OrderRejected(reason)

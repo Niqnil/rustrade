@@ -404,7 +404,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Binance spot and margin.** The `-2010` text "Order would immediately match and take." (a
     `LIMIT_MAKER` order the book would fill at once) is `ApiError::OpenRefused(
     OpenRefusal::WouldTakeLiquidity)`, where it was `ApiError::OrderRejected`. Any other `-2010`
-    text classifies as before.
+    text classifies as before. The wording was confirmed on spot; margin reads the same
+    classifier.
   - **Hyperliquid.** A post-only order that would match (`badAloPxRejected`, or the text "Post only
     order would have immediately matched"), an immediate-or-cancel order that matches nothing
     (`iocCancelRejected`, "Order could not immediately match against any resting orders") and a

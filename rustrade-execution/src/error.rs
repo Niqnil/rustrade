@@ -445,14 +445,17 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// [`OpenRefusal`], under its [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff),
     /// [`PostOnlyCrossing`](crate::fill::PostOnlyCrossing) and
     /// [`ImmediateRemainder`](crate::fill::ImmediateRemainder); by the Binance spot and margin
-    /// clients for [`OpenRefusal::WouldTakeLiquidity`]; and by the Hyperliquid client for
+    /// clients for [`OpenRefusal::WouldTakeLiquidity`] (its wording confirmed on spot; margin
+    /// reads the same classifier); and by the Hyperliquid client for
     /// [`OpenRefusal::WouldTakeLiquidity`], [`OpenRefusal::ImmediateUnfilled`] and
     /// [`OpenRefusal::InsufficientLiquidity`]. Other clients report such refusals as
     /// [`OrderRejected`](Self::OrderRejected) until their venue's wording is confirmed, so a
     /// caller trading live must handle that refusal there too.
     ///
-    /// Not transient while the rule holds: the same order fails identically. A post-only order
-    /// can be re-priced and sent again.
+    /// Not transient while the rule holds, which depends on the refusal:
+    /// [`OpenRefusal::ExpiryDayCutoff`] holds until the venue's rule changes, so the same order
+    /// fails identically; the others follow the book, so the same order may be taken once the
+    /// market moves, and a post-only order can be re-priced and sent again.
     #[error("open refused: {0}")]
     OpenRefused(OpenRefusal),
 
@@ -551,6 +554,8 @@ pub enum OpenRefusal {
     /// Reported by the simulated venue under
     /// [`PostOnlyCrossing::Refused`](crate::fill::PostOnlyCrossing::Refused), and by the Binance
     /// spot and margin and Hyperliquid clients.
+    ///
+    /// Holds only while the market stays where it was.
     #[error("a post-only order would have taken liquidity at once")]
     WouldTakeLiquidity,
 
@@ -560,6 +565,9 @@ pub enum OpenRefusal {
     /// Reported by the simulated venue under
     /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled),
     /// and by the Hyperliquid client.
+    ///
+    /// Holds only while the market stays where it was: the same order may trade once the book
+    /// reaches its limit.
     #[error("an immediate order found nothing to match at its limit")]
     ImmediateUnfilled,
 
@@ -569,6 +577,8 @@ pub enum OpenRefusal {
     /// Reported by the simulated venue under
     /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled),
     /// and by the Hyperliquid client.
+    ///
+    /// Holds only while the book has no size: the same order may trade once it has some.
     #[error("an order with no limit price found no liquidity to trade against")]
     InsufficientLiquidity,
 }

@@ -5691,7 +5691,7 @@ mod tests {
     fn test_convert_execution_report_rejected_for_another_reason() {
         let report = ExecutionReport {
             execution_type: Some("REJECTED".to_string()),
-            reject_reason: Some("WOULD_MATCH_IMMEDIATELY".to_string()),
+            reject_reason: Some("SOME_UNRECOGNISED_REASON".to_string()),
             ..make_base_report()
         };
 
@@ -5702,7 +5702,7 @@ mod tests {
                 AccountEventKind::OrderCancelled(ref r) if matches!(
                     &r.state,
                     Err(OrderError::Rejected(ApiError::OrderRejected(reason)))
-                        if reason == "WOULD_MATCH_IMMEDIATELY"
+                        if reason == "SOME_UNRECOGNISED_REASON"
                 )
             ),
             "an unrecognised REJECTED reason should stay OrderRejected, got {:?}",

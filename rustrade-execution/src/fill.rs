@@ -669,6 +669,8 @@ pub enum ImmediateRemainder {
     ///   [`OpenRefusal::ImmediateUnfilled`](crate::error::OpenRefusal::ImmediateUnfilled).
     /// - **A market order** is refused with
     ///   [`OpenRefusal::InsufficientLiquidity`](crate::error::OpenRefusal::InsufficientLiquidity).
+    ///   Hyperliquid's client sends no plain market order, so this stands in for the venue's
+    ///   refusal of a triggered market order that finds no liquidity.
     ///
     /// An order that traded in part keeps its fill, and what it could not fill ends as
     /// [`Cancelled`](crate::order::state::InactiveOrderState::Cancelled) with no reason.

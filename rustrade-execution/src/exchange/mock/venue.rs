@@ -7334,7 +7334,7 @@ impl SimulatedVenue {
         let Some(limit) = limit else {
             // Only the two aggressing arms an order with no limit price can reach, and `Expire`,
             // are reachable: `Rest` and `FillAndRest` need somewhere to rest, which such an order
-            // has not got, `CancelUnfilled` needs `post_only`, which the static gate already
+            // has not got, `PostOnlyCrossed` needs `post_only`, which the static gate already
             // refused on a market order, and `EndImmediate` needs the order not to be marketable,
             // which a market order always is. The remaining arms retire the order unfilled rather
             // than asserting, because filling an order this function could not account for is
@@ -7362,7 +7362,7 @@ impl SimulatedVenue {
                     self.expire_on_arrival(request, now, EndReason::TimeInForceElapsed)
                 }
                 Disposition::FillAndRest
-                | Disposition::CancelUnfilled
+                | Disposition::PostOnlyCrossed
                 | Disposition::EndImmediate
                 | Disposition::Rest => self.cancel_on_arrival(request, now, None),
             };
@@ -7403,7 +7403,7 @@ impl SimulatedVenue {
             // A post-only order that would have taken liquidity is ended as the venue's
             // `PostOnlyCrossing` says, whatever it does with an immediate remainder: it never
             // asked to trade now. Nothing was reserved, so a refusal owes the ledger nothing.
-            Disposition::CancelUnfilled => match self.post_only_crossing {
+            Disposition::PostOnlyCrossed => match self.post_only_crossing {
                 PostOnlyCrossing::Refused => (
                     build_open_order_err_response(
                         request,
@@ -10356,7 +10356,7 @@ enum Disposition {
     /// End immediately having traded nothing, because a `post_only` order would have taken
     /// liquidity. Refused or [`Cancelled`] as the venue's [`PostOnlyCrossing`] says, whatever its
     /// [`ImmediateRemainder`].
-    CancelUnfilled,
+    PostOnlyCrossed,
     /// End immediately having traded nothing, because an `ImmediateOrCancel` or `FillOrKill`
     /// order asked to work only now and was not marketable. Ended as the venue's
     /// [`ImmediateRemainder`] says.
@@ -10391,7 +10391,7 @@ fn disposition(
     match time_in_force {
         // Post-only means "never take liquidity", so being marketable is what disqualifies it.
         TimeInForce::GoodUntilCancelled { post_only: true } if marketable => {
-            Disposition::CancelUnfilled
+            Disposition::PostOnlyCrossed
         }
 
         // A deadline already reached retires the order whatever the book is doing. Checked before
