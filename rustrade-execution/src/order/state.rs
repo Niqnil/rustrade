@@ -370,10 +370,11 @@ pub struct Cancelled {
     /// [`Requested`](EndReason::Requested) only for an order this client, any clone of it, has
     /// asked Alpaca to cancel, and `None` for every other: a cancel from another session or
     /// Alpaca's web app, one Alpaca or an exchange made itself, and one this client asked for
-    /// whose record it has since forgotten (see the Alpaca client's `cancel_order`). An
-    /// immediate-or-cancel remainder cancelled by Alpaca, IBKR or a simulated venue has none, as
-    /// those venues name none. A state saved before this field
-    /// existed reads as `None`.
+    /// whose record it has since forgotten (see the Alpaca client's `cancel_order`). One Alpaca or
+    /// an exchange made itself reads [`Requested`](EndReason::Requested) when this client had
+    /// asked to cancel the order too: see [`EndReason::Requested`]. An immediate-or-cancel
+    /// remainder cancelled by Alpaca, IBKR or a simulated venue has none, as those venues name
+    /// none. A state saved before this field existed reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }

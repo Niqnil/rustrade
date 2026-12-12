@@ -2379,15 +2379,16 @@ impl ExecutionClient for AlpacaClient {
     /// # Cancels asked for
     ///
     /// The client records the order as cancel-requested before it sends the request, so a
-    /// `canceled` on the account stream that arrives ahead of the request's answer is read too.
-    /// The record stands unless the request is refused, or an earlier one stood, and covers every
-    /// clone of the client and every account stream. A request whose future the caller drops (on
-    /// its own timeout, say) stands too, even if it had not yet been sent. A `canceled` for a
-    /// recorded order, from the stream or a lookup ([`OrderStatusClient::fetch_ended_orders`], a
-    /// reconnect's check), is reported with [`EndReason::Requested`]. Any other `canceled` has no
-    /// reason, as Alpaca names none: one asked for from another session or Alpaca's web app, one
-    /// Alpaca or an exchange made itself (time in force, a bracket's other legs), and one asked for
-    /// by this client whose record was forgotten after more than 8,192 later cancel requests.
+    /// `canceled` on the account stream that arrives ahead of the request's answer is read too. The
+    /// record stands unless the request is refused while no earlier request for the order stood or
+    /// is in flight, and covers every clone of the client and every account stream. A request whose
+    /// future the caller drops (on its own timeout, say) stands too, even if it had not yet been
+    /// sent. A `canceled` for a recorded order, from the stream or a lookup
+    /// ([`OrderStatusClient::fetch_ended_orders`], a reconnect's check), is reported with
+    /// [`EndReason::Requested`]. Any other `canceled` has no reason, as Alpaca names none: one
+    /// asked for from another session or Alpaca's web app, one Alpaca or an exchange made itself
+    /// (time in force, a bracket's other legs), and one asked for by this client whose record was
+    /// forgotten after more than 8,192 later cancel requests.
     ///
     /// [`EndReason::Requested`] here says this client asked Alpaca to cancel the order, not that
     /// its request is what cancelled it: Alpaca does not say which did. So a `canceled` Alpaca or
