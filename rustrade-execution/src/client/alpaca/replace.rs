@@ -12,6 +12,10 @@
 //! Observed for an equity order, in regular hours, only the third: `replaced` on the order
 //! replaced. The replacement sends nothing until its own next change, such as a fill or a cancel.
 //!
+//! A replace this client's own amend made is the exception to the end below: the order goes on as
+//! its replacement under its own client order id (see `amend`), so the end of the order replaced is
+//! dropped rather than reported, which would end the order.
+//!
 //! The stream links each report of a live replacement to the order it replaces
 //! ([`OrderReport::replaces`](crate::order::report::OrderReport::replaces)), naming its order id,
 //! and its client order id when a `pending_replace` or a `replaced` gave it. [`ReplaceTracker`]
@@ -22,6 +26,7 @@
 //! that read finds as the replacement's first report
 //! ([`ReplaceTracker::process_read`]).
 
+use super::amend;
 use crate::{
     AccountEventKind, UnindexedAccountEvent,
     order::{
@@ -81,6 +86,10 @@ pub(super) enum ReplaceEvent {
     PendingReplace,
     /// `replaced`: the event's order was replaced, and has ended.
     Replaced,
+    /// `replaced`, of an order this client sent an amend of: the order goes on as its replacement
+    /// under its own client order id, so the end of the order replaced is not reported, as it
+    /// would end the order. See [`ReplaceTracker::process`].
+    ReplacedByAmend,
     /// Any other event.
     Other,
 }
@@ -207,6 +216,35 @@ impl ReplaceTracker {
             let _restarted = self.link(&id, &cid, replaced, filled, &mut events);
         }
         let mut out = match (event, replaced_by) {
+            // The order goes on as its replacement under the same client order id, which the
+            // amend's answer and the replacement's reports carry: the end of the order replaced
+            // would end it. Dropped, not held, so no hold running out can report it either. The
+            // replacement is still read when no event of it has been seen, so it is reported.
+            (ReplaceEvent::ReplacedByAmend, replaced_by) => {
+                if let Some(replaced_by) = replaced_by
+                    && !self.reported.contains(&replaced_by)
+                {
+                    if !self.pending.contains(&replaced_by) {
+                        self.pending.put(
+                            replaced_by.clone(),
+                            Pending {
+                                id: id.clone(),
+                                cid,
+                                filled,
+                                checked: false,
+                            },
+                        );
+                    }
+                    if !self.reads.contains(&replaced_by) {
+                        self.reads.push(replaced_by);
+                    }
+                }
+                debug!(
+                    replaced_id = %id,
+                    "Alpaca WS: an order this client amended was replaced - its end is not reported, as it goes on as its replacement"
+                );
+                Vec::new()
+            }
             (ReplaceEvent::Replaced, Some(replaced_by))
                 if !events.is_empty() && !self.reported.contains(&replaced_by) =>
             {
@@ -274,7 +312,15 @@ impl ReplaceTracker {
                 report
                     .replaces
                     .get_or_insert_with(|| Replaces::new(OrderId(replaced.clone())));
+                // Now known to be a replacement, so a client order id this client derived for an
+                // amend is read back, as it is for a read that named the order replaced.
+                let wire = &report.order.key.cid.0;
+                let logical = amend::logical_cid(wire, true);
+                if logical.len() != wire.len() {
+                    report.order.key.cid = ClientOrderId::new(logical);
+                }
             }
+            facts.cid = ClientOrderId::new(amend::logical_cid(&facts.cid.0, true));
             facts.replaces = Some(replaced);
         }
         self.process(facts, events, now)
