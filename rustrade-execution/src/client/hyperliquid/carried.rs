@@ -289,6 +289,30 @@ mod tests {
         assert_eq!(carried.get(3), dec!(0.4));
     }
 
+    /// Forgetting an order's carried fill loses it from that order's reports, so it is logged
+    /// whichever way the room was made.
+    #[test]
+    fn forgetting_a_carried_fill_is_logged() {
+        let (log, _guard) = crate::test_log::capture_warnings();
+        let carried = CarriedFills::with_capacity(NonZeroUsize::new(1).unwrap());
+        carried.carry(1, dec!(0.1));
+        assert_eq!(log.text(), "", "nothing is forgotten below the bound");
+
+        carried.carry_if_absent(2, dec!(0.2));
+        let text = log.text();
+        assert!(
+            text.contains("oid=1") && text.contains("filled=0.1") && text.contains("forgotten"),
+            "{text}"
+        );
+
+        carried.carry(3, dec!(0.3));
+        let text = log.text();
+        assert!(
+            text.contains("oid=2") && text.contains("filled=0.2"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn carried_fills_are_shared_by_clones_and_zero_when_unknown() {
         let carried = CarriedFills::default();

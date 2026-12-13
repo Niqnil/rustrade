@@ -7793,39 +7793,7 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
-    /// Log lines written by [`capture_warnings`]'s subscriber.
-    #[derive(Clone, Default)]
-    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl CapturedLog {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
-    /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs
-    /// on one thread, so this sees every event of code it awaits inline.
-    fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
-        let log = CapturedLog::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        (log, tracing::subscriber::set_default(subscriber))
-    }
+    use crate::test_log::capture_warnings;
 
     /// A time before the epoch is rounded down to its millisecond, not toward the epoch.
     #[test]
