@@ -828,6 +828,97 @@ fn a_resting_order_keeps_its_reduce_only_flag_through_an_amend_and_a_snapshot() 
     assert_eq!(amended(&outcome).quantity, d("0.04"));
 }
 
+/// A venue under `rules` filling at the touch, the bid of 99 showing 0.97, that has rested what
+/// that bid left of a reduce-only sell of 1 at 99: 0.03 under `resting`.
+fn part_filled_reduce_only(rules: OrderRules) -> SimulatedVenue {
+    let config = spot_config_with_fill(
+        "10",
+        "100000",
+        FeeModelConfig::default(),
+        SimFillConfig::BidAsk(BidAskFillModel),
+    )
+    .with_order_rules(instrument_name(), rules)
+    .with_amend(AmendConfig::FULL.with_cancels_first(true));
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(1));
+    let book = MarketObservation::new(book("99", "101"))
+        .with_depth(MarketDepth::new(Some(d("0.97")), Some(d("10"))));
+    assert!(
+        venue
+            .apply_market(&instrument_name(), book, time(1))
+            .is_empty()
+    );
+    let request = flagged(
+        limit_request("resting", Side::Sell, "1", "99", gtc()),
+        ReduceOnly::Position,
+    );
+    assert_eq!(
+        rested_open(&venue.open_order(request)).filled_quantity,
+        d("0.97")
+    );
+    advance(&mut venue, time(2));
+    venue
+}
+
+/// What rests of a part-filled reduce-only order is still reduce-only. A venue that cancels first
+/// places only the 0.03 left as the new order: at 100, a notional of 3.
+#[test]
+fn the_rest_of_a_part_filled_reduce_only_order_keeps_its_exemption() {
+    let mut exempt = part_filled_reduce_only(exempting_reduce_only());
+    assert_eq!(
+        amended(&amend(&mut exempt, "resting", price("100"))).price,
+        Some(d("100"))
+    );
+
+    let mut strict = part_filled_reduce_only(rules());
+    assert_eq!(
+        amend(&mut strict, "resting", price("100")).response.state,
+        Err(OrderError::AmendEndedOrder(AmendRefusal::Venue(
+            out_of_bounds(OrderField::Notional, Bound::Min, "5", "3.00").to_string()
+        ))),
+        "under the default scope"
+    );
+}
+
+/// A reduce-only limit order held for a fresh market and then rested by its release is still
+/// reduce-only once it rests.
+#[test]
+fn a_reduce_only_limit_held_for_a_fresh_market_keeps_its_exemption_once_rested() {
+    let config = ruled_config(exempting_reduce_only()).with_stale_market(StaleMarketPolicy::Wait {
+        max_age: Duration::from_secs(10),
+    });
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(1));
+    assert!(observe(&mut venue, 1, traded("100")).is_empty());
+    advance(&mut venue, time(12));
+    let request = flagged(
+        limit_request("resting", Side::Sell, "1", "110", gtc()),
+        ReduceOnly::Position,
+    );
+    assert!(
+        rested_open(&venue.open_order(request))
+            .filled_quantity
+            .is_zero()
+    );
+    assert!(venue.account.orders().holds(&instrument_name()), "held");
+
+    // The release finds 110 above the market, so the order rests.
+    let released = observe(&mut venue, 20, traded("100"));
+    assert!(trades_in(&released).is_empty(), "{released:?}");
+    assert!(
+        !venue.account.orders().holds(&instrument_name()),
+        "released"
+    );
+
+    // 0.04 at 110 is a notional of 4.4.
+    let outcome = amend(
+        &mut venue,
+        "resting",
+        AmendPatch::default().with_quantity(d("0.04")),
+    );
+    assert_eq!(amended(&outcome).quantity, d("0.04"));
+}
+
 // --- The amend rule ----------------------------------------------------------------------------
 
 /// [`ruled_config`] under `rules()` with `amend` as its amend rule and `config_amend` as its amend
