@@ -22,7 +22,7 @@
 
 use crate::{
     error::{Bound, BoundsViolation, OrderError, OrderField, PrecisionLimit, PrecisionViolation},
-    order::{OrderKind, TrailingOffsetType},
+    order::{OrderKind, TrailingOffsetType, request::ReduceOnly},
 };
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -256,6 +256,16 @@ pub struct OrderRules {
     /// trusts checks it with [`check_market_notional`](Self::check_market_notional).
     #[serde(default)]
     pub market_notional: ValueRule,
+    /// Which orders the minimum of [`notional`](Self::notional) and of
+    /// [`market_notional`](Self::market_notional) holds: every order by default, or every order
+    /// but a reduce-only one. The maximums hold every order either way.
+    ///
+    /// Hyperliquid exempts a reduce-only order from its minimum order value, as do Binance's
+    /// futures ("unless you choose reduce only"), so a position below the minimum can still be
+    /// closed. Binance spot and margin orders have no reduce-only flag, and their rules hold every
+    /// order.
+    #[serde(default)]
+    pub min_notional_scope: MinNotionalScope,
     /// The range of a trailing order's offset, in basis points, when its trigger trails above the
     /// market and fires on a rise: a buy trailing stop. Its `step` is not used.
     #[serde(default)]
@@ -287,6 +297,31 @@ pub struct OrderRules {
     /// `load_rules_with_reference_bands` fills the whole band.
     #[serde(default)]
     pub reference_band: ReferenceBand,
+}
+
+/// Which orders a minimum notional holds: [`OrderRules::min_notional_scope`].
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MinNotionalScope {
+    /// Every order, a reduce-only one included.
+    #[default]
+    AllOrders,
+    /// Every order but a reduce-only one: an order whose
+    /// [`ReduceOnly::is_reduce_only`] is true may be worth less than the minimum.
+    ExceptReduceOnly,
+}
+
+impl MinNotionalScope {
+    /// Whether the minimum holds an order with `reduce_only`.
+    fn holds(self, reduce_only: ReduceOnly) -> bool {
+        match self {
+            Self::AllOrders => true,
+            Self::ExceptReduceOnly => !reduce_only.is_reduce_only(),
+        }
+    }
 }
 
 /// Which amends an order on an instrument may take: [`OrderRules::amend`].
@@ -322,6 +357,7 @@ impl OrderRules {
             market_quantity,
             notional,
             market_notional: ValueRule::default(),
+            min_notional_scope: MinNotionalScope::AllOrders,
             trailing_offset_above: ValueRule::default(),
             trailing_offset_below: ValueRule::default(),
             amend: AmendRule::Any,
@@ -334,6 +370,15 @@ impl OrderRules {
     pub fn with_market_notional(self, market_notional: ValueRule) -> Self {
         Self {
             market_notional,
+            ..self
+        }
+    }
+
+    /// These rules with [`min_notional_scope`](Self::min_notional_scope) as given.
+    #[must_use]
+    pub fn with_min_notional_scope(self, min_notional_scope: MinNotionalScope) -> Self {
+        Self {
+            min_notional_scope,
             ..self
         }
     }
@@ -365,7 +410,8 @@ impl OrderRules {
     }
 
     /// Whether these rules check nothing: every value rule is off, any amend is allowed and there
-    /// is no reference band.
+    /// is no reference band. [`min_notional_scope`](Self::min_notional_scope) only narrows a
+    /// minimum, so it checks nothing of its own and is not read.
     pub fn is_off(&self) -> bool {
         // Through `by_field`, whose destructuring makes a rule added to the struct fail to compile
         // until it is listed, so a new rule cannot be left out of this answer.
@@ -500,8 +546,8 @@ impl OrderRules {
         }
     }
 
-    /// Check an order on `side` of `kind`, with its limit `price` and `quantity`, against the
-    /// rules.
+    /// Check an order on `side` of `kind`, with its limit `price`, `quantity` and `reduce_only`
+    /// flag, against the rules.
     ///
     /// Returns the first rule the order breaks, or `Ok` if it breaks none, checking in this order:
     /// - **Prices**, the grid and then the range, each on its own value: the limit `price` of a
@@ -524,8 +570,10 @@ impl OrderRules {
     ///   (see [`check_market_notional`](Self::check_market_notional)). An order with no `price`
     ///   skips it.
     ///
-    /// A closing order is checked like any other: a venue that enforces a minimum notional
-    /// enforces it on a close too, so an exemption would move the refusal to the venue.
+    /// A reduce-only order is checked like any other unless
+    /// [`min_notional_scope`](Self::min_notional_scope) exempts it from the minimum notional, as a
+    /// venue that takes a reduce-only order below its minimum does. Pass the flag the order is
+    /// sent with: a venue with no reduce-only flag holds every order, and its rules say so.
     ///
     /// # Errors
     /// [`OrderError::InvalidPrecision`] with [`PrecisionLimit::NotOnGrid`] for a value off its
@@ -536,6 +584,7 @@ impl OrderRules {
         kind: OrderKind,
         price: Option<Decimal>,
         quantity: Decimal,
+        reduce_only: ReduceOnly,
     ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
         // A match with no wildcard, so that a new `OrderKind` fails to compile until it is
         // classified here.
@@ -580,14 +629,29 @@ impl OrderRules {
         if let Some(price) = limit_price.filter(|_| has_own_limit) {
             // A product beyond `Decimal`'s range is beyond any maximum too.
             let notional = price.saturating_mul(quantity);
-            self.notional.check(OrderField::Notional, notional)?;
+            self.notional_range(self.notional, reduce_only)
+                .check(OrderField::Notional, notional)?;
         }
         Ok(())
     }
 
+    /// `rule`'s range for an order with `reduce_only`: its minimum dropped where
+    /// [`min_notional_scope`](Self::min_notional_scope) exempts the order. The step is not used.
+    fn notional_range(&self, rule: ValueRule, reduce_only: ReduceOnly) -> ValueRule {
+        ValueRule {
+            min: rule
+                .min
+                .filter(|_| self.min_notional_scope.holds(reduce_only)),
+            step: None,
+            ..rule
+        }
+    }
+
     /// Check a market order's notional, `reference_price × quantity`, against the range of
     /// [`market_notional`](Self::market_notional), for a caller that holds a price it trusts to
-    /// stand for the one the venue will measure the order at. The rule's `step` is not used.
+    /// stand for the one the venue will measure the order at. The rule's `step` is not used, and
+    /// its minimum holds the order only as [`min_notional_scope`](Self::min_notional_scope) says
+    /// for `reduce_only`.
     ///
     /// [`check`](Self::check) checks the rest of a market order. A
     /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) calls both, this one with the
@@ -601,14 +665,12 @@ impl OrderRules {
         &self,
         reference_price: Decimal,
         quantity: Decimal,
+        reduce_only: ReduceOnly,
     ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
         // A product beyond `Decimal`'s range is beyond any maximum too.
         let notional = reference_price.saturating_mul(quantity);
-        ValueRule {
-            step: None,
-            ..self.market_notional
-        }
-        .check(OrderField::Notional, notional)
+        self.notional_range(self.market_notional, reduce_only)
+            .check(OrderField::Notional, notional)
     }
 
     /// Check an order's prices against [`reference_band`](Self::reference_band)'s entry band at
@@ -641,9 +703,11 @@ impl OrderRules {
             market_notional,
             trailing_offset_above,
             trailing_offset_below,
-            // Not value rules: `is_off` reads them itself.
+            // Not value rules: `is_off` reads the first two itself, and the scope only narrows
+            // the notional minimums.
             amend: _,
             reference_band: _,
+            min_notional_scope: _,
         } = self;
         [
             (OrderRulesField::Price, price),
@@ -784,7 +848,7 @@ mod tests {
     }
 
     fn check(kind: OrderKind, price: Option<Decimal>, quantity: Decimal) -> Result<(), Error> {
-        rules().check(Side::Buy, kind, price, quantity)
+        rules().check(Side::Buy, kind, price, quantity, ReduceOnly::No)
     }
 
     fn bounds(field: OrderField, bound: Bound, limit: Decimal, value: Decimal) -> Error {
@@ -817,7 +881,8 @@ mod tests {
                 Side::Buy,
                 OrderKind::Limit,
                 Some(dec!(0.0001)),
-                dec!(7.77)
+                dec!(7.77),
+                ReduceOnly::No
             ),
             Ok(())
         );
@@ -828,7 +893,13 @@ mod tests {
         let mut rules = OrderRules::default();
         rules.quantity.step = Some(Decimal::ZERO);
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Market, None, dec!(1.5)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Market,
+                None,
+                dec!(1.5),
+                ReduceOnly::No
+            ),
             Ok(())
         );
     }
@@ -868,11 +939,23 @@ mod tests {
             ValueRule::default(),
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Market, None, dec!(0.003)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Market,
+                None,
+                dec!(0.003),
+                ReduceOnly::No
+            ),
             Err(off_grid(OrderField::Quantity, dec!(0.003), dec!(0.002)))
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Market, None, dec!(0.004)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Market,
+                None,
+                dec!(0.004),
+                ReduceOnly::No
+            ),
             Ok(())
         );
     }
@@ -887,19 +970,43 @@ mod tests {
             ValueRule::default(),
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Limit, Some(dec!(0.5)), dec!(1)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(0.5)),
+                dec!(1),
+                ReduceOnly::No
+            ),
             Err(bounds(OrderField::Price, Bound::Min, dec!(1), dec!(0.5)))
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Limit, Some(dec!(10.5)), dec!(1)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(10.5)),
+                dec!(1),
+                ReduceOnly::No
+            ),
             Err(bounds(OrderField::Price, Bound::Max, dec!(10), dec!(10.5)))
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Limit, Some(dec!(1)), dec!(1)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(1)),
+                dec!(1),
+                ReduceOnly::No
+            ),
             Ok(())
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Limit, Some(dec!(10)), dec!(1)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(10)),
+                dec!(1),
+                ReduceOnly::No
+            ),
             Ok(())
         );
     }
@@ -989,7 +1096,13 @@ mod tests {
             ValueRule::new(dec!(0), dec!(1), dec!(0)),
         );
         assert!(matches!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Limit, Some(Decimal::MAX), Decimal::MAX),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(Decimal::MAX),
+                Decimal::MAX,
+                ReduceOnly::No
+            ),
             Err(OrderError::OutOfBounds(v)) if v.bound == Bound::Max
         ));
     }
@@ -1363,7 +1476,13 @@ mod tests {
         );
         // The result passes both grids in the check.
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, OrderKind::Market, None, dec!(0.1)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Market,
+                None,
+                dec!(0.1),
+                ReduceOnly::No
+            ),
             Ok(())
         );
     }
@@ -1467,6 +1586,7 @@ mod tests {
                 trailing_stop(offset, TrailingOffsetType::BasisPoints),
                 None,
                 dec!(1),
+                ReduceOnly::No,
             )
         };
         // 15 is inside the range above (from 10) but under the range below (from 20).
@@ -1528,6 +1648,7 @@ mod tests {
                 trailing_stop(offset, TrailingOffsetType::Percentage),
                 None,
                 dec!(1),
+                ReduceOnly::No,
             )
         };
         // 10..=2000 basis points is 0.1..=20 percent.
@@ -1561,6 +1682,7 @@ mod tests {
                 trailing_stop(dec!(0.0001), TrailingOffsetType::Absolute),
                 None,
                 dec!(1),
+                ReduceOnly::No,
             ),
             Ok(())
         );
@@ -1583,7 +1705,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                trailing_rules().check::<(), ()>(Side::Sell, kind, Some(dec!(100)), dec!(1)),
+                trailing_rules().check::<(), ()>(
+                    Side::Sell,
+                    kind,
+                    Some(dec!(100)),
+                    dec!(1),
+                    ReduceOnly::No
+                ),
                 Err(bounds(
                     OrderField::TrailingOffset,
                     Bound::Min,
@@ -1607,11 +1735,17 @@ mod tests {
             activation_price,
         };
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, kind(Some(dec!(1.001))), None, dec!(0.0005)),
+            rules.check::<(), ()>(
+                Side::Buy,
+                kind(Some(dec!(1.001))),
+                None,
+                dec!(0.0005),
+                ReduceOnly::No
+            ),
             Err(off_grid(OrderField::TriggerPrice, dec!(1.001), dec!(0.01)))
         );
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, kind(None), None, dec!(0.0005)),
+            rules.check::<(), ()>(Side::Buy, kind(None), None, dec!(0.0005), ReduceOnly::No),
             Err(bounds(
                 OrderField::TrailingOffset,
                 Bound::Min,
@@ -1633,7 +1767,8 @@ mod tests {
                     side,
                     trailing_stop(dec!(15), TrailingOffsetType::BasisPoints),
                     None,
-                    dec!(1)
+                    dec!(1),
+                    ReduceOnly::No
                 ),
                 Ok(()),
                 "{side:?}"
@@ -1659,7 +1794,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                rules.check::<(), ()>(Side::Sell, kind, Some(dec!(1)), dec!(1)),
+                rules.check::<(), ()>(Side::Sell, kind, Some(dec!(1)), dec!(1), ReduceOnly::No),
                 Ok(()),
                 "{kind:?}"
             );
@@ -1675,7 +1810,7 @@ mod tests {
             (OrderKind::Limit, Some(dec!(1))),
         ] {
             assert_eq!(
-                rules.check::<(), ()>(Side::Buy, kind, price, dec!(1)),
+                rules.check::<(), ()>(Side::Buy, kind, price, dec!(1), ReduceOnly::No),
                 Ok(()),
                 "{kind:?}"
             );
@@ -1687,8 +1822,9 @@ mod tests {
         // A step of 3 that would put 6 off the grid: the step is not used.
         let rules =
             OrderRules::default().with_market_notional(ValueRule::new(dec!(5), dec!(10), dec!(3)));
-        let check =
-            |reference, quantity| rules.check_market_notional::<(), ()>(reference, quantity);
+        let check = |reference, quantity| {
+            rules.check_market_notional::<(), ()>(reference, quantity, ReduceOnly::No)
+        };
 
         assert_eq!(check(dec!(2), dec!(3)), Ok(()), "6, in range, off the step");
         assert_eq!(check(dec!(5), dec!(1)), Ok(()), "the minimum is inclusive");
@@ -1709,7 +1845,7 @@ mod tests {
             OrderRules::default().with_market_notional(ValueRule::new(dec!(0), dec!(10), dec!(0)));
 
         assert_eq!(
-            rules.check_market_notional::<(), ()>(Decimal::MAX, dec!(2)),
+            rules.check_market_notional::<(), ()>(Decimal::MAX, dec!(2), ReduceOnly::No),
             Err(bounds(
                 OrderField::Notional,
                 Bound::Max,
@@ -1722,7 +1858,7 @@ mod tests {
     #[test]
     fn an_off_market_notional_passes_any_market_order() {
         assert_eq!(
-            rules().check_market_notional::<(), ()>(dec!(0.0001), dec!(0.001)),
+            rules().check_market_notional::<(), ()>(dec!(0.0001), dec!(0.001), ReduceOnly::No),
             Ok(()),
             "the notional rule alone does not apply to a market order"
         );
@@ -1782,6 +1918,175 @@ mod tests {
         assert_eq!(with.market_notional, on);
         assert_eq!(with.trailing_offset_above, on);
         assert_eq!(with.trailing_offset_below, off);
+    }
+
+    /// Notional at least 5 and at most 10, a market order's too.
+    fn notional_5_to_10(scope: MinNotionalScope) -> OrderRules {
+        let range = ValueRule::new(dec!(5), dec!(10), dec!(0));
+        OrderRules::new(
+            ValueRule::default(),
+            ValueRule::default(),
+            ValueRule::default(),
+            range,
+        )
+        .with_market_notional(range)
+        .with_min_notional_scope(scope)
+    }
+
+    #[test]
+    fn the_minimum_notional_holds_every_order_by_default() {
+        assert_eq!(
+            OrderRules::default().min_notional_scope,
+            MinNotionalScope::AllOrders
+        );
+        let rules = notional_5_to_10(MinNotionalScope::AllOrders);
+        for reduce_only in [
+            ReduceOnly::No,
+            ReduceOnly::Position,
+            ReduceOnly::PositionAndFreeBase,
+        ] {
+            assert_eq!(
+                rules.check::<(), ()>(
+                    Side::Sell,
+                    OrderKind::Limit,
+                    Some(dec!(2)),
+                    dec!(2),
+                    reduce_only
+                ),
+                Err(bounds(OrderField::Notional, Bound::Min, dec!(5), dec!(4))),
+                "{reduce_only:?}"
+            );
+            assert_eq!(
+                rules.check_market_notional::<(), ()>(dec!(2), dec!(2), reduce_only),
+                Err(bounds(OrderField::Notional, Bound::Min, dec!(5), dec!(4))),
+                "{reduce_only:?}, market"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reduce_only_order_is_exempt_from_the_minimum_notional_only_where_the_scope_says() {
+        let rules = notional_5_to_10(MinNotionalScope::ExceptReduceOnly);
+        let limit = |quantity, reduce_only| {
+            rules.check::<(), ()>(
+                Side::Sell,
+                OrderKind::Limit,
+                Some(dec!(2)),
+                quantity,
+                reduce_only,
+            )
+        };
+        let market = |quantity, reduce_only| {
+            rules.check_market_notional::<(), ()>(dec!(2), quantity, reduce_only)
+        };
+
+        for reduce_only in [ReduceOnly::Position, ReduceOnly::PositionAndFreeBase] {
+            assert_eq!(
+                limit(dec!(2), reduce_only),
+                Ok(()),
+                "{reduce_only:?}: 4, under 5"
+            );
+            assert_eq!(
+                market(dec!(2), reduce_only),
+                Ok(()),
+                "{reduce_only:?}, market"
+            );
+            assert_eq!(
+                limit(dec!(6), reduce_only),
+                Err(bounds(OrderField::Notional, Bound::Max, dec!(10), dec!(12))),
+                "{reduce_only:?}: the maximum still holds"
+            );
+            assert_eq!(
+                market(dec!(6), reduce_only),
+                Err(bounds(OrderField::Notional, Bound::Max, dec!(10), dec!(12))),
+                "{reduce_only:?}: the maximum still holds, market"
+            );
+        }
+        assert_eq!(
+            limit(dec!(2), ReduceOnly::No),
+            Err(bounds(OrderField::Notional, Bound::Min, dec!(5), dec!(4))),
+            "an order that is not reduce-only is still held to it"
+        );
+        assert_eq!(
+            market(dec!(2), ReduceOnly::No),
+            Err(bounds(OrderField::Notional, Bound::Min, dec!(5), dec!(4))),
+        );
+    }
+
+    #[test]
+    fn the_scope_leaves_the_other_rules_of_a_reduce_only_order_in_force() {
+        let rules = OrderRules::new(
+            ValueRule::new(dec!(0), dec!(0), dec!(0.01)),
+            ValueRule::new(dec!(1), dec!(0), dec!(0)),
+            ValueRule::default(),
+            ValueRule::new(dec!(5), dec!(0), dec!(0)),
+        )
+        .with_min_notional_scope(MinNotionalScope::ExceptReduceOnly);
+        let check = |price, quantity| {
+            rules.check::<(), ()>(
+                Side::Sell,
+                OrderKind::Limit,
+                Some(price),
+                quantity,
+                ReduceOnly::Position,
+            )
+        };
+
+        assert_eq!(
+            check(dec!(1.005), dec!(2)),
+            Err(Error::InvalidPrecision(PrecisionViolation::new(
+                OrderField::Price,
+                dec!(1.005),
+                PrecisionLimit::NotOnGrid { step: dec!(0.01) },
+            )))
+        );
+        assert_eq!(
+            check(dec!(1), dec!(0.5)),
+            Err(bounds(OrderField::Quantity, Bound::Min, dec!(1), dec!(0.5)))
+        );
+    }
+
+    #[test]
+    fn a_limit_notional_is_checked_on_its_range_alone() {
+        // A step of 3 that would put 4 off the grid: the step is not used, as for a market order.
+        let rules = OrderRules::new(
+            ValueRule::default(),
+            ValueRule::default(),
+            ValueRule::default(),
+            ValueRule::new(dec!(1), dec!(0), dec!(3)),
+        );
+
+        assert_eq!(
+            rules.check::<(), ()>(
+                Side::Buy,
+                OrderKind::Limit,
+                Some(dec!(2)),
+                dec!(2),
+                ReduceOnly::No
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_min_notional_scope_deserializes_from_snake_case() {
+        assert_eq!(
+            serde_json::from_str::<MinNotionalScope>("\"except_reduce_only\"").ok(),
+            Some(MinNotionalScope::ExceptReduceOnly)
+        );
+        assert_eq!(
+            serde_json::from_str::<MinNotionalScope>("\"all_orders\"").ok(),
+            Some(MinNotionalScope::AllOrders)
+        );
+    }
+
+    #[test]
+    fn the_scope_alone_checks_nothing() {
+        assert!(
+            OrderRules::default()
+                .with_min_notional_scope(MinNotionalScope::ExceptReduceOnly)
+                .is_off()
+        );
     }
 
     /// Rules serialised before the market notional and trailing offsets were added still load,

@@ -56,7 +56,7 @@ use super::shared::{
 };
 use crate::{
     error::{AmendRefusal, OrderError, UnindexedClientError},
-    order::OrderKind,
+    order::{OrderKind, request::ReduceOnly},
     rules::{
         AmendRule, InstrumentSpecError, Multipliers, OrderRules, PreSendRules, ReferenceBand,
         ReferenceSource, SideMultipliers, ValueRule,
@@ -256,7 +256,9 @@ impl RulesLoader {
         quantity: Decimal,
     ) -> Result<(), OrderError<AssetKey, InstrumentKey>> {
         match self.symbol_rules(symbol).await {
-            Some(rules) => rules.check(side, kind, price, quantity),
+            // Binance spot and margin orders carry no reduce-only flag: their notional filters
+            // hold every order.
+            Some(rules) => rules.check(side, kind, price, quantity, ReduceOnly::No),
             None => Ok(()),
         }
     }
@@ -280,7 +282,9 @@ impl RulesLoader {
             Some(rules) if rules.amend == AmendRule::Refused => Err(OrderError::AmendRefused(
                 AmendRefusal::Venue(format!("Binance does not allow amends on {symbol}")),
             )),
-            Some(rules) => rules.check(side, kind, price, quantity),
+            // Binance spot and margin orders carry no reduce-only flag: their notional filters
+            // hold every order.
+            Some(rules) => rules.check(side, kind, price, quantity, ReduceOnly::No),
             None => Ok(()),
         }
     }
@@ -912,12 +916,12 @@ mod tests {
             activation_price: None,
         };
         assert_eq!(
-            rules.check::<(), ()>(Side::Buy, kind, None, dec!(1)),
+            rules.check::<(), ()>(Side::Buy, kind, None, dec!(1), ReduceOnly::No),
             Ok(())
         );
         assert!(
             rules
-                .check::<(), ()>(Side::Sell, kind, None, dec!(1))
+                .check::<(), ()>(Side::Sell, kind, None, dec!(1), ReduceOnly::No)
                 .is_err()
         );
         let partial = parse_symbol_rules(&symbol(serde_json::json!([

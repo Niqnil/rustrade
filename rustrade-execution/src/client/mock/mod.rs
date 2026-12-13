@@ -1168,8 +1168,10 @@ pub struct AmendConfig {
     /// is refused without ending the order.
     ///
     /// Where this cannot match Hyperliquid:
-    /// - The rules have no exemption for a reduce-only order, which Hyperliquid takes below its
-    ///   minimum order value: with a minimum notional set, such an amend ends the order here.
+    /// - Hyperliquid takes a reduce-only order below its minimum order value. Set
+    ///   [`OrderRules::min_notional_scope`](crate::rules::OrderRules::min_notional_scope) to
+    ///   [`ExceptReduceOnly`](crate::rules::MinNotionalScope::ExceptReduceOnly) to do the same
+    ///   here; under the default, such an amend ends the order.
     /// - The live Hyperliquid client refuses unsent, the order unchanged, an amend whose new order
     ///   is below the minimum order value. No client check stands in front of this venue, so here
     ///   the amend ends the order.

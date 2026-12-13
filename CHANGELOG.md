@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A venue's order rules can exempt reduce-only orders from the minimum notional**
+  (`rustrade-execution`, #1226). `OrderRules::min_notional_scope` (`MinNotionalScope`:
+  `AllOrders` by default, or `ExceptReduceOnly`) says which orders the minimum of `notional` and
+  `market_notional` holds; the maximums hold every order either way. Hyperliquid takes a
+  reduce-only order below its minimum order value, so a simulated venue standing in for it can now
+  do the same: under `ExceptReduceOnly` it takes such an order on arrival, on an amend (where a
+  venue that cancels first would otherwise end the order) and when a held market order is
+  released.
+  The simulated venue keeps each order's flag as it arrived (`RestingOrder::reduce_only`, saved in
+  its snapshots; older snapshots load with every order not reduce-only).
+
 - **A simulated venue can refuse a crossing post-only order and a no-fill immediate order as the
   venues that refuse them do** (`rustrade-execution`, #1198). Three new `OpenRefusal` variants,
   carried by `ApiError::OpenRefused`, say which rule refused an order on arrival:
@@ -471,6 +482,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is built on it.
 
 ### Changed
+
+- **`OrderRules::check` and `OrderRules::check_market_notional` take the order's `ReduceOnly`**
+  (`rustrade-execution`, breaking, #1226), which `OrderRules::min_notional_scope` reads. Pass the
+  flag the order is sent with; under the default scope the result is as before. Also, `check` no
+  longer applies a `step` set on `notional` to a limit order's notional, as its rustdoc already
+  said: only the range is checked, as for a market order.
 
 - **The simulated venue refuses a post-only order the market would fill at once, and the Binance
   and Hyperliquid clients report these refusals as `OpenRefused`** (`rustrade-execution`,
