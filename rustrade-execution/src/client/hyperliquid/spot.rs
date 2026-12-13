@@ -1711,6 +1711,16 @@ mod tests {
             }
         }
 
+        /// The spot client declares Hyperliquid's amend support, which the engine reads to decide
+        /// whether an amend is sent at all.
+        #[tokio::test]
+        async fn the_spot_client_declares_hyperliquid_amend_support() {
+            let (server, info_client, spot_coins) = serve(serde_json::json!({})).await;
+            let client =
+                spot_client(&server, info_client, spot_coins, CarriedFills::default()).await;
+            assert_eq!(client.amend_support(), HYPERLIQUID_AMEND);
+        }
+
         /// A balance read returns only the tokens asked for, in any spelling, under
         /// Hyperliquid's own.
         #[tokio::test]

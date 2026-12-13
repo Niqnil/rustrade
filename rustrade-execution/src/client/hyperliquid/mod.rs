@@ -1987,6 +1987,15 @@ mod tests {
         }
     }
 
+    /// The perp client declares Hyperliquid's amend support, which the engine reads to decide
+    /// whether an amend is sent at all.
+    #[tokio::test]
+    async fn the_perp_client_declares_hyperliquid_amend_support() {
+        let server = wiremock::MockServer::start().await;
+        let client = client_against(&server, HashMap::new()).await;
+        assert_eq!(client.amend_support(), HYPERLIQUID_AMEND);
+    }
+
     /// An account snapshot's balances are stamped no later than the first request that read
     /// them was sent, never when the answers arrive, in either account mode.
     #[tokio::test]
