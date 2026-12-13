@@ -2547,11 +2547,12 @@ mod tests {
         }
     }
 
-    /// The lookup the manager makes of an order whose amend's answer was lost: an order replaced
-    /// by an amend of this client is followed, so one whose replacement is working has not ended,
-    /// and one whose replacement filled ended filled, under the order's client order id.
+    /// The lookup the manager makes of an order whose amend's answer was lost: an order found
+    /// replaced is followed when its replacement's client order id maps back to the one asked
+    /// about, with nothing remembered of the amend, so one whose replacement is working has not
+    /// ended, and one whose replacement filled ended filled, under the order's client order id.
     #[tokio::test]
-    async fn a_lookup_of_an_order_this_client_amended_follows_its_replacement() {
+    async fn a_lookup_follows_a_replacement_under_the_same_client_order_id_without_memory() {
         use crate::client::OrderStatusClient as _;
         let lookup = |replacement: serde_json::Value| async move {
             let server = MockServer::start().await;
@@ -2564,8 +2565,9 @@ mod tests {
                 .mount(&server)
                 .await;
             mount_read(&server, "new", json(replacement)).await;
+            // A client that has sent no amend, as one restarted: nothing is remembered.
             let client = client_for(&server);
-            drop(client.amends.register("old".into()).unwrap());
+            assert!(!client.amends.is_ours("old"));
             client.fetch_ended_orders(&[key()]).await.unwrap()
         };
 
@@ -2590,20 +2592,22 @@ mod tests {
             "{order:?}"
         );
 
-        // A replacement under another client order id is another order's: the order asked about
-        // is read as cancelled, as it is for an order replaced elsewhere.
-        let renamed = lookup(order_json(
-            "new",
-            serde_json::json!({"id": "new", "client_order_id": "elsewhere", "replaces": "old"}),
-        ))
-        .await;
-        let [order] = renamed.as_slice() else {
-            panic!("one ended order: {renamed:?}");
-        };
-        assert_eq!(order.key.cid, ClientOrderId::new(LOGICAL));
-        assert!(
-            matches!(&order.state, crate::order::state::InactiveOrderState::Cancelled(c) if c.id == OrderId::new("old")),
-            "{order:?}"
-        );
+        // A replacement under another client order id, such as the id Alpaca gives one replaced
+        // by another session, is another order's: the order asked about is read as cancelled.
+        for other in ["elsewhere", "7c1f6f5e-2f0a-4c71-9b53-0a1b2c3d4e5f"] {
+            let renamed = lookup(order_json(
+                "new",
+                serde_json::json!({"id": "new", "client_order_id": other, "replaces": "old"}),
+            ))
+            .await;
+            let [order] = renamed.as_slice() else {
+                panic!("one ended order: {renamed:?}");
+            };
+            assert_eq!(order.key.cid, ClientOrderId::new(LOGICAL));
+            assert!(
+                matches!(&order.state, crate::order::state::InactiveOrderState::Cancelled(c) if c.id == OrderId::new("old")),
+                "{other}: {order:?}"
+            );
+        }
     }
 }

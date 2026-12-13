@@ -5416,10 +5416,9 @@ async fn recover_fills(
 
 /// Look the order under `key` up with `GET /v2/orders:by_client_order_id`, for
 /// [`OrderStatusClient::fetch_ended_orders`]: how the order under that key ended, if it has. An
-/// order replaced is read as cancelled, not followed to its replacement, unless this client amended
-/// it (see [`Amends::is_ours`]) and the replacement is reported under the same client order id, as
-/// an amend leaves it: then it is followed (see [`follow_replaces`]), and the order has ended only
-/// as its replacement has.
+/// order replaced is read as cancelled, not followed to its replacement, unless the replacement is
+/// reported under the same client order id, as an amend of this client leaves it: then it is
+/// followed (see [`follow_replaces`]), and the order has ended only as its replacement has.
 ///
 /// Alpaca's not-found answer is [`OrderLookup::Unknown`], and so is an order on another symbol
 /// than the key's (ignoring case, as Alpaca's symbols are upper case).
@@ -5428,17 +5427,18 @@ async fn fetch_order_lookup(
     rate_limiter: Arc<RateLimitTracker>,
     config: Arc<AlpacaConfig>,
     cancels: CancelsRequested,
-    amends: Amends,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
     let Some(order) = fetch_order_by_cid(&http, &rate_limiter, &config, &key).await? else {
         return Ok(OrderLookup::Unknown);
     };
-    // An order found replaced is read as cancelled, unless it was replaced by this client's own
-    // amend: the order goes on under its client order id, so what the asker wants is how its
-    // replacement stands. Live, it has not ended; ended, it ended as its own status says.
+    // An order found replaced is read as cancelled, unless its replacement is reported under the
+    // same client order id: the replacement's client order id maps back to the key's, as the
+    // replacement of this client's own amend does, so the order goes on and what the asker wants
+    // is how its replacement stands. Live, it has not ended; ended, it ended as its own status
+    // says. This reads the replacement, and depends on nothing this client remembers, so it holds
+    // across a restart. Another session's replace, under another client order id, is not followed.
     if order.status.as_deref() == Some("replaced")
-        && amends.is_ours(&order.id)
         && let Some(OrderLookup::Replaced(report)) =
             follow_replaces(&http, &rate_limiter, &config, &cancels, &key, &order).await?
         && report.order.key.cid == key.cid
@@ -7764,12 +7764,16 @@ impl OrderStatusClient for AlpacaClient {
     /// replacement linked to it while it is open, and the reconnect's check of
     /// [`account_stream`](ExecutionClient::account_stream) follows it.
     ///
-    /// The exception is an order this client amended ([`amend_order`](ExecutionClient::amend_order)),
-    /// as long as the client remembers the amend (the 1,024 most recent orders): the order goes on
-    /// as its replacement under the same client order id, so the lookup follows it, with one read
-    /// of each replacement along the chain. The order has ended only as its replacement has, and
-    /// one still live is not reported ended. `done_for_day` is not ended: Alpaca works the order
-    /// again the next trading day.
+    /// The exception is an order replaced by an amend of this client
+    /// ([`amend_order`](ExecutionClient::amend_order)): the order goes on as its replacement under
+    /// the same client order id, so the lookup of a replaced order reads its replacement
+    /// (`replaced_by`, and along a chain of replaces, up to 8 reads) and follows it when the
+    /// replacement's client order id maps back to the one asked about. It depends on nothing the
+    /// client remembers, so it holds after a restart. The order has ended only as its replacement
+    /// has, and one still live is not reported ended. A replacement under any other client order id,
+    /// another session's replace, is not followed, but is read. `done_for_day` is not ended: Alpaca
+    /// works the order again the next trading day.
+    ///
     /// Alpaca's [not-found answer](AlpacaClient#not-found), or an order on another symbol than the
     /// key's (ignoring case), is unknown.
     async fn fetch_ended_orders(
@@ -7782,7 +7786,6 @@ impl OrderStatusClient for AlpacaClient {
                 self.rate_limiter.clone(),
                 self.config.clone(),
                 self.cancels.clone(),
-                self.amends.clone(),
                 key,
             )
         })
@@ -17711,9 +17714,10 @@ mod tests {
         }
 
         /// `fetch_ended_orders` reads an order replaced as cancelled under the key asked about,
-        /// and does not follow it to its replacement.
+        /// and does not follow it to a replacement under another client order id, which another
+        /// session made: it reads the replacement, once, to see so.
         #[tokio::test]
-        async fn fetch_ended_orders_does_not_follow_a_replace() {
+        async fn fetch_ended_orders_does_not_follow_another_sessions_replace() {
             let server = MockServer::start().await;
             mount_lookup(
                 &server,
@@ -17726,7 +17730,7 @@ mod tests {
                 &server,
                 "b",
                 ok(chained_order_json("b", "new", Some("a"), None)),
-                0,
+                1,
             )
             .await;
 

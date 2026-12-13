@@ -251,9 +251,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     when its id ends in `~` and base-36 digits.
   - **The end of the order replaced is not reported** for a replace this client's amend made, as it
     would end the order, and a replacement Alpaca rejects is reported to no one. A replace made by
-    another session is reported as before. `fetch_ended_orders` follows an order this client
-    amended to its replacement, so a lookup of an order whose amend's answer was lost does not read
-    it as cancelled.
+    another session is reported as before. `fetch_ended_orders` reads the replacement of an order it
+    finds replaced and follows it when its client order id maps back to the one asked about, as an
+    amend of this client's leaves it, so a lookup of an order whose amend's answer was lost does not
+    read it as cancelled, whether or not this process sent the amend. Another session's replace is
+    read but not followed.
   - **Answered on proof, not on Alpaca's 200**, which Alpaca documents as not guaranteeing the
     replace: `replaced` on the old order, on the account stream, is a made amend, as the end of the
     replace (Alpaca refuses to cancel either order before it, which took over 12 s on crypto
