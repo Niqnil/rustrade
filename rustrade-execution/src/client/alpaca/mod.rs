@@ -9323,6 +9323,27 @@ mod tests {
         assert_eq!(trade.client_order_id, Some(ClientOrderId::new("outside-1")));
     }
 
+    /// An order Alpaca reports with an empty client order id has none to attribute a fill to, so
+    /// its fill carries none rather than an empty one.
+    #[test]
+    fn test_convert_trade_update_fill_of_an_empty_client_order_id_carries_none() {
+        for event in ["fill", "partial_fill"] {
+            let mut order = make_order_ws("ord-1", "SPY", "buy", "1");
+            order.client_order_id = Some(SmolStr::new(""));
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new(event),
+                execution_id: Some("exec-1"),
+                previous_execution_id: None,
+                order,
+                price: Some("150.00"),
+                qty: Some("1"),
+                timestamp: Some("2025-04-18T14:30:00Z"),
+            };
+            let (trade, _order) = fill_events(convert_trade_update(update));
+            assert_eq!(trade.client_order_id, None, "{event}");
+        }
+    }
+
     /// A fill is at its frame's `timestamp`, else at its order's `updated_at`, both the venue's;
     /// with neither it is at this host's time, and says so. An order snapshot takes the same time.
     #[test]

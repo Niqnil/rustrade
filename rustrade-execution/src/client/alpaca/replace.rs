@@ -970,6 +970,40 @@ mod tests {
         assert_eq!(out[1], ended("c-old", "old"));
     }
 
+    /// A read that names no order it replaces, of a replacement under a client order id this
+    /// client derived for an amend, is reported under the order's own client order id, once
+    /// linked to the order that asked for it; an id that is not derived is left as it is.
+    #[test]
+    fn a_read_naming_no_replaced_order_reports_a_derived_client_order_id_as_the_orders_own() {
+        for (wire, reported) in [("abc~k1", "abc"), ("elsewhere", "elsewhere")] {
+            let mut tracker = ReplaceTracker::default();
+            let now = Instant::now();
+            let ask = facts(
+                ReplaceEvent::Replaced,
+                "old",
+                "abc",
+                None,
+                Some("new"),
+                Decimal::ZERO,
+            );
+            tracker.process(ask, vec![ended("abc", "old")], now);
+            let mut read = replacement(Decimal::ZERO);
+            read.cid = ClientOrderId::new(wire);
+            read.replaces = None;
+
+            let out = tracker.process_read(read, vec![open(wire, "new", Decimal::ZERO, None)], now);
+
+            let AccountEventKind::OrderSnapshot(snapshot) = &out[0].kind else {
+                panic!("an order snapshot: {:?}", out[0]);
+            };
+            assert_eq!(
+                snapshot.0.order.key.cid,
+                ClientOrderId::new(reported),
+                "{wire}"
+            );
+        }
+    }
+
     /// A second `replaced` for an end already held asks for no second read.
     #[test]
     fn a_repeated_replaced_asks_for_one_read() {

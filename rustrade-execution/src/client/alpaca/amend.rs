@@ -2603,6 +2603,24 @@ mod tests {
         assert_eq!(finish, Some(Finish::Unchanged));
     }
 
+    /// A replace refused is remembered only of an order an amend of this client was sent for, as
+    /// a replace is: a refusal the stream shows of another session's order is not its own.
+    #[tokio::test]
+    async fn the_registry_does_not_remember_a_refused_replace_of_an_order_it_did_not_amend() {
+        let wait = Duration::from_millis(30);
+        let amends = Amends::default();
+        feed_to(&amends, facts("order_replace_rejected", "stranger", "new"));
+        feed_to(
+            &amends,
+            AmendFacts {
+                replaces: Some("other"),
+                ..facts("rejected", "replacement", "rejected")
+            },
+        );
+        assert_eq!(amends.finish_of("stranger", wait).await, None);
+        assert_eq!(amends.finish_of("other", wait).await, None);
+    }
+
     #[test]
     fn the_replace_an_order_is_part_of_is_known_by_either_order() {
         let amends = Amends::default();
@@ -2776,6 +2794,120 @@ mod tests {
         );
     }
 
+    /// The stream's `replaced` of an order of ours that names no replacement has the cancel read
+    /// the chain: a replacement found working takes the cancel again, and one found no longer
+    /// working is not cancelled, as the answer is the refusal that leaves the order working.
+    #[tokio::test]
+    async fn a_cancel_after_a_replace_naming_no_replacement_goes_to_it_only_if_it_is_live() {
+        for (replacement_status, cancels_it) in [("new", true), ("filled", false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("DELETE"))
+                .and(path("/v2/orders/old"))
+                .respond_with(pending("order pending replacement"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_read(
+                &server,
+                "old",
+                json(order_json(
+                    "replaced",
+                    serde_json::json!({"id": "old", "replaced_by": "new"}),
+                )),
+            )
+            .await;
+            mount_read(
+                &server,
+                "new",
+                json(order_json(
+                    replacement_status,
+                    serde_json::json!({"id": "new"}),
+                )),
+            )
+            .await;
+            mount_delete(&server, "new", ResponseTemplate::new(204)).await;
+            let client = client_for(&server);
+            drop(client.amends.register("old".into()).unwrap());
+            let instrument = InstrumentNameExchange::new(SYMBOL);
+            let feeder = client.clone();
+
+            let (cancelled, ()) = tokio::join!(
+                client.cancel_within(cancel_request(&instrument, "old"), Duration::from_secs(5)),
+                async {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    // The replace finished, and the event names no replacement.
+                    feed(&feeder, facts("replaced", "old", "replaced"));
+                }
+            );
+
+            let seen = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests_to(&seen, "DELETE", "/v2/orders/new"),
+                usize::from(cancels_it),
+                "{replacement_status}"
+            );
+            if cancels_it {
+                assert_eq!(
+                    cancelled_id(&cancelled),
+                    OrderId::new("new"),
+                    "{replacement_status}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &cancelled.state,
+                        Err(OrderError::Rejected(ApiError::OrderRejected(text)))
+                            if text.contains("unchanged and still working")
+                    ),
+                    "{replacement_status}: {cancelled:?}"
+                );
+            }
+            assert_eq!(
+                requests_to(&seen, "DELETE", "/v2/orders/old"),
+                1,
+                "{replacement_status}"
+            );
+        }
+    }
+
+    /// The cancel sent again once the replace has finished is answered as Alpaca answers it: a
+    /// refusal that is not about a replace pending is not turned into the refusal for one.
+    #[tokio::test]
+    async fn a_cancel_sent_again_after_the_replace_finished_keeps_an_answer_not_about_a_replace() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v2/orders/old"))
+            .respond_with(pending("order pending replacement"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // Any 422 of a cancel that names no status is an order not live.
+        mount_delete(&server, "old", pending("order is not cancelable")).await;
+        let client = client_for(&server);
+        drop(client.amends.register("old".into()).unwrap());
+        let instrument = InstrumentNameExchange::new(SYMBOL);
+        let feeder = client.clone();
+
+        let (cancelled, ()) = tokio::join!(
+            client.cancel_within(cancel_request(&instrument, "old"), Duration::from_secs(5)),
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                feed(&feeder, facts("order_replace_rejected", "old", "new"));
+            }
+        );
+
+        assert!(
+            matches!(
+                &cancelled.state,
+                Err(OrderError::Rejected(ApiError::OrderNotLive(text)))
+                    if text.contains("not cancelable")
+            ),
+            "{cancelled:?}"
+        );
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(requests_to(&seen, "DELETE", "/v2/orders/old"), 2);
+    }
+
     /// A cancel does not wait for ever: past the bound it cancels the order it was asked to.
     #[tokio::test]
     async fn a_cancel_does_not_wait_past_the_bound() {
@@ -2890,6 +3022,37 @@ mod tests {
             Err(OrderError::Rejected(ApiError::OrderNotLive(_)))
         ));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// The order standing for an order replaced is the one the chain of `replaced_by` ends at, if
+    /// it ends at an order: a chain that ends at an order replaced with no replacement, or an
+    /// order that was not replaced to begin with, leads nowhere.
+    #[tokio::test]
+    async fn the_order_standing_for_an_order_replaced_is_where_its_chain_ends() {
+        let standing = |orders: Vec<(&'static str, &'static str, Option<&'static str>)>, from| async move {
+            let server = MockServer::start().await;
+            for (id, status, replaced_by) in orders {
+                let mut order = serde_json::json!({"id": id});
+                if let Some(replaced_by) = replaced_by {
+                    order["replaced_by"] = replaced_by.into();
+                }
+                mount_read(&server, id, json(order_json(status, order))).await;
+            }
+            let client = client_for(&server);
+            client.live_replacement(from).await.unwrap().map(|o| o.id)
+        };
+
+        // Followed to the order that ends it, live or not.
+        let chain = vec![("a", "replaced", Some("b")), ("b", "new", None)];
+        assert_eq!(standing(chain, "a").await.as_deref(), Some("b"));
+        let chain = vec![("a", "replaced", Some("b")), ("b", "filled", None)];
+        assert_eq!(standing(chain, "a").await.as_deref(), Some("b"));
+        // Ending at an order replaced that names no replacement.
+        let chain = vec![("a", "replaced", Some("b")), ("b", "replaced", None)];
+        assert_eq!(standing(chain, "a").await, None);
+        // An order not replaced is not a replacement of anything.
+        let chain = vec![("a", "new", None)];
+        assert_eq!(standing(chain, "a").await, None);
     }
 
     // --- a lookup of an order amended ---
