@@ -1145,9 +1145,8 @@ pub struct AmendConfig {
     /// with the new terms, so that an amend it refuses for the new order ends the order, as
     /// Hyperliquid's does.
     ///
-    /// The new order is the part left to fill, so the instrument's
-    /// [`OrderRules`](crate::rules::OrderRules) are checked against that rather than the total.
-    /// The refusals that end the order are those of the new order's own terms, which such a venue
+    /// The new order is the part left to fill, so the instrument's [`OrderRules`] are checked
+    /// against that rather than the total. The refusals that end the order are those of the new order's own terms, which such a venue
     /// checks only after the cancel, as measured on Hyperliquid:
     /// - a post-only order's price the market crosses
     ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity));
