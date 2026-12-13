@@ -936,6 +936,21 @@ where
                 );
                 return;
             }
+            // The refusal ended the order, whatever state it was tracked in: a cancel sent behind
+            // the amend now has nothing to cancel. Its fills arrive as trades, routed to the
+            // order's position after it retires.
+            Err(error @ OrderError::AmendEndedOrder(_)) => {
+                debug!(
+                    exchange = ?response.key.exchange,
+                    instrument = ?response.key.instrument,
+                    strategy = %response.key.strategy,
+                    cid = %response.key.cid,
+                    ?error,
+                    "OrderManager received an amend whose refusal ended the order - removing"
+                );
+                self.1.insert(entry.remove().order.key.cid);
+                return;
+            }
             Err(error) => {
                 if let ActiveOrderState::AmendInFlight(amend) = &entry.get().order.state {
                     debug!(
@@ -4189,6 +4204,33 @@ mod tests {
                 assert_eq!(
                     order.state,
                     ActiveOrderState::Open(open_assigned("1", t(0)))
+                );
+            }
+        }
+
+        /// An amend whose refusal ended the order retires it, whether the amend was still in
+        /// flight or a cancel had been sent behind it, so a late snapshot of the order as it
+        /// rested does not revive it.
+        #[test]
+        fn an_amend_whose_refusal_ended_the_order_retires_it() {
+            for cancel_behind in [false, true] {
+                let mut orders = in_flight();
+                if cancel_behind {
+                    orders.record_in_flight_cancel(&request_cancel(cid()), t(3));
+                }
+                orders.update_from_amend_response(&answer(Err(OrderError::AmendEndedOrder(
+                    AmendRefusal::WouldTakeLiquidity,
+                ))));
+                assert!(orders.0.is_empty(), "cancel behind: {cancel_behind}");
+                assert!(orders.1.contains(&cid()), "cancel behind: {cancel_behind}");
+
+                orders.update_from_state_only_snapshot(Snapshot(&order(
+                    cid(),
+                    OrderState::<u64, u64>::active(open_assigned("1", t(4))),
+                )));
+                assert!(
+                    orders.0.is_empty(),
+                    "revived, cancel behind: {cancel_behind}"
                 );
             }
         }

@@ -361,7 +361,8 @@ pub struct MockExecutionConfig {
     /// one outside its range. It never rounds. Each order is checked by [`OrderRules::check`] when
     /// it arrives, and a market order also by [`OrderRules::check_market_notional`], at the price
     /// the venue's fill model gives it before slippage, times the quantity asked for. An amend is
-    /// checked in the same way, on the whole order as amended, and against the instrument's
+    /// checked in the same way, on the whole order as amended (on the part left to fill under
+    /// [`AmendConfig::cancels_first`]), and against the instrument's
     /// [`OrderRules::amend`] rule: an amend on an instrument that takes none is refused with
     /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue), unsent, as a live client
     /// refuses it, and one past a limit on amends per order with [`OrderError::Rejected`], as the
@@ -1059,12 +1060,15 @@ impl TimeInForceRules {
 /// The simulated venue amends a resting limit order's price and total quantity. It has no
 /// conditional orders, so it never amends a trigger price.
 ///
-/// - **Priority.** An order keeps its place in the queue only when its quantity is lowered and
-///   its price is left alone. Any other amend sends it to the back of the queue at its price, as
-///   if it had arrived when the amend did.
+/// - **Priority**, as [`priority`](AmendConfig::priority) says: by default an order keeps its
+///   place in the queue only when its quantity is lowered and its price is left alone. Any other
+///   amend sends it to the back of the queue at its price, as if it had arrived when the amend
+///   did.
 /// - **Crossing the market.** An amend whose new price crosses the market trades as a taker, as an
 ///   arriving limit order does, and what is left rests at the new price. A post-only order's
-///   amend that would cross is refused instead.
+///   amend that would cross is refused instead, and under
+///   [`cancels_first`](AmendConfig::cancels_first) the order ends with it, as it does on a
+///   refusal for the new order's bounds or the balance it needs.
 /// - **Reported.** The account stream reports the amended order's snapshot, stating every term,
 ///   with its [`Open::time_exchange`](crate::order::state::Open::time_exchange) stamped at the
 ///   amend whichever way it ranks.
@@ -1129,6 +1133,49 @@ pub struct AmendConfig {
     /// Does nothing without [`reassign_id`](Self::reassign_id), or for an amend that fills the
     /// order outright.
     pub filled_restarts: bool,
+    /// What an amend does to the order's place in the queue, and what the client declares
+    /// ([`AmendSupport::priority`]):
+    /// - [`AmendPriority::KeptOnQuantityDecrease`], the default: the order keeps its place only
+    ///   when its quantity is lowered and its price is left alone;
+    /// - [`AmendPriority::Lost`]: every amend sends it to the back of the queue at its price, as
+    ///   on a venue that amends by replacing the order, such as Hyperliquid;
+    /// - [`AmendPriority::Unknown`] is simulated as `KeptOnQuantityDecrease`, and declared
+    ///   `Unknown`.
+    pub priority: AmendPriority,
+    /// Whether the venue carries out an amend by cancelling the order and then placing it again
+    /// with the new terms, so that an amend it refuses for the new order ends the order, as
+    /// Hyperliquid's does.
+    ///
+    /// The new order is the part left to fill, so the instrument's [`OrderRules`] are checked
+    /// against that rather than the total. The refusals that end the order are those of the new
+    /// order's own terms, which such a venue checks only after the cancel, as measured on
+    /// Hyperliquid:
+    /// - a post-only order's price the market crosses
+    ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity));
+    /// - a value outside the rules' bounds ([`OrderError::OutOfBounds`]: a price, trigger price,
+    ///   trailing offset, quantity or notional), such as below a minimum order value;
+    /// - a want of balance or margin, a borrow it would need refused, or a short the venue cannot
+    ///   lend.
+    ///
+    /// The amend is answered [`OrderError::AmendEndedOrder`], the venue's reason in
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue) for all but the first, and the
+    /// account stream reports what the order held released, then the order cancelled with
+    /// [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused). Every other
+    /// refusal leaves the order as it was: of the amend itself, a price outside the venue's band
+    /// (which Hyperliquid checks before it cancels), the market or session, and a value off the
+    /// instrument's precision (which a live client checks before it sends). A change through
+    /// [`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)
+    /// is refused without ending the order.
+    ///
+    /// Where this cannot match Hyperliquid:
+    /// - The rules have no exemption for a reduce-only order, which Hyperliquid takes below its
+    ///   minimum order value: with a minimum notional set, such an amend ends the order here.
+    /// - The live Hyperliquid client refuses unsent, the order unchanged, an amend whose new order
+    ///   is below the minimum order value. No client check stands in front of this venue, so here
+    ///   the amend ends the order.
+    /// - The rules are checked before the price band, which Hyperliquid checks first: an amend
+    ///   outside both ends the order here and leaves it unchanged there.
+    pub cancels_first: bool,
 }
 
 impl Default for AmendConfig {
@@ -1147,6 +1194,8 @@ impl AmendConfig {
         multi_field: true,
         reassign_id: false,
         filled_restarts: false,
+        priority: AmendPriority::KeptOnQuantityDecrease,
+        cancels_first: false,
     };
 
     /// Nothing can be amended: every amend is refused, as a venue without amends refuses it.
@@ -1156,6 +1205,8 @@ impl AmendConfig {
         multi_field: false,
         reassign_id: false,
         filled_restarts: false,
+        priority: AmendPriority::KeptOnQuantityDecrease,
+        cancels_first: false,
     };
 
     /// With [`price`](Self::price): whether the limit price may be amended.
@@ -1199,15 +1250,31 @@ impl AmendConfig {
         }
     }
 
+    /// With [`priority`](Self::priority): what an amend does to the order's place in the queue.
+    #[must_use]
+    pub fn with_priority(self, priority: AmendPriority) -> Self {
+        Self { priority, ..self }
+    }
+
+    /// With [`cancels_first`](Self::cancels_first): whether an amend whose new order the venue
+    /// refuses ends the order.
+    #[must_use]
+    pub fn with_cancels_first(self, cancels_first: bool) -> Self {
+        Self {
+            cancels_first,
+            ..self
+        }
+    }
+
     /// What a client of a venue configured this way declares: no trigger price, since the venue
-    /// has no conditional orders, and priority kept only on a quantity decrease.
+    /// has no conditional orders, and [`priority`](Self::priority).
     pub fn support(&self) -> AmendSupport {
         AmendSupport::NONE
             .with_price(self.price)
             .with_quantity(self.quantity)
             .with_multi_field(self.multi_field)
             .with_keeps_id(!self.reassign_id)
-            .with_priority(AmendPriority::KeptOnQuantityDecrease)
+            .with_priority(self.priority)
     }
 }
 

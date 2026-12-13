@@ -815,6 +815,7 @@ impl AccountEventIndexer {
                 reason,
             },
             UnindexedOrderError::AmendRefused(refusal) => OrderError::AmendRefused(refusal),
+            UnindexedOrderError::AmendEndedOrder(refusal) => OrderError::AmendEndedOrder(refusal),
             UnindexedOrderError::CancelRefused(refusal) => OrderError::CancelRefused(refusal),
         }
     }

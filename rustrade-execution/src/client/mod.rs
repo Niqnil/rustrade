@@ -857,6 +857,11 @@ where
     ///   ([`OrderError::Rejected`]), says the order is as it was. Refuse with
     ///   [`AmendRefusal::Venue`] what the venue cannot amend but `amend_support` cannot declare,
     ///   such as an instrument or an order kind, without sending it.
+    /// - **Unless the refusal ended the order.** Where the venue's refusal of an amend also ended
+    ///   the order, as on a venue that cancels the order before placing it again with the new
+    ///   terms, answer [`OrderError::AmendEndedOrder`]: the manager then takes the order as ended.
+    ///   Answer it only when the venue's answer says the order ended; when it may have, answer
+    ///   as unknown.
     /// - **Unknown stays unknown.** When the venue's answer is lost, answer
     ///   [`OrderError::Connectivity`]. The manager then looks the order up and adopts what the
     ///   venue reports.
@@ -871,6 +876,7 @@ where
     /// [`AmendRefusal::Unsupported`]: crate::error::AmendRefusal::Unsupported
     /// [`AmendRefusal::Venue`]: crate::error::AmendRefusal::Venue
     /// [`OrderError::AmendRefused`]: crate::error::OrderError::AmendRefused
+    /// [`OrderError::AmendEndedOrder`]: crate::error::OrderError::AmendEndedOrder
     /// [`OrderError::Rejected`]: crate::error::OrderError::Rejected
     /// [`OrderError::Connectivity`]: crate::error::OrderError::Connectivity
     fn amend_order(

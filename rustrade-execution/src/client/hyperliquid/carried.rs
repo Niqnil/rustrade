@@ -84,17 +84,41 @@ impl CarriedFills {
             .unwrap_or_default()
     }
 
+    /// Record that `filled` filled before the modify that gave the order its `oid`, unless
+    /// something is already recorded under it: the account stream, which may have seen a fill
+    /// that raced the modify, knows better. Checked and recorded under one lock, so a record the
+    /// stream makes meanwhile is not overwritten.
+    pub(super) fn carry_if_absent(&self, oid: u64, filled: Decimal) {
+        let forgotten = {
+            let mut carried = self.0.lock();
+            let capacity = carried.capacity;
+            let cache = carried.cache.get_or_insert_with(|| LruCache::new(capacity));
+            if cache.contains(&oid) {
+                return;
+            }
+            cache.push(oid, filled)
+        };
+        if let Some((forgotten, forgotten_filled)) = forgotten {
+            warn_forgotten(forgotten, forgotten_filled);
+        }
+    }
+
     /// Record that `filled` filled before the modify that gave the order its `oid`.
     pub(super) fn carry(&self, oid: u64, filled: Decimal) {
         if let Some((forgotten, forgotten_filled)) = self.put(oid, filled) {
-            warn!(
-                oid = forgotten,
-                filled = %forgotten_filled,
-                "Hyperliquid order a modify replaced is forgotten: its reports now leave out what \
-                 filled before the modify"
-            );
+            warn_forgotten(forgotten, forgotten_filled);
         }
     }
+}
+
+/// Warn that the order under `oid`, with `filled` carried, was forgotten to make room.
+fn warn_forgotten(oid: u64, filled: Decimal) {
+    warn!(
+        oid,
+        filled = %filled,
+        "Hyperliquid order a modify replaced is forgotten: its reports now leave out what filled \
+         before the modify"
+    );
 }
 
 /// Add `carried`, filled before a modify, to `report`'s quantity and fill.
@@ -263,6 +287,30 @@ mod tests {
         carried.carry(1, dec!(0.5));
         assert_eq!(carried.get(1), dec!(0.5));
         assert_eq!(carried.get(3), dec!(0.4));
+    }
+
+    /// Forgetting an order's carried fill loses it from that order's reports, so it is logged
+    /// whichever way the room was made.
+    #[test]
+    fn forgetting_a_carried_fill_is_logged() {
+        let (log, _guard) = crate::test_log::capture_warnings();
+        let carried = CarriedFills::with_capacity(NonZeroUsize::new(1).unwrap());
+        carried.carry(1, dec!(0.1));
+        assert_eq!(log.text(), "", "nothing is forgotten below the bound");
+
+        carried.carry_if_absent(2, dec!(0.2));
+        let text = log.text();
+        assert!(
+            text.contains("oid=1") && text.contains("filled=0.1") && text.contains("forgotten"),
+            "{text}"
+        );
+
+        carried.carry(3, dec!(0.3));
+        let text = log.text();
+        assert!(
+            text.contains("oid=2") && text.contains("filled=0.2"),
+            "{text}"
+        );
     }
 
     #[test]

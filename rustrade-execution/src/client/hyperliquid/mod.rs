@@ -165,7 +165,16 @@
 //! message, with the same cloid and status time and no field linking them. The client pairs
 //! them on those, reports the new order with `OrderReport::replaces`, and leaves out the old
 //! `canceled`. Records that arrive in separate messages are not paired, and a `canceled` read
-//! alone ends the order.
+//! alone ends the order. A modify whose new order Hyperliquid refused sends a `*Rejected` record
+//! on the new `oid` in place of the `open`: Hyperliquid cancelled the order before refusing its
+//! replacement, so the client reports the old `canceled` with
+//! [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused) and leaves the
+//! refused one out.
+//!
+//! Both clients amend an order through `modify`
+//! ([`ExecutionClient::amend_order`]): a post-only
+//! limit order, or a trigger order that has not triggered. See [`HyperliquidClient`]'s
+//! `amend_order` for what it sends and how it reads the answer.
 //!
 //! Every later record of the new `oid`, on the stream or from `orderStatus` and the open-order
 //! listing, counts only what filled since the modify. The client remembers what filled before,
@@ -245,6 +254,7 @@
 //!   since that would place an order other than the one requested. Read the rules with
 //!   [`HyperliquidClient::order_precision`] and round first. See [`precision`].
 
+mod amend;
 mod carried;
 pub mod common;
 pub mod config;
@@ -272,14 +282,19 @@ use crate::{
         UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
+        amend::AmendSupport,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-        request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
+        request::{
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseAmend,
+            UnindexedOrderResponseCancel,
+        },
         state::{Open, OrderState, UnindexedOrderState},
     },
     position::{Position, PositionReport},
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
+use amend::{HYPERLIQUID_AMEND, plan_modify, read_modify_answer, record_amend};
 use carried::{CarriedFills, carry_into_open};
 use common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter,
@@ -963,6 +978,90 @@ impl ExecutionClient for HyperliquidClient {
         let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx);
         let guarded_stream = CancelOnDropStream::new(stream, cancel_token);
         Ok(guarded_stream.boxed())
+    }
+
+    /// [`HyperliquidClient::amend_order`]'s: price, total quantity and trigger price, any of them
+    /// and together; the order gets a new venue order id and loses its place in the queue.
+    fn amend_support(&self) -> AmendSupport {
+        HYPERLIQUID_AMEND
+    }
+
+    /// Amends a working order through Hyperliquid's `modify`, which replaces it: Hyperliquid
+    /// cancels the order and places a new one under a new `oid` with the same cloid, at the back
+    /// of the queue at its price. The answer names the new `oid`, with the old one in
+    /// [`Amended::previous_id`](crate::order::amend::Amended::previous_id).
+    ///
+    /// The whole order is sent again, so its reduce-only flag must be known, and a limit order's
+    /// time in force. Hyperliquid makes the new order of a limit modify post-only (the client
+    /// sends no `always_place` flag, as its SDK cannot), so only a post-only limit order is
+    /// amended; one of another time in force is refused unsent with
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue). A stop or take-profit order
+    /// that has not triggered is amended in its trigger price and, for a limit one, its price. The
+    /// client cannot tell whether one has triggered: once it has, it rests as a limit order, and
+    /// Hyperliquid refuses the modify, sent as a trigger order, with the order unchanged
+    /// (measured on testnet). Its new order's size is the new total less what had filled when the
+    /// amend was sent: a fill racing the modify is not taken off. A new order worth less than
+    /// Hyperliquid's minimum of $10 (that size times its price) is refused unsent with
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue) unless the order is reduce-only,
+    /// which Hyperliquid exempts: Hyperliquid would cancel the order and then refuse the new
+    /// one.
+    ///
+    /// # Answers
+    /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
+    ///   waiting.
+    /// - **[`OrderError::AmendEndedOrder`]**: Hyperliquid cancelled the order and refused its new
+    ///   one, as it does for a post-only price the market crosses
+    ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity)) and
+    ///   for any other refusal of the new order, such as a want of margin (both measured on
+    ///   testnet). The account stream reports the order cancelled, with
+    ///   [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused).
+    /// - **[`ApiError::OrderNotLive`](crate::error::ApiError::OrderNotLive)**: the order had
+    ///   already ended, cancelled or filled.
+    /// - **Any other refusal**: the order unchanged, as for a price too far from the reference
+    ///   price, which Hyperliquid checks before it cancels.
+    /// - **[`OrderError::Connectivity`]**: the answer was lost or did not say, so the outcome is
+    ///   unknown.
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let (coin, sz_decimals) = match self.dexes.listed(request.key.instrument) {
+            Ok((coin, sz_decimals)) => (coin.to_owned(), sz_decimals),
+            Err(reason) => {
+                let error = OrderError::Rejected(crate::error::ApiError::InstrumentInvalid(
+                    key.instrument.clone(),
+                    reason,
+                ));
+                return OrderEvent {
+                    key,
+                    state: Err(error),
+                };
+            }
+        };
+        let (plan, modify) = match plan_modify(
+            &request.state,
+            &key.cid,
+            coin,
+            &OrderPrecision::perp(sz_decimals),
+        ) {
+            Ok(planned) => planned,
+            Err(error) => {
+                return OrderEvent {
+                    key,
+                    state: Err(error),
+                };
+            }
+        };
+        let state = match self.exchange_client.modify(modify, None).await {
+            Ok(response) => read_modify_answer(response, &plan, &request.state.id),
+            Err(error) => {
+                warn!(%error, cid = %key.cid, "Modify order failed");
+                Err(map_order_error(error, request.key.instrument))
+            }
+        };
+        record_amend(&self.known_live, &self.carried, &key, &plan, &state);
+        OrderEvent { key, state }
     }
 
     async fn cancel_order(
@@ -1896,6 +1995,15 @@ mod tests {
         }
     }
 
+    /// The perp client declares Hyperliquid's amend support, which the engine reads to decide
+    /// whether an amend is sent at all.
+    #[tokio::test]
+    async fn the_perp_client_declares_hyperliquid_amend_support() {
+        let server = wiremock::MockServer::start().await;
+        let client = client_against(&server, HashMap::new()).await;
+        assert_eq!(client.amend_support(), HYPERLIQUID_AMEND);
+    }
+
     /// An account snapshot's balances are stamped no later than the first request that read
     /// them was sent, never when the answers arrive, in either account mode.
     #[tokio::test]
@@ -2511,6 +2619,95 @@ mod tests {
             };
             assert!(reason.contains("reconnect"), "{reason}");
             assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
+        /// An amend goes out as a modify of the order's oid, and the answer moves the order the
+        /// client tracks to its new oid; a refused new order ends it; an unlisted instrument is
+        /// refused unsent.
+        #[tokio::test]
+        async fn an_amend_is_sent_as_a_modify_and_its_answer_recorded() {
+            let btc = InstrumentNameExchange::from("BTC-USDC-PERP");
+            let modify_answer = |status: serde_json::Value| {
+                serde_json::json!({
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [status]}},
+                })
+            };
+
+            let server =
+                server_responding(modify_answer(serde_json::json!({"resting": {"oid": 8002}})))
+                    .await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let answer = client.amend_order(amend_of(&btc)).await;
+            let amended = answer.state.unwrap();
+            assert_eq!(
+                amended.open.id,
+                VenueOrderId::Assigned(OrderId::new("8002"))
+            );
+            assert_eq!(
+                amended.previous_id,
+                Some(VenueOrderId::Assigned(OrderId::new("8001")))
+            );
+            assert_eq!(
+                client.known_live.lock().order_id_of(&answer.key.cid),
+                Some(OrderId::new("8002"))
+            );
+            let [sent] = sent_bodies(&server).await.try_into().unwrap();
+            assert_eq!(sent["action"]["modifies"][0]["oid"], 8001, "{sent}");
+
+            let server = server_responding(modify_answer(serde_json::json!({
+                "error": "Error placing new order during modify: Order must have minimum value of $10."
+            })))
+            .await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let answer = client.amend_order(amend_of(&btc)).await;
+            assert_eq!(
+                answer.state,
+                Err(OrderError::AmendEndedOrder(
+                    crate::error::AmendRefusal::Venue(
+                        "Order must have minimum value of $10.".to_owned()
+                    )
+                ))
+            );
+            assert!(!client.known_live.lock().contains(&answer.key.cid));
+
+            let server = server_responding(serde_json::json!({})).await;
+            let client = client_against(&server, HashMap::new()).await;
+            let unlisted = InstrumentNameExchange::from("NOPE-USDC-PERP");
+            let answer = client.amend_order(amend_of(&unlisted)).await;
+            assert!(
+                matches!(
+                    answer.state,
+                    Err(OrderError::Rejected(ApiError::InstrumentInvalid(..)))
+                ),
+                "{:?}",
+                answer.state
+            );
+            assert!(sent_bodies(&server).await.is_empty());
+        }
+
+        /// A price amend of a post-only buy of 0.001 at 50000 resting under oid 8001.
+        fn amend_of(
+            instrument: &InstrumentNameExchange,
+        ) -> crate::order::request::OrderRequestAmend<ExchangeId, &InstrumentNameExchange> {
+            super::super::amend::tests::amend_request(
+                ExchangeId::HyperliquidPerp,
+                instrument,
+                dec!(50000),
+                dec!(0.001),
+            )
+        }
+
+        /// The bodies the server's exchange endpoint was sent.
+        async fn sent_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|request| request.url.path() == "/exchange")
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect()
         }
     }
 

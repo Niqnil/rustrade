@@ -38,7 +38,9 @@ use crate::{
     order::{
         Order, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrder, UnindexedOrderKey,
         UnindexedOrderSnapshot,
-        amend::{AmendPatch, AmendSupport, AmendTarget, Amended, RequestAmend, VenueAmend},
+        amend::{
+            AmendPatch, AmendPriority, AmendSupport, AmendTarget, Amended, RequestAmend, VenueAmend,
+        },
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::{
@@ -6150,6 +6152,13 @@ impl SimulatedVenue {
     ///   retired when the clock reached it, so its amend is answered
     ///   [`ApiError::OrderAlreadyExpired`].
     ///
+    /// # Refused, ending the order
+    /// Under [`AmendConfig::cancels_first`], the refusals of the new order's own terms end the
+    /// order instead, answered [`OrderError::AmendEndedOrder`]: the post-only one, the order
+    /// rules' bounds ([`OrderError::OutOfBounds`], checked on the part left to fill), the
+    /// shortability check, and what the account cannot afford or borrow. The order's hold is
+    /// released and it is reported cancelled with [`EndReason::AmendRefused`].
+    ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after
     /// the instant it was asked from, when the venue next looks for one after a loan changes.
@@ -6215,7 +6224,9 @@ impl SimulatedVenue {
     ///   reported ended under `cid`. A new client order id equal to `cid` keeps it.
     ///
     /// # Errors
-    /// [`AmendPatch::apply`]'s refusal, other than the quantity rule above; the venue's refusal;
+    /// [`AmendPatch::apply`]'s refusal, other than the quantity rule above; the venue's refusal,
+    /// which never ends the order, though under [`AmendConfig::cancels_first`] the order rules are
+    /// checked on the part left to fill as for a client's amend;
     /// [`AmendRefusal::Venue`] for a new client order id that already names an order this venue
     /// holds, queued or held for a later bar or a fresh market; or for an order the venue no
     /// longer holds the reason a cancel would give. Each changes nothing and reports nothing.
@@ -6389,7 +6400,24 @@ impl SimulatedVenue {
             ))));
         }
 
-        let answer = self.amend_on_book(order, reservation, amended, Some(amends), None, events)?;
+        let answer = self.amend_on_book(order, reservation, amended, Some(amends), None, events);
+        // A venue that cancels the order before placing it again with the new terms: when it
+        // refuses the new order, the cancel stands. The book refused before moving anything, so
+        // the order rests as it was until it is cancelled here.
+        if self.amend.cancels_first
+            && let Err(error) = &answer
+            && let Some(refusal) = new_order_refusal(error)
+        {
+            let Some((ended, cancelled)) = self.cancel_resting(cid, EndReason::AmendRefused) else {
+                unreachable!("SimulatedVenue refused an amend of {cid}, which it holds");
+            };
+            events.extend(ended);
+            events.push(self.build_account_event(Snapshot(booked_report(
+                cancelled.map_state(OrderState::inactive),
+            ))));
+            return Err(OrderError::AmendEndedOrder(refusal));
+        }
+        let answer = answer?;
         // Counted only now the amend is made: a refused one takes none of the limit. An order the
         // amend filled outright has left the book, and is not counted.
         self.account.count_amend(cid);
@@ -6452,9 +6480,15 @@ impl SimulatedVenue {
         let refuse = |reason: String| OrderError::AmendRefused(AmendRefusal::Venue(reason));
 
         self.check_amendable_on_book(cid, instrument)?;
-        // The whole order as amended, as a new order arriving with its terms is checked.
+        // The whole order as amended, as a new order arriving with its terms is checked. A venue
+        // that cancels first places the part left to fill as a new order, so that is checked.
         if let Some(rules) = self.order_rules.get(instrument) {
-            rules.check(amended.side, amended.kind, amended.price, amended.quantity)?;
+            let quantity = if self.amend.cancels_first {
+                amended.quantity - order.state.filled_quantity
+            } else {
+                amended.quantity
+            };
+            rules.check(amended.side, amended.kind, amended.price, quantity)?;
             if let (Some(made), AmendRule::AtMost(max)) = (amends, rules.amend)
                 && made >= max.get()
             {
@@ -6647,10 +6681,10 @@ impl SimulatedVenue {
 
         // Priority is the book's to keep (see `Rank`), so the order's own stamp says when the venue
         // last changed it, as a venue's report of an amended order does, whichever way it ranks.
-        let rank = if !repriced && amended.quantity < order.quantity {
-            Rank::Kept
-        } else {
-            Rank::Lost
+        let rank = match self.amend.priority {
+            AmendPriority::Lost => Rank::Lost,
+            _ if !repriced && amended.quantity < order.quantity => Rank::Kept,
+            _ => Rank::Lost,
         };
         // What a rename links the order to when it keeps its venue order id.
         let held_id = order.state.id.or_client_id(cid);
@@ -6778,11 +6812,7 @@ impl SimulatedVenue {
         &mut self,
         request: OrderRequestCancel<ExchangeId, InstrumentNameExchange>,
     ) -> CancelOutcome {
-        let time_exchange = self.time_exchange();
-
-        let Some(RestingOrder {
-            order, reservation, ..
-        }) = self.account.remove_order(&request.key.cid)
+        let Some((events, cancelled)) = self.cancel_resting(&request.key.cid, EndReason::Requested)
         else {
             return VenueOutcome {
                 events: Vec::new(),
@@ -6792,6 +6822,31 @@ impl SimulatedVenue {
                 },
             };
         };
+
+        VenueOutcome {
+            events,
+            response: UnindexedOrderResponseCancel {
+                key: request.key,
+                state: Ok(cancelled.state),
+            },
+        }
+    }
+
+    /// Takes the order resting under `cid` off the book as cancelled for `reason`, releasing what
+    /// is held against it: the balance restatement and interest that reports, and the order as
+    /// cancelled. `None` if no order rests under `cid`. See [`cancel_order`](Self::cancel_order).
+    fn cancel_resting(
+        &mut self,
+        cid: &ClientOrderId,
+        reason: EndReason,
+    ) -> Option<(
+        Vec<UnindexedAccountEvent>,
+        Order<ExchangeId, InstrumentNameExchange, Cancelled>,
+    )> {
+        let time_exchange = self.time_exchange();
+        let RestingOrder {
+            order, reservation, ..
+        } = self.account.remove_order(cid)?;
 
         // Released before the response is built, so a request arriving after this one sees the
         // freed balance regardless of when a driver delivers the restatement.
@@ -6810,30 +6865,22 @@ impl SimulatedVenue {
         self.refresh_next_interest_if_loans_changed();
         self.report_debt_changes(&mut events);
 
-        let cancelled = Cancelled {
-            id: order.state.id.or_client_id(&order.key.cid),
-            time_exchange,
-            filled_quantity: Some(order.state.filled_quantity),
-            reason: Some(EndReason::Requested),
-        };
-
-        self.account.ack_cancelled(Order {
+        let cancelled = Order {
+            state: Cancelled {
+                id: order.state.id.or_client_id(&order.key.cid),
+                time_exchange,
+                filled_quantity: Some(order.state.filled_quantity),
+                reason: Some(reason),
+            },
             key: order.key,
             side: order.side,
             price: order.price,
             quantity: order.quantity,
             kind: order.kind,
             time_in_force: order.time_in_force,
-            state: cancelled.clone(),
-        });
-
-        VenueOutcome {
-            events,
-            response: UnindexedOrderResponseCancel {
-                key: request.key,
-                state: Ok(cancelled),
-            },
-        }
+        };
+        self.account.ack_cancelled(cancelled.clone());
+        Some((events, cancelled))
     }
 
     /// Follows each balance restatement in `events` whose debt differs from the debt last reported
@@ -11219,6 +11266,31 @@ fn first_unseeded_order_id(account: &AccountState) -> u128 {
         .filter_map(|id| id.0.parse::<u64>().ok())
         .max()
         .map_or(0, |highest| u128::from(highest) + 1)
+}
+
+/// What a venue that cancels an order before placing it again with an amend's terms
+/// ([`AmendConfig::cancels_first`](crate::client::mock::AmendConfig::cancels_first)) answers when
+/// it refuses the new order, `error` being the amend's refusal: the order has then ended. Only a
+/// refusal of the new order's own terms, which such a venue checks after the cancel:
+/// - a post-only price the market crosses;
+/// - a value outside the instrument's bounds ([`OrderError::OutOfBounds`]), such as below a
+///   minimum order value;
+/// - a want of balance or margin, a borrow it would need refused, or a short it cannot lend.
+///
+/// `None` for a refusal such a venue makes before it cancels, the order unchanged: of the amend
+/// itself, of a price outside the venue's band, of the market or session, or of a value off the
+/// instrument's precision, which a client checks before it sends.
+fn new_order_refusal(error: &UnindexedOrderError) -> Option<AmendRefusal> {
+    match error {
+        OrderError::AmendRefused(AmendRefusal::WouldTakeLiquidity) => {
+            Some(AmendRefusal::WouldTakeLiquidity)
+        }
+        OrderError::OutOfBounds(_)
+        | OrderError::Rejected(ApiError::BalanceInsufficient(..) | ApiError::BorrowRejected(_)) => {
+            Some(AmendRefusal::Venue(error.to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// A report of `order` from the venue's own book, which is where its terms live, so it states every
