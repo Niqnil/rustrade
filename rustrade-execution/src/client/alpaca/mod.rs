@@ -6,7 +6,8 @@
 //
 // Architecture:
 // - REST (reqwest): account_snapshot, fetch_balances, fetch_open_orders,
-//   fetch_trades, open_order, cancel_order, fetch_shortability (GET /v2/assets/{symbol}),
+//   fetch_trades, open_order, cancel_order, amend_order (PATCH /v2/orders/{id}, in amend.rs),
+//   fetch_shortability (GET /v2/assets/{symbol}),
 //   fetch_options_late_close_underlyings (GET /v2/assets?attributes=options_late_close),
 //   instruct_exercise (POST /v2/positions/{symbol}/do-not-exercise, in exercise.rs);
 //   the filtered reads first check each requested name is listed (GET /v2/assets/{symbol} or
@@ -72,15 +73,19 @@ use crate::{
         StreamTerminationReason, UnindexedApiError, UnindexedClientError, UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind, TrailingOffsetType,
+        Order, OrderEvent, OrderKey, OrderKind, TimeInForce, TimeInForceKind, TrailingOffsetType,
         UnindexedInactiveOrder, UnindexedOrderKey,
+        amend::{AmendAllowed, AmendPriority, AmendSupport},
         bracket::{
             BracketOrderRequest as UnifiedBracketOrderRequest,
             BracketOrderResult as UnifiedBracketOrderResult,
         },
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
-        request::{OrderRequestCancel, OrderRequestOpen, ReduceOnly, UnindexedOrderResponseCancel},
+        request::{
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, ReduceOnly,
+            UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
+        },
         state::{
             ActiveOrderState, Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open,
             OrderState, UnindexedOrderState,
@@ -121,11 +126,13 @@ use std::{borrow::Cow, num::NonZeroUsize, pin::Pin, str::FromStr, sync::Arc, tim
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
+mod amend;
 mod cancel;
 mod exercise;
 mod origin;
 mod replace;
 
+use amend::{AMEND_PROOF_WAIT, AmendFacts, Amends};
 use cancel::CancelsRequested;
 use origin::{OriginTracker, PlacedOrders, Route, Update};
 use replace::{ReplaceEvent, ReplaceFacts, ReplaceTracker};
@@ -1297,6 +1304,9 @@ pub struct AlpacaClient {
     /// the lookups of an ended order report as [`EndReason::Requested`]. Shared by every clone and
     /// every account stream.
     cancels: CancelsRequested,
+    /// The amends this client has sent, and what the account stream has shown of them. Shared by
+    /// every clone and every account stream.
+    amends: Amends,
     /// The symbols a lookup found Alpaca lists, upper-cased, so a filtered read asks about each
     /// name once per client. Shared by every clone. Only listings are kept: a name Alpaca did not
     /// list is asked about again, in case it has been listed since.
@@ -1866,6 +1876,18 @@ async fn rest_delete_with_retry(
 // ExecutionClient implementation
 // ---------------------------------------------------------------------------
 
+/// What [`AlpacaClient`] amends: price, total quantity and trigger price, any of them and
+/// together, by a replace that gives the order a new venue order id and sends it to the back of
+/// the queue at its price.
+const ALPACA_AMEND: AmendSupport = AmendSupport {
+    price: AmendAllowed::Any,
+    quantity: AmendAllowed::Any,
+    trigger_price: AmendAllowed::Any,
+    multi_field: true,
+    keeps_id: false,
+    priority: AmendPriority::Lost,
+};
+
 impl ExecutionClient for AlpacaClient {
     const EXCHANGE: ExchangeId = ExchangeId::AlpacaBroker;
 
@@ -1897,6 +1919,7 @@ impl ExecutionClient for AlpacaClient {
             known_live: KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
             placed: PlacedOrders::default(),
             cancels: CancelsRequested::default(),
+            amends: Amends::default(),
             listed: Arc::default(),
         }
     }
@@ -2207,6 +2230,13 @@ impl ExecutionClient for AlpacaClient {
     ///   whatever Alpaca's reason. A rejection that left the order replaced working was not
     ///   observed; one would be reported as the order ending while it still rests.
     ///
+    /// **A replace this client's own amend made** ([`amend_order`](ExecutionClient::amend_order))
+    /// is reported differently, as the order goes on under its own client order id: the replacement
+    /// is reported under the order's client order id, linked to the order replaced by its order
+    /// id alone, and **the end of the order replaced is not reported**, as it would end the
+    /// order. A replacement of the amend that Alpaca rejects is reported to no one. Each report of
+    /// the replacement, a fill's trade included, names the order by its own client order id.
+    ///
     /// A replacement replaced again before its read returns, which takes two replaces within one
     /// REST round trip, may not be reported: a read that finds it ended reports nothing, and its
     /// successor is then linked to an order the stream never reported.
@@ -2319,6 +2349,7 @@ impl ExecutionClient for AlpacaClient {
         let known = self.known_live.clone();
         let placed = self.placed.clone();
         let cancels = self.cancels.clone();
+        let amends = self.amends.clone();
         let instruments = instruments.to_vec();
 
         let cm_handle = tokio::spawn(connection_manager(
@@ -2330,6 +2361,7 @@ impl ExecutionClient for AlpacaClient {
             known,
             placed,
             cancels,
+            amends,
             instruments,
             Some(initial_ws),
         ));
@@ -2357,6 +2389,30 @@ impl ExecutionClient for AlpacaClient {
     ///
     /// Needs the venue order id. A request without one is refused, since Alpaca cancels by that
     /// id only; resolve it through [`ExecutionClient::fetch_open_orders`].
+    ///
+    /// # An amend in flight, and an order replaced
+    ///
+    /// A cancel of an order whose [amend](ExecutionClient::amend_order) is in flight waits for the
+    /// amend to settle, as long as the amend's request, its wait for proof and its reads can take,
+    /// then cancels whichever order is live: the replacement, if the replace happened. A cancel
+    /// answered with Alpaca's refusal that the order is already `replaced`, such as one for the
+    /// order a replace left, reads the order's `replaced_by` along the chain, up to 8 orders, and
+    /// cancels the replacement once if it is live. The answer is under the client order id asked
+    /// for, with the order id of the order cancelled.
+    ///
+    /// Alpaca refuses to cancel either order of a replace it has not finished, with a 422 saying
+    /// the order is "pending replacement", which was seen to take over twelve seconds on crypto
+    /// paper. When the replace is an amend of this client's (the order amended, or the
+    /// replacement its answer named), the cancel waits, for as long as it waits for an amend, for
+    /// the account stream's `replaced` and sends the cancel once more to the order then live. When
+    /// it is not, or the replace has not finished by then, the answer is
+    /// [`ApiError::OrderRejected`] saying the order is unchanged and still working: a refusal, so
+    /// the order stays open and can be cancelled again, never [`ApiError::OrderNotLive`], which
+    /// reads as the order having left the book.
+    ///
+    /// Each of the two waits lasts at most as long as an amend can (see
+    /// [`amend_order`](ExecutionClient::amend_order) § "How long it takes"). A caller that bounds the
+    /// cancel more tightly gets a timeout, whose outcome is unknown, and looks the order up.
     ///
     /// # An order no longer live
     ///
@@ -2399,63 +2455,140 @@ impl ExecutionClient for AlpacaClient {
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
     ) -> UnindexedOrderResponseCancel {
-        let key = crate::order::OrderKey {
-            exchange: request.key.exchange,
-            instrument: request.key.instrument.clone(),
-            strategy: request.key.strategy.clone(),
-            cid: request.key.cid.clone(),
-        };
+        self.cancel_within(request, self.amend_settle_wait()).await
+    }
 
-        // Require the exchange order ID — Alpaca's DELETE endpoint uses the UUID.
-        // If only clientOrderId is available, the caller should first resolve it
-        // via fetch_open_orders.
-        let order_id: SmolStr = match request.state.id.as_ref().and_then(VenueOrderId::assigned) {
-            Some(id) => id.0.clone(),
-            None => {
-                warn!(
-                    instrument = %key.instrument,
-                    "Alpaca cancel_order: no exchange order ID available (clientOrderId-only cancel not supported)"
-                );
-                return crate::order::request::OrderResponseCancel {
-                    key,
-                    state: Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
-                        "exchange order ID required for cancel (fetch_open_orders to resolve)"
-                            .into(),
-                    ))),
-                };
-            }
-        };
+    /// Price, total quantity and trigger price, any of them and together. An amend is a replace:
+    /// the order gets a new venue order id and goes to the back of the queue at its price.
+    fn amend_support(&self) -> AmendSupport {
+        ALPACA_AMEND
+    }
 
-        let base = self.base_url();
-        let http = self.http.clone();
-        let url = format!("{base}/v2/orders/{order_id}");
-
-        // Recorded before the request is sent: the stream's `canceled` can arrive before the
-        // request's answer, and is reported as asked for only if the order is already recorded.
-        let requested = self.cancels.request(order_id.clone());
-        match rest_delete_with_retry(&self.rate_limiter, || http.delete(&url)).await {
-            Ok(()) => {
-                let exchange_order_id = OrderId(order_id);
-                // REST DELETE returns no response body, so the filled quantity is unknown
-                // here; the account stream's `canceled` update reports it.
-                crate::order::request::OrderResponseCancel {
-                    key,
-                    state: Ok(Cancelled::new(exchange_order_id, Timestamp::now(), None)
-                        .with_reason(Some(EndReason::Requested))),
-                }
-            }
-            Err(e) => {
-                // An answer that refused the request shows this cancel did not happen: it was a
-                // 4xx, a redirect, or a 429 on every attempt, none of which Alpaca carried out. Any
-                // other error leaves the outcome unknown, a transport failure, a timeout or a
-                // 5xx, and the cancel may have landed, so the record stands. Without the refusal
-                // it stands in any case, which also keeps it if this future is dropped.
-                if matches!(e, UnindexedOrderError::Rejected(_)) {
-                    requested.refused();
-                }
-                crate::order::request::OrderResponseCancel { key, state: Err(e) }
-            }
-        }
+    /// Amends a working order through Alpaca's replace, `PATCH /v2/orders/{id}`.
+    ///
+    /// # A replace is a new order
+    ///
+    /// Alpaca carries a replace out by ending the order, `replaced`, and placing a new one under a
+    /// new order id, at the back of the queue at its price: the answer names the new id, with the
+    /// old one in [`Amended::previous_id`](crate::order::amend::Amended::previous_id). The client
+    /// sends the replacement a client order id of its own, `<the order's>~<a token>`, since Alpaca
+    /// refuses one an earlier order used. **Every report this client makes maps it back**, the
+    /// account stream's, the listings', `fetch_open_orders` and the lookups', so the order keeps
+    /// its client order id for its life, only its venue order id changing. The client order id of
+    /// a replacement is read back only on an order that replaces another, and only when it ends
+    /// in `~` and base-36 digits: a replacement made by another session keeps the id Alpaca gave
+    /// it, unless the session chose one of that shape. The `~` and token add 9 characters today,
+    /// so an order whose own id is over 119 is refused unsent (Alpaca's limit is 128).
+    ///
+    /// Only what the amend changes is sent, as `limit_price`, `qty` and `stop_price`, never the
+    /// time in force, which the replacement keeps.
+    ///
+    /// # Answered on proof
+    ///
+    /// Alpaca answers the request 200 with the replacement, and documents that this "does NOT
+    /// guarantee the existing open order has been replaced": an order that fills before the
+    /// replacement reaches the exchange leaves the replacement rejected. So the client answers on
+    /// proof, not on the 200:
+    ///
+    /// - **From the account stream**, for up to 10 seconds: `replaced` on the old order is a made
+    ///   amend. It is the end of the replace, and the answer waits for it because Alpaca refuses to
+    ///   cancel either order of a replace it has not finished (seen to take over twelve seconds on
+    ///   crypto): the replacement's first event, which comes before it, settles nothing, though it
+    ///   is reported as usual, linked to the order replaced. `order_replace_rejected`, a `rejected`
+    ///   replacement, or the old order filling first is a refusal, [`OrderError::Rejected`], and
+    ///   the order is unchanged, its fills reported as usual. The refused replacement is reported
+    ///   to no one.
+    /// - **Failing that**, with no stream running or no word of it, one read of the order,
+    ///   `GET /v2/orders/{id}`: `replaced` leads to a read of its replacement, `replaced_by`, which
+    ///   working or filled is a made amend, and rejected a refusal; an order still working and not
+    ///   `pending_replace` was not replaced, a refusal; `filled` is a refusal too, naming the
+    ///   fill. Anything else, `pending_replace` or a read that failed, is not known:
+    ///   [`OrderError::Connectivity`], and the manager looks the order up. That lookup finds the
+    ///   replacement under the order's client order id.
+    /// - **The request** answered 422 is [`OrderError::Rejected`] with Alpaca's message, the order
+    ///   unchanged: "order parameters are not changed", "order already replaced", "order is not
+    ///   open", "cannot replace order in accepted status" (an equity queued for the open), and a
+    ///   client order id used before. A request whose answer was lost, timed out, a 5xx or one that
+    ///   could not be read is [`OrderError::Connectivity`]. **The request is never sent again.**
+    ///
+    /// A made amend answers the order as the replacement states it: its venue order id, quantity,
+    /// price and kind, and what it has filled, taken as at least what the order replaced had
+    /// filled (see Limits). A fill of the replacement is reported by the stream as usual, under the
+    /// order's client order id.
+    ///
+    /// # Refused unsent
+    ///
+    /// With [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue): a trailing stop, whose trail
+    /// is all Alpaca lets an amend change; a change of quantity of an equity order whose old or new
+    /// quantity is fractional, as Alpaca does not change the quantity of a fractional equity order
+    /// (a crypto order's quantity changes freely); an order without a venue order id; an order
+    /// whose replacement's client order id would pass 128 characters. A second amend of an order
+    /// whose first is in flight is [`AmendRefusal::RequestInFlight`](crate::error::AmendRefusal::RequestInFlight).
+    ///
+    /// # Cancel while an amend is in flight
+    ///
+    /// [`cancel_order`](Self::cancel_order) of an order whose amend is in flight waits for the
+    /// amend to settle, then cancels whichever order is live: the replacement, if the replace
+    /// happened. Alpaca refuses a cancel of an order while it is `pending_replace`.
+    ///
+    /// # Limits
+    ///
+    /// - Alpaca documents an order as not replaceable while `accepted`, `pending_new`,
+    ///   `pending_cancel` or `pending_replace`, and an equity's fractional or notional order as
+    ///   not changeable in quantity. It answers such an amend with a 422.
+    /// - An option order is not confirmed replaceable on Alpaca; it is allowed here and Alpaca
+    ///   decides, as it does on its other limits.
+    /// - A client order id the order's session never sent, or one ending in `~` and base-36
+    ///   digits on an order replaced elsewhere, is read as the replacement of another order: see
+    ///   above.
+    /// - **Not measured on a partly filled order:** that Alpaca counts the fills of the order
+    ///   replaced in its replacement, so that `qty` is the new total, as this client sends it, and
+    ///   the replacement's filled quantity starts from the old order's. The answer and the stream
+    ///   take it so.
+    /// - **Not produced on paper:** `order_replace_rejected`, and a replacement rejected because
+    ///   the order filled first. They are handled as Alpaca documents them. Should the replacement
+    ///   be reported (its `accepted`) before the replace is refused, the order is then tracked
+    ///   under the replacement's order id while Alpaca keeps working it under its own.
+    /// - An amend refused after Alpaca took its request, or whose request's outcome is unknown (a
+    ///   timeout, a lost answer), keeps the order remembered as amended, as a replace may yet
+    ///   finish. Should another session replace the order later, that replace is not reported as
+    ///   the order's end, though its replacement is, and a cancel Alpaca refuses meanwhile as
+    ///   "pending replacement" waits its full bound for an amend of this client's to finish before
+    ///   it is answered as refused.
+    ///
+    /// # How long it takes
+    ///
+    /// An amend usually settles within a few seconds, but may take as long as its request
+    /// ([`AlpacaConfig::request_timeout`]), the 10 seconds it waits for proof and two order reads of
+    /// up to 15 seconds each: 50 seconds with the default request timeout. A request Alpaca
+    /// refuses for its rate limit waits and is sent again, which can add to that. A caller that bounds the
+    /// request more tightly, as an execution manager does with its own request timeout, is answered
+    /// with a timeout instead, whose outcome is unknown. Nothing is lost: the order stays
+    /// remembered as amended, and the manager's lookup finds the replacement under the order's
+    /// client order id. But the amend is then settled by that lookup rather than answered here, so
+    /// a request timeout above the usual length of a replace (seen to exceed 12 seconds on crypto
+    /// paper) avoids the extra round trips.
+    ///
+    /// # Simulated venue
+    ///
+    /// A backtest stands in for this with a simulated venue whose
+    /// [`AmendConfig`](crate::client::mock::AmendConfig) sets `reassign_id` and
+    /// [`priority`](crate::client::mock::AmendConfig::priority) to
+    /// [`AmendPriority::Lost`]: an amend then gives the order a new venue order id, names the old
+    /// one in the answer's [`previous_id`](crate::order::amend::Amended::previous_id), and sends it
+    /// to the back of the queue at its price, while the order keeps its client order id, as here.
+    /// The simulated venue answers at once, where this client waits for proof, and refuses no
+    /// amend after accepting it, as Alpaca does when the order fills first.
+    ///
+    /// [`OrderError::Rejected`]: crate::error::OrderError::Rejected
+    /// [`OrderError::Connectivity`]: crate::error::OrderError::Connectivity
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let state = self.amend(&key, &request.state, AMEND_PROOF_WAIT).await;
+        OrderEvent { key, state }
     }
 
     /// # Position intent derivation
@@ -2733,6 +2866,114 @@ impl ExecutionClient for AlpacaClient {
 // ---------------------------------------------------------------------------
 
 impl AlpacaClient {
+    /// [`cancel_order`](ExecutionClient::cancel_order), waiting up to `wait` for an amend of the
+    /// order in flight to settle, and for a replace Alpaca has not finished to finish.
+    async fn cancel_within(
+        &self,
+        request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
+        wait: Duration,
+    ) -> UnindexedOrderResponseCancel {
+        let key = crate::order::OrderKey {
+            exchange: request.key.exchange,
+            instrument: request.key.instrument.clone(),
+            strategy: request.key.strategy.clone(),
+            cid: request.key.cid.clone(),
+        };
+
+        // Require the exchange order ID — Alpaca's DELETE endpoint uses the UUID.
+        // If only clientOrderId is available, the caller should first resolve it
+        // via fetch_open_orders.
+        let order_id: SmolStr = match request.state.id.as_ref().and_then(VenueOrderId::assigned) {
+            Some(id) => id.0.clone(),
+            None => {
+                warn!(
+                    instrument = %key.instrument,
+                    "Alpaca cancel_order: no exchange order ID available (clientOrderId-only cancel not supported)"
+                );
+                return crate::order::request::OrderResponseCancel {
+                    key,
+                    state: Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
+                        "exchange order ID required for cancel (fetch_open_orders to resolve)"
+                            .into(),
+                    ))),
+                };
+            }
+        };
+
+        // An amend of the order in flight is waited for, then the order it left is cancelled.
+        let order_id = self.after_amend(order_id, wait).await;
+        let mut result = self.delete_order(&order_id).await;
+        let mut cancelled_id = order_id;
+        if let Err(UnindexedOrderError::Rejected(ApiError::OrderNotLive(message))) = &result {
+            if is_pending_replacement(message) {
+                // Alpaca refuses to cancel either order of a replace it has not finished.
+                let message = message.clone();
+                (result, cancelled_id) = self
+                    .cancel_after_pending_replace(cancelled_id, &message, wait)
+                    .await;
+            } else if is_replaced_state(message) {
+                // Refused as replaced: the order was replaced, by an amend of ours whose answer
+                // this did not wait for, or by another session. Its replacement is what is live,
+                // cancelled once.
+                match self.live_replacement(&cancelled_id).await {
+                    Ok(Some(replacement))
+                        if replacement
+                            .status
+                            .as_deref()
+                            .is_some_and(order_status_is_live) =>
+                    {
+                        debug!(
+                            order_id = %cancelled_id,
+                            replacement_id = %replacement.id,
+                            "Alpaca cancel_order: the order was replaced - cancelling its replacement"
+                        );
+                        let replacement_id = SmolStr::new(&replacement.id);
+                        result = self.delete_order(&replacement_id).await;
+                        cancelled_id = replacement_id;
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(
+                        order_id = %cancelled_id,
+                        %error,
+                        "Alpaca cancel_order: the order was replaced, and its replacement could not be read"
+                    ),
+                }
+            }
+        }
+        match result {
+            // REST DELETE returns no response body, so the filled quantity is unknown here; the
+            // account stream's `canceled` update reports it.
+            Ok(()) => crate::order::request::OrderResponseCancel {
+                key,
+                state: Ok(
+                    Cancelled::new(OrderId(cancelled_id), Timestamp::now(), None)
+                        .with_reason(Some(EndReason::Requested)),
+                ),
+            },
+            Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
+        }
+    }
+
+    /// Ask Alpaca to cancel the order `order_id` with `DELETE /v2/orders/{id}`, recording the
+    /// cancel as asked for first (see [`CancelsRequested`]).
+    async fn delete_order(&self, order_id: &SmolStr) -> Result<(), UnindexedOrderError> {
+        let url = format!("{}/v2/orders/{order_id}", self.base_url());
+        let http = self.http.clone();
+        // Recorded before the request is sent: the stream's `canceled` can arrive before the
+        // request's answer, and is reported as asked for only if the order is already recorded.
+        let requested = self.cancels.request(order_id.clone());
+        let result = rest_delete_with_retry(&self.rate_limiter, || http.delete(&url)).await;
+        // An answer that refused the request shows this cancel did not happen: it was a 4xx, a
+        // redirect, or a 429 on every attempt, none of which Alpaca carried out. Any other error
+        // leaves the outcome unknown, a transport failure, a timeout or a 5xx, and the cancel may
+        // have landed, so the record stands. Without the refusal it stands in any case, which
+        // also keeps it if this future is dropped.
+        if matches!(result, Err(UnindexedOrderError::Rejected(_))) {
+            requested.refused();
+        }
+        result
+    }
+
     /// Read the cash Alpaca moved into or out of the account other than by a trade, from `start`
     /// to `end`: interest, fees, and pass-through charges and rebates.
     ///
@@ -3838,6 +4079,7 @@ async fn connection_manager(
     known: SharedKnownLiveOrders,
     placed: PlacedOrders,
     cancels: CancelsRequested,
+    amends: Amends,
     instruments: Vec<InstrumentNameExchange>,
     initial_ws: Option<WebSocket>,
 ) {
@@ -4065,6 +4307,7 @@ async fn connection_manager(
                                 &dedup,
                                 &known,
                                 &cancels,
+                                &amends,
                                 &mut clock,
                                 &mut replaces,
                                 &mut origins,
@@ -4085,6 +4328,7 @@ async fn connection_manager(
                                         &dedup,
                                         &known,
                                         &cancels,
+                                        &amends,
                                         &mut clock,
                                         &mut replaces,
                                         &mut origins,
@@ -4472,6 +4716,10 @@ fn check_listen_ack(text: &str) -> bool {
 /// A `canceled` event of an order in `cancels` is reported with [`EndReason::Requested`]: a cancel
 /// this client asked for (see [`convert_trade_update_at`]).
 ///
+/// What an event shows of an amend this client has in flight, `amends`, is read before the event
+/// is converted (see [`Amends::observe`]). A replacement of such an amend that Alpaca rejects is
+/// reported to no one: it never was an order, and its client order id is the order's own.
+///
 /// The time Alpaca stamped on a `trade_updates` event, of any kind, samples `clock` (see
 /// [`trade_update_time`]), duplicates included: each was stamped by Alpaca's clock before it
 /// arrived. A time this host filled in does not.
@@ -4490,6 +4738,7 @@ fn process_ws_text(
     dedup: &SharedDedupCache,
     known: &SharedKnownLiveOrders,
     cancels: &CancelsRequested,
+    amends: &Amends,
     clock: &mut VenueClock,
     replaces: &mut ReplaceTracker,
     origins: &mut OriginTracker,
@@ -4532,6 +4781,12 @@ fn process_ws_text(
                 clock.observe(time.0, tokio::time::Instant::now());
             }
 
+            // Before the event is converted, held or dropped, the duplicate gate below included: an
+            // amend waits for its proof, which must not wait behind a read of an order's origin,
+            // and a final fill fill recovery already recorded is still proof the old order filled
+            // first. Repeating a proof changes nothing: the first one stands.
+            amends.observe(&amend_facts(&update, time.0));
+
             // PERF: Check dedup BEFORE constructing the full event for fill events.
             // This avoids heap allocations (Trade, InstrumentNameExchange, TradeId) on
             // duplicate fills, which occur on every reconnect during recovery overlap.
@@ -4539,6 +4794,29 @@ fn process_ws_text(
                 && is_duplicate_fill(dedup, ws_execution_id(&update), early_dedup_key(&update))
             {
                 trace!("Alpaca WS: skipping duplicate fill event (early check)");
+                return;
+            }
+
+            // The replacement of this client's amend, rejected, is no order: its client order id
+            // is the order's own, so reporting it ended would end the order. Only a replacement of
+            // an order this client amended, under a client order id it derived, is dropped.
+            if update.event == "rejected"
+                && update
+                    .order
+                    .replaces
+                    .as_deref()
+                    .is_some_and(|old| amends.is_ours(old))
+                && update
+                    .order
+                    .client_order_id
+                    .as_deref()
+                    .is_some_and(amend::is_derived_cid)
+            {
+                debug!(
+                    order_id = %update.order.id,
+                    replaces = ?update.order.replaces,
+                    "Alpaca WS: a replacement sent for an amend was rejected - not reported, the order is unchanged"
+                );
                 return;
             }
 
@@ -4554,7 +4832,7 @@ fn process_ws_text(
 
             // Read before the update is converted, and only for an event of a replace, so every
             // other event skips the tracker without allocating.
-            let facts = replace_facts(&update);
+            let facts = replace_facts(&update, amends);
             if let Some(facts) = &facts {
                 origins.learn_replace(facts);
             }
@@ -4651,12 +4929,31 @@ fn forward_update(
     }
 }
 
+/// What `update` says that bears on an amend, for [`Amends::observe`]; `time` is its time.
+fn amend_facts<'a>(update: &'a AlpacaTradeUpdate<'a>, time: Timestamp) -> AmendFacts<'a> {
+    let order = &update.order;
+    AmendFacts {
+        event: update.event.as_str(),
+        id: order.id.as_str(),
+        status: order.status.as_str(),
+        replaces: order.replaces.as_deref(),
+        replaced_by: order.replaced_by.as_deref(),
+        filled: order.filled_qty,
+        time,
+    }
+}
+
 /// What `update` says about a replace, for [`ReplaceTracker`]: `None` unless it is a
 /// `pending_replace` or a `replaced`, or its order replaces another.
-fn replace_facts(update: &AlpacaTradeUpdate<'_>) -> Option<ReplaceFacts> {
+///
+/// A `replaced` of an order this client sent an amend of ([`Amends::is_ours`]) is
+/// [`ReplaceEvent::ReplacedByAmend`]: the order goes on as its replacement under its own client
+/// order id, so its end is not reported.
+fn replace_facts(update: &AlpacaTradeUpdate<'_>, amends: &Amends) -> Option<ReplaceFacts> {
     let order = &update.order;
     let event = match update.event.as_str() {
         "pending_replace" => ReplaceEvent::PendingReplace,
+        "replaced" if amends.is_ours(&order.id) => ReplaceEvent::ReplacedByAmend,
         "replaced" => ReplaceEvent::Replaced,
         _ if order.replaces.is_some() => ReplaceEvent::Other,
         _ => return None,
@@ -4664,7 +4961,11 @@ fn replace_facts(update: &AlpacaTradeUpdate<'_>) -> Option<ReplaceFacts> {
     Some(ReplaceFacts {
         event,
         id: order.id.clone(),
-        cid: alpaca_cid(order.client_order_id.as_deref(), &order.id),
+        cid: alpaca_cid(
+            order.client_order_id.as_deref(),
+            &order.id,
+            order.replaces.is_some(),
+        ),
         replaces: order.replaces.clone(),
         replaced_by: order.replaced_by.clone(),
         filled: order
@@ -5179,7 +5480,9 @@ async fn recover_fills(
 
 /// Look the order under `key` up with `GET /v2/orders:by_client_order_id`, for
 /// [`OrderStatusClient::fetch_ended_orders`]: how the order under that key ended, if it has. An
-/// order replaced is read as cancelled, not followed to its replacement.
+/// order replaced is read as cancelled, not followed to its replacement, unless the replacement is
+/// reported under the same client order id, as an amend of this client leaves it: then it is
+/// followed (see [`follow_replaces`]), and the order has ended only as its replacement has.
 ///
 /// Alpaca's not-found answer is [`OrderLookup::Unknown`], and so is an order on another symbol
 /// than the key's (ignoring case, as Alpaca's symbols are upper case).
@@ -5190,12 +5493,34 @@ async fn fetch_order_lookup(
     cancels: CancelsRequested,
     key: UnindexedOrderKey,
 ) -> Result<OrderLookup, UnindexedClientError> {
-    Ok(
-        match fetch_order_by_cid(&http, &rate_limiter, &config, &key).await? {
-            Some(order) => lookup_from_order(&order, &key, &cancels),
-            None => OrderLookup::Unknown,
-        },
-    )
+    let Some(order) = fetch_order_by_cid(&http, &rate_limiter, &config, &key).await? else {
+        return Ok(OrderLookup::Unknown);
+    };
+    // An order found replaced is read as cancelled, unless its replacement is reported under the
+    // same client order id: the replacement's client order id maps back to the key's, as the
+    // replacement of this client's own amend does, so the order goes on and what the asker wants
+    // is how its replacement stands. Live, it has not ended; ended, it ended as its own status
+    // says. This reads the replacement, and depends on nothing this client remembers, so it holds
+    // across a restart. Another session's replace, under another client order id, is not followed.
+    if order.status.as_deref() == Some("replaced")
+        && let Some(OrderLookup::Replaced(report)) =
+            follow_replaces(&http, &rate_limiter, &config, &cancels, &key, &order).await?
+        && report.order.key.cid == key.cid
+    {
+        return Ok(match report.order.state {
+            OrderState::Inactive(state) => OrderLookup::Ended(Box::new(Order {
+                key: report.order.key,
+                side: report.order.side,
+                price: report.order.price,
+                quantity: report.order.quantity,
+                kind: report.order.kind,
+                time_in_force: report.order.time_in_force,
+                state,
+            })),
+            OrderState::Active(_) => OrderLookup::NotEnded,
+        });
+    }
+    Ok(lookup_from_order(&order, &key, &cancels))
 }
 
 /// [`fetch_order_lookup`] for a reconnect's check, which follows an order Alpaca replaced: an order
@@ -5270,6 +5595,53 @@ fn lookup_from_order(
 /// loop in what Alpaca reports than a real one.
 const REPLACE_HOPS: usize = 8;
 
+/// Where a chain of replaces ends, read by [`walk_replaces`].
+#[derive(Debug)]
+enum ChainEnd {
+    /// The first order read that is not `replaced`: live, or ended some other way, after `hops`
+    /// replaces were followed to it (0 when it is the first order read).
+    Order {
+        order: Box<AlpacaOrderResponse>,
+        hops: usize,
+    },
+    /// Alpaca does not know this order on the chain (its not-found answer).
+    Unknown(SmolStr),
+    /// This order on the chain is `replaced` but names no replacement.
+    Unnamed(SmolStr),
+    /// The chain runs past [`REPLACE_HOPS`] reads.
+    TooLong,
+}
+
+/// Read the order `first`, then along each `replaced_by` while the order read is `replaced`, with
+/// `read` (a `GET /v2/orders/{id}` that is `None` for Alpaca's not-found answer), for at most
+/// [`REPLACE_HOPS`] reads. A read that fails fails the walk.
+async fn walk_replaces<F, Fut>(
+    first: SmolStr,
+    mut read: F,
+) -> Result<ChainEnd, UnindexedClientError>
+where
+    F: FnMut(SmolStr) -> Fut,
+    Fut: Future<Output = Result<Option<AlpacaOrderResponse>, UnindexedClientError>>,
+{
+    let mut next = first;
+    for hops in 0..REPLACE_HOPS {
+        let Some(order) = read(next.clone()).await? else {
+            return Ok(ChainEnd::Unknown(next));
+        };
+        match (order.status.as_deref(), order.replaced_by.as_deref()) {
+            (Some("replaced"), Some(replaced_by)) => next = SmolStr::new(replaced_by),
+            (Some("replaced"), None) => return Ok(ChainEnd::Unnamed(SmolStr::new(&order.id))),
+            _ => {
+                return Ok(ChainEnd::Order {
+                    order: Box::new(order),
+                    hops,
+                });
+            }
+        }
+    }
+    Ok(ChainEnd::TooLong)
+}
+
 /// Follow `asked`, the order found under `key`, to the order now standing for it, if Alpaca
 /// replaced it: along each `replaced_by`, with `GET /v2/orders/{id}`, until an order that is not
 /// `replaced`, for at most [`REPLACE_HOPS`] reads.
@@ -5297,43 +5669,43 @@ async fn follow_replaces(
     if asked.status.as_deref() != Some("replaced") {
         return Ok(None);
     }
-    let Some(mut next) = asked.replaced_by.clone() else {
+    let Some(first) = asked.replaced_by.as_deref() else {
         warn_replacement_unnamed(key, asked, &asked.id);
         return Ok(None);
     };
-    for _ in 0..REPLACE_HOPS {
-        let url = format!("{}/v2/orders/{next}", config.rest_base_url());
-        let found: Option<AlpacaOrderResponse> =
-            rest_lookup_with_retry(rate_limiter, || http.get(&url)).await?;
-        let Some(order) = found else {
+    let read = |id: SmolStr| {
+        let url = format!("{}/v2/orders/{id}", config.rest_base_url());
+        async move { rest_lookup_with_retry(rate_limiter, || http.get(&url)).await }
+    };
+    match walk_replaces(SmolStr::new(first), read).await? {
+        ChainEnd::Order { order, .. } => Ok(Some(replacement_lookup(&order, key, asked, cancels))),
+        ChainEnd::Unknown(replacement_id) => {
             warn!(
                 instrument = %key.instrument,
                 cid = %key.cid,
                 order_id = %asked.id,
-                replacement_id = %next,
+                %replacement_id,
                 "Alpaca does not know an order replacing an order held as live - reporting the \
                  order held as cancelled, without its replacement"
             );
-            return Ok(None);
-        };
-        match (order.status.as_deref(), order.replaced_by.as_ref()) {
-            (Some("replaced"), Some(replaced_by)) => next = replaced_by.clone(),
-            (Some("replaced"), None) => {
-                warn_replacement_unnamed(key, asked, &order.id);
-                return Ok(None);
-            }
-            _ => return Ok(Some(replacement_lookup(&order, key, asked, cancels))),
+            Ok(None)
+        }
+        ChainEnd::Unnamed(replaced) => {
+            warn_replacement_unnamed(key, asked, &replaced);
+            Ok(None)
+        }
+        ChainEnd::TooLong => {
+            warn!(
+                instrument = %key.instrument,
+                cid = %key.cid,
+                order_id = %asked.id,
+                hops = REPLACE_HOPS,
+                "Alpaca reports more replaces of an order held as live than are followed - \
+                 reporting the order held as cancelled, without its replacement"
+            );
+            Ok(None)
         }
     }
-    warn!(
-        instrument = %key.instrument,
-        cid = %key.cid,
-        order_id = %asked.id,
-        hops = REPLACE_HOPS,
-        "Alpaca reports more replaces of an order held as live than are followed - reporting the \
-         order held as cancelled, without its replacement"
-    );
-    Ok(None)
 }
 
 /// Warn that `replaced`, an order on the chain from `asked`, the order held under `key`, is
@@ -5359,7 +5731,11 @@ fn replacement_lookup(
     cancels: &CancelsRequested,
 ) -> OrderLookup {
     let renamed = UnindexedOrderKey {
-        cid: alpaca_cid(order.client_order_id.as_deref(), &order.id),
+        cid: alpaca_cid(
+            order.client_order_id.as_deref(),
+            &order.id,
+            order.replaces.is_some(),
+        ),
         ..key.clone()
     };
     let report = if order.status.as_deref().is_some_and(order_status_is_live) {
@@ -5374,9 +5750,15 @@ fn replacement_lookup(
     let Some(report) = report else {
         return OrderLookup::NotEnded;
     };
-    OrderLookup::Replaced(Box::new(report.with_replaces(
-        Replaces::new(OrderId(SmolStr::new(&asked.id))).with_cid(key.cid.clone()),
-    )))
+    let replaces = Replaces::new(OrderId(SmolStr::new(&asked.id)));
+    // A replacement of this client's own amend is reported under the order's own client order id:
+    // the link then names none, as the client order id is unchanged.
+    let replaces = if report.order.key.cid == key.cid {
+        replaces
+    } else {
+        replaces.with_cid(key.cid.clone())
+    };
+    OrderLookup::Replaced(Box::new(report.with_replaces(replaces)))
 }
 
 /// The open orders one `GET /v2/orders?status=open` lists on `instruments`, for a reconnect's
@@ -5397,7 +5779,11 @@ async fn listed_open_orders(
             Some(open) => listed.extend([open.into_report()]),
             None => listed.list_ids(
                 InstrumentNameExchange::new(&order.symbol),
-                alpaca_cid(order.client_order_id.as_deref(), &order.id),
+                alpaca_cid(
+                    order.client_order_id.as_deref(),
+                    &order.id,
+                    order.replaces.is_some(),
+                ),
                 OrderId(SmolStr::new(&order.id)),
             ),
         }
@@ -6004,12 +6390,17 @@ fn convert_open_order(o: &AlpacaOrderResponse) -> Option<ListedOrder> {
 }
 
 /// The client order id an Alpaca order is reported under, on the REST and stream paths alike: its
-/// `client_order_id`, or its venue id when it has none.
+/// `client_order_id`, or its venue id when it has none, and for an order that replaces another
+/// (`replaces`) the id of the order it was amended from when this client derived its own from it
+/// (see [`amend::logical_cid`]).
 ///
 /// Both paths must agree, or a complete snapshot would miss an order the stream is tracking under
 /// another id.
-fn alpaca_cid(client_order_id: Option<&str>, order_id: &str) -> ClientOrderId {
-    ClientOrderId::new(client_order_id.unwrap_or(order_id))
+fn alpaca_cid(client_order_id: Option<&str>, order_id: &str, replaces: bool) -> ClientOrderId {
+    ClientOrderId::new(amend::logical_cid(
+        client_order_id.unwrap_or(order_id),
+        replaces,
+    ))
 }
 
 /// [`convert_open_order`] without the `warn!`.
@@ -6019,7 +6410,7 @@ fn alpaca_cid(client_order_id: Option<&str>, order_id: &str) -> ClientOrderId {
 /// an order's terms in place, as a replace is a new order with its own id.
 fn convert_representable_open_order(o: &AlpacaOrderResponse) -> Option<ListedOrder> {
     let order_id = OrderId(SmolStr::new(&o.id));
-    let cid = alpaca_cid(o.client_order_id.as_deref(), &o.id);
+    let cid = alpaca_cid(o.client_order_id.as_deref(), &o.id, o.replaces.is_some());
 
     let instrument = InstrumentNameExchange::new(&o.symbol);
     let side = parse_side(&o.side)?;
@@ -6369,7 +6760,7 @@ fn trade_amendment_event(
                             ),
                         )
                         .with_time_source(time_source),
-                        order.client_order_id.as_ref(),
+                        order,
                     ),
                 }
             }
@@ -6475,7 +6866,11 @@ fn convert_trade_update_at(
     let order = &update.order;
     let instrument = InstrumentNameExchange::new(&*order.symbol);
     let order_id = OrderId(order.id.clone());
-    let cid = alpaca_cid(order.client_order_id.as_deref(), &order.id);
+    let cid = alpaca_cid(
+        order.client_order_id.as_deref(),
+        &order.id,
+        order.replaces.is_some(),
+    );
 
     match event_str {
         "fill" | "partial_fill" => {
@@ -6540,7 +6935,7 @@ fn convert_trade_update_at(
                 ),
             )
             .with_time_source(time_source);
-            let trade = with_reported_cid(trade, order.client_order_id.as_ref());
+            let trade = with_reported_cid(trade, order);
             let trade_event = UnindexedAccountEvent::new(
                 ExchangeId::AlpacaBroker,
                 AccountEventKind::Trade(trade),
@@ -7125,14 +7520,23 @@ fn convert_option_events(
         .collect()
 }
 
-/// `trade` with the client order id its WebSocket order update reported, if any.
+/// `trade` with the client order id its WebSocket order update reported for `order`, if any: as
+/// the order's own reports carry it (see [`alpaca_cid`]).
 fn with_reported_cid<AssetKey, InstrumentKey>(
     trade: Trade<AssetKey, InstrumentKey>,
-    client_order_id: Option<&SmolStr>,
+    order: &AlpacaOrderWs<'_>,
 ) -> Trade<AssetKey, InstrumentKey> {
-    match client_order_id {
-        // A `SmolStr` clone shares a long id rather than copying it.
-        Some(cid) if !cid.is_empty() => trade.with_client_order_id(ClientOrderId(cid.clone())),
+    match order.client_order_id.as_ref() {
+        Some(wire) if !wire.is_empty() => {
+            let logical = amend::logical_cid(wire, order.replaces.is_some());
+            // A `SmolStr` clone shares a long id rather than copying it.
+            let cid = if logical.len() == wire.len() {
+                wire.clone()
+            } else {
+                SmolStr::new(logical)
+            };
+            trade.with_client_order_id(ClientOrderId(cid))
+        }
         _ => trade,
     }
 }
@@ -7389,6 +7793,23 @@ fn with_alpaca_code(code: Option<i64>, message: &str) -> String {
     }
 }
 
+/// Whether `message`, of an [`ApiError::OrderNotLive`] from a cancel, is Alpaca refusing to cancel
+/// an order whose replace it has not finished: `original order pending replacement` for the
+/// replacement, `order pending replacement` for the order replaced (code 42210000). Alpaca
+/// accepts the cancel once the replace has finished.
+fn is_pending_replacement(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("pending replacement")
+}
+
+/// Whether `message`, of an [`ApiError::OrderNotLive`] from a cancel, is Alpaca saying the order is
+/// already in the `replaced` state (`order is already in "replaced" state`): the order was
+/// replaced, and its replacement is what is live.
+fn is_replaced_state(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("already in \"replaced\"")
+}
+
 /// Classifies a cancel's error answer as [`parse_api_error`] does, except a 422. Alpaca documents
 /// a cancel's 422 as the order no longer cancelable, so it is never a refusal, which would read as
 /// the order still live: a status named as [`already_in_status`] reads it maps there, and any
@@ -7460,8 +7881,18 @@ impl OrderStatusClient for AlpacaClient {
     /// followed to its replacement, which has ids of its own, as each order returned carries the
     /// key it was asked for: an [`account_snapshot`](ExecutionClient::account_snapshot) lists the
     /// replacement linked to it while it is open, and the reconnect's check of
-    /// [`account_stream`](ExecutionClient::account_stream) follows it. `done_for_day` is not
-    /// ended: Alpaca works the order again the next trading day.
+    /// [`account_stream`](ExecutionClient::account_stream) follows it.
+    ///
+    /// The exception is an order replaced by an amend of this client
+    /// ([`amend_order`](ExecutionClient::amend_order)): the order goes on as its replacement under
+    /// the same client order id, so the lookup of a replaced order reads its replacement
+    /// (`replaced_by`, and along a chain of replaces, up to 8 reads) and follows it when the
+    /// replacement's client order id maps back to the one asked about. It depends on nothing the
+    /// client remembers, so it holds after a restart. The order has ended only as its replacement
+    /// has, and one still live is not reported ended. A replacement under any other client order id,
+    /// another session's replace, is not followed, but is read. `done_for_day` is not ended: Alpaca
+    /// works the order again the next trading day.
+    ///
     /// Alpaca's [not-found answer](AlpacaClient#not-found), or an order on another symbol than the
     /// key's (ignoring case), is unknown.
     async fn fetch_ended_orders(
@@ -8961,6 +9392,27 @@ mod tests {
         assert_eq!(trade.client_order_id, Some(ClientOrderId::new("outside-1")));
     }
 
+    /// An order Alpaca reports with an empty client order id has none to attribute a fill to, so
+    /// its fill carries none rather than an empty one.
+    #[test]
+    fn test_convert_trade_update_fill_of_an_empty_client_order_id_carries_none() {
+        for event in ["fill", "partial_fill"] {
+            let mut order = make_order_ws("ord-1", "SPY", "buy", "1");
+            order.client_order_id = Some(SmolStr::new(""));
+            let update = AlpacaTradeUpdate {
+                event: SmolStr::new(event),
+                execution_id: Some("exec-1"),
+                previous_execution_id: None,
+                order,
+                price: Some("150.00"),
+                qty: Some("1"),
+                timestamp: Some("2025-04-18T14:30:00Z"),
+            };
+            let (trade, _order) = fill_events(convert_trade_update(update));
+            assert_eq!(trade.client_order_id, None, "{event}");
+        }
+    }
+
     /// A fill is at its frame's `timestamp`, else at its order's `updated_at`, both the venue's;
     /// with neither it is at this host's time, and says so. An order snapshot takes the same time.
     #[test]
@@ -9398,6 +9850,7 @@ mod tests {
                 &dedup,
                 &known,
                 &cancels,
+                &Amends::default(),
                 &mut clock,
                 &mut replaces,
                 &mut origins_placing(&frame(id)),
@@ -10487,6 +10940,7 @@ mod tests {
                 &new_dedup_cache(),
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut clock,
                 &mut ReplaceTracker::default(),
                 &mut origins_placing(frame),
@@ -10718,6 +11172,7 @@ mod tests {
                     &dedup,
                     &known,
                     &CancelsRequested::default(),
+                    &Amends::default(),
                     &mut VenueClock::new(),
                     &mut ReplaceTracker::default(),
                     &mut origins_placing(frame),
@@ -10746,6 +11201,7 @@ mod tests {
             &dedup,
             &known,
             &CancelsRequested::default(),
+            &Amends::default(),
             &mut VenueClock::new(),
             &mut ReplaceTracker::default(),
             &mut origins_placing(json),
@@ -10788,6 +11244,7 @@ mod tests {
                 &new_dedup_cache(),
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut origins_placing(&frame(field)),
@@ -10834,6 +11291,7 @@ mod tests {
                 &dedup,
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut origins_placing(frame),
@@ -13474,6 +13932,7 @@ mod tests {
                 KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 PlacedOrders::default(),
                 CancelsRequested::default(),
+                Amends::default(),
                 Vec::new(),
                 None,
             ));
@@ -13521,6 +13980,7 @@ mod tests {
                 KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 PlacedOrders::default(),
                 CancelsRequested::default(),
+                Amends::default(),
                 Vec::new(),
                 None,
             )
@@ -13618,6 +14078,7 @@ mod tests {
                 KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
                 PlacedOrders::default(),
                 CancelsRequested::default(),
+                Amends::default(),
                 Vec::new(),
                 None,
             ));
@@ -16405,6 +16866,7 @@ mod tests {
                 &dedup,
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&super::amendment_frame(
@@ -17392,9 +17854,10 @@ mod tests {
         }
 
         /// `fetch_ended_orders` reads an order replaced as cancelled under the key asked about,
-        /// and does not follow it to its replacement.
+        /// and does not follow it to a replacement under another client order id, which another
+        /// session made: it reads the replacement, once, to see so.
         #[tokio::test]
-        async fn fetch_ended_orders_does_not_follow_a_replace() {
+        async fn fetch_ended_orders_does_not_follow_another_sessions_replace() {
             let server = MockServer::start().await;
             mount_lookup(
                 &server,
@@ -17407,7 +17870,7 @@ mod tests {
                 &server,
                 "b",
                 ok(chained_order_json("b", "new", Some("a"), None)),
-                0,
+                1,
             )
             .await;
 
@@ -17712,6 +18175,7 @@ mod tests {
                 &dedup,
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&frame("new", "0")),
@@ -17724,6 +18188,7 @@ mod tests {
                 &dedup,
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&frame("done_for_day", "1")),
@@ -17736,6 +18201,7 @@ mod tests {
                 &dedup,
                 &known,
                 &CancelsRequested::default(),
+                &Amends::default(),
                 &mut VenueClock::new(),
                 &mut ReplaceTracker::default(),
                 &mut crate::client::alpaca::tests::origins_placing(&frame("canceled", "1")),
@@ -18450,6 +18916,7 @@ mod tests {
             KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
             placed,
             CancelsRequested::default(),
+            Amends::default(),
             Vec::new(),
             None,
         ));
@@ -18770,6 +19237,7 @@ mod tests {
                     &self.dedup,
                     &self.known,
                     &CancelsRequested::default(),
+                    &Amends::default(),
                     &mut self.clock,
                     &mut self.replaces,
                     &mut origins_placing(frame),
@@ -19178,6 +19646,387 @@ mod tests {
             assert_eq!(
                 ended(&events[1]),
                 ("c-old".to_string(), OLD.to_string(), Some(Decimal::ZERO))
+            );
+        }
+    }
+
+    /// What the account stream and the REST reads report of an order this client amended: the
+    /// replacement under the order's own client order id, and no end of the order replaced.
+    mod amends {
+        use super::*;
+
+        const OLD: &str = "id-old";
+        const NEW: &str = "id-new";
+        /// The order's own client order id, and the one derived for its replacement.
+        const LOGICAL: &str = "order-1";
+        const DERIVED: &str = "order-1~msh6abr4";
+
+        fn frame(event: &str, id: &str, cid: &str, status: &str, links: &str) -> String {
+            format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"{event}","timestamp":"2026-12-13T01:46:40.7Z","order":{{"id":"{id}","client_order_id":"{cid}","symbol":"BTC/USD","qty":"0.02","filled_qty":"0","side":"buy","type":"limit","time_in_force":"gtc","limit_price":"1000","status":"{status}"{links}}}}}}}"#
+            )
+        }
+
+        fn fill(id: &str, cid: &str, links: &str) -> String {
+            format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"partial_fill","timestamp":"2026-12-13T01:46:41Z","price":"1000","qty":"0.01","execution_id":"exec-1","order":{{"id":"{id}","client_order_id":"{cid}","symbol":"BTC/USD","qty":"0.02","filled_qty":"0.01","side":"buy","type":"limit","time_in_force":"gtc","limit_price":"1000","status":"partially_filled"{links}}}}}}}"#
+            )
+        }
+
+        fn old_new() -> String {
+            frame("new", OLD, LOGICAL, "new", "")
+        }
+
+        fn pending_replace() -> String {
+            frame(
+                "pending_replace",
+                OLD,
+                LOGICAL,
+                "pending_replace",
+                r#","replaced_by":"id-new""#,
+            )
+        }
+
+        fn accepted() -> String {
+            frame(
+                "accepted",
+                NEW,
+                DERIVED,
+                "accepted",
+                r#","replaces":"id-old""#,
+            )
+        }
+
+        fn replaced() -> String {
+            frame(
+                "replaced",
+                OLD,
+                LOGICAL,
+                "replaced",
+                r#","replaced_by":"id-new""#,
+            )
+        }
+
+        /// One account stream's state, with the client's registry of amends.
+        struct Stream {
+            tx: mpsc::UnboundedSender<UnindexedAccountEvent>,
+            rx: mpsc::UnboundedReceiver<UnindexedAccountEvent>,
+            dedup: SharedDedupCache,
+            known: SharedKnownLiveOrders,
+            clock: VenueClock,
+            replaces: ReplaceTracker,
+            amends: Amends,
+        }
+
+        impl Stream {
+            fn new() -> Self {
+                let (tx, rx) = mpsc::unbounded_channel();
+                Self {
+                    tx,
+                    rx,
+                    dedup: new_dedup_cache(),
+                    known: KnownLiveOrders::shared(ExchangeId::AlpacaBroker),
+                    clock: VenueClock::new(),
+                    replaces: ReplaceTracker::default(),
+                    amends: Amends::default(),
+                }
+            }
+
+            fn feed(&mut self, frame: &str) -> Vec<UnindexedAccountEvent> {
+                process_ws_text(
+                    frame,
+                    &self.tx,
+                    &self.dedup,
+                    &self.known,
+                    &CancelsRequested::default(),
+                    &self.amends,
+                    &mut self.clock,
+                    &mut self.replaces,
+                    &mut origins_placing(frame),
+                );
+                std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+            }
+        }
+
+        fn report(event: &UnindexedAccountEvent) -> &UnindexedOrderReport {
+            let AccountEventKind::OrderSnapshot(snapshot) = &event.kind else {
+                panic!("an order snapshot: {event:?}");
+            };
+            &snapshot.0
+        }
+
+        fn venue_id(report: &UnindexedOrderReport) -> &VenueOrderId {
+            let OrderState::Active(ActiveOrderState::Open(open)) = &report.order.state else {
+                panic!("a live order: {report:?}");
+            };
+            &open.id
+        }
+
+        /// The crypto replace, as Alpaca sends it: the replacement is reported under the order's
+        /// own client order id, linked by the old venue order id alone, and the old order's end is
+        /// not reported at all, whether the order was amended by this client or not, as it would
+        /// end the order.
+        #[test]
+        fn a_replacement_of_an_amend_is_reported_under_the_orders_own_client_order_id() {
+            let mut stream = Stream::new();
+            drop(stream.amends.register(OLD.into()).unwrap());
+            assert_eq!(stream.feed(&old_new()).len(), 1);
+
+            assert!(stream.feed(&pending_replace()).is_empty());
+            let accepted = stream.feed(&accepted());
+            let [event] = accepted.as_slice() else {
+                panic!("the replacement: {accepted:?}");
+            };
+            let replacement = report(event);
+            assert_eq!(replacement.order.key.cid, ClientOrderId::new(LOGICAL));
+            assert_eq!(
+                venue_id(replacement),
+                &VenueOrderId::Assigned(OrderId::new(NEW))
+            );
+            assert_eq!(
+                replacement.replaces,
+                Some(Replaces::new(OrderId::new(OLD))),
+                "the client order id is unchanged, so the link names none"
+            );
+
+            assert!(
+                stream.feed(&replaced()).is_empty(),
+                "the end of the order replaced would end the order"
+            );
+            assert!(
+                stream.replaces.take_reads().is_empty(),
+                "the replacement was reported, so nothing is read"
+            );
+            assert!(stream.known.lock().contains(&ClientOrderId::new(LOGICAL)));
+        }
+
+        /// A `replaced` of an order this client amended, with the replacement not yet seen, as an
+        /// equity's replace goes: nothing is held or reported, and the replacement is read so it
+        /// is reported, linked, without the end.
+        #[test]
+        fn a_replaced_alone_of_an_amend_asks_for_the_replacement_and_reports_no_end() {
+            let mut stream = Stream::new();
+            drop(stream.amends.register(OLD.into()).unwrap());
+            assert_eq!(stream.feed(&old_new()).len(), 1);
+
+            assert!(stream.feed(&replaced()).is_empty());
+            assert!(stream.feed(&replaced()).is_empty(), "a replay");
+            assert_eq!(
+                stream.replaces.take_reads(),
+                vec![SmolStr::new(NEW)],
+                "read once"
+            );
+            assert_eq!(
+                stream.replaces.next_deadline(),
+                None,
+                "nothing is held, so no hold runs out and reports the end"
+            );
+            assert!(
+                stream
+                    .replaces
+                    .expire(tokio::time::Instant::now() + Duration::from_secs(3_600))
+                    .is_empty()
+            );
+
+            // The read of the replacement is reported, linked to the order replaced.
+            let order: AlpacaOrderResponse = serde_json::from_value(serde_json::json!({
+                "id": NEW, "client_order_id": DERIVED, "symbol": "BTC/USD", "qty": "0.02",
+                "filled_qty": "0", "status": "new", "side": "buy", "type": "limit",
+                "time_in_force": "gtc", "limit_price": "1001",
+                "created_at": "2026-12-13T01:46:40Z", "replaces": OLD
+            }))
+            .unwrap();
+            let events = replacement_read_events(
+                &SmolStr::new(NEW),
+                Ok(Some(order)),
+                &mut stream.replaces,
+                tokio::time::Instant::now(),
+            );
+            let [event] = events.as_slice() else {
+                panic!("the replacement alone: {events:?}");
+            };
+            assert_eq!(report(event).order.key.cid, ClientOrderId::new(LOGICAL));
+            assert_eq!(
+                report(event).replaces,
+                Some(Replaces::new(OrderId::new(OLD)))
+            );
+
+            // A read that names no order it replaces is linked to the one whose `replaced` asked
+            // for it.
+            let mut stream = Stream::new();
+            drop(stream.amends.register(OLD.into()).unwrap());
+            stream.feed(&replaced());
+            let unlinked: AlpacaOrderResponse = serde_json::from_value(serde_json::json!({
+                "id": NEW, "client_order_id": DERIVED, "symbol": "BTC/USD", "qty": "0.02",
+                "filled_qty": "0", "status": "new", "side": "buy", "type": "limit",
+                "time_in_force": "gtc", "limit_price": "1001",
+                "created_at": "2026-12-13T01:46:40Z"
+            }))
+            .unwrap();
+            let events = replacement_read_events(
+                &SmolStr::new(NEW),
+                Ok(Some(unlinked)),
+                &mut stream.replaces,
+                tokio::time::Instant::now(),
+            );
+            assert_eq!(
+                report(&events[0]).replaces,
+                Some(Replaces::new(OrderId::new(OLD)))
+            );
+        }
+
+        /// A `replaced` of an order this client did not amend is still reported as an end, with the
+        /// replacement linked by both ids: the suppression is for this client's own amends.
+        #[test]
+        fn a_replaced_of_an_order_not_amended_here_is_still_reported_ended() {
+            let mut stream = Stream::new();
+            assert_eq!(stream.feed(&old_new()).len(), 1);
+            let replacement = frame(
+                "accepted",
+                NEW,
+                "elsewhere-cid",
+                "accepted",
+                r#","replaces":"id-old""#,
+            );
+            assert!(stream.feed(&pending_replace()).is_empty());
+            assert_eq!(stream.feed(&replacement).len(), 1);
+
+            let ended = stream.feed(&replaced());
+            assert_eq!(ended.len(), 1, "{ended:?}");
+        }
+
+        /// A replacement of this client's amend that Alpaca rejects is reported to no one, and
+        /// does not end the order, whether or not the amend is still in flight; one with another
+        /// client order id, or of an order this client did not amend, is still reported as ending,
+        /// as before.
+        #[test]
+        fn a_rejected_replacement_of_an_amend_is_not_reported() {
+            let rejected =
+                |cid: &str| frame("rejected", NEW, cid, "rejected", r#","replaces":"id-old""#);
+            let mut stream = Stream::new();
+            assert_eq!(stream.feed(&old_new()).len(), 1);
+            let not_amended = stream.feed(&rejected(DERIVED));
+            assert_eq!(
+                not_amended.len(),
+                1,
+                "no amend of the order: {not_amended:?}"
+            );
+
+            // Answered: the order stays remembered as amended.
+            drop(stream.amends.register(OLD.into()).unwrap());
+            assert!(stream.feed(&rejected(DERIVED)).is_empty());
+
+            let elsewhere = stream.feed(&rejected("elsewhere-cid"));
+            assert_eq!(elsewhere.len(), 1, "{elsewhere:?}");
+            assert_eq!(
+                report(&elsewhere[0]).order.key.cid,
+                ClientOrderId::new("elsewhere-cid")
+            );
+        }
+
+        /// The stream's events are what an amend waits for, read before the event is converted.
+        #[tokio::test]
+        async fn the_streams_events_prove_an_amend_in_flight() {
+            let mut stream = Stream::new();
+            let mut guard = stream.amends.register(OLD.into()).unwrap();
+            stream.feed(&accepted());
+            assert!(
+                guard.proof(Duration::from_millis(30)).await.is_none(),
+                "the replacement's first event is not the end of the replace"
+            );
+            stream.feed(&replaced());
+            assert!(
+                guard.proof(Duration::from_millis(50)).await.is_some(),
+                "replaced"
+            );
+
+            let mut stream = Stream::new();
+            let mut guard = stream.amends.register(OLD.into()).unwrap();
+            stream.feed(&frame("order_replace_rejected", OLD, LOGICAL, "new", ""));
+            assert!(guard.proof(Duration::from_millis(50)).await.is_some());
+
+            let mut stream = Stream::new();
+            let mut guard = stream.amends.register(OLD.into()).unwrap();
+            stream.feed(&frame("new", "unrelated", "x", "new", ""));
+            assert!(guard.proof(Duration::from_millis(30)).await.is_none());
+        }
+
+        /// A final fill of the order amended shows it filled first, refusing the amend, also when
+        /// the stream drops it as a duplicate, as it does a fill that fill recovery already
+        /// recorded.
+        #[tokio::test]
+        async fn a_final_fill_dropped_as_a_duplicate_still_refuses_an_amend() {
+            let final_fill = format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"fill","timestamp":"2026-12-13T01:46:41Z","price":"1000","qty":"0.02","execution_id":"exec-final","order":{{"id":"{OLD}","client_order_id":"{LOGICAL}","symbol":"BTC/USD","qty":"0.02","filled_qty":"0.02","side":"buy","type":"limit","time_in_force":"gtc","limit_price":"1000","status":"filled"}}}}}}"#
+            );
+            let mut stream = Stream::new();
+            assert!(
+                !stream.feed(&final_fill).is_empty(),
+                "reported the first time"
+            );
+            let mut guard = stream.amends.register(OLD.into()).unwrap();
+            assert!(
+                stream.feed(&final_fill).is_empty(),
+                "dropped as a duplicate the second time"
+            );
+            assert_eq!(
+                guard.proof(Duration::from_millis(50)).await,
+                Some(amend::Proof::Refused(amend::Refusal::OldFilled))
+            );
+        }
+
+        /// A fill of the replacement is reported under the order's own client order id, the trade
+        /// and the order's snapshot both.
+        #[test]
+        fn a_fill_of_a_replacement_carries_the_orders_own_client_order_id() {
+            let mut stream = Stream::new();
+            let events = stream.feed(&fill(NEW, DERIVED, r#","replaces":"id-old""#));
+            let [trade, snapshot] = events.as_slice() else {
+                panic!("a trade and a snapshot: {events:?}");
+            };
+            let AccountEventKind::Trade(trade) = &trade.kind else {
+                panic!("a trade: {trade:?}");
+            };
+            assert_eq!(
+                trade.client_order_id,
+                Some(ClientOrderId::new(LOGICAL)),
+                "the trade names the order by its own id"
+            );
+            assert_eq!(report(snapshot).order.key.cid, ClientOrderId::new(LOGICAL));
+            assert_eq!(
+                report(snapshot).replaces,
+                Some(Replaces::new(OrderId::new(OLD)))
+            );
+        }
+
+        /// Only a replacement is read back: an order that replaces none keeps a client order id of
+        /// the same shape, on the stream and on a REST read.
+        #[test]
+        fn only_an_order_that_replaces_another_is_read_back() {
+            let mut stream = Stream::new();
+            let events = stream.feed(&frame("new", NEW, DERIVED, "new", ""));
+            assert_eq!(
+                report(&events[0]).order.key.cid,
+                ClientOrderId::new(DERIVED)
+            );
+
+            let read = |replaces: Option<&str>| {
+                let order: AlpacaOrderResponse = serde_json::from_value(serde_json::json!({
+                    "id": NEW, "client_order_id": DERIVED, "symbol": "BTC/USD", "qty": "0.02",
+                    "filled_qty": "0", "status": "new", "side": "buy", "type": "limit",
+                    "time_in_force": "gtc", "limit_price": "1001",
+                    "created_at": "2026-12-13T01:46:40Z", "replaces": replaces
+                }))
+                .unwrap();
+                convert_open_order(&order).unwrap()
+            };
+            let replacement = read(Some(OLD));
+            assert_eq!(replacement.order.key.cid, ClientOrderId::new(LOGICAL));
+            assert_eq!(replacement.replaces, Some(Replaces::new(OrderId::new(OLD))));
+            assert_eq!(
+                read(None).order.key.cid,
+                ClientOrderId::new(DERIVED),
+                "a listed order that replaces none"
             );
         }
     }

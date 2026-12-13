@@ -237,6 +237,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and positive is refused with the new `ImpliedVolatilityError::InvalidGuess`. The rustdoc shows
   how to seed a chain strike by strike.
 
+- **Alpaca amends a working order through a replace** (`rustrade-execution`, feature `alpaca`).
+  `AlpacaClient` now declares and carries amends of the price, the total quantity (up or down) and
+  the stop price, several at once, through `PATCH /v2/orders/{id}`, which replaces the order under a
+  new order id at the back of the queue (`keeps_id: false`, `AmendPriority::Lost`). The answer names
+  the new order id, with the old one in `Amended::previous_id`. Only what the amend changes is sent,
+  never the time in force.
+  - **The order keeps its client order id.** Each replacement is sent a client order id derived from
+    the order's own, `<id>~<token>`, since Alpaca refuses an id an earlier order used, and every
+    report maps it back: the account stream's (a fill's trade too), `account_snapshot`,
+    `fetch_open_orders` and the lookups report a replacement under the order's own id, linked to the
+    order replaced by its order id alone. Only an order that replaces another is read back, and only
+    when its id ends in `~` and base-36 digits.
+  - **The end of the order replaced is not reported** for a replace this client's amend made, as it
+    would end the order, and a replacement Alpaca rejects is reported to no one. A replace made by
+    another session is reported as before. `fetch_ended_orders` reads the replacement of an order it
+    finds replaced and follows it when its client order id maps back to the one asked about, as an
+    amend of this client's leaves it, so a lookup of an order whose amend's answer was lost does not
+    read it as cancelled, whether or not this process sent the amend. Another session's replace is
+    read but not followed.
+  - **Answered on proof, not on Alpaca's 200**, which Alpaca documents as not guaranteeing the
+    replace: `replaced` on the old order, on the account stream, is a made amend, as the end of the
+    replace (Alpaca refuses to cancel either order before it, which took over 12 s on crypto
+    paper); the replacement's first event settles nothing, though it is reported as usual.
+    `order_replace_rejected`, a rejected replacement or the old order filling first is
+    `OrderError::Rejected`, the order unchanged. With no proof within 10 seconds the orders are read
+    once, and what is still unsettled is `OrderError::Connectivity`, which the manager's lookup
+    settles. The request is never sent again.
+  - **Refused unsent** with `AmendRefusal::Venue`: a trailing stop, a change of quantity of an
+    equity order whose old or new quantity is fractional, and an order whose derived client order id
+    would pass Alpaca's 128 characters.
+  - **A cancel waits for an amend in flight** and then cancels whichever order is live, and a
+    cancel Alpaca refuses as the order already `replaced` follows `replaced_by` and cancels the
+    replacement once. A cancel Alpaca refuses because a replace is unfinished ("pending
+    replacement") waits for the amend's `replaced` and is sent once more to the order then live;
+    for a replace that is not this client's amend, it is answered `ApiError::OrderRejected`, the
+    order unchanged and working, never `OrderNotLive`.
+
 - **Hyperliquid amends a working order through modify** (`rustrade-execution`, feature
   `hyperliquid`). `HyperliquidClient` and `HyperliquidSpotClient` now declare and carry amends of
   the price, the total quantity (up or down) and the trigger price, several at once, through

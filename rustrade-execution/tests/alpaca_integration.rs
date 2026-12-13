@@ -1215,6 +1215,168 @@ async fn test_a_replaced_crypto_order_is_followed() {
     .await;
 }
 
+/// Amend a resting crypto order through the client: the answer is the replacement under a new
+/// order id, naming the old one, and the account stream reports the order under its own client
+/// order id at the new order id, without ever reporting the client order id Alpaca was sent or an
+/// end of the order replaced. Cancels what it placed, also when a step fails.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
+    use rustrade_execution::order::{
+        OrderEvent,
+        amend::{AmendPatch, AmendTarget, RequestAmend},
+        request::{ReduceOnly, RequestCancel},
+    };
+
+    init_logging();
+    let client = AlpacaClient::new(test_config());
+    let instrument = btc_instrument();
+    let instruments = [instrument.clone()];
+    let mut stream = client
+        .account_stream(&[], &instruments)
+        .await
+        .expect("account_stream failed");
+    let cid = ClientOrderId::new(format!("test-amend-{}", Timestamp::now().as_millisecond()));
+    let key = || OrderKey {
+        exchange: ExchangeId::AlpacaBroker,
+        instrument: &instrument,
+        strategy: StrategyId::new("test-strategy"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+
+    let response = client
+        .open_order(OrderEvent {
+            key: key(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1000.00)),
+                dec!(0.01),
+                OrderKind::Limit,
+                time_in_force,
+            ),
+        })
+        .await;
+    // From here until the order is cancelled, a failure cancels what rests before panicking.
+    let OrderState::Active(ActiveOrderState::Open(open)) = &response.state else {
+        eprintln!("the BTC/USD limit order did not rest: {:?}", response.state);
+        cancel_open_orders(&client, &instrument).await;
+        panic!("the BTC/USD limit order did not rest: {:?}", response.state);
+    };
+
+    let answer = client
+        .amend_order(OrderEvent {
+            key: key(),
+            state: RequestAmend::new(
+                open.id.clone(),
+                AmendPatch::default().with_price(dec!(1001.00)),
+                AmendTarget {
+                    side: Side::Buy,
+                    price: Some(dec!(1000.00)),
+                    quantity: dec!(0.01),
+                    kind: OrderKind::Limit,
+                    time_in_force,
+                    reduce_only: Some(ReduceOnly::No),
+                },
+                Decimal::ZERO,
+            ),
+        })
+        .await;
+    let amended = match answer.state {
+        Ok(amended) => amended,
+        Err(error) => {
+            eprintln!("the amend was not made: {error:?}");
+            cancel_open_orders(&client, &instrument).await;
+            panic!("the amend was not made: {error:?}");
+        }
+    };
+    let VenueOrderId::Assigned(new_id) = amended.open.id.clone() else {
+        cancel_open_orders(&client, &instrument).await;
+        panic!("the replacement has an order id: {amended:?}");
+    };
+    println!("amended: {:?} -> {new_id}", amended.previous_id);
+    assert_eq!(amended.previous_id, Some(open.id.clone()));
+    assert_ne!(amended.open.id, open.id);
+    assert_eq!(amended.price, Some(dec!(1001.00)));
+    assert_eq!(amended.quantity, dec!(0.01));
+
+    // The stream's reports of either order, until the replacement is reported: Alpaca was seen to
+    // take over twelve seconds to finish a crypto replace.
+    let mut streamed = Vec::new();
+    let window = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = stream.next().await {
+            let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
+                continue;
+            };
+            let report = snapshot.0;
+            if report.order.key.instrument != instrument {
+                continue;
+            }
+            let at_new = matches!(
+                &report.order.state,
+                OrderState::Active(ActiveOrderState::Open(open))
+                    if open.id == VenueOrderId::Assigned(new_id.clone())
+            );
+            streamed.push(report);
+            if at_new {
+                break;
+            }
+        }
+    })
+    .await;
+    if window.is_err() {
+        println!("the stream did not report the replacement within 30 seconds");
+    }
+
+    // The amend is answered once the replace has finished, so the first cancel is expected to be
+    // accepted; it is sent again in case Alpaca, which refuses to cancel either order of a replace
+    // it has not finished, still refuses.
+    let mut cancelled = None;
+    for _ in 0..30 {
+        let answer = client
+            .cancel_order(OrderEvent {
+                key: key(),
+                state: RequestCancel {
+                    id: Some(VenueOrderId::Assigned(new_id.clone())),
+                },
+            })
+            .await;
+        if answer.state.is_ok() {
+            cancelled = Some(answer);
+            break;
+        }
+        println!("cancel refused, trying again: {:?}", answer.state);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if cancelled.is_none() {
+        cancel_open_orders(&client, &instrument).await;
+    }
+    await_no_open_orders(&client, &instrument).await;
+
+    assert!(window.is_ok(), "the replacement is reported: {streamed:#?}");
+    assert!(
+        streamed.iter().all(|report| report.order.key.cid == cid),
+        "every report names the order by its own client order id: {streamed:#?}"
+    );
+    let at_new = streamed.last().expect("the replacement is reported");
+    assert_eq!(
+        at_new.replaces,
+        Some(Replaces::new(match &open.id {
+            VenueOrderId::Assigned(id) => id.clone(),
+            other => panic!("the order has an order id: {other:?}"),
+        })),
+        "the replacement is linked by order id alone: {at_new:#?}"
+    );
+    assert!(
+        !streamed
+            .iter()
+            .any(|report| matches!(&report.order.state, OrderState::Inactive(_))),
+        "the order replaced is not reported ended: {streamed:#?}"
+    );
+    assert!(cancelled.is_some(), "the replacement was cancelled");
+}
+
 /// A replaced equity order is followed (see [`assert_a_replaced_order_is_followed`]). In regular
 /// hours Alpaca streams only `replaced` for the old order and nothing for the replacement, so
 /// the client reads the replacement over REST before it reports the old order ended.

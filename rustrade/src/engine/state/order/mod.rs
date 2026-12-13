@@ -6313,6 +6313,76 @@ mod tests {
             assert_eq!(orders.get(&old_cid()).unwrap().price, Some(dec!(3)));
         }
 
+        /// A venue that amends an order by replacing it, and reports the replacement under the
+        /// order's own client order id: the replacement's report, linked by the old venue order
+        /// id alone, and the amend's answer, which names it as `previous_id`, reach the order in
+        /// either order and leave one order working under the new id with the amend's terms. The
+        /// end of the order replaced, under the same client order id and the old id, is ignored
+        /// whenever it arrives, so a venue that sends it does not end the order.
+        #[test]
+        fn a_replacement_under_the_same_client_order_id_and_the_answer_agree_in_either_order() {
+            let linked = || {
+                report(
+                    old_cid(),
+                    OrderState::active(working("2", 1, dec!(0.5))),
+                    Some(Replaces::new(id("1"))),
+                )
+            };
+            let old_ended = || report(old_cid(), cancelled("1", 2), None);
+            let committed = |orders: &Orders<ExchangeId, u64>, case: &str| {
+                let tracked = orders.tracked(&old_cid()).expect(case);
+                assert_eq!(tracked.order.price, Some(dec!(4)), "{case}");
+                assert_eq!(
+                    tracked.order.state,
+                    ActiveOrderState::Open(working("2", 2, dec!(0.5))),
+                    "{case}"
+                );
+                assert_eq!(tracked.superseded_ids(), [id("1")], "{case}");
+            };
+
+            // The replacement's report first: the order moves to the new id, the amend still in
+            // flight, then the answer commits it.
+            let mut orders = tracked_as(
+                old_cid(),
+                ActiveOrderState::Open(working("1", 0, dec!(0.5))),
+            );
+            orders.record_in_flight_amend(&amend_request(), TIME_SENT);
+            apply(&mut orders, &linked());
+            let ActiveOrderState::AmendInFlight(amend) = state_of(&orders, &old_cid()) else {
+                panic!("the amend is still in flight");
+            };
+            assert_eq!(amend.order.id, VenueOrderId::Assigned(id("2")));
+            assert_eq!(amend.patch, AmendPatch::default().with_price(dec!(4)));
+            let ended = apply(&mut orders, &old_ended());
+            assert!(!ended.retired, "the end of the order replaced is ignored");
+            assert!(
+                matches!(
+                    state_of(&orders, &old_cid()),
+                    ActiveOrderState::AmendInFlight(_)
+                ),
+                "still in flight after the end of the order replaced"
+            );
+            orders.update_from_amend_response(&amend_answer("1", "2"));
+            committed(&orders, "replacement first");
+            apply(&mut orders, &old_ended());
+            committed(&orders, "replacement first, end after the answer");
+
+            // The answer first, then the replacement's report, which changes nothing, and the end
+            // of the order replaced, which is ignored.
+            let mut orders = tracked_as(
+                old_cid(),
+                ActiveOrderState::Open(working("1", 0, dec!(0.5))),
+            );
+            orders.record_in_flight_amend(&amend_request(), TIME_SENT);
+            orders.update_from_amend_response(&amend_answer("1", "2"));
+            committed(&orders, "answer first");
+            apply(&mut orders, &linked());
+            committed(&orders, "answer first, replacement after");
+            let ended = apply(&mut orders, &old_ended());
+            assert!(!ended.retired);
+            committed(&orders, "answer first, end after");
+        }
+
         /// The ids replaced are kept to a bound, oldest forgotten first, and the id the order is
         /// addressed by is never among them.
         #[test]
