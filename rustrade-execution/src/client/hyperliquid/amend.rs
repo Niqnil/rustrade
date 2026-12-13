@@ -296,6 +296,8 @@ pub(super) fn record_amend(
 }
 
 #[cfg(test)]
+// Test code: panics on bad input are acceptable
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::order::{amend::AmendPatch, request::ReduceOnly};
