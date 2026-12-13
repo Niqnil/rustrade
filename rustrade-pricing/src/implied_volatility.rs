@@ -1330,6 +1330,27 @@ mod model_tests {
     }
 
     #[test]
+    fn a_refused_european_estimate_is_searched_below_without_pricing_the_range_top() {
+        // The model prices ten times the volatility, so the answer for 8.0 is 0.08, while the
+        // European estimate's top is about 0.4, above the refusal at 0.2. The top is sought
+        // between the floor and that estimate; the range's top is never priced.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default();
+        let hint = european_hint(&inputs, 8.0, &config).unwrap();
+        assert!(
+            hint * EUROPEAN_HINT_SCALE + EUROPEAN_HINT_MARGIN > 0.2,
+            "{hint}"
+        );
+        let model = Recording::new(Refusing {
+            slope: 100.0,
+            refuse_above: 0.2,
+        });
+        let solved = implied_volatility(&model, &inputs, 8.0, &config).unwrap();
+        assert!((solved - 0.08).abs() < 1e-9, "{solved}");
+        assert!(!model.priced().contains(&config.max_volatility));
+    }
+
+    #[test]
     fn a_seeded_search_that_meets_a_refused_volatility_falls_back_to_the_unseeded_one() {
         // Widening up from 0.3 reaches 1.36, which the model refuses. The seeded search never
         // prices the range's floor; the unseeded one starts there.
