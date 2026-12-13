@@ -1066,7 +1066,8 @@ impl TimeInForceRules {
 /// - **Crossing the market.** An amend whose new price crosses the market trades as a taker, as an
 ///   arriving limit order does, and what is left rests at the new price. A post-only order's
 ///   amend that would cross is refused instead, and under
-///   [`cancels_first`](AmendConfig::cancels_first) the order ends with it.
+///   [`cancels_first`](AmendConfig::cancels_first) the order ends with it, as it does on a
+///   refusal for the new order's bounds or the balance it needs.
 /// - **Reported.** The account stream reports the amended order's snapshot, stating every term,
 ///   with its [`Open::time_exchange`](crate::order::state::Open::time_exchange) stamped at the
 ///   amend whichever way it ranks.
@@ -1144,17 +1145,27 @@ pub struct AmendConfig {
     /// with the new terms, so that an amend it refuses for the new order ends the order, as
     /// Hyperliquid's does.
     ///
-    /// The refusal that ends the order here is the one measured on Hyperliquid: a post-only
-    /// order's amend whose new price the market crosses
-    /// ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity)).
-    /// The amend is answered
-    /// [`OrderError::AmendEndedOrder`], and the
+    /// The new order is the part left to fill, so the instrument's
+    /// [`OrderRules`](crate::rules::OrderRules) are checked against that rather than the total.
+    /// The refusals that end the order are those of the new order's own terms, which such a venue
+    /// checks only after the cancel, as measured on Hyperliquid:
+    /// - a post-only order's price the market crosses
+    ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity));
+    /// - a quantity or notional outside the rules' bounds, such as below a minimum order value;
+    /// - a want of balance or margin, or a borrow it would need refused.
+    ///
+    /// The amend is answered [`OrderError::AmendEndedOrder`], the venue's reason in
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue) for all but the first, and the
     /// account stream reports what the order held released, then the order cancelled with
     /// [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused). Every other
-    /// refusal leaves the order as it was, though a venue that cancels first may end the order on
-    /// some of them too. A change through
+    /// refusal leaves the order as it was: of the amend itself, a price outside the venue's band
+    /// (which Hyperliquid checks before it cancels), the market or session, and a value off the
+    /// instrument's precision (which a live client checks before it sends). A change through
     /// [`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)
     /// is refused without ending the order.
+    ///
+    /// The rules have no exemption for a reduce-only order, which Hyperliquid takes below its
+    /// minimum order value: with a minimum notional set, such an amend ends the order here.
     pub cancels_first: bool,
 }
 
@@ -1236,8 +1247,8 @@ impl AmendConfig {
         Self { priority, ..self }
     }
 
-    /// With [`cancels_first`](Self::cancels_first): whether a refused amend of a post-only order
-    /// that would take liquidity ends the order.
+    /// With [`cancels_first`](Self::cancels_first): whether an amend whose new order the venue
+    /// refuses ends the order.
     #[must_use]
     pub fn with_cancels_first(self, cancels_first: bool) -> Self {
         Self {

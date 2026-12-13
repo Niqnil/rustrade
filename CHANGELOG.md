@@ -270,10 +270,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AmendPriority::Lost` says every amend sends the order to the back of the queue, as on a venue
   that amends by replacing the order. `AmendConfig::priority` sets the rule the simulated venue
   applies and its client declares (`KeptOnQuantityDecrease` by default, as before), and
-  `AmendConfig::cancels_first` makes a post-only amend the market would cross end the order, as
-  Hyperliquid's does: answered `AmendEndedOrder(WouldTakeLiquidity)`, its hold released, and the
-  order reported cancelled with `EndReason::AmendRefused`. Other refusals, and changes through
-  `modify_externally`, still leave the order as it was.
+  `AmendConfig::cancels_first` makes an amend whose new order is refused end the order, as
+  Hyperliquid's does: a post-only price the market would cross, a quantity or notional outside the
+  order rules' bounds (checked on the part left to fill, which is what such a venue places), or a
+  want of balance or margin. The amend is answered `AmendEndedOrder`, the hold is released, and the
+  order is reported cancelled with `EndReason::AmendRefused`. Other refusals (of the amend itself,
+  a price outside the band, a value off the precision), and changes through `modify_externally`,
+  still leave the order as it was.
 
 - **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient`
   now declares and carries amends through IB's modify, sent under the order's IB order id: the

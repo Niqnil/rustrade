@@ -851,15 +851,49 @@ fn a_venue_that_cancels_first_ends_a_post_only_order_whose_amend_would_take() {
     );
 }
 
-/// Only that refusal ends the order: another refusal on a venue that cancels first, and a change
-/// from outside, leave it as it was.
+/// On a venue that cancels first, a refusal of the new order's terms ends the order too: here a
+/// want of balance, answered with the venue's reason, the hold released and the order reported
+/// cancelled for the refused amend.
 #[test]
-fn a_venue_that_cancels_first_keeps_the_order_on_any_other_refusal() {
+fn a_venue_that_cancels_first_ends_the_order_when_the_new_one_is_unaffordable() {
+    let mut venue = cancelling_first_with_a_maker();
+    let free = free_quote(&venue);
+
+    let outcome = amend(&mut venue, "resting", quantity("30"));
+
+    let Err(OrderError::AmendEndedOrder(AmendRefusal::Venue(reason))) = &outcome.response.state
+    else {
+        panic!("expected the order ended, got {:?}", outcome.response.state);
+    };
+    assert!(reason.contains("Available Balance"), "{reason}");
+    assert!(venue.account.orders().get(&cid("resting")).is_none());
+    assert_eq!(free_quote(&venue), free + d("48009.6"));
+    let [balance, reported] = outcome.events.as_slice() else {
+        panic!("the release and the end are reported: {:?}", outcome.events);
+    };
+    assert!(
+        matches!(balance.kind, AccountEventKind::BalanceSnapshot(_)),
+        "{balance:?}"
+    );
+    assert!(
+        matches!(
+            &order_of(reported).state,
+            OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                if cancelled.reason == Some(EndReason::AmendRefused)
+        ),
+        "{reported:?}"
+    );
+}
+
+/// A refusal such a venue makes before it cancels leaves the order as it was: of the amend
+/// itself, and any change from outside.
+#[test]
+fn a_venue_that_cancels_first_keeps_the_order_on_a_refusal_of_the_amend_itself() {
     let mut venue = cancelling_first_with_a_maker();
     let (before, free) = (resting(&venue, "resting"), free_quote(&venue));
     assert!(matches!(
-        refusal(&amend(&mut venue, "resting", quantity("30"))),
-        OrderError::Rejected(ApiError::BalanceInsufficient(..))
+        refusal(&amend(&mut venue, "resting", price("48000"))),
+        OrderError::AmendRefused(_)
     ));
     assert_eq!(
         (resting(&venue, "resting"), free_quote(&venue)),
@@ -872,6 +906,54 @@ fn a_venue_that_cancels_first_keeps_the_order_on_any_other_refusal() {
         Err(OrderError::AmendRefused(AmendRefusal::WouldTakeLiquidity))
     ));
     assert_eq!(resting(&venue, "maker"), maker);
+    let _ = venue.modify_externally(&cid("maker"), quantity("30"));
+    assert_eq!(resting(&venue, "maker"), maker);
+}
+
+/// A venue that cancels first places the part left to fill as the new order, so its rules are
+/// checked on that: an amend whose total passes a minimum notional but whose remainder does not
+/// ends the order there, and is made on a venue that amends in place.
+#[test]
+fn a_venue_that_cancels_first_checks_the_rules_on_the_part_left_to_fill() {
+    for cancels_first in [false, true] {
+        let mut config =
+            spot_config_with_fill("10", "1000000", maker_taker_fee(), SimFillConfig::default())
+                .with_order_rules(instrument_name(), {
+                    use crate::rules::{OrderRules, ValueRule};
+                    let none = ValueRule::new(d("0"), d("0"), d("0"));
+                    OrderRules::new(none, none, none, ValueRule::new(d("10000"), d("0"), d("0")))
+                });
+        config.amend = AmendConfig::FULL.with_cancels_first(cancels_first);
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+        advance(&mut venue, time(1));
+        let outcome = venue.open_order(limit_request("resting", Side::Buy, "1", "48000", gtc()));
+        assert_eq!(outcome.events.len(), 1, "{:?}", outcome.response.state);
+        offer_only(&mut venue, "0.4");
+        // 0.4 bought at 49,100, 0.6 left resting at 49,200.
+        assert_eq!(
+            amended(&amend(&mut venue, "resting", price("49200")))
+                .open
+                .filled_quantity,
+            d("0.4")
+        );
+
+        // A total of 0.6, worth 29,520, of which 0.2, worth 9,840, is left.
+        let outcome = amend(&mut venue, "resting", quantity("0.6"));
+
+        if cancels_first {
+            assert!(
+                matches!(
+                    outcome.response.state,
+                    Err(OrderError::AmendEndedOrder(AmendRefusal::Venue(_)))
+                ),
+                "{:?}",
+                outcome.response.state
+            );
+            assert!(venue.account.orders().get(&cid("resting")).is_none());
+        } else {
+            assert_eq!(amended(&outcome).quantity, d("0.6"));
+        }
+    }
 }
 
 /// Under [`AmendPriority::Lost`] even a quantity decrease, which otherwise keeps the order's

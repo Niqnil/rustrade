@@ -604,6 +604,47 @@ fn an_external_amend_is_checked_too() {
     );
 }
 
+/// On a venue that cancels before it places the amended order, an amend refused for the new
+/// order's bounds ends the order, while one refused for a value off the grid, which a live client
+/// refuses before it sends, leaves it as it was.
+#[test]
+fn a_venue_that_cancels_first_ends_the_order_on_a_bounds_refusal_only() {
+    let config = ruled_config(rules()).with_amend(AmendConfig::FULL.with_cancels_first(true));
+    let mut venue = venue_at(&config, "100");
+    let outcome = venue.open_order(limit_request("resting", Side::Buy, "1", "90", gtc()));
+    assert!(rested_open(&outcome).filled_quantity.is_zero());
+    advance(&mut venue, time(2));
+    let held = |venue: &SimulatedVenue| {
+        venue
+            .account
+            .orders()
+            .get(&ClientOrderId::new("resting"))
+            .cloned()
+    };
+    let before = held(&venue);
+
+    let outcome = amend(&mut venue, "resting", price("89.995"));
+    assert_eq!(
+        amend_refusal(&outcome),
+        off_grid(OrderField::Price, "89.995", "0.01")
+    );
+    assert_eq!(held(&venue), before);
+
+    // A quantity of 0.05 at 90 is a notional of 4.5.
+    let outcome = amend(
+        &mut venue,
+        "resting",
+        AmendPatch::default().with_quantity(d("0.05")),
+    );
+    assert_eq!(
+        outcome.response.state,
+        Err(OrderError::AmendEndedOrder(AmendRefusal::Venue(
+            out_of_bounds(OrderField::Notional, Bound::Min, "5", "4.50").to_string()
+        )))
+    );
+    assert_eq!(held(&venue), None);
+}
+
 // --- The amend rule ----------------------------------------------------------------------------
 
 /// [`ruled_config`] under `rules()` with `amend` as its amend rule and `config_amend` as its amend

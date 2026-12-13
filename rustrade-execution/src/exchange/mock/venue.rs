@@ -6391,27 +6391,24 @@ impl SimulatedVenue {
             ))));
         }
 
-        let answer =
-            match self.amend_on_book(order, reservation, amended, Some(amends), None, events) {
-                // A venue that cancels the order before placing it again with the new terms: the
-                // cancel stands. The book refused before moving anything, so the order rests as it
-                // was until it is cancelled here.
-                Err(OrderError::AmendRefused(refusal @ AmendRefusal::WouldTakeLiquidity))
-                    if self.amend.cancels_first =>
-                {
-                    let Some((ended, cancelled)) =
-                        self.cancel_resting(cid, EndReason::AmendRefused)
-                    else {
-                        unreachable!("SimulatedVenue refused an amend of {cid}, which it holds");
-                    };
-                    events.extend(ended);
-                    events.push(self.build_account_event(Snapshot(booked_report(
-                        cancelled.map_state(OrderState::inactive),
-                    ))));
-                    return Err(OrderError::AmendEndedOrder(refusal));
-                }
-                answer => answer?,
+        let answer = self.amend_on_book(order, reservation, amended, Some(amends), None, events);
+        // A venue that cancels the order before placing it again with the new terms: when it
+        // refuses the new order, the cancel stands. The book refused before moving anything, so
+        // the order rests as it was until it is cancelled here.
+        if self.amend.cancels_first
+            && let Err(error) = &answer
+            && let Some(refusal) = new_order_refusal(error)
+        {
+            let Some((ended, cancelled)) = self.cancel_resting(cid, EndReason::AmendRefused) else {
+                unreachable!("SimulatedVenue refused an amend of {cid}, which it holds");
             };
+            events.extend(ended);
+            events.push(self.build_account_event(Snapshot(booked_report(
+                cancelled.map_state(OrderState::inactive),
+            ))));
+            return Err(OrderError::AmendEndedOrder(refusal));
+        }
+        let answer = answer?;
         // Counted only now the amend is made: a refused one takes none of the limit. An order the
         // amend filled outright has left the book, and is not counted.
         self.account.count_amend(cid);
@@ -6474,9 +6471,15 @@ impl SimulatedVenue {
         let refuse = |reason: String| OrderError::AmendRefused(AmendRefusal::Venue(reason));
 
         self.check_amendable_on_book(cid, instrument)?;
-        // The whole order as amended, as a new order arriving with its terms is checked.
+        // The whole order as amended, as a new order arriving with its terms is checked. A venue
+        // that cancels first places the part left to fill as a new order, so that is checked.
         if let Some(rules) = self.order_rules.get(instrument) {
-            rules.check(amended.side, amended.kind, amended.price, amended.quantity)?;
+            let quantity = if self.amend.cancels_first {
+                amended.quantity - order.state.filled_quantity
+            } else {
+                amended.quantity
+            };
+            rules.check(amended.side, amended.kind, amended.price, quantity)?;
             if let (Some(made), AmendRule::AtMost(max)) = (amends, rules.amend)
                 && made >= max.get()
             {
@@ -11254,6 +11257,31 @@ fn first_unseeded_order_id(account: &AccountState) -> u128 {
         .filter_map(|id| id.0.parse::<u64>().ok())
         .max()
         .map_or(0, |highest| u128::from(highest) + 1)
+}
+
+/// What a venue that cancels an order before placing it again with an amend's terms
+/// ([`AmendConfig::cancels_first`](crate::client::mock::AmendConfig::cancels_first)) answers when
+/// it refuses the new order, `error` being the amend's refusal: the order has then ended. Only a
+/// refusal of the new order's own terms, which such a venue checks after the cancel:
+/// - a post-only price the market crosses;
+/// - a quantity or notional outside the instrument's bounds ([`OrderError::OutOfBounds`]), such as
+///   below a minimum order value;
+/// - a want of balance or margin, or a borrow it would need refused.
+///
+/// `None` for a refusal such a venue makes before it cancels, the order unchanged: of the amend
+/// itself, of a price outside the venue's band, of the market or session, or of a value off the
+/// instrument's precision, which a client checks before it sends.
+fn new_order_refusal(error: &UnindexedOrderError) -> Option<AmendRefusal> {
+    match error {
+        OrderError::AmendRefused(AmendRefusal::WouldTakeLiquidity) => {
+            Some(AmendRefusal::WouldTakeLiquidity)
+        }
+        OrderError::OutOfBounds(_)
+        | OrderError::Rejected(ApiError::BalanceInsufficient(..) | ApiError::BorrowRejected(_)) => {
+            Some(AmendRefusal::Venue(error.to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// A report of `order` from the venue's own book, which is where its terms live, so it states every
