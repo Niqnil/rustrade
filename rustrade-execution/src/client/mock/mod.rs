@@ -1146,8 +1146,9 @@ pub struct AmendConfig {
     /// Hyperliquid's does.
     ///
     /// The new order is the part left to fill, so the instrument's [`OrderRules`] are checked
-    /// against that rather than the total. The refusals that end the order are those of the new order's own terms, which such a venue
-    /// checks only after the cancel, as measured on Hyperliquid:
+    /// against that rather than the total. The refusals that end the order are those of the new
+    /// order's own terms, which such a venue checks only after the cancel, as measured on
+    /// Hyperliquid:
     /// - a post-only order's price the market crosses
     ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity));
     /// - a quantity or notional outside the rules' bounds, such as below a minimum order value;
