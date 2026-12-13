@@ -88,6 +88,7 @@
 //! [`ClientOrderId::uuid()`](crate::order::id::ClientOrderId::uuid) form. See the
 //! [`super`] module documentation for why.
 
+use super::amend::{HYPERLIQUID_AMEND, plan_modify, read_modify_answer, record_amend};
 use super::carried::{CarriedFills, carry_into_open};
 use super::common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter, OpenOrder,
@@ -119,9 +120,14 @@ use crate::{
         UnindexedApiError, UnindexedClientError, UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, OrderKind, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, OrderKind, TimeInForceKind, UnindexedInactiveOrder,
+        UnindexedOrderKey,
+        amend::AmendSupport,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-        request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
+        request::{
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseAmend,
+            UnindexedOrderResponseCancel,
+        },
         state::{Open, OrderState, UnindexedOrderState},
     },
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
@@ -783,6 +789,62 @@ impl ExecutionClient for HyperliquidSpotClient {
         let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx);
         let guarded_stream = CancelOnDropStream::new(stream, cancel_token);
         Ok(guarded_stream.boxed())
+    }
+
+    /// As [`HyperliquidClient::amend_support`](super::HyperliquidClient): price, total quantity
+    /// and trigger price, any of them and together; the order gets a new venue order id and loses
+    /// its place in the queue.
+    fn amend_support(&self) -> AmendSupport {
+        HYPERLIQUID_AMEND
+    }
+
+    /// Amends a working spot order through Hyperliquid's `modify`, as
+    /// [`HyperliquidClient::amend_order`](super::HyperliquidClient) does a perpetual one: only a
+    /// post-only limit order, or a trigger order that has not triggered, with the same answers.
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let refused = |key, error| OrderEvent {
+            key,
+            state: Err(error),
+        };
+        let Some((base, quote)) = spot_base_quote(request.key.instrument) else {
+            let error = OrderError::Rejected(crate::error::ApiError::OrderRejected(format!(
+                "Invalid instrument format: {}",
+                request.key.instrument
+            )));
+            return refused(key, error);
+        };
+        let pair = match self.traded_pair(base, quote).await {
+            Ok(pair) => pair,
+            Err(untraded) => {
+                let error = untraded.into_order_error(request.key.instrument, base, quote);
+                return refused(key, error);
+            }
+        };
+        // The SDK addresses a spot pair by `BASE/QUOTE` spelled exactly as `spotMeta` spells its
+        // tokens, as `open_order` sends it.
+        let coin = format!("{}/{}", pair.base(), pair.quote());
+        let (plan, modify) = match plan_modify(
+            &request.state,
+            &key.cid,
+            coin,
+            &OrderPrecision::spot(pair.base_sz_decimals()),
+        ) {
+            Ok(planned) => planned,
+            Err(error) => return refused(key, error),
+        };
+        let state = match self.exchange_client.modify(modify, None).await {
+            Ok(response) => read_modify_answer(response, &plan, &request.state.id),
+            Err(error) => {
+                warn!(%error, cid = %key.cid, "Modify spot order failed");
+                Err(map_order_error(error, request.key.instrument))
+            }
+        };
+        record_amend(&self.known_live, &self.carried, &key, &plan, &state);
+        OrderEvent { key, state }
     }
 
     async fn cancel_order(

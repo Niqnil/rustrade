@@ -165,7 +165,16 @@
 //! message, with the same cloid and status time and no field linking them. The client pairs
 //! them on those, reports the new order with `OrderReport::replaces`, and leaves out the old
 //! `canceled`. Records that arrive in separate messages are not paired, and a `canceled` read
-//! alone ends the order.
+//! alone ends the order. A modify whose new order Hyperliquid refused sends a `*Rejected` record
+//! on the new `oid` in place of the `open`: Hyperliquid cancelled the order before refusing its
+//! replacement, so the client reports the old `canceled` with
+//! [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused) and leaves the
+//! refused one out.
+//!
+//! Both clients amend an order through `modify`
+//! ([`ExecutionClient::amend_order`](crate::client::ExecutionClient::amend_order)): a post-only
+//! limit order, or a trigger order that has not triggered. See [`HyperliquidClient`]'s
+//! `amend_order` for what it sends and how it reads the answer.
 //!
 //! Every later record of the new `oid`, on the stream or from `orderStatus` and the open-order
 //! listing, counts only what filled since the modify. The client remembers what filled before,
@@ -245,6 +254,7 @@
 //!   since that would place an order other than the one requested. Read the rules with
 //!   [`HyperliquidClient::order_precision`] and round first. See [`precision`].
 
+mod amend;
 mod carried;
 pub mod common;
 pub mod config;
@@ -272,14 +282,19 @@ use crate::{
         UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
+        amend::AmendSupport,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-        request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
+        request::{
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseAmend,
+            UnindexedOrderResponseCancel,
+        },
         state::{Open, OrderState, UnindexedOrderState},
     },
     position::{Position, PositionReport},
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
+use amend::{HYPERLIQUID_AMEND, plan_modify, read_modify_answer, record_amend};
 use carried::{CarriedFills, carry_into_open};
 use common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter,
@@ -963,6 +978,82 @@ impl ExecutionClient for HyperliquidClient {
         let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(event_rx);
         let guarded_stream = CancelOnDropStream::new(stream, cancel_token);
         Ok(guarded_stream.boxed())
+    }
+
+    /// [`HyperliquidClient::amend_order`]'s: price, total quantity and trigger price, any of them
+    /// and together; the order gets a new venue order id and loses its place in the queue.
+    fn amend_support(&self) -> AmendSupport {
+        HYPERLIQUID_AMEND
+    }
+
+    /// Amends a working order through Hyperliquid's `modify`, which replaces it: Hyperliquid
+    /// cancels the order and places a new one under a new `oid` with the same cloid, at the back
+    /// of the queue at its price. The answer names the new `oid`, with the old one in
+    /// [`Amended::previous_id`](crate::order::amend::Amended::previous_id).
+    ///
+    /// The whole order is sent again, so its reduce-only flag must be known, and a limit order's
+    /// time in force. Hyperliquid makes the new order of a limit modify post-only (the client
+    /// sends no `always_place` flag, as its SDK cannot), so only a post-only limit order is
+    /// amended; one of another time in force is refused unsent with
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue). A stop or take-profit order
+    /// that has not triggered is amended in its trigger price and, for a limit one, its price. Its
+    /// new order's size is the new total less what had filled when the amend was sent: a fill
+    /// racing the modify is not taken off.
+    ///
+    /// # Answers
+    /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
+    ///   waiting.
+    /// - **[`OrderError::AmendEndedOrder`]**: Hyperliquid cancelled the order and refused its new
+    ///   one, as it does for a post-only price the market crosses
+    ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity)) and
+    ///   for any other refusal of the new order. The account stream reports the order cancelled,
+    ///   with [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused).
+    /// - **[`ApiError::OrderNotLive`](crate::error::ApiError::OrderNotLive)**: the order had
+    ///   already ended, cancelled or filled.
+    /// - **Any other refusal**: the order unchanged.
+    /// - **[`OrderError::Connectivity`]**: the answer was lost or did not say, so the outcome is
+    ///   unknown.
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let (coin, sz_decimals) = match self.dexes.listed(request.key.instrument) {
+            Ok((coin, sz_decimals)) => (coin.to_owned(), sz_decimals),
+            Err(reason) => {
+                let error = OrderError::Rejected(crate::error::ApiError::InstrumentInvalid(
+                    key.instrument.clone(),
+                    reason,
+                ));
+                return OrderEvent {
+                    key,
+                    state: Err(error),
+                };
+            }
+        };
+        let (plan, modify) = match plan_modify(
+            &request.state,
+            &key.cid,
+            coin,
+            &OrderPrecision::perp(sz_decimals),
+        ) {
+            Ok(planned) => planned,
+            Err(error) => {
+                return OrderEvent {
+                    key,
+                    state: Err(error),
+                };
+            }
+        };
+        let state = match self.exchange_client.modify(modify, None).await {
+            Ok(response) => read_modify_answer(response, &plan, &request.state.id),
+            Err(error) => {
+                warn!(%error, cid = %key.cid, "Modify order failed");
+                Err(map_order_error(error, request.key.instrument))
+            }
+        };
+        record_amend(&self.known_live, &self.carried, &key, &plan, &state);
+        OrderEvent { key, state }
     }
 
     async fn cancel_order(
