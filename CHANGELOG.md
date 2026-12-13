@@ -255,7 +255,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     amended to its replacement, so a lookup of an order whose amend's answer was lost does not read
     it as cancelled.
   - **Answered on proof, not on Alpaca's 200**, which Alpaca documents as not guaranteeing the
-    replace: `replaced` or the replacement's first event on the account stream is a made amend;
+    replace: `replaced` on the old order, on the account stream, is a made amend, as the end of the
+    replace (Alpaca refuses to cancel either order before it, which took over 12 s on crypto
+    paper); the replacement's first event settles nothing, though it is reported as usual.
     `order_replace_rejected`, a rejected replacement or the old order filling first is
     `OrderError::Rejected`, the order unchanged. With no proof within 10 seconds the orders are read
     once, and what is still unsettled is `OrderError::Connectivity`, which the manager's lookup

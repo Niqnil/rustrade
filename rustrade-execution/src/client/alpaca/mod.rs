@@ -2549,8 +2549,11 @@ impl ExecutionClient for AlpacaClient {
     /// replacement reaches the exchange leaves the replacement rejected. So the client answers on
     /// proof, not on the 200:
     ///
-    /// - **From the account stream**, for up to 10 seconds: `replaced` on the old order or the
-    ///   replacement's first event is a made amend; `order_replace_rejected`, a `rejected`
+    /// - **From the account stream**, for up to 10 seconds: `replaced` on the old order is a made
+    ///   amend. It is the end of the replace, and the answer waits for it because Alpaca refuses to
+    ///   cancel either order of a replace it has not finished (seen to take over twelve seconds on
+    ///   crypto): the replacement's first event, which comes before it, settles nothing, though it
+    ///   is reported as usual, linked to the order replaced. `order_replace_rejected`, a `rejected`
     ///   replacement, or the old order filling first is a refusal, [`OrderError::Rejected`], and
     ///   the order is unchanged, its fills reported as usual. The refused replacement is reported
     ///   to no one.
@@ -19774,8 +19777,13 @@ mod tests {
             let mut guard = stream.amends.register(OLD.into()).unwrap();
             stream.feed(&accepted());
             assert!(
+                guard.proof(Duration::from_millis(30)).await.is_none(),
+                "the replacement's first event is not the end of the replace"
+            );
+            stream.feed(&replaced());
+            assert!(
                 guard.proof(Duration::from_millis(50)).await.is_some(),
-                "the replacement's first event"
+                "replaced"
             );
 
             let mut stream = Stream::new();

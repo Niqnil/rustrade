@@ -165,9 +165,14 @@ pub(super) struct AmendFacts<'a> {
 }
 
 /// What the stream shows of an amend that settles it.
+///
+/// Only the end of the replace settles it as made: Alpaca refuses to cancel either order of a
+/// replace it has not finished, so an answer before then would have the caller send a cancel
+/// that is refused. The replacement's first event, which comes before the end, settles nothing,
+/// though it is reported as usual.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Proof {
-    /// The replace happened: the old order was replaced, or its replacement showed.
+    /// The replace happened and has finished: `replaced` on the old order.
     Made(Made),
     /// The replace did not happen, or did not leave an order working: see [`Refusal`].
     Refused(Refusal),
@@ -233,17 +238,11 @@ fn proof_from_old(facts: &AmendFacts<'_>) -> Option<Proof> {
     }
 }
 
-/// The proof an event of the order replacing the order being amended, `facts`, gives: any event
-/// of the replacement shows it exists, and a `rejected` shows it never worked.
-fn proof_from_replacement(facts: &AmendFacts<'_>) -> Proof {
-    if facts.event == "rejected" {
-        Proof::Refused(Refusal::ReplacementRejected)
-    } else {
-        Proof::Made(Made {
-            time: facts.time,
-            filled: facts.filled,
-        })
-    }
+/// The proof an event of the order replacing the order being amended, `facts`, gives: only that
+/// it was `rejected`, which shows it never worked. Any other event shows the replace has begun,
+/// not that it has finished.
+fn proof_from_replacement(facts: &AmendFacts<'_>) -> Option<Proof> {
+    (facts.event == "rejected").then_some(Proof::Refused(Refusal::ReplacementRejected))
 }
 
 /// How an amend ended, as the cancel waiting for it needs to know.
@@ -361,8 +360,9 @@ impl Amends {
         }
         if let Some(old) = facts.replaces
             && let Some(slot) = state.in_flight.get(old)
+            && let Some(proof) = proof_from_replacement(facts)
         {
-            slot.offer(proof_from_replacement(facts), facts);
+            slot.offer(proof, facts);
         }
     }
 
@@ -1009,11 +1009,12 @@ mod tests {
         }
 
         let replacement_events = [
-            ("accepted", Some(made())),
-            ("new", Some(made())),
-            ("pending_new", Some(made())),
-            ("fill", Some(made())),
-            ("partial_fill", Some(made())),
+            // The replacement's first event shows the replace has begun, not that it has finished.
+            ("accepted", None),
+            ("new", None),
+            ("pending_new", None),
+            ("fill", None),
+            ("partial_fill", None),
             (
                 "rejected",
                 Some(Proof::Refused(Refusal::ReplacementRejected)),
@@ -1799,25 +1800,53 @@ mod tests {
         assert!(client.amends.is_ours("old"));
     }
 
-    /// The replacement's first event proves it too, before or after the request's answer, and a
-    /// fill it carries counts in the answer.
+    /// The replacement's first event settles nothing, as Alpaca refuses to cancel either order
+    /// until the replace has finished: the amend is answered when the old order is `replaced`, and
+    /// not before. A fill the old order's end states counts in the answer.
     #[tokio::test]
-    async fn an_amend_is_made_on_the_replacements_first_event() {
+    async fn an_amend_is_not_made_on_the_replacements_first_event_but_on_replaced() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let server = MockServer::start().await;
         mount_patch(&server, patched()).await;
         let client = client_for(&server);
+        let done = AtomicBool::new(false);
+        let instrument = InstrumentNameExchange::new(SYMBOL);
+        let request = price_amend(&instrument);
+        let key = key();
 
-        let answer = amend_while(&client, &server, Duration::from_secs(5), || async {
-            feed(
-                &client,
-                AmendFacts {
-                    replaces: Some("old"),
-                    filled: Some(dec!(0.005)),
-                    ..facts("partial_fill", "new", "partially_filled")
-                },
-            );
-        })
-        .await;
+        let (answer, ()) = tokio::join!(
+            async {
+                let answer = client
+                    .amend(&key, &request.state, Duration::from_secs(5))
+                    .await;
+                done.store(true, Ordering::SeqCst);
+                answer
+            },
+            async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                feed(
+                    &client,
+                    AmendFacts {
+                        replaces: Some("old"),
+                        ..facts("accepted", "new", "new")
+                    },
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    !done.load(Ordering::SeqCst),
+                    "the replacement's first event does not settle the amend"
+                );
+                feed(
+                    &client,
+                    AmendFacts {
+                        filled: Some(dec!(0.005)),
+                        ..facts("replaced", "old", "replaced")
+                    },
+                );
+            }
+        );
 
         assert_made(&answer);
         assert_eq!(answer.unwrap().open.filled_quantity, dec!(0.005));
