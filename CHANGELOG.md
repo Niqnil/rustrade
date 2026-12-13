@@ -271,8 +271,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that amends by replacing the order. `AmendConfig::priority` sets the rule the simulated venue
   applies and its client declares (`KeptOnQuantityDecrease` by default, as before), and
   `AmendConfig::cancels_first` makes an amend whose new order is refused end the order, as
-  Hyperliquid's does: a post-only price the market would cross, a quantity or notional outside the
-  order rules' bounds (checked on the part left to fill, which is what such a venue places), or a
+  Hyperliquid's does: a post-only price the market would cross, a value outside the order rules'
+  bounds (checked on the part left to fill, which is what such a venue places), or a
   want of balance or margin. The amend is answered `AmendEndedOrder`, the hold is released, and the
   order is reported cancelled with `EndReason::AmendRefused`. Other refusals (of the amend itself,
   a price outside the band, a value off the precision), and changes through `modify_externally`,

@@ -906,7 +906,10 @@ fn a_venue_that_cancels_first_keeps_the_order_on_a_refusal_of_the_amend_itself()
         Err(OrderError::AmendRefused(AmendRefusal::WouldTakeLiquidity))
     ));
     assert_eq!(resting(&venue, "maker"), maker);
-    let _ = venue.modify_externally(&cid("maker"), quantity("30"));
+    assert!(matches!(
+        venue.modify_externally(&cid("maker"), quantity("30")),
+        Err(OrderError::Rejected(ApiError::BalanceInsufficient(..)))
+    ));
     assert_eq!(resting(&venue, "maker"), maker);
 }
 
@@ -938,6 +941,14 @@ fn a_venue_that_cancels_first_checks_the_rules_on_the_part_left_to_fill() {
         );
 
         // A total of 0.6, worth 29,520, of which 0.2, worth 9,840, is left.
+        if cancels_first {
+            // A change from outside is checked on the same part, and refused without ending it.
+            assert!(matches!(
+                venue.modify_externally(&cid("resting"), quantity("0.6")),
+                Err(OrderError::OutOfBounds(_))
+            ));
+            assert!(venue.account.orders().get(&cid("resting")).is_some());
+        }
         let outcome = amend(&mut venue, "resting", quantity("0.6"));
 
         if cancels_first {

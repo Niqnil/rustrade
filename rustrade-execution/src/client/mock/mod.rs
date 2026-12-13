@@ -361,7 +361,8 @@ pub struct MockExecutionConfig {
     /// one outside its range. It never rounds. Each order is checked by [`OrderRules::check`] when
     /// it arrives, and a market order also by [`OrderRules::check_market_notional`], at the price
     /// the venue's fill model gives it before slippage, times the quantity asked for. An amend is
-    /// checked in the same way, on the whole order as amended, and against the instrument's
+    /// checked in the same way, on the whole order as amended (on the part left to fill under
+    /// [`AmendConfig::cancels_first`]), and against the instrument's
     /// [`OrderRules::amend`] rule: an amend on an instrument that takes none is refused with
     /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue), unsent, as a live client
     /// refuses it, and one past a limit on amends per order with [`OrderError::Rejected`], as the
@@ -1151,8 +1152,10 @@ pub struct AmendConfig {
     /// Hyperliquid:
     /// - a post-only order's price the market crosses
     ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity));
-    /// - a quantity or notional outside the rules' bounds, such as below a minimum order value;
-    /// - a want of balance or margin, or a borrow it would need refused.
+    /// - a value outside the rules' bounds ([`OrderError::OutOfBounds`]: a price, trigger price,
+    ///   trailing offset, quantity or notional), such as below a minimum order value;
+    /// - a want of balance or margin, a borrow it would need refused, or a short the venue cannot
+    ///   lend.
     ///
     /// The amend is answered [`OrderError::AmendEndedOrder`], the venue's reason in
     /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue) for all but the first, and the
@@ -1164,8 +1167,14 @@ pub struct AmendConfig {
     /// [`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)
     /// is refused without ending the order.
     ///
-    /// The rules have no exemption for a reduce-only order, which Hyperliquid takes below its
-    /// minimum order value: with a minimum notional set, such an amend ends the order here.
+    /// Where this cannot match Hyperliquid:
+    /// - The rules have no exemption for a reduce-only order, which Hyperliquid takes below its
+    ///   minimum order value: with a minimum notional set, such an amend ends the order here.
+    /// - The live Hyperliquid client refuses unsent, the order unchanged, an amend whose new order
+    ///   is below the minimum order value. No client check stands in front of this venue, so here
+    ///   the amend ends the order.
+    /// - The rules are checked before the price band, which Hyperliquid checks first: an amend
+    ///   outside both ends the order here and leaves it unchanged there.
     pub cancels_first: bool,
 }
 

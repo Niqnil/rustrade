@@ -6152,6 +6152,13 @@ impl SimulatedVenue {
     ///   retired when the clock reached it, so its amend is answered
     ///   [`ApiError::OrderAlreadyExpired`].
     ///
+    /// # Refused, ending the order
+    /// Under [`AmendConfig::cancels_first`], the refusals of the new order's own terms end the
+    /// order instead, answered [`OrderError::AmendEndedOrder`]: the post-only one, the order
+    /// rules' bounds ([`OrderError::OutOfBounds`], checked on the part left to fill), the
+    /// shortability check, and what the account cannot afford or borrow. The order's hold is
+    /// released and it is reported cancelled with [`EndReason::AmendRefused`].
+    ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after
     /// the instant it was asked from, when the venue next looks for one after a loan changes.
@@ -6217,7 +6224,9 @@ impl SimulatedVenue {
     ///   reported ended under `cid`. A new client order id equal to `cid` keeps it.
     ///
     /// # Errors
-    /// [`AmendPatch::apply`]'s refusal, other than the quantity rule above; the venue's refusal;
+    /// [`AmendPatch::apply`]'s refusal, other than the quantity rule above; the venue's refusal,
+    /// which never ends the order, though under [`AmendConfig::cancels_first`] the order rules are
+    /// checked on the part left to fill as for a client's amend;
     /// [`AmendRefusal::Venue`] for a new client order id that already names an order this venue
     /// holds, queued or held for a later bar or a fresh market; or for an order the venue no
     /// longer holds the reason a cancel would give. Each changes nothing and reports nothing.
@@ -11264,9 +11273,9 @@ fn first_unseeded_order_id(account: &AccountState) -> u128 {
 /// it refuses the new order, `error` being the amend's refusal: the order has then ended. Only a
 /// refusal of the new order's own terms, which such a venue checks after the cancel:
 /// - a post-only price the market crosses;
-/// - a quantity or notional outside the instrument's bounds ([`OrderError::OutOfBounds`]), such as
-///   below a minimum order value;
-/// - a want of balance or margin, or a borrow it would need refused.
+/// - a value outside the instrument's bounds ([`OrderError::OutOfBounds`]), such as below a
+///   minimum order value;
+/// - a want of balance or margin, a borrow it would need refused, or a short it cannot lend.
 ///
 /// `None` for a refusal such a venue makes before it cancels, the order unchanged: of the amend
 /// itself, of a price outside the venue's band, of the market or session, or of a value off the
