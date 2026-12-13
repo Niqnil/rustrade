@@ -2398,9 +2398,17 @@ impl ExecutionClient for AlpacaClient {
     /// answered with Alpaca's refusal that the order is already `replaced`, such as one for the
     /// order a replace left, reads the order's `replaced_by` along the chain, up to 8 orders, and
     /// cancels the replacement once if it is live. The answer is under the client order id asked
-    /// for, with the order id of the order cancelled. Alpaca also refuses to cancel an order while
-    /// its replace is pending: a cancel sent then is refused, `OrderNotLive`, and may be sent
-    /// again once the replace has finished, which was seen to take over twelve seconds on paper.
+    /// for, with the order id of the order cancelled.
+    ///
+    /// Alpaca refuses to cancel either order of a replace it has not finished, with a 422 saying
+    /// the order is "pending replacement", which was seen to take over twelve seconds on crypto
+    /// paper. When the replace is an amend of this client's (the order amended, or the
+    /// replacement its answer named), the cancel waits, for as long as it waits for an amend, for
+    /// the account stream's `replaced` and sends the cancel once more to the order then live. When
+    /// it is not, or the replace has not finished by then, the answer is
+    /// [`ApiError::OrderRejected`] saying the order is unchanged and still working: a refusal, so
+    /// the order stays open and can be cancelled again, never [`ApiError::OrderNotLive`], which
+    /// reads as the order having left the book.
     ///
     /// # An order no longer live
     ///
@@ -2443,78 +2451,7 @@ impl ExecutionClient for AlpacaClient {
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
     ) -> UnindexedOrderResponseCancel {
-        let key = crate::order::OrderKey {
-            exchange: request.key.exchange,
-            instrument: request.key.instrument.clone(),
-            strategy: request.key.strategy.clone(),
-            cid: request.key.cid.clone(),
-        };
-
-        // Require the exchange order ID — Alpaca's DELETE endpoint uses the UUID.
-        // If only clientOrderId is available, the caller should first resolve it
-        // via fetch_open_orders.
-        let order_id: SmolStr = match request.state.id.as_ref().and_then(VenueOrderId::assigned) {
-            Some(id) => id.0.clone(),
-            None => {
-                warn!(
-                    instrument = %key.instrument,
-                    "Alpaca cancel_order: no exchange order ID available (clientOrderId-only cancel not supported)"
-                );
-                return crate::order::request::OrderResponseCancel {
-                    key,
-                    state: Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
-                        "exchange order ID required for cancel (fetch_open_orders to resolve)"
-                            .into(),
-                    ))),
-                };
-            }
-        };
-
-        // An amend of the order in flight is waited for, then the order it left is cancelled.
-        let order_id = self.after_amend(order_id, self.amend_settle_wait()).await;
-        let mut result = self.delete_order(&order_id).await;
-        let mut cancelled_id = order_id;
-        // Refused as replaced: the order was replaced, by an amend of ours whose answer this did
-        // not wait for, or by another session. Its replacement is what is live, cancelled once.
-        if let Err(UnindexedOrderError::Rejected(ApiError::OrderNotLive(message))) = &result
-            && is_replaced_state(message)
-        {
-            match self.live_replacement(&cancelled_id).await {
-                Ok(Some(replacement))
-                    if replacement
-                        .status
-                        .as_deref()
-                        .is_some_and(order_status_is_live) =>
-                {
-                    debug!(
-                        order_id = %cancelled_id,
-                        replacement_id = %replacement.id,
-                        "Alpaca cancel_order: the order was replaced - cancelling its replacement"
-                    );
-                    let replacement_id = SmolStr::new(&replacement.id);
-                    result = self.delete_order(&replacement_id).await;
-                    cancelled_id = replacement_id;
-                }
-                Ok(_) => {}
-                Err(error) => warn!(
-                    order_id = %cancelled_id,
-                    %error,
-                    "Alpaca cancel_order: the order was replaced, and its replacement could not be read"
-                ),
-            }
-        }
-        match result {
-            // REST DELETE returns no response body, so the filled quantity is unknown here; the
-            // account stream's `canceled` update reports it.
-            Ok(()) => crate::order::request::OrderResponseCancel {
-                key,
-                state: Ok(
-                    Cancelled::new(OrderId(cancelled_id), Timestamp::now(), None)
-                        .with_reason(Some(EndReason::Requested)),
-                ),
-            },
-            Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
-        }
+        self.cancel_within(request, self.amend_settle_wait()).await
     }
 
     /// Price, total quantity and trigger price, any of them and together. An amend is a replace:
@@ -2897,6 +2834,94 @@ impl ExecutionClient for AlpacaClient {
 // ---------------------------------------------------------------------------
 
 impl AlpacaClient {
+    /// [`cancel_order`](ExecutionClient::cancel_order), waiting up to `wait` for an amend of the
+    /// order in flight to settle, and for a replace Alpaca has not finished to finish.
+    async fn cancel_within(
+        &self,
+        request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
+        wait: Duration,
+    ) -> UnindexedOrderResponseCancel {
+        let key = crate::order::OrderKey {
+            exchange: request.key.exchange,
+            instrument: request.key.instrument.clone(),
+            strategy: request.key.strategy.clone(),
+            cid: request.key.cid.clone(),
+        };
+
+        // Require the exchange order ID — Alpaca's DELETE endpoint uses the UUID.
+        // If only clientOrderId is available, the caller should first resolve it
+        // via fetch_open_orders.
+        let order_id: SmolStr = match request.state.id.as_ref().and_then(VenueOrderId::assigned) {
+            Some(id) => id.0.clone(),
+            None => {
+                warn!(
+                    instrument = %key.instrument,
+                    "Alpaca cancel_order: no exchange order ID available (clientOrderId-only cancel not supported)"
+                );
+                return crate::order::request::OrderResponseCancel {
+                    key,
+                    state: Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
+                        "exchange order ID required for cancel (fetch_open_orders to resolve)"
+                            .into(),
+                    ))),
+                };
+            }
+        };
+
+        // An amend of the order in flight is waited for, then the order it left is cancelled.
+        let order_id = self.after_amend(order_id, wait).await;
+        let mut result = self.delete_order(&order_id).await;
+        let mut cancelled_id = order_id;
+        if let Err(UnindexedOrderError::Rejected(ApiError::OrderNotLive(message))) = &result {
+            if is_pending_replacement(message) {
+                // Alpaca refuses to cancel either order of a replace it has not finished.
+                let message = message.clone();
+                (result, cancelled_id) = self
+                    .cancel_after_pending_replace(cancelled_id, &message, wait)
+                    .await;
+            } else if is_replaced_state(message) {
+                // Refused as replaced: the order was replaced, by an amend of ours whose answer
+                // this did not wait for, or by another session. Its replacement is what is live,
+                // cancelled once.
+                match self.live_replacement(&cancelled_id).await {
+                    Ok(Some(replacement))
+                        if replacement
+                            .status
+                            .as_deref()
+                            .is_some_and(order_status_is_live) =>
+                    {
+                        debug!(
+                            order_id = %cancelled_id,
+                            replacement_id = %replacement.id,
+                            "Alpaca cancel_order: the order was replaced - cancelling its replacement"
+                        );
+                        let replacement_id = SmolStr::new(&replacement.id);
+                        result = self.delete_order(&replacement_id).await;
+                        cancelled_id = replacement_id;
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(
+                        order_id = %cancelled_id,
+                        %error,
+                        "Alpaca cancel_order: the order was replaced, and its replacement could not be read"
+                    ),
+                }
+            }
+        }
+        match result {
+            // REST DELETE returns no response body, so the filled quantity is unknown here; the
+            // account stream's `canceled` update reports it.
+            Ok(()) => crate::order::request::OrderResponseCancel {
+                key,
+                state: Ok(
+                    Cancelled::new(OrderId(cancelled_id), Timestamp::now(), None)
+                        .with_reason(Some(EndReason::Requested)),
+                ),
+            },
+            Err(e) => crate::order::request::OrderResponseCancel { key, state: Err(e) },
+        }
+    }
+
     /// Ask Alpaca to cancel the order `order_id` with `DELETE /v2/orders/{id}`, recording the
     /// cancel as asked for first (see [`CancelsRequested`]).
     async fn delete_order(&self, order_id: &SmolStr) -> Result<(), UnindexedOrderError> {
@@ -4872,6 +4897,7 @@ fn amend_facts<'a>(update: &'a AlpacaTradeUpdate<'a>, time: Timestamp) -> AmendF
         id: order.id.as_str(),
         status: order.status.as_str(),
         replaces: order.replaces.as_deref(),
+        replaced_by: order.replaced_by.as_deref(),
         filled: order
             .filled_qty
             .and_then(|filled| Decimal::from_str(filled).ok()),
@@ -7680,6 +7706,14 @@ fn with_alpaca_code(code: Option<i64>, message: &str) -> String {
         Some(code) => format!("{code} {message}"),
         None => message.to_owned(),
     }
+}
+
+/// Whether `message`, of an [`ApiError::OrderNotLive`] from a cancel, is Alpaca refusing to cancel
+/// an order whose replace it has not finished: `original order pending replacement` for the
+/// replacement, `order pending replacement` for the order replaced (code 42210000). Alpaca
+/// accepts the cancel once the replace has finished.
+fn is_pending_replacement(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("pending replacement")
 }
 
 /// Whether `message`, of an [`ApiError::OrderNotLive`] from a cancel, is Alpaca saying the order is

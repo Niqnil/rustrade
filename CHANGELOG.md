@@ -269,7 +269,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     would pass Alpaca's 128 characters.
   - **A cancel waits for an amend in flight** and then cancels whichever order is live, and a
     cancel Alpaca refuses as the order already `replaced` follows `replaced_by` and cancels the
-    replacement once.
+    replacement once. A cancel Alpaca refuses because a replace is unfinished ("pending
+    replacement") waits for the amend's `replaced` and is sent once more to the order then live;
+    for a replace that is not this client's amend, it is answered `ApiError::OrderRejected`, the
+    order unchanged and working, never `OrderNotLive`.
 
 - **Hyperliquid amends a working order through modify** (`rustrade-execution`, feature
   `hyperliquid`). `HyperliquidClient` and `HyperliquidSpotClient` now declare and carry amends of

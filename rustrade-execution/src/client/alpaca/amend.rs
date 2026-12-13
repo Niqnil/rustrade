@@ -158,6 +158,8 @@ pub(super) struct AmendFacts<'a> {
     pub(super) status: &'a str,
     /// The order id of the order the event's order replaces, if it replaces one.
     pub(super) replaces: Option<&'a str>,
+    /// The order id of the order replacing the event's order, if one does.
+    pub(super) replaced_by: Option<&'a str>,
     /// What the event's order has filled, if it says.
     pub(super) filled: Option<Decimal>,
     /// When Alpaca says the event happened.
@@ -245,6 +247,15 @@ fn proof_from_replacement(facts: &AmendFacts<'_>) -> Option<Proof> {
     (facts.event == "rejected").then_some(Proof::Refused(Refusal::ReplacementRejected))
 }
 
+/// How a replace Alpaca had not finished ended, for a cancel Alpaca refused while it was pending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Finish {
+    /// The old order was replaced, by the order named when the event names one.
+    Replaced(Option<SmolStr>),
+    /// The replace did not happen: the old order is as it was.
+    Unchanged,
+}
+
 /// How an amend ended, as the cancel waiting for it needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Settled {
@@ -269,11 +280,18 @@ struct State {
     /// The orders an amend was sent for that may have been replaced: every amend that was not
     /// refused. A `replaced` of one is not reported (see [`Amends::is_ours`]).
     sent: LruCache<SmolStr, ()>,
+    /// How the replaces the stream has seen finish ended, by the order id of the order replaced,
+    /// for those of an order in `in_flight` or `sent`.
+    finished: LruCache<SmolStr, Finish>,
+    /// The order each replacement named by an amend's answer replaces, by its order id.
+    replacements: LruCache<SmolStr, SmolStr>,
 }
 
 #[derive(Debug)]
 struct Shared {
     state: parking_lot::Mutex<State>,
+    /// Counts the replaces seen to finish, so a wait for one can sleep until the next.
+    finishes: watch::Sender<u64>,
     /// The last token [`Amends::next_token`] issued.
     last_token: AtomicU64,
 }
@@ -297,7 +315,10 @@ impl Default for Amends {
             state: parking_lot::Mutex::new(State {
                 in_flight: FnvHashMap::default(),
                 sent: LruCache::new(AMENDS_REMEMBERED),
+                finished: LruCache::new(AMENDS_REMEMBERED),
+                replacements: LruCache::new(AMENDS_REMEMBERED),
             }),
+            finishes: watch::channel(0).0,
             last_token: AtomicU64::new(0),
         }))
     }
@@ -336,6 +357,8 @@ impl Amends {
             return None;
         }
         state.in_flight.insert(id.clone(), Slot { proof, settled });
+        // An earlier amend's end of this order, such as a refused replace, is not this one's.
+        state.finished.pop(&id);
         drop(state);
         Some(AmendGuard {
             amends: self.clone(),
@@ -346,10 +369,30 @@ impl Amends {
         })
     }
 
-    /// Read the proof `facts`, of an event, gives of an amend in flight, if any: of the order
-    /// amended, or of the order replacing it. The first proof of an amend stands.
+    /// Read what `facts`, of an event, shows of an amend: the proof it gives of one in flight,
+    /// of the order amended or of the order replacing it, the first of which stands, and how a
+    /// replace of an order amended finished, for a cancel waiting on it.
     pub(super) fn observe(&self, facts: &AmendFacts<'_>) {
-        let state = self.0.state.lock();
+        let mut state = self.0.state.lock();
+        let known =
+            |state: &State, id: &str| state.in_flight.contains_key(id) || state.sent.contains(id);
+        let finish = match (facts.event, facts.replaces) {
+            ("replaced", _) if known(&state, facts.id) => Some((
+                facts.id,
+                Finish::Replaced(facts.replaced_by.map(SmolStr::new)),
+            )),
+            ("order_replace_rejected", _) if known(&state, facts.id) => {
+                Some((facts.id, Finish::Unchanged))
+            }
+            ("rejected", Some(old)) if known(&state, old) => Some((old, Finish::Unchanged)),
+            _ => None,
+        };
+        if let Some((old, how)) = finish {
+            state.finished.put(SmolStr::new(old), how);
+            self.0
+                .finishes
+                .send_modify(|finishes| *finishes = finishes.wrapping_add(1));
+        }
         if state.in_flight.is_empty() {
             return;
         }
@@ -374,6 +417,35 @@ impl Amends {
     pub(super) fn is_ours(&self, id: &str) -> bool {
         let state = self.0.state.lock();
         state.in_flight.contains_key(id) || state.sent.contains(id)
+    }
+
+    /// The order replaced, when `id` is that of an order an amend of this client was sent for, or
+    /// of the replacement its answer named.
+    pub(super) fn replaced_order(&self, id: &str) -> Option<SmolStr> {
+        let mut state = self.0.state.lock();
+        if state.in_flight.contains_key(id) || state.sent.contains(id) {
+            return Some(SmolStr::new(id));
+        }
+        state.replacements.get(id).cloned()
+    }
+
+    /// How the replace of the order `old` finished, waiting up to `wait` for the account stream to
+    /// show it, or `None` if it has not by then. Safe to drop at the await.
+    pub(super) async fn finish_of(&self, old: &str, wait: Duration) -> Option<Finish> {
+        // Subscribed before the first look, so a finish seen between the two is not missed.
+        let mut finishes = self.0.finishes.subscribe();
+        let seen = async {
+            loop {
+                let found = self.0.state.lock().finished.get(old).cloned();
+                if let Some(finish) = found {
+                    return finish;
+                }
+                if finishes.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        };
+        tokio::time::timeout(wait, seen).await.ok()
     }
 
     /// A watch on how the amend in flight of the order `id` ends, if one is in flight.
@@ -434,6 +506,17 @@ impl AmendGuard {
     /// The amend did not happen: the order is not remembered as one an amend was sent for.
     pub(super) fn refused(&mut self) {
         self.stands = false;
+    }
+
+    /// Alpaca's answer to the request names the order replacing the one amended, which a cancel
+    /// of it, refused while the replace is pending, then waits on the replace for.
+    pub(super) fn replacement_named(&self, replacement: SmolStr) {
+        self.amends
+            .0
+            .state
+            .lock()
+            .replacements
+            .put(replacement, self.id.clone());
     }
 
     /// The amend happened, and the order is now the one with the order id `replacement`.
@@ -729,6 +812,7 @@ impl AlpacaClient {
             }
         };
 
+        guard.replacement_named(SmolStr::new(&replacement.id));
         let settlement = match guard.proof(proof_wait).await {
             Some(proof) => proof.into(),
             None => {
@@ -805,6 +889,66 @@ impl AlpacaClient {
     /// the two reads that follow it, each bounded as a REST read is.
     pub(super) fn amend_settle_wait(&self) -> Duration {
         self.config.request_timeout + AMEND_PROOF_WAIT + 2 * super::ORDER_READ_TIMEOUT
+    }
+
+    /// The answer to a cancel of `id` that Alpaca refused with `message`, a replace of the order
+    /// being unfinished, and the order id the answer is for.
+    ///
+    /// When the replace is one of this client's amends (the order, or the replacement an amend's
+    /// answer named), the cancel waits up to `wait` for the account stream to show how the replace
+    /// finished, then is sent once more, to the order now live: the replacement, or the order
+    /// itself if the replace did not happen. Otherwise, or if it has not finished by then, the
+    /// answer is [`ApiError::OrderRejected`]. A refusal, not [`ApiError::OrderNotLive`]: the
+    /// engine reads a cancel refused that way as the order having left the book, where this
+    /// order is still working, and as a refusal it returns the order to open, to be cancelled
+    /// again once the replace has finished. It is the one variant that says the order is
+    /// unchanged and still live without proving anything about how it ended.
+    pub(super) async fn cancel_after_pending_replace(
+        &self,
+        id: SmolStr,
+        message: &str,
+        wait: Duration,
+    ) -> (Result<(), UnindexedOrderError>, SmolStr) {
+        let still_pending = |id: SmolStr, message: &str| {
+            let refusal = ApiError::OrderRejected(format!(
+                "Alpaca refuses to cancel an order while its replace is pending; the order is \
+                 unchanged and still working, so cancel it again once the replace has finished \
+                 ({message})"
+            ));
+            (Err(OrderError::Rejected(refusal)), id)
+        };
+        let Some(old) = self.amends.replaced_order(&id) else {
+            return still_pending(id, message);
+        };
+        let target = match self.amends.finish_of(&old, wait).await {
+            Some(Finish::Replaced(Some(replacement))) => replacement,
+            Some(Finish::Replaced(None)) => match self.live_replacement(&old).await {
+                Ok(Some(replacement))
+                    if replacement
+                        .status
+                        .as_deref()
+                        .is_some_and(order_status_is_live) =>
+                {
+                    SmolStr::new(&replacement.id)
+                }
+                _ => return still_pending(id, message),
+            },
+            Some(Finish::Unchanged) => old,
+            None => return still_pending(id, message),
+        };
+        debug!(
+            order_id = %id,
+            cancelling = %target,
+            "Alpaca cancel: the replace has finished - cancelling the order now live"
+        );
+        match self.delete_order(&target).await {
+            Err(OrderError::Rejected(ApiError::OrderNotLive(again)))
+                if super::is_pending_replacement(&again) =>
+            {
+                still_pending(target, &again)
+            }
+            result => (result, target),
+        }
     }
 
     /// The order id to cancel for a cancel of `id`: when an amend of `id` is in flight, wait for
@@ -886,6 +1030,7 @@ mod tests {
             id,
             status,
             replaces: None,
+            replaced_by: None,
             filled: None,
             time: t(),
         }
@@ -2371,6 +2516,264 @@ mod tests {
 
         assert!(matches!(answer, Err(OrderError::Rejected(_))));
         assert_eq!(cancelled_id(&cancelled), OrderId::new("old"));
+    }
+
+    // --- a cancel of an order whose replace is unfinished ---
+
+    fn pending(message: &str) -> ResponseTemplate {
+        ResponseTemplate::new(422)
+            .set_body_json(serde_json::json!({"code": 42210000, "message": message}))
+    }
+
+    /// How a replace finishes, as the registry learns it from the stream's events, and what each
+    /// event concerns.
+    #[tokio::test]
+    async fn the_registry_learns_how_a_replace_finished() {
+        let wait = Duration::from_millis(30);
+        // An order an amend was sent for.
+        let amends = Amends::default();
+        drop(amends.register("old".into()).unwrap());
+        assert_eq!(amends.finish_of("old", wait).await, None);
+        feed_to(
+            &amends,
+            AmendFacts {
+                replaced_by: Some("new"),
+                ..facts("replaced", "old", "replaced")
+            },
+        );
+        assert_eq!(
+            amends.finish_of("old", wait).await,
+            Some(Finish::Replaced(Some("new".into())))
+        );
+        // Not named.
+        let amends = Amends::default();
+        drop(amends.register("old".into()).unwrap());
+        feed_to(&amends, facts("replaced", "old", "replaced"));
+        assert_eq!(
+            amends.finish_of("old", wait).await,
+            Some(Finish::Replaced(None))
+        );
+        // Not carried out, said of the old order or of its replacement.
+        for (event, id, replaces) in [
+            ("order_replace_rejected", "old", None),
+            ("rejected", "new", Some("old")),
+        ] {
+            let amends = Amends::default();
+            drop(amends.register("old".into()).unwrap());
+            feed_to(
+                &amends,
+                AmendFacts {
+                    replaces,
+                    ..facts(event, id, "rejected")
+                },
+            );
+            assert_eq!(
+                amends.finish_of("old", wait).await,
+                Some(Finish::Unchanged),
+                "{event}"
+            );
+        }
+        // An order no amend of this client was sent for is not tracked, and a new amend of an
+        // order forgets how an earlier one finished.
+        let amends = Amends::default();
+        feed_to(&amends, facts("replaced", "stranger", "replaced"));
+        assert_eq!(amends.finish_of("stranger", wait).await, None);
+        drop(amends.register("old".into()).unwrap());
+        feed_to(&amends, facts("order_replace_rejected", "old", "new"));
+        drop(amends.register("old".into()).unwrap());
+        assert_eq!(amends.finish_of("old", wait).await, None);
+    }
+
+    fn feed_to(amends: &Amends, facts: AmendFacts<'_>) {
+        amends.observe(&facts);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_finish_ends_when_it_is_seen() {
+        let amends = Amends::default();
+        drop(amends.register("old".into()).unwrap());
+        let feeder = amends.clone();
+        let (finish, ()) = tokio::join!(
+            amends.finish_of("old", Duration::from_secs(30)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                feed_to(&feeder, facts("order_replace_rejected", "old", "new"));
+            }
+        );
+        assert_eq!(finish, Some(Finish::Unchanged));
+    }
+
+    #[test]
+    fn the_replace_an_order_is_part_of_is_known_by_either_order() {
+        let amends = Amends::default();
+        let mut guard = amends.register("old".into()).unwrap();
+        guard.replacement_named("new".into());
+        assert_eq!(amends.replaced_order("old"), Some("old".into()));
+        assert_eq!(amends.replaced_order("new"), Some("old".into()));
+        assert_eq!(amends.replaced_order("other"), None);
+        guard.refused();
+    }
+
+    /// Alpaca refuses a cancel of an order whose replace is unfinished; of this client's amend,
+    /// the cancel waits for the replace to finish and goes to the order then live, whether it was
+    /// asked of the order replaced or of the replacement, and whichever way Alpaca words it.
+    #[tokio::test]
+    async fn a_cancel_refused_while_our_replace_is_pending_waits_and_goes_to_the_live_order() {
+        for (asked, message) in [
+            ("old", "order pending replacement"),
+            ("new", "original order pending replacement"),
+        ] {
+            let server = MockServer::start().await;
+            // The first cancel is refused, whichever order it names.
+            Mock::given(method("DELETE"))
+                .and(path(format!("/v2/orders/{asked}")))
+                .respond_with(pending(message))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_delete(&server, "new", ResponseTemplate::new(204)).await;
+            let client = client_for(&server);
+            // The amend answered unknown, as it does when the replace outlasts the proof wait.
+            let guard = client.amends.register("old".into()).unwrap();
+            guard.replacement_named("new".into());
+            drop(guard);
+            let instrument = InstrumentNameExchange::new(SYMBOL);
+            let feeder = client.clone();
+
+            let (cancelled, ()) = tokio::join!(
+                client.cancel_within(cancel_request(&instrument, asked), Duration::from_secs(5)),
+                async {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    feed(
+                        &feeder,
+                        AmendFacts {
+                            replaced_by: Some("new"),
+                            ..facts("replaced", "old", "replaced")
+                        },
+                    );
+                }
+            );
+
+            assert_eq!(cancelled_id(&cancelled), OrderId::new("new"), "{asked}");
+            assert_eq!(cancelled.key.cid, ClientOrderId::new(LOGICAL));
+            let seen = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests_to(&seen, "DELETE", "/v2/orders/new"),
+                if asked == "new" { 2 } else { 1 },
+                "{asked}: refused, then sent again to the order now live"
+            );
+            assert_eq!(
+                requests_to(&seen, "DELETE", "/v2/orders/old"),
+                usize::from(asked == "old"),
+                "{asked}"
+            );
+        }
+    }
+
+    /// A replace that did not happen leaves the order as it was, which takes the cancel.
+    #[tokio::test]
+    async fn a_cancel_refused_while_our_replace_is_pending_goes_to_the_order_if_it_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v2/orders/old"))
+            .respond_with(pending("order pending replacement"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_delete(&server, "old", ResponseTemplate::new(204)).await;
+        let client = client_for(&server);
+        drop(client.amends.register("old".into()).unwrap());
+        let instrument = InstrumentNameExchange::new(SYMBOL);
+        let feeder = client.clone();
+
+        let (cancelled, ()) = tokio::join!(
+            client.cancel_within(cancel_request(&instrument, "old"), Duration::from_secs(5)),
+            async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                feed(&feeder, facts("order_replace_rejected", "old", "new"));
+            }
+        );
+
+        assert_eq!(cancelled_id(&cancelled), OrderId::new("old"));
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(requests_to(&seen, "DELETE", "/v2/orders/old"), 2);
+    }
+
+    /// A replace that is not this client's amend, or that has not finished within the wait, is
+    /// answered as a refusal that leaves the order working, and the cancel is sent once: never as
+    /// an order no longer live, which the engine reads as the order having left the book.
+    #[tokio::test]
+    async fn a_cancel_refused_while_a_replace_is_pending_is_otherwise_a_refusal_not_order_not_live()
+    {
+        let unchanged = |cancelled: &crate::order::request::UnindexedOrderResponseCancel| {
+            let Err(error) = &cancelled.state else {
+                panic!("a refusal: {cancelled:?}");
+            };
+            assert!(
+                matches!(error, OrderError::Rejected(ApiError::OrderRejected(text)) if text.contains("unchanged and still working")),
+                "{error:?}"
+            );
+            assert!(!error.is_cancel_outcome_unknown(), "{error:?}");
+            assert!(!error.proves_order_ended(), "{error:?}");
+        };
+        let instrument = InstrumentNameExchange::new(SYMBOL);
+
+        // Another session's replace: nothing to wait for.
+        let server = MockServer::start().await;
+        mount_delete(&server, "old", pending("order pending replacement")).await;
+        let client = client_for(&server);
+        let cancelled = client
+            .cancel_within(cancel_request(&instrument, "old"), Duration::from_secs(5))
+            .await;
+        unchanged(&cancelled);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // This client's, unfinished within the wait.
+        let server = MockServer::start().await;
+        mount_delete(&server, "old", pending("order pending replacement")).await;
+        let client = client_for(&server);
+        drop(client.amends.register("old".into()).unwrap());
+        let cancelled = client
+            .cancel_within(
+                cancel_request(&instrument, "old"),
+                Duration::from_millis(60),
+            )
+            .await;
+        unchanged(&cancelled);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // This client's, finished, but the order then live is refused as pending again.
+        let server = MockServer::start().await;
+        mount_delete(&server, "old", pending("order pending replacement")).await;
+        mount_delete(
+            &server,
+            "new",
+            pending("original order pending replacement"),
+        )
+        .await;
+        let client = client_for(&server);
+        drop(client.amends.register("old".into()).unwrap());
+        let feeder = client.clone();
+        let (cancelled, ()) = tokio::join!(
+            client.cancel_within(cancel_request(&instrument, "old"), Duration::from_secs(5)),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                feed(
+                    &feeder,
+                    AmendFacts {
+                        replaced_by: Some("new"),
+                        ..facts("replaced", "old", "replaced")
+                    },
+                );
+            }
+        );
+        unchanged(&cancelled);
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests_to(&seen, "DELETE", "/v2/orders/new"),
+            1,
+            "once more only"
+        );
     }
 
     /// A cancel does not wait for ever: past the bound it cancels the order it was asked to.

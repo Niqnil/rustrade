@@ -1329,7 +1329,9 @@ async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
         println!("the stream did not report the replacement within 30 seconds");
     }
 
-    // Cancelled once Alpaca has finished the replace, which it refuses to cancel before.
+    // The amend is answered once the replace has finished, so the first cancel is expected to be
+    // accepted; it is sent again in case Alpaca, which refuses to cancel either order of a replace
+    // it has not finished, still refuses.
     let mut cancelled = None;
     for _ in 0..30 {
         let answer = client
