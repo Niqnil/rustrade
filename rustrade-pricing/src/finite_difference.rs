@@ -41,7 +41,9 @@
 //!   the input's effect and not a change of grid.
 
 use crate::black_scholes::discounted_forward;
-use crate::inputs::{ModelRangeReason, OptionInputs, PricingError, payoff, validate_volatility};
+use crate::inputs::{
+    ModelRangeReason, OptionInputs, PricingError, payoff, price_ceiling, validate_volatility,
+};
 use crate::model::{Greeks, OptionModel, RATE_BUMP, Valuation, volatility_bump};
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 
@@ -573,33 +575,36 @@ impl Solver<'_> {
     /// least the exercise value. A stock pays at most what it is worth, so its discounted forward
     /// lies between the one with every dividend paid in full and the one with none paid: a call's
     /// bound takes the first, a put's the second, so neither bound assumes a dividend the stock
-    /// may not pay. The upper bound is the most the option can pay, discounted: `K·e^{-rT}` for a
-    /// European put and `S·e^{-qT}` for a European call (the stock's value at expiry, with no
-    /// dividend paid). An American option can also pay now, so its bound is the larger of that
-    /// and `K` or `S`: a negative rate makes `K` at expiry worth more than `K` now.
+    /// may not pay. The upper bound is [`price_ceiling`], the one the implied-volatility search
+    /// checks a quote against.
     fn price_bounds(&self) -> (f64, f64) {
         let problem = self.problem;
         let (spot, expiry) = (problem.spot, problem.expiry);
         let discounted_strike = problem.strike * libm::exp(-self.rate * expiry);
         let undivided = spot * libm::exp(-problem.dividend_yield * expiry);
-        let (european, at_expiry, now) = match problem.kind {
+        let european = match problem.kind {
             OptionKind::Call => {
                 let dividends = problem.dividends.iter().copied();
                 let forward =
                     discounted_forward(spot, expiry, self.rate, problem.dividend_yield, dividends);
-                (forward.max(0.0) - discounted_strike, undivided, spot)
+                forward.max(0.0) - discounted_strike
             }
-            OptionKind::Put => (
-                discounted_strike - undivided,
-                discounted_strike,
-                problem.strike,
-            ),
+            OptionKind::Put => discounted_strike - undivided,
         };
-        let (exercise, upper) = if problem.american {
-            (self.exercise_value(spot), at_expiry.max(now))
+        let exercise = if problem.american {
+            self.exercise_value(spot)
         } else {
-            (0.0, at_expiry)
+            0.0
         };
+        let upper = price_ceiling(
+            problem.kind,
+            problem.american,
+            spot,
+            problem.strike,
+            expiry,
+            self.rate,
+            problem.dividend_yield,
+        );
         // `f64::max` drops a NaN, so the lower bound is never NaN. One arises only from `inf -
         // inf`, when the upper bound is infinite too, and `within_bounds` refuses that.
         (european.max(exercise).max(0.0), upper)

@@ -183,6 +183,32 @@ pub(crate) fn payoff(kind: OptionKind, spot: f64, strike: f64) -> f64 {
     }
 }
 
+/// The most an option can be worth: what it can pay at most, discounted to now.
+///
+/// Held to expiry, a put pays at most the strike and a call at most the stock, worth `K·e^{-rT}`
+/// and `S·e^{-qT}` now (the stock paying no cash dividend). An option that can be exercised
+/// before expiry can also pay now, at most `K` or `S`, so its ceiling is the larger of the two: a
+/// negative rate or yield makes the payment at expiry worth more than the one now.
+pub(crate) fn price_ceiling(
+    kind: OptionKind,
+    early_exercise: bool,
+    spot: f64,
+    strike: f64,
+    time_to_expiry: f64,
+    rate: f64,
+    dividend_yield: f64,
+) -> f64 {
+    let (at_expiry, now) = match kind {
+        OptionKind::Call => (spot * libm::exp(-dividend_yield * time_to_expiry), spot),
+        OptionKind::Put => (strike * libm::exp(-rate * time_to_expiry), strike),
+    };
+    if early_exercise {
+        at_expiry.max(now)
+    } else {
+        at_expiry
+    }
+}
+
 /// Checks a volatility passed to a model.
 pub(crate) fn validate_volatility(volatility: f64) -> Result<(), PricingError> {
     require_positive("volatility", volatility)
