@@ -658,17 +658,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the larger of that and `K` or `S`). Results on the default grid at ordinary inputs with lives
     up to about ten years stay well inside the tolerance. A long-dated option at a high
     volatility can now be refused where it was priced above what it can be worth.
-  - The implied-volatility search can price the option at `max_volatility` while it widens its
-    bracket, so with this model a call with a life of more than about ten years and a high
-    implied volatility can now give `Pricing(OutsideModelRange)` at the default `max_volatility`
-    of 4.0; a lower `max_volatility` avoids it. The search will step its bracket down past such a
-    refusal (#1222).
 - **An American put on a stock that can fall to nothing at an ex-dividend instant is priced
   correctly at a negative rate** (`rustrade-pricing`). Where a dividend took the stock to zero,
   `FiniteDifferenceModel` valued the put at its strike, but with a negative rate the strike at
   expiry is worth more and the holder waits. Such puts priced far too low (a five-year put at a
   −50% rate and 200% volatility at less than half its lower bound); they are now valued at the
   strike at expiry, discounted.
+- **The implied-volatility search steps past a volatility the model refuses, and accepts quotes
+  above the strike or spot that a negative rate or yield allows** (`rustrade-pricing`, #1222).
+  - Where the model refuses a volatility as outside its range (`PricingError::OutsideModelRange`),
+    as `FiniteDifferenceModel` now refuses a call with a life of more than about ten years at
+    the default `max_volatility` of 4.0, the search seeks its bracket's top below it. It returns
+    the refusal as `ImpliedVolatilityError::Pricing` only when the price lies where the model
+    refuses. `implied_volatility_seeded` falls back to `implied_volatility` on such a refusal.
+  - The search's ceiling on a quote is now the one the model checks its prices against: the most
+    the option can pay, discounted. It refused an American put quoted above its strike, and a
+    call above its spot, even when a negative rate or yield makes the option worth more. A
+    European call with a positive yield is now refused above `S·e^{-qT}`, not `S`.
 
 - **A fill that arrives before an order's placement answer reaches the order's position when
   that answer ends the order part filled** (`rustrade`, #1208). An immediate-or-cancel order can

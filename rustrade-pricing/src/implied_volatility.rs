@@ -1,7 +1,7 @@
 //! Implied volatility: the volatility at which a model reproduces an option's price.
 
 use crate::black_scholes::{bisect_volatility, discounted_forward, european_price};
-use crate::inputs::{OptionInputs, PricingError};
+use crate::inputs::{OptionInputs, PricingError, price_ceiling};
 use crate::model::OptionModel;
 use rustrade_instrument::instrument::kind::option::{OptionExercise, OptionKind};
 
@@ -24,8 +24,9 @@ pub struct ImpliedVolatilityConfig {
     pub price_tolerance: f64,
     /// Most root-finding iterations before giving up with [`ImpliedVolatilityError::NoConvergence`].
     /// Each iteration prices the option once. Must be at least 1. Only Brent's iterations count:
-    /// a solve's bound checks, and a seeded solve's bracketing prices, are not counted. Should a
-    /// seeded solve's search not converge, the unseeded solve that follows has its own limit.
+    /// a solve's bound checks and bracketing prices are not counted (a search below volatilities
+    /// the model refuses ends once its gap closes to `volatility_tolerance`). Should a seeded
+    /// solve's search not converge, the unseeded solve that follows has its own limit.
     pub max_iterations: usize,
     /// How far either side of its guess [`implied_volatility_seeded`] first brackets, relative to
     /// the guess: from `guess / (1 + seed_half_width)` to `guess * (1 + seed_half_width)`. Must be
@@ -203,13 +204,21 @@ pub enum ImpliedVolatilityError {
 /// 2. The price is checked against the option's bounds before any search: below its no-arbitrage
 ///    floor gives [`BelowIntrinsic`](ImpliedVolatilityError::BelowIntrinsic); at or below the
 ///    model's price at the lowest volatility gives
-///    [`AtIntrinsic`](ImpliedVolatilityError::AtIntrinsic); above the spot (call), the strike
-///    (put) or the model's price at the highest volatility gives
-///    [`AboveUpperBound`](ImpliedVolatilityError::AboveUpperBound).
+///    [`AtIntrinsic`](ImpliedVolatilityError::AtIntrinsic); at or above the most the option can
+///    be worth, or above the model's price at the highest volatility, gives
+///    [`AboveUpperBound`](ImpliedVolatilityError::AboveUpperBound). The most it can be worth is
+///    what it can pay, discounted: `K·e^{-rT}` for a put and `S·e^{-qT}` for a call held to
+///    expiry, and for an option that can be exercised early the larger of that and `K` or `S`,
+///    so a negative rate or yield raises it.
 /// 3. Brent's method searches the bracket. Its top is the European Black-Scholes implied volatility
 ///    of the price, with margin, when the model's price there is above the target (an American
 ///    option is worth at least its European counterpart, so that volatility is at or above the
-///    answer); otherwise the highest volatility searched.
+///    answer); otherwise the highest volatility searched. Where the model refuses a volatility as
+///    outside its range ([`OutsideModelRange`](PricingError::OutsideModelRange)), as a
+///    finite-difference grid does a long-dated option at a high volatility, the top is sought
+///    below it, between the highest volatility priced and the lowest refused. If the price lies
+///    only where the model refuses, the search returns that refusal as
+///    [`Pricing`](ImpliedVolatilityError::Pricing).
 /// 4. The solve stops when the price is reproduced within `price_tolerance` (relative to
 ///    `max(1, price)`) or the bracket is narrower than `volatility_tolerance`. A result pinned by
 ///    the volatility tolerance is accepted if its price is within 1e-4 of `max(1, price)` of the
@@ -219,16 +228,6 @@ pub enum ImpliedVolatilityError {
 ///
 /// The result is deterministic: the same model, inputs, price and settings give the same
 /// volatility.
-///
-/// A refusal by the model at any volatility the search prices ends the search with
-/// [`Pricing`](ImpliedVolatilityError::Pricing). The search can price the option at the highest
-/// volatility: [`implied_volatility_seeded`] when it widens its bracket that far from the guess,
-/// and this function when the price's European volatility is near it. On its default grid, a
-/// [`FiniteDifferenceModel`](crate::FiniteDifferenceModel) refuses a call with a life of more than
-/// about ten years at the default `max_volatility` of 4.0, as
-/// [`OutsideNoArbitrageBounds`](crate::ModelRangeReason::OutsideNoArbitrageBounds), so such a
-/// call with a high implied volatility can give `Pricing` instead of an answer. A lower
-/// `max_volatility` avoids it.
 pub fn implied_volatility<M: OptionModel + ?Sized>(
     model: &M,
     inputs: &OptionInputs,
@@ -266,7 +265,10 @@ pub fn implied_volatility<M: OptionModel + ?Sized>(
 ///    may be flat rather than rising (a grid model's discretisation can make it dip and rise deep
 ///    in the money), so the floor is priced and checked as in [`implied_volatility`], and a price
 ///    at it gives [`AtIntrinsic`](ImpliedVolatilityError::AtIntrinsic) rather than a volatility
-///    the noise happens to fit.
+///    the noise happens to fit. Should the model refuse a volatility the bracket reaches as
+///    outside its range ([`OutsideModelRange`](PricingError::OutsideModelRange)), the unseeded
+///    solve runs instead, which searches below such a volatility, and its answer or error is
+///    returned.
 /// 3. Brent's method searches the bracket, stopping as [`implied_volatility`] does. Should it not
 ///    converge, the unseeded solve runs instead, and its answer or error is returned.
 ///
@@ -328,6 +330,59 @@ pub fn implied_volatility_seeded<M: OptionModel + ?Sized>(
         return Err(ImpliedVolatilityError::InvalidGuess { guess });
     }
     check_bounds(inputs, price, tolerance)?;
+    let ((low, low_price), (high, high_price)) =
+        match seeded_bracket(model, inputs, price, guess, tolerance, config) {
+            // A volatility the model refuses: the unseeded solve searches past it.
+            Err(ImpliedVolatilityError::Pricing(PricingError::OutsideModelRange { .. })) => {
+                return solve_unseeded(model, inputs, price, config, tolerance);
+            }
+            bracket => bracket?,
+        };
+    let min = config.min_volatility;
+
+    // The lower end prices below the target. Well below it, the price is rising toward the
+    // target there, and the floor is lower still. Within the jump tolerance, it may sit where the
+    // price is flat and only noise crosses the target, so the bracket proves nothing about the
+    // floor: check it as the unseeded solve does.
+    let tolerances = tolerances(price, tolerance, config);
+    if low > min && price - low_price < tolerances.jump {
+        let floor = model.price(inputs, min)?;
+        if price <= floor + tolerance {
+            return Err(ImpliedVolatilityError::AtIntrinsic { price, floor });
+        }
+    }
+
+    match brent(
+        |volatility| {
+            model
+                .price(inputs, volatility)
+                .map(|model_price| model_price - price)
+        },
+        (low, low_price - price),
+        (high, high_price - price),
+        tolerances,
+        config.max_iterations,
+    ) {
+        Err(ImpliedVolatilityError::NoConvergence { .. }) => {
+            solve_unseeded(model, inputs, price, config, tolerance)
+        }
+        solved => solved,
+    }
+}
+
+/// A volatility and the model's price there.
+type Priced = (f64, f64);
+
+/// A seeded solve's bracket, `(low, its price)` and `(high, its price)`: widened from the guess
+/// until the model prices `low` below the target beyond the tolerance and `high` not below it.
+fn seeded_bracket<M: OptionModel + ?Sized>(
+    model: &M,
+    inputs: &OptionInputs,
+    price: f64,
+    guess: f64,
+    tolerance: f64,
+    config: &ImpliedVolatilityConfig,
+) -> Result<(Priced, Priced), ImpliedVolatilityError> {
     let (min, max) = (config.min_volatility, config.max_volatility);
     let guess = guess.clamp(min, max);
 
@@ -369,35 +424,7 @@ pub fn implied_volatility_seeded<M: OptionModel + ?Sized>(
         // Each step twice as far as the last, in the ratio of its ends.
         ratio *= ratio;
     }
-
-    // The lower end prices below the target. Well below it, the price is rising toward the
-    // target there, and the floor is lower still. Within the jump tolerance, it may sit where the
-    // price is flat and only noise crosses the target, so the bracket proves nothing about the
-    // floor: check it as the unseeded solve does.
-    let tolerances = tolerances(price, tolerance, config);
-    if low > min && price - low_price < tolerances.jump {
-        let floor = model.price(inputs, min)?;
-        if price <= floor + tolerance {
-            return Err(ImpliedVolatilityError::AtIntrinsic { price, floor });
-        }
-    }
-
-    match brent(
-        |volatility| {
-            model
-                .price(inputs, volatility)
-                .map(|model_price| model_price - price)
-        },
-        (low, low_price - price),
-        (high, high_price - price),
-        tolerances,
-        config.max_iterations,
-    ) {
-        Err(ImpliedVolatilityError::NoConvergence { .. }) => {
-            solve_unseeded(model, inputs, price, config, tolerance)
-        }
-        solved => solved,
-    }
+    Ok(((low, low_price), (high, high_price)))
 }
 
 /// Checks the inputs, the settings and the price. Returns the absolute price tolerance.
@@ -456,7 +483,7 @@ fn solve_unseeded<M: OptionModel + ?Sized>(
         return Err(ImpliedVolatilityError::AtIntrinsic { price, floor });
     }
 
-    let (high, high_price) = bracket_top(model, inputs, price, config)?;
+    let (high, high_price) = bracket_top(model, inputs, price, tolerance, (low, floor), config)?;
     if high_price < price - tolerance {
         return Err(ImpliedVolatilityError::AboveUpperBound {
             price,
@@ -506,16 +533,18 @@ fn stock_forward(inputs: &OptionInputs) -> f64 {
     )
 }
 
-/// No-arbitrage ceiling on the price: the spot for a call, the strike for an American put, the
-/// discounted strike for a European put.
+/// No-arbitrage ceiling on the price: [`price_ceiling`], the bound the finite-difference model
+/// checks its own prices against.
 fn upper_bound(inputs: &OptionInputs) -> f64 {
-    match (inputs.kind, inputs.exercise) {
-        (OptionKind::Call, _) => inputs.spot,
-        (OptionKind::Put, OptionExercise::European) => {
-            inputs.strike * libm::exp(-inputs.rate * inputs.time_to_expiry)
-        }
-        (OptionKind::Put, _) => inputs.strike,
-    }
+    price_ceiling(
+        inputs.kind,
+        inputs.exercise != OptionExercise::European,
+        inputs.spot,
+        inputs.strike,
+        inputs.time_to_expiry,
+        inputs.rate,
+        inputs.dividend_yield,
+    )
 }
 
 /// Margin over the European implied volatility for the bracket's top: the American model differs
@@ -525,23 +554,60 @@ const EUROPEAN_HINT_SCALE: f64 = 1.25;
 const EUROPEAN_HINT_MARGIN: f64 = 0.05;
 
 /// The top of the search bracket and the model's price there.
+///
+/// The top is the widened European estimate when the model prices it at or above the target, and
+/// otherwise the highest volatility searched, whatever its price: the caller refuses a target
+/// that price does not reach. `below` is a volatility the model prices below the target, with
+/// that price.
+///
+/// A model may refuse a volatility as outside its range
+/// ([`OutsideModelRange`](PricingError::OutsideModelRange)): a finite-difference grid at a high
+/// volatility over a long life, say. The top is then sought between the highest volatility priced
+/// below the target and the lowest refused, by halving the gap, until a volatility prices at or
+/// above the target. Should the gap close to `volatility_tolerance` first, the highest price below
+/// is the top if it is within `tolerance` of the target, and otherwise the refusal is returned:
+/// the answer, if any, lies where the model refuses to price.
 fn bracket_top<M: OptionModel + ?Sized>(
     model: &M,
     inputs: &OptionInputs,
     price: f64,
+    tolerance: f64,
+    mut below: Priced,
     config: &ImpliedVolatilityConfig,
-) -> Result<(f64, f64), ImpliedVolatilityError> {
-    if let Some(hint) = european_hint(inputs, price, config) {
-        let top = (hint * EUROPEAN_HINT_SCALE + EUROPEAN_HINT_MARGIN).min(config.max_volatility);
-        if top < config.max_volatility {
-            let top_price = model.price(inputs, top)?;
-            if top_price >= price {
-                return Ok((top, top_price));
+) -> Result<Priced, ImpliedVolatilityError> {
+    let max = config.max_volatility;
+    let mut candidate = european_hint(inputs, price, config)
+        .map(|hint| (hint * EUROPEAN_HINT_SCALE + EUROPEAN_HINT_MARGIN).min(max))
+        .unwrap_or(max);
+    let mut refused: Option<(f64, PricingError)> = None;
+    loop {
+        match model.price(inputs, candidate) {
+            Ok(candidate_price) if candidate_price >= price || candidate >= max => {
+                return Ok((candidate, candidate_price));
             }
+            Ok(candidate_price) => below = (candidate, candidate_price),
+            Err(error @ PricingError::OutsideModelRange { .. }) => {
+                refused = Some((candidate, error));
+            }
+            Err(error) => return Err(error.into()),
         }
+        let Some((refused_at, error)) = &refused else {
+            candidate = max;
+            continue;
+        };
+        let middle = 0.5 * (below.0 + refused_at);
+        if refused_at - below.0 <= config.volatility_tolerance
+            || middle <= below.0
+            || middle >= *refused_at
+        {
+            return if below.1 >= price - tolerance {
+                Ok(below)
+            } else {
+                Err(error.clone().into())
+            };
+        }
+        candidate = middle;
     }
-    let top = config.max_volatility;
-    Ok((top, model.price(inputs, top)?))
 }
 
 /// The European Black-Scholes implied volatility of `price`, with the dividends taken out of the
@@ -915,7 +981,7 @@ mod tests {
 mod model_tests {
     use super::*;
     use crate::finite_difference::FiniteDifferenceModel;
-    use crate::inputs::CashDividend;
+    use crate::inputs::{CashDividend, ModelRangeReason};
     use crate::model::Valuation;
     use OptionExercise::{American, European};
     use OptionKind::{Call, Put};
@@ -1224,6 +1290,158 @@ mod model_tests {
         assert_eq!(implied_volatility(&model, &inputs, 4.0, &config), Ok(4.0));
     }
 
+    /// A model priced as [`Linear`] that refuses every volatility above `refuse_above`, as a
+    /// finite-difference grid refuses a long-dated option at a high volatility.
+    struct Refusing {
+        slope: f64,
+        refuse_above: f64,
+    }
+
+    impl OptionModel for Refusing {
+        fn value(&self, inputs: &OptionInputs, volatility: f64) -> Result<Valuation, PricingError> {
+            if volatility > self.refuse_above {
+                return Err(PricingError::OutsideModelRange {
+                    reason: ModelRangeReason::OutsideNoArbitrageBounds,
+                });
+            }
+            Linear { slope: self.slope }.value(inputs, volatility)
+        }
+    }
+
+    fn refused() -> ImpliedVolatilityError {
+        ImpliedVolatilityError::Pricing(PricingError::OutsideModelRange {
+            reason: ModelRangeReason::OutsideNoArbitrageBounds,
+        })
+    }
+
+    #[test]
+    fn the_search_steps_its_top_down_past_a_refused_volatility() {
+        // The answer is 0.8. The European estimate's top prices below it, and the range's top of
+        // 4.0 is refused, so the top is sought between the two.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default();
+        let model = Recording::new(Refusing {
+            slope: 10.0,
+            refuse_above: 1.0,
+        });
+        let solved = implied_volatility(&model, &inputs, 8.0, &config).unwrap();
+        assert!((solved - 0.8).abs() < 1e-9, "{solved}");
+        assert!(model.priced().contains(&config.max_volatility));
+    }
+
+    #[test]
+    fn a_seeded_search_that_meets_a_refused_volatility_falls_back_to_the_unseeded_one() {
+        // Widening up from 0.3 reaches 1.36, which the model refuses. The seeded search never
+        // prices the range's floor; the unseeded one starts there.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default();
+        let model = Recording::new(Refusing {
+            slope: 10.0,
+            refuse_above: 1.0,
+        });
+        let solved = implied_volatility_seeded(&model, &inputs, 8.0, 0.3, &config).unwrap();
+        assert!((solved - 0.8).abs() < 1e-9, "{solved}");
+        assert!(model.priced().contains(&config.min_volatility));
+    }
+
+    #[test]
+    fn a_price_only_a_refused_volatility_reaches_gives_the_refusal() {
+        // Up to 0.5 the model prices at most 5.0 and above it refuses: a price of 8.0 lies where
+        // it refuses to price.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig::default();
+        let model = Refusing {
+            slope: 10.0,
+            refuse_above: 0.5,
+        };
+        assert_eq!(
+            implied_volatility(&model, &inputs, 8.0, &config),
+            Err(refused())
+        );
+        assert_eq!(
+            implied_volatility_seeded(&model, &inputs, 8.0, 0.3, &config),
+            Err(refused())
+        );
+    }
+
+    #[test]
+    fn a_volatility_tolerance_finer_than_the_float_spacing_still_ends_the_search_below_a_refusal() {
+        // The gap between the highest volatility priced and the lowest refused can never close to
+        // the smallest positive tolerance: the search ends once no float lies between them.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig {
+            volatility_tolerance: f64::MIN_POSITIVE,
+            ..ImpliedVolatilityConfig::default()
+        };
+        let model = Recording::new(Refusing {
+            slope: 10.0,
+            refuse_above: 0.5,
+        });
+        assert_eq!(
+            implied_volatility(&model, &inputs, 8.0, &config),
+            Err(refused())
+        );
+    }
+
+    #[test]
+    fn a_price_within_tolerance_of_the_highest_priced_volatility_solves_there() {
+        // The model prices at most 5.0, at 0.5. A price of 5.000001 is within the tolerance of
+        // 5e-6 of it, so the edge of what the model prices is the answer, not a refusal.
+        let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
+        let config = ImpliedVolatilityConfig {
+            price_tolerance: 1e-6,
+            ..ImpliedVolatilityConfig::default()
+        };
+        let model = Refusing {
+            slope: 10.0,
+            refuse_above: 0.5,
+        };
+        let solved = implied_volatility(&model, &inputs, 5.000001, &config).unwrap();
+        assert!((solved - 0.5).abs() < 1e-7, "{solved}");
+    }
+
+    #[test]
+    fn long_dated_calls_solve_back_on_the_default_model() {
+        // The default model refuses these calls at the range's top of 4.0 (lives of more than
+        // about ten years), so both searches must step below it.
+        let model = FiniteDifferenceModel::default();
+        let config = ImpliedVolatilityConfig::default();
+        for (expiry, volatility) in [
+            (15.0, 0.8),
+            (15.0, 1.5),
+            (20.0, 0.8),
+            (20.0, 1.5),
+            (30.0, 0.8),
+            (30.0, 1.2),
+        ] {
+            let inputs = OptionInputs::new(Call, American, 100.0, 100.0, expiry, 0.04);
+            assert!(model.price(&inputs, config.max_volatility).is_err());
+            let price = model.price(&inputs, volatility).unwrap();
+            let unseeded = implied_volatility(&model, &inputs, price, &config).unwrap();
+            let seeded = implied_volatility_seeded(&model, &inputs, price, 0.3, &config).unwrap();
+            for solved in [unseeded, seeded] {
+                assert!(
+                    (solved - volatility).abs() < 1e-6,
+                    "T {expiry}, volatility {volatility}: {solved}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_negative_rate_american_put_quoted_above_its_strike_solves() {
+        // At a rate of -0.2 over two years, the strike paid at expiry is worth 100·e^0.4 ≈ 149
+        // now, so a put on a stock at 30 is worth well above its strike of 100.
+        let model = FiniteDifferenceModel::default();
+        let inputs = OptionInputs::new(Put, American, 30.0, 100.0, 2.0, -0.2);
+        let price = model.price(&inputs, 1.0).unwrap();
+        assert!(price > 100.0, "{price}");
+        let solved =
+            implied_volatility(&model, &inputs, price, &ImpliedVolatilityConfig::default())
+                .unwrap();
+        assert!((solved - 1.0).abs() < 1e-6, "{solved}");
+    }
+
     /// A model whose price rises with volatility and jumps by `2·jump` at 0.5.
     struct Stepped {
         jump: f64,
@@ -1304,7 +1522,15 @@ mod model_tests {
             .unwrap();
         let hint = european_hint(&inputs, price, &config).unwrap();
         let model = Recording::new(FiniteDifferenceModel::default());
-        let (top, top_price) = bracket_top(&model, &inputs, price, &config).unwrap();
+        let (top, top_price) = bracket_top(
+            &model,
+            &inputs,
+            price,
+            1e-8,
+            (config.min_volatility, 0.0),
+            &config,
+        )
+        .unwrap();
         assert_eq!(top, hint * EUROPEAN_HINT_SCALE + EUROPEAN_HINT_MARGIN);
         assert!(top_price >= price);
         assert_eq!(model.priced(), vec![top]);
@@ -1326,7 +1552,15 @@ mod model_tests {
             "{hint}"
         );
         let model = Recording::new(Linear { slope: 10.0 });
-        let (top, top_price) = bracket_top(&model, &inputs, price, &config).unwrap();
+        let (top, top_price) = bracket_top(
+            &model,
+            &inputs,
+            price,
+            1e-8,
+            (config.min_volatility, 0.0),
+            &config,
+        )
+        .unwrap();
         assert_eq!((top, top_price), (0.12, 1.2));
         assert_eq!(model.priced(), vec![0.12]);
     }
@@ -1837,6 +2071,30 @@ mod model_tests {
             ..american_put
         };
         assert_eq!(upper_bound(&european_put), 90.0 * (-0.05f64).exp());
+
+        // A negative rate makes the strike at expiry worth more than now, and a negative yield
+        // the stock at expiry; an option that can be exercised early takes the larger.
+        let negative_rate_put = OptionInputs::new(Put, American, 100.0, 90.0, 1.0, -0.05);
+        assert_eq!(upper_bound(&negative_rate_put), 90.0 * 0.05f64.exp());
+        let bermudan_put = OptionInputs {
+            exercise: OptionExercise::Bermudan,
+            ..negative_rate_put
+        };
+        assert_eq!(upper_bound(&bermudan_put), 90.0 * 0.05f64.exp());
+        let negative_yield_call =
+            OptionInputs::new(Call, American, 100.0, 90.0, 1.0, 0.05).with_dividend_yield(-0.02);
+        assert_eq!(upper_bound(&negative_yield_call), 100.0 * 0.02f64.exp());
+        let yielding_call =
+            OptionInputs::new(Call, American, 100.0, 90.0, 1.0, 0.05).with_dividend_yield(0.03);
+        assert_eq!(upper_bound(&yielding_call), 100.0);
+        let yielding_european_call = OptionInputs {
+            exercise: European,
+            ..yielding_call
+        };
+        assert_eq!(
+            upper_bound(&yielding_european_call),
+            100.0 * (-0.03f64).exp()
+        );
     }
 
     #[test]
