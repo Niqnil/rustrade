@@ -248,18 +248,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which the SDK cannot send, a limit modify always places a post-only order, so only a post-only
   limit order is amended: another limit order is refused unsent with `AmendRefusal::Venue`, rather
   than have its time in force changed. A stop or take-profit order that has not triggered is
-  amended in its trigger and, for a limit one, its price. When Hyperliquid refuses the new order,
-  as it does a post-only price the market crosses, the cancel stands and the order has ended: the
-  amend is answered `OrderError::AmendEndedOrder` and the account stream reports the order
-  cancelled with `EndReason::AmendRefused`. An amend of an order that had already ended is
-  answered `ApiError::OrderNotLive`.
+  amended in its trigger and, for a limit one, its price; once one has triggered, which the client
+  cannot tell, Hyperliquid refuses the modify with the order unchanged. When Hyperliquid refuses
+  the new order, as it does a post-only price the market crosses or a size below its $10 minimum,
+  the cancel stands and the order has ended: the amend is answered `OrderError::AmendEndedOrder`
+  and the account stream reports the order cancelled with `EndReason::AmendRefused`. An amend of
+  an order that had already ended is answered `ApiError::OrderNotLive`.
 
-- **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`). The new
-  `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the order, as a
-  venue that cancels an order before placing it again with the new terms does when it refuses the
-  new one. `ExecutionClient::amend_order`'s contract names it as the one exception to "refused
-  means unchanged", and the engine retires the order on it. The order is reported ended with the
-  new `EndReason::AmendRefused`.
+- **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`; **breaking** at run
+  time). The new `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the
+  order, as a venue that cancels an order before placing it again with the new terms does when it
+  refuses the new one. `ExecutionClient::amend_order`'s contract names it as the one exception to
+  "refused means unchanged", and the engine retires the order on it. The order is reported ended
+  with the new `EndReason::AmendRefused`. A caller that reads an amend's answer itself must treat
+  this error as the order's end, not keep the order as it was.
 
 - **Amend priority and cancel-first amends in the simulated venue** (`rustrade-execution`). The new
   `AmendPriority::Lost` says every amend sends the order to the back of the queue, as on a venue

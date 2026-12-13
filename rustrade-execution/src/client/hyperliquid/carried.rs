@@ -84,17 +84,41 @@ impl CarriedFills {
             .unwrap_or_default()
     }
 
+    /// Record that `filled` filled before the modify that gave the order its `oid`, unless
+    /// something is already recorded under it: the account stream, which may have seen a fill
+    /// that raced the modify, knows better. Checked and recorded under one lock, so a record the
+    /// stream makes meanwhile is not overwritten.
+    pub(super) fn carry_if_absent(&self, oid: u64, filled: Decimal) {
+        let forgotten = {
+            let mut carried = self.0.lock();
+            let capacity = carried.capacity;
+            let cache = carried.cache.get_or_insert_with(|| LruCache::new(capacity));
+            if cache.contains(&oid) {
+                return;
+            }
+            cache.push(oid, filled)
+        };
+        if let Some((forgotten, forgotten_filled)) = forgotten {
+            warn_forgotten(forgotten, forgotten_filled);
+        }
+    }
+
     /// Record that `filled` filled before the modify that gave the order its `oid`.
     pub(super) fn carry(&self, oid: u64, filled: Decimal) {
         if let Some((forgotten, forgotten_filled)) = self.put(oid, filled) {
-            warn!(
-                oid = forgotten,
-                filled = %forgotten_filled,
-                "Hyperliquid order a modify replaced is forgotten: its reports now leave out what \
-                 filled before the modify"
-            );
+            warn_forgotten(forgotten, forgotten_filled);
         }
     }
+}
+
+/// Warn that the order under `oid`, with `filled` carried, was forgotten to make room.
+fn warn_forgotten(oid: u64, filled: Decimal) {
+    warn!(
+        oid,
+        filled = %filled,
+        "Hyperliquid order a modify replaced is forgotten: its reports now leave out what filled \
+         before the modify"
+    );
 }
 
 /// Add `carried`, filled before a modify, to `report`'s quantity and fill.

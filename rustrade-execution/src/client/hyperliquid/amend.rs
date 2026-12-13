@@ -5,7 +5,10 @@
 //! with the same cloid, its size and fill restarted. Sent as the SDK sends it, without the
 //! `always_place` flag, the new order of a limit modify is always post-only: a `Gtc` order comes
 //! back `Alo`, and a price the market crosses is refused. And the cancel stands when the new
-//! order is refused, so the order ends. Measured on testnet; see the clients' `amend_order`.
+//! order is refused, for a post-only price the market crosses as for a size below the $10
+//! minimum, so the order ends. A trigger order that has already triggered rests as a limit order,
+//! and a modify sending it as a trigger order is refused with the order unchanged. Measured on
+//! testnet; see the clients' `amend_order`.
 
 use super::{
     carried::CarriedFills,
@@ -15,7 +18,7 @@ use super::{
 };
 use crate::{
     client::order_recovery::SharedKnownLiveOrders,
-    error::{AmendRefusal, ApiError, OrderError, UnindexedOrderError},
+    error::{AmendRefusal, ApiError, OpenRefusal, OrderError, UnindexedOrderError},
     order::{
         OrderKind, TimeInForce, UnindexedOrderKey,
         amend::{AmendAllowed, AmendPriority, AmendSupport, AmendTarget, Amended, RequestAmend},
@@ -200,7 +203,9 @@ pub(super) fn read_modify_answer(
     };
     let amended = |id: VenueOrderId, filled: Decimal| {
         let open = Open::new(id, Timestamp::now(), filled);
-        let previous_id = open.id.contradicts(previous).then(|| previous.clone());
+        // A made modify always replaces the order, so the old oid is gone even while the new
+        // one is not yet named.
+        let previous_id = (!open.id.is_same_order_as(previous)).then(|| previous.clone());
         Amended::new(
             open,
             plan.amended.price,
@@ -246,13 +251,11 @@ pub(super) fn read_modify_answer(
 fn modify_refusal(reason: String) -> UnindexedOrderError {
     if let Some(refused) = reason.strip_prefix(NEW_ORDER_REFUSED) {
         warn!(%reason, "Hyperliquid cancelled the order it was asked to modify and refused the new one");
-        let refusal = if refused
-            .to_ascii_lowercase()
-            .contains("post only order would have immediately matched")
-        {
-            AmendRefusal::WouldTakeLiquidity
-        } else {
-            AmendRefusal::Venue(refused.to_owned())
+        let refusal = match order_rejection(refused.to_owned()) {
+            ApiError::OpenRefused(OpenRefusal::WouldTakeLiquidity) => {
+                AmendRefusal::WouldTakeLiquidity
+            }
+            _ => AmendRefusal::Venue(refused.to_owned()),
         };
         return OrderError::AmendEndedOrder(refusal);
     }
@@ -280,9 +283,8 @@ pub(super) fn record_amend(
                 .assigned()
                 .and_then(|OrderId(oid)| oid.parse::<u64>().ok())
                 && !plan.filled.is_zero()
-                && carried.get(oid).is_zero()
             {
-                carried.carry(oid, plan.filled);
+                carried.carry_if_absent(oid, plan.filled);
             }
             known_live
                 .lock()
@@ -298,12 +300,46 @@ pub(super) fn record_amend(
 #[cfg(test)]
 // Test code: panics on bad input are acceptable
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::order::{amend::AmendPatch, request::ReduceOnly};
     use rust_decimal_macros::dec;
 
     const CID: &str = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+
+    /// A price amend, by a tenth, of a post-only buy of `quantity` at `price` on `instrument`,
+    /// resting under oid 8001 with nothing filled: for the clients' own tests.
+    pub(in crate::client::hyperliquid) fn amend_request(
+        exchange: rustrade_instrument::exchange::ExchangeId,
+        instrument: &rustrade_instrument::instrument::name::InstrumentNameExchange,
+        price: Decimal,
+        quantity: Decimal,
+    ) -> crate::order::request::OrderRequestAmend<
+        rustrade_instrument::exchange::ExchangeId,
+        &rustrade_instrument::instrument::name::InstrumentNameExchange,
+    > {
+        crate::order::OrderEvent {
+            key: crate::order::OrderKey {
+                exchange,
+                instrument,
+                strategy: crate::order::id::StrategyId::new("strategy"),
+                cid: ClientOrderId::uuid(),
+            },
+            state: RequestAmend::new(
+                VenueOrderId::Assigned(OrderId::new("8001")),
+                AmendPatch::default().with_price(price * dec!(0.9)),
+                AmendTarget {
+                    side: Side::Buy,
+                    price: Some(price),
+                    quantity,
+                    kind: OrderKind::Limit,
+                    time_in_force: post_only(),
+                    reduce_only: Some(ReduceOnly::No),
+                },
+                Decimal::ZERO,
+            ),
+        }
+    }
 
     fn cid() -> ClientOrderId {
         ClientOrderId::new(CID)
@@ -530,6 +566,23 @@ mod tests {
     fn a_waiting_answer_addresses_the_order_by_its_cloid() {
         let amended = read(serde_json::json!("waitingForTrigger")).unwrap();
         assert_eq!(amended.open.id, VenueOrderId::ClientAssigned);
+        // The old oid is gone all the same, so the engine stops addressing the order by it.
+        assert_eq!(
+            amended.previous_id,
+            Some(VenueOrderId::Assigned(OrderId::new("8001")))
+        );
+    }
+
+    /// Seen on testnet: a modify of a stop-limit order that has triggered, sent as a trigger
+    /// order, is refused before the cancel, and the order rests as it was.
+    #[test]
+    fn a_modify_refused_as_invalid_leaves_the_order_unchanged() {
+        assert_eq!(
+            read(serde_json::json!({"error": "Attempted to modify to invalid new order"})),
+            Err(OrderError::Rejected(ApiError::OrderRejected(
+                "Attempted to modify to invalid new order".to_owned()
+            )))
+        );
     }
 
     /// Seen on testnet: Hyperliquid cancels the order before it refuses the new one, so the

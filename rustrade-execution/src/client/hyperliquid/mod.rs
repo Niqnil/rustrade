@@ -996,9 +996,11 @@ impl ExecutionClient for HyperliquidClient {
     /// sends no `always_place` flag, as its SDK cannot), so only a post-only limit order is
     /// amended; one of another time in force is refused unsent with
     /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue). A stop or take-profit order
-    /// that has not triggered is amended in its trigger price and, for a limit one, its price. Its
-    /// new order's size is the new total less what had filled when the amend was sent: a fill
-    /// racing the modify is not taken off.
+    /// that has not triggered is amended in its trigger price and, for a limit one, its price. The
+    /// client cannot tell whether one has triggered: once it has, it rests as a limit order, and
+    /// Hyperliquid refuses the modify, sent as a trigger order, with the order unchanged
+    /// (measured on testnet). Its new order's size is the new total less what had filled when the
+    /// amend was sent: a fill racing the modify is not taken off.
     ///
     /// # Answers
     /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
@@ -1006,8 +1008,9 @@ impl ExecutionClient for HyperliquidClient {
     /// - **[`OrderError::AmendEndedOrder`]**: Hyperliquid cancelled the order and refused its new
     ///   one, as it does for a post-only price the market crosses
     ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity)) and
-    ///   for any other refusal of the new order. The account stream reports the order cancelled,
-    ///   with [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused).
+    ///   for any other refusal of the new order, such as a size below its $10 minimum (both
+    ///   measured on testnet). The account stream reports the order cancelled, with
+    ///   [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused).
     /// - **[`ApiError::OrderNotLive`](crate::error::ApiError::OrderNotLive)**: the order had
     ///   already ended, cancelled or filled.
     /// - **Any other refusal**: the order unchanged.
@@ -2611,6 +2614,95 @@ mod tests {
             };
             assert!(reason.contains("reconnect"), "{reason}");
             assert_eq!(sent_orders(&server).await, Vec::<serde_json::Value>::new());
+        }
+
+        /// An amend goes out as a modify of the order's oid, and the answer moves the order the
+        /// client tracks to its new oid; a refused new order ends it; an unlisted instrument is
+        /// refused unsent.
+        #[tokio::test]
+        async fn an_amend_is_sent_as_a_modify_and_its_answer_recorded() {
+            let btc = InstrumentNameExchange::from("BTC-USDC-PERP");
+            let modify_answer = |status: serde_json::Value| {
+                serde_json::json!({
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [status]}},
+                })
+            };
+
+            let server =
+                server_responding(modify_answer(serde_json::json!({"resting": {"oid": 8002}})))
+                    .await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let answer = client.amend_order(amend_of(&btc)).await;
+            let amended = answer.state.unwrap();
+            assert_eq!(
+                amended.open.id,
+                VenueOrderId::Assigned(OrderId::new("8002"))
+            );
+            assert_eq!(
+                amended.previous_id,
+                Some(VenueOrderId::Assigned(OrderId::new("8001")))
+            );
+            assert_eq!(
+                client.known_live.lock().order_id_of(&answer.key.cid),
+                Some(OrderId::new("8002"))
+            );
+            let [sent] = sent_bodies(&server).await.try_into().unwrap();
+            assert_eq!(sent["action"]["modifies"][0]["oid"], 8001, "{sent}");
+
+            let server = server_responding(modify_answer(serde_json::json!({
+                "error": "Error placing new order during modify: Order must have minimum value of $10."
+            })))
+            .await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let answer = client.amend_order(amend_of(&btc)).await;
+            assert_eq!(
+                answer.state,
+                Err(OrderError::AmendEndedOrder(
+                    crate::error::AmendRefusal::Venue(
+                        "Order must have minimum value of $10.".to_owned()
+                    )
+                ))
+            );
+            assert!(!client.known_live.lock().contains(&answer.key.cid));
+
+            let server = server_responding(serde_json::json!({})).await;
+            let client = client_against(&server, HashMap::new()).await;
+            let unlisted = InstrumentNameExchange::from("NOPE-USDC-PERP");
+            let answer = client.amend_order(amend_of(&unlisted)).await;
+            assert!(
+                matches!(
+                    answer.state,
+                    Err(OrderError::Rejected(ApiError::InstrumentInvalid(..)))
+                ),
+                "{:?}",
+                answer.state
+            );
+            assert!(sent_bodies(&server).await.is_empty());
+        }
+
+        /// A price amend of a post-only buy of 0.001 at 50000 resting under oid 8001.
+        fn amend_of(
+            instrument: &InstrumentNameExchange,
+        ) -> crate::order::request::OrderRequestAmend<ExchangeId, &InstrumentNameExchange> {
+            super::super::amend::tests::amend_request(
+                ExchangeId::HyperliquidPerp,
+                instrument,
+                dec!(50000),
+                dec!(0.001),
+            )
+        }
+
+        /// The bodies the server's exchange endpoint was sent.
+        async fn sent_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|request| request.url.path() == "/exchange")
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect()
         }
     }
 

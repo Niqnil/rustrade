@@ -2743,6 +2743,75 @@ mod tests {
                 (&serde_json::json!("25.123"), &serde_json::json!("1.25"))
             );
         }
+
+        /// A spot amend goes out as a modify of the order's oid, and the answer moves the order
+        /// the client tracks to its new oid; a refused new order ends it.
+        #[tokio::test]
+        async fn a_spot_amend_is_sent_as_a_modify_and_its_answer_recorded() {
+            let hype = InstrumentNameExchange::new("HYPE-USDC-SPOT");
+            let amend = || {
+                crate::client::hyperliquid::amend::tests::amend_request(
+                    ExchangeId::HyperliquidSpot,
+                    &hype,
+                    dec!(20),
+                    dec!(1),
+                )
+            };
+            let modify_answer = |status: serde_json::Value| {
+                serde_json::json!({
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [status]}},
+                })
+            };
+
+            let (server, client) =
+                client_responding(modify_answer(serde_json::json!({"resting": {"oid": 8002}})))
+                    .await;
+            let answer = client.amend_order(amend()).await;
+            let amended = answer.state.unwrap();
+            assert_eq!(
+                amended.open.id,
+                VenueOrderId::Assigned(OrderId::new("8002"))
+            );
+            assert_eq!(
+                amended.previous_id,
+                Some(VenueOrderId::Assigned(OrderId::new("8001")))
+            );
+            assert_eq!(
+                client.known_live.lock().order_id_of(&answer.key.cid),
+                Some(OrderId::new("8002"))
+            );
+            let sent: Vec<serde_json::Value> = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|request| request.url.path() == "/exchange")
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect();
+            let [sent] = sent.try_into().unwrap();
+            assert_eq!(sent["action"]["modifies"][0]["oid"], 8001, "{sent}");
+            assert_eq!(
+                sent["action"]["modifies"][0]["order"]["a"], 10_107,
+                "{sent}"
+            );
+
+            let (_server, client) = client_responding(modify_answer(serde_json::json!({
+                "error": "Error placing new order during modify: Order must have minimum value \
+                          of 10 USDC."
+            })))
+            .await;
+            let answer = client.amend_order(amend()).await;
+            assert_eq!(
+                answer.state,
+                Err(OrderError::AmendEndedOrder(
+                    crate::error::AmendRefusal::Venue(
+                        "Order must have minimum value of 10 USDC.".to_owned()
+                    )
+                ))
+            );
+            assert!(!client.known_live.lock().contains(&answer.key.cid));
+        }
     }
 
     mod cancel {
