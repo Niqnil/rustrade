@@ -1526,7 +1526,7 @@ fn displayed_config() -> MockExecutionConfig {
 }
 
 /// Every object in `json` with its `key` removed, as a snapshot written before the key existed.
-fn without_key(json: &mut serde_json::Value, key: &str) -> usize {
+pub(super) fn without_key(json: &mut serde_json::Value, key: &str) -> usize {
     match json {
         serde_json::Value::Object(map) => {
             let own = usize::from(map.remove(key).is_some());

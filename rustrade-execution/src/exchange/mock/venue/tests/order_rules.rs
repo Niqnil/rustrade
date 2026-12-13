@@ -4,6 +4,7 @@
 
 use super::{
     amend::{amend, amended, price},
+    resting_queue::without_key,
     *,
 };
 use crate::{
@@ -826,6 +827,70 @@ fn a_resting_order_keeps_its_reduce_only_flag_through_an_amend_and_a_snapshot() 
         AmendPatch::default().with_quantity(d("0.04")),
     );
     assert_eq!(amended(&outcome).quantity, d("0.04"));
+}
+
+/// Only a reduce-only order writes its flag to a snapshot, so the snapshot of a venue whose orders
+/// are not reduce-only is as it was, and one written before the flag existed restores every order
+/// as not reduce-only.
+#[test]
+fn only_a_reduce_only_order_writes_its_flag_and_an_older_snapshot_reads_none() {
+    let config = ruled_config(exempting_reduce_only());
+    let mut venue = resting_reduce_only(&config);
+    let plain = venue.open_order(limit_request("plain", Side::Sell, "1", "111", gtc()));
+    assert!(rested_open(&plain).filled_quantity.is_zero());
+
+    let mut json = serde_json::to_value(venue.snapshot()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&json)
+            .unwrap()
+            .matches("reduce_only")
+            .count(),
+        1,
+        "only the reduce-only order writes one"
+    );
+
+    assert_eq!(without_key(&mut json, "reduce_only"), 1);
+    let mut old = SimulatedVenue::from_snapshot(
+        &config,
+        spot_instruments(),
+        serde_json::from_value(json).unwrap(),
+    )
+    .expect("an older snapshot restores");
+    let outcome = amend(
+        &mut old,
+        "resting",
+        AmendPatch::default().with_quantity(d("0.04")),
+    );
+    assert_eq!(
+        amend_refusal(&outcome),
+        out_of_bounds(OrderField::Notional, Bound::Min, "5", "4.4"),
+        "restored as not reduce-only, so held to the minimum"
+    );
+}
+
+/// A change made from outside any client reads the flag the order arrived with, as a client's
+/// amend does.
+#[test]
+fn a_reduce_only_order_modified_externally_below_the_minimum_is_made_only_where_exempt() {
+    let cid = ClientOrderId::new("resting");
+    let smaller = || AmendPatch::default().with_quantity(d("0.04"));
+
+    let mut exempt = resting_reduce_only(&ruled_config(exempting_reduce_only()));
+    assert!(exempt.modify_externally(&cid, smaller()).is_ok());
+    assert_eq!(
+        exempt
+            .account
+            .orders()
+            .get(&cid)
+            .map(|order| order.quantity),
+        Some(d("0.04"))
+    );
+
+    let mut strict = resting_reduce_only(&ruled_config(rules()));
+    assert_eq!(
+        strict.modify_externally(&cid, smaller()),
+        Err(out_of_bounds(OrderField::Notional, Bound::Min, "5", "4.4"))
+    );
 }
 
 /// A venue under `rules` filling at the touch, the bid of 99 showing 0.97, that has rested what

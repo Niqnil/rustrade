@@ -158,7 +158,9 @@ pub struct RestingOrder {
     pub queue_ahead: Option<Decimal>,
     /// The order's reduce-only flag, as it arrived: what
     /// [`OrderRules::min_notional_scope`](crate::rules::OrderRules::min_notional_scope) reads when
-    /// the venue checks the order again, on an amend or when a held market order is priced.
+    /// the venue checks the order again, on an amend or when a held market order is priced. On
+    /// arrival the venue reads the request's own flag, and a held limit order released to the book
+    /// keeps the flag it was held with.
     ///
     /// The venue does not otherwise enforce it: the engine cuts a reduce-only order's fills at its
     /// position. An order seeded through

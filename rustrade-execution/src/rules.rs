@@ -494,7 +494,9 @@ impl OrderRules {
     /// - **Quantity:** that step, and the larger of the two minimums, the smallest quantity every
     ///   order kind may have.
     /// - **Price:** [`price`](Self::price)'s minimum and step, as the minimum and tick size.
-    /// - **Notional:** [`notional`](Self::notional)'s minimum.
+    /// - **Notional:** [`notional`](Self::notional)'s minimum. The spec has no scope, so it is the
+    ///   minimum of an order that is not reduce-only: under
+    ///   [`MinNotionalScope::ExceptReduceOnly`], a reduce-only order may go below it.
     ///
     /// A part that is off becomes zero, which the spec reads as no rule. The maximums,
     /// [`market_notional`](Self::market_notional) and the trailing offsets have no place in a spec
