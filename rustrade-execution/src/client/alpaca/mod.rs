@@ -2410,6 +2410,10 @@ impl ExecutionClient for AlpacaClient {
     /// the order stays open and can be cancelled again, never [`ApiError::OrderNotLive`], which
     /// reads as the order having left the book.
     ///
+    /// Each of the two waits lasts at most as long as an amend can (see
+    /// [`amend_order`](ExecutionClient::amend_order) § "How long it takes"). A caller that bounds the
+    /// cancel more tightly gets a timeout, whose outcome is unknown, and looks the order up.
+    ///
     /// # An order no longer live
     ///
     /// Alpaca refuses a cancel of an order that is no longer live with a 422 naming its status
@@ -2536,6 +2540,18 @@ impl ExecutionClient for AlpacaClient {
     /// - A client order id the order's session never sent, or one ending in `~` and base-36
     ///   digits on an order replaced elsewhere, is read as the replacement of another order: see
     ///   above.
+    ///
+    /// # How long it takes
+    ///
+    /// An amend usually settles within a few seconds, but may take as long as its request
+    /// ([`AlpacaConfig::request_timeout`]), the 10 seconds it waits for proof and two order reads of
+    /// up to 15 seconds each: 65 seconds with the default request timeout. A caller that bounds the
+    /// request more tightly, as an execution manager does with its own request timeout, is answered
+    /// with a timeout instead, whose outcome is unknown. Nothing is lost: the order stays
+    /// remembered as amended, and the manager's lookup finds the replacement under the order's
+    /// client order id. But the amend is then settled by that lookup rather than answered here, so
+    /// a request timeout above the usual length of a replace (seen to exceed 12 seconds on crypto
+    /// paper) avoids the extra round trips.
     ///
     /// # Simulated venue
     ///
