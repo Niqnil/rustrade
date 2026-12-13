@@ -2549,10 +2549,12 @@ impl ExecutionClient for AlpacaClient {
     ///   the order filled first. They are handled as Alpaca documents them. Should the replacement
     ///   be reported (its `accepted`) before the replace is refused, the order is then tracked
     ///   under the replacement's order id while Alpaca keeps working it under its own.
-    /// - An amend whose request's outcome is unknown (a timeout, a lost answer) keeps the order
-    ///   remembered as amended, as it may have been. Had Alpaca never received it, a replace of the
-    ///   order made later by another session is not reported as the order's end, though its
-    ///   replacement is.
+    /// - An amend refused after Alpaca took its request, or whose request's outcome is unknown (a
+    ///   timeout, a lost answer), keeps the order remembered as amended, as a replace may yet
+    ///   finish. Should another session replace the order later, that replace is not reported as
+    ///   the order's end, though its replacement is, and a cancel Alpaca refuses meanwhile as
+    ///   "pending replacement" waits its full bound for an amend of this client's to finish before
+    ///   it is answered as refused.
     ///
     /// # How long it takes
     ///
@@ -5596,8 +5598,12 @@ const REPLACE_HOPS: usize = 8;
 /// Where a chain of replaces ends, read by [`walk_replaces`].
 #[derive(Debug)]
 enum ChainEnd {
-    /// The first order read that is not `replaced`: live, or ended some other way.
-    Order(Box<AlpacaOrderResponse>),
+    /// The first order read that is not `replaced`: live, or ended some other way, after `hops`
+    /// replaces were followed to it (0 when it is the first order read).
+    Order {
+        order: Box<AlpacaOrderResponse>,
+        hops: usize,
+    },
     /// Alpaca does not know this order on the chain (its not-found answer).
     Unknown(SmolStr),
     /// This order on the chain is `replaced` but names no replacement.
@@ -5618,14 +5624,19 @@ where
     Fut: Future<Output = Result<Option<AlpacaOrderResponse>, UnindexedClientError>>,
 {
     let mut next = first;
-    for _ in 0..REPLACE_HOPS {
+    for hops in 0..REPLACE_HOPS {
         let Some(order) = read(next.clone()).await? else {
             return Ok(ChainEnd::Unknown(next));
         };
         match (order.status.as_deref(), order.replaced_by.as_deref()) {
             (Some("replaced"), Some(replaced_by)) => next = SmolStr::new(replaced_by),
             (Some("replaced"), None) => return Ok(ChainEnd::Unnamed(SmolStr::new(&order.id))),
-            _ => return Ok(ChainEnd::Order(Box::new(order))),
+            _ => {
+                return Ok(ChainEnd::Order {
+                    order: Box::new(order),
+                    hops,
+                });
+            }
         }
     }
     Ok(ChainEnd::TooLong)
@@ -5667,7 +5678,7 @@ async fn follow_replaces(
         async move { rest_lookup_with_retry(rate_limiter, || http.get(&url)).await }
     };
     match walk_replaces(SmolStr::new(first), read).await? {
-        ChainEnd::Order(order) => Ok(Some(replacement_lookup(&order, key, asked, cancels))),
+        ChainEnd::Order { order, .. } => Ok(Some(replacement_lookup(&order, key, asked, cancels))),
         ChainEnd::Unknown(replacement_id) => {
             warn!(
                 instrument = %key.instrument,
@@ -19938,6 +19949,30 @@ mod tests {
             let mut guard = stream.amends.register(OLD.into()).unwrap();
             stream.feed(&frame("new", "unrelated", "x", "new", ""));
             assert!(guard.proof(Duration::from_millis(30)).await.is_none());
+        }
+
+        /// A final fill of the order amended shows it filled first, refusing the amend, also when
+        /// the stream drops it as a duplicate, as it does a fill that fill recovery already
+        /// recorded.
+        #[tokio::test]
+        async fn a_final_fill_dropped_as_a_duplicate_still_refuses_an_amend() {
+            let final_fill = format!(
+                r#"{{"stream":"trade_updates","data":{{"event":"fill","timestamp":"2026-12-13T01:46:41Z","price":"1000","qty":"0.02","execution_id":"exec-final","order":{{"id":"{OLD}","client_order_id":"{LOGICAL}","symbol":"BTC/USD","qty":"0.02","filled_qty":"0.02","side":"buy","type":"limit","time_in_force":"gtc","limit_price":"1000","status":"filled"}}}}}}"#
+            );
+            let mut stream = Stream::new();
+            assert!(
+                !stream.feed(&final_fill).is_empty(),
+                "reported the first time"
+            );
+            let mut guard = stream.amends.register(OLD.into()).unwrap();
+            assert!(
+                stream.feed(&final_fill).is_empty(),
+                "dropped as a duplicate the second time"
+            );
+            assert_eq!(
+                guard.proof(Duration::from_millis(50)).await,
+                Some(amend::Proof::Refused(amend::Refusal::OldFilled))
+            );
         }
 
         /// A fill of the replacement is reported under the order's own client order id, the trade

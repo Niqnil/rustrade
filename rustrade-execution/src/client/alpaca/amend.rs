@@ -1028,8 +1028,8 @@ impl AlpacaClient {
         };
         Ok(match super::walk_replaces(SmolStr::new(id), read).await? {
             // The order asked about was not replaced: nothing stands for it.
-            super::ChainEnd::Order(order) if order.id == id => None,
-            super::ChainEnd::Order(order) => Some(*order),
+            super::ChainEnd::Order { hops: 0, .. } => None,
+            super::ChainEnd::Order { order, .. } => Some(*order),
             super::ChainEnd::Unknown(_)
             | super::ChainEnd::Unnamed(_)
             | super::ChainEnd::TooLong => None,
@@ -2045,7 +2045,8 @@ mod tests {
     }
 
     /// Each way the stream shows the replace did not happen: the old order is unchanged and the
-    /// answer a refusal, whose reason says which, and the amend is not remembered as sent.
+    /// answer a refusal, whose reason says which, and the amend stays remembered as sent, as a
+    /// replace Alpaca had begun may still end.
     #[tokio::test]
     async fn an_amend_is_refused_on_the_streams_word() {
         type Event = (
