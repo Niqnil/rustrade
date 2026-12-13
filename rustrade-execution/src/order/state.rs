@@ -628,7 +628,7 @@ pub enum EndReason {
     /// simulated venue configured to cancel first
     /// ([`AmendConfig::cancels_first`](crate::client::mock::AmendConfig::cancels_first)), as a
     /// cancel. The amend itself is answered
-    /// [`OrderError::AmendEndedOrder`](crate::error::OrderError::AmendEndedOrder).
+    /// [`OrderError::AmendEndedOrder`].
     AmendRefused,
     /// A reason the venue sent that no other variant names: its own text.
     ///

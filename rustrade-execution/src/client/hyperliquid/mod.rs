@@ -172,7 +172,7 @@
 //! refused one out.
 //!
 //! Both clients amend an order through `modify`
-//! ([`ExecutionClient::amend_order`](crate::client::ExecutionClient::amend_order)): a post-only
+//! ([`ExecutionClient::amend_order`]): a post-only
 //! limit order, or a trigger order that has not triggered. See [`HyperliquidClient`]'s
 //! `amend_order` for what it sends and how it reads the answer.
 //!

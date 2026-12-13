@@ -1148,7 +1148,7 @@ pub struct AmendConfig {
     /// order's amend whose new price the market crosses
     /// ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity)).
     /// The amend is answered
-    /// [`OrderError::AmendEndedOrder`](crate::error::OrderError::AmendEndedOrder), and the
+    /// [`OrderError::AmendEndedOrder`], and the
     /// account stream reports what the order held released, then the order cancelled with
     /// [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused). Every other
     /// refusal leaves the order as it was, though a venue that cancels first may end the order on

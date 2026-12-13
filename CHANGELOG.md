@@ -237,6 +237,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and positive is refused with the new `ImpliedVolatilityError::InvalidGuess`. The rustdoc shows
   how to seed a chain strike by strike.
 
+- **Hyperliquid amends a working order through modify** (`rustrade-execution`, feature
+  `hyperliquid`). `HyperliquidClient` and `HyperliquidSpotClient` now declare and carry amends of
+  the price, the total quantity (up or down) and the trigger price, several at once, through
+  Hyperliquid's `modify`, which replaces the order: it cancels the order and places a new one under
+  a new oid with the same client order id, at the back of the queue (`keeps_id: false`,
+  `AmendPriority::Lost`). The answer names the new oid, with the old one in `Amended::previous_id`.
+  The whole order is sent again, its reduce-only flag from the order as tracked (refused when not
+  known), and its size the new total less what had filled. Sent without the `always_place` flag,
+  which the SDK cannot send, a limit modify always places a post-only order, so only a post-only
+  limit order is amended: another limit order is refused unsent with `AmendRefusal::Venue`, rather
+  than have its time in force changed. A stop or take-profit order that has not triggered is
+  amended in its trigger and, for a limit one, its price. When Hyperliquid refuses the new order,
+  as it does a post-only price the market crosses, the cancel stands and the order has ended: the
+  amend is answered `OrderError::AmendEndedOrder` and the account stream reports the order
+  cancelled with `EndReason::AmendRefused`. An amend of an order that had already ended is
+  answered `ApiError::OrderNotLive`.
+
+- **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`). The new
+  `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the order, as a
+  venue that cancels an order before placing it again with the new terms does when it refuses the
+  new one. `ExecutionClient::amend_order`'s contract names it as the one exception to "refused
+  means unchanged", and the engine retires the order on it. The order is reported ended with the
+  new `EndReason::AmendRefused`.
+
+- **Amend priority and cancel-first amends in the simulated venue** (`rustrade-execution`). The new
+  `AmendPriority::Lost` says every amend sends the order to the back of the queue, as on a venue
+  that amends by replacing the order. `AmendConfig::priority` sets the rule the simulated venue
+  applies and its client declares (`KeptOnQuantityDecrease` by default, as before), and
+  `AmendConfig::cancels_first` makes a post-only amend the market would cross end the order, as
+  Hyperliquid's does: answered `AmendEndedOrder(WouldTakeLiquidity)`, its hold released, and the
+  order reported cancelled with `EndReason::AmendRefused`. Other refusals, and changes through
+  `modify_externally`, still leave the order as it was.
+
 - **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient`
   now declares and carries amends through IB's modify, sent under the order's IB order id: the
   price, the total quantity (up or down) and the trigger price, several at once. The order keeps
@@ -631,6 +664,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs no code change where `EngineStateBuildError` is matched, since it is `#[non_exhaustive]`.
 
 ### Fixed
+
+- **A Hyperliquid cancel of an order no longer live, as testnet answers it** (`rustrade-execution`,
+  feature `hyperliquid`). Hyperliquid appends the asset's index to "Order was never placed, already
+  canceled, or filled." (" asset=4"), which the clients read as a refusal of the cancel
+  (`ApiError::OrderRejected`) rather than `ApiError::OrderNotLive`, so the lookup that settles how
+  the order ended was not run. The message is now taken with or without the index.
 
 - **An Alpaca cancel answered with a server error is reported as an unknown outcome**
   (`rustrade-execution`, feature `alpaca`, #1214; **breaking**). A 5xx to `cancel_order` was
