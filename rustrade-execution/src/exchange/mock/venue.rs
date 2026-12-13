@@ -11311,6 +11311,17 @@ fn first_unseeded_order_id(account: &AccountState) -> u128 {
         .map_or(0, |highest| u128::from(highest) + 1)
 }
 
+/// An order resting on the book, with what an amend of it reads beside it, as
+/// [`SimulatedVenue::amendable`] clones them out of the ledger.
+struct Amendable {
+    order: OpenOrder,
+    /// What the venue holds against the order; `None` for one seeded through `initial_state`.
+    reservation: Option<Reservation>,
+    /// The order's reduce-only flag as it arrived ([`RestingOrder::reduce_only`]), which the
+    /// order rules read: an amend does not change it.
+    reduce_only: ReduceOnly,
+}
+
 /// What a venue that cancels an order before placing it again with an amend's terms
 /// ([`AmendConfig::cancels_first`](crate::client::mock::AmendConfig::cancels_first)) answers when
 /// it refuses the new order, `error` being the amend's refusal: the order has then ended. Only a
@@ -11323,17 +11334,6 @@ fn first_unseeded_order_id(account: &AccountState) -> u128 {
 /// `None` for a refusal such a venue makes before it cancels, the order unchanged: of the amend
 /// itself, of a price outside the venue's band, of the market or session, or of a value off the
 /// instrument's precision, which a client checks before it sends.
-/// An order resting on the book, with what an amend of it reads beside it, as
-/// [`SimulatedVenue::amendable`] clones them out of the ledger.
-struct Amendable {
-    order: OpenOrder,
-    /// What the venue holds against the order; `None` for one seeded through `initial_state`.
-    reservation: Option<Reservation>,
-    /// The order's reduce-only flag as it arrived ([`RestingOrder::reduce_only`]), which the
-    /// order rules read: an amend does not change it.
-    reduce_only: ReduceOnly,
-}
-
 fn new_order_refusal(error: &UnindexedOrderError) -> Option<AmendRefusal> {
     match error {
         OrderError::AmendRefused(AmendRefusal::WouldTakeLiquidity) => {

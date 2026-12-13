@@ -849,6 +849,20 @@ fn only_a_reduce_only_order_writes_its_flag_and_an_older_snapshot_reads_none() {
         "only the reduce-only order writes one"
     );
 
+    // The key written is the reduce-only order's: restored with it, the order is still exempt.
+    let mut kept = SimulatedVenue::from_snapshot(
+        &config,
+        spot_instruments(),
+        serde_json::from_value(json.clone()).unwrap(),
+    )
+    .unwrap();
+    let outcome = amend(
+        &mut kept,
+        "resting",
+        AmendPatch::default().with_quantity(d("0.04")),
+    );
+    assert_eq!(amended(&outcome).quantity, d("0.04"));
+
     assert_eq!(without_key(&mut json, "reduce_only"), 1);
     let mut old = SimulatedVenue::from_snapshot(
         &config,
@@ -890,6 +904,15 @@ fn a_reduce_only_order_modified_externally_below_the_minimum_is_made_only_where_
     assert_eq!(
         strict.modify_externally(&cid, smaller()),
         Err(out_of_bounds(OrderField::Notional, Bound::Min, "5", "4.4"))
+    );
+    assert_eq!(
+        strict
+            .account
+            .orders()
+            .get(&cid)
+            .map(|order| order.quantity),
+        Some(d("1")),
+        "the refused change left the order as it was"
     );
 }
 
