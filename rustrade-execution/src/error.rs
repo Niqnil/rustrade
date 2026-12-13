@@ -842,6 +842,19 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     #[error("amend refused: {0}")]
     AmendRefused(AmendRefusal),
 
+    /// The venue refused the amend, for a reason given in [`AmendRefusal`], and the order ended
+    /// with it: it is no longer working.
+    ///
+    /// A venue that carries out an amend by cancelling the order and then placing it again with
+    /// the new terms answers this way when the new order is refused, since the cancel stands.
+    /// Hyperliquid does: see [`AmendSupport`](crate::order::amend::AmendSupport) as its client
+    /// declares it. The order's fills before it ended still arrive as trades on the account
+    /// stream, which reports the end too.
+    ///
+    /// Non-transient as an answer: there is no order left to amend. Place a new one.
+    #[error("amend refused, and the order ended: {0}")]
+    AmendEndedOrder(AmendRefusal),
+
     /// A cancel concluded not made, for a reason given in [`CancelRefusal`]: the order is still
     /// working.
     ///
@@ -863,10 +876,11 @@ pub enum AmendField {
     TriggerPrice,
 }
 
-/// Why an amend was refused, leaving the order unchanged.
+/// Why an amend was refused.
 ///
-/// Carried by [`OrderError::AmendRefused`], and by the engine's refusal of an amend it does not
-/// send.
+/// Carried by [`OrderError::AmendRefused`], which leaves the order unchanged, and by the engine's
+/// refusal of an amend it does not send; and by [`OrderError::AmendEndedOrder`], for an amend
+/// whose refusal ended the order.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
 pub enum AmendRefusal {
@@ -1188,6 +1202,7 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             | Self::UnsupportedMarginEffect(_)
             | Self::UnsupportedTimeInForce { .. }
             | Self::AmendRefused(_)
+            | Self::AmendEndedOrder(_)
             | Self::CancelRefused(_) => false,
         }
     }

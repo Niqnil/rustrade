@@ -620,6 +620,16 @@ pub enum EndReason {
     /// Reported by a simulated venue, as a cancel, which has no live counterpart: a live venue
     /// does not hold an order for data.
     Unpriceable,
+    /// An amend of the order was refused, and the order ended with it: the venue carries out an
+    /// amend by cancelling the order and then placing it again with the new terms, and the cancel
+    /// stood when the new order was refused.
+    ///
+    /// Reported by Hyperliquid, as a cancel, when a modify's new order is refused, and by a
+    /// simulated venue configured to cancel first
+    /// ([`AmendConfig::cancels_first`](crate::client::mock::AmendConfig::cancels_first)), as a
+    /// cancel. The amend itself is answered
+    /// [`OrderError::AmendEndedOrder`](crate::error::OrderError::AmendEndedOrder).
+    AmendRefused,
     /// A reason the venue sent that no other variant names: its own text.
     ///
     /// The text is the venue's, for a person to read, and may change without notice. A reason that
@@ -654,6 +664,7 @@ impl fmt::Display for EndReason {
             Self::CorporateAction => f.write_str("corporate action"),
             Self::PostOnlyWouldTake => f.write_str("post-only would take"),
             Self::Unpriceable => f.write_str("unpriceable"),
+            Self::AmendRefused => f.write_str("amend refused"),
             Self::Other(text) => write!(f, "other: {text}"),
         }
     }
@@ -844,6 +855,7 @@ mod tests {
             EndReason::CorporateAction,
             EndReason::PostOnlyWouldTake,
             EndReason::Unpriceable,
+            EndReason::AmendRefused,
             EndReason::Other("text".into()),
         ];
         let shown: std::collections::BTreeSet<String> =

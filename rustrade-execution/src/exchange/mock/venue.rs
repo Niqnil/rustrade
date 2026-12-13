@@ -38,7 +38,9 @@ use crate::{
     order::{
         Order, OrderKind, TimeInForce, UnindexedInactiveOrder, UnindexedOrder, UnindexedOrderKey,
         UnindexedOrderSnapshot,
-        amend::{AmendPatch, AmendSupport, AmendTarget, Amended, RequestAmend, VenueAmend},
+        amend::{
+            AmendPatch, AmendPriority, AmendSupport, AmendTarget, Amended, RequestAmend, VenueAmend,
+        },
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
         report::{OrderReport, Replaces, ReportedTerms, UnindexedOrderReport},
         request::{
@@ -6389,7 +6391,27 @@ impl SimulatedVenue {
             ))));
         }
 
-        let answer = self.amend_on_book(order, reservation, amended, Some(amends), None, events)?;
+        let answer =
+            match self.amend_on_book(order, reservation, amended, Some(amends), None, events) {
+                // A venue that cancels the order before placing it again with the new terms: the
+                // cancel stands. The book refused before moving anything, so the order rests as it
+                // was until it is cancelled here.
+                Err(OrderError::AmendRefused(refusal @ AmendRefusal::WouldTakeLiquidity))
+                    if self.amend.cancels_first =>
+                {
+                    let Some((ended, cancelled)) =
+                        self.cancel_resting(cid, EndReason::AmendRefused)
+                    else {
+                        unreachable!("SimulatedVenue refused an amend of {cid}, which it holds");
+                    };
+                    events.extend(ended);
+                    events.push(self.build_account_event(Snapshot(booked_report(
+                        cancelled.map_state(OrderState::inactive),
+                    ))));
+                    return Err(OrderError::AmendEndedOrder(refusal));
+                }
+                answer => answer?,
+            };
         // Counted only now the amend is made: a refused one takes none of the limit. An order the
         // amend filled outright has left the book, and is not counted.
         self.account.count_amend(cid);
@@ -6647,10 +6669,10 @@ impl SimulatedVenue {
 
         // Priority is the book's to keep (see `Rank`), so the order's own stamp says when the venue
         // last changed it, as a venue's report of an amended order does, whichever way it ranks.
-        let rank = if !repriced && amended.quantity < order.quantity {
-            Rank::Kept
-        } else {
-            Rank::Lost
+        let rank = match self.amend.priority {
+            AmendPriority::Lost => Rank::Lost,
+            _ if !repriced && amended.quantity < order.quantity => Rank::Kept,
+            _ => Rank::Lost,
         };
         // What a rename links the order to when it keeps its venue order id.
         let held_id = order.state.id.or_client_id(cid);
@@ -6778,11 +6800,7 @@ impl SimulatedVenue {
         &mut self,
         request: OrderRequestCancel<ExchangeId, InstrumentNameExchange>,
     ) -> CancelOutcome {
-        let time_exchange = self.time_exchange();
-
-        let Some(RestingOrder {
-            order, reservation, ..
-        }) = self.account.remove_order(&request.key.cid)
+        let Some((events, cancelled)) = self.cancel_resting(&request.key.cid, EndReason::Requested)
         else {
             return VenueOutcome {
                 events: Vec::new(),
@@ -6792,6 +6810,31 @@ impl SimulatedVenue {
                 },
             };
         };
+
+        VenueOutcome {
+            events,
+            response: UnindexedOrderResponseCancel {
+                key: request.key,
+                state: Ok(cancelled.state),
+            },
+        }
+    }
+
+    /// Takes the order resting under `cid` off the book as cancelled for `reason`, releasing what
+    /// is held against it: the balance restatement and interest that reports, and the order as
+    /// cancelled. `None` if no order rests under `cid`. See [`cancel_order`](Self::cancel_order).
+    fn cancel_resting(
+        &mut self,
+        cid: &ClientOrderId,
+        reason: EndReason,
+    ) -> Option<(
+        Vec<UnindexedAccountEvent>,
+        Order<ExchangeId, InstrumentNameExchange, Cancelled>,
+    )> {
+        let time_exchange = self.time_exchange();
+        let RestingOrder {
+            order, reservation, ..
+        } = self.account.remove_order(cid)?;
 
         // Released before the response is built, so a request arriving after this one sees the
         // freed balance regardless of when a driver delivers the restatement.
@@ -6810,30 +6853,22 @@ impl SimulatedVenue {
         self.refresh_next_interest_if_loans_changed();
         self.report_debt_changes(&mut events);
 
-        let cancelled = Cancelled {
-            id: order.state.id.or_client_id(&order.key.cid),
-            time_exchange,
-            filled_quantity: Some(order.state.filled_quantity),
-            reason: Some(EndReason::Requested),
-        };
-
-        self.account.ack_cancelled(Order {
+        let cancelled = Order {
+            state: Cancelled {
+                id: order.state.id.or_client_id(&order.key.cid),
+                time_exchange,
+                filled_quantity: Some(order.state.filled_quantity),
+                reason: Some(reason),
+            },
             key: order.key,
             side: order.side,
             price: order.price,
             quantity: order.quantity,
             kind: order.kind,
             time_in_force: order.time_in_force,
-            state: cancelled.clone(),
-        });
-
-        VenueOutcome {
-            events,
-            response: UnindexedOrderResponseCancel {
-                key: request.key,
-                state: Ok(cancelled),
-            },
-        }
+        };
+        self.account.ack_cancelled(cancelled.clone());
+        Some((events, cancelled))
     }
 
     /// Follows each balance restatement in `events` whose debt differs from the debt last reported
