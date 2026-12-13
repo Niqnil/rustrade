@@ -250,10 +250,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than have its time in force changed. A stop or take-profit order that has not triggered is
   amended in its trigger and, for a limit one, its price; once one has triggered, which the client
   cannot tell, Hyperliquid refuses the modify with the order unchanged. When Hyperliquid refuses
-  the new order, as it does a post-only price the market crosses or a size below its $10 minimum,
-  the cancel stands and the order has ended: the amend is answered `OrderError::AmendEndedOrder`
-  and the account stream reports the order cancelled with `EndReason::AmendRefused`. An amend of
-  an order that had already ended is answered `ApiError::OrderNotLive`.
+  the new order, as it does a post-only price the market crosses, a size below its $10 minimum or
+  a want of margin, the cancel stands and the order has ended: the amend is answered
+  `OrderError::AmendEndedOrder` and the account stream reports the order cancelled with
+  `EndReason::AmendRefused`. So that a price change of a partly filled order cannot lose it, a new
+  order below the minimum is refused unsent with `AmendRefusal::Venue` unless it is reduce-only,
+  which Hyperliquid exempts. An amend of an order that had already ended is answered
+  `ApiError::OrderNotLive`.
 
 - **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`; **breaking** at run
   time). The new `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the

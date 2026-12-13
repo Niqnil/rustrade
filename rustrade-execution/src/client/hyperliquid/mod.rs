@@ -1000,7 +1000,11 @@ impl ExecutionClient for HyperliquidClient {
     /// client cannot tell whether one has triggered: once it has, it rests as a limit order, and
     /// Hyperliquid refuses the modify, sent as a trigger order, with the order unchanged
     /// (measured on testnet). Its new order's size is the new total less what had filled when the
-    /// amend was sent: a fill racing the modify is not taken off.
+    /// amend was sent: a fill racing the modify is not taken off. A new order worth less than
+    /// Hyperliquid's minimum of $10 (that size times its price) is refused unsent with
+    /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue) unless the order is reduce-only,
+    /// which Hyperliquid exempts: Hyperliquid would cancel the order and then refuse the new
+    /// one.
     ///
     /// # Answers
     /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
@@ -1008,12 +1012,13 @@ impl ExecutionClient for HyperliquidClient {
     /// - **[`OrderError::AmendEndedOrder`]**: Hyperliquid cancelled the order and refused its new
     ///   one, as it does for a post-only price the market crosses
     ///   ([`AmendRefusal::WouldTakeLiquidity`](crate::error::AmendRefusal::WouldTakeLiquidity)) and
-    ///   for any other refusal of the new order, such as a size below its $10 minimum (both
-    ///   measured on testnet). The account stream reports the order cancelled, with
+    ///   for any other refusal of the new order, such as a want of margin (both measured on
+    ///   testnet). The account stream reports the order cancelled, with
     ///   [`EndReason::AmendRefused`](crate::order::state::EndReason::AmendRefused).
     /// - **[`ApiError::OrderNotLive`](crate::error::ApiError::OrderNotLive)**: the order had
     ///   already ended, cancelled or filled.
-    /// - **Any other refusal**: the order unchanged.
+    /// - **Any other refusal**: the order unchanged, as for a price too far from the reference
+    ///   price, which Hyperliquid checks before it cancels.
     /// - **[`OrderError::Connectivity`]**: the answer was lost or did not say, so the outcome is
     ///   unknown.
     async fn amend_order(

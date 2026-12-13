@@ -6,9 +6,10 @@
 //! `always_place` flag, the new order of a limit modify is always post-only: a `Gtc` order comes
 //! back `Alo`, and a price the market crosses is refused. And the cancel stands when the new
 //! order is refused, for a post-only price the market crosses as for a size below the $10
-//! minimum, so the order ends. A trigger order that has already triggered rests as a limit order,
-//! and a modify sending it as a trigger order is refused with the order unchanged. Measured on
-//! testnet; see the clients' `amend_order`.
+//! minimum or a want of margin, so the order ends; the client refuses unsent a new order below
+//! the minimum. A price too far from the reference price, and a modify sending a trigger order
+//! that has already triggered (it rests as a limit order) as a trigger order, are refused before
+//! the cancel, the order unchanged. Measured on testnet; see the clients' `amend_order`.
 
 use super::{
     carried::CarriedFills,
@@ -47,6 +48,11 @@ pub(super) const HYPERLIQUID_AMEND: AmendSupport = AmendSupport {
     keeps_id: false,
     priority: AmendPriority::Lost,
 };
+
+/// The least value, price times size, Hyperliquid takes for an order that is not reduce-only:
+/// $10 for a perpetual and 10 of the quote for a spot pair, as its refusals read. Measured on
+/// testnet: a reduce-only order below it is placed and modified.
+const MINIMUM_ORDER_VALUE: Decimal = Decimal::TEN;
 
 /// Why a limit order that is not post-only is not amended.
 const NOT_POST_ONLY: &str = "Hyperliquid makes the order a modify places post-only, so this client \
@@ -88,6 +94,11 @@ pub(super) struct ModifyPlan {
 /// - **Its size** is the new total less what had filled when the amend was sent: the new order
 ///   starts afresh. A fill that races the modify is not taken off, so the new order may then
 ///   hold more than the amend left to fill.
+/// - **Its value**, that size times its price (the trigger price for a market trigger order), at
+///   least Hyperliquid's minimum of 10 unless the order is reduce-only: a new order below it is
+///   refused unsent ([`AmendRefusal::Venue`]). Hyperliquid would cancel the order and then refuse
+///   the new one, ending the order, so a price change of a partly filled order with little left
+///   would lose it.
 /// - **Its cloid** is the order's own, so the venue reports the new order under the same client
 ///   order id.
 /// - **The `oid`** the order now has: an order Hyperliquid has not named one for is refused.
@@ -124,6 +135,25 @@ pub(super) fn plan_modify(
     let reduce_only = amended
         .known_reduce_only()
         .map_err(OrderError::AmendRefused)?;
+    let size = amended.quantity - request.filled;
+    let price = match wire_kind {
+        WireKind::Trigger {
+            trigger_price,
+            is_market: true,
+            ..
+        } => Some(trigger_price),
+        _ => amended.price,
+    };
+    if !reduce_only.is_reduce_only()
+        && let Some(value) = price.map(|price| price.saturating_mul(size))
+        && value < MINIMUM_ORDER_VALUE
+    {
+        return Err(refuse(&format!(
+            "the order left would be worth {value}, below Hyperliquid's minimum of \
+             {MINIMUM_ORDER_VALUE} for an order that is not reduce-only: Hyperliquid would cancel \
+             the order and refuse the new one"
+        )));
+    }
 
     let oid = match &request.id {
         VenueOrderId::Assigned(OrderId(id)) => id
@@ -138,16 +168,11 @@ pub(super) fn plan_modify(
     };
     let cloid = cid_to_cloid(cid).ok_or_else(|| refuse(CLOID_REQUIRED))?;
 
-    let wire = wire_order(
-        precision,
-        wire_kind,
-        amended.price,
-        amended.quantity - request.filled,
-    )
-    .map_err(|error| match error {
-        WireOrderError::Precision(violation) => OrderError::InvalidPrecision(violation),
-        WireOrderError::MissingPrice => refuse("the amended order has no limit price"),
-    })?;
+    let wire =
+        wire_order(precision, wire_kind, amended.price, size).map_err(|error| match error {
+            WireOrderError::Precision(violation) => OrderError::InvalidPrecision(violation),
+            WireOrderError::MissingPrice => refuse("the amended order has no limit price"),
+        })?;
 
     let modify = ClientModifyRequest {
         oid,
@@ -495,6 +520,50 @@ pub(super) mod tests {
                 trigger_price: dec!(1450)
             }
         );
+    }
+
+    /// Hyperliquid cancels the order before it checks the new one, so a new order below its $10
+    /// minimum is refused unsent; 10 itself is sent. A reduce-only order is exempt, as on
+    /// testnet.
+    #[test]
+    fn a_new_order_below_the_minimum_value_is_refused_unsent_unless_reduce_only() {
+        // 0.005 of [`current`] has filled, so the new order is 0.006 at 1600: 9.6.
+        let below = AmendPatch::default().with_quantity(dec!(0.011));
+        let reason = venue_refusal(plan(&request(current(), below)));
+        assert!(reason.contains("minimum"), "{reason}");
+        // 0.008 at 1250: 10.
+        let at = AmendPatch::default()
+            .with_quantity(dec!(0.013))
+            .with_price(dec!(1250));
+        assert!(plan(&request(current(), at)).is_ok());
+
+        let reduce_only = AmendTarget {
+            reduce_only: Some(ReduceOnly::Position),
+            ..current()
+        };
+        let (_, modify) = plan(&request(reduce_only, below)).unwrap();
+        assert!(modify.order.reduce_only);
+    }
+
+    /// A market trigger order has no price of its own: its value is taken at its trigger price,
+    /// at which the client sends it.
+    #[test]
+    fn a_market_trigger_orders_value_is_taken_at_its_trigger_price() {
+        let stop = AmendTarget {
+            side: Side::Sell,
+            kind: OrderKind::Stop {
+                trigger_price: dec!(1500),
+            },
+            price: None,
+            time_in_force: TimeInForce::Unreported,
+            ..current()
+        };
+        // 0.006 left at 1500: 9.
+        let below = AmendPatch::default().with_quantity(dec!(0.011));
+        venue_refusal(plan(&request(stop.clone(), below)));
+        // 0.01 left at 1500: 15.
+        let above = AmendPatch::default().with_quantity(dec!(0.015));
+        assert!(plan(&request(stop, above)).is_ok());
     }
 
     #[test]
