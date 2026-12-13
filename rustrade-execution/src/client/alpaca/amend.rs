@@ -160,8 +160,9 @@ pub(super) struct AmendFacts<'a> {
     pub(super) replaces: Option<&'a str>,
     /// The order id of the order replacing the event's order, if one does.
     pub(super) replaced_by: Option<&'a str>,
-    /// What the event's order has filled, if it says.
-    pub(super) filled: Option<Decimal>,
+    /// What the event's order has filled, if it says, as Alpaca writes it: parsed only for the one
+    /// event that uses it, a `replaced` proof, so every other event skips the parse.
+    pub(super) filled: Option<&'a str>,
     /// When Alpaca says the event happened.
     pub(super) time: Timestamp,
 }
@@ -227,7 +228,9 @@ fn proof_from_old(facts: &AmendFacts<'_>) -> Option<Proof> {
     match facts.event {
         "replaced" => Some(Proof::Made(Made {
             time: facts.time,
-            filled: facts.filled,
+            filled: facts
+                .filled
+                .and_then(|filled| Decimal::from_str(filled).ok()),
         })),
         "order_replace_rejected" => Some(Proof::Refused(Refusal::ReplaceRejected)),
         // `fill` is the event that ends an order filled; a `partial_fill` of the old order while
@@ -277,8 +280,8 @@ struct State {
     /// The amends in flight, by the order id of the order amended. Held by a guard each, which
     /// removes it however the amend ends, so it holds no more than the amends being awaited.
     in_flight: FnvHashMap<SmolStr, Slot>,
-    /// The orders an amend was sent for that may have been replaced: every amend that was not
-    /// refused. A `replaced` of one is not reported (see [`Amends::is_ours`]).
+    /// The orders an amend was sent for that may have been replaced: every amend whose request
+    /// Alpaca did not refuse. A `replaced` of one is not reported (see [`Amends::is_ours`]).
     sent: LruCache<SmolStr, ()>,
     /// How the replaces the stream has seen finish ended, by the order id of the order replaced,
     /// for those of an order in `in_flight` or `sent`.
@@ -303,9 +306,14 @@ struct Shared {
 ///   amends before its request is sent, and stays until its guard is dropped, which it is however
 ///   the amend ends, the caller dropping the future included.
 /// - **Sent.** Once an amend is answered, the order id stays in a bounded memory of
-///   [`AMENDS_REMEMBERED`] orders, least recently used forgotten first, unless the amend was
-///   refused: the `replaced` of an order that was amended is Alpaca's word that the order went on
-///   as its replacement, and is not reported as an end (see [`is_ours`](Self::is_ours)).
+///   [`AMENDS_REMEMBERED`] orders, least recently used forgotten first, unless Alpaca refused the
+///   request: the `replaced` of an order that was amended is Alpaca's word that the order went on
+///   as its replacement, and is not reported as an end (see [`is_ours`](Self::is_ours)). An amend
+///   refused after its request was taken, on the stream's word or a read's, stays remembered, as a
+///   replace Alpaca had begun may still finish, and its rejected replacement still arrive, later.
+///   So an amend whose request's outcome was unknown, and which never reached Alpaca, keeps the
+///   order remembered too: a replace of it made later by another session is then not reported as
+///   its end, though its replacement is.
 #[derive(Debug, Clone)]
 pub(super) struct Amends(Arc<Shared>);
 
@@ -373,6 +381,15 @@ impl Amends {
     /// of the order amended or of the order replacing it, the first of which stands, and how a
     /// replace of an order amended finished, for a cancel waiting on it.
     pub(super) fn observe(&self, facts: &AmendFacts<'_>) {
+        // Only these events can prove an amend or finish a replace (see `proof_from_old`,
+        // `proof_from_replacement` and the match below): every other event, most of the stream,
+        // skips the lock.
+        if !matches!(
+            facts.event,
+            "replaced" | "order_replace_rejected" | "rejected" | "fill" | "canceled" | "expired"
+        ) {
+            return;
+        }
         let mut state = self.0.state.lock();
         let known =
             |state: &State, id: &str| state.in_flight.contains_key(id) || state.sent.contains(id);
@@ -396,21 +413,33 @@ impl Amends {
         if state.in_flight.is_empty() {
             return;
         }
+        let mut offered = Vec::new();
         if let Some(slot) = state.in_flight.get(facts.id)
             && let Some(proof) = proof_from_old(facts)
         {
-            slot.offer(proof, facts);
+            offered.push((slot.offer(proof.clone()), proof));
         }
         if let Some(old) = facts.replaces
             && let Some(slot) = state.in_flight.get(old)
             && let Some(proof) = proof_from_replacement(facts)
         {
-            slot.offer(proof, facts);
+            offered.push((slot.offer(proof.clone()), proof));
+        }
+        // Logged once the lock is released, which every other event's `observe` waits on.
+        drop(state);
+        for (taken, proof) in offered {
+            debug!(
+                event = facts.event,
+                order_id = facts.id,
+                taken,
+                ?proof,
+                "Alpaca WS: an event bears on an amend in flight"
+            );
         }
     }
 
     /// Whether this client sent an amend of the order `id` that Alpaca may have carried out: one
-    /// in flight, or answered and not refused.
+    /// in flight, or answered and whose request Alpaca did not refuse.
     ///
     /// The `replaced` of such an order is not reported as the order ending: its replacement goes
     /// on under the same client order id.
@@ -456,23 +485,16 @@ impl Amends {
 }
 
 impl Slot {
-    /// Record `proof` unless the amend has one already.
-    fn offer(&self, proof: Proof, facts: &AmendFacts<'_>) {
-        let taken = self.proof.send_if_modified(|held| {
+    /// Record `proof` unless the amend has one already, and say whether it was recorded.
+    fn offer(&self, proof: Proof) -> bool {
+        self.proof.send_if_modified(|held| {
             if held.is_none() {
-                *held = Some(proof.clone());
+                *held = Some(proof);
                 true
             } else {
                 false
             }
-        });
-        debug!(
-            event = facts.event,
-            order_id = facts.id,
-            taken,
-            ?proof,
-            "Alpaca WS: an event bears on an amend in flight"
-        );
+        })
     }
 }
 
@@ -480,8 +502,9 @@ impl Slot {
 /// [`Amends::register`].
 ///
 /// Dropping it ends the amend's registration, settling any cancel waiting for it, and leaves the
-/// order remembered as one an amend was sent for, unless [`refused`](Self::refused) was called:
-/// a future dropped before its answer has sent a request Alpaca may have carried out.
+/// order remembered as one an amend was sent for, unless
+/// [`request_refused`](Self::request_refused) was called: a future dropped before its answer has
+/// sent a request Alpaca may have carried out.
 #[derive(Debug)]
 #[must_use = "the amend is unregistered when this is dropped"]
 pub(super) struct AmendGuard {
@@ -503,8 +526,10 @@ impl AmendGuard {
         }
     }
 
-    /// The amend did not happen: the order is not remembered as one an amend was sent for.
-    pub(super) fn refused(&mut self) {
+    /// Alpaca refused the amend's request, so no replace was begun: the order is not remembered as
+    /// one an amend was sent for. Not for an amend refused after its request was taken, whose
+    /// replace may still end later (see [`Amends`]).
+    pub(super) fn request_refused(&mut self) {
         self.stands = false;
     }
 
@@ -806,7 +831,7 @@ impl AlpacaClient {
                 // A refusal shows the replace was not carried out; any other failure leaves it
                 // unknown, and the order remembered as one an amend was sent for.
                 if matches!(error, OrderError::Rejected(_)) {
-                    guard.refused();
+                    guard.request_refused();
                 }
                 return Err(error);
             }
@@ -834,10 +859,9 @@ impl AlpacaClient {
                 self.placed.insert([replacement.id.as_str()]);
                 Ok(amended)
             }
-            Settlement::Refused(error) => {
-                guard.refused();
-                Err(OrderError::Rejected(error))
-            }
+            // The request was taken, so the order stays remembered: a replace Alpaca had begun can
+            // still end, and its rejected replacement still arrive, after this answer.
+            Settlement::Refused(error) => Err(OrderError::Rejected(error)),
             Settlement::Unknown(why) => {
                 warn!(
                     order_id = %old_id,
@@ -969,7 +993,10 @@ impl AlpacaClient {
                 }
                 None => id,
             },
-            Ok(Err(_)) | Err(_) => {
+            // The guard sends how the amend settled before its slot, and the sender, go, so the
+            // channel never closes unsettled; were it to, the order asked for is cancelled.
+            Ok(Err(_)) => id,
+            Err(_elapsed) => {
                 warn!(
                     order_id = %id,
                     ?wait,
@@ -989,26 +1016,24 @@ impl AlpacaClient {
         &self,
         id: &str,
     ) -> Result<Option<AlpacaOrderResponse>, crate::error::UnindexedClientError> {
-        let mut next = SmolStr::new(id);
-        for _ in 0..super::REPLACE_HOPS {
-            let (_, read) = read_order(
+        let read = |next: SmolStr| async move {
+            read_order(
                 self.http.clone(),
                 self.rate_limiter.clone(),
                 self.config.clone(),
-                next.clone(),
+                next,
             )
-            .await;
-            let Some(order) = read? else {
-                return Ok(None);
-            };
-            match (order.status.as_deref(), &order.replaced_by) {
-                (Some("replaced"), Some(replaced_by)) => next = SmolStr::new(replaced_by),
-                (Some("replaced"), None) => return Ok(None),
-                _ if next.as_str() == id => return Ok(None),
-                _ => return Ok(Some(order)),
-            }
-        }
-        Ok(None)
+            .await
+            .1
+        };
+        Ok(match super::walk_replaces(SmolStr::new(id), read).await? {
+            // The order asked about was not replaced: nothing stands for it.
+            super::ChainEnd::Order(order) if order.id == id => None,
+            super::ChainEnd::Order(order) => Some(*order),
+            super::ChainEnd::Unknown(_)
+            | super::ChainEnd::Unnamed(_)
+            | super::ChainEnd::TooLong => None,
+        })
     }
 }
 
@@ -1208,7 +1233,7 @@ mod tests {
         observe(
             &amends,
             AmendFacts {
-                filled: Some(dec!(0.5)),
+                filled: Some("0.5"),
                 ..facts("replaced", "old", "replaced")
             },
         );
@@ -1253,8 +1278,8 @@ mod tests {
         assert!(amends.register("old".into()).is_some(), "free again");
     }
 
-    /// An amend not refused is remembered once answered, and so is one whose future was dropped;
-    /// a refused one is not.
+    /// An amend is remembered once answered, and so is one whose future was dropped; one whose
+    /// request Alpaca refused is not.
     #[test]
     fn an_amend_not_refused_is_remembered_as_sent() {
         let amends = Amends::default();
@@ -1267,7 +1292,7 @@ mod tests {
         assert!(amends.is_ours("made"));
 
         let mut guard = amends.register("refused".into()).unwrap();
-        guard.refused();
+        guard.request_refused();
         drop(guard);
         assert!(!amends.is_ours("refused"));
         assert!(!amends.is_ours("never"));
@@ -1306,7 +1331,7 @@ mod tests {
 
         let mut guard = amends.register("again".into()).unwrap();
         let mut settling = amends.settling("again").unwrap();
-        guard.refused();
+        guard.request_refused();
         drop(guard);
         let settled = settling.wait_for(Option::is_some).await.unwrap().clone();
         assert_eq!(settled, Some(Settled { replacement: None }));
@@ -1925,7 +1950,7 @@ mod tests {
             feed(
                 &client,
                 AmendFacts {
-                    filled: Some(dec!(0)),
+                    filled: Some("0"),
                     ..facts("replaced", "old", "replaced")
                 },
             );
@@ -1986,7 +2011,7 @@ mod tests {
                 feed(
                     &client,
                     AmendFacts {
-                        filled: Some(dec!(0.005)),
+                        filled: Some("0.005"),
                         ..facts("replaced", "old", "replaced")
                     },
                 );
@@ -2073,7 +2098,10 @@ mod tests {
 
             assert_eq!(answer, Err(OrderError::Rejected(expected)), "{event}");
             assert!(client.amends.settling("old").is_none(), "{event}");
-            assert!(!client.amends.is_ours("old"), "{event}: refused");
+            assert!(
+                client.amends.is_ours("old"),
+                "{event}: refused after the request was taken, so a late end of the replace is still ours"
+            );
             assert_eq!(
                 server.received_requests().await.unwrap().len(),
                 1,
@@ -2193,7 +2221,10 @@ mod tests {
 
             match (expect, answer) {
                 (Expect::Rejected, Err(OrderError::Rejected(_))) => {
-                    assert!(!client.amends.is_ours("old"), "{name}: refused");
+                    assert!(
+                        client.amends.is_ours("old"),
+                        "{name}: refused on a read, so a late end of the replace is still ours"
+                    );
                 }
                 (Expect::Unknown, Err(OrderError::Connectivity(_))) => {
                     assert!(client.amends.is_ours("old"), "{name}: may have happened");
@@ -2629,7 +2660,7 @@ mod tests {
         assert_eq!(amends.replaced_order("old"), Some("old".into()));
         assert_eq!(amends.replaced_order("new"), Some("old".into()));
         assert_eq!(amends.replaced_order("other"), None);
-        guard.refused();
+        guard.request_refused();
     }
 
     /// Alpaca refuses a cancel of an order whose replace is unfinished; of this client's amend,

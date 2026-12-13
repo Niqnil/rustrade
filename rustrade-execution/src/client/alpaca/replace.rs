@@ -320,7 +320,10 @@ impl ReplaceTracker {
                     report.order.key.cid = ClientOrderId::new(logical);
                 }
             }
-            facts.cid = ClientOrderId::new(amend::logical_cid(&facts.cid.0, true));
+            let logical = amend::logical_cid(&facts.cid.0, true);
+            if logical.len() != facts.cid.0.len() {
+                facts.cid = ClientOrderId::new(logical);
+            }
             facts.replaces = Some(replaced);
         }
         self.process(facts, events, now)
