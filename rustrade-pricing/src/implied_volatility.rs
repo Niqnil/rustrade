@@ -1350,14 +1350,18 @@ mod model_tests {
         // it refuses to price.
         let inputs = OptionInputs::new(Put, American, 100.0, 100.0, 0.5, 0.04);
         let config = ImpliedVolatilityConfig::default();
-        let model = Refusing {
+        let model = Recording::new(Refusing {
             slope: 10.0,
             refuse_above: 0.5,
-        };
+        });
         assert_eq!(
             implied_volatility(&model, &inputs, 8.0, &config),
             Err(refused())
         );
+        // The search below the refusal ends once its gap of about 3.6 halves to within the
+        // volatility tolerance of 1e-8, some 29 prices, not at the float spacing, some 50.
+        let priced = model.priced().len();
+        assert!(priced <= 35, "{priced} model prices");
         assert_eq!(
             implied_volatility_seeded(&model, &inputs, 8.0, 0.3, &config),
             Err(refused())
@@ -2081,11 +2085,12 @@ mod model_tests {
             ..negative_rate_put
         };
         assert_eq!(upper_bound(&bermudan_put), 90.0 * 0.05f64.exp());
+        // Two years, so an exponent that divided by the time would show.
         let negative_yield_call =
-            OptionInputs::new(Call, American, 100.0, 90.0, 1.0, 0.05).with_dividend_yield(-0.02);
-        assert_eq!(upper_bound(&negative_yield_call), 100.0 * 0.02f64.exp());
+            OptionInputs::new(Call, American, 100.0, 90.0, 2.0, 0.05).with_dividend_yield(-0.02);
+        assert_eq!(upper_bound(&negative_yield_call), 100.0 * 0.04f64.exp());
         let yielding_call =
-            OptionInputs::new(Call, American, 100.0, 90.0, 1.0, 0.05).with_dividend_yield(0.03);
+            OptionInputs::new(Call, American, 100.0, 90.0, 2.0, 0.05).with_dividend_yield(0.03);
         assert_eq!(upper_bound(&yielding_call), 100.0);
         let yielding_european_call = OptionInputs {
             exercise: European,
@@ -2093,8 +2098,10 @@ mod model_tests {
         };
         assert_eq!(
             upper_bound(&yielding_european_call),
-            100.0 * (-0.03f64).exp()
+            100.0 * (-0.06f64).exp()
         );
+        let two_year_put = OptionInputs::new(Put, American, 100.0, 90.0, 2.0, -0.05);
+        assert_eq!(upper_bound(&two_year_put), 90.0 * 0.1f64.exp());
     }
 
     #[test]
