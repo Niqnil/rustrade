@@ -1187,6 +1187,40 @@ pub(super) mod tests {
             );
         }
 
+        /// A raced fill of exactly 1 is corrected too: the correction amends the order as the
+        /// venue works it, 4 placed, to the amended total of 3, not 3 to 3.
+        #[tokio::test]
+        async fn a_raced_fill_of_one_is_taken_off_the_new_order() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            modify_of(&server, 8002, json!({"resting": {"oid": 8003}})).await;
+            cancelled(&server, 8001, "3", "1.5").await;
+            cancelled(&server, 8002, "2.5", "2.5").await;
+            let carried = CarriedFills::default();
+            let three = AmendTarget {
+                quantity: dec!(3),
+                ..current()
+            };
+            let request = RequestAmend::new(
+                oid("8001"),
+                AmendPatch::default().with_price(dec!(1590)),
+                three,
+                dec!(0.5),
+            );
+
+            let (state, _) = amend(&server, &carried, &request).await;
+
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8003"), Some(oid("8001")), dec!(3), dec!(1.5))
+            );
+            let (actions, _) = sent(&server).await;
+            let [_, correction] = actions.as_slice() else {
+                panic!("two modifies: {actions:?}");
+            };
+            assert_eq!(correction["modifies"][0]["order"]["s"], "1.5");
+        }
+
         /// A fill racing the correcting modify in turn is stated, not corrected again.
         #[tokio::test]
         async fn a_fill_racing_the_correction_is_stated() {
