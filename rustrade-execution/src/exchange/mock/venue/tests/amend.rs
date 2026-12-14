@@ -1491,10 +1491,13 @@ fn on_a_stale_market_a_price_amend_is_refused_and_a_quantity_amend_is_made() {
     assert_eq!(amended(&resized).quantity, d("2"));
     assert_eq!(free_quote(&venue), d("10000") - d("180"));
 
-    // Held until a fresh market, so not on the book to amend.
+    // Held until a fresh market, so not yet accepted onto the book to amend.
     let _ = venue.open_order(limit_request("held", Side::Buy, "1", "95", gtc()));
     assert!(venue.account.orders().holds(&instrument_name()));
-    assert_venue_refusal(&amend(&mut venue, "held", quantity("2")));
+    assert_eq!(
+        amend_refusal(&amend(&mut venue, "held", quantity("2"))),
+        &AmendRefusal::NotYetAccepted
+    );
 }
 
 #[test]
@@ -1529,7 +1532,7 @@ fn on_a_stale_market_an_amend_of_an_order_the_market_crosses_is_refused() {
 }
 
 #[test]
-fn a_market_order_held_for_its_next_bar_is_not_amended() {
+fn a_market_order_held_for_its_next_bar_is_not_yet_accepted() {
     let config = spot_config("10", "1000000", FeeModelConfig::default())
         .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
@@ -1544,7 +1547,10 @@ fn a_market_order_held_for_its_next_bar_is_not_amended() {
     assert!(venue.account.orders().holds(&instrument_name()));
     let free = free_quote(&venue);
 
-    assert_venue_refusal(&amend(&mut venue, "held", quantity("2")));
+    assert_eq!(
+        amend_refusal(&amend(&mut venue, "held", quantity("2"))),
+        &AmendRefusal::NotYetAccepted
+    );
     assert_eq!(free_quote(&venue), free);
     assert!(venue.account.orders().holds(&instrument_name()));
 }

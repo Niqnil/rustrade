@@ -1072,8 +1072,10 @@ impl TimeInForceRules {
 /// - **Reported.** The account stream reports the amended order's snapshot, stating every term,
 ///   with its [`Open::time_exchange`](crate::order::state::Open::time_exchange) stamped at the
 ///   amend whichever way it ranks.
-/// - **Refused** with [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue): an order the
-///   venue is holding for a later bar or a fresh market, an order seeded through
+/// - **Refused** with [`AmendRefusal::NotYetAccepted`](crate::error::AmendRefusal::NotYetAccepted):
+///   an order the venue is holding for a later bar or a fresh market, which it amends once the
+///   order is on the book, as a live venue amends one it has routed or released at the open. With
+///   [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue): an order seeded through
 ///   [`MockExecutionConfig::initial_state`], and an option order.
 /// - **Per instrument.** An instrument's [`OrderRules::amend`] rule, in
 ///   [`MockExecutionConfig::order_rules`], can refuse every amend of its orders, or limit how many

@@ -6145,9 +6145,10 @@ impl SimulatedVenue {
     /// The book's, which refuse [`modify_externally`](Self::modify_externally) too:
     /// - [`AmendRefusal::WouldTakeLiquidity`] for a post-only order whose new price the market
     ///   crosses.
-    /// - [`AmendRefusal::Venue`] for an order the venue holds for a later bar or a fresh market,
-    ///   an option order, and, on a market that is stale under [`StaleMarketPolicy::Wait`], a
-    ///   price amend or an amend of an order the market crosses. A quantity-only amend of an
+    /// - [`AmendRefusal::NotYetAccepted`] for an order the venue holds for a later bar or a fresh
+    ///   market, which it amends once the order is on the book.
+    /// - [`AmendRefusal::Venue`] for an option order, and, on a market that is stale under
+    ///   [`StaleMarketPolicy::Wait`], a price amend or an amend of an order the market crosses. A quantity-only amend of an
     ///   order the stale market does not reach is made.
     /// - [`ApiError::OutsidePriceBand`] for an amend that reprices the order through the
     ///   instrument's price band, under [`BandPolicy::Reject`], whether or not the instrument
@@ -6456,20 +6457,18 @@ impl SimulatedVenue {
         cid: &ClientOrderId,
         instrument: &InstrumentNameExchange,
     ) -> Result<(), UnindexedOrderError> {
-        let refuse = |reason: String| OrderError::AmendRefused(AmendRefusal::Venue(reason));
         // Only a limit order the venue booked on the book is queued: a held order waits for a
         // bar or a fresh market, and an order with no price never rests. An immediate order
         // never rests either, so every order past this check works until cancelled or a date.
+        // A held order is one the venue has not yet accepted for execution, as a live venue
+        // routing it or queueing it for the open has not.
         if !self.account.orders().is_queued(cid) {
-            return Err(refuse(format!(
-                "{cid} is held for its instrument's next bar or fresh market, not resting on the \
-                 book"
-            )));
+            return Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted));
         }
         if self.is_option(instrument) {
-            return Err(refuse(format!(
+            return Err(OrderError::AmendRefused(AmendRefusal::Venue(format!(
                 "SimulatedVenue does not amend an option order: {instrument}"
-            )));
+            ))));
         }
         Ok(())
     }

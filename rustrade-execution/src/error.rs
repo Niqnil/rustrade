@@ -838,7 +838,9 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// An amend refused without being sent, or by the venue for a reason given in
     /// [`AmendRefusal`]: the order is unchanged.
     ///
-    /// Non-transient — change the amend, or cancel the order and place a new one.
+    /// Non-transient — change the amend, or cancel the order and place a new one — except
+    /// [`AmendRefusal::NotYetAccepted`], which the same amend may get past once the venue has
+    /// accepted the order.
     #[error("amend refused: {0}")]
     AmendRefused(AmendRefusal),
 
@@ -933,6 +935,14 @@ pub enum AmendRefusal {
     /// amend: the engine's `ExecutionManager` concluded it was not made.
     #[error("the venue still lists the order as it was")]
     NotApplied,
+
+    /// The venue has not yet accepted the order for execution, and does not amend it until it
+    /// has: Alpaca's `pending_new` (routed, not yet accepted) and `accepted` (received, not yet
+    /// routed, as an equity order queued for the open is). The order is unchanged and still
+    /// working, and the same amend may be made once the venue accepts it, so
+    /// [`OrderError::is_transient`] is `true`: whether and when to send it again is the caller's.
+    #[error("the venue has not yet accepted the order")]
+    NotYetAccepted,
 
     /// The order is post-only, and its new price would cross the market: amended, it would
     /// take liquidity rather than rest.
@@ -1181,7 +1191,11 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     ///   [`InvalidPrecision`](Self::InvalidPrecision),
     ///   [`OutOfBounds`](Self::OutOfBounds),
     ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect),
-    ///   [`AmendRefused`](Self::AmendRefused) and [`CancelRefused`](Self::CancelRefused)
+    ///   [`AmendRefused`](Self::AmendRefused) (but see below) and
+    ///   [`CancelRefused`](Self::CancelRefused)
+    ///
+    /// [`AmendRefused(AmendRefusal::NotYetAccepted)`](AmendRefusal::NotYetAccepted) is transient:
+    /// the venue amends the order once it has accepted it.
     ///
     /// [`NotPlaced`](Self::NotPlaced) is transient when the request was not sent for a connection
     /// failure, since a later send may get through. It is not when the venue does not know the
@@ -1194,7 +1208,8 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             Self::NotPlaced(
                 NotPlacedReason::UnknownToVenue | NotPlacedReason::CancelFailed { .. },
             ) => false,
-            Self::Rejected(ApiError::RateLimit { .. }) => true,
+            Self::Rejected(ApiError::RateLimit { .. })
+            | Self::AmendRefused(AmendRefusal::NotYetAccepted) => true,
             Self::Rejected(_) => false,
             Self::UnsupportedOrderType(_)
             | Self::InvalidPrecision(_)
@@ -1700,6 +1715,20 @@ mod tests {
     fn test_order_error_is_transient_rate_limit() {
         let err: UnindexedOrderError = OrderError::Rejected(ApiError::rate_limited(None));
         assert!(err.is_transient(), "expected transient for {:?}", err);
+    }
+
+    /// An amend of an order the venue has not yet accepted may be made once it has; every other
+    /// amend refusal stands.
+    #[test]
+    fn test_order_error_amend_refused_transient_only_while_not_yet_accepted() {
+        let err: UnindexedOrderError = OrderError::AmendRefused(AmendRefusal::NotYetAccepted);
+        assert!(err.is_transient(), "expected transient for {err:?}");
+        for refusal in [AmendRefusal::NoChange, AmendRefusal::RequestInFlight] {
+            let err: UnindexedOrderError = OrderError::AmendRefused(refusal);
+            assert!(!err.is_transient(), "expected non-transient for {err:?}");
+        }
+        let ended: UnindexedOrderError = OrderError::AmendEndedOrder(AmendRefusal::NotYetAccepted);
+        assert!(!ended.is_transient(), "the order ended: {ended:?}");
     }
 
     #[test]

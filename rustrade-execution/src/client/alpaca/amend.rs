@@ -589,6 +589,23 @@ pub(super) struct ReplacePlan {
     pub(super) amended: AmendTarget,
 }
 
+/// Whether `refusal`, a replace request's error answer, is Alpaca refusing to replace an order
+/// it has not yet accepted for execution: `cannot replace order in pending_new status` or
+/// `cannot replace order in accepted status` (a 422, code 42210000). Alpaca replaces the order
+/// once it has accepted it, so the amend is answered [`AmendRefusal::NotYetAccepted`].
+fn is_not_yet_accepted(refusal: &UnindexedApiError) -> bool {
+    let ApiError::OrderRejected(text) = refusal else {
+        return false;
+    };
+    let text = text.to_ascii_lowercase();
+    [
+        "cannot replace order in pending_new status",
+        "cannot replace order in accepted status",
+    ]
+    .iter()
+    .any(|refusal| text.contains(refusal))
+}
+
 fn venue_refusal(reason: impl Into<String>) -> AmendRefusal {
     AmendRefusal::Venue(reason.into())
 }
@@ -830,8 +847,11 @@ impl AlpacaClient {
                 let error = order_post_error(error);
                 // A refusal shows the replace was not carried out; any other failure leaves it
                 // unknown, and the order remembered as one an amend was sent for.
-                if matches!(error, OrderError::Rejected(_)) {
+                if let OrderError::Rejected(refusal) = &error {
                     guard.request_refused();
+                    if is_not_yet_accepted(refusal) {
+                        return Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted));
+                    }
                 }
                 return Err(error);
             }
@@ -2268,6 +2288,63 @@ mod tests {
             assert!(!client.amends.is_ours("old"));
             assert!(client.amends.settling("old").is_none());
         }
+    }
+
+    /// A 422 for an order Alpaca has not yet accepted (`pending_new`, or an equity `accepted` and
+    /// queued for the open) is the typed refusal the caller may send again, once: the request is
+    /// not repeated, and the amend is not remembered.
+    #[tokio::test]
+    async fn a_422_for_an_order_not_yet_accepted_is_its_own_refusal() {
+        for status in ["pending_new", "accepted"] {
+            let server = MockServer::start().await;
+            let message = format!("cannot replace order in {status} status");
+            mount_patch(
+                &server,
+                ResponseTemplate::new(422)
+                    .set_body_json(serde_json::json!({"code": 42210000, "message": message})),
+            )
+            .await;
+            let client = client_for(&server);
+            let instrument = InstrumentNameExchange::new(SYMBOL);
+            let request = price_amend(&instrument);
+
+            let answer = client
+                .amend(&key(), &request.state, Duration::from_millis(30))
+                .await;
+
+            assert!(
+                matches!(
+                    answer,
+                    Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+                ),
+                "{status}: {answer:?}"
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert!(!client.amends.is_ours("old"));
+            assert!(client.amends.settling("old").is_none());
+        }
+    }
+
+    /// Only those two statuses: a replace refused for another status stays Alpaca's refusal.
+    #[test]
+    fn only_an_order_not_yet_accepted_is_read_as_one() {
+        let rejected = |text: &str| ApiError::OrderRejected(format!("42210000 {text}"));
+        assert!(is_not_yet_accepted(&rejected(
+            "cannot replace order in pending_new status"
+        )));
+        assert!(is_not_yet_accepted(&rejected(
+            "Cannot replace order in Accepted status"
+        )));
+        for text in [
+            "cannot replace order in pending_cancel status",
+            "order parameters are not changed",
+            "order is not open",
+        ] {
+            assert!(!is_not_yet_accepted(&rejected(text)), "{text}");
+        }
+        assert!(!is_not_yet_accepted(&ApiError::OrderNotLive(
+            "cannot replace order in pending_new status".into()
+        )));
     }
 
     /// An answer that was lost, a 5xx or a timeout, leaves the outcome unknown: the amend is

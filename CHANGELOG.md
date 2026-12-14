@@ -278,6 +278,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Refused unsent** with `AmendRefusal::Venue`: a trailing stop, a change of quantity of an
     equity order whose old or new quantity is fractional, and an order whose derived client order id
     would pass Alpaca's 128 characters.
+  - **An order Alpaca has not yet accepted** is answered with the new
+    `AmendRefusal::NotYetAccepted`, the order unchanged: Alpaca refuses to replace an order still
+    `pending_new` (routed, not yet accepted), as one amended right after it is placed can be, or
+    `accepted` (an equity order queued for the open). `OrderError::is_transient` is `true` for it,
+    since the same amend can be made once Alpaca accepts the order; sending it again is the
+    caller's. The simulated venue gives the same answer for an order it holds for a later bar or a
+    fresh market, which it amends once the order is on the book.
   - **A cancel waits for an amend in flight** and then cancels whichever order is live, and a
     cancel Alpaca refuses as the order already `replaced` follows `replaced_by` and cancels the
     replacement once. A cancel Alpaca refuses because a replace is unfinished ("pending
