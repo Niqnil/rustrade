@@ -374,7 +374,9 @@ pub struct Cancelled {
     /// an exchange made itself reads [`Requested`](EndReason::Requested) when this client had
     /// asked to cancel the order too: see [`EndReason::Requested`]. An immediate-or-cancel
     /// remainder cancelled by Alpaca, IBKR or a simulated venue has none, as those venues name
-    /// none. A state saved before this field existed reads as `None`.
+    /// none. IBKR's account stream carries the cause IB gives for a cancel it made itself as
+    /// [`EndReason::Other`]; its order lookups read none. A state saved before this field existed
+    /// reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }
@@ -418,8 +420,10 @@ pub struct Expired {
     /// Why the order expired, as the venue reported it, or `None` when the venue gave no reason.
     ///
     /// `None` is not a reason of its own: it says only that the venue (or the client reading it)
-    /// named none. Alpaca and IBKR never name one. A state saved before this field existed reads
-    /// as `None`.
+    /// named none. Alpaca never names one. IBKR reports an expiry as a cancel, which its client
+    /// reads as an expiry by the order's time in force; its account stream carries a cause IB
+    /// gives with it as [`EndReason::Other`]. A state saved before this field existed reads as
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }
@@ -553,13 +557,14 @@ pub enum EndReason {
     /// Only ever a [`Cancelled`]'s. Set on the answer to a cancel request by every client and by
     /// the simulated venue, which also sets it on the old order an amend replaced. Read from
     /// Hyperliquid's `canceled` status and Binance spot's `CANCELED`, which those venues report
-    /// only for a cancel the account asked for, and from IBKR's `Cancelled` when this client
-    /// asked for it. Read from Alpaca's `canceled` on the stream or a lookup only for an order
-    /// this client asked Alpaca to cancel: Alpaca reports it for a cancel it or an exchange made
-    /// itself too, so a cancel asked for from another session or its web app reads no reason
-    /// there, and one Alpaca made itself while this client was asking reads `Requested`. Not from
-    /// Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those venues do not say
-    /// only the account causes.
+    /// only for a cancel the account asked for, and from IBKR's `Cancelled` when this client asked
+    /// for it, unless IB names a cause of its own for it, which IBKR's account stream reads as
+    /// [`Other`](Self::Other) instead. Read from Alpaca's `canceled` on the stream or a lookup only
+    /// for an order this client asked Alpaca to cancel: Alpaca reports it for a cancel it or an
+    /// exchange made itself too, so a cancel asked for from another session or its web app reads no
+    /// reason there, and one Alpaca made itself while this client was asking reads `Requested`. Not
+    /// from Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those venues do not
+    /// say only the account causes.
     Requested,
     /// The account set a deadline for its orders to be cancelled unless renewed (a dead man's
     /// switch), and it passed.
@@ -634,6 +639,10 @@ pub enum EndReason {
     ///
     /// The text is the venue's, for a person to read, and may change without notice. A reason that
     /// callers need to act on gets its own variant once a venue is seen to report it.
+    ///
+    /// Reported by Binance and Hyperliquid for a code this library does not know, and by IBKR's
+    /// account stream with the cause IB gives (in its error 202, after the order's status) for an
+    /// order it cancelled itself, such as its price check refusing an amend, with any HTML removed.
     Other(String),
 }
 

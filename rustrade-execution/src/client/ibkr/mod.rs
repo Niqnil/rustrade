@@ -212,6 +212,7 @@ pub mod contract;
 mod ended_orders;
 pub mod execution;
 pub mod order;
+mod order_reads;
 mod recovery;
 mod shortability;
 
@@ -236,12 +237,15 @@ use crate::{
             BracketOrderResult as UnifiedBracketOrderResult,
         },
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-        report::{OrderReport, ReportedTerms},
+        report::{OrderReport, ReportedTerms, UnindexedOrderReport},
         request::{
             OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, OrderResponseCancel,
             UnindexedOrderResponseAmend, UnindexedOrderResponseCancel,
         },
-        state::{Cancelled, EndReason, Expired, Filled, Open, OrderState, UnindexedOrderState},
+        state::{
+            Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open, OrderState,
+            UnindexedOrderState,
+        },
     },
     position::PositionReport,
     trade::{Trade, TradeOrigin, TradesRead},
@@ -1052,6 +1056,131 @@ fn read_account_positions(
     Ok(false)
 }
 
+/// The report of an order IB reported `Cancelled`, held by the account stream's reader for the
+/// error 202 that follows it (see [`OrderUpdateReader::forward`]).
+struct HeldEnd {
+    ib_id: i32,
+    report: UnindexedOrderReport,
+}
+
+impl HeldEnd {
+    /// Send the held report on `read`, the read after it, with the reason of the order's 202 when
+    /// `read` is that 202.
+    fn release(self, read: &order_reads::Read, sink: &recovery::EventSink) -> Released {
+        use ibapi::subscriptions::SubscriptionItem;
+        use order_reads::{Answer202, Read};
+
+        let answer = match read {
+            Read::Item(Ok(SubscriptionItem::Notice(notice))) => {
+                order_reads::answer_202(notice, self.ib_id)
+            }
+            Read::TimedOut => {
+                debug!(
+                    ib_order_id = self.ib_id,
+                    "No error 202 followed an order's Cancelled within the wait"
+                );
+                Answer202::NotThisOrder
+            }
+            _ => Answer202::NotThisOrder,
+        };
+        let (reason, released) = match answer {
+            Answer202::NotThisOrder => (None, Released::Alone),
+            Answer202::NoReason => (None, Released::Joined),
+            Answer202::Reason(reason) => (Some(reason), Released::Joined),
+        };
+        if sink.send(self.into_event(reason)) {
+            released
+        } else {
+            Released::StreamGone
+        }
+    }
+
+    /// The account event for the held report, with `reason`, when given, as its order's.
+    fn into_event(mut self, reason: Option<EndReason>) -> UnindexedAccountEvent {
+        if let Some(reason) = reason {
+            match &mut self.report.order.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    cancelled.reason = Some(reason);
+                }
+                OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
+                    expired.reason = Some(reason);
+                }
+                // A `Cancelled` status is reported only as one of the two; should that change, the
+                // reason must not vanish unseen.
+                other => warn!(
+                    ib_order_id = self.ib_id,
+                    %reason,
+                    state = ?other,
+                    "IB's reason for ending an order has no place in the order's reported state"
+                ),
+            }
+        }
+        order_report_event(self.report)
+    }
+}
+
+/// How a held report was released.
+enum Released {
+    /// With the order's 202, which the read was and which is now used up.
+    Joined,
+    /// Without it: the read is still to be handled.
+    Alone,
+    /// The account stream no longer takes events.
+    StreamGone,
+}
+
+/// The account event reporting `report`.
+fn order_report_event(report: UnindexedOrderReport) -> UnindexedAccountEvent {
+    UnindexedAccountEvent {
+        exchange: ExchangeId::Ibkr,
+        kind: AccountEventKind::OrderSnapshot(Snapshot::new(report)),
+    }
+}
+
+/// How the reader logs a notice IB sent on the order-update subscription that it does not use.
+#[derive(Debug, PartialEq)]
+enum NoticeLog {
+    /// A 202 with a reason the reader did not give to a held report: another frame came between it
+    /// and the order's `Cancelled`, or the reader held no `Cancelled` for the order (one it does not
+    /// track, or a 202 before the status). Logged at `warn!`, to keep the reason observable.
+    LateReason(EndReason),
+    /// A 202 with no reason: the confirmation of a cancel. Logged at `debug!`.
+    CancelConfirmed,
+    /// Any other notice. Logged at `warn!`, as `ibapi` logs a notice it filters out of a read.
+    Other,
+}
+
+impl NoticeLog {
+    fn of(notice: &ibapi::Notice) -> Self {
+        use order_reads::Answer202;
+        // A 202 names its order by its request id; any other notice has nothing for an order.
+        let Some(ib_id) = notice.request_id else {
+            return Self::Other;
+        };
+        match order_reads::answer_202(notice, ib_id) {
+            Answer202::NotThisOrder => Self::Other,
+            Answer202::NoReason => Self::CancelConfirmed,
+            Answer202::Reason(reason) => Self::LateReason(reason),
+        }
+    }
+}
+
+/// Log a notice IB sent on the order-update subscription that the reader does not use.
+fn log_order_notice(notice: &ibapi::Notice) {
+    match NoticeLog::of(notice) {
+        NoticeLog::LateReason(reason) => warn!(
+            ib_order_id = ?notice.request_id,
+            %reason,
+            "IB gave a reason for ending an order that no held report of the order took: it \
+             came after another frame, or the order was not tracked"
+        ),
+        NoticeLog::CancelConfirmed => {
+            debug!(ib_order_id = ?notice.request_id, "IB confirmed an order's cancel");
+        }
+        NoticeLog::Other => warn!(%notice, "IBKR order-update notice"),
+    }
+}
+
 /// What the account stream's reader holds to turn IB's order updates into account events.
 struct OrderUpdateReader {
     scope: ExecutionScope,
@@ -1088,29 +1217,59 @@ impl OrderUpdateReader {
     /// after it states them, with the fill the status carries. Every other status report states
     /// none. IB gives neither frame a time, so the report is stamped by [`OrderClock`] as it is
     /// made, in the order this one thread receives the frames, which is the order IB sent them.
-    fn forward(
-        &mut self,
-        updates: impl IntoIterator<Item = Result<ibapi::orders::OrderUpdate, ibapi::Error>>,
-        sink: &recovery::EventSink,
-    ) {
-        use ibapi::orders::{OrderStatusKind, OrderUpdate};
+    ///
+    /// # Why IB ended an order
+    ///
+    /// IB names the cause of a cancel only in the error 202 it sends right after the `Cancelled`
+    /// status. The report of a `Cancelled` (an [`Expired`] read from one included) is therefore
+    /// held until the next read: if that is the order's 202 with a reason, the reason becomes the
+    /// report's, as [`EndReason::Other`], in place of [`EndReason::Requested`] (a cancel this
+    /// client asked for brings a 202 with no reason, so a reason means IB ended the order for its
+    /// own cause). Anything else releases the report as it was, first, so the stream keeps IB's
+    /// order. The read waits at most [`END_REASON_WAIT`](order_reads::END_REASON_WAIT) for it.
+    ///
+    /// Recovery learns that an order ended when its report is sent, so a recovery check of IB's
+    /// ended orders inside the hold (normally the same millisecond) may report the order's end
+    /// itself, and the held report then follows it.
+    fn forward(&mut self, mut updates: impl order_reads::OrderUpdates, sink: &recovery::EventSink) {
+        use ibapi::{
+            orders::{OrderStatusKind, OrderUpdate},
+            subscriptions::SubscriptionItem,
+        };
+        use order_reads::Read;
 
-        for update in updates {
-            // Recovery ended the stream, or the consumer dropped it. Stop on this update rather than
+        // The report of a `Cancelled`, held for the 202 that follows it.
+        let mut held: Option<HeldEnd> = None;
+        loop {
+            let read = updates.read(held.as_ref().map(|_| order_reads::END_REASON_WAIT));
+            // Recovery ended the stream, or the consumer dropped it. Stop on this read rather than
             // the next one that would be forwarded, which may never come.
             if !sink.is_open() {
                 return;
             }
-            let update = match update {
-                Ok(u) => u,
-                Err(ibapi::Error::Shutdown) => {
+            if let Some(end) = held.take() {
+                match end.release(&read, sink) {
+                    Released::Joined => continue,
+                    Released::Alone => {}
+                    Released::StreamGone => return,
+                }
+            }
+            let update = match read {
+                Read::TimedOut => continue,
+                Read::Ended => break,
+                Read::Item(Ok(SubscriptionItem::Data(update))) => update,
+                Read::Item(Ok(SubscriptionItem::Notice(notice))) => {
+                    log_order_notice(&notice);
+                    continue;
+                }
+                Read::Item(Err(ibapi::Error::Shutdown)) => {
                     warn!("IBKR client shut down; terminating the account stream");
                     sink.terminate(StreamTerminationReason::Error(
                         recovery::CLIENT_SHUT_DOWN.to_string(),
                     ));
                     return;
                 }
-                Err(e) => {
+                Read::Item(Err(e)) => {
                     // ibapi's own reconnect does not surface here (see the
                     // recovery module), so an error on the subscription is terminal.
                     // Surface it in-band as StreamTerminated(Error) so the caller
@@ -1182,10 +1341,12 @@ impl OrderUpdateReader {
                             } else {
                                 OrderReport::state_only(order)
                             };
-                            Some(UnindexedAccountEvent {
-                                exchange: ExchangeId::Ibkr,
-                                kind: AccountEventKind::OrderSnapshot(Snapshot::new(report)),
-                            })
+                            if status.status == OrderStatusKind::Cancelled {
+                                held = Some(HeldEnd { ib_id, report });
+                                None
+                            } else {
+                                Some(order_report_event(report))
+                            }
                         }
                         None => {
                             debug!(ib_order_id = ib_id, "OrderStatus for unknown order ID");
@@ -1277,6 +1438,20 @@ impl OrderUpdateReader {
         sink.terminate(StreamTerminationReason::Error(
             "IBKR order-update stream ended".to_string(),
         ));
+    }
+
+    /// [`forward`](Self::forward) a subscription that sends `frames`, then ends.
+    #[cfg(test)]
+    fn forward_frames(
+        &mut self,
+        frames: impl IntoIterator<Item = Result<ibapi::orders::OrderUpdate, ibapi::Error>>,
+        sink: &recovery::EventSink,
+    ) {
+        use ibapi::subscriptions::SubscriptionItem;
+        let reads = frames
+            .into_iter()
+            .map(|frame| order_reads::Read::Item(frame.map(SubscriptionItem::Data)));
+        self.forward(order_reads::Reads(reads), sink);
     }
 
     /// Restate the terms of the order IB sends in `data`, an `OpenOrder` of this API client's, if this
@@ -3157,7 +3332,7 @@ impl ExecutionClient for IbkrClient {
                 // afterward, so the panic handler below emits a terminal StreamTerminated
                 // (a panic is a terminal stream death like any other).
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    reader.forward(order_sub.iter_data(), &sink);
+                    reader.forward(&order_sub, &sink);
                 }));
 
                 if let Err(panic_info) = result {
@@ -4468,7 +4643,8 @@ fn make_order_from_status(
             if cancelled_at_expiry(requested, &ctx.time_in_force, now) {
                 OrderState::inactive(Expired::new(order_id, now, reported_fill))
             } else {
-                // IB names no cause in the status, so only a cancel this client sent has one.
+                // IB names no cause in the status, so only a cancel this client sent has one here;
+                // the account stream's reader adds one IB gives in the 202 after it (`forward`).
                 let reason = requested.then_some(EndReason::Requested);
                 OrderState::inactive(
                     Cancelled::new(order_id, now, reported_fill).with_reason(reason),
@@ -5607,7 +5783,7 @@ mod order_reader_tests {
     /// Run the reader over `updates` and return how many of them it pulled.
     fn run(sink: &recovery::EventSink, updates: Vec<Result<OrderUpdate, ibapi::Error>>) -> usize {
         let pulled = Cell::new(0);
-        reader(scope(0), &ContractRegistry::new(), &OrderIdMap::new()).forward(
+        reader(scope(0), &ContractRegistry::new(), &OrderIdMap::new()).forward_frames(
             updates
                 .into_iter()
                 .inspect(|_| pulled.set(pulled.get() + 1)),
@@ -5681,7 +5857,7 @@ mod order_reader_tests {
                 )
                 .unwrap();
 
-            reader(scope(0), &ContractRegistry::new(), &order_ids).forward(
+            reader(scope(0), &ContractRegistry::new(), &order_ids).forward_frames(
                 [Ok(OrderUpdate::OrderStatus(OrderStatus {
                     order_id: 7,
                     status: kind.clone(),
@@ -5730,7 +5906,7 @@ mod order_reader_tests {
             )
             .unwrap();
 
-        reader(scope(903), &ContractRegistry::new(), &order_ids).forward(
+        reader(scope(903), &ContractRegistry::new(), &order_ids).forward_frames(
             [Ok(OrderUpdate::OrderStatus(OrderStatus {
                 order_id: 7,
                 client_id: 905,
@@ -5792,7 +5968,7 @@ mod order_reader_tests {
                 status(1, OrderStatusKind::Filled)
             }))
             .chain([status(2, OrderStatusKind::Submitted)]);
-        reader(scope(0), &ContractRegistry::new(), &order_ids).forward(updates, &sink);
+        reader(scope(0), &ContractRegistry::new(), &order_ids).forward_frames(updates, &sink);
 
         let Ok(first) = rx.try_recv() else {
             panic!("the first order's fill is forwarded");
@@ -5891,7 +6067,7 @@ mod order_reader_tests {
             KnownLiveOrders::shared(ExchangeId::Ibkr),
             OrderClock::default(),
         );
-        reader(scope(0), &contracts, &order_ids).forward(
+        reader(scope(0), &contracts, &order_ids).forward_frames(
             [
                 execution("0000e0d5.5f8b1c2a.01.01", 100.0),
                 commission("0000e0d5.5f8b1c2a.01.01"),
@@ -7056,7 +7232,7 @@ mod order_reader_tests {
                 KnownLiveOrders::shared(ExchangeId::Ibkr),
                 OrderClock::default(),
             );
-            reader(scope(CLIENT), &contracts(), &order_ids).forward(updates, &sink);
+            reader(scope(CLIENT), &contracts(), &order_ids).forward_frames(updates, &sink);
             let mut reports = Vec::new();
             while let Ok(event) = rx.try_recv() {
                 if let AccountEventKind::OrderSnapshot(snapshot) = event.kind {
@@ -7250,6 +7426,376 @@ mod order_reader_tests {
                 assert_eq!(reports[0].order.price, Some(dec!(101.5)), "{kind:?}");
                 assert_eq!(reports[0].order.quantity, dec!(12), "{kind:?}");
             }
+        }
+    }
+}
+
+/// The reason IB gives in the error 202 after a `Cancelled`, carried into the order's report.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+mod end_reason_tests {
+    use super::*;
+    use crate::client::dedup::new_dedup_cache;
+    use ibapi::{
+        Notice,
+        orders::{OrderStatus, OrderStatusKind, OrderUpdate},
+        subscriptions::SubscriptionItem,
+    };
+    use order_reads::{END_REASON_WAIT, OrderUpdates, Read};
+    use std::time::Duration;
+
+    const PRICE_CHECK: &str = "Order Canceled - reason:We cannot accept an order at a limit \
+        price at or more aggressive than 360.25. <br>Use a limit price closer to 340.24.";
+    const PRICE_CHECK_PLAIN: &str = "We cannot accept an order at a limit price at or more \
+        aggressive than 360.25. Use a limit price closer to 340.24.";
+
+    /// A scripted subscription that records the wait of each read, and with `closing`, ends the
+    /// account stream as it makes the read of that number (from 1).
+    struct Recorded {
+        reads: std::vec::IntoIter<Read>,
+        waits: Vec<Option<Duration>>,
+        closing: Option<(usize, recovery::EventSink)>,
+    }
+
+    impl OrderUpdates for &mut Recorded {
+        fn read(&mut self, wait: Option<Duration>) -> Read {
+            self.waits.push(wait);
+            if let Some((at, sink)) = &self.closing
+                && *at == self.waits.len()
+            {
+                sink.terminate(StreamTerminationReason::Error("closed".into()));
+            }
+            self.reads.next().unwrap_or(Read::Ended)
+        }
+    }
+
+    fn status(order_id: i32, status: OrderStatusKind) -> Read {
+        Read::Item(Ok(SubscriptionItem::Data(OrderUpdate::OrderStatus(
+            OrderStatus {
+                order_id,
+                status,
+                ..OrderStatus::default()
+            },
+        ))))
+    }
+
+    fn cancelled(order_id: i32) -> Read {
+        status(order_id, OrderStatusKind::Cancelled)
+    }
+
+    fn notice(code: i32, order_id: i32, message: &str) -> Read {
+        Read::Item(Ok(SubscriptionItem::Notice(Notice {
+            request_id: Some(order_id),
+            code,
+            message: message.to_string(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        })))
+    }
+
+    fn ib_202(order_id: i32, message: &str) -> Read {
+        notice(202, order_id, message)
+    }
+
+    /// What a run over `reads` gave: the reports in the order sent, whether the stream was
+    /// terminated after them, and the wait of each read.
+    struct Run {
+        reports: Vec<UnindexedOrderReport>,
+        terminated: bool,
+        waits: Vec<Option<Duration>>,
+    }
+
+    /// Run a reader tracking orders 7 and 8 (8 under `tif_8`) over `reads`; `requested` names the
+    /// IB ids this client asked to cancel.
+    fn run_with(
+        reads: Vec<Read>,
+        requested: &[i32],
+        tif_8: TimeInForce,
+        closing_at: Option<usize>,
+    ) -> Run {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = recovery::EventSink::new(
+            tx,
+            new_dedup_cache(),
+            KnownLiveOrders::shared(ExchangeId::Ibkr),
+            OrderClock::default(),
+        );
+        let order_ids = OrderIdMap::new();
+        for (ib_id, time_in_force) in [
+            (7, TimeInForce::GoodUntilCancelled { post_only: false }),
+            (8, tif_8),
+        ] {
+            order_ids
+                .register(
+                    ClientOrderId::new(format!("cid-{ib_id}")),
+                    ib_id,
+                    OrderContext {
+                        instrument: InstrumentNameExchange::new("AAPL"),
+                        side: Side::Buy,
+                        price: Some(Decimal::from(100)),
+                        quantity: Decimal::ONE,
+                        kind: OrderKind::Limit,
+                        time_in_force,
+                    },
+                )
+                .unwrap();
+        }
+        let pending_cancels = PendingCancels::new();
+        for ib_id in requested {
+            pending_cancels.insert(*ib_id);
+        }
+        let mut reader = OrderUpdateReader {
+            scope: ExecutionScope {
+                api_client_id: 0,
+                other_clients: false,
+            },
+            contracts: ContractRegistry::new(),
+            session_zone: None,
+            order_ids,
+            pending_cancels,
+            exec_buffer: ExecutionBuffer::new(),
+            clock: OrderClock::default(),
+            restated: fnv::FnvHashSet::default(),
+        };
+        let mut recorded = Recorded {
+            reads: reads.into_iter(),
+            waits: Vec::new(),
+            closing: closing_at.map(|at| (at, sink.clone())),
+        };
+        reader.forward(&mut recorded, &sink);
+
+        let mut reports = Vec::new();
+        let mut terminated = false;
+        while let Ok(event) = rx.try_recv() {
+            match event.kind {
+                AccountEventKind::OrderSnapshot(snapshot) => {
+                    assert!(!terminated, "a report after the stream's end");
+                    reports.push(snapshot.0);
+                }
+                AccountEventKind::StreamTerminated(_) => terminated = true,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        Run {
+            reports,
+            terminated,
+            waits: recorded.waits,
+        }
+    }
+
+    fn run(reads: Vec<Read>, requested: &[i32]) -> Run {
+        run_with(
+            reads,
+            requested,
+            TimeInForce::GoodUntilCancelled { post_only: false },
+            None,
+        )
+    }
+
+    fn reason(report: &UnindexedOrderReport) -> Option<EndReason> {
+        match &report.order.state {
+            OrderState::Inactive(state) => state.end_reason().cloned(),
+            OrderState::Active(_) => None,
+        }
+    }
+
+    fn other(text: &str) -> Option<EndReason> {
+        Some(EndReason::Other(text.to_string()))
+    }
+
+    #[test]
+    fn ibs_reason_in_the_202_after_a_cancel_becomes_the_orders() {
+        let run = run(vec![cancelled(7), ib_202(7, PRICE_CHECK)], &[]);
+
+        assert_eq!(run.reports.len(), 1);
+        assert_eq!(reason(&run.reports[0]), other(PRICE_CHECK_PLAIN));
+        assert!(run.terminated);
+    }
+
+    #[test]
+    fn ibs_reason_wins_over_a_cancel_this_client_asked_for() {
+        let run = run(vec![cancelled(7), ib_202(7, PRICE_CHECK)], &[7]);
+
+        assert_eq!(reason(&run.reports[0]), other(PRICE_CHECK_PLAIN));
+    }
+
+    #[test]
+    fn a_202_with_no_reason_leaves_the_cancel_as_it_was() {
+        let asked = run(
+            vec![cancelled(7), ib_202(7, "Order Canceled - reason:")],
+            &[7],
+        );
+        assert_eq!(asked.reports.len(), 1);
+        assert_eq!(reason(&asked.reports[0]), Some(EndReason::Requested));
+
+        let not_asked = run(
+            vec![cancelled(7), ib_202(7, "Order Canceled - reason:")],
+            &[],
+        );
+        assert_eq!(not_asked.reports.len(), 1);
+        assert_eq!(reason(&not_asked.reports[0]), None);
+    }
+
+    #[test]
+    fn an_expiry_read_from_a_cancel_takes_ibs_reason_and_stays_an_expiry() {
+        let run = run_with(
+            vec![cancelled(8), ib_202(8, PRICE_CHECK)],
+            &[],
+            TimeInForce::GoodUntilEndOfDay,
+            None,
+        );
+
+        let OrderState::Inactive(InactiveOrderState::Expired(expired)) =
+            &run.reports[0].order.state
+        else {
+            panic!("an expiry: {:?}", run.reports[0].order.state);
+        };
+        assert_eq!(expired.reason, other(PRICE_CHECK_PLAIN));
+    }
+
+    #[test]
+    fn another_frame_first_releases_the_cancel_without_a_reason_and_keeps_the_order() {
+        let run = run(
+            vec![
+                cancelled(7),
+                status(8, OrderStatusKind::Submitted),
+                ib_202(7, PRICE_CHECK),
+            ],
+            &[],
+        );
+
+        assert_eq!(run.reports.len(), 2);
+        assert_eq!(run.reports[0].order.key.cid, ClientOrderId::new("cid-7"));
+        assert_eq!(reason(&run.reports[0]), None);
+        assert_eq!(run.reports[1].order.key.cid, ClientOrderId::new("cid-8"));
+    }
+
+    #[test]
+    fn another_orders_202_or_another_notice_releases_the_cancel_without_a_reason() {
+        for next in [ib_202(8, PRICE_CHECK), notice(399, 7, PRICE_CHECK)] {
+            let run = run(vec![cancelled(7), next], &[]);
+
+            assert_eq!(run.reports.len(), 1);
+            assert_eq!(reason(&run.reports[0]), None);
+        }
+    }
+
+    #[test]
+    fn a_cancel_with_nothing_after_it_is_released_when_the_wait_passes_or_the_stream_ends() {
+        let timed_out = run(vec![cancelled(7), Read::TimedOut], &[]);
+        assert_eq!(timed_out.reports.len(), 1);
+        assert_eq!(reason(&timed_out.reports[0]), None);
+        assert!(timed_out.terminated);
+
+        let ended = run(vec![cancelled(7)], &[]);
+        assert_eq!(ended.reports.len(), 1);
+        assert!(ended.terminated);
+
+        let failed = run(
+            vec![cancelled(7), Read::Item(Err(ibapi::Error::Shutdown))],
+            &[],
+        );
+        assert_eq!(failed.reports.len(), 1);
+        assert!(failed.terminated);
+    }
+
+    #[test]
+    fn only_the_read_after_a_cancel_waits() {
+        let run = run(
+            vec![
+                status(8, OrderStatusKind::Submitted),
+                cancelled(7),
+                ib_202(7, ""),
+                Read::TimedOut,
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            run.waits,
+            vec![None, None, Some(END_REASON_WAIT), None, None]
+        );
+    }
+
+    #[test]
+    fn a_notice_the_reader_does_not_use_is_logged_by_what_it_says() {
+        let of = |read: Read| {
+            let Read::Item(Ok(SubscriptionItem::Notice(notice))) = read else {
+                unreachable!()
+            };
+            NoticeLog::of(&notice)
+        };
+        assert_eq!(
+            of(ib_202(7, PRICE_CHECK)),
+            NoticeLog::LateReason(EndReason::Other(PRICE_CHECK_PLAIN.to_string()))
+        );
+        assert_eq!(
+            of(ib_202(7, "Order Canceled - reason:")),
+            NoticeLog::CancelConfirmed
+        );
+        assert_eq!(of(notice(399, 7, PRICE_CHECK)), NoticeLog::Other);
+        // A 202 that names no order cannot be matched to one, so it is logged as any notice.
+        let unnamed = Notice {
+            request_id: None,
+            code: 202,
+            message: "Order Canceled - reason:".to_string(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        };
+        assert_eq!(NoticeLog::of(&unnamed), NoticeLog::Other);
+    }
+
+    #[test]
+    fn a_cancel_after_a_held_cancel_releases_it_and_is_held_in_turn() {
+        let run = run(
+            vec![cancelled(7), cancelled(8), ib_202(8, PRICE_CHECK)],
+            &[],
+        );
+
+        assert_eq!(run.reports.len(), 2);
+        assert_eq!(run.reports[0].order.key.cid, ClientOrderId::new("cid-7"));
+        assert_eq!(reason(&run.reports[0]), None);
+        assert_eq!(run.reports[1].order.key.cid, ClientOrderId::new("cid-8"));
+        assert_eq!(reason(&run.reports[1]), other(PRICE_CHECK_PLAIN));
+        assert_eq!(
+            run.waits,
+            vec![None, Some(END_REASON_WAIT), Some(END_REASON_WAIT), None]
+        );
+    }
+
+    #[test]
+    fn a_cancel_of_an_order_this_client_does_not_track_is_not_held() {
+        let run = run(vec![cancelled(99), Read::TimedOut], &[]);
+
+        assert!(run.reports.is_empty());
+        assert_eq!(run.waits, vec![None, None, None]);
+    }
+
+    #[test]
+    fn a_held_cancel_is_not_sent_once_the_stream_closed() {
+        let run = run_with(
+            vec![cancelled(7), ib_202(7, PRICE_CHECK)],
+            &[],
+            TimeInForce::GoodUntilCancelled { post_only: false },
+            Some(2),
+        );
+
+        assert!(run.reports.is_empty(), "{:?}", run.reports);
+        assert!(run.terminated);
+        assert_eq!(run.waits.len(), 2, "no read after the stream closed");
+    }
+
+    #[test]
+    fn a_status_that_is_not_a_cancel_is_sent_at_once() {
+        for kind in [
+            OrderStatusKind::Filled,
+            OrderStatusKind::Inactive,
+            OrderStatusKind::Submitted,
+        ] {
+            let run = run(vec![status(7, kind.clone()), ib_202(7, PRICE_CHECK)], &[]);
+
+            assert_eq!(run.reports.len(), 1, "{kind:?}");
+            assert_eq!(run.waits, vec![None, None, None], "{kind:?}");
         }
     }
 }

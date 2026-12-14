@@ -508,6 +508,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `deserialize_with` function that turns a string into another type without copying it. `de_str`
   is built on it.
 
+- **The IBKR account stream says why IB cancelled an order** (`rustrade-execution`, #1213). IB
+  names the cause only in the error 202 it sends right after the order's `Cancelled` status. The
+  stream now holds each `Cancelled` report until the next frame (at most 200 ms), and when that is
+  the order's 202 with a reason, reports the reason as `EndReason::Other`, with any HTML removed,
+  on the `Cancelled`, or on the `Expired` the client reads from a day order's cancel. It replaces
+  `Requested`: a cancel this client asks for brings a 202 with no reason, so a reason means IB
+  ended the order for its own cause (its price check refusing an amend, for one). A 202 that comes
+  after another frame is logged, not attached. Order lookups still read no reason.
+
 ### Changed
 
 - **The simulated venue answers a client's amend of an order queued for the open** while the
