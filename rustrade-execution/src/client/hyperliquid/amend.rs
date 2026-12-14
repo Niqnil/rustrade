@@ -366,9 +366,8 @@ pub(super) struct ModifyVenue<'a> {
 /// cancelled, Hyperliquid does not say which), the amend answers [`OrderError::Connectivity`], as
 /// for a modify of unknown outcome: only a lookup of the order can say what the venue holds. A
 /// correcting modify Hyperliquid answers by cancelling the order and refusing the new one ends the
-/// order
-/// ([`OrderError::AmendEndedOrder`]), as an amend's does. A fill racing the correcting modify in
-/// turn is not corrected again: the answer states the quantity it leaves.
+/// order ([`OrderError::AmendEndedOrder`]), as an amend's does. A fill racing the correcting
+/// modify in turn is not corrected again: the answer states the quantity it leaves.
 ///
 /// When the old order's fill cannot be learnt (the request fails, its record does not read as
 /// cancelled or reads as filled less than the amend was sized from), or the new order is not yet
