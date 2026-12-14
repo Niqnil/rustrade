@@ -3544,14 +3544,15 @@ impl ExecutionClient for IbkrClient {
     /// - **Refused, the order ended** ([`OrderError::AmendEndedOrder`] with
     ///   [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue)): IB began cancelling the
     ///   order (`PendingCancel`, or `ApiCancelled`) before any answer above, then refused the
-    ///   amend with 201 or 104, or ended the order. Any other error after IB began cancelling
-    ///   leaves the outcome unknown, since a cancel can still fail. IB refuses a modify that its price check rejects, one priced
-    ///   far through the market, by cancelling the order: the 201 "too late to replace" carries
-    ///   no reason, and the account stream reports the order `Cancelled`, IB's reason following
-    ///   in error 202.
+    ///   amend with 201 or 104, or ended the order. IB refuses a modify that its price check
+    ///   rejects, one priced far through the market, by cancelling the order: the 201 "too late
+    ///   to replace" carries no reason, and the account stream reports the order `Cancelled`,
+    ///   IB's reason following in error 202.
     /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds, the connection
-    ///   lost, or the answer ended by a notice IB sends for an order it holds (399 before the
-    ///   session opens, 404 while it locates shares). The manager then looks the order up. A
+    ///   lost, the answer's subscription ended before either, the answer ended by a notice IB
+    ///   sends for an order it holds (399 before the session opens, 404 while it locates shares),
+    ///   or an error other than 201 or 104 after IB began cancelling the order, since a cancel can
+    ///   still fail. The manager then looks the order up. A
     ///   notice IB sends for the order without ending the answer, such as a 399 warning, is read
     ///   past, and the time it took counts toward the 10 seconds.
     ///
@@ -3581,13 +3582,20 @@ impl ExecutionClient for IbkrClient {
     /// - A cancel of the order sent while the amend awaits its answer takes the answer's route,
     ///   since IB answers both under the order's IB order id: once IB reports cancelling the
     ///   order before the amend is answered, the amend is answered refused with the order ended,
-    ///   or unknown if nothing follows, and the manager looks the order up. A second amend of the
+    ///   or unknown if nothing follows or an error other than 201 or 104 does, and the manager
+    ///   looks the order up. IB sends 201 for any refusal, so an amend IB refuses for another
+    ///   reason while the cancel is pending is answered with the order ended even if the cancel
+    ///   then fails. A second amend of the
     ///   order sent while the first awaits its answer leaves the first's outcome unknown after the
     ///   10 seconds.
     /// - A modify IB's price check refuses is answered refused with the order ended only when IB
     ///   begins cancelling the order before it echoes the new terms `Submitted` and within a
     ///   second of its first echo of them (about 200 ms on IB's paper account). Otherwise the
     ///   amend is answered made, and the account stream then reports the order cancelled.
+    /// - An amend of an order IB holds, such as a stop or stop-limit waiting for its trigger, or
+    ///   any order outside the session, is answered a second after IB's echo of the new terms,
+    ///   since IB never states such an order `Submitted`. A stop moved by repeated amends moves
+    ///   at most about once a second.
     /// - Dropping the returned future once the modify is written does not stop the wait for its
     ///   answer, which runs to its end and is discarded: the terms this client holds for the order,
     ///   and the quantity its fills are measured against, are then not updated by the amend, but

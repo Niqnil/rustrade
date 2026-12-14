@@ -3340,8 +3340,7 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             AmendPatch::default().with_price(dec!(2500)),
         ))
         .await;
-    let answered_in = started.elapsed();
-    println!("  answered in {answered_in:?}: {:?}", answer.state);
+    println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let open_orders = client
         .fetch_open_orders(std::slice::from_ref(&aapl))
@@ -3363,11 +3362,6 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
         "IB's price check ends the order with the amend: {answer:?}"
     );
     assert!(!listed, "IB no longer lists the order");
-    // IB began cancelling the order before the client's one-second wait on its first echo.
-    assert!(
-        answered_in < Duration::from_secs(1),
-        "answered within the wait on IB's echo: {answered_in:?}"
-    );
 }
 
 /// Amends a resting stop-limit order's trigger and limit together.

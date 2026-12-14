@@ -71,8 +71,7 @@ pub(super) const AMEND_SETTLE: Duration = Duration::from_secs(1);
 /// read past, counting toward both bounds.
 ///
 /// When the bound passes, the answer is what the reader holds ([`AmendReader::finish`]). When
-/// `next` yields nothing before it, the subscription ended (ibapi answers so at once for a lost
-/// connection) and the amend's outcome is unknown.
+/// `next` yields nothing before it, the subscription ended, and the amend's outcome is unknown.
 fn read_amend_answer(
     mut reader: AmendReader<'_>,
     timeout: Duration,
@@ -275,7 +274,10 @@ impl<'a> AmendReader<'a> {
     /// An error naming the order refuses the amend. Once IB began cancelling the order, only an
     /// error saying the order ended answers so, with the order ended: 201, which IB sent as
     /// "Order has been cancelled already, too late to replace", and 104. A cancel may still fail
-    /// then, so another error leaves the outcome unknown. A notice IB sends for an order it holds
+    /// then, so another error leaves the outcome unknown. IB sends 201 for any refusal, so a 201
+    /// refusing the amend for another reason while this client's own cancel is pending is
+    /// answered so too, though that cancel may then fail; its text is not matched, as IB words
+    /// it as it likes. A notice IB sends for an order it holds
     /// (399 before the session opens, 404 while it locates shares) says nothing of the amend, and
     /// a lost connection leaves it unknown.
     fn answer_to_error(&self, error: &ibapi::Error) -> AmendAnswer {
