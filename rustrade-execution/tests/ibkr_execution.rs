@@ -3277,6 +3277,178 @@ async fn test_amend_a_resting_limit_order() {
     );
 }
 
+/// Amends a limit order working at the exchange to a buy price far through the market, which
+/// IB's price check refuses by cancelling the order: the amend is answered refused with the order
+/// ended, and IB no longer lists it. Needs the US regular session, where the order is working
+/// (`Submitted`) rather than held. If IB made the amend instead, the order would buy 1 AAPL: run
+/// the paper account's flat check after.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
+    use rustrade_execution::order::amend::{AmendPatch, AmendTarget};
+    const OFFSET: i32 = 38;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let cid = ClientOrderId::new(format!("amend-far-{}", Timestamp::now().as_millisecond()));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-amend-far"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+    println!("Placing limit order: BUY 1 AAPL @ $1.00 GTC");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1.00)),
+                dec!(1),
+                OrderKind::Limit,
+                time_in_force,
+            ),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(1.00)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: None,
+    };
+    // Working at the exchange by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    println!("Amending the price to $2,500, far through the market");
+    let started = Instant::now();
+    let answer = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(2500)),
+        ))
+        .await;
+    println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    let listed = open_orders.iter().any(|order| order.key.cid == cid);
+    if listed {
+        let _ = client
+            .cancel_order(rustrade_execution::order::OrderEvent {
+                key: key.clone(),
+                state: rustrade_execution::order::request::RequestCancel {
+                    id: Some(id.clone()),
+                },
+            })
+            .await;
+    }
+    assert!(
+        matches!(answer.state, Err(OrderError::AmendEndedOrder(_))),
+        "IB's price check ends the order with the amend: {answer:?}"
+    );
+    assert!(!listed, "IB no longer lists the order");
+}
+
+/// Amends the limit of a stop-limit order IB holds until its trigger to a price far through the
+/// trigger, which IB's price check refuses by cancelling the order, with no 201 for the modify:
+/// the amend is answered refused with the order ended, and IB no longer lists it. Needs the US
+/// regular session, where IB checks a held stop's limit on a modify.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_an_amend_ib_refuses_by_cancelling_a_held_stop_limit_ends_it() {
+    use rustrade_execution::order::amend::{AmendPatch, AmendTarget};
+    const OFFSET: i32 = 40;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let cid = ClientOrderId::new(format!(
+        "amend-far-stop-{}",
+        Timestamp::now().as_millisecond()
+    ));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-amend-far-stop"),
+        cid: cid.clone(),
+    };
+    let kind = OrderKind::StopLimit {
+        trigger_price: dec!(600),
+    };
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+    println!("Placing stop-limit order: BUY 1 AAPL, stop $600, limit $600, GTC");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(Side::Buy, Some(dec!(600)), dec!(1), kind, time_in_force),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(600)),
+        quantity: dec!(1),
+        kind,
+        time_in_force,
+        reduce_only: None,
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    println!("Amending the limit to $2,500, far through the stop");
+    let started = Instant::now();
+    let answer = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(2500)),
+        ))
+        .await;
+    println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    let listed = open_orders.iter().any(|order| order.key.cid == cid);
+    if listed {
+        let _ = client
+            .cancel_order(rustrade_execution::order::OrderEvent {
+                key: key.clone(),
+                state: rustrade_execution::order::request::RequestCancel {
+                    id: Some(id.clone()),
+                },
+            })
+            .await;
+    }
+    assert!(
+        matches!(answer.state, Err(OrderError::AmendEndedOrder(_))),
+        "IB's price check ends the held stop with the amend: {answer:?}"
+    );
+    assert!(!listed, "IB no longer lists the order");
+}
+
 /// Amends a resting stop-limit order's trigger and limit together.
 #[tokio::test]
 #[ignore]

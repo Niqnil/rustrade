@@ -862,7 +862,8 @@ where
     ///   yourself.
     /// - **Unless the refusal ended the order.** Where the venue's refusal of an amend also ended
     ///   the order, as on a venue that cancels the order before placing it again with the new
-    ///   terms, answer [`OrderError::AmendEndedOrder`]: the manager then takes the order as ended.
+    ///   terms, or one that refuses an amend by cancelling the order, answer
+    ///   [`OrderError::AmendEndedOrder`]: the manager then takes the order as ended.
     ///   Answer it only when the venue's answer says the order ended; when it may have, answer
     ///   as unknown.
     /// - **Unknown stays unknown.** When the venue's answer is lost, answer
