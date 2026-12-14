@@ -88,7 +88,7 @@
 //! [`ClientOrderId::uuid()`](crate::order::id::ClientOrderId::uuid) form. See the
 //! [`super`] module documentation for why.
 
-use super::amend::{HYPERLIQUID_AMEND, plan_modify, read_modify_answer, record_amend};
+use super::amend::{HYPERLIQUID_AMEND, ModifyVenue, amend_by_modify};
 use super::carried::{CarriedFills, carry_into_open};
 use super::common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter, OpenOrder,
@@ -827,23 +827,15 @@ impl ExecutionClient for HyperliquidSpotClient {
         // The SDK addresses a spot pair by `BASE/QUOTE` spelled exactly as `spotMeta` spells its
         // tokens, as `open_order` sends it.
         let coin = format!("{}/{}", pair.base(), pair.quote());
-        let (plan, modify) = match plan_modify(
-            &request.state,
-            &key.cid,
-            coin,
-            &OrderPrecision::spot(pair.base_sz_decimals()),
-        ) {
-            Ok(planned) => planned,
-            Err(error) => return refused(key, error),
+        let venue = ModifyVenue {
+            exchange: &self.exchange_client,
+            info: &self.info_client,
+            address: self.wallet_h160(),
+            carried: &self.carried,
+            known_live: &self.known_live,
         };
-        let state = match self.exchange_client.modify(modify, None).await {
-            Ok(response) => read_modify_answer(response, &plan, &request.state.id),
-            Err(error) => {
-                warn!(%error, cid = %key.cid, "Modify spot order failed");
-                Err(map_order_error(error, request.key.instrument))
-            }
-        };
-        record_amend(&self.known_live, &self.carried, &key, &plan, &state);
+        let precision = OrderPrecision::spot(pair.base_sz_decimals());
+        let state = amend_by_modify(&venue, &key, &request.state, coin, &precision).await;
         OrderEvent { key, state }
     }
 

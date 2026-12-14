@@ -76,12 +76,17 @@ impl CarriedFills {
     /// What filled before the modify that gave the order its `oid`: zero for an order no modify
     /// seen replaced.
     pub(super) fn get(&self, oid: u64) -> Decimal {
+        self.recorded(oid).unwrap_or_default()
+    }
+
+    /// What is recorded as filled before the modify that gave the order its `oid`, or `None` when
+    /// nothing is: the account stream records it when it reads the modify.
+    pub(super) fn recorded(&self, oid: u64) -> Option<Decimal> {
         self.0
             .lock()
             .cache
             .as_mut()
             .and_then(|cache| cache.get(&oid).copied())
-            .unwrap_or_default()
     }
 
     /// Record that `filled` filled before the modify that gave the order its `oid`, unless

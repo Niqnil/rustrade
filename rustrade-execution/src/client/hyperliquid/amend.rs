@@ -1,5 +1,6 @@
 //! Amending a working order through Hyperliquid's `modify`, for both clients: what they declare,
-//! the order a modify sends in place of the one it amends, and how its answer is read.
+//! the order a modify sends in place of the one it amends, how its answer is read, and how a fill
+//! racing it is taken off the new order ([`amend_by_modify`]).
 //!
 //! A modify replaces the order: Hyperliquid cancels it, then places a new order under a new `oid`
 //! with the same cloid, its size and fill restarted. Sent as the SDK sends it, without the
@@ -12,9 +13,13 @@
 //! the cancel, the order unchanged. Measured on testnet; see the clients' `amend_order`.
 
 use super::{
-    carried::CarriedFills,
-    common::{CLOID_REQUIRED, WireKind, cid_to_cloid, classify_order, is_venue_message},
-    error::{order_outcome_unknown, order_rejection},
+    carried::{CarriedFills, carry_into_report},
+    common::{
+        CLOID_REQUIRED, WireKind, cancel_outcome, cid_to_cloid, classify_order, is_venue_message,
+        order_update_to_order,
+    },
+    error::{map_order_error, order_outcome_unknown, order_rejection},
+    order_recovery::fetch_record_by_oid,
     precision::{OrderPrecision, WireOrderError, wire_order},
 };
 use crate::{
@@ -22,13 +27,18 @@ use crate::{
     error::{AmendRefusal, ApiError, OpenRefusal, OrderError, UnindexedOrderError},
     order::{
         OrderKind, TimeInForce, UnindexedOrderKey,
-        amend::{AmendAllowed, AmendPriority, AmendSupport, AmendTarget, Amended, RequestAmend},
+        amend::{
+            AmendAllowed, AmendPatch, AmendPriority, AmendSupport, AmendTarget, Amended,
+            RequestAmend,
+        },
         id::{ClientOrderId, OrderId, VenueOrderId},
-        state::Open,
+        state::{Cancelled, InactiveOrderState, Open, OrderState},
     },
 };
+use ethers::types::H160;
 use hyperliquid_rust_sdk::{
-    ClientModifyRequest, ClientOrderRequest, ExchangeDataStatus, ExchangeResponseStatus,
+    ClientCancelRequest, ClientModifyRequest, ClientOrderRequest, ExchangeClient,
+    ExchangeDataStatus, ExchangeResponseStatus, InfoClient,
 };
 use jiff::Timestamp;
 use rust_decimal::Decimal;
@@ -92,8 +102,8 @@ pub(super) struct ModifyPlan {
 /// - **A trigger order** carries no time in force to Hyperliquid, so its own, which a listing
 ///   does not report, is not needed.
 /// - **Its size** is the new total less what had filled when the amend was sent: the new order
-///   starts afresh. A fill that races the modify is not taken off, so the new order may then
-///   hold more than the amend left to fill.
+///   starts afresh. A fill that races the modify is taken off afterwards: see
+///   [`amend_by_modify`].
 /// - **Its value**, that size times its price (the trigger price for a market trigger order), at
 ///   least Hyperliquid's minimum of 10 unless the order is reduce-only: a new order below it is
 ///   refused unsent ([`AmendRefusal::Venue`]). Hyperliquid would cancel the order and then refuse
@@ -319,6 +329,233 @@ pub(super) fn record_amend(
             known_live.lock().ended(&key.cid);
         }
         Err(_) => {}
+    }
+}
+
+/// What an amend through `modify` uses at the venue, shared by both clients.
+pub(super) struct ModifyVenue<'a> {
+    pub(super) exchange: &'a ExchangeClient,
+    pub(super) info: &'a InfoClient,
+    /// The wallet the orders are in, which `orderStatus` is asked about.
+    pub(super) address: H160,
+    pub(super) carried: &'a CarriedFills,
+    pub(super) known_live: &'a SharedKnownLiveOrders,
+}
+
+/// Amend the order under `key` as `request` asks, through `modify` on `coin`, whose market has
+/// `precision`, and record the outcome ([`record_amend`]). The modify is planned by
+/// [`plan_modify`] and its answer read by [`read_modify_answer`].
+///
+/// # A fill racing the modify
+///
+/// Hyperliquid sizes the new order as it is sent: the amended total less what had filled when the
+/// amend was sent. A fill the old order takes before Hyperliquid cancels it is not taken off, so
+/// the venue would then work more than the amended total. Once a modify has made a new order
+/// resting under its `oid`, the client learns what the old order filled in the end: from the
+/// account stream when it has read the modify, else from `orderStatus` of the old `oid` (one
+/// request). When that is more than the amend was sized from:
+/// - **What has filled reaches the amended total:** the new order is cancelled.
+/// - **Otherwise** the new order is modified down to the amended total less that fill, with the
+///   checks of any amend (the $10 minimum unless reduce-only, the market's precision).
+///
+/// The answer states what the venue then holds. When the cancel or the correcting modify is
+/// refused, fails or has an unknown outcome, it states the order as the venue works it
+/// uncorrected: the amended total plus the racing fill, with the old order's fill. A correcting
+/// modify Hyperliquid answers by cancelling the order and refusing the new one ends the order
+/// ([`OrderError::AmendEndedOrder`]), as an amend's does. A fill racing the correcting modify in
+/// turn is not corrected again: the answer states the quantity it leaves.
+///
+/// When the old order's fill cannot be learnt (the request fails, or its record does not read as
+/// cancelled), the answer is the modify's as made, logged at `warn`.
+pub(super) async fn amend_by_modify(
+    venue: &ModifyVenue<'_>,
+    key: &UnindexedOrderKey,
+    request: &RequestAmend,
+    coin: String,
+    precision: &OrderPrecision,
+) -> Result<Amended, UnindexedOrderError> {
+    let (plan, modify) = plan_modify(request, &key.cid, coin.clone(), precision)?;
+    let state = match send_modify(venue, key, modify, &plan, &request.id).await {
+        Ok(amended) => settle(venue, key, &plan, amended, coin, precision).await,
+        Err(error) => Err(error),
+    };
+    record_amend(venue.known_live, venue.carried, key, &plan, &state);
+    state
+}
+
+/// Send `modify`, planned as `plan`, of the order under `key` the venue addressed as `previous`,
+/// and read its answer.
+async fn send_modify(
+    venue: &ModifyVenue<'_>,
+    key: &UnindexedOrderKey,
+    modify: ClientModifyRequest,
+    plan: &ModifyPlan,
+    previous: &VenueOrderId,
+) -> Result<Amended, UnindexedOrderError> {
+    match venue.exchange.modify(modify, None).await {
+        Ok(response) => read_modify_answer(response, plan, previous),
+        Err(error) => {
+            warn!(%error, cid = %key.cid, "Modify order failed");
+            Err(map_order_error(error, &key.instrument))
+        }
+    }
+}
+
+/// The amend `amended`, made by the modify `plan`, once a fill racing it is corrected: see
+/// [`amend_by_modify`].
+async fn settle(
+    venue: &ModifyVenue<'_>,
+    key: &UnindexedOrderKey,
+    plan: &ModifyPlan,
+    amended: Amended,
+    coin: String,
+    precision: &OrderPrecision,
+) -> Result<Amended, UnindexedOrderError> {
+    let Some((new_oid, replaced)) = replaced_fill(venue, key, plan, &amended).await else {
+        return Ok(amended);
+    };
+    let raced = replaced - plan.filled;
+    let uncorrected = stated(amended.clone(), plan.amended.quantity + raced, replaced);
+    if raced <= Decimal::ZERO {
+        return Ok(uncorrected);
+    }
+    warn!(
+        cid = %key.cid,
+        old = plan.oid,
+        new = new_oid,
+        %raced,
+        "A fill raced a Hyperliquid modify: correcting the new order"
+    );
+
+    let left = plan.amended.quantity - replaced;
+    if left <= Decimal::ZERO {
+        let cancel = ClientCancelRequest {
+            asset: coin,
+            oid: new_oid,
+        };
+        return Ok(match venue.exchange.cancel(cancel, None).await {
+            Ok(response) => match cancel_outcome(response) {
+                Ok(()) => stated(amended, replaced, replaced),
+                Err(reason) => {
+                    warn!(%reason, cid = %key.cid, "Cancel of an oversized new order refused");
+                    uncorrected
+                }
+            },
+            Err(error) => {
+                warn!(%error, cid = %key.cid, "Cancel of an oversized new order failed");
+                uncorrected
+            }
+        });
+    }
+
+    // The order as the venue works it, amended to the total the caller asked for.
+    let correction = RequestAmend::new(
+        amended.open.id.clone(),
+        AmendPatch::default().with_quantity(plan.amended.quantity),
+        AmendTarget {
+            quantity: plan.amended.quantity + raced,
+            ..plan.amended.clone()
+        },
+        replaced,
+    );
+    let (correcting, modify) = match plan_modify(&correction, &key.cid, coin, precision) {
+        Ok(planned) => planned,
+        Err(error) => {
+            warn!(?error, cid = %key.cid, "The oversized new order cannot be corrected");
+            return Ok(uncorrected);
+        }
+    };
+    match send_modify(venue, key, modify, &correcting, &amended.open.id).await {
+        Ok(corrected) => {
+            // One amend of the order the caller tracked, whatever came between.
+            let corrected = Amended {
+                previous_id: amended.previous_id.clone(),
+                ..corrected
+            };
+            Ok(
+                match replaced_fill(venue, key, &correcting, &corrected).await {
+                    Some((_, filled)) => stated(
+                        corrected,
+                        correcting.amended.quantity + filled - correcting.filled,
+                        filled,
+                    ),
+                    None => corrected,
+                },
+            )
+        }
+        Err(error @ OrderError::AmendEndedOrder(_)) => Err(error),
+        Err(error) => {
+            warn!(?error, cid = %key.cid, "The correcting modify was not made");
+            Ok(uncorrected)
+        }
+    }
+}
+
+/// The new `oid` the modify `plan` made `amended` rest under, and what the order it replaced
+/// filled in the end, which is recorded as carried into the new `oid`; `None` when the new order
+/// is not resting under an `oid` (one filled at once has nothing left working, and one not yet
+/// named cannot be asked about), or the fill cannot be learnt (logged).
+async fn replaced_fill(
+    venue: &ModifyVenue<'_>,
+    key: &UnindexedOrderKey,
+    plan: &ModifyPlan,
+    amended: &Amended,
+) -> Option<(u64, Decimal)> {
+    let new_oid = amended
+        .open
+        .id
+        .assigned()
+        .and_then(|OrderId(oid)| oid.parse::<u64>().ok())?;
+    if amended.open.filled_quantity != plan.filled {
+        return None;
+    }
+    if let Some(filled) = venue.carried.recorded(new_oid) {
+        return Some((new_oid, filled));
+    }
+    let record = match fetch_record_by_oid(venue.info, venue.address, plan.oid).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            warn!(cid = %key.cid, oid = plan.oid, "Hyperliquid knows no order a modify replaced");
+            return None;
+        }
+        Err(error) => {
+            warn!(%error, cid = %key.cid, oid = plan.oid, "Lookup of the order a modify replaced failed");
+            return None;
+        }
+    };
+    let filled = order_update_to_order(
+        &record.update,
+        &record.terms,
+        key.exchange,
+        key.instrument.clone(),
+    )
+    .and_then(|mut report| {
+        carry_into_report(&mut report, venue.carried.get(plan.oid));
+        match report.order.state {
+            OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled {
+                filled_quantity: Some(filled),
+                ..
+            })) => Some(filled),
+            _ => None,
+        }
+    });
+    let Some(filled) = filled else {
+        warn!(cid = %key.cid, oid = plan.oid, status = %record.update.status, "The order a modify replaced does not read as cancelled");
+        return None;
+    };
+    venue.carried.carry(new_oid, filled);
+    Some((new_oid, filled))
+}
+
+/// `amended` stating `quantity` and `filled`.
+fn stated(amended: Amended, quantity: Decimal, filled: Decimal) -> Amended {
+    Amended {
+        quantity,
+        open: Open {
+            filled_quantity: filled,
+            ..amended.open
+        },
+        ..amended
     }
 }
 
@@ -750,5 +987,339 @@ pub(super) mod tests {
         ));
         record_amend(&known_live, &carried, &key, &plan, &ended);
         assert!(!known_live.lock().contains(&cid()));
+    }
+
+    /// A fill racing a modify: the new order is corrected to the amended total, and the answer
+    /// states what the venue holds.
+    mod race {
+        use super::*;
+        use crate::client::{
+            hyperliquid::common::info_tests::{exchange_client_against, info_client_against},
+            order_recovery::KnownLiveOrders,
+        };
+        use crate::order::{OrderKey, id::StrategyId};
+        use rustrade_instrument::{exchange::ExchangeId, instrument::name::InstrumentNameExchange};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, method, path},
+        };
+
+        /// The cloid the venue reports for [`CID`].
+        const CLOID: &str = "0x6f1d2c3b4a5e4f608a7b9c0d1e2f3a4b";
+
+        /// Answer a modify of `oid` with `status`.
+        async fn modify_of(server: &MockServer, oid: u64, status: serde_json::Value) {
+            Mock::given(method("POST"))
+                .and(path("/exchange"))
+                .and(body_partial_json(
+                    json!({"action": {"modifies": [{"oid": oid}]}}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [status]}},
+                })))
+                .mount(server)
+                .await;
+        }
+
+        /// Answer `orderStatus` of `oid` with the record of an ETH buy at 1600 of `orig_sz`,
+        /// cancelled with `sz` left.
+        async fn cancelled(server: &MockServer, oid: u64, orig_sz: &str, sz: &str) {
+            Mock::given(method("POST"))
+                .and(path("/info"))
+                .and(body_partial_json(
+                    json!({"type": "orderStatus", "oid": oid}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "status": "order",
+                    "order": {
+                        "order": {
+                            "coin": "ETH", "side": "B", "limitPx": "1600.0", "sz": sz, "oid": oid,
+                            "timestamp": 1_790_000_000_000_u64, "triggerCondition": "N/A",
+                            "isTrigger": false, "triggerPx": "0.0", "children": [],
+                            "isPositionTpsl": false, "reduceOnly": false, "orderType": "Limit",
+                            "origSz": orig_sz, "tif": "Alo", "cloid": CLOID
+                        },
+                        "status": "canceled",
+                        "statusTimestamp": 1_790_000_001_000_u64
+                    }
+                })))
+                .mount(server)
+                .await;
+        }
+
+        /// Answer every cancel as applied.
+        async fn cancels_applied(server: &MockServer) {
+            Mock::given(method("POST"))
+                .and(path("/exchange"))
+                .and(body_partial_json(json!({"action": {"type": "cancel"}})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    super::super::super::common::info_tests::cancel_answer(json!(["success"])),
+                ))
+                .mount(server)
+                .await;
+        }
+
+        /// The actions the exchange endpoint was sent, and how many `orderStatus` requests.
+        async fn sent(server: &MockServer) -> (Vec<serde_json::Value>, usize) {
+            let requests = server.received_requests().await.unwrap_or_default();
+            let actions = requests
+                .iter()
+                .filter(|request| request.url.path() == "/exchange")
+                .map(|request| {
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["action"]
+                        .clone()
+                })
+                .collect();
+            let lookups = requests
+                .iter()
+                .filter(|request| request.url.path() == "/info")
+                .count();
+            (actions, lookups)
+        }
+
+        /// Amend through `server` as `request` asks, `carried` holding what the account stream
+        /// recorded.
+        async fn amend(
+            server: &MockServer,
+            carried: &CarriedFills,
+            request: &RequestAmend,
+        ) -> (Result<Amended, UnindexedOrderError>, SharedKnownLiveOrders) {
+            let exchange =
+                exchange_client_against(server.uri(), HashMap::from([("ETH".to_owned(), 1)])).await;
+            let info = info_client_against(server.uri()).await;
+            let known_live = KnownLiveOrders::shared(ExchangeId::HyperliquidPerp);
+            let venue = ModifyVenue {
+                exchange: &exchange,
+                info: &info,
+                address: H160::zero(),
+                carried,
+                known_live: &known_live,
+            };
+            let key = OrderKey {
+                exchange: ExchangeId::HyperliquidPerp,
+                instrument: InstrumentNameExchange::from("ETH-USDC-PERP"),
+                strategy: StrategyId::new("strategy"),
+                cid: cid(),
+            };
+            let state = amend_by_modify(
+                &venue,
+                &key,
+                request,
+                "ETH".to_owned(),
+                &OrderPrecision::perp(4),
+            )
+            .await;
+            (state, known_live)
+        }
+
+        /// [`current`] moved to 1590: a new order of 0.015, 0.005 having filled.
+        fn price_amend() -> RequestAmend {
+            request(current(), AmendPatch::default().with_price(dec!(1590)))
+        }
+
+        fn oid(id: &str) -> VenueOrderId {
+            VenueOrderId::Assigned(OrderId::new(id))
+        }
+
+        /// What `amended` states: its venue order id, the one it replaced, its quantity and fill.
+        fn states(amended: &Amended) -> (VenueOrderId, Option<VenueOrderId>, Decimal, Decimal) {
+            (
+                amended.open.id.clone(),
+                amended.previous_id.clone(),
+                amended.quantity,
+                amended.open.filled_quantity,
+            )
+        }
+
+        #[tokio::test]
+        async fn a_modify_no_fill_raced_stands() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            cancelled(&server, 8001, "0.02", "0.015").await;
+            let carried = CarriedFills::default();
+
+            let (state, _) = amend(&server, &carried, &price_amend()).await;
+
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8002"), Some(oid("8001")), dec!(0.02), dec!(0.005))
+            );
+            let (actions, lookups) = sent(&server).await;
+            assert_eq!((actions.len(), lookups), (1, 1));
+            assert_eq!(carried.get(8002), dec!(0.005));
+        }
+
+        /// 0.007 more filled before the cancel: the new order of 0.015 is modified to the 0.008
+        /// the amended total leaves.
+        #[tokio::test]
+        async fn a_raced_fill_is_taken_off_the_new_order() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            modify_of(&server, 8002, json!({"resting": {"oid": 8003}})).await;
+            cancelled(&server, 8001, "0.02", "0.008").await;
+            cancelled(&server, 8002, "0.015", "0.015").await;
+            let carried = CarriedFills::default();
+
+            let (state, known_live) = amend(&server, &carried, &price_amend()).await;
+
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8003"), Some(oid("8001")), dec!(0.02), dec!(0.012))
+            );
+            let (actions, _) = sent(&server).await;
+            let [first, correction] = actions.as_slice() else {
+                panic!("two modifies: {actions:?}");
+            };
+            assert_eq!(first["modifies"][0]["order"]["s"], "0.015");
+            assert_eq!(correction["modifies"][0]["oid"], 8002);
+            assert_eq!(correction["modifies"][0]["order"]["s"], "0.008");
+            assert_eq!(correction["modifies"][0]["order"]["p"], "1590");
+            assert_eq!(
+                (carried.get(8002), carried.get(8003)),
+                (dec!(0.012), dec!(0.012))
+            );
+            assert_eq!(
+                known_live.lock().order_id_of(&cid()),
+                Some(OrderId::new("8003"))
+            );
+        }
+
+        /// A fill racing the correcting modify in turn is stated, not corrected again.
+        #[tokio::test]
+        async fn a_fill_racing_the_correction_is_stated() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            modify_of(&server, 8002, json!({"resting": {"oid": 8003}})).await;
+            cancelled(&server, 8001, "0.02", "0.008").await;
+            cancelled(&server, 8002, "0.015", "0.014").await;
+            let carried = CarriedFills::default();
+
+            let (state, _) = amend(&server, &carried, &price_amend()).await;
+
+            // 0.008 placed on 0.013 filled.
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8003"), Some(oid("8001")), dec!(0.021), dec!(0.013))
+            );
+            assert_eq!(sent(&server).await.0.len(), 2);
+            assert_eq!(carried.get(8003), dec!(0.013));
+        }
+
+        /// The account stream has already read the modify: what it recorded is taken, and
+        /// `orderStatus` is not asked.
+        #[tokio::test]
+        async fn what_the_stream_recorded_is_taken_without_a_lookup() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            modify_of(&server, 8002, json!({"resting": {"oid": 8003}})).await;
+            let carried = CarriedFills::default();
+            carried.carry(8002, dec!(0.012));
+            carried.carry(8003, dec!(0.012));
+
+            let (state, _) = amend(&server, &carried, &price_amend()).await;
+
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8003"), Some(oid("8001")), dec!(0.02), dec!(0.012))
+            );
+            let (actions, lookups) = sent(&server).await;
+            assert_eq!((actions.len(), lookups), (2, 0));
+        }
+
+        /// What filled, 0.013, reaches the amended total of 0.012: the new order is cancelled,
+        /// and the order ends filled.
+        #[tokio::test]
+        async fn a_new_order_the_raced_fill_leaves_nothing_to_is_cancelled() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            cancelled(&server, 8001, "0.02", "0.007").await;
+            cancels_applied(&server).await;
+            let carried = CarriedFills::default();
+            let smaller = request(current(), AmendPatch::default().with_quantity(dec!(0.012)));
+
+            let (state, _) = amend(&server, &carried, &smaller).await;
+
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8002"), Some(oid("8001")), dec!(0.013), dec!(0.013))
+            );
+            let (actions, _) = sent(&server).await;
+            let [_, cancel] = actions.as_slice() else {
+                panic!("a modify, then a cancel: {actions:?}");
+            };
+            assert_eq!(cancel["cancels"][0]["o"], 8002);
+        }
+
+        /// A correction below Hyperliquid's minimum is refused unsent: the answer states the
+        /// order the venue works, 0.015 placed on 0.0195 filled.
+        #[tokio::test]
+        async fn an_uncorrectable_new_order_is_stated_as_the_venue_works_it() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            cancelled(&server, 8001, "0.02", "0.0005").await;
+            let carried = CarriedFills::default();
+
+            let (state, _) = amend(&server, &carried, &price_amend()).await;
+
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8002"), Some(oid("8001")), dec!(0.0345), dec!(0.0195))
+            );
+            assert_eq!(sent(&server).await.0.len(), 1);
+        }
+
+        /// A correcting modify whose new order Hyperliquid refuses, having cancelled the order,
+        /// ends the order.
+        #[tokio::test]
+        async fn a_correction_that_ends_the_order_ends_it() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            modify_of(
+                &server,
+                8002,
+                json!({"error": "Error placing new order during modify: Insufficient margin"}),
+            )
+            .await;
+            cancelled(&server, 8001, "0.02", "0.008").await;
+            let carried = CarriedFills::default();
+
+            let (state, known_live) = amend(&server, &carried, &price_amend()).await;
+
+            assert_eq!(
+                state,
+                Err(OrderError::AmendEndedOrder(AmendRefusal::Venue(
+                    "Insufficient margin".to_owned()
+                )))
+            );
+            assert!(!known_live.lock().contains(&cid()));
+        }
+
+        /// A correcting modify the venue refuses otherwise leaves the order as it works it
+        /// uncorrected; so does a failed lookup leave the modify's answer as made.
+        #[tokio::test]
+        async fn a_refused_correction_or_a_failed_lookup_leaves_the_venues_order() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            modify_of(&server, 8002, json!({"error": "Price too far from oracle"})).await;
+            cancelled(&server, 8001, "0.02", "0.008").await;
+            let (state, _) = amend(&server, &CarriedFills::default(), &price_amend()).await;
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8002"), Some(oid("8001")), dec!(0.027), dec!(0.012))
+            );
+
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            let carried = CarriedFills::default();
+            let (state, _) = amend(&server, &carried, &price_amend()).await;
+            assert_eq!(
+                states(&state.unwrap()),
+                (oid("8002"), Some(oid("8001")), dec!(0.02), dec!(0.005))
+            );
+            assert_eq!(carried.get(8002), dec!(0.005));
+        }
     }
 }

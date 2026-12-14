@@ -294,7 +294,7 @@ use crate::{
     position::{Position, PositionReport},
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
 };
-use amend::{HYPERLIQUID_AMEND, plan_modify, read_modify_answer, record_amend};
+use amend::{HYPERLIQUID_AMEND, ModifyVenue, amend_by_modify};
 use carried::{CarriedFills, carry_into_open};
 use common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter,
@@ -1000,11 +1000,22 @@ impl ExecutionClient for HyperliquidClient {
     /// client cannot tell whether one has triggered: once it has, it rests as a limit order, and
     /// Hyperliquid refuses the modify, sent as a trigger order, with the order unchanged
     /// (measured on testnet). Its new order's size is the new total less what had filled when the
-    /// amend was sent: a fill racing the modify is not taken off. A new order worth less than
-    /// Hyperliquid's minimum of $10 (that size times its price) is refused unsent with
+    /// amend was sent. A new order worth less than Hyperliquid's minimum of $10 (that size times
+    /// its price) is refused unsent with
     /// [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue) unless the order is reduce-only,
     /// which Hyperliquid exempts: Hyperliquid would cancel the order and then refuse the new
     /// one.
+    ///
+    /// # A fill racing the modify
+    /// A fill the order takes before Hyperliquid cancels it would leave the new order holding
+    /// more than the new total leaves. Once the modify is made, the client learns what the old
+    /// order filled in the end, from the account stream when it has read the modify or else from
+    /// one `orderStatus` request, and when more filled it modifies the new order down to what the
+    /// new total leaves, or cancels it when nothing is left. The answer states what the venue then
+    /// holds: the new total, or, when that correction is refused or fails, the order as the venue
+    /// works it, its quantity above the new total by the racing fill so that the order stays
+    /// tracked to its end. A fill racing the correcting modify in turn is stated in the answer,
+    /// not corrected again.
     ///
     /// # Answers
     /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
@@ -1039,28 +1050,15 @@ impl ExecutionClient for HyperliquidClient {
                 };
             }
         };
-        let (plan, modify) = match plan_modify(
-            &request.state,
-            &key.cid,
-            coin,
-            &OrderPrecision::perp(sz_decimals),
-        ) {
-            Ok(planned) => planned,
-            Err(error) => {
-                return OrderEvent {
-                    key,
-                    state: Err(error),
-                };
-            }
+        let venue = ModifyVenue {
+            exchange: &self.exchange_client,
+            info: &self.info_client,
+            address: self.wallet_h160(),
+            carried: &self.carried,
+            known_live: &self.known_live,
         };
-        let state = match self.exchange_client.modify(modify, None).await {
-            Ok(response) => read_modify_answer(response, &plan, &request.state.id),
-            Err(error) => {
-                warn!(%error, cid = %key.cid, "Modify order failed");
-                Err(map_order_error(error, request.key.instrument))
-            }
-        };
-        record_amend(&self.known_live, &self.carried, &key, &plan, &state);
+        let precision = OrderPrecision::perp(sz_decimals);
+        let state = amend_by_modify(&venue, &key, &request.state, coin, &precision).await;
         OrderEvent { key, state }
     }
 
