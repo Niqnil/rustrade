@@ -4961,11 +4961,7 @@ fn replace_facts(update: &AlpacaTradeUpdate<'_>, amends: &Amends) -> Option<Repl
     Some(ReplaceFacts {
         event,
         id: order.id.clone(),
-        cid: alpaca_cid(
-            order.client_order_id.as_deref(),
-            &order.id,
-            order.replaces.is_some(),
-        ),
+        cid: alpaca_stream_cid(order),
         replaces: order.replaces.clone(),
         replaced_by: order.replaced_by.clone(),
         filled: order
@@ -6389,10 +6385,10 @@ fn convert_open_order(o: &AlpacaOrderResponse) -> Option<ListedOrder> {
     converted
 }
 
-/// The client order id an Alpaca order is reported under, on the REST and stream paths alike: its
-/// `client_order_id`, or its venue id when it has none, and for an order that replaces another
-/// (`replaces`) the id of the order it was amended from when this client derived its own from it
-/// (see [`amend::logical_cid`]).
+/// The client order id an Alpaca order is reported under, on the REST and stream paths alike
+/// ([`alpaca_stream_cid`] on the stream): its `client_order_id`, or its venue id when it has none,
+/// and for an order that replaces another (`replaces`) the id of the order it was amended from
+/// when this client derived its own from it (see [`amend::logical_cid`]).
 ///
 /// Both paths must agree, or a complete snapshot would miss an order the stream is tracking under
 /// another id.
@@ -6401,6 +6397,19 @@ fn alpaca_cid(client_order_id: Option<&str>, order_id: &str, replaces: bool) -> 
         client_order_id.unwrap_or(order_id),
         replaces,
     ))
+}
+
+/// [`alpaca_cid`] for an order the account stream reported, which holds its ids as `SmolStr`s
+/// already: an id kept whole shares that storage rather than copying it.
+fn alpaca_stream_cid(order: &AlpacaOrderWs<'_>) -> ClientOrderId {
+    let wire = order.client_order_id.as_ref().unwrap_or(&order.id);
+    let logical = amend::logical_cid(wire, order.replaces.is_some());
+    // A `SmolStr` clone shares a long id rather than copying it.
+    ClientOrderId(if logical.len() == wire.len() {
+        wire.clone()
+    } else {
+        SmolStr::new(logical)
+    })
 }
 
 /// [`convert_open_order`] without the `warn!`.
@@ -6866,11 +6875,7 @@ fn convert_trade_update_at(
     let order = &update.order;
     let instrument = InstrumentNameExchange::new(&*order.symbol);
     let order_id = OrderId(order.id.clone());
-    let cid = alpaca_cid(
-        order.client_order_id.as_deref(),
-        &order.id,
-        order.replaces.is_some(),
-    );
+    let cid = alpaca_stream_cid(order);
 
     match event_str {
         "fill" | "partial_fill" => {
@@ -7527,16 +7532,7 @@ fn with_reported_cid<AssetKey, InstrumentKey>(
     order: &AlpacaOrderWs<'_>,
 ) -> Trade<AssetKey, InstrumentKey> {
     match order.client_order_id.as_ref() {
-        Some(wire) if !wire.is_empty() => {
-            let logical = amend::logical_cid(wire, order.replaces.is_some());
-            // A `SmolStr` clone shares a long id rather than copying it.
-            let cid = if logical.len() == wire.len() {
-                wire.clone()
-            } else {
-                SmolStr::new(logical)
-            };
-            trade.with_client_order_id(ClientOrderId(cid))
-        }
+        Some(wire) if !wire.is_empty() => trade.with_client_order_id(alpaca_stream_cid(order)),
         _ => trade,
     }
 }
@@ -9328,6 +9324,48 @@ mod tests {
             updated_at: None,
             replaces: None,
             replaced_by: None,
+        }
+    }
+
+    /// The stream reports an order under the client order id the REST path reads for it, and an
+    /// id kept whole shares the stream's storage rather than being copied.
+    #[test]
+    fn a_stream_order_is_reported_under_the_rest_cid_sharing_an_id_kept_whole() {
+        // 36 bytes, so a `SmolStr` of it is on the heap and a copy would allocate.
+        let placed = "4f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+        let derived = amend::derive_cid(placed, 7);
+        let order_id = "61e69015-8549-4bfd-b9c3-01e75843f47d";
+        for (cid, replaces) in [
+            (None, false),
+            (None, true),
+            (Some(placed), false),
+            (Some(placed), true),
+            (Some(derived.as_str()), false),
+            (Some(derived.as_str()), true),
+            (Some(""), false),
+            (Some(""), true),
+        ] {
+            let order = AlpacaOrderWs {
+                id: SmolStr::new(order_id),
+                client_order_id: cid.map(SmolStr::new),
+                replaces: replaces.then(|| SmolStr::new("0b4e2c1d-9a8f-4e7d-8c6b-5a4f3e2d1c0b")),
+                ..make_order_ws(order_id, "BTC/USD", "buy", "0")
+            };
+            let stream = alpaca_stream_cid(&order);
+            assert_eq!(
+                stream,
+                alpaca_cid(cid, order_id, replaces),
+                "{cid:?}, replaces {replaces}"
+            );
+            let wire = order.client_order_id.as_ref().unwrap_or(&order.id);
+            // An id of 23 bytes or fewer is held inline, so a clone of it is a copy.
+            if wire.is_heap_allocated() && stream.0.len() == wire.len() {
+                assert_eq!(
+                    stream.0.as_ptr(),
+                    wire.as_ptr(),
+                    "{cid:?}, replaces {replaces}: an id kept whole is shared"
+                );
+            }
         }
     }
 
