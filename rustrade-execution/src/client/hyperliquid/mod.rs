@@ -1017,6 +1017,12 @@ impl ExecutionClient for HyperliquidClient {
     /// tracked to its end. A fill racing the correcting modify in turn is stated in the answer,
     /// not corrected again.
     ///
+    /// Not checked, so a racing fill stays uncorrected and unstated, logged at `warn`: a new order
+    /// Hyperliquid answers waiting (not yet named), and an old order whose fill cannot be learnt
+    /// (the request fails, or its record does not read as cancelled). The check and the
+    /// correction add up to three requests after the modify, all within the caller's timeout for
+    /// the amend.
+    ///
     /// # Answers
     /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
     ///   waiting.

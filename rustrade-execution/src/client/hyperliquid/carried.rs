@@ -45,7 +45,16 @@ pub(super) struct CarriedFills(Arc<Mutex<Carried>>);
 #[derive(Debug)]
 struct Carried {
     capacity: NonZeroUsize,
-    cache: Option<LruCache<u64, Decimal>>,
+    cache: Option<LruCache<u64, Carry>>,
+}
+
+/// What filled of an order before the modify that replaced it, and whether the venue said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Carry {
+    filled: Decimal,
+    /// Reported by the venue (the account stream, or a lookup of the replaced order), not taken
+    /// from what an amend was sized from.
+    learnt: bool,
 }
 
 impl Default for CarriedFills {
@@ -62,26 +71,19 @@ impl CarriedFills {
         })))
     }
 
-    /// Record `filled` under `oid`, and give the entry of another order forgotten to make room.
-    fn put(&self, oid: u64, filled: Decimal) -> Option<(u64, Decimal)> {
+    /// Record `carry` under `oid`, and give the entry of another order forgotten to make room.
+    fn put(&self, oid: u64, carry: Carry) -> Option<(u64, Carry)> {
         let mut carried = self.0.lock();
         let capacity = carried.capacity;
         carried
             .cache
             .get_or_insert_with(|| LruCache::new(capacity))
-            .push(oid, filled)
+            .push(oid, carry)
             .filter(|(forgotten, _)| *forgotten != oid)
     }
 
-    /// What filled before the modify that gave the order its `oid`: zero for an order no modify
-    /// seen replaced.
-    pub(super) fn get(&self, oid: u64) -> Decimal {
-        self.recorded(oid).unwrap_or_default()
-    }
-
-    /// What is recorded as filled before the modify that gave the order its `oid`, or `None` when
-    /// nothing is: the account stream records it when it reads the modify.
-    pub(super) fn recorded(&self, oid: u64) -> Option<Decimal> {
+    /// What is recorded under `oid`, if anything.
+    fn entry(&self, oid: u64) -> Option<Carry> {
         self.0
             .lock()
             .cache
@@ -89,10 +91,29 @@ impl CarriedFills {
             .and_then(|cache| cache.get(&oid).copied())
     }
 
-    /// Record that `filled` filled before the modify that gave the order its `oid`, unless
-    /// something is already recorded under it: the account stream, which may have seen a fill
-    /// that raced the modify, knows better. Checked and recorded under one lock, so a record the
-    /// stream makes meanwhile is not overwritten.
+    /// What filled before the modify that gave the order its `oid`: zero for an order no modify
+    /// seen replaced.
+    pub(super) fn get(&self, oid: u64) -> Decimal {
+        self.entry(oid)
+            .map(|carry| carry.filled)
+            .unwrap_or_default()
+    }
+
+    /// What the venue reported as filled before the modify that gave the order its `oid` (the
+    /// account stream when it reads the modify, or a lookup of the replaced order), or `None`
+    /// when nothing is recorded, or only what an amend was sized from
+    /// ([`carry_if_absent`](Self::carry_if_absent)).
+    pub(super) fn learnt(&self, oid: u64) -> Option<Decimal> {
+        self.entry(oid)
+            .filter(|carry| carry.learnt)
+            .map(|carry| carry.filled)
+    }
+
+    /// Record that `filled`, what an amend was sized from, filled before the modify that gave the
+    /// order its `oid`, unless something is already recorded under it: the account stream, which
+    /// may have seen a fill that raced the modify, knows better. Checked and recorded under one
+    /// lock, so a record the stream makes meanwhile is not overwritten. Not
+    /// [`learnt`](Self::learnt).
     pub(super) fn carry_if_absent(&self, oid: u64, filled: Decimal) {
         let forgotten = {
             let mut carried = self.0.lock();
@@ -101,17 +122,28 @@ impl CarriedFills {
             if cache.contains(&oid) {
                 return;
             }
-            cache.push(oid, filled)
+            cache.push(
+                oid,
+                Carry {
+                    filled,
+                    learnt: false,
+                },
+            )
         };
-        if let Some((forgotten, forgotten_filled)) = forgotten {
-            warn_forgotten(forgotten, forgotten_filled);
+        if let Some((forgotten, carry)) = forgotten {
+            warn_forgotten(forgotten, carry.filled);
         }
     }
 
-    /// Record that `filled` filled before the modify that gave the order its `oid`.
+    /// Record that the venue reported `filled` as filled before the modify that gave the order
+    /// its `oid`.
     pub(super) fn carry(&self, oid: u64, filled: Decimal) {
-        if let Some((forgotten, forgotten_filled)) = self.put(oid, filled) {
-            warn_forgotten(forgotten, forgotten_filled);
+        let learnt = Carry {
+            filled,
+            learnt: true,
+        };
+        if let Some((forgotten, carry)) = self.put(oid, learnt) {
+            warn_forgotten(forgotten, carry.filled);
         }
     }
 }
@@ -275,20 +307,48 @@ mod tests {
         assert_eq!(order.state.filled_quantity, dec!(1.5));
     }
 
+    /// An entry the venue reported, as the account stream or a lookup records it.
+    fn reported(filled: Decimal) -> Carry {
+        Carry {
+            filled,
+            learnt: true,
+        }
+    }
+
+    /// What an amend was sized from is carried but not learnt, until the venue reports the fill,
+    /// which then stays learnt.
+    #[test]
+    fn only_a_fill_the_venue_reported_is_learnt() {
+        let carried = CarriedFills::default();
+        assert_eq!(carried.learnt(1), None);
+        carried.carry_if_absent(1, dec!(0.1));
+        assert_eq!((carried.get(1), carried.learnt(1)), (dec!(0.1), None));
+        carried.carry(1, dec!(0.3));
+        assert_eq!(
+            (carried.get(1), carried.learnt(1)),
+            (dec!(0.3), Some(dec!(0.3)))
+        );
+        carried.carry_if_absent(1, dec!(0.1));
+        assert_eq!(carried.learnt(1), Some(dec!(0.3)));
+    }
+
     #[test]
     fn the_least_recently_read_order_is_forgotten_past_the_bound() {
         let carried = CarriedFills::with_capacity(NonZeroUsize::new(2).unwrap());
-        assert_eq!(carried.put(1, dec!(0.1)), None);
-        assert_eq!(carried.put(2, dec!(0.2)), None);
+        assert_eq!(carried.put(1, reported(dec!(0.1))), None);
+        assert_eq!(carried.put(2, reported(dec!(0.2))), None);
         // A report of 1 refreshes it, so 2 is the one forgotten.
         assert_eq!(carried.get(1), dec!(0.1));
-        assert_eq!(carried.put(3, dec!(0.3)), Some((2, dec!(0.2))));
+        assert_eq!(
+            carried.put(3, reported(dec!(0.3))),
+            Some((2, reported(dec!(0.2))))
+        );
 
         assert_eq!(carried.get(1), dec!(0.1));
         assert_eq!(carried.get(2), Decimal::ZERO);
         assert_eq!(carried.get(3), dec!(0.3));
         // Recording an order again replaces its entry and forgets none.
-        assert_eq!(carried.put(3, dec!(0.4)), None);
+        assert_eq!(carried.put(3, reported(dec!(0.4))), None);
         carried.carry(1, dec!(0.5));
         assert_eq!(carried.get(1), dec!(0.5));
         assert_eq!(carried.get(3), dec!(0.4));
