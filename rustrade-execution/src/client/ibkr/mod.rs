@@ -7713,6 +7713,15 @@ mod end_reason_tests {
             NoticeLog::CancelConfirmed
         );
         assert_eq!(of(notice(399, 7, PRICE_CHECK)), NoticeLog::Other);
+        // A 202 that names no order cannot be matched to one, so it is logged as any notice.
+        let unnamed = Notice {
+            request_id: None,
+            code: 202,
+            message: "Order Canceled - reason:".to_string(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        };
+        assert_eq!(NoticeLog::of(&unnamed), NoticeLog::Other);
     }
 
     #[test]

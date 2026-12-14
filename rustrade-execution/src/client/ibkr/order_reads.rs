@@ -123,7 +123,9 @@ fn text_after_reason(message: &str) -> Option<&str> {
 /// `text` with each HTML tag replaced by a space, and runs of whitespace by one space, trimmed.
 ///
 /// A `<` starts a tag only when a letter, `/` or `!` follows it and a `>` closes it, so a `<` in
-/// the text itself ("a price < 5") is kept.
+/// the text itself ("a price < 5") is kept. The tag runs to the first `>` after it, however far,
+/// so text like "a <b and c > d" loses "<b and c >" as a tag ("a d"); IB's reasons hold only
+/// short tags such as `<br>`.
 fn plain_text(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     // Whether whitespace or a tag came since the last character kept.
@@ -262,6 +264,11 @@ mod tests {
         assert_eq!(plain_text("a&amp;b &lt; c"), "a&amp;b &lt; c");
         assert_eq!(plain_text("  \t a \n\n b  "), "a b");
         assert_eq!(plain_text("<br>"), "");
+    }
+
+    #[test]
+    fn plain_text_takes_a_tag_to_the_first_closing_bracket() {
+        assert_eq!(plain_text("a <b and c > d"), "a d");
     }
 
     #[test]
