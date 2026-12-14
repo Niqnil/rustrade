@@ -283,8 +283,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `pending_new` (routed, not yet accepted), as one amended right after it is placed can be, or
     `accepted` (an equity order queued for the open). `OrderError::is_transient` is `true` for it,
     since the same amend can be made once Alpaca accepts the order; sending it again is the
-    caller's. The simulated venue gives the same answer for an order it holds for a later bar or a
-    fresh market, which it amends once the order is on the book.
+    caller's. The wait is the venue's, not a fixed time: until the session opens, for an order
+    queued for the open. The simulated venue gives the same answer for an order it holds for a
+    later bar or a fresh market (a held limit order can be amended once it is on the book; a held
+    market order fills on its release), and for a client's amend of an order queued for the open
+    while the session is closed, which it refused before as `ApiError::NotTrading`.
   - **A cancel waits for an amend in flight** and then cancels whichever order is live, and a
     cancel Alpaca refuses as the order already `replaced` follows `replaced_by` and cancels the
     replacement once. A cancel Alpaca refuses because a replace is unfinished ("pending

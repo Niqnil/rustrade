@@ -2538,7 +2538,10 @@ impl ExecutionClient for AlpacaClient {
     ///
     /// - Alpaca documents an order as not replaceable while `accepted`, `pending_new`,
     ///   `pending_cancel` or `pending_replace`, and an equity's fractional or notional order as
-    ///   not changeable in quantity. It answers such an amend with a 422.
+    ///   not changeable in quantity. It answers such an amend with a 422: for `accepted` and
+    ///   `pending_new`,
+    ///   [`AmendRefusal::NotYetAccepted`](crate::error::AmendRefusal::NotYetAccepted), and
+    ///   otherwise [`OrderError::Rejected`].
     /// - An option order is not confirmed replaceable on Alpaca; it is allowed here and Alpaca
     ///   decides, as it does on its other limits.
     /// - A client order id the order's session never sent, or one ending in `~` and base-36

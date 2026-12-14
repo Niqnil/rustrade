@@ -603,7 +603,7 @@ fn is_not_yet_accepted(refusal: &UnindexedApiError) -> bool {
         "cannot replace order in accepted status",
     ]
     .iter()
-    .any(|refusal| text.contains(refusal))
+    .any(|phrase| text.contains(phrase))
 }
 
 fn venue_refusal(reason: impl Into<String>) -> AmendRefusal {

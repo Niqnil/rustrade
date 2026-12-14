@@ -1337,6 +1337,26 @@ fn an_order_seeded_through_the_initial_state_is_not_amended() {
     assert_eq!(resting(&venue, "seeded").price, Some(d("100")));
 }
 
+/// A seeded order with no price is never matched, so never accepted for execution: changed from
+/// outside, it is refused for what it is, not as an order the venue will yet accept.
+#[test]
+fn a_seeded_order_without_a_price_is_not_amended_from_outside() {
+    let unpriced = Order {
+        price: None,
+        kind: OrderKind::Market,
+        ..seeded_gtd("seeded", "100", time(0), time(1000))
+    };
+    let config = spot_config_holding("1", "1000", unpriced);
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+
+    let refused = venue.modify_externally(&cid("seeded"), quantity("0.02"));
+
+    let Err(OrderError::AmendRefused(AmendRefusal::Venue(reason))) = &refused else {
+        panic!("expected a venue refusal, got: {refused:?}");
+    };
+    assert!(reason.contains("without a price"), "{reason}");
+}
+
 /// A seeded order holds nothing, so changed from outside it takes what it now needs, as an
 /// arriving order does, and pays for its fill once, from that hold.
 #[test]

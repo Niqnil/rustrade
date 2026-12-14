@@ -410,10 +410,10 @@ fn an_order_queued_for_the_open_cannot_be_amended_until_it_opens_but_one_resting
     advance(&mut venue, at(TUE_EVENING));
     let _ = venue.open_order(buy("queued", "90"));
 
-    match amend(&mut venue, "queued", price("91")).response.state {
-        Err(OrderError::Rejected(error)) => assert_closed(&error, "queued for the open"),
-        other => panic!("expected the amend to be refused, got: {other:?}"),
-    }
+    assert!(matches!(
+        amend(&mut venue, "queued", price("91")).response.state,
+        Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+    ));
 
     // Through the 100 the venue holds, which an amend while closed is not decided against.
     let outcome = amend(&mut venue, "resting", price("105"));
@@ -437,10 +437,10 @@ fn a_queued_order_restored_from_a_snapshot_stays_queued() {
         resting(&restored, "queued").queued_until,
         Some(at(WED_OPEN))
     );
-    match amend(&mut restored, "queued", price("91")).response.state {
-        Err(OrderError::Rejected(error)) => assert_closed(&error, "queued for the open"),
-        other => panic!("expected the amend to be refused, got: {other:?}"),
-    }
+    assert!(matches!(
+        amend(&mut restored, "queued", price("91")).response.state,
+        Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+    ));
 }
 
 // --- The open ----------------------------------------------------------------------------------

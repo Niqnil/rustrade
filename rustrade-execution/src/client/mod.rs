@@ -856,7 +856,10 @@ where
     /// - **Refused means unchanged.** [`OrderError::AmendRefused`], or a venue rejection
     ///   ([`OrderError::Rejected`]), says the order is as it was. Refuse with
     ///   [`AmendRefusal::Venue`] what the venue cannot amend but `amend_support` cannot declare,
-    ///   such as an instrument or an order kind, without sending it.
+    ///   such as an instrument or an order kind, without sending it. Answer the venue's refusal
+    ///   of an order it has not yet accepted for execution (routed, or queued for the open) with
+    ///   [`AmendRefusal::NotYetAccepted`], which the caller may send again; do not send it again
+    ///   yourself.
     /// - **Unless the refusal ended the order.** Where the venue's refusal of an amend also ended
     ///   the order, as on a venue that cancels the order before placing it again with the new
     ///   terms, answer [`OrderError::AmendEndedOrder`]: the manager then takes the order as ended.

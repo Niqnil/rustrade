@@ -938,9 +938,15 @@ pub enum AmendRefusal {
 
     /// The venue has not yet accepted the order for execution, and does not amend it until it
     /// has: Alpaca's `pending_new` (routed, not yet accepted) and `accepted` (received, not yet
-    /// routed, as an equity order queued for the open is). The order is unchanged and still
+    /// routed, as an equity order queued for the open is), and the simulated venue's order held
+    /// for a later bar or a fresh market, or queued for the open. The order is unchanged and still
     /// working, and the same amend may be made once the venue accepts it, so
     /// [`OrderError::is_transient`] is `true`: whether and when to send it again is the caller's.
+    ///
+    /// The wait is the venue's, not a fixed time: moments while an order is routed, until the
+    /// session opens for one queued for the open, and until the next bar or market observation
+    /// in the simulated venue. Bound any retry, and expect a market order, once accepted, to
+    /// fill rather than be amended.
     #[error("the venue has not yet accepted the order")]
     NotYetAccepted,
 
@@ -1195,7 +1201,8 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     ///   [`CancelRefused`](Self::CancelRefused)
     ///
     /// [`AmendRefused(AmendRefusal::NotYetAccepted)`](AmendRefusal::NotYetAccepted) is transient:
-    /// the venue amends the order once it has accepted it.
+    /// the venue amends the order once it has accepted it, which may take until the session
+    /// opens, so a backoff alone may not be enough to get past it.
     ///
     /// [`NotPlaced`](Self::NotPlaced) is transient when the request was not sent for a connection
     /// failure, since a later send may get through. It is not when the venue does not know the
