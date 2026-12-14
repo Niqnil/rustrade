@@ -247,7 +247,7 @@ use crate::{
     trade::{Trade, TradeOrigin, TradesRead},
 };
 use account::{BalanceAggregator, PositionAggregator};
-use amend::{AMEND_ANSWER_TIMEOUT, AMEND_SETTLE, AmendAnswer, AmendReader, IBKR_AMEND};
+use amend::{AmendAnswer, AmendReader, IBKR_AMEND};
 use clock::OrderClock;
 pub use connect::{ConnectOutcome, ContractSkipReason, IbkrConnectError, SkippedContract};
 use contract::ResolveContractError;
@@ -3544,7 +3544,8 @@ impl ExecutionClient for IbkrClient {
     /// - **Refused, the order ended** ([`OrderError::AmendEndedOrder`] with
     ///   [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue)): IB began cancelling the
     ///   order (`PendingCancel`, or `ApiCancelled`) before any answer above, then refused the
-    ///   amend or ended the order. IB refuses a modify that its price check rejects, one priced
+    ///   amend with 201 or 104, or ended the order. Any other error after IB began cancelling
+    ///   leaves the outcome unknown, since a cancel can still fail. IB refuses a modify that its price check rejects, one priced
     ///   far through the market, by cancelling the order: the 201 "too late to replace" carries
     ///   no reason, and the account stream reports the order `Cancelled`, IB's reason following
     ///   in error 202.
@@ -3584,9 +3585,9 @@ impl ExecutionClient for IbkrClient {
     ///   order sent while the first awaits its answer leaves the first's outcome unknown after the
     ///   10 seconds.
     /// - A modify IB's price check refuses is answered refused with the order ended only when IB
-    ///   begins cancelling the order within a second of its first echo of the new terms (about
-    ///   200 ms on IB's paper account). Later, the amend is answered made, and the account stream
-    ///   then reports the order cancelled.
+    ///   begins cancelling the order before it echoes the new terms `Submitted` and within a
+    ///   second of its first echo of them (about 200 ms on IB's paper account). Otherwise the
+    ///   amend is answered made, and the account stream then reports the order cancelled.
     /// - Dropping the returned future once the modify is written does not stop the wait for its
     ///   answer, which runs to its end and is discarded: the terms this client holds for the order,
     ///   and the quantity its fills are measured against, are then not updated by the amend, but
@@ -3653,13 +3654,10 @@ impl ExecutionClient for IbkrClient {
             let sub = client
                 .place_order(ib_order_id, &contract, &ib_order)
                 .map_err(|e| send_error(&e, e.to_string()))?;
-            let reader = AmendReader::new(ib_order_id, &held, &patch, &sent, session_zone.as_ref());
-            Ok(amend::read_amend_answer(
-                reader,
-                AMEND_ANSWER_TIMEOUT,
-                AMEND_SETTLE,
-                |left| sub.next_timeout(left),
-            ))
+            Ok(
+                AmendReader::new(ib_order_id, &held, &patch, &sent, session_zone.as_ref())
+                    .await_answer(|left| sub.next_timeout(left)),
+            )
         })
         .await;
 

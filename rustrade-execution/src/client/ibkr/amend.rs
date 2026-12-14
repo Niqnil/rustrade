@@ -60,34 +60,43 @@ pub(super) const AMEND_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// more before it answers the amend made: IB began cancelling a working order whose modify its
 /// price check refused about 200 ms after such an echo, and makes a modify of a working order
 /// `Submitted` about 200 ms after it. An order IB holds is never `Submitted`, so its amend is
-/// answered this long after its echo.
+/// answered this long after its echo, or sooner when [`AMEND_ANSWER_TIMEOUT`] passes first.
 pub(super) const AMEND_SETTLE: Duration = Duration::from_secs(1);
 
 /// Reads the answer to an amend from `next`, IB's answers under the order's IB order id, each
-/// read given the time it may wait, until `reader` has one: within `timeout` from now, and within
-/// `settle` of the first echo of the amend's values that does not answer it at once, unless IB
-/// begins cancelling the order meanwhile. A notice IB binds to the order without ending its
-/// subscription (a 399 carrying a warning) is logged and read past, counting toward both bounds.
-/// When the bound passes or `next` yields nothing, the answer is what [`AmendReader::finish`]
-/// says.
-pub(super) fn read_amend_answer(
+/// read given the time it may wait, until `reader` has one: within `timeout`, and within `settle`
+/// of the first echo of the amend's values that does not answer it at once, unless IB begins
+/// cancelling the order meanwhile. `now` is the clock both bounds are measured on. A notice IB
+/// binds to the order without ending its subscription (a 399 carrying a warning) is logged and
+/// read past, counting toward both bounds.
+///
+/// When the bound passes, the answer is what the reader holds ([`AmendReader::finish`]). When
+/// `next` yields nothing before it, the subscription ended (ibapi answers so at once for a lost
+/// connection) and the amend's outcome is unknown.
+fn read_amend_answer(
     mut reader: AmendReader<'_>,
     timeout: Duration,
     settle: Duration,
+    mut now: impl FnMut() -> Instant,
     mut next: impl FnMut(Duration) -> Option<Result<SubscriptionItem<PlaceOrder>, ibapi::Error>>,
 ) -> AmendAnswer {
-    let deadline = Instant::now() + timeout;
+    let deadline = now() + timeout;
     let mut settle_by = None;
     loop {
         let until = match settle_by {
             Some(settle_by) if reader.settling() => deadline.min(settle_by),
             _ => deadline,
         };
-        let left = until.saturating_duration_since(Instant::now());
+        let left = until.saturating_duration_since(now());
         if left.is_zero() {
             return reader.finish();
         }
         let event = match next(left) {
+            None if now() < until => {
+                return AmendAnswer::Unknown(ConnectivityError::Socket(
+                    "IB's answer to the amend ended before it answered".to_owned(),
+                ));
+            }
             None => return reader.finish(),
             Some(Ok(SubscriptionItem::Data(data))) => Ok(data),
             Some(Ok(SubscriptionItem::Notice(notice))) => {
@@ -100,7 +109,7 @@ pub(super) fn read_amend_answer(
             return answer;
         }
         if settle_by.is_none() && reader.settling() {
-            settle_by = Some(Instant::now() + settle);
+            settle_by = Some(now() + settle);
         }
     }
 }
@@ -171,8 +180,18 @@ impl<'a> AmendReader<'a> {
         }
     }
 
+    /// Reads the amend's answer from `next`, the subscription's reads given the time each may
+    /// wait, within [`AMEND_ANSWER_TIMEOUT`] and [`AMEND_SETTLE`], as [`read_amend_answer`]
+    /// describes.
+    pub(super) fn await_answer(
+        self,
+        next: impl FnMut(Duration) -> Option<Result<SubscriptionItem<PlaceOrder>, ibapi::Error>>,
+    ) -> AmendAnswer {
+        read_amend_answer(self, AMEND_ANSWER_TIMEOUT, AMEND_SETTLE, Instant::now, next)
+    }
+
     /// The answer `event` gives the amend, if it gives one.
-    pub(super) fn read(&mut self, event: Result<PlaceOrder, ibapi::Error>) -> Option<AmendAnswer> {
+    fn read(&mut self, event: Result<PlaceOrder, ibapi::Error>) -> Option<AmendAnswer> {
         let ib_order_id = self.ib_order_id;
         match event {
             Ok(PlaceOrder::OpenOrder(data)) if data.order_id == ib_order_id => {
@@ -217,7 +236,7 @@ impl<'a> AmendReader<'a> {
                     ))),
                     OrderStatusKind::Cancelled if self.cancelling => Some(AmendAnswer::Refused(
                         OrderError::AmendEndedOrder(AmendRefusal::Venue(
-                            "IB cancelled the order while it amended it".to_owned(),
+                            "the order was cancelled while the amend awaited its answer".to_owned(),
                         )),
                     )),
                     OrderStatusKind::Cancelled => Some(AmendAnswer::Refused(OrderError::Rejected(
@@ -238,13 +257,13 @@ impl<'a> AmendReader<'a> {
     }
 
     /// Whether an echo of the amend's values waits to answer it, IB not cancelling the order.
-    pub(super) fn settling(&self) -> bool {
+    fn settling(&self) -> bool {
         self.echoed.is_some() && !self.cancelling
     }
 
     /// The answer when nothing more comes: made, as the echo of the amend's values states it,
     /// unless IB began cancelling the order, which leaves the outcome unknown, as does no echo.
-    pub(super) fn finish(self) -> AmendAnswer {
+    fn finish(self) -> AmendAnswer {
         match self.echoed {
             Some(stated) if !self.cancelling => AmendAnswer::Made(stated),
             _ => AmendAnswer::Unknown(ConnectivityError::Timeout),
@@ -253,10 +272,12 @@ impl<'a> AmendReader<'a> {
 
     /// The answer an error ending an amend's subscription gives.
     ///
-    /// An error naming the order refuses the amend, and ends the order with it once IB began
-    /// cancelling the order. But a notice IB sends for an order it holds (399 before the session
-    /// opens, 404 while it locates shares) says nothing of the amend, and a lost connection
-    /// leaves it unknown.
+    /// An error naming the order refuses the amend. Once IB began cancelling the order, only an
+    /// error saying the order ended answers so, with the order ended: 201, which IB sent as
+    /// "Order has been cancelled already, too late to replace", and 104. A cancel may still fail
+    /// then, so another error leaves the outcome unknown. A notice IB sends for an order it holds
+    /// (399 before the session opens, 404 while it locates shares) says nothing of the amend, and
+    /// a lost connection leaves it unknown.
     fn answer_to_error(&self, error: &ibapi::Error) -> AmendAnswer {
         match error {
             ibapi::Error::Notice(notice) if INFORMATIONAL_ORDER_CODES.contains(&notice.code) => {
@@ -268,9 +289,18 @@ impl<'a> AmendReader<'a> {
             error if is_transport_loss(error) => {
                 AmendAnswer::Unknown(ConnectivityError::Socket(error.to_string()))
             }
-            error if self.cancelling => AmendAnswer::Refused(OrderError::AmendEndedOrder(
-                AmendRefusal::Venue(error.to_string()),
-            )),
+            ibapi::Error::Notice(notice)
+                if self.cancelling
+                    && (notice.code == ORDER_REJECTED || notice.code == CANNOT_MODIFY_ENDED) =>
+            {
+                AmendAnswer::Refused(OrderError::AmendEndedOrder(AmendRefusal::Venue(
+                    error.to_string(),
+                )))
+            }
+            error if self.cancelling => AmendAnswer::Unknown(ConnectivityError::Socket(format!(
+                "IB answered the amend of an order it is cancelling with {error}: whether the \
+                 order ended is unknown"
+            ))),
             // IB sends 104 for an order that has ended, cancelled as well as filled, so it says
             // only that the order is no longer live.
             ibapi::Error::Notice(notice) if notice.code == CANNOT_MODIFY_ENDED => {
@@ -316,6 +346,9 @@ fn trigger(kind: &OrderKind) -> Option<Decimal> {
 
 /// IB's error 104, "Can't modify a filled order", which IB also sends for a cancelled order.
 const CANNOT_MODIFY_ENDED: i32 = 104;
+
+/// IB's error 201, "Order rejected - reason: ...".
+const ORDER_REJECTED: i32 = 201;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
@@ -726,6 +759,20 @@ mod tests {
                 ));
             }
         }
+        // An error that does not say the order ended leaves it unknown: a cancel can fail.
+        assert!(matches!(
+            answer(
+                patch,
+                vec![
+                    status(OrderStatusKind::PendingCancel),
+                    notice(
+                        10148,
+                        "OrderId 7 that needs to be cancelled cannot be cancelled"
+                    ),
+                ]
+            ),
+            AmendAnswer::Unknown(ConnectivityError::Socket(_))
+        ));
         // A hold notice still leaves it unknown.
         assert!(matches!(
             answer(
@@ -739,127 +786,184 @@ mod tests {
         ));
     }
 
-    /// A reader of the amend of [`held`] to a price of 101.
+    /// What a read of the subscription yields.
+    type Read = Option<Result<SubscriptionItem<PlaceOrder>, ibapi::Error>>;
+
+    /// The answer to the amend of [`held`] to a price of 101, read from `next` on a fake clock
+    /// that only `next` moves, by moving the `Cell` it is given; and the clock's time from the
+    /// start when it answered.
     fn read_price_amend(
         timeout: Duration,
         settle: Duration,
-        next: impl FnMut(Duration) -> Option<Result<SubscriptionItem<PlaceOrder>, ibapi::Error>>,
-    ) -> AmendAnswer {
+        mut next: impl FnMut(&std::cell::Cell<Duration>, Duration) -> Read,
+    ) -> (AmendAnswer, Duration) {
         let held = held();
         let patch = AmendPatch::default().with_price(dec!(101));
         let amended = patch.apply(&target(&held), Decimal::ZERO).unwrap();
-        read_amend_answer(
+        let start = Instant::now();
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let answer = read_amend_answer(
             AmendReader::new(IB_ID, &held, &patch, &amended, None),
             timeout,
             settle,
-            next,
-        )
+            || start + elapsed.get(),
+            |left| next(&elapsed, left),
+        );
+        (answer, elapsed.get())
     }
 
-    fn data(
-        event: Result<PlaceOrder, ibapi::Error>,
-    ) -> Option<Result<SubscriptionItem<PlaceOrder>, ibapi::Error>> {
+    fn data(event: Result<PlaceOrder, ibapi::Error>) -> Read {
         Some(event.map(SubscriptionItem::Data))
     }
 
-    /// Each read is given the time left, never more than the timeout; with nothing read, the
-    /// answer is unknown at the deadline.
+    fn echo() -> Read {
+        data(sent_as(OrderStatusKind::PreSubmitted, 101.0, 10.0, 99.0))
+    }
+
+    /// A read that waits all it may and times out.
+    fn wait_out(clock: &std::cell::Cell<Duration>, left: Duration) -> Read {
+        clock.set(clock.get() + left);
+        None
+    }
+
+    /// Each read is given the time left, never more than the timeout; with nothing answering,
+    /// the answer is unknown at the deadline.
     #[test]
     fn the_reads_are_bounded_by_the_timeout() {
         let mut lefts = Vec::new();
-        let started = Instant::now();
-        let read = read_price_amend(Duration::from_millis(40), Duration::from_secs(10), |left| {
-            lefts.push(left);
-            std::thread::sleep(left.min(Duration::from_millis(5)));
-            data(status(OrderStatusKind::Submitted))
-        });
+        let (answer, at) = read_price_amend(
+            Duration::from_millis(40),
+            Duration::from_secs(1),
+            |clock, left| {
+                lefts.push(left);
+                clock.set(clock.get() + Duration::from_millis(5));
+                data(status(OrderStatusKind::Submitted))
+            },
+        );
         assert!(matches!(
-            read,
+            answer,
             AmendAnswer::Unknown(ConnectivityError::Timeout)
         ));
-        assert!(lefts.len() > 1, "{lefts:?}");
-        assert!(lefts.windows(2).all(|pair| pair[1] <= pair[0]), "{lefts:?}");
-        assert!(lefts[0] <= Duration::from_millis(40), "{lefts:?}");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(at, Duration::from_millis(40));
+        assert_eq!(lefts.len(), 8);
+        assert_eq!(lefts[0], Duration::from_millis(40));
+        assert!(lefts.windows(2).all(|pair| pair[1] < pair[0]), "{lefts:?}");
     }
 
-    /// After an echo that does not answer at once, the reads are bounded by the settle time too,
-    /// and the echo answers when it passes, well before the timeout. Notices are read past and
-    /// count toward the bound.
+    /// After an echo that does not answer at once, the reads are bounded by the settle time, a
+    /// later echo does not extend it, and notices count toward it: the echo answers when it
+    /// passes, as the latest echo states it.
     #[test]
     fn an_echo_settles_within_the_settle_time() {
         let mut reads = 0;
         let mut lefts = Vec::new();
-        let started = Instant::now();
-        let read = read_price_amend(Duration::from_secs(10), Duration::from_millis(30), |left| {
-            reads += 1;
-            if reads == 1 {
-                return data(sent_as(OrderStatusKind::PreSubmitted, 101.0, 10.0, 99.0));
-            }
-            lefts.push(left);
-            std::thread::sleep(left.min(Duration::from_millis(5)));
-            Some(Ok(SubscriptionItem::Notice(ibapi::Notice {
-                request_id: Some(IB_ID),
-                code: 399,
-                message: "Warning: held".to_owned(),
-                error_time: None,
-                advanced_order_reject_json: String::new(),
-            })))
-        });
-        assert!(matches!(read, AmendAnswer::Made(stated) if stated.price == Some(dec!(101))));
+        let (answer, at) = read_price_amend(
+            Duration::from_secs(10),
+            Duration::from_millis(30),
+            |clock, left| {
+                reads += 1;
+                match reads {
+                    1 => echo(),
+                    3 => data(sent_as(OrderStatusKind::PreSubmitted, 101.0, 11.0, 99.0)),
+                    _ => {
+                        lefts.push(left);
+                        clock.set(clock.get() + Duration::from_millis(5));
+                        Some(Ok(SubscriptionItem::Notice(ibapi::Notice {
+                            request_id: Some(IB_ID),
+                            code: 399,
+                            message: "Warning: held".to_owned(),
+                            error_time: None,
+                            advanced_order_reject_json: String::new(),
+                        })))
+                    }
+                }
+            },
+        );
+        assert!(matches!(answer, AmendAnswer::Made(stated) if stated.quantity == dec!(11)));
+        assert_eq!(at, Duration::from_millis(30));
+        assert_eq!(lefts[0], Duration::from_millis(30));
         assert!(
             lefts.iter().all(|left| *left <= Duration::from_millis(30)),
             "{lefts:?}"
         );
-        assert!(reads > 2, "{reads}");
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    /// Once IB began cancelling the order, the echo no longer settles: the reads go on to the
-    /// timeout, waiting for the refusal or the order's end.
+    /// IB beginning to cancel the order just inside the settle time keeps the echo from
+    /// answering; with nothing before the settle time passes, the echo answers then.
     #[test]
-    fn ib_cancelling_the_order_reads_on_past_the_settle_time() {
-        let mut events = vec![
-            data(sent_as(OrderStatusKind::PreSubmitted, 101.0, 10.0, 99.0)),
-            data(status(OrderStatusKind::PendingCancel)),
-        ]
-        .into_iter();
-        let started = Instant::now();
-        let read = read_price_amend(
-            Duration::from_millis(60),
-            Duration::from_millis(5),
-            |left| {
-                events.next().unwrap_or_else(|| {
-                    std::thread::sleep(left.min(Duration::from_millis(5)));
-                    data(status(OrderStatusKind::Submitted))
-                })
-            },
-        );
+    fn the_settle_time_is_the_veto_window() {
+        let settle = Duration::from_millis(30);
+        let mut reads = 0;
+        let (answer, at) = read_price_amend(Duration::from_millis(100), settle, |clock, left| {
+            reads += 1;
+            match reads {
+                1 => echo(),
+                2 => {
+                    clock.set(clock.get() + left - Duration::from_millis(1));
+                    data(status(OrderStatusKind::PendingCancel))
+                }
+                _ => wait_out(clock, left),
+            }
+        });
         assert!(matches!(
-            read,
+            answer,
             AmendAnswer::Unknown(ConnectivityError::Timeout)
         ));
-        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert_eq!(at, Duration::from_millis(100), "read on to the timeout");
+
+        let mut reads = 0;
+        let (answer, at) = read_price_amend(Duration::from_millis(100), settle, |clock, left| {
+            reads += 1;
+            if reads == 1 {
+                echo()
+            } else {
+                wait_out(clock, left)
+            }
+        });
+        assert!(matches!(answer, AmendAnswer::Made(_)));
+        assert_eq!(at, settle);
     }
 
-    /// The subscription ending answers at once, with what was read.
+    /// The 10 s bound cuts the settle time short for an echo near it.
     #[test]
-    fn the_subscription_ending_answers_with_what_was_read() {
-        let mut events = vec![data(sent_as(
-            OrderStatusKind::PreSubmitted,
-            101.0,
-            10.0,
-            99.0,
-        ))]
-        .into_iter();
-        let read = read_price_amend(Duration::from_secs(10), Duration::from_secs(10), |_| {
-            events.next().flatten()
-        });
-        assert!(matches!(read, AmendAnswer::Made(_)));
-        let read = read_price_amend(Duration::from_secs(10), Duration::from_secs(10), |_| None);
+    fn the_timeout_cuts_the_settle_time_short() {
+        let mut reads = 0;
+        let (answer, at) = read_price_amend(
+            Duration::from_millis(40),
+            Duration::from_millis(30),
+            |clock, left| {
+                reads += 1;
+                if reads == 1 {
+                    clock.set(Duration::from_millis(25));
+                    echo()
+                } else {
+                    wait_out(clock, left)
+                }
+            },
+        );
+        assert!(matches!(answer, AmendAnswer::Made(_)));
+        assert_eq!(at, Duration::from_millis(40));
+    }
+
+    /// The subscription ending before the bound leaves the amend's outcome unknown, an echo
+    /// read before it or not; a read that waited all it may is no end.
+    #[test]
+    fn the_subscription_ending_leaves_it_unknown() {
+        let mut reads = 0;
+        let (answer, _) =
+            read_price_amend(Duration::from_secs(10), Duration::from_secs(1), |_, _| {
+                reads += 1;
+                if reads == 1 { echo() } else { None }
+            });
         assert!(matches!(
-            read,
-            AmendAnswer::Unknown(ConnectivityError::Timeout)
+            answer,
+            AmendAnswer::Unknown(ConnectivityError::Socket(_))
+        ));
+        let (answer, _) =
+            read_price_amend(Duration::from_secs(10), Duration::from_secs(1), |_, _| None);
+        assert!(matches!(
+            answer,
+            AmendAnswer::Unknown(ConnectivityError::Socket(_))
         ));
     }
 
