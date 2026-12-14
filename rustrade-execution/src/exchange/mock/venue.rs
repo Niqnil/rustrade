@@ -6140,7 +6140,8 @@ impl SimulatedVenue {
     ///   method made count; a refused one, and a change through
     ///   [`modify_externally`](Self::modify_externally), take none of the limit. Checked after
     ///   the order rules' value checks, which a live client makes before sending, and after the
-    ///   book's refusal of an option order below, but before its others.
+    ///   book's refusal of an option order below, but before its others, a held order's
+    ///   included.
     ///
     /// The book's, which refuse [`modify_externally`](Self::modify_externally) too:
     /// - [`AmendRefusal::WouldTakeLiquidity`] for a post-only order whose new price the market
@@ -6154,10 +6155,9 @@ impl SimulatedVenue {
     ///   above, which would stand once the order is accepted, and before the book's others.
     /// - [`AmendRefusal::Venue`] for an option order, a seeded order with no price (reached only
     ///   through [`modify_externally`](Self::modify_externally): this method refuses any seeded
-    ///   order above), and, on a
-    ///   market that is stale under [`StaleMarketPolicy::Wait`], a price amend or an amend of an
-    ///   order the market crosses. A quantity-only amend of an order the stale market does not
-    ///   reach is made.
+    ///   order above), and, on a market that is stale under [`StaleMarketPolicy::Wait`], a price
+    ///   amend or an amend of an order the market crosses. A quantity-only amend of an order the
+    ///   stale market does not reach is made.
     /// - [`ApiError::OutsidePriceBand`] for an amend that reprices the order through the
     ///   instrument's price band, under [`BandPolicy::Reject`], whether or not the instrument
     ///   trades. An amend that leaves the price is made, though the band has moved through it.
@@ -6181,7 +6181,9 @@ impl SimulatedVenue {
     /// order instead, answered [`OrderError::AmendEndedOrder`]: the post-only one, the order
     /// rules' bounds ([`OrderError::OutOfBounds`], checked on the part left to fill), the
     /// shortability check, and what the account cannot afford or borrow. The order's hold is
-    /// released and it is reported cancelled with [`EndReason::AmendRefused`].
+    /// released and it is reported cancelled with [`EndReason::AmendRefused`]. An order the venue
+    /// has not yet accepted is ended so too by the order rules' bounds, which are checked before
+    /// [`AmendRefusal::NotYetAccepted`], as the same amend would end it once accepted.
     ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after
@@ -6305,8 +6307,8 @@ impl SimulatedVenue {
     /// than it has filled, renaming it to `rename` if given: the order leaves the book as if it
     /// expired, its quantity cut to what filled, pushing what that reports onto `events`.
     ///
-    /// Refused, changing nothing, as an amend on the book is for an order not resting there or an
-    /// option order.
+    /// Refused, changing nothing, as an amend on the book is for a seeded order with no price, an
+    /// option order, or an order the venue has not yet accepted.
     fn end_by_amend(
         &mut self,
         order: &OpenOrder,

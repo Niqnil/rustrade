@@ -288,8 +288,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     later bar or a fresh market (a held limit order can be amended once it is on the book; a held
     market order fills on its release), and for a client's amend of an order queued for the open
     while the session is closed. It answers so only after the amend has passed every check that
-    would still refuse it once the order is accepted (the patch, the amend support, the order
-    rules and the amend limit).
+    would still refuse it once the order is accepted (the patch, the amend support, the amend
+    rule, the order rules and the amend limit).
   - **A cancel waits for an amend in flight** and then cancels whichever order is live, and a
     cancel Alpaca refuses as the order already `replaced` follows `replaced_by` and cancels the
     replacement once. A cancel Alpaca refuses because a replace is unfinished ("pending
