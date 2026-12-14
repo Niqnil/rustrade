@@ -124,7 +124,7 @@ fn text_after_reason(message: &str) -> Option<&str> {
 ///
 /// A `<` starts a tag only when a letter, `/` or `!` follows it and a `>` closes it, so a `<` in
 /// the text itself ("a price < 5") is kept. The tag runs to the first `>` after it, however far,
-/// so text like "a <b and c > d" loses "<b and c >" as a tag ("a d"); IB's reasons hold only
+/// so text like `"a <b and c > d"` loses `"<b and c >"` as a tag (`"a d"`); IB's reasons hold only
 /// short tags such as `<br>`.
 fn plain_text(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
