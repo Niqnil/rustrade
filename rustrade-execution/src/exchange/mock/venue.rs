@@ -1037,7 +1037,12 @@ pub enum VenueRegime {
 ///   [`OrderRules::check`] on the whole order as amended, and refused with the same errors. An
 ///   external amend to no more than the order has filled is not checked: it ends the order rather
 ///   than leaving one on the book.
-/// - **No exemption for a closing order**: a venue that enforces a minimum enforces it on a close.
+/// - **A reduce-only order** is held to the minimum notional unless the instrument's
+///   [`OrderRules::min_notional_scope`] exempts it, as Hyperliquid does. The flag is the one the
+///   order arrived with, kept for its amends and its release
+///   ([`RestingOrder::reduce_only`](crate::exchange::mock::orders::RestingOrder::reduce_only)).
+///   An order seeded through [`MockExecutionConfig::initial_state`] has none and is held to the
+///   minimum.
 ///
 /// Known differences from a live venue:
 /// - **Static rules.** They are fixed when the venue is built. A live venue changes its rules, and
@@ -4403,7 +4408,10 @@ impl SimulatedVenue {
     fn fill_held(
         &mut self,
         RestingOrder {
-            order, reservation, ..
+            order,
+            reservation,
+            reduce_only,
+            ..
         }: RestingOrder,
         release: Release<'_>,
         terms: &InstrumentTerms,
@@ -4445,9 +4453,13 @@ impl SimulatedVenue {
         };
 
         // Checked now that the order has a price, as on arrival: see the type's `# Order rules`.
-        if let Err(error) =
-            self.check_market_notional(&order.key.instrument, order.kind, reference, quantity)
-        {
+        if let Err(error) = self.check_market_notional(
+            &order.key.instrument,
+            order.kind,
+            reference,
+            quantity,
+            reduce_only,
+        ) {
             let released =
                 reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
             return self.refuse_held(order, released, error, time_exchange);
@@ -4584,6 +4596,7 @@ impl SimulatedVenue {
             order,
             reservation,
             deadline,
+            reduce_only,
             ..
         }: RestingOrder,
         limit: Decimal,
@@ -4636,7 +4649,7 @@ impl SimulatedVenue {
                 };
                 // The deadline it was given on arrival, not one from the release: a day order
                 // expires at the close after it arrived, however long it was held.
-                self.book_rested(rested.clone(), reservation, deadline);
+                self.book_rested(rested.clone(), reservation, deadline, reduce_only);
                 rested.map_state(OrderState::active)
             }
             // Filled outright by this one trade, which carries the order's id: a held order has
@@ -5646,18 +5659,20 @@ impl SimulatedVenue {
     }
 
     /// Refuses a market order on `instrument` whose notional at `reference`, times `quantity`,
-    /// breaks the instrument's [`OrderRules::market_notional`]. Any other kind, and an instrument
-    /// with no rules, passes.
+    /// breaks the instrument's [`OrderRules::market_notional`], whose minimum holds it as
+    /// [`OrderRules::min_notional_scope`] says for `reduce_only`. Any other kind, and an
+    /// instrument with no rules, passes.
     fn check_market_notional(
         &self,
         instrument: &InstrumentNameExchange,
         kind: OrderKind,
         reference: Decimal,
         quantity: Decimal,
+        reduce_only: ReduceOnly,
     ) -> Result<(), UnindexedOrderError> {
         match self.order_rules.get(instrument) {
             Some(rules) if kind == OrderKind::Market => {
-                rules.check_market_notional(reference, quantity)
+                rules.check_market_notional(reference, quantity, reduce_only)
             }
             _ => Ok(()),
         }
@@ -6243,7 +6258,8 @@ impl SimulatedVenue {
             cid: renamed,
         } = change.into();
         // A change from outside any client takes none of an `AmendRule::AtMost` limit.
-        let (order, reservation, _) = self.amendable(cid)?;
+        let (resting, _) = self.amendable(cid)?;
+        let order = &resting.order;
         let rename = renamed.filter(|renamed| renamed != cid);
         if let Some(renamed) = &rename
             && self.account.orders().contains(renamed)
@@ -6253,16 +6269,16 @@ impl SimulatedVenue {
                 order.key.exchange
             ))));
         }
-        // The patch never reads reduce-only, which the venue does not keep on its orders.
+        // The patch never reads reduce-only: the order rules read the flag the order arrived with.
         let change = patch
-            .apply_at_venue(&amend_target(&order, None), order.state.filled_quantity)
+            .apply_at_venue(&amend_target(order, None), order.state.filled_quantity)
             .map_err(OrderError::AmendRefused)?;
         let mut events = Vec::new();
         let result = match change {
             VenueAmend::Amended(amended) => self
-                .amend_on_book(order, reservation, amended, None, rename, &mut events)
+                .amend_on_book(resting, amended, None, rename, &mut events)
                 .map(drop),
-            VenueAmend::Ends => self.end_by_amend(&order, rename, &mut events),
+            VenueAmend::Ends => self.end_by_amend(order, rename, &mut events),
         };
         // Every refusal comes before the amend moves anything, so a refused one reports nothing.
         debug_assert!(
@@ -6309,22 +6325,27 @@ impl SimulatedVenue {
         Ok(())
     }
 
-    /// The order resting under `cid`, what the venue holds against it, and how many amends of a
-    /// client's it has taken ([`RestingOrder::amends`]), cloned out so the ledger can be borrowed
-    /// mutably while the order stays on the book: a refused amend leaves it, its queue position
-    /// and its hold exactly as they were. For an order the venue no longer holds, the reason a
-    /// cancel would give.
-    fn amendable(
-        &self,
-        cid: &ClientOrderId,
-    ) -> Result<(OpenOrder, Option<Reservation>, u32), UnindexedOrderError> {
+    /// The order resting under `cid` with what an amend reads beside it ([`Amendable`]), and how
+    /// many amends of a client's it has taken ([`RestingOrder::amends`]), cloned out so the ledger
+    /// can be borrowed mutably while the order stays on the book: a refused amend leaves it, its
+    /// queue position and its hold exactly as they were. For an order the venue no longer holds,
+    /// the reason a cancel would give.
+    fn amendable(&self, cid: &ClientOrderId) -> Result<(Amendable, u32), UnindexedOrderError> {
         match self.account.orders().resting_order(cid) {
             Some(RestingOrder {
                 order,
                 reservation,
                 amends,
+                reduce_only,
                 ..
-            }) => Ok((order.clone(), reservation.clone(), *amends)),
+            }) => Ok((
+                Amendable {
+                    order: order.clone(),
+                    reservation: reservation.clone(),
+                    reduce_only: *reduce_only,
+                },
+                *amends,
+            )),
             None => Err(self.cancel_missing_reason(cid)),
         }
     }
@@ -6337,7 +6358,10 @@ impl SimulatedVenue {
         events: &mut Vec<UnindexedAccountEvent>,
     ) -> Result<Amended, UnindexedOrderError> {
         let cid = &request.key.cid;
-        let (order, reservation, amends) = self.amendable(cid)?;
+        let (resting, amends) = self.amendable(cid)?;
+        let Amendable {
+            order, reservation, ..
+        } = &resting;
 
         if request.state.id.contradicts(&order.state.id) {
             return Err(UnindexedOrderError::Rejected(ApiError::OrderRejected(
@@ -6366,9 +6390,10 @@ impl SimulatedVenue {
             )));
         }
         // Checked against the order as this venue holds it, the patch first, then what the client
-        // may ask to amend. Reduce-only is the one term the venue does not keep on its orders, so
-        // it is read from the request.
-        let current = amend_target(&order, request.state.current.reduce_only);
+        // may ask to amend. Reduce-only is not among the terms the order carries: the venue keeps
+        // it beside the order only for its order rules, so here it is read from the request, as a
+        // live client reads it from the amend.
+        let current = amend_target(order, request.state.current.reduce_only);
         let filled = order.state.filled_quantity;
         let amended = request
             .state
@@ -6400,7 +6425,7 @@ impl SimulatedVenue {
             ))));
         }
 
-        let answer = self.amend_on_book(order, reservation, amended, Some(amends), None, events);
+        let answer = self.amend_on_book(resting, amended, Some(amends), None, events);
         // A venue that cancels the order before placing it again with the new terms: when it
         // refuses the new order, the cancel stands. The book refused before moving anything, so
         // the order rests as it was until it is cancelled here.
@@ -6449,9 +6474,9 @@ impl SimulatedVenue {
         Ok(())
     }
 
-    /// The book's part of an amend, a client's or an external one: amends `order`, resting on the
-    /// book against `reservation`, to `amended`, the terms its patch leaves it with, pushing what
-    /// the amend reports onto `events`.
+    /// The book's part of an amend, a client's or an external one: amends the order resting on the
+    /// book ([`Amendable`]) to `amended`, the terms its patch leaves it with, pushing what the
+    /// amend reports onto `events`.
     ///
     /// An order holding no reservation, one seeded through `initial_state`, takes what the order
     /// as amended needs afresh, as an arriving order does.
@@ -6467,8 +6492,11 @@ impl SimulatedVenue {
     /// Every refusal comes before anything moves, so a refused amend pushes nothing.
     fn amend_on_book(
         &mut self,
-        order: OpenOrder,
-        reservation: Option<Reservation>,
+        Amendable {
+            order,
+            reservation,
+            reduce_only,
+        }: Amendable,
         amended: AmendTarget,
         amends: Option<u32>,
         rename: Option<ClientOrderId>,
@@ -6482,13 +6510,20 @@ impl SimulatedVenue {
         self.check_amendable_on_book(cid, instrument)?;
         // The whole order as amended, as a new order arriving with its terms is checked. A venue
         // that cancels first places the part left to fill as a new order, so that is checked.
+        // Reduce-only as the order arrived: an amend does not change it.
         if let Some(rules) = self.order_rules.get(instrument) {
             let quantity = if self.amend.cancels_first {
                 amended.quantity - order.state.filled_quantity
             } else {
                 amended.quantity
             };
-            rules.check(amended.side, amended.kind, amended.price, quantity)?;
+            rules.check(
+                amended.side,
+                amended.kind,
+                amended.price,
+                quantity,
+                reduce_only,
+            )?;
             if let (Some(made), AmendRule::AtMost(max)) = (amends, rules.amend)
                 && made >= max.get()
             {
@@ -7204,6 +7239,7 @@ impl SimulatedVenue {
                 request.state.kind,
                 request.state.price,
                 request.state.quantity,
+                request.state.reduce_only,
             )
         {
             return (build_open_order_err_response(request, error), None);
@@ -7876,7 +7912,9 @@ impl SimulatedVenue {
             effect,
             unreported_interest: interest.map(|flow| vec![*flow]).unwrap_or_default(),
         };
-        let held = RestingOrder::new(order.clone(), Some(reservation)).with_deadline(deadline);
+        let held = RestingOrder::new(order.clone(), Some(reservation))
+            .with_deadline(deadline)
+            .with_reduce_only(request.state.reduce_only);
         if let Err(AlreadyResting(refused)) = self.account.hold(held) {
             unreachable!(
                 "SimulatedVenue held {} over a resting order: open_order_inner checks first",
@@ -8387,6 +8425,7 @@ impl SimulatedVenue {
             request.state.kind,
             reference,
             request.state.quantity,
+            request.state.reduce_only,
         ) {
             return (build_open_order_err_response(request, error), None);
         }
@@ -8645,6 +8684,7 @@ impl SimulatedVenue {
                         unreported_interest: Vec::new(),
                     },
                     deadline,
+                    request.state.reduce_only,
                 );
 
                 OrderState::active(open)
@@ -8735,7 +8775,7 @@ impl SimulatedVenue {
     }
 
     /// Puts `order` on the book holding `reservation`, expiring at `deadline` if it has one of its
-    /// own (see [`RestingOrder::deadline`]).
+    /// own (see [`RestingOrder::deadline`]), with its `reduce_only` flag.
     ///
     /// # Panics
     /// If an order is already resting under its id. `open_order_inner` refuses such an open before
@@ -8747,13 +8787,15 @@ impl SimulatedVenue {
         order: OpenOrder,
         reservation: Reservation,
         deadline: Option<Timestamp>,
+        reduce_only: ReduceOnly,
     ) {
         let queue_ahead = order
             .price
             .and_then(|limit| self.queue_ahead_now(&order.key.instrument, order.side, limit));
         let resting = RestingOrder::new(order, Some(reservation))
             .with_deadline(deadline)
-            .with_queue_ahead(queue_ahead);
+            .with_queue_ahead(queue_ahead)
+            .with_reduce_only(reduce_only);
         if let Err(AlreadyResting(refused)) = self.account.book(resting) {
             unreachable!(
                 "SimulatedVenue booked {} over a resting order: open_order_inner checks first",
@@ -8860,6 +8902,7 @@ impl SimulatedVenue {
                 unreported_interest: interest.map(|flow| vec![*flow]).unwrap_or_default(),
             },
             deadline,
+            request.state.reduce_only,
         );
 
         let order_response = Order {
@@ -11268,6 +11311,17 @@ fn first_unseeded_order_id(account: &AccountState) -> u128 {
         .map_or(0, |highest| u128::from(highest) + 1)
 }
 
+/// An order resting on the book, with what an amend of it reads beside it, as
+/// [`SimulatedVenue::amendable`] clones them out of the ledger.
+struct Amendable {
+    order: OpenOrder,
+    /// What the venue holds against the order; `None` for one seeded through `initial_state`.
+    reservation: Option<Reservation>,
+    /// The order's reduce-only flag as it arrived ([`RestingOrder::reduce_only`]), which the
+    /// order rules read: an amend does not change it.
+    reduce_only: ReduceOnly,
+}
+
 /// What a venue that cancels an order before placing it again with an amend's terms
 /// ([`AmendConfig::cancels_first`](crate::client::mock::AmendConfig::cancels_first)) answers when
 /// it refuses the new order, `error` being the amend's refusal: the order has then ended. Only a
@@ -11300,7 +11354,7 @@ fn booked_report(order: UnindexedOrderSnapshot) -> UnindexedOrderReport {
 }
 
 /// What an amend of `order` is checked against: the order as the venue holds it, with
-/// `reduce_only`, the one term the venue does not keep on its orders.
+/// `reduce_only` from the amend, the one term the order itself does not carry.
 fn amend_target(order: &OpenOrder, reduce_only: Option<ReduceOnly>) -> AmendTarget {
     AmendTarget {
         side: order.side,

@@ -155,7 +155,8 @@ pub mod position;
 pub mod reduce_only;
 pub mod rules;
 pub use rules::{
-    AmendRule, InstrumentSpecError, OrderRules, OrderRulesField, PreSendRules, ValueRule,
+    AmendRule, InstrumentSpecError, MinNotionalScope, OrderRules, OrderRulesField, PreSendRules,
+    ValueRule,
 };
 pub mod short_option;
 pub use short_option::{Collateral, ShortPutCollateral};

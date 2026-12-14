@@ -5,6 +5,7 @@ use crate::margin::MarginEffect;
 use crate::order::{
     Order, TimeInForce, UnindexedOrder,
     id::ClientOrderId,
+    request::ReduceOnly,
     state::{ActiveOrderState, Open},
 };
 use fnv::{FnvHashMap, FnvHashSet};
@@ -155,6 +156,24 @@ pub struct RestingOrder {
     /// works out afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_ahead: Option<Decimal>,
+    /// The order's reduce-only flag, as it arrived: what
+    /// [`OrderRules::min_notional_scope`](crate::rules::OrderRules::min_notional_scope) reads when
+    /// the venue checks the order again, on an amend or when a held market order is priced. On
+    /// arrival the venue reads the request's own flag, and a held limit order released to the book
+    /// keeps the flag it was held with.
+    ///
+    /// The venue does not otherwise enforce it: the engine cuts a reduce-only order's fills at its
+    /// position. An order seeded through
+    /// [`MockExecutionConfig::initial_state`](crate::client::mock::MockExecutionConfig::initial_state)
+    /// carries none and is kept as [`ReduceOnly::No`]. Kept by an amend.
+    #[serde(default, skip_serializing_if = "is_not_reduce_only")]
+    pub reduce_only: ReduceOnly,
+}
+
+/// Whether `reduce_only` is [`ReduceOnly::No`]: serde's test for leaving a
+/// [`RestingOrder::reduce_only`] of `No` out.
+fn is_not_reduce_only(reduce_only: &ReduceOnly) -> bool {
+    *reduce_only == ReduceOnly::No
 }
 
 /// Whether `count` is zero: serde's test for leaving an [`RestingOrder::amends`] of zero out.
@@ -181,6 +200,16 @@ impl RestingOrder {
             queued_until: None,
             amends: 0,
             queue_ahead: None,
+            reduce_only: ReduceOnly::No,
+        }
+    }
+
+    /// This order with `reduce_only` as its flag: see [`reduce_only`](Self::reduce_only).
+    #[must_use]
+    pub fn with_reduce_only(self, reduce_only: ReduceOnly) -> Self {
+        Self {
+            reduce_only,
+            ..self
         }
     }
 
@@ -525,6 +554,7 @@ impl OpenOrders {
                 Rank::Kept => replaced.queue_ahead,
                 Rank::Lost => None,
             },
+            reduce_only: replaced.reduce_only,
         };
         match rank {
             Rank::Kept => {
