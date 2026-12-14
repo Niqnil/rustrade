@@ -717,6 +717,14 @@ impl OpenOrders {
             .is_some_and(|resting| resting.order.price.is_some() && !self.unqueued.contains(cid))
     }
 
+    /// Whether the order resting under `cid` is still held until its instrument's next bar or
+    /// fresh observation: see [`hold`](Self::hold).
+    pub fn is_held(&self, cid: &ClientOrderId) -> bool {
+        self.by_id
+            .get(cid)
+            .is_some_and(|resting| self.held_on(&resting.order.key.instrument).contains(cid))
+    }
+
     /// The order resting under `cid`, with what is held against it.
     pub fn resting_order(&self, cid: &ClientOrderId) -> Option<&RestingOrder> {
         self.by_id.get(cid)

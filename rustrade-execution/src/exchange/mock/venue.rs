@@ -6140,15 +6140,24 @@ impl SimulatedVenue {
     ///   method made count; a refused one, and a change through
     ///   [`modify_externally`](Self::modify_externally), take none of the limit. Checked after
     ///   the order rules' value checks, which a live client makes before sending, and after the
-    ///   book's refusals of a held order and an option order below, but before its others.
+    ///   book's refusal of an option order below, but before its others, a held order's
+    ///   included.
     ///
     /// The book's, which refuse [`modify_externally`](Self::modify_externally) too:
     /// - [`AmendRefusal::WouldTakeLiquidity`] for a post-only order whose new price the market
     ///   crosses.
-    /// - [`AmendRefusal::Venue`] for an order the venue holds for a later bar or a fresh market,
-    ///   an option order, and, on a market that is stale under [`StaleMarketPolicy::Wait`], a
-    ///   price amend or an amend of an order the market crosses. A quantity-only amend of an
-    ///   order the stale market does not reach is made.
+    /// - [`AmendRefusal::NotYetAccepted`] for an order the venue holds for a later bar or a fresh
+    ///   market, as a live venue refuses one it is still routing: a held limit order can be
+    ///   amended once it is on the book, while a held market order fills on its release. The
+    ///   wait is for the instrument's next bar or observation, not for time to pass. A client's
+    ///   amend of an order queued for the open while the session is closed is refused so too.
+    ///   Checked after the client's refusals, the order rules' value checks and the amend limit
+    ///   above, which would stand once the order is accepted, and before the book's others.
+    /// - [`AmendRefusal::Venue`] for an option order, a seeded order with no price (reached only
+    ///   through [`modify_externally`](Self::modify_externally): this method refuses any seeded
+    ///   order above), and, on a market that is stale under [`StaleMarketPolicy::Wait`], a price
+    ///   amend or an amend of an order the market crosses. A quantity-only amend of an order the
+    ///   stale market does not reach is made.
     /// - [`ApiError::OutsidePriceBand`] for an amend that reprices the order through the
     ///   instrument's price band, under [`BandPolicy::Reject`], whether or not the instrument
     ///   trades. An amend that leaves the price is made, though the band has moved through it.
@@ -6172,7 +6181,9 @@ impl SimulatedVenue {
     /// order instead, answered [`OrderError::AmendEndedOrder`]: the post-only one, the order
     /// rules' bounds ([`OrderError::OutOfBounds`], checked on the part left to fill), the
     /// shortability check, and what the account cannot afford or borrow. The order's hold is
-    /// released and it is reported cancelled with [`EndReason::AmendRefused`].
+    /// released and it is reported cancelled with [`EndReason::AmendRefused`]. An order the venue
+    /// has not yet accepted is ended so too by the order rules' bounds, which are checked before
+    /// [`AmendRefusal::NotYetAccepted`], as the same amend would end it once accepted.
     ///
     /// # Panics
     /// If the configured [`MarginInterestModel`] breaks its contract with a boundary not after
@@ -6239,8 +6250,9 @@ impl SimulatedVenue {
     ///   reported ended under `cid`. A new client order id equal to `cid` keeps it.
     ///
     /// # Errors
-    /// [`AmendPatch::apply`]'s refusal, other than the quantity rule above; the venue's refusal,
-    /// which never ends the order, though under [`AmendConfig::cancels_first`] the order rules are
+    /// [`AmendPatch::apply`]'s refusal, other than the quantity rule above; the venue's refusal
+    /// ([`AmendRefusal::NotYetAccepted`] for a held order, as for a client's amend), which never
+    /// ends the order, though under [`AmendConfig::cancels_first`] the order rules are
     /// checked on the part left to fill as for a client's amend;
     /// [`AmendRefusal::Venue`] for a new client order id that already names an order this venue
     /// holds, queued or held for a later bar or a fresh market; or for an order the venue no
@@ -6295,8 +6307,8 @@ impl SimulatedVenue {
     /// than it has filled, renaming it to `rename` if given: the order leaves the book as if it
     /// expired, its quantity cut to what filled, pushing what that reports onto `events`.
     ///
-    /// Refused, changing nothing, as an amend on the book is for an order not resting there or an
-    /// option order.
+    /// Refused, changing nothing, as an amend on the book is for a seeded order with no price, an
+    /// option order, or an order the venue has not yet accepted.
     fn end_by_amend(
         &mut self,
         order: &OpenOrder,
@@ -6305,6 +6317,7 @@ impl SimulatedVenue {
     ) -> Result<(), UnindexedOrderError> {
         let cid = &order.key.cid;
         self.check_amendable_on_book(cid, &order.key.instrument)?;
+        self.check_accepted(cid, false)?;
         let time_exchange = self.time_exchange();
         let Some(mut resting) = self.account.remove_order(cid) else {
             unreachable!("SimulatedVenue found {cid} resting a moment ago");
@@ -6371,24 +6384,6 @@ impl SimulatedVenue {
                 ),
             )));
         }
-        // A broker that queued the order for the open has not yet sent it on, so it has nothing
-        // to replace until then. Only a client's amend: a change made at the venue is taken.
-        if let Some(until) = self
-            .account
-            .orders()
-            .resting_order(cid)
-            .and_then(|resting| resting.queued_until)
-            && self.time_exchange() < until
-        {
-            return Err(UnindexedOrderError::Rejected(ApiError::NotTrading(
-                VenueTradingState::Closed,
-                format!(
-                    "cannot amend {cid} on {}: it arrived while {}'s trading session was closed, \
-                     and is queued for the open at {until}, until which it cannot be amended",
-                    order.key.exchange, order.key.instrument
-                ),
-            )));
-        }
         // Checked against the order as this venue holds it, the patch first, then what the client
         // may ask to amend. Reduce-only is not among the terms the order carries: the venue keeps
         // it beside the order only for its order rules, so here it is read from the request, as a
@@ -6449,27 +6444,57 @@ impl SimulatedVenue {
         Ok(answer)
     }
 
-    /// Refuses an amend of the order resting under `cid` that the book cannot make whatever it
-    /// changes: one not queued on the book, or an option order.
+    /// Refuses an amend of the order resting under `cid` that the book can never make, whatever
+    /// it changes: a seeded order with no price, or an option order.
+    ///
+    /// Every order past this check is queued on the book or held for a later bar or a fresh
+    /// market, and [`check_accepted`](Self::check_accepted) refuses the held one.
     fn check_amendable_on_book(
         &self,
         cid: &ClientOrderId,
         instrument: &InstrumentNameExchange,
     ) -> Result<(), UnindexedOrderError> {
-        let refuse = |reason: String| OrderError::AmendRefused(AmendRefusal::Venue(reason));
-        // Only a limit order the venue booked on the book is queued: a held order waits for a
-        // bar or a fresh market, and an order with no price never rests. An immediate order
-        // never rests either, so every order past this check works until cancelled or a date.
-        if !self.account.orders().is_queued(cid) {
-            return Err(refuse(format!(
-                "{cid} is held for its instrument's next bar or fresh market, not resting on the \
-                 book"
-            )));
+        // Only a limit order the venue booked on the book is queued, and a held order waits for a
+        // bar or a fresh market. An order with no price never rests, and an immediate order never
+        // rests either, so every order past this check works until cancelled or a date. A seeded
+        // order with no price is never accepted: nothing matches it.
+        let orders = self.account.orders();
+        if !orders.is_queued(cid) && !orders.is_held(cid) {
+            return Err(OrderError::AmendRefused(AmendRefusal::Venue(format!(
+                "{cid} was seeded through initial_state without a price, so nothing matches it \
+                 and SimulatedVenue does not amend it"
+            ))));
         }
         if self.is_option(instrument) {
-            return Err(refuse(format!(
+            return Err(OrderError::AmendRefused(AmendRefusal::Venue(format!(
                 "SimulatedVenue does not amend an option order: {instrument}"
-            )));
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Refuses, as [`AmendRefusal::NotYetAccepted`], an amend of the order resting under `cid`
+    /// that the venue has not yet accepted for execution: a held order, as a live venue routing
+    /// it has not, and, for a client's amend (`by_client`), an order queued for the open while
+    /// the session is closed, which a broker has not yet sent on. A change made at the venue is
+    /// taken by an order queued for the open.
+    ///
+    /// The answer is transient, so it comes after every refusal that would still stand once the
+    /// order is accepted, as a live client refuses those unsent before the venue answers.
+    fn check_accepted(
+        &self,
+        cid: &ClientOrderId,
+        by_client: bool,
+    ) -> Result<(), UnindexedOrderError> {
+        let orders = self.account.orders();
+        let queued_for_open = || {
+            orders
+                .resting_order(cid)
+                .and_then(|resting| resting.queued_until)
+                .is_some_and(|until| self.time_exchange() < until)
+        };
+        if orders.is_held(cid) || (by_client && queued_for_open()) {
+            return Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted));
         }
         Ok(())
     }
@@ -6484,7 +6509,10 @@ impl SimulatedVenue {
     /// `amends` is, for a client's amend, how many amends of a client's the order has taken: one
     /// past its instrument's [`AmendRule::AtMost`] limit is refused right after the value rules,
     /// which a live client checks before sending, and before the venue's own refusals below. A
-    /// change from outside any client passes `None`, and no limit applies to it.
+    /// change from outside any client passes `None`, and no limit applies to it. An order the
+    /// venue has not yet accepted ([`check_accepted`](Self::check_accepted)) is refused after
+    /// the limit, and a client's amend of an order queued for the open only when `amends` is
+    /// given.
     ///
     /// With `rename`, the order moves to that client order id, which names no order resting here
     /// (the caller checks), as [`modify_externally`](Self::modify_externally) describes.
@@ -6532,6 +6560,8 @@ impl SimulatedVenue {
                 )));
             }
         }
+        // Only a client's amend is given `amends`.
+        self.check_accepted(cid, amends.is_some())?;
 
         let filled = order.state.filled_quantity;
         let Some(limit) = amended.price else {

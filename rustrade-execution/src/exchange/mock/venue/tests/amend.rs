@@ -1337,6 +1337,26 @@ fn an_order_seeded_through_the_initial_state_is_not_amended() {
     assert_eq!(resting(&venue, "seeded").price, Some(d("100")));
 }
 
+/// A seeded order with no price is never matched, so never accepted for execution: changed from
+/// outside, it is refused for what it is, not as an order the venue will yet accept.
+#[test]
+fn a_seeded_order_without_a_price_is_not_amended_from_outside() {
+    let unpriced = Order {
+        price: None,
+        kind: OrderKind::Market,
+        ..seeded_gtd("seeded", "100", time(0), time(1000))
+    };
+    let config = spot_config_holding("1", "1000", unpriced);
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+
+    let refused = venue.modify_externally(&cid("seeded"), quantity("0.02"));
+
+    let Err(OrderError::AmendRefused(AmendRefusal::Venue(reason))) = &refused else {
+        panic!("expected a venue refusal, got: {refused:?}");
+    };
+    assert!(reason.contains("without a price"), "{reason}");
+}
+
 /// A seeded order holds nothing, so changed from outside it takes what it now needs, as an
 /// arriving order does, and pays for its fill once, from that hold.
 #[test]
@@ -1491,10 +1511,13 @@ fn on_a_stale_market_a_price_amend_is_refused_and_a_quantity_amend_is_made() {
     assert_eq!(amended(&resized).quantity, d("2"));
     assert_eq!(free_quote(&venue), d("10000") - d("180"));
 
-    // Held until a fresh market, so not on the book to amend.
+    // Held until a fresh market, so not yet accepted onto the book to amend.
     let _ = venue.open_order(limit_request("held", Side::Buy, "1", "95", gtc()));
     assert!(venue.account.orders().holds(&instrument_name()));
-    assert_venue_refusal(&amend(&mut venue, "held", quantity("2")));
+    assert_eq!(
+        amend_refusal(&amend(&mut venue, "held", quantity("2"))),
+        &AmendRefusal::NotYetAccepted
+    );
 }
 
 #[test]
@@ -1529,7 +1552,7 @@ fn on_a_stale_market_an_amend_of_an_order_the_market_crosses_is_refused() {
 }
 
 #[test]
-fn a_market_order_held_for_its_next_bar_is_not_amended() {
+fn a_market_order_held_for_its_next_bar_is_not_yet_accepted() {
     let config = spot_config("10", "1000000", FeeModelConfig::default())
         .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
@@ -1544,8 +1567,49 @@ fn a_market_order_held_for_its_next_bar_is_not_amended() {
     assert!(venue.account.orders().holds(&instrument_name()));
     let free = free_quote(&venue);
 
-    assert_venue_refusal(&amend(&mut venue, "held", quantity("2")));
+    assert_eq!(
+        amend_refusal(&amend(&mut venue, "held", quantity("2"))),
+        &AmendRefusal::NotYetAccepted
+    );
     assert_eq!(free_quote(&venue), free);
+    assert!(venue.account.orders().holds(&instrument_name()));
+}
+
+/// A held order is answered not yet accepted only for an amend that could be made once the venue
+/// accepts it: one its instrument's rules refuse is refused for that, as a live client refuses it
+/// unsent. Changed from outside, a held order is not yet accepted either.
+#[test]
+fn an_amend_of_a_held_order_that_its_rules_refuse_is_refused_for_them() {
+    use crate::rules::{OrderRules, ValueRule};
+    let none = ValueRule::new(d("0"), d("0"), d("0"));
+    let whole = ValueRule::new(d("0"), d("0"), d("1"));
+    let config = spot_config("10", "1000000", FeeModelConfig::default())
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_order_rules(instrument_name(), OrderRules::new(none, whole, whole, none));
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(1));
+    assert!(feed_bar(&mut venue, 1, ohlc("95", "105", "90", "100")).is_empty());
+    let held = venue.open_order(market_order("held", Side::Buy, "1", gtc()));
+    assert!(
+        held.response.state.is_accepted(),
+        "{:?}",
+        held.response.state
+    );
+
+    let off_step = amend(&mut venue, "held", quantity("1.5"));
+    let refused = refusal(&off_step);
+    assert!(
+        matches!(refused, OrderError::InvalidPrecision(_)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        amend_refusal(&amend(&mut venue, "held", quantity("2"))),
+        &AmendRefusal::NotYetAccepted
+    );
+    assert!(matches!(
+        venue.modify_externally(&cid("held"), quantity("2")),
+        Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+    ));
     assert!(venue.account.orders().holds(&instrument_name()));
 }
 

@@ -410,10 +410,10 @@ fn an_order_queued_for_the_open_cannot_be_amended_until_it_opens_but_one_resting
     advance(&mut venue, at(TUE_EVENING));
     let _ = venue.open_order(buy("queued", "90"));
 
-    match amend(&mut venue, "queued", price("91")).response.state {
-        Err(OrderError::Rejected(error)) => assert_closed(&error, "queued for the open"),
-        other => panic!("expected the amend to be refused, got: {other:?}"),
-    }
+    assert!(matches!(
+        amend(&mut venue, "queued", price("91")).response.state,
+        Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+    ));
 
     // Through the 100 the venue holds, which an amend while closed is not decided against.
     let outcome = amend(&mut venue, "resting", price("105"));
@@ -423,6 +423,44 @@ fn an_order_queued_for_the_open_cannot_be_amended_until_it_opens_but_one_resting
     advance(&mut venue, at(WED_OPEN));
     let outcome = amend(&mut venue, "queued", price("91"));
     assert_eq!(amended(&outcome).price, Some(d("91")));
+}
+
+/// An order queued for the open is answered not yet accepted only for an amend that could be made
+/// once it opens: an amend the instrument's rules refuse is refused for that, as a live client
+/// refuses it unsent.
+#[test]
+fn an_amend_of_an_order_queued_for_the_open_that_its_rules_refuse_is_refused_for_them() {
+    use crate::rules::{AmendRule, OrderRules, ValueRule};
+    let none = ValueRule::new(d("0"), d("0"), d("0"));
+    let whole_prices = OrderRules::new(ValueRule::new(d("0"), d("0"), d("1")), none, none, none);
+    for rules in [whole_prices, whole_prices.with_amend(AmendRule::Refused)] {
+        let config =
+            config_under(ClosedSessionPolicy::Hold).with_order_rules(instrument_name(), rules);
+        let mut venue = venue_from(&config, TUE_EVENING);
+        let _ = venue.open_order(buy("queued", "90"));
+
+        let refused = amend(&mut venue, "queued", price("91.5")).response.state;
+        match rules.amend {
+            AmendRule::Refused => assert!(
+                matches!(
+                    &refused,
+                    Err(OrderError::AmendRefused(AmendRefusal::Venue(reason)))
+                        if reason.contains("takes no amend")
+                ),
+                "{refused:?}"
+            ),
+            _ => {
+                assert!(
+                    matches!(refused, Err(OrderError::InvalidPrecision(_))),
+                    "{refused:?}"
+                );
+                assert!(matches!(
+                    amend(&mut venue, "queued", price("91")).response.state,
+                    Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+                ));
+            }
+        }
+    }
 }
 
 #[test]
@@ -437,10 +475,10 @@ fn a_queued_order_restored_from_a_snapshot_stays_queued() {
         resting(&restored, "queued").queued_until,
         Some(at(WED_OPEN))
     );
-    match amend(&mut restored, "queued", price("91")).response.state {
-        Err(OrderError::Rejected(error)) => assert_closed(&error, "queued for the open"),
-        other => panic!("expected the amend to be refused, got: {other:?}"),
-    }
+    assert!(matches!(
+        amend(&mut restored, "queued", price("91")).response.state,
+        Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted))
+    ));
 }
 
 // --- The open ----------------------------------------------------------------------------------

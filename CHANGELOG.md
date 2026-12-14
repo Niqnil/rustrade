@@ -278,6 +278,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Refused unsent** with `AmendRefusal::Venue`: a trailing stop, a change of quantity of an
     equity order whose old or new quantity is fractional, and an order whose derived client order id
     would pass Alpaca's 128 characters.
+  - **An order Alpaca has not yet accepted** is answered with the new
+    `AmendRefusal::NotYetAccepted`, the order unchanged: Alpaca refuses to replace an order still
+    `pending_new` (routed, not yet accepted), as one amended right after it is placed can be, or
+    `accepted` (an equity order queued for the open). `OrderError::is_transient` is `true` for it,
+    since the same amend can be made once Alpaca accepts the order; sending it again is the
+    caller's. The wait is the venue's, not a fixed time: until the session opens, for an order
+    queued for the open. The simulated venue gives the same answer for an order it holds for a
+    later bar or a fresh market (a held limit order can be amended once it is on the book; a held
+    market order fills on its release), and for a client's amend of an order queued for the open
+    while the session is closed. It answers so only after the amend has passed every check that
+    would still refuse it once the order is accepted (the patch, the amend support, the amend
+    rule, the order rules and the amend limit).
   - **A cancel waits for an amend in flight** and then cancels whichever order is live, and a
     cancel Alpaca refuses as the order already `replaced` follows `replaced_by` and cancels the
     replacement once. A cancel Alpaca refuses because a replace is unfinished ("pending
@@ -491,6 +503,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is built on it.
 
 ### Changed
+
+- **The simulated venue answers a client's amend of an order queued for the open** while the
+  session is closed with `AmendRefused(AmendRefusal::NotYetAccepted)`, as Alpaca does, in place of
+  `Rejected(ApiError::NotTrading)`. Code matching the old error for that case must match the new
+  one.
 
 - **`OrderRules::check` and `OrderRules::check_market_notional` take the order's `ReduceOnly`**
   (`rustrade-execution`, breaking, #1226), which `OrderRules::min_notional_scope` reads. Pass the

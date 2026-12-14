@@ -2507,8 +2507,11 @@ impl ExecutionClient for AlpacaClient {
     ///   replacement under the order's client order id.
     /// - **The request** answered 422 is [`OrderError::Rejected`] with Alpaca's message, the order
     ///   unchanged: "order parameters are not changed", "order already replaced", "order is not
-    ///   open", "cannot replace order in accepted status" (an equity queued for the open), and a
-    ///   client order id used before. A request whose answer was lost, timed out, a 5xx or one that
+    ///   open", and a client order id used before. "cannot replace order in pending_new status"
+    ///   and "... in accepted status" (an equity queued for the open) are
+    ///   [`AmendRefusal::NotYetAccepted`](crate::error::AmendRefusal::NotYetAccepted): Alpaca
+    ///   replaces the order once it has accepted it (on paper, a crypto order placed and amended
+    ///   at once was refused so). A request whose answer was lost, timed out, a 5xx or one that
     ///   could not be read is [`OrderError::Connectivity`]. **The request is never sent again.**
     ///
     /// A made amend answers the order as the replacement states it: its venue order id, quantity,
@@ -2535,7 +2538,10 @@ impl ExecutionClient for AlpacaClient {
     ///
     /// - Alpaca documents an order as not replaceable while `accepted`, `pending_new`,
     ///   `pending_cancel` or `pending_replace`, and an equity's fractional or notional order as
-    ///   not changeable in quantity. It answers such an amend with a 422.
+    ///   not changeable in quantity. It answers such an amend with a 422: for `accepted` and
+    ///   `pending_new`,
+    ///   [`AmendRefusal::NotYetAccepted`](crate::error::AmendRefusal::NotYetAccepted), and
+    ///   otherwise [`OrderError::Rejected`].
     /// - An option order is not confirmed replaceable on Alpaca; it is allowed here and Alpaca
     ///   decides, as it does on its other limits.
     /// - A client order id the order's session never sent, or one ending in `~` and base-36

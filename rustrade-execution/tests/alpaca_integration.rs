@@ -1223,10 +1223,13 @@ async fn test_a_replaced_crypto_order_is_followed() {
 #[ignore]
 #[serial]
 async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
-    use rustrade_execution::order::{
-        OrderEvent,
-        amend::{AmendPatch, AmendTarget, RequestAmend},
-        request::{ReduceOnly, RequestCancel},
+    use rustrade_execution::{
+        error::{AmendRefusal, OrderError},
+        order::{
+            OrderEvent,
+            amend::{AmendPatch, AmendTarget, RequestAmend},
+            request::{ReduceOnly, RequestCancel},
+        },
     };
 
     init_logging();
@@ -1265,24 +1268,37 @@ async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
         panic!("the BTC/USD limit order did not rest: {:?}", response.state);
     };
 
-    let answer = client
-        .amend_order(OrderEvent {
-            key: key(),
-            state: RequestAmend::new(
-                open.id.clone(),
-                AmendPatch::default().with_price(dec!(1001.00)),
-                AmendTarget {
-                    side: Side::Buy,
-                    price: Some(dec!(1000.00)),
-                    quantity: dec!(0.01),
-                    kind: OrderKind::Limit,
-                    time_in_force,
-                    reduce_only: Some(ReduceOnly::No),
-                },
-                Decimal::ZERO,
-            ),
-        })
-        .await;
+    // Alpaca refuses to replace an order it has not yet accepted (`pending_new`), which an order
+    // amended as soon as it is placed can be: the amend is sent again, within a bound.
+    let mut tries = 0;
+    let answer = loop {
+        let answer = client
+            .amend_order(OrderEvent {
+                key: key(),
+                state: RequestAmend::new(
+                    open.id.clone(),
+                    AmendPatch::default().with_price(dec!(1001.00)),
+                    AmendTarget {
+                        side: Side::Buy,
+                        price: Some(dec!(1000.00)),
+                        quantity: dec!(0.01),
+                        kind: OrderKind::Limit,
+                        time_in_force,
+                        reduce_only: Some(ReduceOnly::No),
+                    },
+                    Decimal::ZERO,
+                ),
+            })
+            .await;
+        tries += 1;
+        match &answer.state {
+            Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted)) if tries < 20 => {
+                println!("not yet accepted (try {tries}): amending again");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            _ => break answer,
+        }
+    };
     let amended = match answer.state {
         Ok(amended) => amended,
         Err(error) => {

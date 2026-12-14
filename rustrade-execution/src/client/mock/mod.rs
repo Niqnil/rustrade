@@ -945,10 +945,11 @@ impl SessionCalendarConfig {
 /// - **[`ImmediateOrCancel`](TimeInForce::ImmediateOrCancel) and
 ///   [`FillOrKill`](TimeInForce::FillOrKill) are refused**, since neither waits for the open.
 /// - **An amend of an order that arrived while closed is refused until its session opens**, as a
-///   live broker refuses to replace an order it has queued for the open. An amend of an order that
-///   was already resting when the session closed is made as during a halt under
+///   live broker refuses to replace an order it has queued for the open, with
+///   [`AmendRefusal::NotYetAccepted`](crate::error::AmendRefusal::NotYetAccepted). An amend of an
+///   order that was already resting when the session closed is made as during a halt under
 ///   [`HaltPolicy::Hold`]: against no market, so it trades nothing. A cancel is always taken.
-/// - Every refusal is [`ApiError::NotTrading`](crate::error::ApiError::NotTrading) with
+/// - Every other refusal is [`ApiError::NotTrading`](crate::error::ApiError::NotTrading) with
 ///   [`VenueTradingState::Closed`](crate::market::VenueTradingState::Closed).
 ///
 /// # After the open
@@ -1072,9 +1073,11 @@ impl TimeInForceRules {
 /// - **Reported.** The account stream reports the amended order's snapshot, stating every term,
 ///   with its [`Open::time_exchange`](crate::order::state::Open::time_exchange) stamped at the
 ///   amend whichever way it ranks.
-/// - **Refused** with [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue): an order the
-///   venue is holding for a later bar or a fresh market, an order seeded through
-///   [`MockExecutionConfig::initial_state`], and an option order.
+/// - **Refused** with [`AmendRefusal::NotYetAccepted`](crate::error::AmendRefusal::NotYetAccepted):
+///   an order the venue is holding for a later bar or a fresh market, as a live venue refuses one
+///   it is still routing. A held limit order can be amended once it is on the book; a held market
+///   order fills on its release. With [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue):
+///   an order seeded through [`MockExecutionConfig::initial_state`], and an option order.
 /// - **Per instrument.** An instrument's [`OrderRules::amend`] rule, in
 ///   [`MockExecutionConfig::order_rules`], can refuse every amend of its orders, or limit how many
 ///   each order may take. This config is the venue's; that rule is the instrument's.
