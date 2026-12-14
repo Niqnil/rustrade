@@ -1014,9 +1014,9 @@ impl ExecutionClient for HyperliquidClient {
     /// new total leaves, or cancels it when nothing is left. The answer states what the venue then
     /// holds: the new total, or, when that correction is refused or fails unsent, the order as the
     /// venue works it, its quantity above the new total by the racing fill so that the order stays
-    /// tracked to its end. When the correction's outcome is unknown (the connection failed after
-    /// the send), the amend answers [`OrderError::Connectivity`]: a lookup of the order says what
-    /// the venue holds. A fill racing the correcting modify in turn is stated in the answer, not
+    /// tracked to its end. When the correction's outcome is unknown (its answer was lost or did
+    /// not say), or the cancel finds the new order not live, the amend answers
+    /// [`OrderError::Connectivity`]: a lookup of the order says what the venue holds. A fill racing the correcting modify in turn is stated in the answer, not
     /// corrected again.
     ///
     /// Not checked, so a racing fill stays uncorrected and unstated, logged at `warn`: a new
@@ -1039,7 +1039,8 @@ impl ExecutionClient for HyperliquidClient {
     /// - **Any other refusal**: the order unchanged, as for a price too far from the reference
     ///   price, which Hyperliquid checks before it cancels.
     /// - **[`OrderError::Connectivity`]**: the answer was lost or did not say, so the outcome is
-    ///   unknown.
+    ///   unknown; also when the correction of a racing fill has an unknown outcome, so the order
+    ///   may rest under another `oid`.
     async fn amend_order(
         &self,
         request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,

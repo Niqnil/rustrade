@@ -15,8 +15,8 @@
 use super::{
     carried::{CarriedFills, carry_into_report},
     common::{
-        CLOID_REQUIRED, WireKind, cancel_outcome, cid_to_cloid, classify_order, is_venue_message,
-        order_update_to_order,
+        CLOID_REQUIRED, WireKind, cancel_outcome, cancel_refusal, cid_to_cloid, classify_order,
+        is_venue_message, order_update_to_order,
     },
     error::{map_order_error, order_outcome_unknown, order_rejection},
     order_recovery::fetch_record_by_oid,
@@ -361,17 +361,19 @@ pub(super) struct ModifyVenue<'a> {
 ///
 /// The answer states what the venue then holds. When the cancel or the correcting modify is
 /// refused or fails unsent, it states the order as the venue works it uncorrected: the amended
-/// total plus the racing fill, with the old order's fill. When either has an unknown outcome (the
-/// connection failed after the send), the amend answers with that
-/// [`OrderError::Connectivity`], as for a modify of unknown outcome: only a lookup of the order
-/// can say whether the correction was applied. A correcting
-/// modify Hyperliquid answers by cancelling the order and refusing the new one ends the order
+/// total plus the racing fill, with the old order's fill. When either has an unknown outcome (its
+/// answer was lost or did not say), or the cancel finds the new order not live (filled or
+/// cancelled, Hyperliquid does not say which), the amend answers [`OrderError::Connectivity`], as
+/// for a modify of unknown outcome: only a lookup of the order can say what the venue holds. A
+/// correcting modify Hyperliquid answers by cancelling the order and refusing the new one ends the
+/// order
 /// ([`OrderError::AmendEndedOrder`]), as an amend's does. A fill racing the correcting modify in
 /// turn is not corrected again: the answer states the quantity it leaves.
 ///
 /// When the old order's fill cannot be learnt (the request fails, its record does not read as
 /// cancelled or reads as filled less than the amend was sized from), or the new order is not yet
-/// named (waiting for a fill or a trigger), the answer is the modify's as made, logged at `warn`.
+/// named (waiting for a fill or a trigger), the answer is the modify's as made, logged at `warn`
+/// (at `debug` for a trigger order waiting for its trigger, which cannot fill before it).
 pub(super) async fn amend_by_modify(
     venue: &ModifyVenue<'_>,
     key: &UnindexedOrderKey,
@@ -450,6 +452,12 @@ async fn settle(
                 Ok(()) => stated(amended, replaced, replaced),
                 Err(reason) => {
                     warn!(%reason, cid = %key.cid, "Cancel of an oversized new order refused");
+                    // Not live: filled or cancelled, which only a lookup of the order can say.
+                    if matches!(cancel_refusal(reason), ApiError::OrderNotLive(_)) {
+                        return Err(order_outcome_unknown(
+                            "found the oversized new order a modify made not live",
+                        ));
+                    }
                     uncorrected
                 }
             },
@@ -1318,7 +1326,40 @@ pub(super) mod tests {
                     Some(OrderId::new("8002")),
                     "cancel {cancel}"
                 );
+                let (actions, _) = sent(&server).await;
+                let [_, correction] = actions.as_slice() else {
+                    panic!("a modify, then the correction: {actions:?}");
+                };
+                assert_eq!(correction["type"] == "cancel", cancel, "{correction}");
             }
+        }
+
+        /// The cancel finds the new order not live: it filled or was cancelled meanwhile, which
+        /// Hyperliquid does not say, so the amend answers that its outcome is unknown.
+        #[tokio::test]
+        async fn a_cancel_finding_the_new_order_not_live_leaves_the_amend_unknown() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+            cancelled(&server, 8001, "0.02", "0.007").await;
+            Mock::given(method("POST"))
+                .and(path("/exchange"))
+                .and(body_partial_json(json!({"action": {"type": "cancel"}})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    super::super::super::common::info_tests::cancel_answer(
+                        json!([{"error": "Order was never placed, already canceled, or filled."}]),
+                    ),
+                ))
+                .mount(&server)
+                .await;
+            let carried = CarriedFills::default();
+            let smaller = request(current(), AmendPatch::default().with_quantity(dec!(0.012)));
+
+            let (state, _) = amend(&server, &carried, &smaller).await;
+
+            assert!(
+                matches!(&state, Err(error) if error.is_outcome_unknown()),
+                "{state:?}"
+            );
         }
 
         /// The correction is made but its own replaced order cannot be looked up: the answer
@@ -1356,7 +1397,7 @@ pub(super) mod tests {
                 .and(body_partial_json(json!({"action": {"type": "cancel"}})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(
                     super::super::super::common::info_tests::cancel_answer(
-                        json!([{"error": "Order was never placed, already canceled, or filled."}]),
+                        json!([{"error": "Cancel refused for this test."}]),
                     ),
                 ))
                 .mount(&server)
