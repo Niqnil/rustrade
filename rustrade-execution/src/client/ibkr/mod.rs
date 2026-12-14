@@ -1090,26 +1090,46 @@ fn order_report_event(report: UnindexedOrderReport) -> UnindexedAccountEvent {
     }
 }
 
-/// Log a notice IB sent on the order-update subscription that the reader does not use.
-///
-/// A 202 lands here only when another frame came between it and its order's `Cancelled`, so its
-/// reason, if any, was not given to the order: it is logged at `warn!` to keep it observable.
-fn log_order_notice(notice: &ibapi::Notice) {
-    if notice.code == ibapi::ORDER_CANCELLED_CODE {
+/// How the reader logs a notice IB sent on the order-update subscription that it does not use.
+#[derive(Debug, PartialEq)]
+enum NoticeLog {
+    /// A 202 whose reason did not reach its order's report: another frame came between it and the
+    /// order's `Cancelled`. Logged at `warn!`, to keep the reason observable.
+    LateReason(EndReason),
+    /// A 202 with no reason: the confirmation of a cancel. Logged at `debug!`.
+    CancelConfirmed,
+    /// Any other notice. Logged at `warn!`, as `ibapi` logs a notice it filters out of a read.
+    Other,
+}
+
+impl NoticeLog {
+    fn of(notice: &ibapi::Notice) -> Self {
+        if notice.code != ibapi::ORDER_CANCELLED_CODE {
+            return Self::Other;
+        }
         match notice
             .request_id
             .and_then(|id| order_reads::reason_of_202(notice, id))
         {
-            Some(reason) => warn!(
-                ib_order_id = ?notice.request_id,
-                %reason,
-                "IB's reason for ending an order came after another frame, so the order's report \
-                 does not carry it"
-            ),
-            None => debug!(ib_order_id = ?notice.request_id, "IB confirmed an order's cancel"),
+            Some(reason) => Self::LateReason(reason),
+            None => Self::CancelConfirmed,
         }
-    } else {
-        warn!(%notice, "IBKR order-update notice");
+    }
+}
+
+/// Log a notice IB sent on the order-update subscription that the reader does not use.
+fn log_order_notice(notice: &ibapi::Notice) {
+    match NoticeLog::of(notice) {
+        NoticeLog::LateReason(reason) => warn!(
+            ib_order_id = ?notice.request_id,
+            %reason,
+            "IB's reason for ending an order came after another frame, so the order's report \
+             does not carry it"
+        ),
+        NoticeLog::CancelConfirmed => {
+            debug!(ib_order_id = ?notice.request_id, "IB confirmed an order's cancel");
+        }
+        NoticeLog::Other => warn!(%notice, "IBKR order-update notice"),
     }
 }
 
@@ -7615,6 +7635,25 @@ mod end_reason_tests {
             run.waits,
             vec![None, None, Some(END_REASON_WAIT), None, None]
         );
+    }
+
+    #[test]
+    fn a_notice_the_reader_does_not_use_is_logged_by_what_it_says() {
+        let of = |read: Read| {
+            let Read::Item(Ok(SubscriptionItem::Notice(notice))) = read else {
+                unreachable!()
+            };
+            NoticeLog::of(&notice)
+        };
+        assert_eq!(
+            of(ib_202(7, PRICE_CHECK)),
+            NoticeLog::LateReason(EndReason::Other(PRICE_CHECK_PLAIN.to_string()))
+        );
+        assert_eq!(
+            of(ib_202(7, "Order Canceled - reason:")),
+            NoticeLog::CancelConfirmed
+        );
+        assert_eq!(of(notice(399, 7, PRICE_CHECK)), NoticeLog::Other);
     }
 
     #[test]

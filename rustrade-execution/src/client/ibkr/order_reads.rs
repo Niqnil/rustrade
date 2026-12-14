@@ -50,12 +50,21 @@ impl OrderUpdates for &Subscription<OrderUpdate> {
     fn read(&mut self, wait: Option<Duration>) -> Read {
         match wait {
             None => self.next().map_or(Read::Ended, Read::Item),
-            Some(wait) => match self.next_timeout(wait) {
-                Some(item) => Read::Item(item),
-                None if self.is_terminated() => Read::Ended,
-                None => Read::TimedOut,
-            },
+            Some(wait) => timed_read(self.next_timeout(wait), || self.is_terminated()),
         }
+    }
+}
+
+/// The read a timed wait on a subscription gave: its `answer`, or, when it gave none, the
+/// subscription's end if `terminated` says it ended, else the wait passing.
+fn timed_read(
+    answer: Option<Result<SubscriptionItem<OrderUpdate>, ibapi::Error>>,
+    terminated: impl FnOnce() -> bool,
+) -> Read {
+    match answer {
+        Some(item) => Read::Item(item),
+        None if terminated() => Read::Ended,
+        None => Read::TimedOut,
     }
 }
 
@@ -186,6 +195,16 @@ mod tests {
         assert_eq!(reason_of_202(&notice(201, Some(7), PRICE_CHECK), 7), None);
         assert_eq!(reason_of_202(&notice(202, Some(8), PRICE_CHECK), 7), None);
         assert_eq!(reason_of_202(&notice(202, None, PRICE_CHECK), 7), None);
+    }
+
+    #[test]
+    fn a_timed_read_with_no_answer_is_the_end_only_once_the_subscription_ended() {
+        assert!(matches!(timed_read(None, || true), Read::Ended));
+        assert!(matches!(timed_read(None, || false), Read::TimedOut));
+        assert!(matches!(
+            timed_read(Some(Err(ibapi::Error::Shutdown)), || true),
+            Read::Item(Err(ibapi::Error::Shutdown))
+        ));
     }
 
     #[test]

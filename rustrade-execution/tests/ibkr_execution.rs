@@ -3359,3 +3359,146 @@ async fn test_amend_a_resting_stop_limit_order() {
         .await;
     assert!(cancel.state.is_ok(), "cancel failed: {cancel:?}");
 }
+
+/// Reads on the account stream why each of two orders ended: IB's own cause for a cancel its price
+/// check made (an amend far through the market), and `Requested` for a cancel this client asked
+/// for. Needs the US regular session, where the orders are working (`Submitted`) rather than held.
+/// If IB made the amend instead, the order would buy 1 AAPL: run the paper account's flat check
+/// after.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_the_account_stream_says_why_an_order_was_cancelled() {
+    use rustrade_execution::order::{
+        amend::{AmendPatch, AmendTarget},
+        request::RequestCancel,
+        state::{EndReason, InactiveOrderState},
+    };
+    const OFFSET: i32 = 39;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let mut stream = client
+        .account_stream(&[], &[])
+        .await
+        .expect("account_stream failed");
+    let stamp = Timestamp::now().as_millisecond();
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+    let key_of = |cid: &ClientOrderId| OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-end-reason"),
+        cid: cid.clone(),
+    };
+    let refused = ClientOrderId::new(format!("end-reason-refused-{stamp}"));
+    let asked = ClientOrderId::new(format!("end-reason-asked-{stamp}"));
+    let mut ids = Vec::new();
+    for cid in [&refused, &asked] {
+        println!("Placing limit order {cid}: BUY 1 AAPL @ $1.00 GTC");
+        let placed = client
+            .open_order(rustrade_execution::order::OrderEvent {
+                key: key_of(cid),
+                state: RequestOpen::new(
+                    Side::Buy,
+                    Some(dec!(1.00)),
+                    dec!(1),
+                    OrderKind::Limit,
+                    time_in_force,
+                ),
+            })
+            .await;
+        let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+            panic!("open of {cid} failed: {placed:?}");
+        };
+        ids.push(open.id.clone());
+    }
+    // Working at the exchange by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    println!("Amending {refused} to $2,500, far through the market; cancelling {asked}");
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(1.00)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: None,
+    };
+    let amended = client
+        .amend_order(amend_request(
+            &key_of(&refused),
+            &ids[0],
+            &current,
+            AmendPatch::default().with_price(dec!(2500)),
+        ))
+        .await;
+    println!("  amend answered {:?}", amended.state);
+    let cancelled = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key_of(&asked),
+            state: RequestCancel {
+                id: Some(ids[1].clone()),
+            },
+        })
+        .await;
+    println!("  cancel answered {:?}", cancelled.state);
+
+    // The end of each order as the stream reports it: `Some(reason)` once it ended.
+    let mut ends: std::collections::HashMap<ClientOrderId, Option<EndReason>> = Default::default();
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(event) = stream.next().await {
+            if let AccountEventKind::OrderSnapshot(snapshot) = &event.kind {
+                let report = snapshot.value();
+                let cid = &report.order.key.cid;
+                if (cid == &refused || cid == &asked)
+                    && let OrderState::Inactive(state) = &report.order.state
+                {
+                    println!("  {cid} ended: {state:?}");
+                    if matches!(
+                        state,
+                        InactiveOrderState::Cancelled(_) | InactiveOrderState::Expired(_)
+                    ) {
+                        ends.insert(cid.clone(), state.end_reason().cloned());
+                    }
+                }
+            }
+            if ends.len() == 2 {
+                return;
+            }
+        }
+    })
+    .await;
+
+    // Leave nothing working, whatever happened.
+    let open_orders = client
+        .fetch_open_orders(std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_open_orders failed");
+    for order in open_orders
+        .iter()
+        .filter(|order| order.key.cid == refused || order.key.cid == asked)
+    {
+        let _ = client
+            .cancel_order(rustrade_execution::order::OrderEvent {
+                key: key_of(&order.key.cid),
+                state: RequestCancel { id: None },
+            })
+            .await;
+    }
+
+    assert_eq!(
+        ends.get(&asked),
+        Some(&Some(EndReason::Requested)),
+        "a cancel this client asked for reads Requested: {ends:?}"
+    );
+    let Some(Some(EndReason::Other(text))) = ends.get(&refused) else {
+        panic!("IB's price-check cancel carries IB's reason: {ends:?}");
+    };
+    assert!(
+        text.to_lowercase().contains("price") && !text.contains('<'),
+        "IB's reason, without HTML: {text}"
+    );
+}
