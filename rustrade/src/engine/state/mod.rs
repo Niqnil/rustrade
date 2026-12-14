@@ -649,9 +649,10 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     .instruments
                     .instrument_index_mut(&response.key.instrument);
 
-                instrument_state.update_from_cancel_response(response);
+                let applied =
+                    instrument_state.update_from_cancel_response(response, reduce_only_fills);
                 instrument_state.data.process(event);
-                AccountEventApplied::default()
+                applied
             }
             AccountEventKind::Trade(trade) => {
                 // Valued before the fill is applied, with the prices held when it arrives, so a
