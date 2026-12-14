@@ -330,10 +330,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`; **breaking** at run
   time). The new `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the
   order, as a venue that cancels an order before placing it again with the new terms does when it
-  refuses the new one. `ExecutionClient::amend_order`'s contract names it as the one exception to
-  "refused means unchanged", and the engine retires the order on it. The order is reported ended
-  with the new `EndReason::AmendRefused`. A caller that reads an amend's answer itself must treat
-  this error as the order's end, not keep the order as it was.
+  refuses the new one, or one that refuses an amend by cancelling the order.
+  `ExecutionClient::amend_order`'s contract names it as the one exception to "refused means
+  unchanged", and the engine retires the order on it. The order is reported ended with the new
+  `EndReason::AmendRefused`. A caller that reads an amend's answer itself must treat this error as
+  the order's end, not keep the order as it was.
 
 - **Amend priority and cancel-first amends in the simulated venue** (`rustrade-execution`). The new
   `AmendPriority::Lost` says every amend sends the order to the back of the queue, as on a venue
@@ -347,23 +348,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a price outside the band, a value off the precision), and changes through `modify_externally`,
   still leave the order as it was.
 
-- **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient`
-  now declares and carries amends through IB's modify, sent under the order's IB order id: the
-  price, the total quantity (up or down) and the trigger price, several at once. The order keeps
-  its IB order id; its place in the queue is the routed exchange's rule, so it is declared
-  unknown. IB sends no answer of its own to a modify, so the client takes the order sent back with
-  the amended values and a validated status as made, an error naming the order as refused (the
-  order unchanged), and silence for 10 seconds, a lost connection or a hold notice (399, 404) as
-  unknown, for the manager's lookup to settle. IB sends an amend that reaches it while it still
-  processes an earlier one back with its requested terms and `PendingSubmit` before validating
-  it, and may then refuse it: such terms are never taken as the order's, by the amend's answer,
-  the account stream or `fetch_open_orders` (which reports the terms held), and
-  `fetch_order_status` reports such an order `Unknown`, so the lookup asks again. IB's 104,
-  "Can't modify a filled order", which IB also sends for a cancelled order, is
-  `ApiError::OrderNotLive`. Trailing stops are refused unsent
-  (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was placed
-  with while IB has since trailed it. Only the API client that placed an order can modify it, and
-  a field set on the order by hand in TWS is not carried by the amend.
+- **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient` now
+  declares and carries amends through IB's modify, sent under the order's IB order id: the price,
+  the total quantity (up or down) and the trigger price, several at once. The order keeps its IB
+  order id; its place in the queue is the routed exchange's rule, so it is declared unknown. IB
+  sends no answer of its own to a modify, so the client takes the order sent back with the amended
+  values as `Submitted`, or in another validated status with nothing contrary for a second after it
+  (an order IB holds, such as one outside the session, never becomes `Submitted`), as made; an error
+  naming the order as refused (the order unchanged); and silence for 10 seconds, a lost connection
+  or a hold notice (399, 404) as unknown, for the manager's lookup to settle. IB refuses a modify
+  its price check rejects (a price far through the market) by cancelling the working order, after
+  echoing the new terms: once IB reports cancelling the order during the amend, the refusal (201,
+  104) or the order's end that follows answers `OrderError::AmendEndedOrder`, and any other error
+  leaves the outcome unknown. An amend of an order IB holds, such as a stop waiting for its trigger,
+  is answered a second after IB's echo. IB sends an amend that reaches it while it still processes
+  an earlier one back with its requested terms and `PendingSubmit` before validating it, and may
+  then refuse it: such terms are never taken as the order's, by the amend's answer, the account
+  stream or `fetch_open_orders` (which reports the terms held), and `fetch_order_status` reports
+  such an order `Unknown`, so the lookup asks again. IB's 104, "Can't modify a filled order", which
+  IB also sends for a cancelled order, is `ApiError::OrderNotLive`. Trailing stops are refused
+  unsent (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was
+  placed with while IB has since trailed it. Only the API client that placed an order can modify it,
+  and a field set on the order by hand in TWS is not carried by the amend.
 
 - **Binance spot amends a resting order's quantity in place** (`rustrade-execution`, feature
   `binance`). `BinanceSpot` now declares and carries amends through Binance's keep-priority amend
