@@ -150,18 +150,42 @@ pub(super) async fn fetch_order_record(
         debug!(%cid, "Not a Hyperliquid cloid or oid, so no order is reported under it");
         return Ok(None);
     };
-    let response: OrderStatusResponse =
-        info(info_client, "orderStatus", query.body(address)).await?;
+    let Some(record) = fetch_status(info_client, query.body(address)).await? else {
+        return Ok(None);
+    };
+    let order = &record.update.order;
+    let names =
+        record_cid(order.cloid.as_deref(), order.oid).is_some_and(|reported| reported == *cid);
+    if !names {
+        debug!(%cid, oid = order.oid, cloid = ?order.cloid, "Hyperliquid reports this order under another id");
+    }
+    Ok(names.then_some(record))
+}
+
+/// The record `orderStatus` (weight 2) holds of the order the venue addresses as `oid` in the
+/// wallet at `address`, whatever client order id it carries, or `None` when it knows no such
+/// order. A modify keeps the cloid on the new order, so the order it replaced is found only this
+/// way.
+///
+/// # Errors
+///
+/// As [`fetch_order_record`].
+pub(super) async fn fetch_record_by_oid(
+    info_client: &InfoClient,
+    address: H160,
+    oid: u64,
+) -> Result<Option<OrderRecord>, UnindexedClientError> {
+    fetch_status(info_client, StatusQuery::Oid(oid).body(address)).await
+}
+
+/// What `orderStatus` answers to `body`: the order's record, or `None` for `unknownOid`.
+async fn fetch_status(
+    info_client: &InfoClient,
+    body: String,
+) -> Result<Option<OrderRecord>, UnindexedClientError> {
+    let response: OrderStatusResponse = info(info_client, "orderStatus", body).await?;
     match (response.status.as_str(), response.order) {
-        ("order", Some(record)) => {
-            let order = &record.update.order;
-            let names = record_cid(order.cloid.as_deref(), order.oid)
-                .is_some_and(|reported| reported == *cid);
-            if !names {
-                debug!(%cid, oid = order.oid, cloid = ?order.cloid, "Hyperliquid reports this order under another id");
-            }
-            Ok(names.then_some(record))
-        }
+        ("order", Some(record)) => Ok(Some(record)),
         ("unknownOid", _) => Ok(None),
         (status, _) => Err(UnindexedClientError::Internal(format!(
             "Hyperliquid orderStatus answered status {status:?} with no order"

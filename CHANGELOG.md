@@ -304,7 +304,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EndReason::AmendRefused`. So that a price change of a partly filled order cannot lose it, a new
   order below the minimum is refused unsent with `AmendRefusal::Venue` unless it is reduce-only,
   which Hyperliquid exempts. An amend of an order that had already ended is answered
-  `ApiError::OrderNotLive`.
+  `ApiError::OrderNotLive`. A fill the order takes before Hyperliquid cancels it would leave the
+  new order holding more than the new total leaves: once the modify is made, the client learns
+  what the old order filled in the end (from the account stream, or one `orderStatus` request),
+  and modifies the new order down to what the new total leaves, or cancels it when nothing is
+  left. The answer states what the venue then holds; when that correction is refused or fails
+  unsent, it states the order as the venue works it, its quantity above the new total by the racing
+  fill, so that the engine tracks the order to its end rather than dropping it while it still
+  works. When the correction's outcome is unknown, or the cancel finds the new order not live, the
+  amend answers `OrderError::Connectivity`, so that a lookup of the order says what the venue
+  holds.
 
 - **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`; **breaking** at run
   time). The new `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the
