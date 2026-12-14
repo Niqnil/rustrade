@@ -352,9 +352,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   price, the total quantity (up or down) and the trigger price, several at once. The order keeps
   its IB order id; its place in the queue is the routed exchange's rule, so it is declared
   unknown. IB sends no answer of its own to a modify, so the client takes the order sent back with
-  the amended values and a validated status as made, an error naming the order as refused (the
-  order unchanged), and silence for 10 seconds, a lost connection or a hold notice (399, 404) as
-  unknown, for the manager's lookup to settle. IB sends an amend that reaches it while it still
+  the amended values as `Submitted`, or in another validated status with nothing contrary for a
+  second after it (an order IB holds, such as one outside the session, never becomes
+  `Submitted`), as made; an error naming the order as refused (the order unchanged); and silence
+  for 10 seconds, a lost connection or a hold notice (399, 404) as unknown, for the manager's
+  lookup to settle. IB refuses a modify its price check rejects (a price far through the market)
+  by cancelling the working order, after echoing the new terms: once IB reports cancelling the
+  order during the amend, the refusal or the order's end that follows answers
+  `OrderError::AmendEndedOrder`. IB sends an amend that reaches it while it still
   processes an earlier one back with its requested terms and `PendingSubmit` before validating
   it, and may then refuse it: such terms are never taken as the order's, by the amend's answer,
   the account stream or `fetch_open_orders` (which reports the terms held), and

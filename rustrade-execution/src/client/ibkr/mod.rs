@@ -247,7 +247,7 @@ use crate::{
     trade::{Trade, TradeOrigin, TradesRead},
 };
 use account::{BalanceAggregator, PositionAggregator};
-use amend::{AMEND_ANSWER_TIMEOUT, AmendAnswer, IBKR_AMEND};
+use amend::{AMEND_ANSWER_TIMEOUT, AMEND_SETTLE, AmendAnswer, AmendReader, IBKR_AMEND};
 use clock::OrderClock;
 pub use connect::{ConnectOutcome, ContractSkipReason, IbkrConnectError, SkippedContract};
 use contract::ResolveContractError;
@@ -3521,22 +3521,33 @@ impl ExecutionClient for IbkrClient {
     /// one. The total quantity sent includes what has filled.
     ///
     /// IB sends no answer of its own to a modify, so the answer is the first of:
-    /// - **Made:** IB sends the order again carrying each value the amend wrote, with a status
-    ///   other than `PendingSubmit` or `ApiPending`. With one of those, the terms are the amend's
-    ///   as requested, not yet validated: IB sends them so for an amend that reaches it while it
-    ///   still processes an earlier one, then makes or refuses the amend, up to seconds later, so
-    ///   the answer waits. The answer is the order's terms as IB states them, its fill as when the
-    ///   amend was sent (the account stream brings it up to date), and the IB order id it keeps.
-    ///   The terms this client holds for the order are updated at once, with or without a running
-    ///   account stream, which reports the change as well.
+    /// - **Made:** IB sends the order again carrying each value the amend wrote as `Submitted`,
+    ///   or in another status it has validated (`PreSubmitted`, as for an order IB holds: a stop
+    ///   waiting for its trigger, or any order outside the session) followed by nothing saying
+    ///   otherwise for a second, so such an amend is answered a second after IB's echo. IB echoes
+    ///   a modify of an order working at the exchange `PreSubmitted` before it decides, and one
+    ///   its price check refuses too, so that echo alone does not answer at once. Nor does an echo
+    ///   in `PendingSubmit` or `ApiPending`: the terms are the amend's as requested, not yet
+    ///   validated, as IB sends them for an amend that reaches it while it still processes an
+    ///   earlier one, then makes or refuses the amend, up to seconds later. The answer is the
+    ///   order's terms as IB states them, its fill as when the amend was sent (the account stream
+    ///   brings it up to date), and the IB order id it keeps. The terms this client holds for the
+    ///   order are updated at once, with or without a running account stream, which reports the
+    ///   change as well.
     /// - **Refused:** an error naming the order, or a status saying the order filled
     ///   ([`ApiError::OrderAlreadyFullyFilled`]) or was cancelled
     ///   ([`ApiError::OrderAlreadyCancelled`]) first. IB's 104, "Can't modify a filled order", is
     ///   [`ApiError::OrderNotLive`] carrying IB's code and text, since IB sends it for a cancelled
     ///   order too: look the order up to learn how it ended. Any other error is
     ///   [`ApiError::OrderRejected`] carrying IB's code and text. IB leaves a refused order
-    ///   as it was. A status saying `Inactive` does not refuse it: IB can send one for an order
-    ///   still working after refusing a modify.
+    ///   as it was. A status saying `Inactive` does not refuse it.
+    /// - **Refused, the order ended** ([`OrderError::AmendEndedOrder`] with
+    ///   [`AmendRefusal::Venue`](crate::error::AmendRefusal::Venue)): IB began cancelling the
+    ///   order (`PendingCancel`, or `ApiCancelled`) before any answer above, then refused the
+    ///   amend or ended the order. IB refuses a modify that its price check rejects, one priced
+    ///   far through the market, by cancelling the order: the 201 "too late to replace" carries
+    ///   no reason, and the account stream reports the order `Cancelled`, IB's reason following
+    ///   in error 202.
     /// - **Unknown** ([`OrderError::Connectivity`]): neither within 10 seconds, the connection
     ///   lost, or the answer ended by a notice IB sends for an order it holds (399 before the
     ///   session opens, 404 while it locates shares). The manager then looks the order up. A
@@ -3567,9 +3578,15 @@ impl ExecutionClient for IbkrClient {
     ///   it, and is then unknown. IB has also refused such an amend outright ("Duplicate ID",
     ///   "Prior submit/modify was rejected"), which is reported as refused.
     /// - A cancel of the order sent while the amend awaits its answer takes the answer's route,
-    ///   since IB answers both under the order's IB order id: the amend's outcome is then unknown,
-    ///   and the manager looks the order up. So does a second amend of the order sent while the
-    ///   first awaits its answer: the first's outcome is unknown after the 10 seconds.
+    ///   since IB answers both under the order's IB order id: once IB reports cancelling the
+    ///   order before the amend is answered, the amend is answered refused with the order ended,
+    ///   or unknown if nothing follows, and the manager looks the order up. A second amend of the
+    ///   order sent while the first awaits its answer leaves the first's outcome unknown after the
+    ///   10 seconds.
+    /// - A modify IB's price check refuses is answered refused with the order ended only when IB
+    ///   begins cancelling the order within a second of its first echo of the new terms (about
+    ///   200 ms on IB's paper account). Later, the amend is answered made, and the account stream
+    ///   then reports the order cancelled.
     /// - Dropping the returned future once the modify is written does not stop the wait for its
     ///   answer, which runs to its end and is discarded: the terms this client holds for the order,
     ///   and the quantity its fills are measured against, are then not updated by the amend, but
@@ -3636,14 +3653,12 @@ impl ExecutionClient for IbkrClient {
             let sub = client
                 .place_order(ib_order_id, &contract, &ib_order)
                 .map_err(|e| send_error(&e, e.to_string()))?;
-            let events = amend::data_within(AMEND_ANSWER_TIMEOUT, |left| sub.next_timeout(left));
-            Ok(amend::await_amend_answer(
-                events,
-                ib_order_id,
-                &held,
-                &patch,
-                &sent,
-                session_zone.as_ref(),
+            let reader = AmendReader::new(ib_order_id, &held, &patch, &sent, session_zone.as_ref());
+            Ok(amend::read_amend_answer(
+                reader,
+                AMEND_ANSWER_TIMEOUT,
+                AMEND_SETTLE,
+                |left| sub.next_timeout(left),
             ))
         })
         .await;
@@ -3665,7 +3680,7 @@ impl ExecutionClient for IbkrClient {
                 ))
             }
             Ok(Ok(AmendAnswer::Refused(error))) => {
-                warn!(ib_order_id, %error, "IBKR refused an amend; the order is unchanged");
+                warn!(ib_order_id, %error, "IBKR refused an amend");
                 Err(error)
             }
             Ok(Ok(AmendAnswer::Unknown(error))) => {
