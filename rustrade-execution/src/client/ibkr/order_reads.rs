@@ -5,7 +5,7 @@
 //! status: "Order Canceled - reason:" and the cause as free text. `ibapi` forwards that error to
 //! the order-update subscription as a [`Notice`]. The account stream's reader holds each
 //! `Cancelled` until the next frame, which in every case seen on paper is that 202, in the same
-//! millisecond, and reads the reason from it ([`reason_of_202`]).
+//! millisecond, and reads the reason from it ([`answer_202`]).
 
 use std::time::Duration;
 
@@ -57,6 +57,10 @@ impl OrderUpdates for &Subscription<OrderUpdate> {
 
 /// The read a timed wait on a subscription gave: its `answer`, or, when it gave none, the
 /// subscription's end if `terminated` says it ended, else the wait passing.
+///
+/// A subscription whose channel closed answers a timed wait with nothing and does not count
+/// itself ended (`ibapi` 5.8.0), so that read is the wait passing; the reader's next read, which
+/// waits for nothing, finds the end.
 fn timed_read(
     answer: Option<Result<SubscriptionItem<OrderUpdate>, ibapi::Error>>,
     terminated: impl FnOnce() -> bool,
@@ -80,51 +84,80 @@ impl<I: Iterator<Item = Read>> OrderUpdates for Reads<I> {
     }
 }
 
-/// The reason IB gives in `notice`, an error 202 "Order Canceled - reason:" for the order `ib_id`;
-/// `None` for any other notice, and for a 202 with no reason, which IB sends for a cancel this
-/// client asked for and for an immediate order's unfilled rest.
-///
-/// The text after "reason:" is IB's, for a person to read, so it becomes
-/// [`EndReason::Other`], with any HTML tag (IB has sent a `<br>`) turned into a space and
-/// whitespace collapsed.
-pub(super) fn reason_of_202(notice: &Notice, ib_id: i32) -> Option<EndReason> {
-    if !is_202_of(notice, ib_id) {
-        return None;
-    }
-    let text = text_after_reason(&notice.message)?;
-    let text = plain_text(text);
-    (!text.is_empty()).then_some(EndReason::Other(text))
+/// What a notice says about why IB ended the order `ib_id`.
+#[derive(Debug, PartialEq)]
+pub(super) enum Answer202 {
+    /// The notice is not an error 202 for this order.
+    NotThisOrder,
+    /// An error 202 "Order Canceled - reason:" for this order with no reason, which IB sends for
+    /// a cancel this client asked for and for an immediate order's unfilled rest.
+    NoReason,
+    /// An error 202 for this order with IB's reason: the text after "reason:", which is IB's,
+    /// for a person to read, as [`EndReason::Other`]. Any HTML tag in it (IB has sent a `<br>`)
+    /// is turned into a space and whitespace is collapsed; an HTML entity is left as sent.
+    Reason(EndReason),
 }
 
-/// Whether `notice` is an error 202 for the order `ib_id`.
-pub(super) fn is_202_of(notice: &Notice, ib_id: i32) -> bool {
-    notice.code == ORDER_CANCELLED_CODE && notice.request_id == Some(ib_id)
+/// What `notice` says about why IB ended the order `ib_id`.
+pub(super) fn answer_202(notice: &Notice, ib_id: i32) -> Answer202 {
+    if notice.code != ORDER_CANCELLED_CODE || notice.request_id != Some(ib_id) {
+        return Answer202::NotThisOrder;
+    }
+    match text_after_reason(&notice.message).map(plain_text) {
+        Some(text) if !text.is_empty() => Answer202::Reason(EndReason::Other(text)),
+        _ => Answer202::NoReason,
+    }
 }
 
 /// The text after the first "reason:" in `message`, any case; `None` when there is none.
 fn text_after_reason(message: &str) -> Option<&str> {
-    const MARKER: &str = "reason:";
-    let at = message.to_ascii_lowercase().find(MARKER)?;
-    // `to_ascii_lowercase` keeps every byte offset, so `at` indexes `message` too.
+    const MARKER: &[u8] = b"reason:";
+    let at = message
+        .as_bytes()
+        .windows(MARKER.len())
+        .position(|window| window.eq_ignore_ascii_case(MARKER))?;
+    // The marker is ASCII, so the byte after it starts a character.
     Some(&message[at + MARKER.len()..])
 }
 
 /// `text` with each HTML tag replaced by a space, and runs of whitespace by one space, trimmed.
+///
+/// A `<` starts a tag only when a letter, `/` or `!` follows it and a `>` closes it, so a `<` in
+/// the text itself ("a price < 5") is kept.
 fn plain_text(text: &str) -> String {
-    let mut untagged = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for c in text.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
-                untagged.push(' ');
-            }
-            _ if !in_tag => untagged.push(c),
-            _ => {}
+    let mut plain = String::with_capacity(text.len());
+    // Whether whitespace or a tag came since the last character kept.
+    let mut gap = false;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '<'
+            && let Some(len) = tag_len(rest)
+        {
+            rest = &rest[len..];
+            gap = true;
+            continue;
         }
+        rest = &rest[c.len_utf8()..];
+        if c.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        if gap && !plain.is_empty() {
+            plain.push(' ');
+        }
+        gap = false;
+        plain.push(c);
     }
-    untagged.split_whitespace().collect::<Vec<_>>().join(" ")
+    plain
+}
+
+/// The length of the HTML tag `text` starts with, through its `>`; `None` when it starts none.
+fn tag_len(text: &str) -> Option<usize> {
+    let after = *text.as_bytes().get(1)?;
+    if !(after.is_ascii_alphabetic() || matches!(after, b'/' | b'!')) {
+        return None;
+    }
+    text.find('>').map(|end| end + 1)
 }
 
 #[cfg(test)]
@@ -149,8 +182,8 @@ mod tests {
     #[test]
     fn a_202_with_a_reason_gives_its_text_without_tags() {
         assert_eq!(
-            reason_of_202(&notice(202, Some(7), PRICE_CHECK), 7),
-            Some(EndReason::Other(
+            answer_202(&notice(202, Some(7), PRICE_CHECK), 7),
+            Answer202::Reason(EndReason::Other(
                 "We cannot accept an order at a limit price at or more aggressive than \
                  360.246112. Please submit your order using a limit price that is closer to the \
                  current market price of 340.24."
@@ -167,8 +200,8 @@ mod tests {
             "Order Canceled - reason:<br>",
         ] {
             assert_eq!(
-                reason_of_202(&notice(202, Some(7), message), 7),
-                None,
+                answer_202(&notice(202, Some(7), message), 7),
+                Answer202::NoReason,
                 "{message}"
             );
         }
@@ -177,24 +210,28 @@ mod tests {
     #[test]
     fn the_reason_marker_is_read_in_any_case() {
         assert_eq!(
-            reason_of_202(&notice(202, Some(7), "Order cancelled - Reason: Margin"), 7),
-            Some(EndReason::Other("Margin".to_string()))
+            answer_202(&notice(202, Some(7), "Order cancelled - Reason: Margin"), 7),
+            Answer202::Reason(EndReason::Other("Margin".to_string()))
         );
     }
 
     #[test]
     fn a_202_without_a_reason_marker_gives_none() {
         assert_eq!(
-            reason_of_202(&notice(202, Some(7), "Order Canceled"), 7),
-            None
+            answer_202(&notice(202, Some(7), "Order Canceled"), 7),
+            Answer202::NoReason
         );
     }
 
     #[test]
     fn a_notice_of_another_code_or_order_gives_none() {
-        assert_eq!(reason_of_202(&notice(201, Some(7), PRICE_CHECK), 7), None);
-        assert_eq!(reason_of_202(&notice(202, Some(8), PRICE_CHECK), 7), None);
-        assert_eq!(reason_of_202(&notice(202, None, PRICE_CHECK), 7), None);
+        for other in [
+            notice(201, Some(7), PRICE_CHECK),
+            notice(202, Some(8), PRICE_CHECK),
+            notice(202, None, PRICE_CHECK),
+        ] {
+            assert_eq!(answer_202(&other, 7), Answer202::NotThisOrder, "{other:?}");
+        }
     }
 
     #[test]
@@ -205,6 +242,26 @@ mod tests {
             timed_read(Some(Err(ibapi::Error::Shutdown)), || true),
             Read::Item(Err(ibapi::Error::Shutdown))
         ));
+    }
+
+    #[test]
+    fn plain_text_keeps_a_less_than_sign_that_starts_no_tag() {
+        assert_eq!(plain_text("a price < 5, use more"), "a price < 5, use more");
+        assert_eq!(plain_text("<5"), "<5");
+        assert_eq!(plain_text("a <= b"), "a <= b");
+    }
+
+    #[test]
+    fn plain_text_keeps_an_unclosed_tag_as_text() {
+        assert_eq!(plain_text("price <br then more"), "price <br then more");
+    }
+
+    #[test]
+    fn plain_text_turns_tags_into_spaces_and_leaves_entities() {
+        assert_eq!(plain_text("<b>a</b><br/>b<!-- x -->c"), "a b c");
+        assert_eq!(plain_text("a&amp;b &lt; c"), "a&amp;b &lt; c");
+        assert_eq!(plain_text("  \t a \n\n b  "), "a b");
+        assert_eq!(plain_text("<br>"), "");
     }
 
     #[test]

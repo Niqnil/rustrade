@@ -3395,6 +3395,24 @@ async fn test_the_account_stream_says_why_an_order_was_cancelled() {
     };
     let refused = ClientOrderId::new(format!("end-reason-refused-{stamp}"));
     let asked = ClientOrderId::new(format!("end-reason-asked-{stamp}"));
+    // Leave nothing working, whatever happened: run before any assertion or panic.
+    let cancel_listed = async || {
+        let open_orders = client
+            .fetch_open_orders(std::slice::from_ref(&aapl))
+            .await
+            .expect("fetch_open_orders failed");
+        for order in open_orders
+            .iter()
+            .filter(|order| order.key.cid == refused || order.key.cid == asked)
+        {
+            let _ = client
+                .cancel_order(rustrade_execution::order::OrderEvent {
+                    key: key_of(&order.key.cid),
+                    state: RequestCancel { id: None },
+                })
+                .await;
+        }
+    };
     let mut ids = Vec::new();
     for cid in [&refused, &asked] {
         println!("Placing limit order {cid}: BUY 1 AAPL @ $1.00 GTC");
@@ -3411,6 +3429,7 @@ async fn test_the_account_stream_says_why_an_order_was_cancelled() {
             })
             .await;
         let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+            cancel_listed().await;
             panic!("open of {cid} failed: {placed:?}");
         };
         ids.push(open.id.clone());
@@ -3472,22 +3491,7 @@ async fn test_the_account_stream_says_why_an_order_was_cancelled() {
     })
     .await;
 
-    // Leave nothing working, whatever happened.
-    let open_orders = client
-        .fetch_open_orders(std::slice::from_ref(&aapl))
-        .await
-        .expect("fetch_open_orders failed");
-    for order in open_orders
-        .iter()
-        .filter(|order| order.key.cid == refused || order.key.cid == asked)
-    {
-        let _ = client
-            .cancel_order(rustrade_execution::order::OrderEvent {
-                key: key_of(&order.key.cid),
-                state: RequestCancel { id: None },
-            })
-            .await;
-    }
+    cancel_listed().await;
 
     assert_eq!(
         ends.get(&asked),
