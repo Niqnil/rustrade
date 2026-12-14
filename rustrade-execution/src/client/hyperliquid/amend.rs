@@ -1217,6 +1217,65 @@ pub(super) mod tests {
             assert_eq!(carried.learnt(8002), Some(dec!(0.005)));
         }
 
+        /// A new limit order Hyperliquid answers waiting has no `oid` to look up, so a fill racing
+        /// the modify goes unchecked: the amend stands as made, and that is logged at `warn`.
+        #[tokio::test]
+        async fn a_limit_order_not_yet_named_is_not_checked_and_warns() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!("waitingForFill")).await;
+            let carried = CarriedFills::default();
+            let (log, _guard) = crate::test_log::capture_warnings();
+
+            let (state, _) = amend(&server, &carried, &price_amend()).await;
+
+            assert!(
+                log.text()
+                    .contains("not yet named: a fill racing it is not checked"),
+                "an unchecked limit order is warned of: {:?}",
+                log.text()
+            );
+            assert_eq!(
+                states(&state.unwrap()),
+                (
+                    VenueOrderId::ClientAssigned,
+                    Some(oid("8001")),
+                    dec!(0.02),
+                    dec!(0.005)
+                )
+            );
+            let (actions, lookups) = sent(&server).await;
+            assert_eq!((actions.len(), lookups), (1, 0));
+        }
+
+        /// A new trigger order waits for its trigger as a matter of course and cannot fill before
+        /// it, so nothing is warned of.
+        #[tokio::test]
+        async fn a_trigger_order_not_yet_named_is_not_warned_of() {
+            let server = MockServer::start().await;
+            modify_of(&server, 8001, json!("waitingForTrigger")).await;
+            let carried = CarriedFills::default();
+            let stop_limit = AmendTarget {
+                side: Side::Sell,
+                kind: OrderKind::StopLimit {
+                    trigger_price: dec!(1500),
+                },
+                price: Some(dec!(1490)),
+                time_in_force: TimeInForce::Unreported,
+                ..current()
+            };
+            let patch = AmendPatch::default()
+                .with_trigger_price(dec!(1450))
+                .with_price(dec!(1440));
+            let (log, _guard) = crate::test_log::capture_warnings();
+
+            let (state, _) = amend(&server, &carried, &request(stop_limit, patch)).await;
+
+            assert_eq!(log.text(), "", "a waiting trigger order is not warned of");
+            assert_eq!(state.unwrap().open.id, VenueOrderId::ClientAssigned);
+            let (actions, lookups) = sent(&server).await;
+            assert_eq!((actions.len(), lookups), (1, 0));
+        }
+
         /// 0.007 more filled before the cancel: the new order of 0.015 is modified to the 0.008
         /// the amended total leaves.
         #[tokio::test]
