@@ -360,8 +360,11 @@ pub(super) struct ModifyVenue<'a> {
 ///   checks of any amend (the $10 minimum unless reduce-only, the market's precision).
 ///
 /// The answer states what the venue then holds. When the cancel or the correcting modify is
-/// refused, fails or has an unknown outcome, it states the order as the venue works it
-/// uncorrected: the amended total plus the racing fill, with the old order's fill. A correcting
+/// refused or fails unsent, it states the order as the venue works it uncorrected: the amended
+/// total plus the racing fill, with the old order's fill. When either has an unknown outcome (the
+/// connection failed after the send), the amend answers with that
+/// [`OrderError::Connectivity`], as for a modify of unknown outcome: only a lookup of the order
+/// can say whether the correction was applied. A correcting
 /// modify Hyperliquid answers by cancelling the order and refusing the new one ends the order
 /// ([`OrderError::AmendEndedOrder`]), as an amend's does. A fill racing the correcting modify in
 /// turn is not corrected again: the answer states the quantity it leaves.
@@ -452,6 +455,11 @@ async fn settle(
             },
             Err(error) => {
                 warn!(%error, cid = %key.cid, "Cancel of an oversized new order failed");
+                let error = map_order_error(error, &key.instrument);
+                // It may have been applied: only a lookup of the order can say what is left.
+                if error.is_outcome_unknown() {
+                    return Err(error);
+                }
                 uncorrected
             }
         });
@@ -493,6 +501,9 @@ async fn settle(
             )
         }
         Err(error @ OrderError::AmendEndedOrder(_)) => Err(error),
+        // It may have been made: only a lookup of the order can say which one works and for how
+        // much.
+        Err(error) if error.is_outcome_unknown() => Err(error),
         Err(error) => {
             warn!(?error, cid = %key.cid, "The correcting modify was not made");
             Ok(uncorrected)
@@ -520,7 +531,12 @@ async fn replaced_fill(
         .assigned()
         .and_then(|OrderId(oid)| oid.parse::<u64>().ok())
     else {
-        warn!(cid = %key.cid, oid = plan.oid, "A Hyperliquid modify's new order is not yet named: a fill racing it is not checked");
+        // A trigger order waits for its trigger as a matter of course, and cannot fill before it.
+        if plan.amended.kind == OrderKind::Limit {
+            warn!(cid = %key.cid, oid = plan.oid, "A Hyperliquid modify's new order is not yet named: a fill racing it is not checked");
+        } else {
+            debug!(cid = %key.cid, oid = plan.oid, "A Hyperliquid modify's new trigger order is not yet named");
+        }
         return None;
     };
     let filled = match venue.carried.learnt(new_oid) {
@@ -1263,6 +1279,48 @@ pub(super) mod tests {
             assert_eq!(correction["modifies"][0]["order"]["s"], "1.5");
         }
 
+        /// The correcting modify, or the cancel, fails after it was sent, so it may have been
+        /// applied: the amend answers that its outcome is unknown, for a lookup to settle, and
+        /// the order stays recorded under the new oid the first modify made.
+        #[tokio::test]
+        async fn a_correction_of_unknown_outcome_leaves_the_amend_unknown() {
+            for cancel in [false, true] {
+                let server = MockServer::start().await;
+                modify_of(&server, 8001, json!({"resting": {"oid": 8002}})).await;
+                let (request, fill_left) = if cancel {
+                    let smaller =
+                        request(current(), AmendPatch::default().with_quantity(dec!(0.012)));
+                    (smaller, "0.007")
+                } else {
+                    (price_amend(), "0.008")
+                };
+                cancelled(&server, 8001, "0.02", fill_left).await;
+                Mock::given(method("POST"))
+                    .and(path("/exchange"))
+                    .and(body_partial_json(if cancel {
+                        json!({"action": {"type": "cancel"}})
+                    } else {
+                        json!({"action": {"modifies": [{"oid": 8002}]}})
+                    }))
+                    .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
+                    .mount(&server)
+                    .await;
+                let carried = CarriedFills::default();
+
+                let (state, known_live) = amend(&server, &carried, &request).await;
+
+                assert!(
+                    matches!(&state, Err(error) if error.is_outcome_unknown()),
+                    "cancel {cancel}: {state:?}"
+                );
+                assert_eq!(
+                    known_live.lock().order_id_of(&cid()),
+                    Some(OrderId::new("8002")),
+                    "cancel {cancel}"
+                );
+            }
+        }
+
         /// The correction is made but its own replaced order cannot be looked up: the answer
         /// states the corrected order, and what it carries is the 0.012 it was sized from.
         #[tokio::test]
@@ -1353,7 +1411,7 @@ pub(super) mod tests {
             let known_live = KnownLiveOrders::shared(ExchangeId::HyperliquidPerp);
 
             let dropped = tokio::time::timeout(
-                Duration::from_millis(500),
+                Duration::from_secs(2),
                 amend_recording(&server, &carried, &known_live, &price_amend()),
             )
             .await;

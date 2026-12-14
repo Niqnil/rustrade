@@ -1012,16 +1012,18 @@ impl ExecutionClient for HyperliquidClient {
     /// order filled in the end, from the account stream when it has read the modify or else from
     /// one `orderStatus` request, and when more filled it modifies the new order down to what the
     /// new total leaves, or cancels it when nothing is left. The answer states what the venue then
-    /// holds: the new total, or, when that correction is refused or fails, the order as the venue
-    /// works it, its quantity above the new total by the racing fill so that the order stays
-    /// tracked to its end. A fill racing the correcting modify in turn is stated in the answer,
-    /// not corrected again.
+    /// holds: the new total, or, when that correction is refused or fails unsent, the order as the
+    /// venue works it, its quantity above the new total by the racing fill so that the order stays
+    /// tracked to its end. When the correction's outcome is unknown (the connection failed after
+    /// the send), the amend answers [`OrderError::Connectivity`]: a lookup of the order says what
+    /// the venue holds. A fill racing the correcting modify in turn is stated in the answer, not
+    /// corrected again.
     ///
-    /// Not checked, so a racing fill stays uncorrected and unstated, logged at `warn`: a new order
-    /// Hyperliquid answers waiting (not yet named), and an old order whose fill cannot be learnt
-    /// (the request fails, or its record does not read as cancelled). The check and the
-    /// correction add up to three requests after the modify, all within the caller's timeout for
-    /// the amend.
+    /// Not checked, so a racing fill stays uncorrected and unstated, logged at `warn`: a new
+    /// limit order Hyperliquid answers waiting (not yet named), and an old order whose fill
+    /// cannot be learnt (the request fails, or its record does not read as cancelled or reads as
+    /// filled less than the amend was sized from). The check and the correction add up to three
+    /// requests after the modify, all within the caller's timeout for the amend.
     ///
     /// # Answers
     /// - **Made**: the order under its new `oid`, or under its cloid while Hyperliquid answers it
