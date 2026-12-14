@@ -6403,18 +6403,13 @@ fn alpaca_cid(client_order_id: Option<&str>, order_id: &str, replaces: bool) -> 
 /// already: an id kept whole shares that storage rather than copying it.
 fn alpaca_stream_cid(order: &AlpacaOrderWs<'_>) -> ClientOrderId {
     let wire = order.client_order_id.as_ref().unwrap_or(&order.id);
-    ClientOrderId(logical_smol_cid(wire, order.replaces.is_some()))
-}
-
-/// [`amend::logical_cid`] of `wire`, sharing `wire`'s storage when the id is kept whole.
-fn logical_smol_cid(wire: &SmolStr, replaces: bool) -> SmolStr {
-    let logical = amend::logical_cid(wire, replaces);
+    let logical = amend::logical_cid(wire, order.replaces.is_some());
     // A `SmolStr` clone shares a long id rather than copying it.
-    if logical.len() == wire.len() {
+    ClientOrderId(if logical.len() == wire.len() {
         wire.clone()
     } else {
         SmolStr::new(logical)
-    }
+    })
 }
 
 /// [`convert_open_order`] without the `warn!`.
@@ -7537,9 +7532,7 @@ fn with_reported_cid<AssetKey, InstrumentKey>(
     order: &AlpacaOrderWs<'_>,
 ) -> Trade<AssetKey, InstrumentKey> {
     match order.client_order_id.as_ref() {
-        Some(wire) if !wire.is_empty() => trade.with_client_order_id(ClientOrderId(
-            logical_smol_cid(wire, order.replaces.is_some()),
-        )),
+        Some(wire) if !wire.is_empty() => trade.with_client_order_id(alpaca_stream_cid(order)),
         _ => trade,
     }
 }
@@ -9349,6 +9342,8 @@ mod tests {
             (Some(placed), true),
             (Some(derived.as_str()), false),
             (Some(derived.as_str()), true),
+            (Some(""), false),
+            (Some(""), true),
         ] {
             let order = AlpacaOrderWs {
                 id: SmolStr::new(order_id),
@@ -9363,7 +9358,8 @@ mod tests {
                 "{cid:?}, replaces {replaces}"
             );
             let wire = order.client_order_id.as_ref().unwrap_or(&order.id);
-            if stream.0.len() == wire.len() {
+            // An id of 23 bytes or fewer is held inline, so a clone of it is a copy.
+            if wire.is_heap_allocated() && stream.0.len() == wire.len() {
                 assert_eq!(
                     stream.0.as_ptr(),
                     wire.as_ptr(),
