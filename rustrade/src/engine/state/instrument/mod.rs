@@ -4055,6 +4055,37 @@ mod tests {
         assert_eq!(state.tear_sheet.fills_unmatched, 0);
     }
 
+    /// An order acknowledged before its cancel already has its venue id indexed: the cancel's
+    /// answer only retires it, leaving its routing to the retired-order map, and re-indexes
+    /// nothing.
+    #[test]
+    fn a_cancel_answer_for_an_acknowledged_order_re_indexes_nothing() {
+        let (cid, exchange_id, position_id) = (
+            ClientOrderId::new("cid-1"),
+            OrderId::new("oid-1"),
+            PositionId::new("strategy-chosen"),
+        );
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &exchange_id, Some(&position_id));
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(CancelInFlight::new(
+                Some(Open::new(
+                    VenueOrderId::Assigned(exchange_id.clone()),
+                    TIME,
+                    Decimal::ZERO,
+                )),
+                TIME_SENT,
+            )),
+        )));
+
+        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id), &[]);
+
+        assert!(!state.position_ids.contains_key(&cid));
+        assert!(!state.exchange_id_to_cid.contains_key(&exchange_id));
+        assert_eq!(state.retired_routing.get(&exchange_id), Some(&position_id));
+    }
+
     /// The fills a cancel answer replays are applied as any fill is, and what they did comes back
     /// to the caller: here, the position the parked fill closed.
     #[test]

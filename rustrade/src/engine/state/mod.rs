@@ -1124,6 +1124,76 @@ mod tests {
         assert_eq!(state.trading, before.trading);
     }
 
+    /// A cancel's answer on the account stream reaches the order's instrument: the cancelled
+    /// order is no longer tracked.
+    #[test]
+    fn a_cancel_answer_ends_the_order_on_its_instrument() {
+        use crate::engine::state::{
+            global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
+        };
+        use jiff::Timestamp;
+        use rustrade_execution::order::{
+            Order, OrderKey, OrderKind, TimeInForce,
+            id::{OrderId, StrategyId},
+            request::OrderResponseCancel,
+            state::{CancelInFlight, Cancelled, OpenInFlight, OrderState},
+        };
+        use rustrade_instrument::Side;
+
+        let instruments = IndexedInstruments::new([test_instrument(EXECUTION, "btc", "usdt")]);
+        let mut state: EngineState<DefaultGlobalData, DefaultInstrumentMarketData> =
+            EngineState::builder(&instruments, DefaultGlobalData, |_| {
+                DefaultInstrumentMarketData::default()
+            })
+            .build();
+        let key = OrderKey {
+            exchange: ExchangeIndex::new(0),
+            instrument: InstrumentIndex::new(0),
+            strategy: StrategyId::new("strategy"),
+            cid: ClientOrderId::new("cid-1"),
+        };
+        let order = |state| Order {
+            key: key.clone(),
+            side: Side::Buy,
+            price: Some(Decimal::ONE),
+            quantity: Decimal::ONE,
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            state,
+        };
+        let instrument = state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex::new(0));
+        instrument.update_from_state_only_snapshot(Snapshot(&order(OrderState::active(
+            OpenInFlight::new(Timestamp::MIN),
+        ))));
+        instrument.update_from_state_only_snapshot(Snapshot(&order(OrderState::active(
+            CancelInFlight::new(None, Timestamp::MIN),
+        ))));
+        assert!(instrument.orders.0.contains_key(&key.cid), "precondition");
+
+        state.update_from_account(&AccountEvent::new(
+            ExchangeIndex::new(0),
+            AccountEventKind::OrderCancelled(OrderResponseCancel {
+                key: key.clone(),
+                state: Ok(Cancelled::new(
+                    OrderId::new("oid-1"),
+                    Timestamp::MIN,
+                    Some(Decimal::ZERO),
+                )),
+            }),
+        ));
+
+        assert!(
+            !state
+                .instruments
+                .instrument_index(&InstrumentIndex::new(0))
+                .orders
+                .0
+                .contains_key(&key.cid)
+        );
+    }
+
     /// A notice, rising risk or not, attributed or not, changes no engine state.
     #[test]
     fn a_notice_changes_no_state() {
