@@ -768,6 +768,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fill that arrives before its order's ack is replayed when the engine cancelled the order
+  first** (`rustrade`, #1235, #1236; **breaking**). Under `OmsMode::Hedging`, such a fill is held
+  until a report names the order's venue order id. Once the engine had sent a cancel before the
+  open's ack, the ack no longer released it, a later fill of the order opened a position under
+  its raw venue order id, and a cancel answer that ended the order dropped the held fills, though
+  it names the order they belong to. The balance then moved while the position did not. An order
+  cancelled before its ack now awaits its venue order id as an unanswered open does: the open's
+  ack, working or ended, replays its held fills, and so does an `Ok(Cancelled)` answer naming the
+  venue's own order id. An error answer to such a cancel that ends the order or refuses the
+  cancel names no venue order, so it still drops the held fills; the Hyperliquid clients refuse a
+  cancel of an order the venue has not yet named this way. An error leaving the outcome unknown
+  keeps them. `InstrumentState::update_from_cancel_response` now returns
+  an `AccountEventApplied` for the fills it replays, which `EngineState::update_from_account`
+  passes on.
+
 - **A Hyperliquid cancel of an order no longer live, as testnet answers it** (`rustrade-execution`,
   feature `hyperliquid`). Hyperliquid appends the asset's index to "Order was never placed, already
   canceled, or filled." (" asset=4"), which the clients read as a refusal of the cancel
