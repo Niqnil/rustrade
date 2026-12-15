@@ -45,23 +45,25 @@ use super::restatement::{
     BalanceRestatement, SharedStreamClock, StreamClock, restate, restatement_time,
 };
 use super::rules::RulesLoader;
-use super::server_time::{ServerTime, SigningClock, default_server_time_sync, read_server_time};
+use super::server_time::{
+    self, ServerTime, SigningClock, default_server_time_sync, read_server_time,
+};
 use super::shared::{
     AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
-    BinanceTimeInForce, CONNECT_TIMEOUT_SECS, CallerText, Disconnect, DisconnectOnDrop,
-    ExecutionReport, FILL_RECOVERY_TIMEOUT_SECS, HEARTBEAT_TIMEOUT_SECS, HandshakeRefusal,
-    MyTradesFrom, ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS, OpenOrderListing,
-    PlacementResponse, RateLimitTracker, RequestKind, SharedDedupCache, UnhandledEvents,
-    UnrecoveredFills, UnsubscribeOnDrop, UserDataFrame, WeightPool, account_position_time,
-    answer_time, binance_filled_qty, classify_order_kind_tif, classify_rest_order_error,
-    classify_rest_query_error, classify_rest_symbol_query_error, classify_ws_order_error,
-    convert_ended_order, convert_execution_report, convert_open_order_listing,
-    convert_open_order_owned_symbol, convert_order_report, dedup_key_from_event, disconnect_error,
-    disconnect_lookback, drop_after, gap_failed, gap_time, is_duplicate, is_unknown_order,
-    log_unhandled_event, log_unrecognised_frame, new_dedup_cache, parse_user_data_frame,
-    placed_order_state, recovered_order_cids, recovered_order_totals, response_decode_error,
-    rest_agent, rest_call_with_retry, rest_read_with_retry, retry_or_end, trailing_params, unix_ms,
-    unreadable_answer,
+    BinanceTimeInForce, CONNECT_TIMEOUT_SECS, CallerText, DEFAULT_REST_TIMEOUT, Disconnect,
+    DisconnectOnDrop, ExecutionReport, FILL_RECOVERY_TIMEOUT_SECS, HEARTBEAT_TIMEOUT_SECS,
+    HandshakeRefusal, MyTradesFrom, ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS,
+    OpenOrderListing, PlacementResponse, RateLimitTracker, RequestKind, SharedDedupCache,
+    UnhandledEvents, UnrecoveredFills, UnsubscribeOnDrop, UserDataFrame, WeightPool,
+    account_position_time, answer_time, binance_filled_qty, classify_order_kind_tif,
+    classify_rest_order_error, classify_rest_query_error, classify_rest_symbol_query_error,
+    classify_ws_order_error, convert_ended_order, convert_execution_report,
+    convert_open_order_listing, convert_open_order_owned_symbol, convert_order_report,
+    dedup_key_from_event, disconnect_error, disconnect_lookback, drop_after, gap_failed, gap_time,
+    is_duplicate, is_unknown_order, log_unhandled_event, log_unrecognised_frame, new_dedup_cache,
+    parse_user_data_frame, placed_order_state, recovered_order_cids, recovered_order_totals,
+    response_decode_error, rest_agent, rest_call_with_retry, rest_read_with_retry, retry_or_end,
+    sdk_timeout_ms, trailing_params, unix_ms, unreadable_answer,
 };
 use crate::client::listed_order::ListedOrder;
 use crate::client::log_excerpt::frame_excerpt;
@@ -175,6 +177,34 @@ pub struct BinanceSpotConfig {
     /// [`BinanceSpot::host_clock_lead`](crate::client::binance::BinanceSpot::host_clock_lead).
     #[serde(default = "crate::client::binance::server_time::default_server_time_sync")]
     pub server_time_sync: bool,
+
+    /// How long one attempt at a REST request may take, from connecting to the last byte of its
+    /// answer, for every REST request but a cancel-replace: the exchange-information and
+    /// server-time reads, order and fill lookups, balance and commission reads. Orders and cancels
+    /// go over the WebSocket API, and a cancel-replace keeps its own 5 s bound and is never sent
+    /// twice. [`DEFAULT_REST_TIMEOUT`] by default.
+    ///
+    /// binance-sdk tries a GET again after a failed connection or a timeout, up to three tries
+    /// with waits of 1 s and 2 s between them (and once more, at once, when an answer's body
+    /// cannot be read), so one request can take several times this before it fails. An answer
+    /// with an error status is not tried again. The server-time read, which signed requests wait
+    /// on before the client's first, after a suspend and after a `-1021`, is allowed that whole
+    /// budget: about 24 s at the default. Before the first request and after a suspend, a request
+    /// (an order or cancel included) is sent only after the read, so a caller that bounds it more
+    /// tightly, as an execution manager does with its `request_timeout`, ends it unsent, and the
+    /// manager handles its outcome as unknown. After a `-1021` the read comes before the refusal
+    /// is returned, so such a bound turns that refusal into an unknown outcome.
+    ///
+    /// A host far from Binance or behind an HTTPS proxy, which needs TCP, the proxy's `CONNECT`
+    /// and the TLS handshake before a request on a new connection is sent, may need more than
+    /// the default. Zero ends every request at once, so each one fails with a timeout.
+    /// Deserialised from whole milliseconds, under `rest_timeout_ms`.
+    #[serde(
+        rename = "rest_timeout_ms",
+        default = "crate::client::binance::shared::default_rest_timeout",
+        deserialize_with = "crate::client::duration_millis::deserialize"
+    )]
+    pub rest_timeout: Duration,
 }
 
 /// Serde default for [`BinanceSpotConfig::testnet`]: an absent `testnet` field deserializes to the
@@ -195,6 +225,7 @@ impl std::fmt::Debug for BinanceSpotConfig {
             .field("testnet", &self.testnet)
             .field("pre_send_rules", &self.pre_send_rules)
             .field("server_time_sync", &self.server_time_sync)
+            .field("rest_timeout", &self.rest_timeout)
             .finish()
     }
 }
@@ -214,6 +245,7 @@ impl BinanceSpotConfig {
             testnet: true,
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
+            rest_timeout: DEFAULT_REST_TIMEOUT,
         }
     }
 
@@ -232,6 +264,14 @@ impl BinanceSpotConfig {
         self
     }
 
+    /// Set how long one attempt at a REST request other than a cancel-replace may take
+    /// ([`rest_timeout`](Self::rest_timeout)).
+    #[must_use]
+    pub fn with_rest_timeout(mut self, rest_timeout: Duration) -> Self {
+        self.rest_timeout = rest_timeout;
+        self
+    }
+
     /// Create a config targeting Binance Spot's **production** endpoints.
     ///
     /// ⚠️ Production trades execute against the live account with **real funds**. Prefer
@@ -243,6 +283,7 @@ impl BinanceSpotConfig {
             testnet: false,
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
+            rest_timeout: DEFAULT_REST_TIMEOUT,
         }
     }
 
@@ -597,10 +638,18 @@ impl BinanceSpot {
         }
     }
 
+    /// The REST client for every request but a cancel-replace, and the time a server-time read
+    /// through it is allowed ([`server_time::read_timeout`]).
+    ///
     /// # Panics
     /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
-    fn build_rest(config: &BinanceSpotConfig, signing: Option<&SigningClock>) -> Arc<RestApi> {
-        Self::rest_client(config, Self::rest_config_builder(config, signing))
+    fn build_rest(
+        config: &BinanceSpotConfig,
+        signing: Option<&SigningClock>,
+    ) -> (Arc<RestApi>, Duration) {
+        let rest_config = Self::build_rest_config(Self::rest_config_builder(config, signing));
+        let read_timeout = server_time::read_timeout(&rest_config);
+        (Self::rest_api(config, rest_config), read_timeout)
     }
 
     /// The REST client for order requests sent over REST, a cancel-replace: to the same API as
@@ -630,7 +679,8 @@ impl BinanceSpot {
             .retries(0)
     }
 
-    /// A REST configuration signed with `config`'s credentials, on `signing`'s clock when set.
+    /// A REST configuration signed with `config`'s credentials, on `signing`'s clock when set, each
+    /// attempt bounded by [`rest_timeout`](BinanceSpotConfig::rest_timeout).
     fn rest_config_builder(
         config: &BinanceSpotConfig,
         signing: Option<&SigningClock>,
@@ -638,6 +688,7 @@ impl BinanceSpot {
         let builder = ConfigurationRestApi::builder()
             .api_key(config.api_key.clone())
             .api_secret(config.secret_key.clone())
+            .timeout(sdk_timeout_ms(config.rest_timeout))
             .agent(rest_agent());
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
@@ -646,14 +697,26 @@ impl BinanceSpot {
     }
 
     /// The REST client `builder` configures, on `config`'s network.
-    #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
     fn rest_client(
         config: &BinanceSpotConfig,
         builder: ConfigurationRestApiBuilder,
     ) -> Arc<RestApi> {
-        let rest_config = builder
+        Self::rest_api(config, Self::build_rest_config(builder))
+    }
+
+    /// The REST configuration `builder` describes.
+    ///
+    /// # Panics
+    /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
+    #[allow(clippy::expect_used)] // Documented panic: invalid credentials detected at startup
+    fn build_rest_config(builder: ConfigurationRestApiBuilder) -> ConfigurationRestApi {
+        builder
             .build()
-            .expect("failed to build Binance REST configuration");
+            .expect("failed to build Binance REST configuration")
+    }
+
+    /// The REST client on `rest_config`, on `config`'s network.
+    fn rest_api(config: &BinanceSpotConfig, rest_config: ConfigurationRestApi) -> Arc<RestApi> {
         Arc::new(if config.testnet {
             SpotRestApi::testnet(rest_config)
         } else {
@@ -1282,12 +1345,13 @@ impl ExecutionClient for BinanceSpot {
     /// (e.g. empty or malformed API key/secret).
     fn new(config: Self::Config) -> Self {
         let signing = config.server_time_sync.then(SigningClock::default);
-        let rest = Self::build_rest(&config, signing.as_ref());
+        let (rest, read_timeout) = Self::build_rest(&config, signing.as_ref());
         let ws_handle = Self::build_ws_handle(&config, signing.as_ref());
         let order_rest = Self::build_order_rest(&config, signing.as_ref());
         // `GET /api/v3/time` is unsigned, so the client that signs with the clock reads it.
-        let server_time =
-            signing.map(|signing| ServerTime::new(signing, read_server_time(Arc::clone(&rest))));
+        let server_time = signing.map(|signing| {
+            ServerTime::new(signing, read_server_time(Arc::clone(&rest)), read_timeout)
+        });
         let rate_limiter =
             Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(server_time));
         let rules = Arc::new(RulesLoader::new(
@@ -7342,10 +7406,13 @@ mod tests {
                 Box::pin(async { Ok(i64::try_from(unix_ms()).unwrap()) })
             })
         };
-        client.rate_limiter = Arc::new(
-            RateLimitTracker::new(WeightPool::Spot)
-                .with_server_time(Some(ServerTime::new(SigningClock::default(), read))),
-        );
+        client.rate_limiter = Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(
+            Some(ServerTime::new(
+                SigningClock::default(),
+                read,
+                crate::client::binance::server_time::TEST_READ_TIMEOUT,
+            )),
+        ));
         let instrument = InstrumentNameExchange::new("BTCUSDT");
         let open = crate::order::OrderEvent {
             key: OrderKey {
@@ -9020,6 +9087,39 @@ mod tests {
         assert_eq!(order.retries, 0);
     }
 
+    /// The REST client for everything but a cancel-replace takes the config's `rest_timeout`, 5 s
+    /// unless set, as the docs state; the cancel-replace client keeps its own bound.
+    #[test]
+    fn the_rest_timeout_bounds_every_rest_request_but_a_cancel_replace() {
+        assert_eq!(DEFAULT_REST_TIMEOUT, Duration::from_secs(5));
+        let timeouts = |config: &BinanceSpotConfig| {
+            let rest = BinanceSpot::rest_config_builder(config, None)
+                .build()
+                .unwrap();
+            let order = BinanceSpot::order_rest_config_builder(config, None)
+                .build()
+                .unwrap();
+            (rest.timeout, order.timeout)
+        };
+        let config = BinanceSpotConfig::new("key".into(), "secret".into());
+        assert_eq!(timeouts(&config), (5_000, ORDER_REST_TIMEOUT_MS));
+
+        let config = config.with_rest_timeout(Duration::from_millis(12_500));
+        assert_eq!(timeouts(&config), (12_500, ORDER_REST_TIMEOUT_MS));
+    }
+
+    /// `rest_timeout` is read from whole milliseconds under `rest_timeout_ms`, and is 5 s when
+    /// absent.
+    #[test]
+    fn the_rest_timeout_deserialises_from_milliseconds() {
+        let read = |json: &str| serde_json::from_str::<BinanceSpotConfig>(json).unwrap();
+
+        let config = read(r#"{"api_key":"k","secret_key":"s"}"#);
+        assert_eq!(config.rest_timeout, DEFAULT_REST_TIMEOUT);
+        let config = read(r#"{"api_key":"k","secret_key":"s","rest_timeout_ms":8000}"#);
+        assert_eq!(config.rest_timeout, Duration::from_secs(8));
+    }
+
     /// The WS-API session signs as the REST clients do, and connects over this crate's TLS rather
     /// than the SDK's default.
     #[test]
@@ -9131,10 +9231,13 @@ mod tests {
         let host_ms = Timestamp::now().as_millisecond();
         let read: crate::client::binance::server_time::ReadServerTime =
             Arc::new(move || Box::pin(async move { Ok(host_ms - 2_000) }));
-        client.rate_limiter = Arc::new(
-            RateLimitTracker::new(WeightPool::Spot)
-                .with_server_time(Some(ServerTime::new(SigningClock::default(), read))),
-        );
+        client.rate_limiter = Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(
+            Some(ServerTime::new(
+                SigningClock::default(),
+                read,
+                crate::client::binance::server_time::TEST_READ_TIMEOUT,
+            )),
+        ));
         client
             .rate_limiter
             .wait_if_blocked(RequestKind::Query)

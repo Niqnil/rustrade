@@ -118,7 +118,7 @@ pub(crate) mod listed_order;
 
 // A config timeout read (and for IBKR also written) as whole milliseconds. Gated on the clients
 // that use it.
-#[cfg(any(feature = "alpaca", feature = "ibkr"))]
+#[cfg(any(feature = "alpaca", feature = "binance", feature = "ibkr"))]
 pub(crate) mod duration_millis;
 
 // Excerpts of venue text for log lines. Gated on the clients that use it.

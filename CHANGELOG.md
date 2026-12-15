@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A settable REST timeout for the Binance clients** (`rustrade-execution`, feature `binance`,
+  #1255). `BinanceSpotConfig::rest_timeout` and `BinanceMarginConfig::rest_timeout` (builder
+  `with_rest_timeout`, `rest_timeout_ms` in a config file) bound each attempt at every REST
+  request but an order's: on spot all but a cancel-replace, on margin all but new orders and
+  cancels, which keep their 5 s bound and are never sent twice. The default,
+  `DEFAULT_REST_TIMEOUT`, is 5 s; these requests used to take binance-sdk's 1 s, too short for a
+  host far from Binance or behind an HTTPS proxy to open a new connection in. binance-sdk still
+  tries a failed read up to three times with waits of 1 s and 2 s between tries. The server-time
+  read, which signed requests wait on before the client's first, after a suspend and after a
+  `-1021`, is now allowed that whole budget (about 24 s at the default) rather than a fixed 5 s.
+
 - **A venue's order rules can exempt reduce-only orders from the minimum notional**
   (`rustrade-execution`, #1226). `OrderRules::min_notional_scope` (`MinNotionalScope`:
   `AllOrders` by default, or `ExceptReduceOnly`) says which orders the minimum of `notional` and
@@ -518,6 +529,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after another frame is logged, not attached. Order lookups still read no reason.
 
 ### Changed
+
+- **Binance REST requests other than orders now wait up to 5 s per attempt, not 1 s, and the
+  server-time read up to about 24 s, not 5 s** (`rustrade-execution`, feature `binance`, #1255;
+  details under Added). A caller whose own bound on an order or cancel is shorter than the read
+  ends a first request, or one after a suspend, unsent with an unknown outcome, and turns a
+  `-1021` refusal into an unknown outcome.
 
 - **`binance-sdk` 80.1.0 → 81.2.0, built without the system OpenSSL** (`rustrade-execution`,
   feature `binance`; **breaking** for an application that also depends on binance-sdk itself).
