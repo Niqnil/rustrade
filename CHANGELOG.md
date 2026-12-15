@@ -330,10 +330,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An amend whose refusal ended the order** (`rustrade-execution`, `rustrade`; **breaking** at run
   time). The new `OrderError::AmendEndedOrder` answers an amend the venue refused while ending the
   order, as a venue that cancels an order before placing it again with the new terms does when it
-  refuses the new one. `ExecutionClient::amend_order`'s contract names it as the one exception to
-  "refused means unchanged", and the engine retires the order on it. The order is reported ended
-  with the new `EndReason::AmendRefused`. A caller that reads an amend's answer itself must treat
-  this error as the order's end, not keep the order as it was.
+  refuses the new one, or one that refuses an amend by cancelling the order.
+  `ExecutionClient::amend_order`'s contract names it as the one exception to "refused means
+  unchanged", and the engine retires the order on it. The order is reported ended with the new
+  `EndReason::AmendRefused`. A caller that reads an amend's answer itself must treat this error as
+  the order's end, not keep the order as it was.
 
 - **Amend priority and cancel-first amends in the simulated venue** (`rustrade-execution`). The new
   `AmendPriority::Lost` says every amend sends the order to the back of the queue, as on a venue
@@ -347,23 +348,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a price outside the band, a value off the precision), and changes through `modify_externally`,
   still leave the order as it was.
 
-- **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient`
-  now declares and carries amends through IB's modify, sent under the order's IB order id: the
-  price, the total quantity (up or down) and the trigger price, several at once. The order keeps
-  its IB order id; its place in the queue is the routed exchange's rule, so it is declared
-  unknown. IB sends no answer of its own to a modify, so the client takes the order sent back with
-  the amended values and a validated status as made, an error naming the order as refused (the
-  order unchanged), and silence for 10 seconds, a lost connection or a hold notice (399, 404) as
-  unknown, for the manager's lookup to settle. IB sends an amend that reaches it while it still
-  processes an earlier one back with its requested terms and `PendingSubmit` before validating
-  it, and may then refuse it: such terms are never taken as the order's, by the amend's answer,
-  the account stream or `fetch_open_orders` (which reports the terms held), and
-  `fetch_order_status` reports such an order `Unknown`, so the lookup asks again. IB's 104,
-  "Can't modify a filled order", which IB also sends for a cancelled order, is
-  `ApiError::OrderNotLive`. Trailing stops are refused unsent
-  (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was placed
-  with while IB has since trailed it. Only the API client that placed an order can modify it, and
-  a field set on the order by hand in TWS is not carried by the amend.
+- **IBKR amends a working order in place** (`rustrade-execution`, feature `ibkr`). `IbkrClient` now
+  declares and carries amends through IB's modify, sent under the order's IB order id: the price,
+  the total quantity (up or down) and the trigger price, several at once. The order keeps its IB
+  order id; its place in the queue is the routed exchange's rule, so it is declared unknown. IB
+  sends no answer of its own to a modify, so the client takes the order sent back with the amended
+  values as `Submitted`, or in another validated status with nothing contrary for a second after it
+  (an order IB holds, such as one outside the session, never becomes `Submitted`), as made; an error
+  naming the order as refused (the order unchanged); and silence for 10 seconds, a lost connection
+  or a hold notice (399, 404) as unknown, for the manager's lookup to settle. IB refuses a modify
+  its price check rejects (a price far through the market) by cancelling the working order, after
+  echoing the new terms: once IB reports cancelling the order during the amend, the refusal (201,
+  104) or the order's end that follows answers `OrderError::AmendEndedOrder`, and any other error
+  leaves the outcome unknown. An amend of an order IB holds, such as a stop waiting for its trigger,
+  is answered a second after IB's echo. IB sends an amend that reaches it while it still processes
+  an earlier one back with its requested terms and `PendingSubmit` before validating it, and may
+  then refuse it: such terms are never taken as the order's, by the amend's answer, the account
+  stream or `fetch_open_orders` (which reports the terms held), and `fetch_order_status` reports
+  such an order `Unknown`, so the lookup asks again. IB's 104, "Can't modify a filled order", which
+  IB also sends for a cancelled order, is `ApiError::OrderNotLive`. Trailing stops are refused
+  unsent (`AmendRefusal::NotOnKind`), since the order would be sent again with the stop it was
+  placed with while IB has since trailed it. Only the API client that placed an order can modify it,
+  and a field set on the order by hand in TWS is not carried by the amend.
 
 - **Binance spot amends a resting order's quantity in place** (`rustrade-execution`, feature
   `binance`). `BinanceSpot` now declares and carries amends through Binance's keep-priority amend
@@ -502,7 +508,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `deserialize_with` function that turns a string into another type without copying it. `de_str`
   is built on it.
 
+- **The IBKR account stream says why IB cancelled an order** (`rustrade-execution`, #1213). IB
+  names the cause only in the error 202 it sends right after the order's `Cancelled` status. The
+  stream now holds each `Cancelled` report until the next frame (at most 200 ms), and when that is
+  the order's 202 with a reason, reports the reason as `EndReason::Other`, with any HTML removed,
+  on the `Cancelled`, or on the `Expired` the client reads from a day order's cancel. It replaces
+  `Requested`: a cancel this client asks for brings a 202 with no reason, so a reason means IB
+  ended the order for its own cause (its price check refusing an amend, for one). A 202 that comes
+  after another frame is logged, not attached. Order lookups still read no reason.
+
 ### Changed
+
+- **The IBKR client refuses a bracket order with an immediate-or-cancel or fill-or-kill time in
+  force** (`rustrade-execution`, feature `ibkr`, breaking, #1200).
+  `IbkrClient::open_bracket_order` now returns every leg `Inactive` with
+  `OrderError::UnsupportedTimeInForce` before anything is sent, as it already did for `AtClose`.
+  All three legs share the time in force, so the exits of such a bracket would end as soon as the
+  entry's fill released them, and an entry IB ended at once after filling in part was rolled back
+  as refused, its fill unreported. Send the entry as its own immediate order and place the exits
+  once it fills.
 
 - **The simulated venue answers a client's amend of an order queued for the open** while the
   session is closed with `AmendRefused(AmendRefusal::NotYetAccepted)`, as Alpaca does, in place of
@@ -752,6 +776,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs no code change where `EngineStateBuildError` is matched, since it is `#[non_exhaustive]`.
 
 ### Fixed
+
+- **A hedged fill reaches its order's position by the client order id it names when no report has
+  named the order's venue order id, and a refused cancel of an unanswered open keeps its held
+  fills** (`rustrade`, #1248, #1246; **breaking**). Under `OmsMode::Hedging`, a fill was routed to
+  its order's `PositionId` only by its venue order id. A fill of an order the venue accepted
+  without assigning an id (`VenueOrderId::ClientAssigned`, as Hyperliquid answers a trigger
+  order), arriving before any order update named that id, opened a position under its raw venue
+  order id, and so did a fill of such an order after it ended. When the lookups by venue order id
+  miss, a fill naming a client order id (`Trade::client_order_id`) is now routed by it:
+  - to the tracked order of that id whose venue order id no report has named, indexing the
+    fill's venue order id to it, after replaying the fills held under that id. A fill naming its
+    order before the open's answer is now routed at once instead of held;
+  - or to an order that retired with no venue order id indexed, kept in the new
+    `InstrumentState::retired_client_routing` (`#[serde(default)]`, bounded at
+    `MAX_RETIRED_ROUTING`).
+
+  The venue order id wins where the two disagree, so a client order id a venue reuses does not
+  pull an earlier order's late fill into a later order whose venue order id is known. Until it is,
+  the two cannot be told apart, and the fill goes to the later order. An order with no
+  `PositionId` chosen is not routed this way, and nothing is kept for an open the venue refused.
+
+  A cancel sent before the open's answer and refused removed the order and dropped its held
+  fills, and the open's answer then tracked it with no `PositionId`. The order now returns to
+  `OpenInFlight` with its open's own send time (#1252, below), so that answer replays them; the
+  Hyperliquid clients refuse such a cancel. An answer proving such an order ended keeps its
+  routing by client order id, so its fills naming that id reach its position; held fills naming
+  none are still dropped. To migrate, add `retired_client_routing` to an `InstrumentState` struct
+  literal.
+
+- **An open whose cancel is sent before its answer keeps its own send time, and the in-flight watch
+  flags it at its own deadline** (`rustrade`, `rustrade-execution`, #1252; **breaking**). Recording
+  a cancel over an `OpenInFlight` order replaced the open's send time with the cancel's, so a
+  refused cancel returned the order to `OpenInFlight` timed from the cancel: an overdue open was
+  flagged late, and an open already flagged was flagged again. `CancelInFlight` gains `open_sent:
+  Option<Timestamp>`, the open's send time, set only while `order` is `None`, read as `None` when
+  absent and left out when `None`, so saved state keeps its shape; a refused cancel restores
+  `OpenInFlight` with it. The in-flight watch now checks every request an order awaits: an open
+  whose cancel is in flight is flagged as `InFlightRequest::Open` at its own deadline, and the
+  cancel at its own, so an `InFlightOverdue` for an open can arrive while the order is
+  `CancelInFlight`. State saved before this change has no `open_sent` and times the open from the
+  cancel, as before. To migrate, add `open_sent` to a `CancelInFlight` struct literal (`None` unless
+  the cancel was sent over an unanswered open) and a third argument to `CancelInFlight::new`.
+
+- **An IBKR order that IB cancels before reporting it working is answered as cancelled, with what
+  it filled, not as a refusal** (`rustrade-execution`, feature `ibkr`, #1200). IB ends an
+  immediate-or-cancel or fill-or-kill order's unfilled remainder as `Cancelled`, and that can be
+  the first status the order's placement sees. `IbkrClient::open_order` answered it
+  `OrderError::Rejected` with reason "Cancelled", dropped the quantity IB reported filled, and
+  forgot the order's IB order id, so the order's executions could no longer be matched to it. It
+  now answers it `Cancelled` with the quantity filled (`Expired` for a good-till-date order placed
+  at or past its expiry), frees its client order id for reuse, and keeps the order's IB order id
+  for its executions. The account stream reports the same end alike (a day order ended as it is
+  placed is `Cancelled` on both, not `Expired`), and with IB's cause, which the answer cannot name:
+  IB gives it only after the status, on the stream. An immediate bracket, which this could not
+  report, is now refused (see Changed).
+
+- **A late fill of an order the venue accepted without an id, ended by a cancel or an expiry,
+  reaches the order's position** (`rustrade`, #1237, #1238). Under `OmsMode::Hedging`, a report
+  that first names the venue order id its order now holds, or that ends the order under that id,
+  now indexes it for fill routing, whatever state the report carries. A `Cancelled` or
+  `Expired` report of an order resting with no venue order id (`VenueOrderId::ClientAssigned`)
+  did not, so a fill arriving after it opened a position under its raw venue order id; nor did a
+  working report first naming the id, so that order's fills were routed by a scan of the open
+  orders. A report ending an order whose venue
+  order id was already indexed no longer writes it back into `InstrumentState::exchange_id_to_cid`
+  and `position_ids`: its routing for a late fill stays in `retired_routing`, as after a cancel.
+  An ack naming its order's id while only another order's fill is held no longer prunes the
+  routing tables a second time, and a report clones its order's `PositionId` only when it
+  indexes an id.
+
+- **A fill that arrives before its order's ack is replayed when the engine cancelled the order
+  first** (`rustrade`, #1235, #1236; **breaking**). Under `OmsMode::Hedging`, such a fill is held
+  until a report names the order's venue order id. Once the engine had sent a cancel before the
+  open's ack, the ack no longer released it, a later fill of the order opened a position under
+  its raw venue order id, and a cancel answer that ended the order dropped the held fills, though
+  it names the order they belong to. The balance then moved while the position did not. An order
+  cancelled before its ack now awaits its venue order id as an unanswered open does: the open's
+  ack, working or ended, replays its held fills, and so does an `Ok(Cancelled)` answer naming the
+  venue's own order id. An error answer to such a cancel that refuses it or proves the order
+  ended is covered by the #1248 / #1246 entry above; one leaving the outcome unknown keeps them.
+  `InstrumentState::update_from_cancel_response` now returns an `AccountEventApplied` for the
+  fills it replays, which `EngineState::update_from_account` passes on.
 
 - **A Hyperliquid cancel of an order no longer live, as testnet answers it** (`rustrade-execution`,
   feature `hyperliquid`). Hyperliquid appends the asset's index to "Order was never placed, already

@@ -850,8 +850,9 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// A venue that carries out an amend by cancelling the order and then placing it again with
     /// the new terms answers this way when the new order is refused, since the cancel stands.
     /// Hyperliquid does: see [`AmendSupport`](crate::order::amend::AmendSupport) as its client
-    /// declares it. The order's fills before it ended still arrive as trades on the account
-    /// stream, which reports the end too.
+    /// declares it. So does a venue that refuses an amend by cancelling the order: IBKR, for a
+    /// modify its price check rejects. The order's fills before it ended still arrive as trades
+    /// on the account stream, which reports the end too.
     ///
     /// Non-transient as an answer: there is no order left to amend. Place a new one.
     #[error("amend refused, and the order ended: {0}")]

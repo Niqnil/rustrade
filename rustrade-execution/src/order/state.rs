@@ -124,9 +124,12 @@ pub enum ActiveOrderState {
 }
 
 impl ActiveOrderState {
-    /// When the request this order awaits an answer to was sent: `Some` for
-    /// [`OpenInFlight`](Self::OpenInFlight), [`CancelInFlight`](Self::CancelInFlight) and
-    /// [`AmendInFlight`](Self::AmendInFlight), `None` for [`Open`](Self::Open).
+    /// When the order's latest request, the one its state names, was sent: `Some` for
+    /// [`OpenInFlight`](Self::OpenInFlight), [`CancelInFlight`](Self::CancelInFlight) (the
+    /// cancel's) and [`AmendInFlight`](Self::AmendInFlight), `None` for [`Open`](Self::Open).
+    ///
+    /// A cancel sent before the order's open was answered leaves that open in flight too, sent at
+    /// [`CancelInFlight::open_sent`].
     pub fn time_sent(&self) -> Option<Timestamp> {
         match self {
             Self::OpenInFlight(open) => Some(open.time_sent),
@@ -290,6 +293,16 @@ pub struct CancelInFlight {
     pub order: Option<Open>,
     /// When the cancel was sent, by the sender's clock, as [`OpenInFlight::time_sent`].
     pub time_sent: Timestamp,
+    /// When the order's open was sent, for a cancel sent before that open was answered: the
+    /// [`OpenInFlight::time_sent`] the order held, kept so that a refused cancel returns the
+    /// order to [`OpenInFlight`] as it was.
+    ///
+    /// Set only while [`order`](Self::order) is `None`, and ignored while it is `Some`: an order
+    /// reported working has no open in flight. `None` when the order was working, and in state
+    /// saved before this field existed: the engine then times a restored open from the cancel's
+    /// [`time_sent`](Self::time_sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_sent: Option<Timestamp>,
 }
 
 /// An amend sent to the exchange that it has not yet answered.
@@ -374,7 +387,9 @@ pub struct Cancelled {
     /// an exchange made itself reads [`Requested`](EndReason::Requested) when this client had
     /// asked to cancel the order too: see [`EndReason::Requested`]. An immediate-or-cancel
     /// remainder cancelled by Alpaca, IBKR or a simulated venue has none, as those venues name
-    /// none. A state saved before this field existed reads as `None`.
+    /// none. IBKR's account stream carries the cause IB gives for a cancel it made itself as
+    /// [`EndReason::Other`]; its order lookups read none. A state saved before this field existed
+    /// reads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }
@@ -418,8 +433,10 @@ pub struct Expired {
     /// Why the order expired, as the venue reported it, or `None` when the venue gave no reason.
     ///
     /// `None` is not a reason of its own: it says only that the venue (or the client reading it)
-    /// named none. Alpaca and IBKR never name one. A state saved before this field existed reads
-    /// as `None`.
+    /// named none. Alpaca never names one. IBKR reports an expiry as a cancel, which its client
+    /// reads as an expiry by the order's time in force; its account stream carries a cause IB
+    /// gives with it as [`EndReason::Other`]. A state saved before this field existed reads as
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<EndReason>,
 }
@@ -553,13 +570,14 @@ pub enum EndReason {
     /// Only ever a [`Cancelled`]'s. Set on the answer to a cancel request by every client and by
     /// the simulated venue, which also sets it on the old order an amend replaced. Read from
     /// Hyperliquid's `canceled` status and Binance spot's `CANCELED`, which those venues report
-    /// only for a cancel the account asked for, and from IBKR's `Cancelled` when this client
-    /// asked for it. Read from Alpaca's `canceled` on the stream or a lookup only for an order
-    /// this client asked Alpaca to cancel: Alpaca reports it for a cancel it or an exchange made
-    /// itself too, so a cancel asked for from another session or its web app reads no reason
-    /// there, and one Alpaca made itself while this client was asking reads `Requested`. Not from
-    /// Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those venues do not say
-    /// only the account causes.
+    /// only for a cancel the account asked for, and from IBKR's `Cancelled` when this client asked
+    /// for it, unless IB names a cause of its own for it, which IBKR's account stream reads as
+    /// [`Other`](Self::Other) instead. Read from Alpaca's `canceled` on the stream or a lookup only
+    /// for an order this client asked Alpaca to cancel: Alpaca reports it for a cancel it or an
+    /// exchange made itself too, so a cancel asked for from another session or its web app reads no
+    /// reason there, and one Alpaca made itself while this client was asking reads `Requested`. Not
+    /// from Binance margin's `CANCELED`, nor from Alpaca's `replaced`, which those venues do not
+    /// say only the account causes.
     Requested,
     /// The account set a deadline for its orders to be cancelled unless renewed (a dead man's
     /// switch), and it passed.
@@ -634,6 +652,10 @@ pub enum EndReason {
     ///
     /// The text is the venue's, for a person to read, and may change without notice. A reason that
     /// callers need to act on gets its own variant once a venue is seen to report it.
+    ///
+    /// Reported by Binance and Hyperliquid for a code this library does not know, and by IBKR's
+    /// account stream with the cause IB gives (in its error 202, after the order's status) for an
+    /// order it cancelled itself, such as its price check refusing an amend, with any HTML removed.
     Other(String),
 }
 
@@ -805,6 +827,32 @@ mod tests {
         let read: Expired = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(read, expired());
         assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+    }
+
+    /// A cancel saved before the open's send time was kept reads as one without it, and one
+    /// without it writes as before, so stored states keep their shape; one with it round-trips.
+    #[test]
+    fn a_cancel_saved_without_its_opens_send_time_reads_and_writes_without_one() {
+        let saved = serde_json::json!({
+            "order": null,
+            "time_sent": "2023-11-14T22:13:20Z",
+        });
+        let read: CancelInFlight = serde_json::from_value(saved.clone()).unwrap();
+        let time_sent = Timestamp::from_second(1_700_000_000).unwrap();
+        assert_eq!(read, CancelInFlight::new(None, time_sent, None));
+        assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+
+        let kept = CancelInFlight::new(
+            None,
+            time_sent,
+            Some(Timestamp::from_second(1_699_999_990).unwrap()),
+        );
+        let written = serde_json::to_value(&kept).unwrap();
+        assert_eq!(written["open_sent"], "2023-11-14T22:13:10Z");
+        assert_eq!(
+            serde_json::from_value::<CancelInFlight>(written).unwrap(),
+            kept
+        );
     }
 
     /// A reason round-trips, as its variant's name, or as `Other` with the venue's text.

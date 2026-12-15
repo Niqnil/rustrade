@@ -6652,7 +6652,11 @@ mod tests {
                 OrderKind::Market,
                 TimeInForce::ImmediateOrCancel,
                 OrderState::<AssetNameExchange, InstrumentNameExchange>::Active(
-                    ActiveOrderState::CancelInFlight(CancelInFlight::new(None, Timestamp::now())),
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        None,
+                        Timestamp::now(),
+                        None,
+                    )),
                 ),
             )))),
         );
