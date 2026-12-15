@@ -8,7 +8,7 @@
 //! before it under client id 0.
 
 use super::{
-    LISTING_STALL_TIMEOUT, ListingLock, cancelled_at_expiry,
+    LISTING_STALL_TIMEOUT, ListingLock, StatusSeen, cancelled_at_expiry,
     clock::OrderClock,
     execution::{self, EXECUTIONS_COVER, ExecutionRevision, try_decimal_or_warn},
     order::{self, OrderContext, OrderIdMap, PendingCancels, Registration},
@@ -367,7 +367,12 @@ pub(super) fn ended_order<E>(
                     .then_some(Decimal::ZERO),
             };
             let cancel_requested = tracked.is_some_and(|tracked| tracked.cancel_requested);
-            if cancelled_at_expiry(cancel_requested, &context.time_in_force, time) {
+            if cancelled_at_expiry(
+                cancel_requested,
+                &context.time_in_force,
+                time,
+                StatusSeen::Later,
+            ) {
                 InactiveOrderState::Expired(Expired::new(order_id, time, filled))
             } else {
                 // IB names no cause in the status, so only a cancel this client sent has one.
