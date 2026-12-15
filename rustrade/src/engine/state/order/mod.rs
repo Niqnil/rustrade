@@ -1196,6 +1196,8 @@ where
             | ActiveOrderState::CancelInFlight(CancelInFlight {
                 order: Some(open), ..
             }) => ActiveOrderState::Open(open),
+            // The report applied next names a venue order id, so it carries the order's state,
+            // which replaces this one: the time restored here is kept only for consistency.
             ActiveOrderState::CancelInFlight(cancel) => {
                 ActiveOrderState::OpenInFlight(unanswered_open(&cancel))
             }

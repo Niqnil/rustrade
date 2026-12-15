@@ -9053,6 +9053,68 @@ fn test_in_flight_deadline_flags_each_request_once() {
     );
 }
 
+/// A cancel sent before the order's open was answered leaves the open in flight: the open is
+/// flagged at its own deadline while the cancel awaits its answer, and a refused cancel returns the
+/// order to awaiting the open with the open's own send time, so it is not flagged again.
+#[test]
+fn test_in_flight_deadline_flags_an_open_under_its_cancel_once() {
+    let (mut engine, _execution_rx) = engine_with_two_day_deadline();
+    let instrument = InstrumentIndex(0);
+    let cid = ClientOrderId::new("stranded");
+
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendOpenRequests(OneOrMany::One(open_request(
+            instrument, "stranded",
+        )))),
+    );
+    // A cancel sent at day 1, before the open is answered.
+    process_with_audit(&mut engine, market_event_trade(1, 0, dec!(50_000)));
+    process_with_audit(
+        &mut engine,
+        EngineEvent::Command(Command::SendCancelRequests(OneOrMany::One(cancel_request(
+            instrument, "stranded",
+        )))),
+    );
+
+    let audit = process_with_audit(&mut engine, market_event_trade(2, 0, dec!(50_000)));
+    let overdue = in_flight_overdue(audit);
+    assert_eq!(overdue.len(), 1, "{overdue:?}");
+    assert_eq!(overdue[0].key.cid, cid);
+    assert_eq!(overdue[0].request, InFlightRequest::Open);
+    assert_eq!(overdue[0].time_sent, STARTING_TIMESTAMP);
+    assert_eq!(overdue[0].elapsed, TWO_DAYS);
+
+    // The venue refuses the cancel: the order awaits its open's answer, sent at day 0.
+    let refused = EngineEvent::Account(AccountStreamEvent::Item(AccountEvent {
+        exchange: ExchangeIndex(0),
+        kind: AccountEventKind::OrderCancelled(OrderResponseCancel {
+            key: OrderKey {
+                exchange: ExchangeIndex(0),
+                instrument,
+                strategy: strategy_id(),
+                cid: cid.clone(),
+            },
+            state: Err(OrderError::Rejected(ApiError::OrderRejected("busy".into()))),
+        }),
+    }));
+    process_with_audit(&mut engine, refused);
+    assert_eq!(
+        tracked_order_state(&engine, &cid),
+        Some(ActiveOrderState::OpenInFlight(
+            rustrade_execution::order::state::OpenInFlight::new(STARTING_TIMESTAMP)
+        ))
+    );
+
+    for day in [3, 9] {
+        let audit = process_with_audit(&mut engine, market_event_trade(day, 0, dec!(50_000)));
+        assert!(
+            in_flight_overdue(audit).is_empty(),
+            "day {day}: the open was already flagged, and the cancel is answered"
+        );
+    }
+}
+
 /// An order the venue answers before its deadline is never flagged.
 #[test]
 fn test_in_flight_deadline_ignores_an_answered_order() {

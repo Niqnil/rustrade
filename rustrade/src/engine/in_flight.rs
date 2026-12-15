@@ -332,8 +332,9 @@ impl InFlightWatch {
     /// with nothing in flight never reads its clock here. `time_now` gives its time, and is called
     /// at most once, only to place an order the log lacks.
     ///
-    /// Overdue orders are returned in instrument order, then by send time and client order id, so
-    /// a backtest's audit is deterministic.
+    /// Overdue orders are returned in instrument order, then by send time, client order id and
+    /// request (an open before its cancel when both share a send time), so a backtest's audit is
+    /// deterministic.
     pub(crate) fn check<'a, InstrumentData: 'a>(
         &mut self,
         now: impl FnOnce() -> EngineInstant,
@@ -384,8 +385,9 @@ impl InFlightWatch {
                     }
                 }
             }
-            overdue[first..]
-                .sort_unstable_by(|a, b| (a.time_sent, &a.key.cid).cmp(&(b.time_sent, &b.key.cid)));
+            overdue[first..].sort_unstable_by(|a, b| {
+                (a.time_sent, &a.key.cid, a.request).cmp(&(b.time_sent, &b.key.cid, b.request))
+            });
         }
 
         self.last_scan = Some(last_scan.map_or(now, |last| last.max(now)));
@@ -423,11 +425,10 @@ fn requests_in_flight(state: &ActiveOrderState) -> [Option<(InFlightRequest, Tim
         }
         ActiveOrderState::CancelInFlight(cancel) => [
             Some((InFlightRequest::Cancel, cancel.time_sent)),
+            // An order the cancel carries was answered: it has no open in flight.
             cancel
-                .order
-                .is_none()
-                .then_some(cancel.open_sent)
-                .flatten()
+                .open_sent
+                .filter(|_| cancel.order.is_none())
                 .map(|open_sent| (InFlightRequest::Open, open_sent)),
         ],
         ActiveOrderState::AmendInFlight(amend) => {
@@ -886,6 +887,47 @@ mod tests {
         track(&mut state, 0, "a", open_sent(0));
         assert!(check(&mut watch, &state, at(12)).is_empty());
         assert!(check(&mut watch, &state, at(100)).is_empty());
+    }
+
+    /// An open and its cancel sent at one stamp, as one event's requests are, fall due in one scan
+    /// and come open first, whatever order the scan met them in.
+    #[test]
+    fn an_open_and_its_cancel_due_in_one_scan_come_open_first() {
+        let (mut state, deadlines) = two_exchanges();
+        let mut watch = InFlightWatch::new(deadlines);
+        send(&mut state, &mut watch, 0, "a", open_sent(0));
+        send(&mut state, &mut watch, 0, "a", cancel_sent(0, Some(0)));
+
+        assert_eq!(
+            check(&mut watch, &state, at(10)),
+            [
+                ("a".to_owned(), InFlightRequest::Open),
+                ("a".to_owned(), InFlightRequest::Cancel)
+            ]
+        );
+        assert!(check(&mut watch, &state, at(100)).is_empty());
+    }
+
+    /// A restored order whose cancel went over an unanswered open, of which the watch logged no
+    /// send, has each request placed by its wall age and flagged once.
+    #[test]
+    fn a_restored_open_under_a_cancel_and_the_cancel_are_each_flagged_once() {
+        let (mut state, deadlines) = two_exchanges();
+        let mut watch = InFlightWatch::new(deadlines);
+        track(&mut state, 0, "a", cancel_sent(5, Some(0)));
+
+        let overdue = check_at(&mut watch, &state, at(20), instant(20));
+        assert_eq!(
+            overdue
+                .iter()
+                .map(|overdue| (overdue.request, overdue.time_sent))
+                .collect::<Vec<_>>(),
+            [
+                (InFlightRequest::Open, at(0)),
+                (InFlightRequest::Cancel, at(5))
+            ]
+        );
+        assert!(check_at(&mut watch, &state, at(30), instant(30)).is_empty());
     }
 
     /// A scan keeps the logged instant of an open still awaiting its answer under a cancel, so its

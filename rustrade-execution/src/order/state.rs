@@ -124,9 +124,12 @@ pub enum ActiveOrderState {
 }
 
 impl ActiveOrderState {
-    /// When the request this order awaits an answer to was sent: `Some` for
-    /// [`OpenInFlight`](Self::OpenInFlight), [`CancelInFlight`](Self::CancelInFlight) and
-    /// [`AmendInFlight`](Self::AmendInFlight), `None` for [`Open`](Self::Open).
+    /// When the order's latest request, the one its state names, was sent: `Some` for
+    /// [`OpenInFlight`](Self::OpenInFlight), [`CancelInFlight`](Self::CancelInFlight) (the
+    /// cancel's) and [`AmendInFlight`](Self::AmendInFlight), `None` for [`Open`](Self::Open).
+    ///
+    /// A cancel sent before the order's open was answered leaves that open in flight too, sent at
+    /// [`CancelInFlight::open_sent`].
     pub fn time_sent(&self) -> Option<Timestamp> {
         match self {
             Self::OpenInFlight(open) => Some(open.time_sent),
@@ -294,9 +297,10 @@ pub struct CancelInFlight {
     /// [`OpenInFlight::time_sent`] the order held, kept so that a refused cancel returns the
     /// order to [`OpenInFlight`] as it was.
     ///
-    /// Set only while [`order`](Self::order) is `None`. `None` when the order was working, and
-    /// in state saved before this field existed: the engine then times a restored open from the
-    /// cancel's [`time_sent`](Self::time_sent).
+    /// Set only while [`order`](Self::order) is `None`, and ignored while it is `Some`: an order
+    /// reported working has no open in flight. `None` when the order was working, and in state
+    /// saved before this field existed: the engine then times a restored open from the cancel's
+    /// [`time_sent`](Self::time_sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_sent: Option<Timestamp>,
 }

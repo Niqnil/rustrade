@@ -811,14 +811,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused cancel returned the order to `OpenInFlight` timed from the cancel: an overdue open was
   flagged late, and an open already flagged was flagged again. `CancelInFlight` gains `open_sent:
   Option<Timestamp>`, the open's send time, set only while `order` is `None`, read as `None` when
-  absent and left out when `None`, so saved state keeps its shape; a refused cancel, and an order
-  moved to a new client order id by a venue replace, restore `OpenInFlight` with it. The in-flight
-  watch now checks every request an order awaits: an open whose cancel is in flight is flagged as
-  `InFlightRequest::Open` at its own deadline, and the cancel at its own, so an `InFlightOverdue`
-  for an open can arrive while the order is `CancelInFlight`. State saved before this change has no
-  `open_sent` and times the open from the cancel, as before. To migrate, add `open_sent` to a
-  `CancelInFlight` struct literal (`None` unless the cancel was sent over an unanswered open) and a
-  third argument to `CancelInFlight::new`.
+  absent and left out when `None`, so saved state keeps its shape; a refused cancel restores
+  `OpenInFlight` with it. The in-flight watch now checks every request an order awaits: an open
+  whose cancel is in flight is flagged as `InFlightRequest::Open` at its own deadline, and the
+  cancel at its own, so an `InFlightOverdue` for an open can arrive while the order is
+  `CancelInFlight`. State saved before this change has no `open_sent` and times the open from the
+  cancel, as before. To migrate, add `open_sent` to a `CancelInFlight` struct literal (`None` unless
+  the cancel was sent over an unanswered open) and a third argument to `CancelInFlight::new`.
 
 - **An IBKR order that IB cancels before reporting it working is answered as cancelled, with what
   it filled, not as a refusal** (`rustrade-execution`, feature `ibkr`, #1200). IB ends an
