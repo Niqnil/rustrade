@@ -5600,6 +5600,7 @@ mod order_status_tests {
             let raw = OrderStatus {
                 order_id: 42,
                 status: OrderStatusKind::Cancelled,
+                filled: 7.0,
                 ..OrderStatus::default()
             };
             make_order_from_status(
@@ -5613,9 +5614,11 @@ mod order_status_tests {
         };
         use crate::order::state::InactiveOrderState;
 
+        // An order that expired part filled keeps what it filled.
         assert!(matches!(
             cancelled_at(Timestamp::now() - SignedDuration::from_mins(1)),
-            OrderState::Inactive(InactiveOrderState::Expired(_))
+            OrderState::Inactive(InactiveOrderState::Expired(expired))
+                if expired.filled_quantity == Some(Decimal::from(7))
         ));
         // IB's clock may run ahead of this host's.
         assert!(matches!(
