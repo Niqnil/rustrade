@@ -628,7 +628,7 @@ ibapi=5.8.0  # 2026-12-08 | Financial protocol, community-maintained, no officia
 #     async connect's 30 s startup limit: not used or not compiled here. The blocking startup stall keeps its
 #     30 s limit with a new message; no code here matches the text.
 #   No public item the sync build uses was removed or changed signature; `Error` still #[non_exhaustive].
-binance-sdk=80.1.0  # 2026-12-08 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=81.2.0  # 2026-12-15 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1260,6 +1260,60 @@ binance-sdk=80.1.0  # 2026-12-08 | Exchange SDK, signing/IO. PINNED: the clients
 # identical; only `[[example]]` entries added. Our Cargo.lock delta is binance-sdk's version + checksum:
 # zero packages added or removed.
 # CONSUMER-SIDE API CHURN: NONE.
+# Re-verified against the =81.2.0 crates.io source on 2026-12-15 (80.1.0 -> 81.2.0, one major, the whole
+# delta read). .crate sha256 49b8d73bbacee091449f932baf9f7e78edbd5d3af520439b796999768e39ec81 matches the
+# index; publisher unchanged (solutionsGH, 2026-12-08); published from git
+# d5468a7855c8ff99ef556d4b80fca69f738393ea. Taken with `default-features = false` and the new
+# `rustls-tls-aws-lc-rs` feature (beside `spot`, `margin_trading`), so the SDK no longer builds its
+# `openssl-tls` (system OpenSSL, tokio-native-tls, reqwest `default-tls`, tokio-tungstenite `native-tls`).
+# It needs SOME TLS feature: `ConfigurationRestApiBuilder::build` evaluates the skipped `client` field's
+# default, `utils::default_client()` -> `reqwest::Client::new()` (config.rs:219), BEFORE `build_client`
+# replaces it with one built through our `HttpAgent`. With no SDK TLS feature, the reqwest 0.12 graph has
+# `__rustls` (from our `reqwest012`) and no provider, so `Client::new()` hits reqwest's
+# `panic!("No provider set")` (reqwest 0.12.28 async_impl/client.rs:763-767) unless the process already has
+# a default provider. `rustls-tls-aws-lc-rs` makes `ensure_crypto_provider()` (utils.rs:381-384) install
+# aws-lc-rs as the process default when none is set (`install_default`, error ignored), on every
+# `default_client()`/`build_client`. That process-wide effect is documented in the `binance` module's TLS
+# section. The feature is mutually exclusive with `openssl-tls` and `rustls-tls` (compile_error!, lib.rs:1-14).
+# Fallback TLS (when `client::binance::tls` cannot build): reqwest rustls with the process default provider
+# and webpki roots (`rustls-tls-webpki-roots-no-provider`) for REST, tokio-tungstenite rustls with native roots
+# for the WebSocket. reqwest's `http2` is now listed explicitly in the SDK's manifest (reqwest
+# `default-features = false` + charset/http2/system-proxy: the same set its defaults gave), so the rustls
+# fallback would offer `h2`; `BinanceTls::apply_rest` now sets `http1_only()` on every SDK REST client.
+# Internals: `common/websocket.rs` BYTE-IDENTICAL (md5 b66fb659138af42f6bbb37663189dc3c), so
+#   2. `WebsocketEventEmitter::subscribe` (websocket.rs:138-154) and the disconnected-connection property hold
+#      by construction; the WS connector still reaches `connect_async_tls_with_config` (:1130-1144).
+#   3. `send_request` (utils.rs:1078-1086), 7 args; timestamp (:1094-1095), `get_signature` (:1098-1108),
+#      `signature` appended (:1123-1124), `X-MBX-APIKEY` (:1161).
+#   `build_client` still applies our `HttpAgent` last (utils.rs:446-448); no new ALPN/HTTP-version call.
+# REST error mapping: CHANGED FOR 418/429 ONLY. Both now return early through the new `rate_limit_error`
+# (utils.rs:774, called at :896): the body is read with a 1 s timeout, a body that cannot be read no longer
+# drives the retry loop, and `retry_after` is kept; with no usable body `msg` becomes
+# "HTTP {status} (response body unavailable)". Variants and fields are unchanged and our classifiers read
+# the variant and `retry_after`, not `msg`; the sdk_errors-based tests pin it. 400/401/403/404/409/5xx
+# unchanged.
+# What changed otherwise: margin_trading: `keepalive_user_data_stream_v2` (`PUT /sapi/v2/margin/listen-key`)
+# no longer takes `listenKey` (81.0.0, "Deleted parameter listenKey", from Binance's API spec: an account
+# has one listen key), `KeepaliveUserDataStreamV2Params` removed; new capital-flow v2 endpoint. Crypto loan,
+# USDS futures and stocks models, behind features we do not enable. `spot` unchanged.
+# Security: PASS. `unsafe` 10 real sites in both, all test-only env::set_var/remove_var (utils.rs:1672-1722);
+# no new hosts (two `http://{addr}` test listeners, one doc link); fs/env/process sites unchanged (the PEM
+# read is now behind `openssl-tls`, compiled out); build.rs identical; no certificate-verification bypass
+# anywhere in the new rustls code. Both standing caveats carry forward (user-agent env read, utils.rs:477;
+# the DEBUG log of the signed WS request, websocket.rs unchanged). Private-key (RSA/Ed25519) signing now
+# needs `openssl-tls` (utils.rs:363-367); the clients sign with HMAC `api_secret` only.
+# Dependency surface: one new optional dep (`rustls ^0.23`, default features off), no other
+# `[dependencies]` change; `[dev-dependencies]` and `[build-dependencies]` identical.
+# Our Cargo.lock delta (2026-12-15, `cargo update -p binance-sdk --precise 81.2.0`): binance-sdk version +
+# checksum (49b8d73b..., as above); `hyper-tls` 0.6.0 REMOVED; edges dropped: `openssl`/`tokio-native-tls`
+# from binance-sdk, `hyper-tls`/`native-tls`/`tokio-native-tls` from reqwest 0.12, `native-tls`/
+# `tokio-native-tls` from tokio-tungstenite 0.26 and `native-tls` from tungstenite 0.26; edges added:
+# `rustls` 0.23.48 to binance-sdk, `webpki-roots` 1.0.10 to reqwest 0.12 and hyper-rustls 0.27,
+# `rustls-native-certs` to tokio-tungstenite 0.26. Windows-only users (errno, rustix, socket2/quinn, tempfile,
+# ...) re-resolved to the lock's existing `windows-sys` 0.61.2. NO new package. OpenSSL stays in the
+# `--all-features` lock through hyperliquid_rust_sdk/ethers (reqwest 0.11).
+# CONSUMER-SIDE API CHURN: the margin keepalive call (`margin/stream.rs`, `ListenKeys::keepalive` now takes
+# no key).
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:

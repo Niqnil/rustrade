@@ -1376,7 +1376,8 @@ impl RedirectRefused {
 /// # TLS
 /// The client takes the rustls configuration [`BinanceTls`](super::tls::BinanceTls) builds, which
 /// prefers a post-quantum key exchange and verifies against the system's trust store, in place of
-/// the SDK's default OpenSSL. Where that configuration cannot be built, the SDK's default stays.
+/// the SDK's default TLS. Where that configuration cannot be built, the SDK's default stays. REST
+/// is HTTP/1.1 only either way.
 ///
 /// # Redirects
 /// binance-sdk builds its own reqwest client, which by default follows up to ten redirects. On a

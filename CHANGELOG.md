@@ -519,6 +519,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`binance-sdk` 80.1.0 → 81.2.0, built without the system OpenSSL** (`rustrade-execution`,
+  feature `binance`). The SDK is now taken with `default-features = false` and its
+  `rustls-tls-aws-lc-rs` feature, so the `binance` feature no longer builds or links OpenSSL
+  through binance-sdk (the `hyperliquid` feature's SDK still does). The clients' TLS is unchanged:
+  rustls with aws-lc-rs, post-quantum key exchange first, the system's trust store.
+  - **The process's default rustls provider.** Constructing a Binance client now installs
+    aws-lc-rs as the process's default `rustls::crypto::CryptoProvider` if none is installed
+    (binance-sdk does so when it builds a configuration). An application that installs its own
+    should do so before constructing a Binance client.
+  - **Fallback TLS.** Where the system trust store cannot be read, the clients now fall back to the
+    SDK's rustls TLS (a compiled-in root bundle for REST, the system's roots for the WebSocket)
+    instead of its OpenSSL. REST is HTTP/1.1 only either way.
+  - **Margin listen-key keepalive.** Binance's `PUT /sapi/v2/margin/listen-key` no longer takes the
+    key (an account has one), and `BinanceMargin`'s account stream no longer sends it.
+  - **Rate-limit refusals.** On a 429 or 418 the SDK now reads the body with a one-second
+    timeout and reports the refusal, with its `Retry-After` wait, even when the body cannot be
+    read; it used to treat such an answer as a transport failure.
+
 - **The IBKR client refuses a bracket order with an immediate-or-cancel or fill-or-kill time in
   force** (`rustrade-execution`, feature `ibkr`, breaking, #1200).
   `IbkrClient::open_bracket_order` now returns every leg `Inactive` with

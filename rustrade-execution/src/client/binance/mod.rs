@@ -207,10 +207,10 @@
 //!
 //! # TLS: a post-quantum key exchange where Binance offers one
 //!
-//! binance-sdk's REST client and its WS-API WebSocket connect over rustls with the aws-lc-rs
-//! provider, in place of the SDK's default system OpenSSL, and offer the hybrid `X25519MLKEM768`
-//! key exchange first. A host that does not support it, or speaks only TLS 1.2, gets a classical
-//! exchange without an extra round trip.
+//! binance-sdk is built without its default system OpenSSL, on its `rustls-tls-aws-lc-rs` feature.
+//! Its REST client and its WS-API WebSocket connect over rustls with the aws-lc-rs provider and
+//! offer the hybrid `X25519MLKEM768` key exchange first. A host that does not support it, or speaks
+//! only TLS 1.2, gets a classical exchange without an extra round trip.
 //!
 //! - **Trust store.** Certificates are verified against the system's trust store. On Linux these
 //!   are the usual CA bundle paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` where set; OpenSSL's own
@@ -218,14 +218,19 @@
 //!   is constructed (blocking it while it reads them), so a CA installed later is trusted only
 //!   after a restart; on macOS and Windows the operating system's store is asked at each
 //!   handshake.
-//! - **No CA certificate.** Where none can be read, the clients keep the SDK's default TLS and
-//!   log one `error!`. That holds for the process's life.
-//! - **HTTP/1.1.** REST offers only `http/1.1`, as the SDK's default did.
+//! - **No CA certificate.** Where none can be read, the clients keep the SDK's default TLS (rustls
+//!   with the process's default provider; a compiled-in root bundle for REST) and log one
+//!   `error!`. That holds for the process's life.
+//! - **HTTP/1.1.** REST offers only `http/1.1`, with either TLS.
+//! - **The process's default rustls provider.** Each time binance-sdk builds a configuration (as
+//!   a client is constructed), it installs aws-lc-rs as the process's default
+//!   [`CryptoProvider`](rustls::crypto::CryptoProvider) if none is installed. An application that
+//!   installs its own default should do so before constructing a Binance client; once one is
+//!   installed, `install_default` refuses another.
 //! - **Not covered.** [`BinanceMargin`]'s account stream connects through this workspace's own
 //!   WebSocket stack, not binance-sdk's, so it takes rustls's default order, which puts
 //!   `X25519MLKEM768` first from rustls 0.23.48. Binance's production spot WS-API endpoint speaks
 //!   TLS 1.2 only, so that connection stays classical until Binance moves it to TLS 1.3.
-//! - **OpenSSL stays linked**, since binance-sdk enables it unconditionally for its WebSocket.
 //!
 //! # Logging: `binance_sdk` writes request credentials at `DEBUG`
 //!

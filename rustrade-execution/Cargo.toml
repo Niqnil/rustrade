@@ -111,7 +111,12 @@ reqwest = { workspace = true, optional = true } # HTTP client for Alpaca REST AP
 # `margin_trading` is bundled with `spot` under the single `binance` feature (one feature per
 # exchange, matching alpaca/ibkr/hyperliquid). It ships ahead of the BinanceMargin client being
 # fully wired so spot + margin compile together; spot-only users pay the margin module's build cost.
-binance-sdk = { version = "=80.1.0", features = ["spot", "margin_trading"], optional = true }
+# No default features, so the SDK's `openssl-tls` (system OpenSSL) is not built. It still needs
+# one TLS feature: its configuration builder makes a placeholder reqwest client before the
+# `HttpAgent` replaces it, and reqwest's provider-less rustls panics on that without a process
+# default provider. `rustls-tls-aws-lc-rs` installs aws-lc-rs as that default when none is set,
+# and is the SDK's fallback TLS when `client::binance::tls` cannot build its own.
+binance-sdk = { version = "=81.2.0", default-features = false, features = ["spot", "margin_trading", "rustls-tls-aws-lc-rs"], optional = true }
 anyhow = { workspace = true, optional = true }                              # Required: binance-sdk's public API returns anyhow::Result
 # The reqwest major binance-sdk builds its client with, to name `redirect::Policy` for it. Keep it
 # on the SDK's major on each SDK bump: on a mismatch the `HttpAgent` closure no longer compiles.

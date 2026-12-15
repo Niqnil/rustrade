@@ -1,8 +1,10 @@
 //! The TLS this crate hands binance-sdk for its REST client and its WebSocket.
 //!
-//! binance-sdk's own default is the system OpenSSL (its `openssl-tls` feature), which offers a
-//! post-quantum key exchange only where that OpenSSL is 3.5 or newer, and never on macOS. Both of
-//! the SDK's transports take a TLS from the caller instead: the REST client through the
+//! binance-sdk is built with its `rustls-tls-aws-lc-rs` feature, not its default system OpenSSL.
+//! That feature's own TLS takes the process's default rustls provider, which the SDK sets to
+//! aws-lc-rs when none is set, and verifies against a compiled-in root bundle (REST) or the
+//! system's roots (WebSocket). Both of the SDK's transports take a TLS from the caller
+//! instead: the REST client through the
 //! [`HttpAgent`](binance_sdk::common::config::HttpAgent) its configuration applies last to the
 //! reqwest `ClientBuilder`, the WebSocket through the
 //! [`AgentConnector`](binance_sdk::common::config::AgentConnector) it passes to every handshake.
@@ -12,13 +14,13 @@
 //!   first key share a server sees is post-quantum on every host. rustls sends its X25519 half as
 //!   a second share, so a TLS 1.3 server without the hybrid group still answers in one round trip.
 //!   A server that lacks it, or speaks only TLS 1.2, gets a classical exchange.
-//! - **The system's trust store**, through the platform verifier: the certificates the SDK's
-//!   OpenSSL path trusted, including a CA an organisation installs on its hosts.
+//! - **The system's trust store**, through the platform verifier, including a CA an organisation
+//!   installs on its hosts.
 //! - **ALPN** `http/1.1` for REST and none for the WebSocket, which upgrades an HTTP/1.1
-//!   connection. REST stays on HTTP/1.1, as on the SDK's OpenSSL path (which offers no ALPN):
-//!   offering `h2` would move order traffic onto HTTP/2, whose failure modes (`GOAWAY`, stream
-//!   resets, one connection shared by every request) the clients' handling of an unknown outcome
-//!   was not written for.
+//!   connection. REST stays on HTTP/1.1 (the REST client is HTTP/1.1 only, with this TLS or
+//!   without it, since the SDK's own default would offer `h2`): HTTP/2 would carry order traffic
+//!   with failure modes (`GOAWAY`, stream resets, one connection shared by every request) the
+//!   clients' handling of an unknown outcome was not written for.
 //!
 //! # Built once per process
 //! The configuration is built on first use, when the first Binance client is constructed, and
@@ -28,10 +30,9 @@
 //!
 //! # When it cannot be built
 //! The platform verifier fails when the host has no readable CA certificate. The clients then keep
-//! the SDK's default TLS, as they did before this module existed, and one `error!` says so: that
-//! TLS is no worse than it was, and its connections fail or succeed on their own terms. The
-//! failure, like the configuration, holds for the process's life. The SDK's OpenSSL stays linked
-//! either way, since binance-sdk enables it unconditionally for its WebSocket.
+//! the SDK's default TLS (above; REST still HTTP/1.1 only), and one `error!` says so: its
+//! connections fail or succeed on their own terms. The failure, like the configuration, holds
+//! for the process's life.
 
 use rustls::{ClientConfig, NamedGroup, crypto::CryptoProvider};
 use std::sync::{Arc, OnceLock};
@@ -79,11 +80,14 @@ impl BinanceTls {
         })
     }
 
-    /// `builder` with the REST TLS of `tls`, or unchanged, keeping the SDK's default, for `None`.
+    /// `builder` HTTP/1.1 only, with the REST TLS of `tls`, or the SDK's default TLS for `None`.
     pub(super) fn apply_rest(
         tls: Option<&Self>,
         builder: reqwest012::ClientBuilder,
     ) -> reqwest012::ClientBuilder {
+        // The SDK's default TLS would offer `h2` (it builds reqwest with `http2`); see the module
+        // docs for why REST stays on HTTP/1.1.
+        let builder = builder.http1_only();
         match tls {
             Some(tls) => builder.use_preconfigured_tls(tls.rest.clone()),
             None => builder,
@@ -166,9 +170,7 @@ mod tests {
         alpn: Vec<Vec<u8>>,
     }
 
-    /// The groups the crate's TLS supports, as named on the wire, in its order. The SDK's OpenSSL
-    /// default offers a different list (OpenSSL 3.5 also offers X448 and finite-field groups), so
-    /// this tells the crate's TLS from OpenSSL's even where both send the same key shares.
+    /// The groups the crate's TLS supports, as named on the wire, in its order.
     fn crate_groups() -> Vec<u16> {
         post_quantum_first()
             .kx_groups
@@ -294,8 +296,7 @@ mod tests {
     }
 
     /// binance-sdk's own REST client, built through the crate's agent, opens with this crate's TLS:
-    /// a post-quantum first key share, the crate's groups and `http/1.1`. Its OpenSSL default would
-    /// offer neither the hybrid group first nor, on most hosts, the group at all.
+    /// a post-quantum first key share, the crate's groups and `http/1.1`.
     #[tokio::test]
     async fn the_sdk_rest_client_offers_a_post_quantum_key_share_first() {
         let offered = sdk_rest_client_hello(crate::client::binance::shared::rest_agent()).await;
@@ -310,10 +311,10 @@ mod tests {
         );
     }
 
-    /// Without the crate's TLS, the REST client keeps the SDK's OpenSSL default, which offers
-    /// another list of groups and no ALPN.
+    /// Without the crate's TLS, the REST client keeps the SDK's default TLS, which would offer
+    /// `h2` as well, and still offers only `http/1.1`.
     #[tokio::test]
-    async fn without_the_crate_tls_the_sdk_rest_client_keeps_its_default() {
+    async fn without_the_crate_tls_the_sdk_rest_client_still_offers_only_http1() {
         let agent = binance_sdk::common::config::HttpAgent(Arc::new(|builder| {
             BinanceTls::apply_rest(None, builder)
         }));
@@ -321,8 +322,7 @@ mod tests {
         let offered = sdk_rest_client_hello(agent).await;
 
         assert!(!offered.groups.is_empty(), "a supported_groups extension");
-        assert_ne!(offered.groups, crate_groups());
-        assert_eq!(offered.alpn, Vec::<Vec<u8>>::new());
+        assert_eq!(offered.alpn, [b"http/1.1".to_vec()]);
     }
 
     /// binance-sdk's WebSocket, given the crate's connector, opens with this crate's TLS: a
