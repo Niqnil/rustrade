@@ -72,7 +72,7 @@ Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 | **LseFutures** | `LseFutures::default()`, with `LseSubscriber` | Cfd (continuous front-month proxies) | PublicTrades, OrderBooksL1 |
 | **LseCfd** | `LseCfd::default()`, with `LseSubscriber` | Cfd (indices, commodities, rates, volatility) | PublicTrades, OrderBooksL1 |
 | **LseOptions** | `LseOptions::default()`, with `LseSubscriber` | Option (US equity and ETF contracts) | PublicTrades |
-| **LSE history** | `LseClient::from_env()` | — | Candles, option prints, chains and Greeks, verified exports, macroeconomic series (REST, not a subscription) |
+| **LSE history** | `LseClient::from_env()` | — | Candles, option prints, chains and Greeks, verified exports, macroeconomic series, Kalshi prediction markets (REST, not a subscription) |
 | **Alpha Vantage** | `AlphaVantageClient::new(api_key)` | Spot (Equities) | Earnings releases (coming and past), cash dividends, stock splits (REST, not a subscription) |
 | **SEC EDGAR** | `SecEdgarClient::new(user_agent)` | Spot (Equities) | Earnings releases (past; REST, not a subscription) |
 | **Cboe** (public files) | `CboeClient::new()` | Indices, Future (VX) | VIX-family index history, VX expiries and daily settlements (REST, not a subscription) |
