@@ -777,6 +777,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A hedged fill reaches its order's position by the client order id it names when no report has
+  named the order's venue order id, and a refused cancel of an unanswered open keeps its held
+  fills** (`rustrade`, #1248, #1246; **breaking**). Under `OmsMode::Hedging`, a fill was routed to
+  its order's `PositionId` only by its venue order id. A fill of an order the venue accepted
+  without assigning an id (`VenueOrderId::ClientAssigned`, as Hyperliquid answers a trigger
+  order), arriving before any order update named that id, opened a position under its raw venue
+  order id, and so did a fill of such an order after it ended. When the lookups by venue order id
+  miss, a fill naming a client order id (`Trade::client_order_id`) is now routed by it:
+  - to the tracked order of that id whose venue order id no report has named, indexing the
+    fill's venue order id to it, after replaying the fills held under that id. A fill naming its
+    order before the open's answer is now routed at once instead of held;
+  - or to an order that retired with no venue order id indexed, kept in the new
+    `InstrumentState::retired_client_routing` (`#[serde(default)]`, bounded at
+    `MAX_RETIRED_ROUTING`).
+
+  The venue order id wins where the two disagree, so a client order id a venue reuses does not
+  pull an earlier order's late fill into a later order whose venue order id is known. Until it is,
+  the two cannot be told apart, and the fill goes to the later order. An order with no
+  `PositionId` chosen is not routed this way, and nothing is kept for an open the venue refused.
+
+  A cancel sent before the open's answer and refused removed the order and dropped its held
+  fills, and the open's answer then tracked it with no `PositionId`. The order now returns to
+  `OpenInFlight`, stamped with the cancel's send time, so that answer replays them; the
+  Hyperliquid clients refuse such a cancel. An answer proving such an order ended keeps its
+  routing by client order id, so its fills naming that id reach its position; held fills naming
+  none are still dropped. To migrate, add `retired_client_routing` to an `InstrumentState` struct
+  literal.
+
 - **An IBKR order that IB cancels before reporting it working is answered as cancelled, with what
   it filled, not as a refusal** (`rustrade-execution`, feature `ibkr`, #1200). IB ends an
   immediate-or-cancel or fill-or-kill order's unfilled remainder as `Cancelled`, and that can be
@@ -812,12 +840,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it names the order they belong to. The balance then moved while the position did not. An order
   cancelled before its ack now awaits its venue order id as an unanswered open does: the open's
   ack, working or ended, replays its held fills, and so does an `Ok(Cancelled)` answer naming the
-  venue's own order id. An error answer to such a cancel that ends the order or refuses the
-  cancel names no venue order, so it still drops the held fills; the Hyperliquid clients refuse a
-  cancel of an order the venue has not yet named this way. An error leaving the outcome unknown
-  keeps them. `InstrumentState::update_from_cancel_response` now returns
-  an `AccountEventApplied` for the fills it replays, which `EngineState::update_from_account`
-  passes on.
+  venue's own order id. An error answer to such a cancel that refuses it or proves the order
+  ended is covered by the #1248 / #1246 entry above; one leaving the outcome unknown keeps them.
+  `InstrumentState::update_from_cancel_response` now returns an `AccountEventApplied` for the
+  fills it replays, which `EngineState::update_from_account` passes on.
 
 - **A Hyperliquid cancel of an order no longer live, as testnet answers it** (`rustrade-execution`,
   feature `hyperliquid`). Hyperliquid appends the asset's index to "Order was never placed, already

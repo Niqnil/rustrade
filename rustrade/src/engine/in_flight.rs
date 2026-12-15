@@ -193,11 +193,14 @@ pub enum InFlightRequest {
 /// An order whose request has been in flight longer than its exchange's deadline.
 ///
 /// Emitted as [`EngineOutput::InFlightOverdue`](crate::engine::EngineOutput::InFlightOverdue), once per
-/// request: an order flagged while `OpenInFlight` is flagged again only for a later cancel, with
-/// that cancel's own deadline. A cancel resent while one is in flight keeps the first one's send
-/// time. An open sent under a client order id the engine already tracks replaces that order,
-/// starting its time afresh. A restarted engine flags again, once, an order it restores already
-/// overdue. The engine leaves the order as it is; see the [module docs](self).
+/// request: an order flagged while `OpenInFlight` is flagged again for a later cancel, or when a
+/// refused cancel returns it to `OpenInFlight`, in each case with that request's own send time. A
+/// cancel resent while one is in flight keeps the first one's send time. A cancel refused before
+/// the order's open was answered leaves the order `OpenInFlight` again, timed from that cancel's
+/// send, since the open's own send time is not kept once a cancel is recorded: it is flagged as an
+/// open, again if it already was. An open sent under a client order id the engine already tracks
+/// replaces that order, starting its time afresh. A restarted engine flags again, once, an order
+/// it restores already overdue. The engine leaves the order as it is; see the [module docs](self).
 ///
 /// `#[non_exhaustive]` so that fields can be added without a breaking change.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
