@@ -818,6 +818,7 @@ mod tests {
         let cancelling = order(ActiveOrderState::CancelInFlight(CancelInFlight::new(
             Some(open),
             Timestamp::UNIX_EPOCH,
+            None,
         )));
         assert_eq!(cancelling.to_request_cancel(), None);
     }

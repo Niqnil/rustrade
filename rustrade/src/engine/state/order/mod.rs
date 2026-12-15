@@ -896,11 +896,10 @@ where
                     );
                     // Cancelled before its open was answered: the order awaits that answer again,
                     // which settles it as for any open, and names the venue order id its fills
-                    // parked meanwhile wait on. In flight since the cancel was sent: the open's
-                    // own send time is not kept, so an overdue open is flagged that much later.
-                    order.get_mut().order.state = ActiveOrderState::OpenInFlight(
-                        OpenInFlight::new(in_flight_cancel.time_sent),
-                    );
+                    // parked meanwhile wait on. In flight since the open was sent, as before the
+                    // cancel.
+                    order.get_mut().order.state =
+                        ActiveOrderState::OpenInFlight(unanswered_open(in_flight_cancel));
                 }
             }
         }
@@ -1102,6 +1101,7 @@ where
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(open),
                     time_sent: cancel.time_sent,
+                    open_sent: None,
                 })
             }
             _ => ActiveOrderState::Open(open),
@@ -1196,10 +1196,11 @@ where
             | ActiveOrderState::CancelInFlight(CancelInFlight {
                 order: Some(open), ..
             }) => ActiveOrderState::Open(open),
-            ActiveOrderState::CancelInFlight(CancelInFlight {
-                order: None,
-                time_sent,
-            }) => ActiveOrderState::OpenInFlight(OpenInFlight::new(time_sent)),
+            // The report applied next names a venue order id, so it carries the order's state,
+            // which replaces this one: the time restored here is kept only for consistency.
+            ActiveOrderState::CancelInFlight(cancel) => {
+                ActiveOrderState::OpenInFlight(unanswered_open(&cancel))
+            }
             in_flight @ ActiveOrderState::OpenInFlight(_) => in_flight,
         };
         tracked.order.key.cid = key.cid.clone();
@@ -1395,7 +1396,10 @@ where
                     .take_reported(ActiveOrderState::Open(open));
                 SnapshotApplied::working(terms)
             }
-            (ActiveOrderState::OpenInFlight(_), ActiveOrderState::CancelInFlight(update)) => {
+            (
+                ActiveOrderState::OpenInFlight(open),
+                ActiveOrderState::CancelInFlight(mut update),
+            ) => {
                 debug!(
                     exchange = ?snapshot.key.exchange,
                     instrument = ?snapshot.key.instrument,
@@ -1404,8 +1408,11 @@ where
                     update = ?snapshot,
                     "OrderManager transitioned an OpenInFlight order to CancelInFlight"
                 );
-                let tracked = current_entry.get_mut();
                 let carries_order = update.order.is_some();
+                // Unless the snapshot reports the order working, its open is still unanswered,
+                // sent when the engine's own record says.
+                update.open_sent = (!carries_order).then_some(open.time_sent);
+                let tracked = current_entry.get_mut();
                 let state = ActiveOrderState::CancelInFlight(update);
                 if carries_order {
                     tracked.take_reported(state);
@@ -1555,6 +1562,7 @@ where
                 let state = ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(latest_open),
                     time_sent: update.time_sent,
+                    open_sent: None,
                 });
                 // Falling back to the order held takes nothing the venue reported.
                 if reported {
@@ -1624,6 +1632,7 @@ where
                         .take_reported(ActiveOrderState::CancelInFlight(CancelInFlight {
                             order: Some(update),
                             time_sent,
+                            open_sent: None,
                         }));
                 }
                 SnapshotApplied::working(terms)
@@ -1740,6 +1749,7 @@ where
                 let state = ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(latest_open),
                     time_sent: update.time_sent,
+                    open_sent: None,
                 });
                 // Falling back to the order held takes nothing the venue reported.
                 if reported {
@@ -1776,6 +1786,13 @@ fn reported_id<AssetKey, InstrumentKey>(
             .cloned()
             .map(VenueOrderId::Assigned),
     }
+}
+
+/// The state an order cancelled before its open was answered returns to when that cancel does
+/// not end it: awaiting the open's answer, timed from the open's send as before the cancel, or
+/// from the cancel's when state saved without the open's send time is restored.
+fn unanswered_open(cancel: &CancelInFlight) -> OpenInFlight {
+    OpenInFlight::new(cancel.open_sent.unwrap_or(cancel.time_sent))
 }
 
 /// `incoming`, a later state of the order `held` describes, to be applied in its place, with
@@ -2157,9 +2174,15 @@ where
             return;
         }
 
+        // An open not yet answered keeps its send time, so a refused cancel restores it as sent.
+        let open_sent = match &order.state {
+            ActiveOrderState::OpenInFlight(open) => Some(open.time_sent),
+            _ => None,
+        };
         order.state = ActiveOrderState::CancelInFlight(CancelInFlight {
             order: order.state.open_meta().cloned(),
             time_sent,
+            open_sent,
         });
     }
 
@@ -2345,6 +2368,7 @@ mod tests {
             ActiveOrderState::CancelInFlight(CancelInFlight {
                 order: None,
                 time_sent: TIME_SENT,
+                open_sent: None,
             }),
         )
     }
@@ -2695,6 +2719,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_cancelled(cid.clone()),
@@ -2707,6 +2732,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_fully_filled(cid.clone()),
@@ -2719,6 +2745,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_failed(cid.clone()),
@@ -2731,6 +2758,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_expired(cid.clone()),
@@ -2775,6 +2803,7 @@ mod tests {
                 expected: orders([order(cid.clone(), ActiveOrderState::Open(open(time_base)))]),
             },
             TestCase {
+                // The open is still unanswered: the order keeps the time it was sent.
                 name: "tracked OpenInFlight, Snapshot is active CancelInFlight, so update",
                 state: orders([order(
                     cid.clone(),
@@ -2785,6 +2814,7 @@ mod tests {
                     OrderState::active(CancelInFlight {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2792,6 +2822,55 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: Some(TIME_SENT),
+                    }),
+                )]),
+            },
+            TestCase {
+                // The engine's own record of the open's send wins over the snapshot's.
+                name: "tracked OpenInFlight, Snapshot is active CancelInFlight w/ open_sent, so keep the open's own send time",
+                state: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+                )]),
+                input: Snapshot(order(
+                    cid.clone(),
+                    OrderState::active(CancelInFlight {
+                        order: None,
+                        time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: Some(time_plus_secs(TIME_SENT, 30)),
+                    }),
+                )),
+                expected: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::CancelInFlight(CancelInFlight {
+                        order: None,
+                        time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: Some(TIME_SENT),
+                    }),
+                )]),
+            },
+            TestCase {
+                // A snapshot carrying the order reports its open answered: no open left in flight.
+                name: "tracked OpenInFlight, Snapshot is active CancelInFlight w/ Some(Open), so update without open_sent",
+                state: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+                )]),
+                input: Snapshot(order(
+                    cid.clone(),
+                    OrderState::active(CancelInFlight {
+                        order: Some(open(time_base)),
+                        time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: Some(TIME_SENT),
+                    }),
+                )),
+                expected: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::CancelInFlight(CancelInFlight {
+                        order: Some(open(time_base)),
+                        time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2879,6 +2958,7 @@ mod tests {
                     OrderState::active(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2886,6 +2966,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2900,6 +2981,7 @@ mod tests {
                     OrderState::active(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 1))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2907,6 +2989,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2921,6 +3004,7 @@ mod tests {
                     OrderState::active(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )),
                 expected: orders([order(
@@ -2928,6 +3012,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 1))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2938,6 +3023,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: Snapshot(order(
@@ -2951,6 +3037,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2961,6 +3048,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_open(cid.clone(), time_base),
@@ -2969,6 +3057,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 0))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2979,6 +3068,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_open(cid.clone(), time_plus_secs(time_base, 1)),
@@ -2987,6 +3077,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -2997,6 +3088,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 1))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: order_snapshot_open(cid.clone(), time_plus_secs(time_base, 2)),
@@ -3005,6 +3097,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: Some(open(time_plus_secs(time_base, 2))),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -3015,6 +3108,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: Snapshot(order(
@@ -3022,6 +3116,7 @@ mod tests {
                     OrderState::active(CancelInFlight {
                         order: None,
                         time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: None,
                     }),
                 )),
                 expected: orders([order(
@@ -3029,6 +3124,7 @@ mod tests {
                     ActiveOrderState::CancelInFlight(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
             },
@@ -3323,6 +3419,7 @@ mod tests {
             OrderState::active(CancelInFlight {
                 order: Some(open_assigned("B", time_plus_secs(time_base, 1))),
                 time_sent: TIME_SENT,
+                open_sent: None,
             }),
         ));
         state.update_from_state_only_snapshot(cancelling.as_ref());
@@ -3334,6 +3431,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(open_assigned("A", time_base)),
                     time_sent: TIME_SENT,
+                    open_sent: None,
                 }),
             )]),
             "a CancelInFlight transition adopted an Open naming a different exchange order"
@@ -3354,6 +3452,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(open_assigned("A", time_base)),
                     time_sent: TIME_SENT,
+                    open_sent: None,
                 }),
             )]),
             "a tracked CancelInFlight adopted an Open naming a different exchange order"
@@ -3468,6 +3567,7 @@ mod tests {
                     ActiveOrderState::from(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: response_cancel_ok(cid.clone()),
@@ -3498,6 +3598,7 @@ mod tests {
                     ActiveOrderState::from(CancelInFlight {
                         order: Some(open(time_base)),
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: response_cancel_err(cid.clone()),
@@ -3505,13 +3606,14 @@ mod tests {
             },
             TestCase {
                 // The open is unanswered: the order awaits that answer again, in flight since
-                // the cancel was sent.
-                name: "tracked CancelInFlight w/ None Open, response Err, so set OpenInFlight",
+                // the open was sent.
+                name: "tracked CancelInFlight w/ None Open and its open's send time, response Err, so restore OpenInFlight",
                 state: orders([order(
                     cid.clone(),
                     ActiveOrderState::from(CancelInFlight {
                         order: None,
-                        time_sent: TIME_SENT,
+                        time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: Some(TIME_SENT),
                     }),
                 )]),
                 input: response_cancel_err(cid.clone()),
@@ -3521,12 +3623,31 @@ mod tests {
                 )]),
             },
             TestCase {
+                // State saved before the open's send time was kept: the order awaits the open's
+                // answer again, in flight since the cancel was sent.
+                name: "tracked CancelInFlight w/ None Open, response Err, so set OpenInFlight",
+                state: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::from(CancelInFlight {
+                        order: None,
+                        time_sent: time_plus_secs(TIME_SENT, 60),
+                        open_sent: None,
+                    }),
+                )]),
+                input: response_cancel_err(cid.clone()),
+                expected: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::from(OpenInFlight::new(time_plus_secs(TIME_SENT, 60))),
+                )]),
+            },
+            TestCase {
                 name: "tracked CancelInFlight w/ None Open, response Err proving it ended, so remove",
                 state: orders([order(
                     cid.clone(),
                     ActiveOrderState::from(CancelInFlight {
                         order: None,
                         time_sent: TIME_SENT,
+                        open_sent: None,
                     }),
                 )]),
                 input: response_cancel_with(
@@ -3583,6 +3704,60 @@ mod tests {
         }
     }
 
+    /// A cancel sent before the order's open was answered keeps the open's send time, so a
+    /// refused cancel restores the open as it was sent. A cancel of a working order has no open
+    /// in flight to keep.
+    #[test]
+    fn a_cancel_keeps_its_unanswered_opens_send_time() {
+        let cid = ClientOrderId::new("cancelled");
+        let cancel_sent = time_plus_secs(TIME_SENT, 60);
+
+        let mut unanswered = orders([order(
+            cid.clone(),
+            ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+        )]);
+        unanswered.record_in_flight_cancel(&request_cancel(cid.clone()), cancel_sent);
+        assert_eq!(
+            unanswered,
+            orders([order(
+                cid.clone(),
+                ActiveOrderState::CancelInFlight(CancelInFlight {
+                    order: None,
+                    time_sent: cancel_sent,
+                    open_sent: Some(TIME_SENT),
+                }),
+            )])
+        );
+        unanswered.update_from_cancel_response(&response_cancel_err(cid.clone()));
+        assert_eq!(
+            unanswered,
+            orders([order(
+                cid.clone(),
+                ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
+            )]),
+            "a refused cancel restores the open's own send time"
+        );
+
+        let working = Open::new(
+            VenueOrderId::Assigned(OrderId::new("venue")),
+            Timestamp::MIN,
+            Decimal::ZERO,
+        );
+        let mut answered = orders([order(cid.clone(), ActiveOrderState::Open(working.clone()))]);
+        answered.record_in_flight_cancel(&request_cancel(cid.clone()), cancel_sent);
+        assert_eq!(
+            answered,
+            orders([order(
+                cid,
+                ActiveOrderState::CancelInFlight(CancelInFlight {
+                    order: Some(working),
+                    time_sent: cancel_sent,
+                    open_sent: None,
+                }),
+            )])
+        );
+    }
+
     /// A strategy that re-cancels on every event must not keep restarting the order's in-flight
     /// clock, or it would never pass its deadline.
     #[test]
@@ -3608,6 +3783,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(held_open),
                     time_sent: TIME_SENT,
+                    open_sent: None,
                 }),
             )])
         );
@@ -3711,6 +3887,7 @@ mod tests {
         let cancel_in_flight = ActiveOrderState::CancelInFlight(CancelInFlight {
             order: Some(open(time)),
             time_sent: TIME_SENT,
+            open_sent: None,
         });
         for tracked in [ActiveOrderState::Open(open(time)), cancel_in_flight] {
             let cid = ClientOrderId::new("tracked");
@@ -3746,6 +3923,7 @@ mod tests {
             ActiveOrderState::CancelInFlight(CancelInFlight {
                 order: Some(open(time)),
                 time_sent: TIME_SENT,
+                open_sent: None,
             }),
         ];
         let unreported = [
@@ -3753,6 +3931,7 @@ mod tests {
             ActiveOrderState::CancelInFlight(CancelInFlight {
                 order: None,
                 time_sent: TIME_SENT,
+                open_sent: None,
             }),
         ];
         for error in not_placed {
@@ -4170,7 +4349,7 @@ mod tests {
 
             for state in [
                 ActiveOrderState::OpenInFlight(OpenInFlight::new(TIME_SENT)),
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT)),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT, None)),
             ] {
                 let mut orders = tracked(state.clone());
                 orders.record_in_flight_amend(
@@ -4297,6 +4476,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_assigned("1", t(0))),
                     t(3),
+                    None,
                 ))
             );
 
@@ -4327,13 +4507,13 @@ mod tests {
                 orders.update_from_state_only_snapshot(Snapshot(&order(
                     cid(),
                     OrderState::<u64, u64>::Active(ActiveOrderState::CancelInFlight(
-                        CancelInFlight::new(Some(reported), t(5)),
+                        CancelInFlight::new(Some(reported), t(5), None),
                     )),
                 )));
                 tracked_order(&orders).state.clone()
             };
             let cancel = |order: Open| {
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(order), t(5)))
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(order), t(5), None))
             };
 
             assert_eq!(
@@ -4930,6 +5110,7 @@ mod tests {
             let held = ActiveOrderState::CancelInFlight(CancelInFlight::new(
                 Some(open_at(5, dec!(0))),
                 TIME_SENT,
+                None,
             ));
             let mut orders = tracked(held.clone(), dec!(1));
             let applied = apply(
@@ -5039,7 +5220,11 @@ mod tests {
         fn terms_are_adopted_behind_a_cancel_but_the_order_is_not_retired() {
             for held in [Some(open_at(0, dec!(0.5))), None] {
                 let mut orders = tracked(
-                    ActiveOrderState::CancelInFlight(CancelInFlight::new(held.clone(), TIME_SENT)),
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        held.clone(),
+                        TIME_SENT,
+                        None,
+                    )),
                     dec!(1),
                 );
                 let applied = apply(
@@ -5063,7 +5248,8 @@ mod tests {
                     tracked_order(&orders).state,
                     ActiveOrderState::CancelInFlight(CancelInFlight::new(
                         Some(open_at(1, dec!(0.5))),
-                        TIME_SENT
+                        TIME_SENT,
+                        None
                     )),
                     "{held:?}"
                 );
@@ -5075,6 +5261,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(5, dec!(0))),
                     TIME_SENT,
+                    None,
                 )),
                 dec!(1),
             );
@@ -5098,6 +5285,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(0, dec!(0.5))),
                     TIME_SENT,
+                    None,
                 )),
                 dec!(1),
             );
@@ -5131,6 +5319,7 @@ mod tests {
                     let in_flight = ActiveOrderState::CancelInFlight(CancelInFlight::new(
                         open.clone(),
                         TIME_SENT,
+                        None,
                     ));
                     let mut orders = tracked(in_flight.clone(), dec!(1));
                     orders.update_from_cancel_response(&response_cancel_with(cid(), error.clone()));
@@ -5158,6 +5347,7 @@ mod tests {
                         ActiveOrderState::CancelInFlight(CancelInFlight::new(
                             open.clone(),
                             TIME_SENT,
+                            None,
                         )),
                         dec!(1),
                     );
@@ -5183,6 +5373,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open.clone()),
                     TIME_SENT,
+                    None,
                 )),
                 dec!(1),
             );
@@ -5202,7 +5393,7 @@ mod tests {
         #[test]
         fn a_cancel_settled_not_applied_restores_an_order_whose_open_was_never_answered() {
             let mut orders = tracked(
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT)),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME_SENT, None)),
                 dec!(1),
             );
             orders.update_from_cancel_response(&response_cancel_with(
@@ -5219,7 +5410,8 @@ mod tests {
                 tracked_order(&orders).state,
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open.clone()),
-                    TIME_SENT
+                    TIME_SENT,
+                    None
                 ))
             );
 
@@ -5550,7 +5742,7 @@ mod tests {
         }
 
         fn cancel_in_flight(open: Open) -> ActiveOrderState {
-            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(open), TIME_SENT))
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(open), TIME_SENT, None))
         }
 
         /// An `Open` order takes a later unnamed report's state but keeps its id, so a report of
@@ -5616,7 +5808,7 @@ mod tests {
 
             // A cancel sent before the order was reported holds no id to keep.
             let mut orders = tracked(ActiveOrderState::CancelInFlight(CancelInFlight::new(
-                None, TIME_SENT,
+                None, TIME_SENT, None,
             )));
 
             apply(&mut orders, ActiveOrderState::Open(unnamed(1, dec!(0.5))));
@@ -5896,6 +6088,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(working("2", 1, dec!(0.5))),
                     time_sent: TIME_SENT,
+                    open_sent: None,
                 }),
             ] {
                 let mut orders = followed();
@@ -6070,6 +6263,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: Some(before.clone()),
                     time_sent: TIME_SENT,
+                    open_sent: None,
                 }),
             ] {
                 let mut orders = tracked_as(old_cid(), in_flight.clone());
@@ -6113,6 +6307,7 @@ mod tests {
                 ActiveOrderState::CancelInFlight(CancelInFlight {
                     order: None,
                     time_sent: TIME_SENT,
+                    open_sent: None,
                 }),
             );
             let linked = report(
@@ -6659,6 +6854,7 @@ mod tests {
             let mut orders = tracked(ActiveOrderState::CancelInFlight(CancelInFlight::new(
                 Some(open_at(5, dec!(3))),
                 TIME_SENT,
+                None,
             )));
             split(&mut orders, dec!(0.5));
 
@@ -6676,7 +6872,8 @@ mod tests {
                 tracked.order.state,
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(1, dec!(1))),
-                    TIME_SENT
+                    TIME_SENT,
+                    None
                 ))
             );
             assert!(!tracked.split_unreported());
@@ -6699,7 +6896,7 @@ mod tests {
                 let mut orders = tracked(held.clone());
                 split(&mut orders, dec!(0.5));
 
-                let cancel = CancelInFlight::new(Some(open_at(1, dec!(1))), TIME_SENT);
+                let cancel = CancelInFlight::new(Some(open_at(1, dec!(1))), TIME_SENT, None);
                 apply(
                     &mut orders,
                     &report(
@@ -6733,7 +6930,11 @@ mod tests {
             apply(
                 &mut orders,
                 &report(
-                    ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(foreign), TIME_SENT)),
+                    ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                        Some(foreign),
+                        TIME_SENT,
+                        None,
+                    )),
                     dec!(2),
                     dec!(4),
                 ),
@@ -6744,7 +6945,8 @@ mod tests {
                 tracked.order.state,
                 ActiveOrderState::CancelInFlight(CancelInFlight::new(
                     Some(open_at(5, dec!(1.5))),
-                    TIME_SENT
+                    TIME_SENT,
+                    None
                 ))
             );
             assert!(tracked.split_unreported());

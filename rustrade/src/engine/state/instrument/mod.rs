@@ -3967,6 +3967,7 @@ mod tests {
                     Decimal::ZERO,
                 )),
                 time_sent: TIME_SENT,
+                open_sent: None,
             }),
         )));
 
@@ -4171,7 +4172,7 @@ mod tests {
         state.update_from_trade(&fill(exchange_id.clone(), Side::Buy, dec!(4)));
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
         )));
         assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
         state
@@ -4392,7 +4393,7 @@ mod tests {
         state.position_ids.insert(cid.clone(), position_id.clone());
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
         )));
 
         state.update_from_cancel_response(&cancel_refused_with(
@@ -4860,6 +4861,7 @@ mod tests {
                     Decimal::ZERO,
                 )),
                 TIME_SENT,
+                None,
             )),
         )));
 
@@ -4893,7 +4895,7 @@ mod tests {
         state.update_from_trade(&fill(exchange_id.clone(), Side::Sell, dec!(4)));
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
         )));
         assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
 
@@ -4927,6 +4929,7 @@ mod tests {
                     Decimal::ZERO,
                 )),
                 TIME_SENT,
+                None,
             )),
         )));
 
@@ -5899,7 +5902,11 @@ mod tests {
                     .with_price(dec!(101)),
                 time_sent: TIME_SENT,
             }),
-            ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(working.clone()), TIME_SENT)),
+            ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                Some(working.clone()),
+                TIME_SENT,
+                None,
+            )),
         ] {
             let mut state = instrument_state(OmsMode::Hedging);
             rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
@@ -6102,6 +6109,7 @@ mod tests {
             Some(ActiveOrderState::CancelInFlight(CancelInFlight::new(
                 Some(working.clone()),
                 TIME_SENT,
+                None,
             ))),
         ] {
             let mut state = instrument_state(OmsMode::Hedging);
@@ -6467,6 +6475,7 @@ mod tests {
             OrderState::active(CancelInFlight {
                 order: None,
                 time_sent: TIME_SENT,
+                open_sent: None,
             }),
         )));
         state.update_from_account_snapshot(&account_snapshot(Vec::new(), true));
@@ -8800,7 +8809,7 @@ mod tests {
         assert!(state.update_from_trade(&closing).is_empty());
         state.update_from_state_only_snapshot(Snapshot(&order(
             cid.clone(),
-            OrderState::active(CancelInFlight::new(None, TIME_SENT)),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT, None)),
         )));
 
         let applied = state.replay_cancel_response(
