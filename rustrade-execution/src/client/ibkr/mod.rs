@@ -97,8 +97,8 @@
 //!   refuses any other kind, a trailing stop with an activation price, and a `BasisPoints`
 //!   trailing offset unsent with [`OrderError::UnsupportedOrderType`]
 //! - **TimeInForce**: No `post_only` (IB has no maker-only orders), and `AtClose` only on a
-//!   market or limit order (sent as market- or limit-on-close), never on a bracket, nor
-//!   `ImmediateOrCancel` or `FillOrKill` on a bracket (its exits share it). The client
+//!   market or limit order (sent as market- or limit-on-close); a bracket takes none of
+//!   `AtClose`, `ImmediateOrCancel` or `FillOrKill` (its exits share the time in force). The client
 //!   refuses these unsent with [`OrderError::UnsupportedTimeInForce`]; IB decides the rest
 //! - **Client order ids** travel as each order's IB order reference, so they are at most 128
 //!   ASCII characters
@@ -4760,10 +4760,10 @@ fn make_order_from_status(
 /// executions and commissions may still arrive on the stream, and the stream's report of the
 /// order's end removes the entry and reads the status as the placement does, whichever reads it
 /// first. Any other answer clears the mark, so the order's later end is read as any order's.
-fn settle_placement<AssetKey, InstrumentKey>(
+fn settle_placement(
     order_ids: &OrderIdMap,
     ib_order_id: i32,
-    placed: &Result<Placed, OrderError<AssetKey, InstrumentKey>>,
+    placed: &Result<Placed, OrderError<AssetNameExchange, InstrumentNameExchange>>,
 ) {
     match placed {
         Ok(Placed::Ended(_)) => order_ids.release_ended_at_placement(ib_order_id),
@@ -4777,6 +4777,10 @@ fn settle_placement<AssetKey, InstrumentKey>(
 /// with: the one the account stream gives the same status ([`order_state_from_status`]) for an
 /// order its placement had not answered, so a day order is `Cancelled`, not `Expired`, as it cannot
 /// have reached its end of day. [`settle_placement`] frees the order's client order id.
+///
+/// A cancel this client sent while the order was placing makes the answer `Requested` only if the
+/// stream has not already reported the end: the stream's report removes the cancel, so the two
+/// can then differ on the reason, never on the state.
 fn ended_at_placement(
     status: &ibapi::orders::OrderStatus,
     quantity: Decimal,
@@ -5628,11 +5632,7 @@ mod order_status_tests {
             let cid = ClientOrderId::new("cid-1");
             order_ids.register_placing(cid.clone(), 42, ctx()).unwrap();
 
-            settle_placement::<AssetNameExchange, InstrumentNameExchange>(
-                &order_ids,
-                42,
-                &Ok(Placed::Ended(ended.clone())),
-            );
+            settle_placement(&order_ids, 42, &Ok(Placed::Ended(ended.clone())));
             let state = ended_at_placement(
                 &ended,
                 Decimal::from(582),
@@ -5667,7 +5667,7 @@ mod order_status_tests {
     /// order keeps its client order id.
     #[test]
     fn a_placement_answered_otherwise_clears_the_mark_and_keeps_the_id() {
-        let answers: [Result<Placed, OrderError>; 3] = [
+        let answers: [Result<Placed, OrderError<AssetNameExchange, InstrumentNameExchange>>; 3] = [
             Ok(Placed::Working(Decimal::ZERO)),
             Ok(Placed::Unresolved),
             Err(OrderError::Rejected(ApiError::OrderRejected(
@@ -6264,15 +6264,19 @@ mod order_reader_tests {
         let past = TimeInForce::GoodTillDate {
             expiry: Timestamp::now() - SignedDuration::from_mins(1),
         };
-        for (placement, tif, requested, expected_expired) in [
-            (Placement::Unanswered, day, false, false),
-            (Placement::AnsweredEnded, day, false, false),
-            (Placement::AnsweredWorking, day, false, true),
-            (Placement::None, day, false, true),
-            (Placement::Unanswered, day, true, false),
-            (Placement::AnsweredEnded, past, false, true),
+        for (placement, tif, requested, working_first, expected_expired) in [
+            (Placement::Unanswered, day, false, false, false),
+            (Placement::AnsweredEnded, day, false, false, false),
+            (Placement::AnsweredWorking, day, false, false, true),
+            (Placement::None, day, false, false, true),
+            (Placement::Unanswered, day, true, false, false),
+            (Placement::AnsweredEnded, past, false, false, true),
+            // A working status the stream reads first leaves the mark.
+            (Placement::Unanswered, day, false, true, false),
         ] {
-            let case = format!("{placement:?} {tif:?} requested {requested}");
+            let case = format!(
+                "{placement:?} {tif:?} requested {requested} working first {working_first}"
+            );
             let (tx, mut rx) = mpsc::unbounded_channel();
             let sink = recovery::EventSink::new(
                 tx,
@@ -6299,7 +6303,9 @@ mod order_reader_tests {
                 status: OrderStatusKind::Cancelled,
                 ..OrderStatus::default()
             };
-            let answered: Option<Result<Placed, OrderError>> = match placement {
+            let answered: Option<
+                Result<Placed, OrderError<AssetNameExchange, InstrumentNameExchange>>,
+            > = match placement {
                 Placement::AnsweredEnded => Some(Ok(Placed::Ended(status.clone()))),
                 Placement::AnsweredWorking => Some(Ok(Placed::Working(Decimal::ZERO))),
                 Placement::Unanswered | Placement::None => None,
@@ -6313,8 +6319,27 @@ mod order_reader_tests {
                 pending_cancels.insert(7);
             }
 
-            stream.forward_frames([Ok(OrderUpdate::OrderStatus(status))], &sink);
+            let working = OrderStatus {
+                status: OrderStatusKind::PreSubmitted,
+                ..status.clone()
+            };
+            let frames = working_first
+                .then_some(working)
+                .into_iter()
+                .chain([status])
+                .map(|status| Ok(OrderUpdate::OrderStatus(status)));
+            stream.forward_frames(frames, &sink);
 
+            if working_first {
+                let Ok(event) = rx.try_recv() else {
+                    panic!("{case}: no working report");
+                };
+                assert!(
+                    matches!(event.kind, AccountEventKind::OrderSnapshot(_)),
+                    "{case}: {:?}",
+                    event.kind
+                );
+            }
             let Ok(event) = rx.try_recv() else {
                 panic!("{case}: no report");
             };
@@ -6372,11 +6397,7 @@ mod order_reader_tests {
             status: OrderStatusKind::Cancelled,
             ..OrderStatus::default()
         };
-        settle_placement::<AssetNameExchange, InstrumentNameExchange>(
-            &order_ids,
-            7,
-            &Ok(Placed::Ended(status.clone())),
-        );
+        settle_placement(&order_ids, 7, &Ok(Placed::Ended(status.clone())));
         order_ids.register(cid, 8, context).unwrap();
         let mut stream = reader(scope(0), &ContractRegistry::new(), &order_ids);
         let pending_cancels = stream.pending_cancels.clone();
