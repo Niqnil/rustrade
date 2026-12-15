@@ -519,6 +519,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`binance-sdk` 80.1.0 → 81.2.0, built without the system OpenSSL** (`rustrade-execution`,
+  feature `binance`; **breaking** for an application that also depends on binance-sdk itself).
+  The SDK is now taken with `default-features = false` and its `rustls-tls-aws-lc-rs` feature, so
+  the `binance` feature no longer builds or links OpenSSL through binance-sdk (the `hyperliquid`
+  feature's SDK still does). The clients' TLS is unchanged: rustls with aws-lc-rs, post-quantum
+  key exchange first, the system's trust store.
+  - **An application depending on binance-sdk itself** must now take it with
+    `default-features = false` and the same `rustls-tls-aws-lc-rs` feature. Its default
+    `openssl-tls`, or its `rustls-tls`, cannot be built beside `rustls-tls-aws-lc-rs`: the SDK
+    fails the build when two of its TLS features are on.
+  - **The process's default rustls provider.** Constructing a Binance client now installs
+    aws-lc-rs as the process's default `rustls::crypto::CryptoProvider` if none is installed
+    (binance-sdk does so when it builds a configuration). An application that installs its own
+    must do so before constructing a Binance client: afterwards `install_default` returns `Err`,
+    so an application that unwraps it panics. The clients' own TLS uses aws-lc-rs whatever the
+    default is; the default governs only the fallback below.
+  - **Fallback TLS.** Where the system trust store cannot be read, the clients now fall back to the
+    SDK's rustls TLS (a compiled-in root bundle for REST, the system's roots plus that bundle for
+    the WebSocket) instead of its OpenSSL. REST is HTTP/1.1 only either way.
+  - **Margin listen-key keepalive.** Binance's `PUT /sapi/v2/margin/listen-key` no longer takes the
+    key (an account has one), and `BinanceMargin`'s account stream no longer sends it.
+  - **Rate-limit refusals.** On a 429 or 418 the SDK now reads the body with a one-second
+    timeout and reports the refusal, with its `Retry-After` wait, even when the body cannot be
+    read; it used to treat such an answer as a transport failure.
+
 - **The IBKR client refuses a bracket order with an immediate-or-cancel or fill-or-kill time in
   force** (`rustrade-execution`, feature `ibkr`, breaking, #1200).
   `IbkrClient::open_bracket_order` now returns every leg `Inactive` with
