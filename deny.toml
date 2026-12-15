@@ -206,10 +206,10 @@ license-files = [
 # Bans - minimal, rely on review process instead
 #
 # openssl / openssl-sys are still in the tree: `openssl 0.10.81` arrives via native-tls, pulled by
-# ethers' reqwest 0.11 (the `hyperliquid` feature's SDK). The workspace itself uses rustls-tls, so this
-# is transitive-only and unconfigured by us. No `[[bans.skip]]` entry is needed while
-# `multiple-versions = "warn"` and only one version resolves -- a skip would be inert config
-# claiming to do something. Recorded here instead so the review trigger survives: re-check on
+# the `hyperliquid` feature's SDK (its tokio-tungstenite 0.20 and ethers' reqwest 0.11). The
+# workspace itself uses rustls-tls, so this is transitive-only and unconfigured by us. No
+# `[[bans.skip]]` entry is needed while `multiple-versions = "warn"` and only one version
+# resolves -- a skip would be inert config claiming to do something. Recorded here instead so the review trigger survives: re-check on
 # hyperliquid SDK or ethers upgrades, and add skips if `multiple-versions` is ever raised to "deny".
 [bans]
 multiple-versions = "warn"

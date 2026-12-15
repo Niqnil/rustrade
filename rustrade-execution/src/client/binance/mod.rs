@@ -229,9 +229,8 @@
 //!   installs its own default must do so before constructing a Binance client: afterwards
 //!   `install_default` returns `Err`, and an application that unwraps it panics. The clients' own
 //!   TLS (above) uses aws-lc-rs whatever the default is; the default governs only the SDK's TLS
-//!   used where no CA certificate can be read. An application that compiles in more than one
-//!   rustls provider must install a default before constructing a Binance client, or that
-//!   fallback's WebSocket cannot choose one.
+//!   used where no CA certificate can be read, and is aws-lc-rs unless the application installed
+//!   another first.
 //! - **Depending on binance-sdk directly.** An application that also depends on binance-sdk must
 //!   take it with `default-features = false` and the `rustls-tls-aws-lc-rs` feature: the SDK
 //!   fails the build when its `openssl-tls` or `rustls-tls` is on beside that one.

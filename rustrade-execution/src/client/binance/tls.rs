@@ -3,8 +3,8 @@
 //! binance-sdk is built with its `rustls-tls-aws-lc-rs` feature, not its default system OpenSSL.
 //! That feature's own TLS takes the process's default rustls provider, which the SDK sets to
 //! aws-lc-rs when none is set, and verifies against a compiled-in root bundle (REST) or the
-//! system's roots plus that bundle (WebSocket). Both of the SDK's transports take a TLS from the caller
-//! instead: the REST client through the
+//! system's roots plus that bundle (WebSocket). Both of the SDK's transports take a TLS from the
+//! caller instead: the REST client through the
 //! [`HttpAgent`](binance_sdk::common::config::HttpAgent) its configuration applies last to the
 //! reqwest `ClientBuilder`, the WebSocket through the
 //! [`AgentConnector`](binance_sdk::common::config::AgentConnector) it passes to every handshake.
