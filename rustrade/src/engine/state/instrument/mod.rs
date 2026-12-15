@@ -1706,18 +1706,24 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // update, or the report ending an acknowledged order, whose routing
         // `cleanup_routing_tables` moves to `retired_routing` for a fill arriving after it.
         //
-        // Only for an order the engine tracks or that this report just ended: a report of an
-        // order already retired would index an id no tracked order holds.
-        let settles = reported_assigned_id(&order.0.state)
-            .filter(|id| self.exchange_id_to_cid.get(*id) != Some(cid))
-            .filter(|_| applied.retired || self.orders.get(cid).is_some())
-            // The order's position, read before `cleanup_routing_tables` prunes it from a retired
-            // order. Only here, so a report that settles nothing clones nothing.
-            .map(|id| (id.clone(), self.position_ids.get(cid).cloned()));
+        // Only an id the update applied (see `venue_id_applied`): a report `Orders` refused, such
+        // as one naming a venue order other than the one held, or one of an order already
+        // retired, would index an id this order does not hold.
+        let settles = match reported_assigned_id(&order.0.state) {
+            Some(id)
+                if self.exchange_id_to_cid.get(id) != Some(cid)
+                    && self.venue_id_applied(cid, id, applied.retired) =>
+            {
+                // The order's position, read before `cleanup_routing_tables` prunes it from a
+                // retired order. Only here, so a report that settles nothing clones nothing.
+                Some((id.clone(), self.position_ids.get(cid).cloned()))
+            }
+            _ => None,
+        };
         self.cleanup_routing_tables();
 
-        // Mapping settled: index it (or re-index what cleanup just pruned) and replay any fills
-        // that were waiting on it.
+        // Mapping settled: index the id the report first names, and replay any fills that were
+        // waiting on it.
         let mut reports = AccountEventApplied::with_orders(applied.orders);
         if let Some((exchange_id, position_id)) = settles {
             self.settle_venue_id(
@@ -1729,6 +1735,27 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             );
         }
         reports
+    }
+
+    /// Whether the update just applied left the order `cid` addressed by the venue order id `id`:
+    /// a tracked order holding it, or, when `retired` says the update ended the order, the id
+    /// that ended it. An order `Orders` kept under another id refused the id.
+    fn venue_id_applied(&self, cid: &ClientOrderId, id: &OrderId, retired: bool) -> bool {
+        match self.orders.get(cid) {
+            Some(order) => order
+                .state
+                .open_meta()
+                .is_some_and(|open| open.id.assigned() == Some(id)),
+            None => retired,
+        }
+    }
+
+    /// Index `id` as the venue order id of `cid`, for fill routing and in the reduce-only book,
+    /// whether the order is still live or was just retired. Every index write goes through here,
+    /// so an indexed id is always one the book was told of.
+    fn index_venue_id(&mut self, cid: &ClientOrderId, id: &OrderId) {
+        self.exchange_id_to_cid.insert(id.clone(), cid.clone());
+        self.reduce_only.acknowledge(cid, id);
     }
 
     /// Index `exchange_id` as the venue order id of `cid`, the order an update just settled it
@@ -1749,11 +1776,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         InstrumentKey: Debug + Clone + PartialEq,
     {
         // (a) PERF-1: O(1) reverse index for subsequent fill routing.
-        self.exchange_id_to_cid
-            .insert(exchange_id.clone(), cid.clone());
-        // Where the venue's id reaches the reduce-only book, whether the order is still live
-        // or this update retired it.
-        self.reduce_only.acknowledge(&cid, &exchange_id);
+        self.index_venue_id(&cid, &exchange_id);
 
         // C1 fix: restore the CID → PositionId entry that cleanup_routing_tables removed
         // because this update retired the order (removed it from orders.0). Needed both by
@@ -1764,11 +1787,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             self.position_ids.entry(cid).or_insert(pos_id);
         }
 
-        // (b) OPEN-1: Replay fills that arrived before this ack.
-        if self.pending_fills.is_empty() {
-            return;
-        }
-        // Taken out first: replaying needs `&mut self`.
+        // (b) OPEN-1: Replay fills that arrived before this ack, taken out first: replaying needs
+        // `&mut self`.
         let deferred: Vec<Trade<AssetKey, InstrumentKey>> = self
             .pending_fills
             .extract_if(.., |f| f.order_id == exchange_id)
@@ -1940,17 +1960,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         if let Ok(amended) = &response.state
             && let Some(id) = amended.open.id.assigned()
         {
-            let applied = match self.orders.get(cid) {
-                Some(order) => order
-                    .state
-                    .open_meta()
-                    .is_some_and(|open| open.id.assigned() == Some(id)),
-                // Retired by this answer: one that leaves nothing to fill.
-                None => tracked,
-            };
-            if applied && self.exchange_id_to_cid.get(id) != Some(cid) {
-                self.exchange_id_to_cid.insert(id.clone(), cid.clone());
-                self.reduce_only.acknowledge(cid, id);
+            // An order no longer tracked was retired by this answer: one that leaves nothing to
+            // fill.
+            if self.venue_id_applied(cid, id, tracked)
+                && self.exchange_id_to_cid.get(id) != Some(cid)
+            {
+                self.index_venue_id(cid, id);
             }
         }
         // An amend that left nothing to fill retires the order.
@@ -5293,6 +5308,59 @@ mod tests {
 
         assert_eq!(state.exchange_id_to_cid.get(&oid), Some(&cid));
         assert_eq!(state.position_ids.get(&cid), Some(&pos));
+    }
+
+    /// A working report naming a venue order other than the one the order holds is refused by
+    /// `Orders`, so it indexes nothing: a fill of that other order does not reach this order's
+    /// position. Whether the order rests, or has an amend or a cancel in flight.
+    #[test]
+    fn a_report_naming_another_venue_order_indexes_nothing() {
+        let cid = ClientOrderId::new("cid-a");
+        let (oid, foreign) = (OrderId::new("oid-a"), OrderId::new("oid-x"));
+        let pos = PositionId::new("position-a");
+        let working = Open::new(VenueOrderId::Assigned(oid.clone()), TIME, Decimal::ZERO);
+
+        for held in [
+            None,
+            Some(ActiveOrderState::AmendInFlight(
+                rustrade_execution::order::state::AmendInFlight {
+                    order: working.clone(),
+                    patch: rustrade_execution::order::amend::AmendPatch::default()
+                        .with_price(dec!(101)),
+                    time_sent: TIME_SENT,
+                },
+            )),
+            Some(ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                Some(working.clone()),
+                TIME_SENT,
+            ))),
+        ] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
+            if let Some(held) = &held {
+                state.orders.0.get_mut(&cid).expect("tracked").order.state = held.clone();
+            }
+
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::active(Open::new(
+                    VenueOrderId::Assigned(foreign.clone()),
+                    TIME,
+                    Decimal::ZERO,
+                )),
+            )));
+
+            assert!(state.orders.0.contains_key(&cid), "{held:?}");
+            assert!(!state.exchange_id_to_cid.contains_key(&foreign), "{held:?}");
+            assert_eq!(state.exchange_id_to_cid.get(&oid), Some(&cid), "{held:?}");
+
+            state.update_from_trade(&fill(foreign.clone(), Side::Buy, dec!(4)));
+
+            assert!(
+                !state.position.positions.contains_key(&pos),
+                "{held:?}: another venue order's fill is not this order's"
+            );
+        }
     }
 
     /// A report of an order already retired indexes nothing: no tracked order holds the id it
