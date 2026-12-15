@@ -73,10 +73,12 @@ pub use records::MarginForcedLiquidation;
 use super::commission::{CommissionRates, fetch_commission_rates};
 use super::restatement::{SharedStreamClock, StreamClock, restatement_time};
 use super::rules::RulesLoader;
-use super::server_time::{ServerTime, SigningClock, default_server_time_sync, read_server_time};
+use super::server_time::{
+    self, ServerTime, SigningClock, default_server_time_sync, read_server_time,
+};
 use super::shared::{
     AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
-    BinanceTimeInForce, CallerText, FILL_RECOVERY_TIMEOUT_SECS, MyTradesFrom,
+    BinanceTimeInForce, CallerText, DEFAULT_REST_TIMEOUT, FILL_RECOVERY_TIMEOUT_SECS, MyTradesFrom,
     ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS, OpenOrderListing, PlacementResponse,
     RateLimitTracker, RequestKind, SharedDedupCache, TrailingOrderError, Unclassified,
     UnrecoveredFills, WeightPool, WireInt, answer_time, binance_filled_qty,
@@ -85,7 +87,7 @@ use super::shared::{
     convert_open_order_owned_symbol, dedup_key_from_event, drop_after, gap_failed, gap_time,
     is_duplicate, is_unknown_order, new_dedup_cache, optional_decimal, placed_order_state,
     recovered_order_cids, recovered_order_totals, response_decode_error, rest_agent,
-    rest_call_with_retry, rest_read_with_retry, trailing_params, unreadable_answer,
+    rest_call_with_retry, rest_read_with_retry, sdk_timeout_ms, trailing_params, unreadable_answer,
 };
 use crate::client::listed_order::ListedOrder;
 use crate::rules::{InstrumentSpecError, OrderRules, PreSendRules};
@@ -257,6 +259,30 @@ pub struct BinanceMarginConfig {
     /// rather than this host's. Defaults to `true`. See [`BinanceMargin::host_clock_lead`].
     #[serde(default = "crate::client::binance::server_time::default_server_time_sync")]
     pub server_time_sync: bool,
+
+    /// How long one attempt at a REST request may take, from connecting to the last byte of its
+    /// answer, for every REST request but a new order or a cancel: the pair-rule, server-time,
+    /// listen-key, collateral and commission reads, order, fill, balance and loan lookups. New
+    /// orders and cancels keep their own 5 s bound and are never sent twice.
+    /// [`DEFAULT_REST_TIMEOUT`] by default.
+    ///
+    /// binance-sdk tries a request again after a failed connection, a timeout or a 5xx answer to
+    /// a GET, up to three tries with waits of 1 s and 2 s between them (and once more, at once,
+    /// when an answer's body cannot be read), so one request can take several times this before
+    /// it fails. The server-time read, which signed requests wait on before the client's first,
+    /// after a suspend and after a `-1021`, is allowed that whole budget: about 24 s at the
+    /// default.
+    ///
+    /// A host far from Binance or behind an HTTPS proxy, which needs TCP, the proxy's `CONNECT`
+    /// and the TLS handshake before a request on a new connection is sent, may need more than
+    /// the default. Zero ends every request at once, so each one fails with a timeout.
+    /// Deserialised from whole milliseconds, under `rest_timeout_ms`.
+    #[serde(
+        rename = "rest_timeout_ms",
+        default = "crate::client::binance::shared::default_rest_timeout",
+        deserialize_with = "crate::client::duration_millis::deserialize"
+    )]
+    pub rest_timeout: Duration,
 }
 
 // custom Debug to avoid leaking credentials in logs
@@ -272,6 +298,7 @@ impl std::fmt::Debug for BinanceMarginConfig {
             .field("auto_repay_at_cancel", &self.auto_repay_at_cancel)
             .field("pre_send_rules", &self.pre_send_rules)
             .field("server_time_sync", &self.server_time_sync)
+            .field("rest_timeout", &self.rest_timeout)
             .finish()
     }
 }
@@ -306,6 +333,7 @@ impl BinanceMarginConfig {
             auto_repay_at_cancel,
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
+            rest_timeout: DEFAULT_REST_TIMEOUT,
         }
     }
 
@@ -321,6 +349,14 @@ impl BinanceMarginConfig {
     #[must_use]
     pub fn with_server_time_sync(mut self, server_time_sync: bool) -> Self {
         self.server_time_sync = server_time_sync;
+        self
+    }
+
+    /// Set how long one attempt at a REST request other than a new order or a cancel may take
+    /// ([`rest_timeout`](Self::rest_timeout)).
+    #[must_use]
+    pub fn with_rest_timeout(mut self, rest_timeout: Duration) -> Self {
+        self.rest_timeout = rest_timeout;
         self
     }
 
@@ -1081,7 +1117,8 @@ impl BinanceMargin {
     }
 
     /// The production-configured margin REST configuration (credentials + base path), signed on
-    /// `signing`'s clock when set.
+    /// `signing`'s clock when set, each attempt bounded by
+    /// [`rest_timeout`](BinanceMarginConfig::rest_timeout).
     ///
     /// The base path is pinned to production (`https://api.binance.com`): margin/SAPI has no
     /// testnet. The config serves the SDK `RestApi`s (margin and spot) and the collateral ratio
@@ -1094,6 +1131,7 @@ impl BinanceMargin {
             .api_key(config.api_key.clone())
             .api_secret(config.secret_key.clone())
             .base_path(MARGIN_TRADING_REST_API_PROD_URL)
+            .timeout(sdk_timeout_ms(config.rest_timeout))
             .agent(rest_agent());
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
@@ -1294,6 +1332,7 @@ impl ExecutionClient for BinanceMargin {
             &config,
             signing.as_ref(),
         )));
+        let read_timeout = server_time::read_timeout(&rest_config);
         let rest = Arc::new(MarginTradingRestApi::production(rest_config.clone()));
         // The rules come from the spot `exchangeInfo`, a public endpoint on the spot weight pool,
         // and the commission rates from the spot account. Their tracker is this client's own: a
@@ -1305,8 +1344,9 @@ impl ExecutionClient for BinanceMargin {
         // Binance's server time is read from the spot API: margin has no endpoint of its own, and
         // the read is unsigned. Both trackers hold it, so that a request on either waits for the
         // first read.
-        let server_time =
-            signing.map(|signing| ServerTime::new(signing, read_server_time(spot_rest.clone())));
+        let server_time = signing.map(|signing| {
+            ServerTime::new(signing, read_server_time(spot_rest.clone()), read_timeout)
+        });
         let spot_rate_limiter =
             Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(server_time.clone()));
         let rules = Arc::new(RulesLoader::new(
@@ -3916,6 +3956,7 @@ mod tests {
         assert!(!config.is_isolated);
         assert_eq!(config.margin_effect, MarginEffect::NoSideEffect);
         assert!(config.auto_repay_at_cancel);
+        assert_eq!(config.rest_timeout, DEFAULT_REST_TIMEOUT);
     }
 
     #[test]
@@ -6087,10 +6128,13 @@ mod tests {
         let host_ms = Timestamp::now().as_millisecond();
         let read: crate::client::binance::server_time::ReadServerTime =
             Arc::new(move || Box::pin(async move { Ok(host_ms - 2_000) }));
-        client.rate_limiter = Arc::new(
-            RateLimitTracker::new(WeightPool::Sapi)
-                .with_server_time(Some(ServerTime::new(SigningClock::default(), read))),
-        );
+        client.rate_limiter = Arc::new(RateLimitTracker::new(WeightPool::Sapi).with_server_time(
+            Some(ServerTime::new(
+                SigningClock::default(),
+                read,
+                crate::client::binance::server_time::TEST_READ_TIMEOUT,
+            )),
+        ));
         client
             .rate_limiter
             .wait_if_blocked(RequestKind::Query)
@@ -8240,6 +8284,34 @@ mod tests {
             .build()
             .unwrap();
         assert_ne!(rest.retries, 0);
+    }
+
+    /// The REST client for everything but new orders and cancels takes the config's
+    /// `rest_timeout`, 5 s unless set; the order client keeps its own bound. The timeout is read
+    /// from whole milliseconds under `rest_timeout_ms`.
+    #[test]
+    fn the_rest_timeout_bounds_every_rest_request_but_orders_and_cancels() {
+        let timeouts = |config: &BinanceMarginConfig| {
+            let rest = BinanceMargin::rest_config_builder(config, None)
+                .build()
+                .unwrap();
+            let order = BinanceMargin::order_rest_config_builder(config, None)
+                .build()
+                .unwrap();
+            (rest.timeout, order.timeout)
+        };
+        let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
+        assert_eq!(config.rest_timeout, DEFAULT_REST_TIMEOUT);
+        assert_eq!(timeouts(&config), (5_000, ORDER_REST_TIMEOUT_MS));
+
+        let config = config.with_rest_timeout(Duration::from_millis(12_500));
+        assert_eq!(timeouts(&config), (12_500, ORDER_REST_TIMEOUT_MS));
+
+        let config: BinanceMarginConfig = serde_json::from_str(
+            r#"{"api_key":"k","secret_key":"s","testnet":false,"rest_timeout_ms":8000}"#,
+        )
+        .unwrap();
+        assert_eq!(config.rest_timeout, Duration::from_secs(8));
     }
 
     /// A margin order or cancel whose answer is cut short, after the venue has acted on it, is

@@ -588,6 +588,26 @@ pub(crate) fn drop_after<T: BinanceExecutionFields>(page: &mut Vec<T>, end_ms: i
 /// crate-private item, and the CHANGELOG state this value: update them with it.
 pub(crate) const ORDER_REST_TIMEOUT_MS: u64 = 5_000;
 
+/// How long one attempt at a Binance REST request other than an order may take by default: see
+/// [`BinanceSpotConfig::rest_timeout`](super::BinanceSpotConfig::rest_timeout) and
+/// [`BinanceMarginConfig::rest_timeout`](super::BinanceMarginConfig::rest_timeout).
+///
+/// binance-sdk's own default is 1 s, too short for a host far from Binance or behind an HTTPS
+/// proxy to open a new connection in: that needs TCP, the proxy's `CONNECT` and the TLS handshake
+/// before the request is sent. 5 s matches the bound on order requests.
+pub const DEFAULT_REST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `#[serde(default = "…")]` takes a function, not a constant.
+pub(crate) fn default_rest_timeout() -> Duration {
+    DEFAULT_REST_TIMEOUT
+}
+
+/// `timeout` in the whole milliseconds binance-sdk's configuration takes, saturating rather than
+/// failing: no timeout needs more than `u64::MAX` milliseconds.
+pub(crate) fn sdk_timeout_ms(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Timeout for the initial WebSocket API TCP+TLS handshake.
 /// Without this, a network partition holds the write lock for up to 75–127 s
 /// (OS TCP timeout), stalling all concurrent open_order/cancel_order callers.
