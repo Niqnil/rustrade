@@ -799,11 +799,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   A cancel sent before the open's answer and refused removed the order and dropped its held
   fills, and the open's answer then tracked it with no `PositionId`. The order now returns to
-  `OpenInFlight`, stamped with the cancel's send time, so that answer replays them; the
+  `OpenInFlight` with its open's own send time (#1252, below), so that answer replays them; the
   Hyperliquid clients refuse such a cancel. An answer proving such an order ended keeps its
   routing by client order id, so its fills naming that id reach its position; held fills naming
   none are still dropped. To migrate, add `retired_client_routing` to an `InstrumentState` struct
   literal.
+
+- **An open whose cancel is sent before its answer keeps its own send time, and the in-flight watch
+  flags it at its own deadline** (`rustrade`, `rustrade-execution`, #1252; **breaking**). Recording
+  a cancel over an `OpenInFlight` order replaced the open's send time with the cancel's, so a
+  refused cancel returned the order to `OpenInFlight` timed from the cancel: an overdue open was
+  flagged late, and an open already flagged was flagged again. `CancelInFlight` gains `open_sent:
+  Option<Timestamp>`, the open's send time, set only while `order` is `None`, read as `None` when
+  absent and left out when `None`, so saved state keeps its shape; a refused cancel, and an order
+  moved to a new client order id by a venue replace, restore `OpenInFlight` with it. The in-flight
+  watch now checks every request an order awaits: an open whose cancel is in flight is flagged as
+  `InFlightRequest::Open` at its own deadline, and the cancel at its own, so an `InFlightOverdue`
+  for an open can arrive while the order is `CancelInFlight`. State saved before this change has no
+  `open_sent` and times the open from the cancel, as before. To migrate, add `open_sent` to a
+  `CancelInFlight` struct literal (`None` unless the cancel was sent over an unanswered open) and a
+  third argument to `CancelInFlight::new`.
 
 - **An IBKR order that IB cancels before reporting it working is answered as cancelled, with what
   it filled, not as a refusal** (`rustrade-execution`, feature `ibkr`, #1200). IB ends an

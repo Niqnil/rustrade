@@ -290,6 +290,15 @@ pub struct CancelInFlight {
     pub order: Option<Open>,
     /// When the cancel was sent, by the sender's clock, as [`OpenInFlight::time_sent`].
     pub time_sent: Timestamp,
+    /// When the order's open was sent, for a cancel sent before that open was answered: the
+    /// [`OpenInFlight::time_sent`] the order held, kept so that a refused cancel returns the
+    /// order to [`OpenInFlight`] as it was.
+    ///
+    /// Set only while [`order`](Self::order) is `None`. `None` when the order was working, and
+    /// in state saved before this field existed: the engine then times a restored open from the
+    /// cancel's [`time_sent`](Self::time_sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_sent: Option<Timestamp>,
 }
 
 /// An amend sent to the exchange that it has not yet answered.
@@ -814,6 +823,32 @@ mod tests {
         let read: Expired = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(read, expired());
         assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+    }
+
+    /// A cancel saved before the open's send time was kept reads as one without it, and one
+    /// without it writes as before, so stored states keep their shape; one with it round-trips.
+    #[test]
+    fn a_cancel_saved_without_its_opens_send_time_reads_and_writes_without_one() {
+        let saved = serde_json::json!({
+            "order": null,
+            "time_sent": "2023-11-14T22:13:20Z",
+        });
+        let read: CancelInFlight = serde_json::from_value(saved.clone()).unwrap();
+        let time_sent = Timestamp::from_second(1_700_000_000).unwrap();
+        assert_eq!(read, CancelInFlight::new(None, time_sent, None));
+        assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+
+        let kept = CancelInFlight::new(
+            None,
+            time_sent,
+            Some(Timestamp::from_second(1_699_999_990).unwrap()),
+        );
+        let written = serde_json::to_value(&kept).unwrap();
+        assert_eq!(written["open_sent"], "2023-11-14T22:13:10Z");
+        assert_eq!(
+            serde_json::from_value::<CancelInFlight>(written).unwrap(),
+            kept
+        );
     }
 
     /// A reason round-trips, as its variant's name, or as `Other` with the venue's text.

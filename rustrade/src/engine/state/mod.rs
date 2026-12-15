@@ -1215,7 +1215,7 @@ mod tests {
         let _ = instrument.update_from_trade(&fill("oid-closing", Side::Sell));
         instrument.update_from_state_only_snapshot(Snapshot(&order(
             "closing",
-            OrderState::active(CancelInFlight::new(None, Timestamp::MIN)),
+            OrderState::active(CancelInFlight::new(None, Timestamp::MIN, None)),
         )));
         assert_eq!(instrument.pending_fills.len(), 1, "precondition: parked");
 

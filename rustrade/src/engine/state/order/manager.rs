@@ -122,8 +122,8 @@ where
     ///   - any other error refuses the cancel, and the order returns to where the cancel found it:
     ///     [`Open`](rustrade_execution::order::state::Open) as last reported, or, when its open
     ///     was unanswered,
-    ///     [`OpenInFlight`](rustrade_execution::order::state::OpenInFlight) stamped with the
-    ///     cancel's send time, so that answer still settles it. An order whose terms adopted
+    ///     [`OpenInFlight`](rustrade_execution::order::state::OpenInFlight) with the open's own
+    ///     send time, so that answer still settles it. An order whose terms adopted
     ///     behind the cancel left it nothing to fill is retired instead.
     fn update_from_cancel_response<AssetKey>(
         &mut self,
