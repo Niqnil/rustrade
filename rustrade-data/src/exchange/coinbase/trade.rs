@@ -8,9 +8,10 @@ use crate::{
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
-use rustrade_integration::subscription::SubscriptionId;
+use rustrade_integration::{serde::de::de_str_with, subscription::SubscriptionId};
 use serde::{Deserialize, Serialize};
 use smol_str::format_smolstr;
+use std::convert::Infallible;
 
 /// Coinbase real-time trade WebSocket message.
 ///
@@ -79,8 +80,9 @@ pub fn de_trade_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionI
 where
     D: serde::de::Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|product_id| ExchangeSub::from((CoinbaseChannel::TRADES, product_id)).id())
+    de_str_with(deserializer, |product_id| {
+        Ok::<_, Infallible>(ExchangeSub::from((CoinbaseChannel::TRADES, product_id)).id())
+    })
 }
 
 #[cfg(test)]
@@ -90,6 +92,20 @@ mod tests {
     use rust_decimal_macros::dec;
     use rustrade_integration::error::SocketError;
     use serde::de::Error;
+
+    #[test]
+    fn the_subscription_id_reads_from_an_escaped_or_owned_string() {
+        #[derive(Debug, Deserialize)]
+        struct Id(#[serde(deserialize_with = "de_trade_subscription_id")] SubscriptionId);
+
+        let want = SubscriptionId::from("matches|BTC-USD");
+        // An escape is unescaped into a scratch buffer, so the string is not borrowed.
+        let escaped = serde_json::from_str::<Id>(r#""BTC-U\u0053D""#).unwrap();
+        assert_eq!(escaped.0, want);
+        // A `Value` owns its strings.
+        let owned = serde_json::from_value::<Id>(serde_json::json!("BTC-USD")).unwrap();
+        assert_eq!(owned.0, want);
+    }
 
     #[test]
     fn test_de_coinbase_trade() {

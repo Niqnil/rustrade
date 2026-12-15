@@ -8,9 +8,10 @@ use crate::{
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{Side, exchange::ExchangeId};
-use rustrade_integration::subscription::SubscriptionId;
+use rustrade_integration::{serde::de::de_str_with, subscription::SubscriptionId};
 use serde::Deserialize;
 use smol_str::format_smolstr;
+use std::convert::Infallible;
 
 /// Binance real-time trade message.
 ///
@@ -112,8 +113,9 @@ pub fn de_trade_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionI
 where
     D: serde::de::Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|market| ExchangeSub::from((BinanceChannel::TRADES, market)).id())
+    de_str_with(deserializer, |market| {
+        Ok::<_, Infallible>(ExchangeSub::from((BinanceChannel::TRADES, market)).id())
+    })
 }
 
 /// Deserialize a [`BinanceTrade`] "buyer_is_maker" boolean field to a [`Side`].
@@ -138,6 +140,20 @@ where
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subscription_id_reads_from_an_escaped_or_owned_string() {
+        #[derive(Debug, Deserialize)]
+        struct Id(#[serde(deserialize_with = "de_trade_subscription_id")] SubscriptionId);
+
+        let want = SubscriptionId::from("@trade|BTCUSDT");
+        // An escape is unescaped into a scratch buffer, so the string is not borrowed.
+        let escaped = serde_json::from_str::<Id>(r#""BTCU\u0053DT""#).unwrap();
+        assert_eq!(escaped.0, want);
+        // A `Value` owns its strings.
+        let owned = serde_json::from_value::<Id>(serde_json::json!("BTCUSDT")).unwrap();
+        assert_eq!(owned.0, want);
+    }
 
     mod de {
         use std::time::Duration;

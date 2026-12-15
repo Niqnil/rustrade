@@ -49,13 +49,9 @@
 
 use super::{
     channel::AlpacaChannel,
-    decode::{AlpacaDecoder, AlpacaMessage},
+    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind, symbol_subscription_id},
 };
-use crate::{
-    Identifier,
-    exchange::ExchangeSub,
-    subscription::trading_status::{HaltReason, TradingState, TradingStatus},
-};
+use crate::subscription::trading_status::{HaltReason, TradingState, TradingStatus};
 use fnv::FnvHashSet;
 use jiff::Timestamp;
 use rustrade_integration::subscription::SubscriptionId;
@@ -68,8 +64,7 @@ fn de_status_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionId, 
 where
     D: Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|symbol| ExchangeSub::from((AlpacaChannel::Statuses, symbol)).id())
+    symbol_subscription_id(deserializer, AlpacaChannel::Statuses)
 }
 
 /// Alpaca trading status message.
@@ -108,31 +103,12 @@ impl AlpacaMessage for AlpacaStatus {
 #[derive(Debug)]
 pub struct AlpacaStatusMessage(Vec<AlpacaStatus>);
 
-/// Dispatches on the message type in one parse pass, skipping any other type.
-#[derive(Deserialize)]
-#[serde(tag = "T")]
-enum AlpacaArrayStatusMsg {
-    #[serde(rename = "s")]
-    Status(AlpacaStatus),
-    #[serde(other)]
-    Other,
-}
-
 impl<'de> Deserialize<'de> for AlpacaStatusMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let messages = Vec::<AlpacaArrayStatusMsg>::deserialize(deserializer)?;
-        Ok(Self(
-            messages
-                .into_iter()
-                .filter_map(|message| match message {
-                    AlpacaArrayStatusMsg::Status(status) => Some(status),
-                    AlpacaArrayStatusMsg::Other => None,
-                })
-                .collect(),
-        ))
+        messages_of_kind(deserializer, "s").map(Self)
     }
 }
 

@@ -8,8 +8,9 @@ use crate::{
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
-use rustrade_integration::subscription::SubscriptionId;
+use rustrade_integration::{serde::de::de_str_with, subscription::SubscriptionId};
 use serde::Deserialize;
+use std::convert::Infallible;
 
 /// [`Binance`](super::super::Binance) real-time OrderBook Level1 (top of books) message.
 ///
@@ -126,14 +127,29 @@ pub fn de_ob_l1_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionI
 where
     D: serde::de::Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|market| ExchangeSub::from((BinanceChannel::ORDER_BOOK_L1, market)).id())
+    de_str_with(deserializer, |market| {
+        Ok::<_, Infallible>(ExchangeSub::from((BinanceChannel::ORDER_BOOK_L1, market)).id())
+    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subscription_id_reads_from_an_escaped_or_owned_string() {
+        #[derive(Debug, Deserialize)]
+        struct Id(#[serde(deserialize_with = "de_ob_l1_subscription_id")] SubscriptionId);
+
+        let want = SubscriptionId::from("@bookTicker|BTCUSDT");
+        // An escape is unescaped into a scratch buffer, so the string is not borrowed.
+        let escaped = serde_json::from_str::<Id>(r#""BTCU\u0053DT""#).unwrap();
+        assert_eq!(escaped.0, want);
+        // A `Value` owns its strings.
+        let owned = serde_json::from_value::<Id>(serde_json::json!("BTCUSDT")).unwrap();
+        assert_eq!(owned.0, want);
+    }
 
     mod de {
         use super::*;

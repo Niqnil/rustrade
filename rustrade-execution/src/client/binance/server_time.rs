@@ -13,7 +13,10 @@
 
 use crate::client::binance::shared::RedirectRefused;
 use crate::client::venue_clock::{HostMoment, VenueClock};
-use binance_sdk::{common::config::TimestampProvider, spot::rest_api::RestApi};
+use binance_sdk::{
+    common::config::{ConfigurationRestApi, TimestampProvider},
+    spot::rest_api::RestApi,
+};
 use futures::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use std::{
@@ -32,9 +35,35 @@ use tracing::{debug, warn};
 /// this time, against the 5 s Binance accepts.
 pub(crate) const RESYNC_AFTER: Duration = Duration::from_secs(300);
 
-/// The most a server-time read may take. A request waits on a read only before the client's
-/// first signed request, after a suspend (see [`PAUSE_ALLOWANCE`]) and after a `-1021`.
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// A fixed read timeout for tests' [`ServerTime`]s, which the timeout test counts on.
+#[cfg(test)]
+pub(crate) const TEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Allowed on top of the REST client's own worst case in [`read_timeout`], for the work around
+/// the request itself (building it, scheduling the task).
+const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
+/// The most a server-time read through `rest` may take: the longest binance-sdk can spend on one
+/// request before it gives up, so that a read always has every retry the client allows. A request
+/// waits on a read only before the client's first signed request, after a suspend (see
+/// [`PAUSE_ALLOWANCE`]) and after a `-1021`.
+///
+/// binance-sdk tries a GET again after a failed connection or a timeout while retries are left,
+/// waiting `backoff` × the attempt's number first, and at once, with no wait, after an answer whose
+/// body cannot be read. An answer with an error status ends the request. So a request can take
+/// `retries + 1` attempts of `timeout` each, with waits of `backoff` × 1, 2, … `retries - 1`
+/// between some of them.
+pub(crate) fn read_timeout(rest: &ConfigurationRestApi) -> Duration {
+    let retries = u64::from(rest.retries);
+    let attempts = retries.saturating_add(1);
+    // backoff × (1 + 2 + … + (retries - 1)).
+    let waits = retries.saturating_mul(retries.saturating_sub(1)) / 2;
+    let millis = rest
+        .timeout
+        .saturating_mul(attempts)
+        .saturating_add(rest.backoff.saturating_mul(waits));
+    Duration::from_millis(millis).saturating_add(READ_TIMEOUT_MARGIN)
+}
 
 /// How far this host's clock may lead or trail Binance's before a read warns: Binance refuses a
 /// request stamped this far ahead of its clock.
@@ -150,6 +179,8 @@ pub(crate) struct ServerTime {
 struct Inner {
     clock: SigningClock,
     read: ReadServerTime,
+    /// The most one read may take: see [`read_timeout`].
+    read_timeout: Duration,
     /// Held across a read, so that requests waiting on one share it.
     reading: tokio::sync::Mutex<()>,
     /// Whether a background read is in flight.
@@ -157,12 +188,13 @@ struct Inner {
 }
 
 impl ServerTime {
-    /// Keeps `clock` read by `read`.
-    pub(crate) fn new(clock: SigningClock, read: ReadServerTime) -> Self {
+    /// Keeps `clock` read by `read`, each read allowed `read_timeout` (see [`read_timeout`]).
+    pub(crate) fn new(clock: SigningClock, read: ReadServerTime, read_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
                 clock,
                 read,
+                read_timeout,
                 reading: tokio::sync::Mutex::new(()),
                 refreshing: AtomicBool::new(false),
             }),
@@ -236,7 +268,7 @@ impl ServerTime {
         let read: ReadServerTime = Arc::new(move || {
             Box::pin(async move { Ok((Timestamp::now() - lead).as_millisecond()) })
         });
-        Self::new(SigningClock::default(), read)
+        Self::new(SigningClock::default(), read, TEST_READ_TIMEOUT)
     }
 
     /// The clock this keeps read.
@@ -276,7 +308,7 @@ impl ServerTime {
     /// `replace`. The caller holds `reading`.
     async fn read(&self, replace: bool) {
         let sent = Instant::now();
-        let result = tokio::time::timeout(READ_TIMEOUT, (self.inner.read)()).await;
+        let result = tokio::time::timeout(self.inner.read_timeout, (self.inner.read)()).await;
         let received = HostMoment::now();
         let round_trip = received.instant.saturating_duration_since(sent);
         let mut estimate = self.inner.clock.estimate.lock();
@@ -298,7 +330,7 @@ impl ServerTime {
                 let held = estimate.clock.earliest_at(received).is_some();
                 drop(estimate);
                 warn!(
-                    timeout_ms = READ_TIMEOUT.as_millis(),
+                    timeout_ms = self.inner.read_timeout.as_millis(),
                     signing_on = if held {
                         "the previous estimate"
                     } else {
@@ -391,7 +423,10 @@ mod tests {
                 Ok(SERVER_MS + i64::try_from(elapsed.as_millis()).unwrap())
             })
         });
-        (clock.clone(), ServerTime::new(clock, read))
+        (
+            clock.clone(),
+            ServerTime::new(clock, read, TEST_READ_TIMEOUT),
+        )
     }
 
     fn failing(reads: Arc<AtomicUsize>) -> (SigningClock, ServerTime) {
@@ -403,7 +438,47 @@ mod tests {
                 Err(anyhow::anyhow!("unreachable"))
             })
         });
-        (clock.clone(), ServerTime::new(clock, read))
+        (
+            clock.clone(),
+            ServerTime::new(clock, read, TEST_READ_TIMEOUT),
+        )
+    }
+
+    /// A read is allowed every attempt and wait binance-sdk can spend on one request, plus a
+    /// margin: with its defaults (3 retries, 1 s backoff) and a 5 s timeout, four attempts and
+    /// waits of 1 s and 2 s.
+    #[test]
+    fn a_read_is_allowed_every_attempt_the_rest_client_makes() {
+        let rest = |builder: binance_sdk::common::config::ConfigurationRestApiBuilder| {
+            read_timeout(&builder.api_key("key").api_secret("secret").build().unwrap())
+        };
+
+        assert_eq!(
+            rest(ConfigurationRestApi::builder().timeout(5_000)),
+            Duration::from_secs(4 * 5 + 1 + 2 + 1)
+        );
+        assert_eq!(
+            rest(ConfigurationRestApi::builder().timeout(2_000).retries(0)),
+            Duration::from_secs(2 + 1)
+        );
+        assert_eq!(
+            rest(
+                ConfigurationRestApi::builder()
+                    .timeout(1_000)
+                    .retries(1)
+                    .backoff(700)
+            ),
+            Duration::from_secs(2 + 1)
+        );
+        assert_eq!(
+            rest(
+                ConfigurationRestApi::builder()
+                    .timeout(1_000)
+                    .retries(4)
+                    .backoff(500)
+            ),
+            Duration::from_millis(5 * 1_000 + 500 * (1 + 2 + 3) + 1_000)
+        );
     }
 
     /// The module docs, the CHANGELOG and the clients' docs state these as numbers. Change them
@@ -524,7 +599,7 @@ mod tests {
                 Box::pin(async move { Ok(answer) })
             })
         };
-        let server_time = ServerTime::new(clock.clone(), read);
+        let server_time = ServerTime::new(clock.clone(), read, TEST_READ_TIMEOUT);
         // The first read answers a time a minute ahead of the second's.
         server_time.ready().await;
         assert_eq!(clock.stamp_ms(), u64::try_from(SERVER_MS).unwrap());
@@ -554,7 +629,7 @@ mod tests {
                 answer
             })
         });
-        let server_time = ServerTime::new(clock.clone(), read);
+        let server_time = ServerTime::new(clock.clone(), read, TEST_READ_TIMEOUT);
         server_time.ready().await;
         let held = clock.stamp_ms();
 
@@ -626,12 +701,13 @@ mod tests {
         let slow = ServerTime::new(
             clock.clone(),
             Arc::new(|| Box::pin(std::future::pending::<anyhow::Result<i64>>())),
+            TEST_READ_TIMEOUT,
         );
 
         tokio::time::advance(RESYNC_AFTER).await;
         slow.read_unless_read_since(Instant::now(), false).await;
 
-        // Counted on from the held sample through the 5 s timeout: 305 s less 30.5 ms of drift
+        // Counted on from the held sample through the 5 s test timeout: 305 s less 30.5 ms of drift
         // allowance, in whole milliseconds.
         assert_eq!(clock.stamp_ms(), held + 305_000 - 31);
         assert!(slow.last_read().is_some());
@@ -642,12 +718,50 @@ mod tests {
         let clock = SigningClock::default();
         let host_ms = Timestamp::now().as_millisecond();
         let read: ReadServerTime = Arc::new(move || Box::pin(async move { Ok(host_ms - 2_000) }));
-        let server_time = ServerTime::new(clock, read);
+        let server_time = ServerTime::new(clock, read, TEST_READ_TIMEOUT);
 
         server_time.ready().await;
 
         let lead = server_time.host_lead().unwrap();
         assert!(lead >= SignedDuration::from_secs(2) && lead < SignedDuration::from_secs(3));
+    }
+
+    /// [`read_timeout`] bounds what binance-sdk spends on a read whose every attempt times out,
+    /// the transport-failure path: with 3 retries it makes 3 attempts, pinned here, with waits of
+    /// 1 and 2 × `backoff` between them. A binance-sdk version that sends more attempts on this
+    /// path, or waits much longer, fails it. Real time, since the server is a socket: 3 attempts
+    /// of 400 ms and waits of 100 and 200 ms take about 1.5 s, against a bound of 1.9 s without
+    /// the margin.
+    #[tokio::test]
+    async fn a_read_whose_every_attempt_times_out_ends_within_its_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/time"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "serverTime": SERVER_MS }))
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let config = ConfigurationRestApi::builder()
+            .base_path(server.uri())
+            .timeout(400)
+            .retries(3)
+            .backoff(100)
+            .agent(crate::client::binance::shared::rest_agent())
+            .build()
+            .unwrap();
+        let bound = read_timeout(&config).saturating_sub(READ_TIMEOUT_MARGIN);
+        let rest = Arc::new(SpotRestApi::from_config(config));
+
+        let started = std::time::Instant::now();
+        let result = read_server_time(rest)().await;
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert!(elapsed <= bound, "{elapsed:?} > {bound:?}");
     }
 
     /// A server time answer with a redirect is refused, not read as an unreadable time.
@@ -657,7 +771,7 @@ mod tests {
         let rest = Arc::new(SpotRestApi::from_config(
             ConfigurationRestApi::builder()
                 .base_path(server.uri())
-                .agent(crate::client::binance::shared::refusing_redirects())
+                .agent(crate::client::binance::shared::rest_agent())
                 .build()
                 .unwrap(),
         ));
@@ -681,7 +795,11 @@ mod tests {
                 .build()
                 .unwrap(),
         ));
-        let server_time = ServerTime::new(clock, read_server_time(Arc::clone(&rest)));
+        let server_time = ServerTime::new(
+            clock,
+            read_server_time(Arc::clone(&rest)),
+            TEST_READ_TIMEOUT,
+        );
         let tracker = RateLimitTracker::new(WeightPool::Spot).with_server_time(Some(server_time));
         (rest, tracker)
     }
@@ -798,7 +916,7 @@ mod tests {
                 Ok(Timestamp::now().as_millisecond() - behind_ms)
             })
         });
-        ServerTime::new(SigningClock::default(), read)
+        ServerTime::new(SigningClock::default(), read, TEST_READ_TIMEOUT)
     }
 
     #[test]

@@ -88,10 +88,10 @@ pub enum VenueConfigError {
         free: Decimal,
     },
 
-    /// The session close of a day limit order's instrument, from
-    /// [`MockExecutionConfig::session_close`] or an entry of
-    /// [`MockExecutionConfig::session_close_overrides`], cannot place the close of the order,
-    /// seeded in `initial_state`.
+    /// The session calendar of a day limit order's instrument, from
+    /// [`MockExecutionConfig::sessions`] or an entry of
+    /// [`MockExecutionConfig::session_overrides`], cannot place the close of the order, seeded in
+    /// `initial_state`.
     #[error(
         "the instrument's session close cannot place the close of a day order seeded in \
          initial_state: {0}"
@@ -131,6 +131,16 @@ pub enum InvalidOrderRules {
         /// Its maximum, below `min`.
         max: Decimal,
     },
+
+    /// The entry's [`reference_band`](OrderRules::reference_band) cannot be enforced: see
+    /// [`ReferenceBand::problem`](crate::rules::ReferenceBand::problem).
+    #[error("the reference band of {instrument} cannot be enforced: {reason}")]
+    ReferenceBand {
+        /// The instrument the rules are for.
+        instrument: InstrumentNameExchange,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
 }
 
 /// Refuses the first entry of `order_rules`, by instrument name, that the venue trading
@@ -154,6 +164,12 @@ pub(super) fn check_order_rules(
                     max,
                 });
             }
+        }
+        if let Some(reason) = rules.reference_band.problem() {
+            return Err(InvalidOrderRules::ReferenceBand {
+                instrument: instrument.clone(),
+                reason,
+            });
         }
     }
     Ok(())
@@ -242,8 +258,8 @@ pub enum AssetSource {
     SpotMargin,
     /// An underlying in [`MockExecutionConfig::fee_model_overrides`].
     FeeModelOverride,
-    /// An underlying in [`MockExecutionConfig::session_close_overrides`].
-    SessionCloseOverride,
+    /// An underlying in [`MockExecutionConfig::session_overrides`].
+    SessionOverride,
 }
 
 impl fmt::Display for AssetSource {
@@ -254,7 +270,7 @@ impl fmt::Display for AssetSource {
             Self::FeeAsset => f.write_str("the fee asset"),
             Self::SpotMargin => f.write_str("the spot margin configuration"),
             Self::FeeModelOverride => f.write_str("a fee model override"),
-            Self::SessionCloseOverride => f.write_str("a session close override"),
+            Self::SessionOverride => f.write_str("a session override"),
         }
     }
 }
@@ -316,17 +332,17 @@ pub(super) fn configured_asset_names<'a>(
         .by_underlying()
         .flat_map(|(_, underlying, _)| [&underlying.base, &underlying.quote])
         .map(|asset| (asset, AssetSource::FeeModelOverride));
-    let session_close_overrides = config
-        .session_close_overrides
+    let session_overrides = config
+        .session_overrides
         .by_underlying()
         .flat_map(|(_, underlying, _)| [&underlying.base, &underlying.quote])
-        .map(|asset| (asset, AssetSource::SessionCloseOverride));
+        .map(|asset| (asset, AssetSource::SessionOverride));
     listed
         .chain(balances.map(|asset| (asset, AssetSource::Balance)))
         .chain(fee_asset)
         .chain(spot_margin)
         .chain(fee_overrides)
-        .chain(session_close_overrides)
+        .chain(session_overrides)
 }
 
 #[cfg(test)]

@@ -317,6 +317,9 @@ pub enum AmendPriority {
     /// The order keeps its place when only its quantity is lowered; any other amend sends it to
     /// the back of the queue at its price.
     KeptOnQuantityDecrease,
+    /// Every amend sends the order to the back of the queue at its price, whatever it changes, as
+    /// on a venue that carries out an amend by replacing the order with a new one.
+    Lost,
 }
 
 /// What a client can amend.

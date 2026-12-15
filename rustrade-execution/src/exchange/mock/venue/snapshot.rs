@@ -273,11 +273,11 @@ pub enum VenueRestoreError {
     #[error(transparent)]
     AssetSpelledTwice(#[from] AssetSpelledTwice),
 
-    /// The configuration's session close for a day limit order's instrument, its
-    /// [`session_close`](MockExecutionConfig::session_close) or an entry of its
-    /// [`session_close_overrides`](MockExecutionConfig::session_close_overrides), cannot place the
-    /// close of the order, which the snapshot holds with no deadline of its own: one seeded
-    /// through a configured `initial_state` rather than accepted by the venue.
+    /// The configuration's session calendar for a day limit order's instrument, its
+    /// [`sessions`](MockExecutionConfig::sessions) or an entry of its
+    /// [`session_overrides`](MockExecutionConfig::session_overrides), cannot place the close of
+    /// the order, which the snapshot holds with no deadline of its own: one seeded through a
+    /// configured `initial_state` rather than accepted by the venue.
     #[error("venue snapshot holds a day order whose session close cannot be placed: {0}")]
     SessionCalendar(#[source] CalendarError),
 

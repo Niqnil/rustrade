@@ -107,7 +107,8 @@ pub(crate) enum DedupEventKind {
 /// - For TRADE events: instrument + trade_id + `DedupEventKind::Trade`
 /// - For order snapshots: instrument + order_id + `DedupEventKind::OrderState`, which carries the
 ///   cumulative filled quantity so that an acknowledgement and the fills after it stay distinct
-/// - For CANCELED/EXPIRED: instrument + order_id + `DedupEventKind::Cancelled`
+/// - For CANCELED: instrument + order_id + `DedupEventKind::Cancelled`. An order that ended in
+///   another way, as expired, is reported by a snapshot of it, which has no key
 /// - For Hyperliquid funding payments: coin + funding time in milliseconds +
 ///   `DedupEventKind::Funding`, since a payment has no id
 /// - For account notices: instrument (empty when the notice names none) + the venue's status +

@@ -11,7 +11,9 @@ use crate::error::{ApiError, OrderError, UnindexedClientError, UnindexedOrderErr
 use crate::order::{
     Order, OrderKey, OrderKind, TimeInForce, TimeInForceKind,
     id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-    state::{Cancelled, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState},
+    state::{
+        Cancelled, EndReason, Filled, InactiveOrderState, Open, OrderState, UnindexedOrderState,
+    },
 };
 use crate::{
     InstrumentAccountSnapshot, UnindexedAccountEvent,
@@ -736,6 +738,27 @@ impl OrderStatus {
             _ => None,
         }
     }
+
+    /// Why an order the status classifies as [`Cancelled`](Self::Cancelled) was cancelled.
+    ///
+    /// `canceled` is a cancel the account asked for, by Hyperliquid's own description. Each named
+    /// cause has its [`EndReason`]; one ending in `Canceled` that is not among them, which
+    /// Hyperliquid may add, is [`EndReason::Other`] carrying the status as sent.
+    fn cancel_reason(status: &str) -> EndReason {
+        match status {
+            "canceled" => EndReason::Requested,
+            "scheduledCancel" => EndReason::DeadMansSwitch,
+            "marginCanceled" => EndReason::InsufficientFunds,
+            "selfTradeCanceled" => EndReason::SelfTradePrevention,
+            "reduceOnlyCanceled" => EndReason::ReduceOnlyWouldIncrease,
+            "siblingFilledCanceled" => EndReason::LinkedOrderTriggered,
+            "delistedCanceled" => EndReason::Delisted,
+            "liquidatedCanceled" => EndReason::Liquidation,
+            "openInterestCapCanceled" => EndReason::OpenInterestCap,
+            "vaultWithdrawalCanceled" => EndReason::VaultWithdrawal,
+            other => EndReason::Other(other.to_owned()),
+        }
+    }
 }
 
 /// Convert one `orderUpdates` message's records into order snapshot events, handing each to
@@ -756,6 +779,12 @@ impl OrderStatus {
 /// `statusTimestamp`, they are of one side, and both convert with the old one's fill known.
 /// Otherwise each is reported as it stands, the `canceled` ending the order, as are records of
 /// one modify that arrive in separate messages.
+///
+/// A modify whose new order Hyperliquid refused sends the same pair with a status ending in
+/// `Rejected` (`badAloPxRejected`, for a post-only price the market crosses) on the new `oid`
+/// in place of `open`: Hyperliquid cancelled the order and refused its replacement, so the order
+/// ended. The `canceled` is reported with [`EndReason::AmendRefused`], and the refused new order,
+/// which never worked, is left out.
 pub(super) fn order_updates_to_account_events(
     updates: &[hyperliquid_rust_sdk::OrderUpdate],
     exchange: ExchangeId,
@@ -781,17 +810,33 @@ pub(super) fn order_updates_to_account_events(
         });
     }
     let mut reports: Vec<_> = updates.iter().map(&mut convert).collect();
-    let pairs: Vec<_> = modify_pairs(updates).collect();
+    let (pairs, refused): (Vec<_>, Vec<_>) =
+        modify_pairs(updates).partition(|(_, _, outcome)| *outcome == ModifyOutcome::Replaced);
+    // A refused replacement never worked: the order it was to replace ends, for the refusal.
+    for (new, old, _) in refused {
+        reports[new] = None;
+        if let Some(Some(UnindexedOrderReport {
+            order:
+                Order {
+                    state: OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)),
+                    ..
+                },
+            ..
+        })) = reports.get_mut(old)
+        {
+            cancelled.reason = Some(EndReason::AmendRefused);
+        }
+    }
     // A replacement's carry is set from the order it replaced, below, even when an earlier read
     // of this modify, such as another stream's, already recorded it.
     for (index, (report, update)) in reports.iter_mut().zip(updates).enumerate() {
         if let Some(report) = report
-            && !pairs.iter().any(|(new, _)| *new == index)
+            && !pairs.iter().any(|(new, _, _)| *new == index)
         {
             carry_into_report(report, carried.get(update.order.oid));
         }
     }
-    for (new, old) in pairs {
+    for (new, old, _) in pairs {
         let Some(update) = updates.get(new) else {
             continue;
         };
@@ -817,13 +862,23 @@ fn modify_key(update: &hyperliquid_rust_sdk::OrderUpdate) -> Option<(&str, &str,
     ))
 }
 
-/// The positions in `updates` of each modify's records, as `(new, old)`: a `canceled` and an
-/// `open` record of one side and different `oid`s that alone share a [`modify_key`].
+/// What became of a modify's new order, read from the status of its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifyOutcome {
+    /// `open`: it replaced the old order.
+    Replaced,
+    /// A status ending in `Rejected`: Hyperliquid refused it, having cancelled the old order.
+    Refused,
+}
+
+/// The positions in `updates` of each modify's records, as `(new, old, outcome)`: a `canceled`
+/// record and an `open` or `*Rejected` one of one side and different `oid`s that alone share a
+/// [`modify_key`].
 ///
 /// A message holds few records, so this compares them pairwise rather than allocate an index.
 fn modify_pairs(
     updates: &[hyperliquid_rust_sdk::OrderUpdate],
-) -> impl Iterator<Item = (usize, usize)> + '_ {
+) -> impl Iterator<Item = (usize, usize, ModifyOutcome)> + '_ {
     updates.iter().enumerate().filter_map(|(old, cancelled)| {
         // Only the statuses a modify was seen to send: another cancel, such as a self-trade
         // cancel, is the venue ending the order.
@@ -836,11 +891,15 @@ fn modify_pairs(
             .enumerate()
             .filter(|(index, update)| *index != old && modify_key(update) == Some(key));
         let (new, opened) = sharing.next()?;
+        let outcome = match opened.status.as_str() {
+            "open" => ModifyOutcome::Replaced,
+            status if status.ends_with("Rejected") => ModifyOutcome::Refused,
+            _ => return None,
+        };
         (sharing.next().is_none()
-            && opened.status == "open"
             && opened.order.oid != cancelled.order.oid
             && opened.order.side == cancelled.order.side)
-            .then_some((new, old))
+            .then_some((new, old, outcome))
     })
 }
 
@@ -975,9 +1034,10 @@ pub(super) fn order_update_to_order(
             filled => OrderState::inactive(Cancelled::new(order_id, time_exchange, filled)),
         },
         // An unparseable remaining size leaves the fill unknown, not the cancel.
-        OrderStatus::Cancelled => {
-            OrderState::inactive(Cancelled::new(order_id, time_exchange, filled_quantity()))
-        }
+        OrderStatus::Cancelled => OrderState::inactive(
+            Cancelled::new(order_id, time_exchange, filled_quantity())
+                .with_reason(Some(OrderStatus::cancel_reason(&update.status))),
+        ),
         OrderStatus::Rejected => {
             OrderState::inactive(OrderError::Rejected(order_rejection(update.status.clone())))
         }
@@ -1344,17 +1404,29 @@ pub(super) fn cancel_outcome(response: ExchangeResponseStatus) -> Result<(), Str
 /// Hyperliquid's "Order was never placed, already canceled, or filled." says the order is not live
 /// without saying which of the three, so naming it already cancelled or already filled would be a
 /// guess: it is [`ApiError::OrderNotLive`], and a caller learns how the order ended from the
-/// account stream or a lookup. Only that exact message is: any other reason is a refusal of the
-/// cancel, [`ApiError::OrderRejected`].
+/// account stream or a lookup. Only that exact message is, alone as the documentation gives it or
+/// followed by the asset's index as Hyperliquid sends it (" asset=4", seen on testnet): any other
+/// reason is a refusal of the cancel, [`ApiError::OrderRejected`].
 pub(super) fn cancel_refusal(
     reason: String,
 ) -> ApiError<AssetNameExchange, InstrumentNameExchange> {
     const NOT_LIVE: &str = "Order was never placed, already canceled, or filled.";
-    if reason == NOT_LIVE {
+    if is_venue_message(&reason, NOT_LIVE) {
         ApiError::OrderNotLive(reason)
     } else {
         ApiError::OrderRejected(reason)
     }
+}
+
+/// Whether `reason` is Hyperliquid's `message`: exactly, or followed by the index of the asset
+/// it concerns, as Hyperliquid appends it to some refusals (" asset=4").
+pub(super) fn is_venue_message(reason: &str, message: &str) -> bool {
+    reason.strip_prefix(message).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix(" asset=")
+                .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// The client id to report a venue order record under, given the record's `cloid` and `oid`.
@@ -1450,6 +1522,7 @@ pub(super) fn spot_base_quote(instrument: &InstrumentNameExchange) -> Option<(&s
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::error::OpenRefusal;
     use rust_decimal_macros::dec;
 
     fn fills_at(times: impl IntoIterator<Item = u64>) -> Vec<UserFill> {
@@ -1675,6 +1748,44 @@ mod tests {
                 assert_eq!(cancelled.filled_quantity, Some(dec!(0.0063)));
             }
             other => panic!("expected a cancelled order, got {other:?}"),
+        }
+    }
+
+    /// Hyperliquid answers a refusal of the order's terms as the error of its status, or of the
+    /// whole answer, with a suffix on the text as seen on testnet.
+    #[test]
+    fn a_placement_refused_against_the_market_is_an_open_refusal() {
+        for (text, kind, expected) in [
+            (
+                "Post only order would have immediately matched, bbo was 47747@47756. asset=3",
+                WireKind::Limit { tif: "Alo" },
+                OpenRefusal::WouldTakeLiquidity,
+            ),
+            (
+                "Order could not immediately match against any resting orders. asset=3",
+                IOC,
+                OpenRefusal::ImmediateUnfilled,
+            ),
+        ] {
+            let per_order = placed(serde_json::json!({ "error": text }), kind);
+            let whole: ExchangeResponseStatus =
+                serde_json::from_value(serde_json::json!({"status": "err", "response": text}))
+                    .unwrap();
+            let whole = placement_state(
+                whole,
+                kind,
+                dec!(0.0127),
+                &ClientOrderId::new("cid"),
+                ExchangeId::HyperliquidPerp,
+            );
+            for state in [per_order, whole] {
+                match state {
+                    OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                        OrderError::Rejected(ApiError::OpenRefused(refusal)),
+                    )) => assert_eq!(refusal, expected, "{text}"),
+                    other => panic!("{text}: expected an open refusal, got {other:?}"),
+                }
+            }
         }
     }
 
@@ -1910,7 +2021,7 @@ mod tests {
 #[allow(clippy::unwrap_used)]
 pub(super) mod info_tests {
     use super::*;
-    use crate::error::ApiError;
+    use crate::error::{ApiError, OpenRefusal};
     use crate::order::state::ActiveOrderState;
     use rust_decimal_macros::dec;
     use wiremock::matchers::{method, path};
@@ -1985,17 +2096,23 @@ pub(super) mod info_tests {
         })
     }
 
-    /// Only Hyperliquid's exact three-way message says the order is not live; any other reason,
-    /// one that merely resembles it included, is a refusal of the cancel.
+    /// Only Hyperliquid's exact three-way message says the order is not live, alone or with the
+    /// asset's index as testnet sends it; any other reason, one that merely resembles it
+    /// included, is a refusal of the cancel.
     #[test]
     fn only_the_exact_not_live_message_is_a_cancel_of_an_order_not_live() {
-        assert_eq!(
-            cancel_refusal(CANCEL_NOT_APPLIED.to_owned()),
-            ApiError::OrderNotLive(CANCEL_NOT_APPLIED.to_owned())
-        );
+        for reason in [CANCEL_NOT_APPLIED, CANCEL_NOT_APPLIED_ON_TESTNET] {
+            assert_eq!(
+                cancel_refusal(reason.to_owned()),
+                ApiError::OrderNotLive(reason.to_owned())
+            );
+        }
         for reason in [
             "Order was never placed, already canceled, or filled",
             "order was never placed, already canceled, or filled.",
+            "Order was never placed, already canceled, or filled. asset=",
+            "Order was never placed, already canceled, or filled. asset=4x",
+            "Order was never placed, already canceled, or filled. Rate limited",
             "Rate limited",
             "",
         ] {
@@ -2010,6 +2127,10 @@ pub(super) mod info_tests {
     /// The documentation's example of a cancel Hyperliquid did not apply, under a top-level `ok`.
     pub(in crate::client::hyperliquid) const CANCEL_NOT_APPLIED: &str =
         "Order was never placed, already canceled, or filled.";
+
+    /// The same, as testnet sends it for the asset with index 4.
+    const CANCEL_NOT_APPLIED_ON_TESTNET: &str =
+        "Order was never placed, already canceled, or filled. asset=4";
 
     async fn serve(body: String) -> (MockServer, hyperliquid_rust_sdk::InfoClient) {
         let server = MockServer::start().await;
@@ -2359,6 +2480,37 @@ pub(super) mod info_tests {
         assert_eq!(OrderStatus::classify("unknown_status"), None);
     }
 
+    /// Each documented cancel status says why, as the order's reason; a cancel status Hyperliquid
+    /// adds later still ends the order, keeping the status as sent.
+    #[test]
+    fn a_cancelled_record_carries_the_reason_its_status_names() {
+        for (status, reason) in [
+            ("canceled", EndReason::Requested),
+            ("scheduledCancel", EndReason::DeadMansSwitch),
+            ("marginCanceled", EndReason::InsufficientFunds),
+            ("selfTradeCanceled", EndReason::SelfTradePrevention),
+            ("reduceOnlyCanceled", EndReason::ReduceOnlyWouldIncrease),
+            ("siblingFilledCanceled", EndReason::LinkedOrderTriggered),
+            ("delistedCanceled", EndReason::Delisted),
+            ("liquidatedCanceled", EndReason::Liquidation),
+            ("openInterestCapCanceled", EndReason::OpenInterestCap),
+            ("vaultWithdrawalCanceled", EndReason::VaultWithdrawal),
+            (
+                "somethingNewCanceled",
+                EndReason::Other("somethingNewCanceled".into()),
+            ),
+        ] {
+            let update = order_update(status, &format!(r#""{CLOID}""#), "0.005");
+            match convert_one(&update).unwrap().order.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    assert_eq!(cancelled.reason, Some(reason), "{status}");
+                    assert_eq!(cancelled.filled_quantity, Some(dec!(0.0025)), "{status}");
+                }
+                other => panic!("{status}: expected Cancelled, got {other:?}"),
+            }
+        }
+    }
+
     fn order_update(status: &str, cloid: &str, sz: &str) -> hyperliquid_rust_sdk::OrderUpdate {
         serde_json::from_str(&format!(
             r#"{{"order": {{"coin": "ETH", "side": "B", "limitPx": "1605.0", "sz": "{sz}",
@@ -2467,6 +2619,67 @@ pub(super) mod info_tests {
         assert_eq!(report.replaces, Some(Replaces::new(OrderId::new("8001"))));
         // Nothing had filled, so the size is the new one.
         assert_eq!(report.order.quantity, dec!(0.0191));
+    }
+
+    /// Seen on testnet: a modify whose new order was refused as post-only sends the new oid
+    /// `badAloPxRejected` and the old `canceled`, one instant. The order ended for the refused
+    /// amend; the refused order, which never worked, is not reported.
+    #[test]
+    fn a_refused_modifys_records_end_the_order_for_the_refusal() {
+        for refused in ["badAloPxRejected", "minTradeNtlRejected"] {
+            for records in [
+                [
+                    leg(refused, 8002, "0.0191", "0.0191", 1714100001000),
+                    leg("canceled", 8001, "0.0127", "0.0064", 1714100000000),
+                ],
+                [
+                    leg("canceled", 8001, "0.0127", "0.0064", 1714100000000),
+                    leg(refused, 8002, "0.0191", "0.0191", 1714100001000),
+                ],
+            ] {
+                let reports = convert_message(&records);
+                let [report] = reports.as_slice() else {
+                    panic!("{refused}: expected only the old order's end, got {reports:?}");
+                };
+                assert_eq!(report.replaces, None);
+                match &report.order.state {
+                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                        assert_eq!(cancelled.id, OrderId::new("8001"), "{refused}");
+                        assert_eq!(cancelled.filled_quantity, Some(dec!(0.0063)), "{refused}");
+                        assert_eq!(cancelled.reason, Some(EndReason::AmendRefused), "{refused}");
+                    }
+                    other => panic!("{refused}: expected Cancelled, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A rejected record beside a cancel of another instant does not pair: each is read as it
+    /// stands, the cancel ending the order as asked for.
+    #[test]
+    fn a_rejected_record_that_does_not_pair_is_read_as_it_stands() {
+        let mut other_instant = leg("canceled", 8001, "0.0127", "0.0127", 1714100000000);
+        other_instant.status_timestamp += 1;
+        let reports = convert_message(&[
+            leg("badAloPxRejected", 8002, "0.0191", "0.0191", 1714100001000),
+            other_instant,
+        ]);
+        let [rejected, cancelled] = reports.as_slice() else {
+            panic!("expected both records, got {reports:?}");
+        };
+        assert!(
+            matches!(
+                rejected.order.state,
+                OrderState::Inactive(InactiveOrderState::OpenFailed(_))
+            ),
+            "{rejected:?}"
+        );
+        match &cancelled.order.state {
+            OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                assert_eq!(cancelled.reason, Some(EndReason::Requested));
+            }
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2867,6 +3080,8 @@ pub(super) mod info_tests {
             OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(cancelled)) => {
                 assert_eq!(cancelled.id, OrderId::new("7001"));
                 assert_eq!(cancelled.filled_quantity, Some(dec!(0.0025)));
+                // Hyperliquid's `filled` names no cause for the remainder.
+                assert_eq!(cancelled.reason, None);
             }
             other => panic!("expected Cancelled, got {other:?}"),
         }
@@ -2920,13 +3135,36 @@ pub(super) mod info_tests {
 
     #[test]
     fn a_rejection_ends_the_order_and_names_the_reason() {
-        let update = order_update("badAloPxRejected", &format!(r#""{CLOID}""#), "0.0075");
+        let update = order_update("tickRejected", &format!(r#""{CLOID}""#), "0.0075");
         let order = convert_one(&update).unwrap().order;
         match order.state {
             OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
                 OrderError::Rejected(ApiError::OrderRejected(reason)),
-            )) => assert_eq!(reason, "badAloPxRejected"),
+            )) => assert_eq!(reason, "tickRejected"),
             other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    /// A status naming a refusal of the order's terms against the market ends the order as the
+    /// typed refusal a caller acts on, not as a plain rejection.
+    #[test]
+    fn a_status_refusing_the_terms_against_the_market_is_an_open_refusal() {
+        for (status, refusal) in [
+            ("badAloPxRejected", OpenRefusal::WouldTakeLiquidity),
+            ("iocCancelRejected", OpenRefusal::ImmediateUnfilled),
+            (
+                "marketOrderNoLiquidityRejected",
+                OpenRefusal::InsufficientLiquidity,
+            ),
+        ] {
+            let update = order_update(status, &format!(r#""{CLOID}""#), "0.0075");
+            let order = convert_one(&update).unwrap().order;
+            match order.state {
+                OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                    OrderError::Rejected(ApiError::OpenRefused(reason)),
+                )) => assert_eq!(reason, refusal, "{status}"),
+                other => panic!("{status}: expected an open refusal, got {other:?}"),
+            }
         }
     }
 

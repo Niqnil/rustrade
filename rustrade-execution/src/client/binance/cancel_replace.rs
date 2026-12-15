@@ -17,7 +17,7 @@ use crate::{
     order::{
         id::{ClientOrderId, OrderId, VenueOrderId},
         request::OnCancelFailure,
-        state::{Cancelled, OrderState, UnindexedOrderState},
+        state::{Cancelled, EndReason, OrderState, UnindexedOrderState},
     },
 };
 use binance_sdk::{
@@ -270,6 +270,7 @@ struct Leg {
     status: Option<String>,
     executed_qty: Option<String>,
     cummulative_quote_qty: Option<String>,
+    expiry_reason: Option<String>,
 }
 
 impl From<OrderCancelReplaceResponseCancelResponse> for Leg {
@@ -282,6 +283,7 @@ impl From<OrderCancelReplaceResponseCancelResponse> for Leg {
             status: leg.status,
             executed_qty: leg.executed_qty,
             cummulative_quote_qty: leg.cummulative_quote_qty,
+            expiry_reason: leg.expiry_reason,
         }
     }
 }
@@ -296,6 +298,7 @@ impl From<OrderCancelReplaceResponseNewOrderResponse> for Leg {
             status: leg.status,
             executed_qty: leg.executed_qty,
             cummulative_quote_qty: leg.cummulative_quote_qty,
+            expiry_reason: leg.expiry_reason,
         }
     }
 }
@@ -349,7 +352,7 @@ pub(super) fn read_legs(
                     "cancel_replace",
                     leg.transact_time,
                 );
-                Ok(Cancelled::new(order_id, time, filled))
+                Ok(Cancelled::new(order_id, time, filled).with_reason(Some(EndReason::Requested)))
             }
             None => Err(unreadable(
                 "cancel-replace cancel succeeded without an orderId",
@@ -380,6 +383,7 @@ pub(super) fn read_legs(
                         leg.transact_time,
                     ),
                     executed_qty: leg.executed_qty.as_deref(),
+                    expiry_reason: leg.expiry_reason.as_deref(),
                     cumulative_quote_qty: leg.cummulative_quote_qty.as_deref(),
                 },
             ),
@@ -452,7 +456,7 @@ mod tests {
             .api_key("key")
             .api_secret("secret")
             .base_path(server.uri())
-            .agent(super::super::shared::refusing_redirects())
+            .agent(super::super::shared::rest_agent())
             .build()
             .unwrap();
         let answer = binance_sdk::common::utils::send_request::<OrderCancelReplaceResponse>(
@@ -513,6 +517,7 @@ mod tests {
         let cancelled = cancel.as_ref().expect("the cancel succeeded");
         assert_eq!(cancelled.id, OrderId::new("11"));
         assert_eq!(cancelled.filled_quantity, Some(dec!(0.25)));
+        assert_eq!(cancelled.reason, Some(EndReason::Requested));
     }
 
     fn assert_placed(open: Option<&UnindexedOrderState>) {

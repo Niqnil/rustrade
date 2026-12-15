@@ -72,11 +72,13 @@ jobs:
         run: cargo check --workspace --all-targets --all-features
 
       # Open/update one deduped tracking issue, but ONLY for a dependency-resolution or
-      # compile failure — both genuine upstream drift. Gating on these two steps' outcomes
-      # (rather than a bare `failure()`) keeps transient infra failures — checkout, mold,
-      # toolchain, cache — from misfiring a false "upstream drift" issue.
+      # compile failure — both genuine upstream drift. Gating on these two steps' outcomes,
+      # not on `failure()` alone, keeps transient infra failures — checkout, mold,
+      # toolchain, cache — from misfiring a false "upstream drift" issue. The leading
+      # `failure()` is still required: an `if:` with no status function gets an implicit
+      # `success() &&`, which would skip this step whenever an earlier step failed.
       - name: Report upstream drift
-        if: steps.update.outcome == 'failure' || steps.check.outcome == 'failure'
+        if: failure() && (steps.update.outcome == 'failure' || steps.check.outcome == 'failure')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -84,11 +86,11 @@ jobs:
           set -euo pipefail
           title="Upstream dependency drift broke the latest-deps build"
           body=$(cat <<EOF
-          The scheduled **latest-deps** build (newest semver-compatible dependencies, ignoring \`Cargo.lock\`) failed. An upstream release has likely broken our build.
+          The scheduled **latest-deps** build (newest semver-compatible dependencies, ignoring \`Cargo.lock\`) failed in \`cargo update\` or \`cargo check\`. Either an upstream release broke our build, or \`cargo update\` hit the minimum publish age, which is not drift (see below).
 
           - Failing run: ${RUN_URL}
 
-          This is an *early warning*, not a regression in our own code, and it does **not** block any PR. If \`cargo update\` failed with "is too new", an exact (\`=\`) requirement names a release younger than the 7-day minimum publish age in \`.cargo/config.toml\`: that is not drift, and this issue closes on the first green run after the release ages. To investigate locally:
+          This is an *early warning*, not a regression in our own code, and it does **not** block any PR. If \`cargo update\` failed with "is too new", the only release that satisfies some requirement (an exact \`=\` pin, or a range whose older releases are all yanked) is younger than the 7-day minimum publish age in \`.cargo/config.toml\`: that is not drift, and this issue closes on the first green run after the release ages. To investigate locally:
 
           \`\`\`
           cargo update

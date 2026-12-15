@@ -86,6 +86,7 @@ use url::Url;
 
 pub mod book;
 pub mod channel;
+mod decode;
 pub mod historical;
 pub mod market;
 pub mod meta;

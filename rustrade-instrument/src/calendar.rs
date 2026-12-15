@@ -304,6 +304,12 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// not what comes next. A calendar whose sessions run past midnight answers the session that
     /// closes on that date.
     ///
+    /// The date is `instant`'s own, even when a daylight-saving gap past local midnight moved the
+    /// previous date's close onto it, where [`next_close_after`](Self::next_close_after) also
+    /// finds that close. Samoa skipped Friday 2011-12-30 whole, so a Friday session closing at
+    /// 16:00 closed at 16:00 on Saturday the 31st: at that instant, this answers Saturday's
+    /// session (none, on a weekday calendar), not Friday's.
+    ///
     /// # Errors
     /// A [`CalendarError`] if the calendar cannot say: for example, the date is outside the
     /// sessions it knows of.

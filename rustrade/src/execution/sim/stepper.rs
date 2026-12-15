@@ -135,7 +135,9 @@ pub type StepAudit<GlobalData, InstrumentData, Strategy, Risk, MarketKind> = <Si
 /// A venue keeps each instrument's last market. By default, a market order on an instrument with
 /// no event at the current instant is therefore filled at that instrument's last price, however
 /// old, and one on an instrument that has never had a market is rejected. A real order would
-/// instead trade against the book as it is now, or be refused if the market is closed or halted.
+/// instead trade against the book as it is now, or be refused if the market is closed. A halt the
+/// feed reports is modelled: see
+/// [`MockExecutionConfig::halt_policy`](rustrade_execution::client::mock::MockExecutionConfig::halt_policy).
 ///
 /// [`MockExecutionConfig::stale_market`] closes that gap on a bar feed. Under
 /// [`StaleMarketPolicy::Wait`] an order on an instrument last observed fresh longer ago than its

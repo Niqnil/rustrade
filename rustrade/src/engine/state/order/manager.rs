@@ -110,6 +110,21 @@ where
     where
         AssetKey: Debug + Clone;
 
+    /// Apply the answer to a cancel.
+    ///
+    /// # Contract
+    /// - `Ok(Cancelled)` retires the order, whatever state it is tracked in.
+    /// - An error for an order with no cancel in flight changes nothing.
+    /// - For an order with its cancel in flight:
+    ///   - an error leaving the outcome unknown keeps the cancel in flight, for the
+    ///     `ExecutionManager`'s lookup to answer again;
+    ///   - an error proving the order ended retires it;
+    ///   - any other error refuses the cancel, and the order returns to where the cancel found it:
+    ///     [`Open`](rustrade_execution::order::state::Open) as last reported, or, when its open
+    ///     was unanswered,
+    ///     [`OpenInFlight`](rustrade_execution::order::state::OpenInFlight) with the open's own
+    ///     send time, so that answer still settles it. An order whose terms adopted
+    ///     behind the cancel left it nothing to fill is retired instead.
     fn update_from_cancel_response<AssetKey>(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,

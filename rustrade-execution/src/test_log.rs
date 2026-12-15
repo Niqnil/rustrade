@@ -1,0 +1,40 @@
+//! Capturing the warnings code under test logs, for tests that assert a failure is observable.
+
+#![allow(clippy::unwrap_used)] // Test code: a poisoned lock is a failed test
+
+use std::sync::{Arc, Mutex};
+
+/// Log lines written by [`capture_warnings`]'s subscriber.
+#[derive(Clone, Default)]
+pub(crate) struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    /// Everything captured so far.
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs on one
+/// thread, so this sees every event of code it awaits inline.
+pub(crate) fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+    let log = CapturedLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}

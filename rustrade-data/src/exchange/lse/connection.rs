@@ -243,6 +243,16 @@ impl Handshake<LseSubResponse> for Confirmations {
     }
 }
 
+/// Reads `frame` as the shared London Strategic Edge connection reads each frame it receives, with
+/// no stream attached, so nothing is delivered: the routing parse alone.
+///
+/// For this crate's benchmarks, which time it against a stream's own parse of the same frame. Not
+/// part of the public API: it may change or go without notice.
+#[doc(hidden)]
+pub fn read_unrouted(frame: &WsMessage) {
+    let _ = Lse::read(&mut Registry::default(), frame);
+}
+
 impl Protocol for Lse {
     const NAME: &'static str = "London Strategic Edge";
     // The provider allows a key one connection per socket, and each socket streams its own markets.

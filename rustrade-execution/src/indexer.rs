@@ -722,6 +722,8 @@ impl AccountEventIndexer {
             UnindexedApiError::RequestRejected(reason) => ApiError::RequestRejected(reason),
             UnindexedApiError::BorrowRejected(reject) => ApiError::BorrowRejected(reject),
             UnindexedApiError::OpenRefused(refusal) => ApiError::OpenRefused(refusal),
+            UnindexedApiError::NotTrading(state, reason) => ApiError::NotTrading(state, reason),
+            UnindexedApiError::OutsidePriceBand(violation) => ApiError::OutsidePriceBand(violation),
             UnindexedApiError::ExerciseRefused(refusal) => ApiError::ExerciseRefused(refusal),
         }
     }
@@ -813,6 +815,7 @@ impl AccountEventIndexer {
                 reason,
             },
             UnindexedOrderError::AmendRefused(refusal) => OrderError::AmendRefused(refusal),
+            UnindexedOrderError::AmendEndedOrder(refusal) => OrderError::AmendEndedOrder(refusal),
             UnindexedOrderError::CancelRefused(refusal) => OrderError::CancelRefused(refusal),
         }
     }

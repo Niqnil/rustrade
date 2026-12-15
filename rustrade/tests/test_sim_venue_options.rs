@@ -69,7 +69,7 @@ use rustrade_execution::{
     AccountSnapshot,
     balance::{AssetBalance, Balance},
     cash_flow::CashFlow,
-    client::mock::MockExecutionConfig,
+    client::mock::{ClosedSessionPolicy, MockExecutionConfig},
     expiry::{ExpiryAnchor, ExpirySellOut},
     order::{
         OrderKey, OrderKind, TimeInForce,
@@ -607,7 +607,7 @@ async fn a_backtest_sell_out_before_the_close_takes_its_calendar_from_the_venue_
             Duration::from_secs(30 * 60),
         ))),
         None,
-        SimVenueOptions::default().with_session_calendar(Arc::new(close)),
+        SimVenueOptions::default().with_session_calendar(Arc::new(close), ClosedSessionPolicy::Off),
     )
     .await;
 

@@ -225,7 +225,9 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
 
     /// Optionally set who settles expiring contracts on `exchange`'s instruments.
     ///
-    /// See [`EngineStateBuilder::expiry_handling`]. For the same exchange the last call wins.
+    /// See [`EngineStateBuilder::expiry_handling`]. For the same exchange the last call wins. An
+    /// exchange none of the instruments trades on makes [`Self::build`] return
+    /// [`RustradeError::EngineStateBuild`].
     pub fn expiry_handling(mut self, exchange: ExchangeId, handling: ExpiryHandling) -> Self {
         self.expiry_handling.insert(exchange, handling);
         self
@@ -238,6 +240,9 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     ///
     /// Note the internal implementation uses a `HashMap`, so duplicate
     /// `ExchangeAsset<AssetNameInternal>` keys are overwritten.
+    ///
+    /// A balance for an exchange asset the instruments do not include makes [`Self::build`]
+    /// return [`RustradeError::EngineStateBuild`].
     pub fn balances<BalanceIter, KeyedBalance>(mut self, balances: BalanceIter) -> Self
     where
         BalanceIter: IntoIterator<Item = KeyedBalance>,
@@ -257,7 +262,7 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     /// See [`EngineStateBuilder::positions`]. The engine built here uses
     /// [`OmsMode::Netting`](crate::engine::state::position::OmsMode::Netting), so a seed may name
     /// only the netting slot. An invalid seed makes [`Self::build`] return
-    /// [`RustradeError::PositionSeed`]. Repeated calls append.
+    /// [`RustradeError::EngineStateBuild`]. Repeated calls append.
     pub fn positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionSeed>,
@@ -271,6 +276,26 @@ impl<'a, Clock, Strategy, Risk, MarketStream, GlobalData, FnInstrumentData>
     /// This constructs all the system components but does not start any tasks or streams.
     ///
     /// Initialise the `SystemBuild` instance to start the system.
+    ///
+    /// # Errors
+    /// Each setter documents the errors its settings can cause. They come back here, in the order
+    /// `build` checks them:
+    /// - [`RustradeError::ExecutionBuilder`] if a venue is refused: one of
+    ///   [`ExecutionBuilder::add_mock`]'s errors for an entry of [`SystemArgs::executions`], then
+    ///   one of [`ExecutionBuilder::add_paper`]'s for a [`paper_venue`](Self::paper_venue). Two
+    ///   venues on one exchange are refused too.
+    /// - [`RustradeError::IndexError`], at the same step, if an entry of [`SystemArgs::executions`]
+    ///   or a [`paper_venue`](Self::paper_venue) names an exchange none of the instruments trades
+    ///   on.
+    /// - [`RustradeError::InFlightDeadline`] if an
+    ///   [`in_flight_deadline`](Self::in_flight_deadline) override names an exchange with no
+    ///   execution client, or sets a zero deadline.
+    /// - [`RustradeError::EngineStateBuild`] if [`EngineStateBuilder::try_build`] refuses the
+    ///   engine's starting state. It looks for these faults in this order and reports the first it
+    ///   finds: a [`balances`](Self::balances) entry for an exchange asset the instruments do not
+    ///   include, an [`expiry_handling`](Self::expiry_handling) exchange none of them trades on, an
+    ///   invalid [`positions`](Self::positions) seed, or a paper venue's checkpoint position the
+    ///   engine cannot restore.
     pub fn build<Event, InstrumentData>(
         self,
     ) -> Result<
@@ -615,7 +640,10 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panicking on a bad fixture is acceptable
 mod tests {
     use super::*;
-    use crate::engine::state::position::{PositionId, PositionSeedError};
+    use crate::engine::state::{
+        builder::EngineStateBuildError,
+        position::{PositionId, PositionSeedError},
+    };
     use crate::{
         EngineEvent,
         engine::{
@@ -702,7 +730,7 @@ mod tests {
     }
 
     /// `SystemBuilder::positions` reaches the engine's starting state, and an invalid seed is
-    /// returned as [`RustradeError::PositionSeed`] rather than panicking.
+    /// returned as [`RustradeError::EngineStateBuild`] rather than panicking.
     #[test]
     fn position_seeds_reach_the_engine_state_or_fail_the_build() {
         let instruments = IndexedInstruments::new([instrument(EXECUTION, "btc", "usdt")]);
@@ -734,10 +762,50 @@ mod tests {
             .expect("a zero-quantity seed must fail the build");
         assert_eq!(
             error,
-            RustradeError::PositionSeed(PositionSeedError::NonPositiveQuantity {
-                instrument: name,
-                quantity_abs: Decimal::ZERO,
-            })
+            RustradeError::EngineStateBuild(EngineStateBuildError::Position(
+                PositionSeedError::NonPositiveQuantity {
+                    instrument: name,
+                    quantity_abs: Decimal::ZERO,
+                }
+            ))
+        );
+    }
+
+    /// A balance for an asset the instruments do not include fails the build with
+    /// [`RustradeError::EngineStateBuild`] rather than panicking.
+    #[test]
+    fn a_balance_for_an_unindexed_asset_fails_the_build() {
+        let instruments = IndexedInstruments::new([instrument(EXECUTION, "btc", "usdt")]);
+        let eth = ExchangeAsset::new(EXECUTION, AssetNameInternal::new("eth"));
+
+        let error = SystemBuilder::new(system_args(&instruments))
+            .balances([Keyed::new(
+                eth.clone(),
+                Balance::new(Decimal::ONE, Decimal::ONE),
+            )])
+            .build::<EngineEvent, _>()
+            .err()
+            .expect("a balance for an unindexed asset must fail the build");
+        assert_eq!(
+            error,
+            RustradeError::EngineStateBuild(EngineStateBuildError::UnknownBalanceAsset(eth))
+        );
+    }
+
+    /// Expiry handling for an exchange none of the instruments trades on fails the build with
+    /// [`RustradeError::EngineStateBuild`] rather than being ignored.
+    #[test]
+    fn expiry_handling_for_an_exchange_without_instruments_fails_the_build() {
+        let instruments = IndexedInstruments::new([instrument(EXECUTION, "btc", "usdt")]);
+
+        let error = SystemBuilder::new(system_args(&instruments))
+            .expiry_handling(DATA, ExpiryHandling::Venue)
+            .build::<EngineEvent, _>()
+            .err()
+            .expect("expiry handling for an exchange without instruments must fail the build");
+        assert_eq!(
+            error,
+            RustradeError::EngineStateBuild(EngineStateBuildError::UnknownExpiryExchange(DATA))
         );
     }
 

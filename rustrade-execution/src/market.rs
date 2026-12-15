@@ -1,6 +1,7 @@
 use rust_decimal::Decimal;
 use rustrade_instrument::Side;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// Market state for a single instrument at a single instant.
 ///
@@ -88,14 +89,39 @@ impl MarketSnapshot {
 ///
 /// Carried **alongside** a [`MarketSnapshot`], like [`MarketDepth`], and only by a feed that has
 /// bars. A snapshot says where the market is now. A bar also says where it went over the period
-/// it covers, which is what a venue holding a market order for the next bar prices it from — see
-/// [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar).
+/// it covers: a venue fills a resting limit order on the bar's low or high (see
+/// [`RestingFill`](crate::fill::RestingFill)), and prices a market order it holds for the next bar
+/// from it (see [`MarketOrderTiming::NextBar`](crate::fill::MarketOrderTiming::NextBar)).
 ///
-/// No volume and no period: a venue does not need either to price a fill, and a bar's instant is
-/// the observation's own, given beside it. The four prices are taken as given: nothing checks that
-/// `low` and `high` bound the other two.
+/// A bar's [`volume`](Self::volume) is optional, and a venue prices a fill without it. Only a
+/// venue configured to cap what a resting order may fill reads it: see
+/// [`RestingLiquidity`](crate::fill::RestingLiquidity). A bar's instant is the observation's
+/// own, given beside it, and is when the bar **ended**: a completed bar is known only once its
+/// period is over, so an observation stamped earlier would show prices from its own future. The
+/// four prices are taken as given: nothing checks that `low` and `high` bound the other two.
 ///
-/// No `Default`: a bar of four zero prices is not a bar any market printed.
+/// # The period
+/// How long the bar lasted, if the feed says: see [`with_period`](Self::with_period). A venue
+/// whose instrument trades in sessions reads it to tell whether the bar is in a session (see
+/// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy)): a bar ending at the
+/// observation's instant is in one if any length of its period is, so a daily bar is in its day's
+/// session whether its feed stamps it at the close or at midnight after it, while a minute bar
+/// ending at the open, or beginning at the close, only touches the session and is outside it. A
+/// bar with a zero period is judged at its instant, as a print is. A bar with no period is taken
+/// as in the session whatever its instant, since its instant alone cannot say.
+///
+/// The period also says when the bar began, and so which resting orders its low and high count
+/// for: only those that joined their queue by then, since what traded before an order arrived
+/// could not have filled it. A bar with no period is taken to have begun at the venue's previous
+/// observation of the instrument, which is exact for a feed of contiguous bars and nothing else.
+/// If the instrument's first observation is a bar with no period, its low and high count for no
+/// resting order. An order that reaches the venue after a bar began, latency included, is tested
+/// against that bar's close alone: see [`RestingFill`](crate::fill::RestingFill)'s "Which bars
+/// count for an order".
+///
+/// No `Default`: a bar of four zero prices is not a bar any market printed. `#[non_exhaustive]`,
+/// so build one with [`new`](Self::new).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct MarketBar {
     /// The first price of the bar's period.
@@ -106,17 +132,81 @@ pub struct MarketBar {
     pub low: Decimal,
     /// The last price of the bar's period.
     pub close: Decimal,
+    /// How long the bar lasted, ending at the observation's instant, or `None` if the feed does
+    /// not say. See the type's `# The period`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<Duration>,
+    /// How much traded over the bar's period, in the instrument's base units, if the feed says.
+    ///
+    /// `None` is "the feed does not say", which is not zero: some feeds (spot FX) publish no
+    /// volume at all. A bar that says `Some(0)` says nothing traded in it. A venue that caps a
+    /// resting order's fill by the bar's volume fills it uncapped from a bar with `None`, and
+    /// warns: see [`RestingLiquidity`](crate::fill::RestingLiquidity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Decimal>,
 }
 
 impl MarketBar {
-    /// Construct a `MarketBar` from its four prices.
+    /// Construct a `MarketBar` from its four prices, with no period.
     pub fn new(open: Decimal, high: Decimal, low: Decimal, close: Decimal) -> Self {
         Self {
             open,
             high,
             low,
             close,
+            period: None,
+            volume: None,
         }
+    }
+
+    /// This bar, lasting `period` up to the observation's instant: a minute bar lasts one minute,
+    /// a daily bar one day. See the type's `# The period`.
+    #[must_use]
+    pub fn with_period(self, period: Duration) -> Self {
+        Self {
+            period: Some(period),
+            ..self
+        }
+    }
+
+    /// This bar, in which `volume` traded, or whose volume is unknown for `None`. See
+    /// [`volume`](Self::volume).
+    #[must_use]
+    pub fn with_volume(self, volume: Option<Decimal>) -> Self {
+        Self { volume, ..self }
+    }
+}
+
+/// One trade print: its price, and its size if the feed says. See [`MarketObservation::trade`].
+///
+/// `#[non_exhaustive]`, so build one with [`new`](Self::new).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct MarketTrade {
+    /// The price the trade printed at.
+    pub price: Decimal,
+    /// How much traded, in the instrument's base units, if the feed says.
+    ///
+    /// `None` is "the feed does not say", which a feed that publishes no sizes reports on every
+    /// print. It is not zero. A venue that caps a resting order's fill by the size traded fills
+    /// it uncapped from a print with `None`, and warns: see
+    /// [`RestingLiquidity`](crate::fill::RestingLiquidity). A venue that models the queue at a
+    /// price spends the size on what stands ahead of an order resting at the print's price, and
+    /// fills nothing from a print of unknown size there: see
+    /// [`QueueModel`](crate::fill::QueueModel).
+    pub size: Option<Decimal>,
+}
+
+impl MarketTrade {
+    /// A trade printed at `price`, of unknown size.
+    pub fn new(price: Decimal) -> Self {
+        Self { price, size: None }
+    }
+
+    /// This trade, of `size`, or of unknown size for `None`. See [`size`](Self::size).
+    #[must_use]
+    pub fn with_size(self, size: Option<Decimal>) -> Self {
+        Self { size, ..self }
     }
 }
 
@@ -124,8 +214,8 @@ impl MarketBar {
 /// [`SimulatedVenue::apply_market`](crate::exchange::mock::SimulatedVenue::apply_market).
 ///
 /// Only [`snapshot`](Self::snapshot) is required. Everything else describes what the feed knows
-/// beyond it, and defaults to "nothing more": no size, no bar, and a live observation. Built
-/// with [`new`](Self::new) and the `with_` methods.
+/// beyond it, and defaults to "nothing more": no size, no trade, no bar, and a live observation.
+/// Built with [`new`](Self::new) and the `with_` methods.
 ///
 /// `#[non_exhaustive]`: what a feed can tell a venue grows, and each addition arrives as a new
 /// field with a default rather than as a new argument every driver must pass.
@@ -140,6 +230,10 @@ pub struct MarketObservation {
 
     /// The completed bar this observation carries, from a feed that has bars, and `None` from
     /// every other observation. See [`MarketBar`].
+    ///
+    /// An observation is a bar or a [`trade`](Self::trade), not both: under
+    /// [`RestingLiquidity::Capped`](crate::fill::RestingLiquidity::Capped) each draws its own
+    /// pool of size, so one carrying both would let a resting order trade more than either gave.
     pub bar: Option<MarketBar>,
 
     /// Whether this observation shows the market trading or quoting: a trade, a quote, or a bar
@@ -151,6 +245,45 @@ pub struct MarketObservation {
     /// trade at it, which is what a venue's
     /// [`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) measures a market's age from.
     pub fresh: bool,
+
+    /// Whether the instrument can trade now, when this observation is a report of that, and
+    /// `None` when it says nothing about it, as a trade, a quote or a bar says nothing.
+    ///
+    /// The state a venue last heard stands until the next report, so `None` keeps it. A feed
+    /// whose own report is that it cannot tell the state passes `None` too, rather than a guess.
+    /// See [`VenueTradingState`] for what a venue does in each.
+    pub trading: Option<VenueTradingState>,
+
+    /// The prices the instrument may trade between, when this observation is a report of them,
+    /// and `None` when it says nothing about them, as a trade, a quote or a bar says nothing.
+    ///
+    /// The band a venue last heard stands until the next report, so `None` keeps it, and a band
+    /// with neither side set ([`VenuePriceBand::NONE`]) removes it. Reports are applied in the
+    /// order a driver delivers them, the last standing. See
+    /// [`BandPolicy`](crate::fill::BandPolicy) for what a venue does at the band.
+    pub band: Option<VenuePriceBand>,
+
+    /// The trade this observation is, when it is one trade, and `None` otherwise: a quote, a bar,
+    /// or any other report.
+    ///
+    /// [`snapshot`](Self::snapshot)'s `last_price` cannot stand in for its price: a driver may
+    /// fill that from a mid-price or a bar's close. A venue that works out a reference from
+    /// trades, a [`ReferenceSource::TradeMean`](crate::rules::ReferenceSource::TradeMean), counts
+    /// these. A venue that caps a resting order's fill by what traded reads its size: see
+    /// [`RestingLiquidity`](crate::fill::RestingLiquidity). So does one that models the queue
+    /// ahead of a resting order, which also reads the print beside a book, and needs it delivered
+    /// before the book update it belongs to: see [`QueueModel`](crate::fill::QueueModel).
+    pub trade: Option<MarketTrade>,
+
+    /// The instrument's reference price as the venue publishes it, when this observation is a
+    /// report of it, and `None` when it says nothing about it.
+    ///
+    /// The reference a venue last heard stands until the next report, so `None` keeps it, and
+    /// [`VenueReferencePrice::Unavailable`] says the venue has none. A reported reference
+    /// overrides one the simulated venue would compute: see
+    /// [`ReferenceSource`](crate::rules::ReferenceSource). Read only for an instrument whose
+    /// [`OrderRules::reference_band`](crate::rules::OrderRules::reference_band) bounds something.
+    pub reference: Option<VenueReferencePrice>,
 }
 
 impl MarketObservation {
@@ -161,6 +294,10 @@ impl MarketObservation {
             depth: MarketDepth::UNKNOWN,
             bar: None,
             fresh: true,
+            trading: None,
+            band: None,
+            trade: None,
+            reference: None,
         }
     }
 
@@ -181,6 +318,151 @@ impl MarketObservation {
     pub fn with_fresh(self, fresh: bool) -> Self {
         Self { fresh, ..self }
     }
+
+    /// This observation, reporting the instrument's trading state as `trading`, or reporting
+    /// none for `None`. See [`trading`](Self::trading).
+    #[must_use]
+    pub fn with_trading(self, trading: Option<VenueTradingState>) -> Self {
+        Self { trading, ..self }
+    }
+
+    /// This observation, reporting the instrument's price band as `band`, or reporting none for
+    /// `None`. See [`band`](Self::band).
+    #[must_use]
+    pub fn with_band(self, band: Option<VenuePriceBand>) -> Self {
+        Self { band, ..self }
+    }
+
+    /// This observation, as `trade`, or as no trade for `None`. See [`trade`](Self::trade).
+    #[must_use]
+    pub fn with_trade(self, trade: Option<MarketTrade>) -> Self {
+        Self { trade, ..self }
+    }
+
+    /// This observation, reporting the instrument's reference price as `reference`, or reporting
+    /// none for `None`. See [`reference`](Self::reference).
+    #[must_use]
+    pub fn with_reference(self, reference: Option<VenueReferencePrice>) -> Self {
+        Self { reference, ..self }
+    }
+}
+
+/// An instrument's reference price as its venue publishes it: [`MarketObservation::reference`].
+/// Binance publishes one per symbol (`GET /api/v3/referencePrice`, the `<symbol>@referencePrice`
+/// stream), `null` while it has none.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueReferencePrice {
+    /// The venue's reference price.
+    Price(Decimal),
+    /// The venue has no reference price now, so it enforces no band built on one.
+    Unavailable,
+}
+
+impl VenueReferencePrice {
+    /// The price, or `None` while the venue has none.
+    pub fn price(&self) -> Option<Decimal> {
+        match self {
+            Self::Price(price) => Some(*price),
+            Self::Unavailable => None,
+        }
+    }
+}
+
+/// The prices an instrument may trade between at a simulated venue, as its market feed last
+/// published them: a Limit Up-Limit Down band, say.
+///
+/// A driver fills it from the feed's own band reports through [`MarketObservation::band`]. The
+/// `rustrade` crate's `SimRunner` and paper venues map each market data `PriceBand` event onto it.
+///
+/// A side with no price sets no limit. An instrument the venue has heard no band for has none,
+/// the [`Default`], since most feeds publish no band: nothing limits where it trades. What a venue
+/// does with an order at the band is its [`BandPolicy`](crate::fill::BandPolicy).
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize, Serialize,
+)]
+pub struct VenuePriceBand {
+    /// The highest price the instrument may trade at, if the band sets one.
+    pub upper: Option<Decimal>,
+    /// The lowest price the instrument may trade at, if the band sets one.
+    pub lower: Option<Decimal>,
+}
+
+impl VenuePriceBand {
+    /// No band: nothing limits where the instrument trades.
+    pub const NONE: Self = Self {
+        upper: None,
+        lower: None,
+    };
+
+    /// A band up to `upper` and down to `lower`, either of which may be `None` for no limit on
+    /// that side. The order is the market data `PriceBand`'s.
+    pub const fn new(upper: Option<Decimal>, lower: Option<Decimal>) -> Self {
+        Self { upper, lower }
+    }
+
+    /// The worst price an order on `side` may trade at within this band: the upper limit for a
+    /// buy, the lower for a sell, or `None` where the band sets no limit on that side.
+    ///
+    /// Only the side an order trades toward bounds it. A buy pays more the higher it trades, so
+    /// the upper limit is the one it could breach; the lower one bounds what sells receive.
+    pub fn limit_for(&self, side: Side) -> Option<Decimal> {
+        match side {
+            Side::Buy => self.upper,
+            Side::Sell => self.lower,
+        }
+    }
+}
+
+/// Whether an instrument can trade at a simulated venue, as its market feed last reported.
+///
+/// A driver fills it from the feed's own status reports through
+/// [`MarketObservation::trading`]. The `rustrade` crate's `SimRunner` and paper venues map each
+/// market data `TradingStatus` event onto it.
+///
+/// Only the states that change what a venue does with an order: a feed's report that it cannot
+/// tell the state is no state at all, and keeps the last one. An instrument the venue has heard no
+/// report for is [`Trading`](Self::Trading), the [`Default`], since most feeds report no status,
+/// and a backtest on one must still trade.
+///
+/// What a venue does with orders while the state is not `Trading` is its
+/// [`HaltPolicy`](crate::fill::HaltPolicy).
+#[non_exhaustive]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Deserialize,
+    Serialize,
+    derive_more::Display,
+)]
+pub enum VenueTradingState {
+    /// Trading normally.
+    #[default]
+    Trading,
+    /// Halted: no trading and no quoting until the venue resumes it.
+    Halted,
+    /// Paused for a set time, such as a Limit Up-Limit Down trading pause.
+    Paused,
+    /// Quoting but not trading: orders may be entered, and nothing executes.
+    QuoteOnly,
+    /// Outside the instrument's trading session: the market has closed for the day, or has not yet
+    /// opened.
+    ///
+    /// A venue reads it from its own session rule rather than from the feed, and names it in the
+    /// [`ApiError::NotTrading`](crate::error::ApiError::NotTrading) it refuses an order with while
+    /// the session is closed: see
+    /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy). A feed that reports it
+    /// is handled like a halt, under [`HaltPolicy`](crate::fill::HaltPolicy).
+    Closed,
 }
 
 /// How much is on offer at each side's best price, where the feed says.
@@ -286,9 +568,10 @@ mod tests {
                 observation.snapshot,
                 observation.depth,
                 observation.bar,
-                observation.fresh
+                observation.fresh,
+                observation.trading
             ),
-            (snapshot, MarketDepth::UNKNOWN, None, true)
+            (snapshot, MarketDepth::UNKNOWN, None, true, None)
         );
 
         let depth = MarketDepth::new(Some(dec!(1)), Some(dec!(2)));
@@ -296,15 +579,23 @@ mod tests {
         let observation = observation
             .with_depth(depth)
             .with_bar(Some(bar))
-            .with_fresh(false);
+            .with_fresh(false)
+            .with_trading(Some(VenueTradingState::Halted));
         assert_eq!(
             (
                 observation.snapshot,
                 observation.depth,
                 observation.bar,
-                observation.fresh
+                observation.fresh,
+                observation.trading
             ),
-            (snapshot, depth, Some(bar), false)
+            (
+                snapshot,
+                depth,
+                Some(bar),
+                false,
+                Some(VenueTradingState::Halted)
+            )
         );
     }
 

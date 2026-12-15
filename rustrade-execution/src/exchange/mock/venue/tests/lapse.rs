@@ -9,7 +9,7 @@ use super::{
     *,
 };
 use crate::{
-    client::mock::SessionCalendarConfig,
+    client::mock::{ClosedSessionPolicy, SessionCalendarConfig},
     error::ExerciseRefusal,
     exchange::mock::venue::VenueRestoreError,
     exercise::{ExerciseAck, ExerciseInstruction, ExerciseQuantity},
@@ -296,14 +296,17 @@ fn a_deadline_before_the_close_is_placed_under_the_session_calendar() {
     let mut venue = holding_calls("1", |config| {
         // The session closes at the expiry itself, 22:15 UTC on a Tuesday, so the deadline ten
         // seconds before it is at `time(90)`.
-        config.session_close = Some(SessionCalendarConfig::Daily(
-            DailySession::new(
-                Time::new(0, 0, 0, 0).unwrap(),
-                Time::new(22, 15, 0, 0).unwrap(),
-                jiff::tz::TimeZone::UTC,
+        config.sessions = Some(
+            SessionCalendarConfig::Daily(
+                DailySession::new(
+                    Time::new(0, 0, 0, 0).unwrap(),
+                    Time::new(22, 15, 0, 0).unwrap(),
+                    jiff::tz::TimeZone::UTC,
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        ));
+            .into(),
+        );
         config.lapse_deadline = Some(LapseDeadline::new(ExpiryAnchor::BeforeClose(
             Duration::from_secs(10),
         )));
@@ -420,7 +423,7 @@ fn evening_instruments()
 /// instructions in [`expiry_day_window`] under [`new_york_close`], with `configure` applied.
 fn evening_venue(configure: impl FnOnce(&mut MockExecutionConfig)) -> SimulatedVenue {
     let mut config = super::options::config("10000", FeeModelConfig::default());
-    config.session_close = Some(new_york_close());
+    config.sessions = Some(new_york_close().into());
     config.lapse_deadline = Some(expiry_day_window());
     configure(&mut config);
     let mut venue = SimulatedVenue::new_market_driven(&config, evening_instruments());
@@ -496,7 +499,9 @@ fn a_deadline_at_a_local_time_moves_to_its_early_close_time_on_an_early_close_da
         early_close: Some(at(14, 30)),
     };
     let regular = new_york_close();
-    let SessionCalendarConfig::Daily(close) = new_york_close();
+    let SessionCalendarConfig::Daily(close) = new_york_close() else {
+        unreachable!("new_york_close is a daily session");
+    };
     let early = SessionCalendarConfig::Daily(
         close
             .with_dates(
@@ -519,7 +524,7 @@ fn a_deadline_at_a_local_time_moves_to_its_early_close_time_on_an_early_close_da
         ),
     ] {
         let mut venue = evening_venue(|config| {
-            config.session_close = Some(calendar);
+            config.sessions = Some(calendar.into());
             config.lapse_deadline = Some(LapseDeadline::new(deadline_anchor).expiry_day_only());
         });
         feed(&mut venue, "100", "1.5", time(2));
@@ -601,14 +606,17 @@ fn a_calendar_given_later_dates_the_window() {
     config.lapse_deadline = Some(expiry_day_window());
     let mut venue = SimulatedVenue::try_new_market_driven(&config, evening_instruments())
         .expect("built without a calendar, for one given later")
-        .with_session_calendar(Arc::new(
-            DailySession::new(
-                Time::new(9, 30, 0, 0).unwrap(),
-                Time::new(16, 0, 0, 0).unwrap(),
-                rustrade_instrument::zone::new_york().clone(),
-            )
-            .unwrap(),
-        ))
+        .with_session_calendar(
+            Arc::new(
+                DailySession::new(
+                    Time::new(9, 30, 0, 0).unwrap(),
+                    Time::new(16, 0, 0, 0).unwrap(),
+                    rustrade_instrument::zone::new_york().clone(),
+                )
+                .unwrap(),
+            ),
+            ClosedSessionPolicy::Off,
+        )
         .expect("the calendar places the window");
     advance(&mut venue, time(1));
     feed(&mut venue, "100", "1.5", time(2));
@@ -700,13 +708,13 @@ fn a_restored_venue_keeps_the_instruction() {
 }
 
 /// A venue restored from `venue`'s snapshot under [`evening_venue`]'s config, with
-/// `session_close` replaced by `calendar`.
+/// `sessions` replaced by `calendar`.
 fn restore_evening(
     venue: &SimulatedVenue,
     calendar: Option<SessionCalendarConfig>,
 ) -> SimulatedVenue {
     let mut config = super::options::config("10000", FeeModelConfig::default());
-    config.session_close = calendar;
+    config.sessions = calendar.map(Into::into);
     config.lapse_deadline = Some(expiry_day_window());
     SimulatedVenue::from_snapshot(
         &config,

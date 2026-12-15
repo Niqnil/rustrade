@@ -8,7 +8,7 @@
 //! before it under client id 0.
 
 use super::{
-    LISTING_STALL_TIMEOUT, ListingLock, cancelled_at_expiry,
+    LISTING_STALL_TIMEOUT, ListingLock, StatusSeen, cancelled_at_expiry,
     clock::OrderClock,
     execution::{self, EXECUTIONS_COVER, ExecutionRevision, try_decimal_or_warn},
     order::{self, OrderContext, OrderIdMap, PendingCancels, Registration},
@@ -20,7 +20,7 @@ use crate::{
     order::{
         Order, UnindexedOrderKey,
         id::{ClientOrderId, OrderId},
-        state::{Cancelled, Expired, Filled, InactiveOrderState},
+        state::{Cancelled, EndReason, Expired, Filled, InactiveOrderState},
     },
 };
 use fnv::FnvHashMap;
@@ -367,10 +367,19 @@ pub(super) fn ended_order<E>(
                     .then_some(Decimal::ZERO),
             };
             let cancel_requested = tracked.is_some_and(|tracked| tracked.cancel_requested);
-            if cancelled_at_expiry(cancel_requested, &context.time_in_force, time) {
+            if cancelled_at_expiry(
+                cancel_requested,
+                &context.time_in_force,
+                time,
+                StatusSeen::Later,
+            ) {
                 InactiveOrderState::Expired(Expired::new(order_id, time, filled))
             } else {
-                InactiveOrderState::Cancelled(Cancelled::new(order_id, time, filled))
+                // IB names no cause in the status, so only a cancel this client sent has one.
+                let reason = cancel_requested.then_some(EndReason::Requested);
+                InactiveOrderState::Cancelled(
+                    Cancelled::new(order_id, time, filled).with_reason(reason),
+                )
             }
         }
         OrderStatusKind::Inactive => {
@@ -1018,6 +1027,16 @@ mod tests {
             panic!("cancel was requested")
         };
         assert_eq!(cancelled.id, OrderId::new("12"));
+        assert_eq!(cancelled.reason, Some(EndReason::Requested));
+        // A cancel this client did not send names no cause: IB's status gives none.
+        let InactiveOrderState::Cancelled(cancelled) = state(&tracked(
+            1,
+            TimeInForce::GoodUntilCancelled { post_only: false },
+            false,
+        )) else {
+            panic!("an order that does not expire was cancelled")
+        };
+        assert_eq!(cancelled.reason, None);
     }
 
     /// An inactive order failed to open; one in a status that has not ended, or in a shape this

@@ -51,8 +51,6 @@ use temp_env as _;
 #[cfg(test)]
 use tokio_tungstenite as _;
 #[cfg(test)]
-use tracing_subscriber as _;
-#[cfg(test)]
 use wiremock as _;
 
 use crate::{
@@ -149,14 +147,17 @@ pub use margin::{
 pub mod margin_debt;
 pub use margin_debt::{MarginDebtKind, MarginDebtUpdate};
 pub mod market;
-pub use market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot};
+pub use market::{MarketBar, MarketDepth, MarketObservation, MarketSnapshot, MarketTrade};
 pub mod notice;
 pub use notice::{AccountNotice, NoticeKind};
 pub mod order;
 pub mod position;
 pub mod reduce_only;
 pub mod rules;
-pub use rules::{InstrumentSpecError, OrderRules, OrderRulesField, PreSendRules, ValueRule};
+pub use rules::{
+    AmendRule, InstrumentSpecError, MinNotionalScope, OrderRules, OrderRulesField, PreSendRules,
+    ValueRule,
+};
 pub mod short_option;
 pub use short_option::{Collateral, ShortPutCollateral};
 pub mod shortability;
@@ -164,6 +165,9 @@ pub mod slippage;
 pub use shortability::{Shortability, ShortabilityProvider, ShortabilityTable};
 pub use slippage::{SlippageConfig, SlippageConfigError};
 pub mod stored;
+// Only the venue clients' tests assert on logged warnings.
+#[cfg(all(test, any(feature = "alpaca", feature = "hyperliquid")))]
+mod test_log;
 pub mod trade;
 
 /// Convenient type alias for an [`AccountEvent`] keyed with [`ExchangeId`],

@@ -58,7 +58,6 @@ use crate::exchange::lse::historical::{
     CsvColumns, LseCandleRequest, cell, csv_records, parse_decimal, parse_provider_time, windows,
 };
 use crate::exchange::lse::market::LseMarketCode;
-use crate::exchange::osi;
 use crate::subscription::{
     candle::{Candle, CandleInterval},
     greeks::OptionGreeks,
@@ -68,9 +67,12 @@ use async_stream::try_stream;
 use futures::{Stream, StreamExt};
 use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
-use rustrade_instrument::{exchange::ExchangeId, instrument::kind::option::OptionKind};
+use rustrade_instrument::{
+    exchange::ExchangeId,
+    instrument::kind::option::{OptionKind, occ::OccSymbol},
+};
 use serde::{Deserialize, Serialize};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::{SmolStr, ToSmolStr};
 use tracing::debug;
 
 /// How long after a moment the provider's print tape is taken to be complete up to it.
@@ -92,12 +94,6 @@ const MAX_FLOW_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// Rows asked for per page of the print tape: the provider's maximum.
 const FLOW_PAGE_ROWS: u32 = 5000;
-
-/// Length of an OSI symbol's suffix: `YYMMDD`, `C`/`P` and an eight-digit strike.
-const OSI_SUFFIX_LEN: usize = 15;
-
-/// Width the REST selection pads an option root to.
-const REST_ROOT_WIDTH: usize = 6;
 
 /// One option contract, as the provider identifies it.
 #[non_exhaustive]
@@ -122,18 +118,16 @@ impl LseOptionContract {
     /// ⚠️ The row's own `strike`, `contract_type` and `expiry` fields are deliberately not decoded:
     /// the strike is a JSON float that has carried noise, and the ticker carries all three exactly.
     /// `underlying` stays the row's: an adjusted contract's OSI root (`SPY1`) is not its
-    /// underlying's symbol.
+    /// underlying's symbol. The ticker is kept in its unpadded spelling, the one the WebSocket
+    /// stream keys a contract by, even if a row ever served it padded.
     fn from_row(ticker: SmolStr, underlying: SmolStr) -> Result<Self, LseError> {
-        let parsed = osi::parse(&ticker).ok_or_else(|| LseError::Deserialize {
-            message: format!(
-                "option ticker {ticker:?} is not an OSI contract symbol with a calendar expiry \
-                 and a positive strike"
-            ),
+        let parsed = OccSymbol::parse(&ticker).map_err(|error| LseError::Deserialize {
+            message: format!("option ticker {ticker:?} is not an OSI contract symbol: {error}"),
         })?;
-        let (kind, strike, expiry) = (parsed.kind, parsed.strike, parsed.expiry);
+        let (kind, strike, expiry) = (parsed.kind(), parsed.strike(), parsed.expiration());
 
         Ok(Self {
-            ticker,
+            ticker: parsed.to_smolstr(),
             underlying,
             kind,
             strike,
@@ -148,15 +142,11 @@ impl LseOptionContract {
     }
 }
 
-/// An OSI ticker as the REST selection spells it, or `None` if `ticker` is not an OSI symbol or
-/// its root is longer than the padded width.
+/// An OSI ticker as the REST selection spells it, [`OccSymbol::padded`]: root padded to six
+/// characters. `None` if `ticker` is not an OSI symbol ([`OccSymbol::parse`] refuses it, as it
+/// does a root longer than six characters).
 pub fn rest_symbol(ticker: &str) -> Option<SmolStr> {
-    let root = osi::root(ticker)?;
-    if root.len() > REST_ROOT_WIDTH {
-        return None;
-    }
-    let suffix = &ticker[ticker.len() - OSI_SUFFIX_LEN..];
-    Some(format_smolstr!("{root:<REST_ROOT_WIDTH$}{suffix}"))
+    OccSymbol::parse(ticker).ok().map(|symbol| symbol.padded())
 }
 
 /// One executed option trade, with the Greeks of the minute it traded in.
@@ -995,6 +985,19 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_ticker_is_kept_unpadded() {
+        let json = FLOW_ROW.replace(
+            "\"ticker\":\"TEST240105C00010500\"",
+            "\"ticker\":\"TEST  240105C00010500\"",
+        );
+        let row: FlowRow = serde_json::from_str(&json).unwrap();
+
+        let print = row.into_print(Timestamp::now()).unwrap();
+
+        assert_eq!(print.contract.ticker, "TEST240105C00010500");
+    }
+
+    #[test]
     fn the_rest_symbol_pads_the_root_to_six_characters() {
         assert_eq!(
             rest_symbol("SPY261127C00650000").unwrap(),
@@ -1009,6 +1012,11 @@ mod tests {
             "ABCDEF261127C00650000"
         );
         assert_eq!(print().contract.rest_symbol(), "TEST  240105C00010500");
+        // A ticker already padded is padded the same.
+        assert_eq!(
+            rest_symbol("SPY   261127C00650000").unwrap(),
+            "SPY   261127C00650000"
+        );
     }
 
     #[test]

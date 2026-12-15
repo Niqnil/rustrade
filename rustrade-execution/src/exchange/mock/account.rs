@@ -230,6 +230,25 @@ impl AccountState {
         Ok(replaced)
     }
 
+    /// Records that the order queued under `cid` has filled in part, and keeps resting what is
+    /// left of it: see [`OpenOrders::record_partial_fill`].
+    ///
+    /// The caller has already committed `reservation` in place of the order's own, and reported
+    /// the earlier one's [`unreported_interest`](Reservation::unreported_interest) or carried it
+    /// into `reservation`: dropped, that charge is never reported.
+    ///
+    /// # Panics
+    /// As [`OpenOrders::record_partial_fill`].
+    pub fn record_partial_fill(
+        &mut self,
+        cid: &ClientOrderId,
+        state: Open,
+        reservation: Option<Reservation>,
+    ) {
+        self.orders_open
+            .record_partial_fill(cid, state, reservation);
+    }
+
     /// Puts `resting` on the book, the order holding its reservation until its deadline if it has
     /// one, unless an order is already resting under its [`ClientOrderId`].
     ///
@@ -258,6 +277,27 @@ impl AccountState {
         deadline_for: impl FnMut(&OpenOrder) -> Result<Option<Timestamp>, E>,
     ) -> Result<(), E> {
         self.orders_open.resolve_deadlines(deadline_for)
+    }
+
+    /// Marks the order resting under `cid`, if one does, as queued for the open at `until`. See
+    /// [`OpenOrders::queue_until`].
+    pub(crate) fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
+        self.orders_open.queue_until(cid, until);
+    }
+
+    /// Sets what stands ahead of the order resting under `cid` in its queue: see
+    /// [`OpenOrders::set_queue_ahead`].
+    ///
+    /// # Panics
+    /// As [`OpenOrders::set_queue_ahead`].
+    pub(crate) fn set_queue_ahead(&mut self, cid: &ClientOrderId, queue_ahead: Option<Decimal>) {
+        self.orders_open.set_queue_ahead(cid, queue_ahead);
+    }
+
+    /// Counts one more client amend made to the order resting under `cid`: see
+    /// [`OpenOrders::count_amend`].
+    pub(crate) fn count_amend(&mut self, cid: &ClientOrderId) {
+        self.orders_open.count_amend(cid);
     }
 
     /// Holds `resting` until its venue releases it, with its reservation held against it, unless

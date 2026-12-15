@@ -1819,3 +1819,377 @@ async fn test_open_orders_are_read_back_with_their_kind_and_time_in_force() {
         );
     }
 }
+
+// ============================================================================
+// Amends
+// ============================================================================
+
+/// What [`amend_tests`] needs: a client on testnet, its account stream, the ETH mid and precision.
+mod amend_tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use rust_decimal::{Decimal, RoundingStrategy};
+    use rustrade_execution::{
+        UnindexedAccountEvent,
+        client::hyperliquid::OrderPrecision,
+        error::{AmendRefusal, ApiError, OrderError},
+        order::{
+            OrderEvent,
+            amend::{AmendPatch, AmendTarget, RequestAmend},
+            request::{ReduceOnly, RequestCancel},
+            state::{Cancelled, EndReason, Open},
+        },
+    };
+
+    pub(super) struct Setup {
+        pub client: HyperliquidClient,
+        pub stream: BoxStream<'static, UnindexedAccountEvent>,
+        pub mid: Decimal,
+        pub precision: OrderPrecision,
+        pub instrument: InstrumentNameExchange,
+    }
+
+    pub(super) async fn setup() -> Setup {
+        init_logging();
+        let config = test_config();
+        assert_eq!(
+            config.network,
+            Network::Testnet,
+            "This test MUST run on testnet only!"
+        );
+        let client = HyperliquidClient::connect(config)
+            .await
+            .expect("Failed to connect");
+        let stream = client
+            .account_stream(&[], &[])
+            .await
+            .expect("account_stream");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let info = hyperliquid_rust_sdk::InfoClient::new(
+            None,
+            Some(hyperliquid_rust_sdk::BaseUrl::Testnet),
+        )
+        .await
+        .expect("Failed to create InfoClient");
+        let mid: Decimal = info
+            .all_mids()
+            .await
+            .expect("Failed to read allMids")
+            .get("ETH")
+            .expect("allMids has an ETH mid")
+            .parse()
+            .expect("mid is a decimal");
+        let instrument = eth_instrument();
+        let precision = client.order_precision(&instrument).expect("ETH is listed");
+        Setup {
+            client,
+            stream,
+            mid,
+            precision,
+            instrument,
+        }
+    }
+
+    impl Setup {
+        pub fn price(&self, factor: Decimal) -> Decimal {
+            self.precision
+                .round_price(self.mid * factor, RoundingStrategy::ToZero)
+        }
+
+        /// A quantity worth about 12 USDC at `price`, above the 10 USDC minimum.
+        pub fn quantity(&self, price: Decimal) -> Decimal {
+            self.precision
+                .round_quantity(dec!(12) / price, RoundingStrategy::AwayFromZero)
+        }
+
+        pub fn key(&self, cid: &ClientOrderId) -> OrderKey<ExchangeId, &InstrumentNameExchange> {
+            OrderKey {
+                exchange: ExchangeId::HyperliquidPerp,
+                instrument: &self.instrument,
+                strategy: StrategyId::new("amend-test"),
+                cid: cid.clone(),
+            }
+        }
+
+        /// Places a buy, returning its `Open` and the target an amend of it starts from.
+        pub async fn place(
+            &self,
+            cid: &ClientOrderId,
+            kind: OrderKind,
+            price: Decimal,
+            quantity: Decimal,
+            time_in_force: TimeInForce,
+        ) -> (Open, AmendTarget) {
+            let response = self
+                .client
+                .open_order(OrderEvent {
+                    key: self.key(cid),
+                    state: RequestOpen::new(Side::Buy, Some(price), quantity, kind, time_in_force),
+                })
+                .await;
+            let OrderState::Active(ActiveOrderState::Open(open)) = response.state else {
+                panic!("{kind} not placed: {:?}", response.state);
+            };
+            let target = AmendTarget {
+                side: Side::Buy,
+                price: Some(price),
+                quantity,
+                kind,
+                time_in_force,
+                reduce_only: Some(ReduceOnly::No),
+            };
+            (open, target)
+        }
+
+        pub async fn amend(
+            &self,
+            cid: &ClientOrderId,
+            open: &Open,
+            current: AmendTarget,
+            patch: AmendPatch,
+        ) -> rustrade_execution::order::request::UnindexedOrderResponseAmend {
+            self.client
+                .amend_order(OrderEvent {
+                    key: self.key(cid),
+                    state: RequestAmend::new(open.id.clone(), patch, current, Decimal::ZERO),
+                })
+                .await
+        }
+
+        pub async fn cancel(&self, cid: &ClientOrderId, id: VenueOrderId) {
+            let response = self
+                .client
+                .cancel_order(OrderEvent {
+                    key: self.key(cid),
+                    state: RequestCancel { id: Some(id) },
+                })
+                .await;
+            println!("cancel {cid}: {:?}", response.state);
+        }
+
+        /// The next order report under `cid` on the account stream that `wanted` accepts, within
+        /// ten seconds.
+        pub async fn reported(
+            &mut self,
+            cid: &ClientOrderId,
+            wanted: impl Fn(&rustrade_execution::order::report::UnindexedOrderReport) -> bool,
+        ) -> rustrade_execution::order::report::UnindexedOrderReport {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(event) = self.stream.next().await {
+                    if let rustrade_execution::AccountEventKind::OrderSnapshot(snapshot) =
+                        event.kind
+                        && snapshot.0.order.key.cid == *cid
+                        && wanted(&snapshot.0)
+                    {
+                        return snapshot.0;
+                    }
+                }
+                panic!("account stream ended");
+            })
+            .await
+            .expect("the order was reported within ten seconds")
+        }
+
+        /// No order of this account is open.
+        pub async fn assert_flat(&self) {
+            let open = self
+                .client
+                .fetch_open_orders(&[])
+                .await
+                .expect("fetch_open_orders");
+            assert!(open.is_empty(), "orders left open: {open:?}");
+        }
+    }
+
+    /// A post-only limit order and an untriggered trigger order are amended in price, quantity
+    /// and trigger under a new oid, linked to the old on the account stream; a `Gtc` limit order
+    /// is refused unsent and left as it was.
+    #[tokio::test]
+    #[ignore]
+    async fn test_amend_replaces_the_order_under_a_new_oid() {
+        let mut setup = setup().await;
+        let post_only = TimeInForce::GoodUntilCancelled { post_only: true };
+        let gtc = TimeInForce::GoodUntilCancelled { post_only: false };
+
+        // A post-only buy 15% below the mid, amended down to 16% below and doubled.
+        let cid = ClientOrderId::uuid();
+        let (price, new_price) = (setup.price(dec!(0.85)), setup.price(dec!(0.84)));
+        let quantity = setup.quantity(price);
+        let (open, current) = setup
+            .place(&cid, OrderKind::Limit, price, quantity, post_only)
+            .await;
+        let patch = AmendPatch::default()
+            .with_price(new_price)
+            .with_quantity(quantity * dec!(2));
+        let response = setup.amend(&cid, &open, current, patch).await;
+        let amended = response.state.expect("the amend is made");
+        println!("amended post-only: {amended:?}");
+        assert_eq!(amended.previous_id, Some(open.id.clone()));
+        assert!(amended.open.id.contradicts(&open.id), "a new oid");
+        assert_eq!(
+            (amended.price, amended.quantity),
+            (Some(new_price), quantity * dec!(2))
+        );
+        let old = open.id.assigned().cloned().unwrap();
+        let report = setup
+            .reported(&cid, |report| report.replaces.is_some())
+            .await;
+        assert_eq!(
+            report.replaces.as_ref().map(|link| link.id.clone()),
+            Some(old)
+        );
+        assert_eq!(report.order.quantity, quantity * dec!(2));
+        let listed = setup
+            .client
+            .fetch_open_orders(std::slice::from_ref(&setup.instrument))
+            .await
+            .expect("fetch_open_orders");
+        let listed = listed
+            .iter()
+            .find(|order| order.key.cid == cid)
+            .expect("the amended order is listed");
+        assert_eq!(listed.state.id, amended.open.id);
+        assert_eq!(listed.time_in_force, post_only);
+        assert_eq!(listed.price, Some(new_price));
+        setup.cancel(&cid, amended.open.id).await;
+
+        // A Gtc buy: a modify would make it post-only, so it is refused unsent.
+        let cid = ClientOrderId::uuid();
+        let (open, current) = setup
+            .place(&cid, OrderKind::Limit, price, quantity, gtc)
+            .await;
+        let response = setup
+            .amend(
+                &cid,
+                &open,
+                current,
+                AmendPatch::default().with_price(new_price),
+            )
+            .await;
+        assert!(
+            matches!(
+                response.state,
+                Err(OrderError::AmendRefused(AmendRefusal::Venue(_)))
+            ),
+            "{:?}",
+            response.state
+        );
+        setup.cancel(&cid, open.id).await;
+
+        // A take-profit-limit buy, which triggers once the market falls to 11% below the mid.
+        let cid = ClientOrderId::uuid();
+        let (trigger, limit) = (setup.price(dec!(0.89)), setup.price(dec!(0.88)));
+        let (new_trigger, new_limit) = (setup.price(dec!(0.87)), setup.price(dec!(0.86)));
+        let (open, current) = setup
+            .place(
+                &cid,
+                OrderKind::TakeProfitLimit {
+                    trigger_price: trigger,
+                },
+                limit,
+                setup.quantity(limit),
+                gtc,
+            )
+            .await;
+        let patch = AmendPatch::default()
+            .with_trigger_price(new_trigger)
+            .with_price(new_limit);
+        let response = setup.amend(&cid, &open, current, patch).await;
+        let amended = response.state.expect("the trigger amend is made");
+        println!("amended take-profit-limit: {amended:?}");
+        assert!(amended.open.id.contradicts(&open.id), "a new oid");
+        assert_eq!(
+            amended.kind,
+            OrderKind::TakeProfitLimit {
+                trigger_price: new_trigger
+            }
+        );
+        let listed = setup
+            .client
+            .fetch_open_orders(std::slice::from_ref(&setup.instrument))
+            .await
+            .expect("fetch_open_orders");
+        let found = listed
+            .iter()
+            .find(|order| order.key.cid == cid)
+            .expect("the amended trigger order is listed");
+        assert_eq!(found.state.id, amended.open.id);
+        assert_eq!(found.kind, amended.kind);
+        assert_eq!(found.price, Some(new_limit));
+        setup.cancel(&cid, amended.open.id).await;
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        setup.assert_flat().await;
+    }
+
+    /// A post-only amend the market would cross: Hyperliquid cancels the order and refuses its
+    /// replacement, so the order has ended, and the account stream reports it cancelled for the
+    /// refused amend.
+    #[tokio::test]
+    #[ignore]
+    async fn test_a_refused_amend_ends_the_order() {
+        let mut setup = setup().await;
+        let cid = ClientOrderId::uuid();
+        let price = setup.price(dec!(0.85));
+        let quantity = setup.quantity(price);
+        let (open, current) = setup
+            .place(
+                &cid,
+                OrderKind::Limit,
+                price,
+                quantity,
+                TimeInForce::GoodUntilCancelled { post_only: true },
+            )
+            .await;
+
+        let crossing = setup.price(dec!(1.05));
+        let response = setup
+            .amend(
+                &cid,
+                &open,
+                current,
+                AmendPatch::default().with_price(crossing),
+            )
+            .await;
+        assert_eq!(
+            response.state,
+            Err(OrderError::AmendEndedOrder(
+                AmendRefusal::WouldTakeLiquidity
+            ))
+        );
+        let report = setup
+            .reported(&cid, |report| {
+                matches!(
+                    report.order.state,
+                    OrderState::Inactive(InactiveOrderState::Cancelled(_))
+                )
+            })
+            .await;
+        let OrderState::Inactive(InactiveOrderState::Cancelled(Cancelled { id, reason, .. })) =
+            report.order.state
+        else {
+            unreachable!();
+        };
+        assert_eq!(Some(&id), open.id.assigned());
+        assert_eq!(reason, Some(EndReason::AmendRefused));
+
+        let response = setup
+            .client
+            .cancel_order(OrderEvent {
+                key: setup.key(&cid),
+                state: RequestCancel {
+                    id: Some(open.id.clone()),
+                },
+            })
+            .await;
+        assert!(
+            matches!(
+                response.state,
+                Err(OrderError::Rejected(ApiError::OrderNotLive(_)))
+            ),
+            "{:?}",
+            response.state
+        );
+        setup.assert_flat().await;
+    }
+}

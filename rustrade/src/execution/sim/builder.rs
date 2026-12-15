@@ -12,7 +12,7 @@ use jiff::{SignedDuration, Timestamp};
 use rustrade_execution::{
     client::{
         ExecutionClient,
-        mock::{MockExecution, MockExecutionConfig},
+        mock::{ClosedSessionPolicy, MockExecution, MockExecutionConfig},
     },
     exchange::mock::{
         SimulatedVenue,
@@ -65,15 +65,16 @@ pub struct SimVenueOptions {
     /// [`MockExecutionConfig::spot_margin`]: without it the venue takes no loans, and adding the
     /// venue is refused.
     pub margin_interest: Option<Arc<dyn MarginInterestModel>>,
-    /// When the venue's trading sessions close, in place of the configuration's
-    /// [`session_close`](MockExecutionConfig::session_close) — see
-    /// [`SimulatedVenue::with_session_calendar`]. It replaces the configured `session_close`
-    /// entirely: a day order seeded in the configuration or held in a restored snapshot is placed
-    /// by it, and the configured close is never asked. An instrument an entry of
-    /// [`session_close_overrides`](MockExecutionConfig::session_close_overrides) matches keeps
-    /// that entry's close. `None` uses the configured one, if any. With neither, the venue refuses
-    /// a day limit order on an instrument no override matches.
-    pub session_calendar: Option<Arc<dyn SessionCalendar>>,
+    /// When the venue's trading sessions open and close, and what it does with orders while one
+    /// is closed, in place of the configuration's [`sessions`](MockExecutionConfig::sessions) —
+    /// see [`SimulatedVenue::with_session_calendar`] and [`ClosedSessionPolicy`]. It replaces the
+    /// configured `sessions` entirely, policy included: a day order seeded in the configuration
+    /// or held in a restored snapshot is placed by it, and the configured calendar is never
+    /// asked. An instrument an entry of
+    /// [`session_overrides`](MockExecutionConfig::session_overrides) matches keeps that entry's
+    /// sessions. `None` uses the configured ones, if any. With neither, the venue refuses a day
+    /// limit order on an instrument no override matches, and trades at every hour.
+    pub session_calendar: Option<(Arc<dyn SessionCalendar>, ClosedSessionPolicy)>,
 }
 
 impl SimVenueOptions {
@@ -107,11 +108,22 @@ impl SimVenueOptions {
         self
     }
 
-    /// These options, closing the venue's trading sessions as `calendar` says, which is when a
-    /// day limit order expires — see [`SessionCalendar`].
+    /// These options, opening and closing the venue's trading sessions as `calendar` says, which
+    /// is when a day limit order expires, and handling orders between them as `when_closed` says —
+    /// see [`SessionCalendar`] and [`ClosedSessionPolicy`].
+    ///
+    /// On a candle feed the policy acts only on orders as they arrive while closed: a
+    /// [`Candle`](rustrade_data::subscription::candle::Candle) carries no interval, so the bar
+    /// [`SimRunner`](crate::execution::sim::SimRunner) passes the venue has no
+    /// [`period`](rustrade_execution::market::MarketBar::period), and every candle counts as in
+    /// the session whatever its instant, so it can fill a resting or held order at any hour.
     #[must_use]
-    pub fn with_session_calendar(mut self, calendar: Arc<dyn SessionCalendar>) -> Self {
-        self.session_calendar = Some(calendar);
+    pub fn with_session_calendar(
+        mut self,
+        calendar: Arc<dyn SessionCalendar>,
+        when_closed: ClosedSessionPolicy,
+    ) -> Self {
+        self.session_calendar = Some((calendar, when_closed));
         self
     }
 }
@@ -159,15 +171,15 @@ pub(crate) fn market_driven_venue(
         )));
     }
 
-    // A calendar in the options replaces the configured close, so the venue is built without the
-    // latter: otherwise it would already have placed the seeded day orders, which keep the
+    // A calendar in the options replaces the configured sessions, so the venue is built without
+    // the latter: otherwise it would already have placed the seeded day orders, which keep the
     // deadline they are first given.
-    let without_close;
-    let config = if session_calendar.is_some() && config.session_close.is_some() {
+    let without_sessions;
+    let config = if session_calendar.is_some() && config.sessions.is_some() {
         let mut config = config.clone();
-        config.session_close = None;
-        without_close = config;
-        &without_close
+        config.sessions = None;
+        without_sessions = config;
+        &without_sessions
     } else {
         config
     };
@@ -205,12 +217,14 @@ pub(crate) fn market_driven_venue(
     if let Some(model) = margin_interest {
         venue = venue.with_margin_interest(model);
     }
-    if let Some(calendar) = session_calendar {
-        venue = venue.with_session_calendar(calendar).map_err(|error| {
-            RustradeError::ExecutionBuilder(format!(
-                "simulated venue {exchange} cannot apply its session calendar: {error}"
-            ))
-        })?;
+    if let Some((calendar, when_closed)) = session_calendar {
+        venue = venue
+            .with_session_calendar(calendar, when_closed)
+            .map_err(|error| {
+                RustradeError::ExecutionBuilder(format!(
+                    "simulated venue {exchange} cannot apply its session calendar: {error}"
+                ))
+            })?;
     }
     Ok(venue)
 }

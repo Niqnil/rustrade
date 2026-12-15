@@ -6,6 +6,8 @@ use crate::{
     client::mock::TimeInForceRules,
     expiry::LongOptionExpiry,
     fee::PerContractFeeModel,
+    fill::{BarShare, RestingLiquidity},
+    market::MarketTrade,
     order::{
         TimeInForceKind,
         request::{RequestCancel, RequestOpen},
@@ -415,6 +417,41 @@ fn a_zero_option_quote_is_no_price() {
     );
 }
 
+/// A zero trade print says nothing traded, so it is left out of an option's reference mean.
+#[test]
+fn a_zero_option_trade_is_no_trade_for_the_reference() {
+    use crate::rules::{Multipliers, OrderRules, ReferenceBand, ReferenceSource, SideMultipliers};
+
+    let band = ReferenceBand::new(
+        SideMultipliers::new(
+            Multipliers::new(Some(d("0.5")), Some(d("1.2"))),
+            Multipliers::OFF,
+        ),
+        SideMultipliers::default(),
+    )
+    .with_reference(ReferenceSource::TradeMean {
+        window: std::time::Duration::from_secs(300),
+    });
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        *config = config.clone().with_order_rules(
+            option_name(),
+            OrderRules::default().with_reference_band(band),
+        );
+    });
+    let trade = |price: &str| {
+        MarketObservation::new(MarketSnapshot::default())
+            .with_trade(Some(MarketTrade::new(d(price))))
+    };
+    let _ = venue.apply_market(&option_name(), trade("0"), time(2));
+    let _ = venue.apply_market(&option_name(), trade("2"), time(3));
+
+    let band = venue.reference_band(&option_name()).unwrap();
+    assert_eq!(
+        venue.reference_price(&option_name(), &band, time(3)),
+        Some(d("2"))
+    );
+}
+
 #[test]
 fn the_next_deadline_includes_a_listed_option_expiry() {
     let venue = priced_venue("1000", FeeModelConfig::default());
@@ -659,8 +696,9 @@ fn expiry_retires_the_orders_still_working_on_the_option() {
         .expect("the resting order is retired");
     assert!(
         matches!(
-            retired.order.state,
-            UnindexedOrderState::Inactive(InactiveOrderState::Expired(_))
+            &retired.order.state,
+            UnindexedOrderState::Inactive(InactiveOrderState::Expired(expired))
+                if expired.reason == Some(EndReason::InstrumentExpired)
         ),
         "{:?}",
         retired.order.state
@@ -914,6 +952,20 @@ fn an_option_expired_before_the_clock_first_moves_settles_at_the_first_price() {
             .collect::<Vec<_>>(),
         [ClientOrderId::new("spy-bid")],
         "the order on the underlying is still working"
+    );
+}
+
+/// Dropping an option's untradeable prices keeps the trading state the observation reports, so a
+/// status with no price still halts the option.
+#[test]
+fn an_option_observation_keeps_the_trading_state_it_reports() {
+    let observation = MarketObservation::new(MarketSnapshot::default())
+        .with_fresh(false)
+        .with_trading(Some(VenueTradingState::Halted));
+
+    assert_eq!(
+        priced_only(observation).trading,
+        Some(VenueTradingState::Halted)
     );
 }
 
@@ -1525,6 +1577,66 @@ fn a_resting_sale_to_open_reserves_its_collateral_until_it_fills() {
         totals(&venue, usd()),
         (d("10200"), d("200")),
         "filled at its limit of 2"
+    );
+}
+
+/// A resting sale that opens a short holds its collateral, and a capped part of it posts the
+/// collateral of the short it has opened while the rest stays held: the parts end where the sale
+/// filled whole does.
+#[test]
+fn the_parts_of_a_resting_sale_to_open_post_their_collateral_and_hold_the_rest() {
+    let driven = |liquidity: RestingLiquidity| {
+        let mut venue = driven_venue(
+            OptionKind::Put,
+            OptionSettlement::Physical,
+            |config: &mut MockExecutionConfig| {
+                funds("30000", "0")(config);
+                config.resting_liquidity = liquidity;
+            },
+        );
+        feed(&mut venue, "100", "1.5", time(2));
+        let rested = venue.open_order(limit(option_name(), Side::Sell, "2", "3", "ask"));
+        assert!(
+            rested.response.state.is_accepted(),
+            "{:?}",
+            rested.response.state
+        );
+        assert_eq!(totals(&venue, usd()), (d("30000"), Decimal::ZERO));
+        venue
+    };
+    let print = |venue: &mut SimulatedVenue, size: &str, at: i64| {
+        let trade = MarketTrade::new(d("2.5")).with_size(Some(d(size)));
+        venue.apply_market(
+            &option_name(),
+            MarketObservation::new(traded("2.5")).with_trade(Some(trade)),
+            time(at),
+        )
+    };
+
+    let mut whole = driven(RestingLiquidity::Unlimited);
+    let _ = print(&mut whole, "0.1", 3);
+    assert_eq!(option_position(&whole), Some(d("-3")));
+
+    let mut parts = driven(RestingLiquidity::Capped {
+        bar_share: BarShare::new(d("0.1")).unwrap(),
+    });
+    let events = print(&mut parts, "1", 3);
+    assert_eq!(trades(&events).len(), 1);
+    assert_eq!(option_position(&parts), Some(d("-1")));
+    assert_eq!(
+        totals(&parts, usd()),
+        (d("30200"), d("200")),
+        "the premium of one at its limit of 2, the collateral of the short it opened posted, and \
+         the collateral of the 2 still to sell held"
+    );
+
+    let events = print(&mut parts, "5", 4);
+    assert_eq!(trades(&events).len(), 1);
+    assert_eq!(option_position(&parts), option_position(&whole));
+    assert_eq!(totals(&parts, usd()), totals(&whole, usd()));
+    assert_eq!(
+        parts.collateral_held(&option_name()),
+        whole.collateral_held(&option_name())
     );
 }
 
@@ -2362,4 +2474,70 @@ fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
 
     assert_eq!(behind_all.quantity, d("1"), "the resting sell of 1 counted");
     assert_eq!(behind_others.quantity, d("2"), "and left out");
+}
+
+/// Under `NextBar`, an option's bar at its expiry releases nothing: `apply_market` retires the
+/// option's orders as it expires, before it releases what is held. So nothing fills ahead of it.
+#[test]
+fn an_option_bar_at_its_expiry_fills_nothing_ahead_of_it() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    });
+    let bar = MarketObservation::new(traded("2.5")).with_bar(Some(MarketBar::new(
+        d("2"),
+        d("3"),
+        d("1"),
+        d("2.5"),
+    )));
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    assert!(venue.apply_market(&option_name(), bar, time(2)).is_empty());
+    let outcome = venue.open_order(option_request(Side::Buy, "1", None));
+    assert!(outcome.response.state.is_accepted(), "{outcome:?}");
+    assert!(venue.account.orders().holds(&option_name()));
+    assert!(
+        venue.fills_ahead_of(&option_name(), &bar, time(3)),
+        "a bar before the expiry releases it"
+    );
+
+    assert!(!venue.fills_ahead_of(&option_name(), &bar, expiry()));
+    let events = venue.apply_market(&option_name(), bar, expiry());
+    assert!(trades(&events).is_empty(), "{events:?}");
+    assert!(
+        !venue.account.orders().holds(&option_name()),
+        "retired, not held"
+    );
+}
+
+/// Under `NextBar`, a driver asks [`SimulatedVenue::fills_ahead_of`] before it applies an
+/// observation. For an option, the answer must judge the observation `apply_market` will apply,
+/// which drops a bar touching zero: such a bar releases nothing, so nothing fills ahead of it.
+#[test]
+fn an_option_bar_touching_zero_releases_nothing_and_fills_nothing_ahead_of_it() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+    });
+    let bar = |low: &str| MarketBar::new(d("2"), d("3"), d(low), d("2.5"));
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let first = MarketObservation::new(traded("2.5")).with_bar(Some(bar("1")));
+    assert!(
+        venue
+            .apply_market(&option_name(), first, time(2))
+            .is_empty()
+    );
+    let outcome = venue.open_order(option_request(Side::Buy, "1", None));
+    assert!(outcome.response.state.is_accepted(), "{outcome:?}");
+    assert!(venue.account.orders().holds(&option_name()));
+
+    let zero_low = MarketObservation::new(traded("2.5")).with_bar(Some(bar("0")));
+    assert!(!venue.fills_ahead_of(&option_name(), &zero_low, time(3)));
+    let _ = venue.apply_market(&option_name(), zero_low, time(3));
+    assert!(
+        venue.account.orders().holds(&option_name()),
+        "the bar touching zero released the order fills_ahead_of said it would not"
+    );
+
+    let priced = MarketObservation::new(traded("2.5")).with_bar(Some(bar("1")));
+    assert!(venue.fills_ahead_of(&option_name(), &priced, time(4)));
+    let events = venue.apply_market(&option_name(), priced, time(4));
+    assert_eq!(trades(&events).len(), 1, "{events:?}");
 }

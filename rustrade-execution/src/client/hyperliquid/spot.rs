@@ -88,6 +88,7 @@
 //! [`ClientOrderId::uuid()`](crate::order::id::ClientOrderId::uuid) form. See the
 //! [`super`] module documentation for why.
 
+use super::amend::{HYPERLIQUID_AMEND, ModifyVenue, amend_by_modify};
 use super::carried::{CarriedFills, carry_into_open};
 use super::common::{
     CLOID_REQUIRED, CancelOnDropStream, HYPERLIQUID_TIME_IN_FORCE, InstrumentFilter, OpenOrder,
@@ -119,9 +120,14 @@ use crate::{
         UnindexedApiError, UnindexedClientError, UnindexedOrderError,
     },
     order::{
-        Order, OrderKey, OrderKind, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
+        Order, OrderEvent, OrderKey, OrderKind, TimeInForceKind, UnindexedInactiveOrder,
+        UnindexedOrderKey,
+        amend::AmendSupport,
         id::{ClientOrderId, OrderId, StrategyId, VenueOrderId},
-        request::{OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseCancel},
+        request::{
+            OrderRequestAmend, OrderRequestCancel, OrderRequestOpen, UnindexedOrderResponseAmend,
+            UnindexedOrderResponseCancel,
+        },
         state::{Open, OrderState, UnindexedOrderState},
     },
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin, TradesRead},
@@ -785,11 +791,62 @@ impl ExecutionClient for HyperliquidSpotClient {
         Ok(guarded_stream.boxed())
     }
 
+    /// As [`HyperliquidClient::amend_support`](super::HyperliquidClient): price, total quantity
+    /// and trigger price, any of them and together; the order gets a new venue order id and loses
+    /// its place in the queue.
+    fn amend_support(&self) -> AmendSupport {
+        HYPERLIQUID_AMEND
+    }
+
+    /// Amends a working spot order through Hyperliquid's `modify`, as
+    /// [`HyperliquidClient::amend_order`](super::HyperliquidClient) does a perpetual one: only a
+    /// post-only limit order, or a trigger order that has not triggered, with the same answers.
+    async fn amend_order(
+        &self,
+        request: OrderRequestAmend<ExchangeId, &InstrumentNameExchange>,
+    ) -> UnindexedOrderResponseAmend {
+        let key = request.key.clone().into_owned_instrument();
+        let refused = |key, error| OrderEvent {
+            key,
+            state: Err(error),
+        };
+        let Some((base, quote)) = spot_base_quote(request.key.instrument) else {
+            let error = OrderError::Rejected(crate::error::ApiError::OrderRejected(format!(
+                "Invalid instrument format: {}",
+                request.key.instrument
+            )));
+            return refused(key, error);
+        };
+        let pair = match self.traded_pair(base, quote).await {
+            Ok(pair) => pair,
+            Err(untraded) => {
+                let error = untraded.into_order_error(request.key.instrument, base, quote);
+                return refused(key, error);
+            }
+        };
+        // The SDK addresses a spot pair by `BASE/QUOTE` spelled exactly as `spotMeta` spells its
+        // tokens, as `open_order` sends it.
+        let coin = format!("{}/{}", pair.base(), pair.quote());
+        let venue = ModifyVenue {
+            exchange: &self.exchange_client,
+            info: &self.info_client,
+            address: self.wallet_h160(),
+            carried: &self.carried,
+            known_live: &self.known_live,
+        };
+        let precision = OrderPrecision::spot(pair.base_sz_decimals());
+        let state = amend_by_modify(&venue, &key, &request.state, coin, &precision).await;
+        OrderEvent { key, state }
+    }
+
     async fn cancel_order(
         &self,
         request: OrderRequestCancel<ExchangeId, &InstrumentNameExchange>,
     ) -> UnindexedOrderResponseCancel {
-        use crate::order::{request::OrderResponseCancel, state::Cancelled};
+        use crate::order::{
+            request::OrderResponseCancel,
+            state::{Cancelled, EndReason},
+        };
         use hyperliquid_rust_sdk::{ClientCancelRequest, ClientCancelRequestCloid};
         use uuid::Uuid;
 
@@ -918,7 +975,8 @@ impl ExecutionClient for HyperliquidSpotClient {
                         Timestamp::now(),
                         // Nor does it carry the filled quantity.
                         None,
-                    )),
+                    )
+                    .with_reason(Some(EndReason::Requested))),
                 }
             }
             // Not reported ended: if the order did end, the account stream or a lookup says how.
@@ -1643,6 +1701,16 @@ mod tests {
                 known_live: KnownLiveOrders::shared(ExchangeId::HyperliquidSpot),
                 carried,
             }
+        }
+
+        /// The spot client declares Hyperliquid's amend support, which the engine reads to decide
+        /// whether an amend is sent at all.
+        #[tokio::test]
+        async fn the_spot_client_declares_hyperliquid_amend_support() {
+            let (server, info_client, spot_coins) = serve(serde_json::json!({})).await;
+            let client =
+                spot_client(&server, info_client, spot_coins, CarriedFills::default()).await;
+            assert_eq!(client.amend_support(), HYPERLIQUID_AMEND);
         }
 
         /// A balance read returns only the tokens asked for, in any spelling, under
@@ -2667,6 +2735,75 @@ mod tests {
                 (&serde_json::json!("25.123"), &serde_json::json!("1.25"))
             );
         }
+
+        /// A spot amend goes out as a modify of the order's oid, and the answer moves the order
+        /// the client tracks to its new oid; a refused new order ends it.
+        #[tokio::test]
+        async fn a_spot_amend_is_sent_as_a_modify_and_its_answer_recorded() {
+            let hype = InstrumentNameExchange::new("HYPE-USDC-SPOT");
+            let amend = || {
+                crate::client::hyperliquid::amend::tests::amend_request(
+                    ExchangeId::HyperliquidSpot,
+                    &hype,
+                    dec!(20),
+                    dec!(1),
+                )
+            };
+            let modify_answer = |status: serde_json::Value| {
+                serde_json::json!({
+                    "status": "ok",
+                    "response": {"type": "order", "data": {"statuses": [status]}},
+                })
+            };
+
+            let (server, client) =
+                client_responding(modify_answer(serde_json::json!({"resting": {"oid": 8002}})))
+                    .await;
+            let answer = client.amend_order(amend()).await;
+            let amended = answer.state.unwrap();
+            assert_eq!(
+                amended.open.id,
+                VenueOrderId::Assigned(OrderId::new("8002"))
+            );
+            assert_eq!(
+                amended.previous_id,
+                Some(VenueOrderId::Assigned(OrderId::new("8001")))
+            );
+            assert_eq!(
+                client.known_live.lock().order_id_of(&answer.key.cid),
+                Some(OrderId::new("8002"))
+            );
+            let sent: Vec<serde_json::Value> = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|request| request.url.path() == "/exchange")
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect();
+            let [sent] = sent.try_into().unwrap();
+            assert_eq!(sent["action"]["modifies"][0]["oid"], 8001, "{sent}");
+            assert_eq!(
+                sent["action"]["modifies"][0]["order"]["a"], 10_107,
+                "{sent}"
+            );
+
+            let (_server, client) = client_responding(modify_answer(serde_json::json!({
+                "error": "Error placing new order during modify: Order must have minimum value \
+                          of 10 USDC."
+            })))
+            .await;
+            let answer = client.amend_order(amend()).await;
+            assert_eq!(
+                answer.state,
+                Err(OrderError::AmendEndedOrder(
+                    crate::error::AmendRefusal::Venue(
+                        "Order must have minimum value of 10 USDC.".to_owned()
+                    )
+                ))
+            );
+            assert!(!client.known_live.lock().contains(&answer.key.cid));
+        }
     }
 
     mod cancel {
@@ -2783,7 +2920,14 @@ mod tests {
         async fn a_success_status_cancels_the_spot_order() {
             let (response, live) =
                 cancel_answered(cancel_answer(serde_json::json!(["success"]))).await;
-            assert!(response.state.is_ok(), "{:?}", response.state);
+            assert!(
+                matches!(
+                    &response.state,
+                    Ok(cancelled) if cancelled.reason == Some(crate::order::state::EndReason::Requested)
+                ),
+                "{:?}",
+                response.state
+            );
             assert!(!live, "a cancelled order is no longer held live");
         }
 

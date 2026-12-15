@@ -183,6 +183,32 @@ pub(crate) fn payoff(kind: OptionKind, spot: f64, strike: f64) -> f64 {
     }
 }
 
+/// The most an option can be worth: what it can pay at most, discounted to now.
+///
+/// Held to expiry, a put pays at most the strike and a call at most the stock, worth `K·e^{-rT}`
+/// and `S·e^{-qT}` now (the stock paying no cash dividend). An option that can be exercised
+/// before expiry can also pay now, at most `K` or `S`, so its ceiling is the larger of the two: a
+/// negative rate or yield makes the payment at expiry worth more than the one now.
+pub(crate) fn price_ceiling(
+    kind: OptionKind,
+    early_exercise: bool,
+    spot: f64,
+    strike: f64,
+    time_to_expiry: f64,
+    rate: f64,
+    dividend_yield: f64,
+) -> f64 {
+    let (at_expiry, now) = match kind {
+        OptionKind::Call => (spot * libm::exp(-dividend_yield * time_to_expiry), spot),
+        OptionKind::Put => (strike * libm::exp(-rate * time_to_expiry), strike),
+    };
+    if early_exercise {
+        at_expiry.max(now)
+    } else {
+        at_expiry
+    }
+}
+
 /// Checks a volatility passed to a model.
 pub(crate) fn validate_volatility(volatility: f64) -> Result<(), PricingError> {
     require_positive("volatility", volatility)
@@ -236,14 +262,45 @@ pub enum PricingError {
     /// The model does not price this exercise style.
     #[error("exercise style {0} is not supported")]
     UnsupportedExercise(OptionExercise),
-    /// The inputs are valid but too extreme for the model to represent in `f64`: for example a
-    /// volatility or time to expiry so large that the grid's stock prices overflow, or so small
-    /// that its nodes coincide. Returned instead of a non-finite or meaningless result.
+    /// The inputs are valid but too extreme for the model: for example a volatility or time to
+    /// expiry so large that the grid's stock prices overflow, or so small that its nodes coincide,
+    /// or a rate so negative that the solve's result means nothing. Returned instead of a
+    /// non-finite or meaningless result.
     #[error("inputs outside the model's range: {reason}")]
     OutsideModelRange {
-        /// What could not be represented.
-        reason: &'static str,
+        /// Why the model refused the inputs.
+        reason: ModelRangeReason,
     },
+}
+
+/// Why a model refused valid inputs, in [`PricingError::OutsideModelRange`].
+///
+/// A closed set of values rather than text, so a caller can match on it, and store it and read
+/// it back by variant. `Display` gives a short description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum ModelRangeReason {
+    /// The solve produced a non-finite price or Greek.
+    #[error("the solve produced a non-finite value")]
+    NonFiniteResult,
+    /// The grid's stock prices overflow, or its nodes coincide.
+    #[error("the grid's stock prices cannot be represented")]
+    UnrepresentableGrid,
+    /// A time step is too long for the rate: with a negative rate `r` and a step of length `dt`,
+    /// `dt·|r|` reaches 2, where the step's implicit matrix loses its dominant diagonal and its
+    /// discount factor, `(1 + dt·|r|/2) / (1 - dt·|r|/2)`, turns singular and then negative, so
+    /// its result has no meaning. More time steps fix it: a model with more than `T·|r|` time
+    /// steps, for an option `T` years from expiry, never meets it, whatever its dividends.
+    #[error("a time step is too long for the rate; use more time steps")]
+    TimeStepTooLong,
+    /// The solved price breaks a model-free no-arbitrage bound: below the option's discounted
+    /// forward intrinsic value (or an American option's exercise value), or above what the option
+    /// can pay at most, by more than the model allows for the grid's error. The grid is too coarse
+    /// for the inputs: a few dozen steps or fewer, a large negative rate (whose error compounds
+    /// over the option's life), or a high volatility over a long life. More steps reduce the
+    /// error, though not enough for every extreme input.
+    #[error("the solved price is outside the no-arbitrage bounds")]
+    OutsideNoArbitrageBounds,
 }
 
 #[cfg(test)]
@@ -417,5 +474,34 @@ mod tests {
                 CashDividend::new(0.4, 1.0),
             ]
         );
+    }
+
+    /// Each reason displays as its own text, and the error carries it, as before it was an enum.
+    #[test]
+    fn a_model_range_reason_displays_its_text() {
+        for (reason, text) in [
+            (
+                ModelRangeReason::NonFiniteResult,
+                "the solve produced a non-finite value",
+            ),
+            (
+                ModelRangeReason::UnrepresentableGrid,
+                "the grid's stock prices cannot be represented",
+            ),
+            (
+                ModelRangeReason::TimeStepTooLong,
+                "a time step is too long for the rate; use more time steps",
+            ),
+            (
+                ModelRangeReason::OutsideNoArbitrageBounds,
+                "the solved price is outside the no-arbitrage bounds",
+            ),
+        ] {
+            assert_eq!(reason.to_string(), text);
+            assert_eq!(
+                PricingError::OutsideModelRange { reason }.to_string(),
+                format!("inputs outside the model's range: {text}")
+            );
+        }
     }
 }

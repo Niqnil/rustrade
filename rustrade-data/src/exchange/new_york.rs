@@ -23,6 +23,12 @@ pub(crate) fn to_utc(local: DateTime) -> Option<Timestamp> {
     }
 }
 
+/// The New York wall-clock time of an instant.
+#[cfg(feature = "sec-edgar")]
+pub(crate) fn wall_clock(at: Timestamp) -> DateTime {
+    zone::new_york().to_datetime(at)
+}
+
 /// 00:00 New York on the day after `date`: the end of `date` there. `None` past the last date
 /// [`Timestamp`] can hold.
 #[cfg(any(feature = "us-treasury", feature = "cboe"))]
@@ -75,6 +81,33 @@ mod tests {
         assert_eq!(end_of_day(date(2026, 12, 1)), Some(utc(2026, 12, 2, 5, 0)));
         assert_eq!(end_of_day(date(2026, 7, 1)), Some(utc(2026, 7, 2, 4, 0)));
         assert_eq!(end_of_day(jiff::civil::Date::MAX), None);
+    }
+
+    #[cfg(feature = "sec-edgar")]
+    #[test]
+    fn an_instant_reads_as_its_new_york_wall_clock() {
+        assert_eq!(
+            wall_clock(utc(2026, 1, 15, 21, 30)),
+            local(2026, 1, 15, 16, 30)
+        );
+        assert_eq!(
+            wall_clock(utc(2026, 7, 15, 20, 30)),
+            local(2026, 7, 15, 16, 30)
+        );
+        // Late evening New York is the next day in UTC.
+        assert_eq!(
+            wall_clock(utc(2026, 7, 18, 0, 30)),
+            local(2026, 7, 17, 20, 30)
+        );
+        // Both instants of the repeated hour read 01:30.
+        assert_eq!(
+            wall_clock(utc(2026, 11, 1, 5, 30)),
+            local(2026, 11, 1, 1, 30)
+        );
+        assert_eq!(
+            wall_clock(utc(2026, 11, 1, 6, 30)),
+            local(2026, 11, 1, 1, 30)
+        );
     }
 
     #[test]

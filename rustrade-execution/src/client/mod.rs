@@ -118,7 +118,7 @@ pub(crate) mod listed_order;
 
 // A config timeout read (and for IBKR also written) as whole milliseconds. Gated on the clients
 // that use it.
-#[cfg(any(feature = "alpaca", feature = "ibkr"))]
+#[cfg(any(feature = "alpaca", feature = "binance", feature = "ibkr"))]
 pub(crate) mod duration_millis;
 
 // Excerpts of venue text for log lines. Gated on the clients that use it.
@@ -856,7 +856,16 @@ where
     /// - **Refused means unchanged.** [`OrderError::AmendRefused`], or a venue rejection
     ///   ([`OrderError::Rejected`]), says the order is as it was. Refuse with
     ///   [`AmendRefusal::Venue`] what the venue cannot amend but `amend_support` cannot declare,
-    ///   such as an instrument or an order kind, without sending it.
+    ///   such as an instrument or an order kind, without sending it. Answer the venue's refusal
+    ///   of an order it has not yet accepted for execution (routed, or queued for the open) with
+    ///   [`AmendRefusal::NotYetAccepted`], which the caller may send again; do not send it again
+    ///   yourself.
+    /// - **Unless the refusal ended the order.** Where the venue's refusal of an amend also ended
+    ///   the order, as on a venue that cancels the order before placing it again with the new
+    ///   terms, or one that refuses an amend by cancelling the order, answer
+    ///   [`OrderError::AmendEndedOrder`]: the manager then takes the order as ended.
+    ///   Answer it only when the venue's answer says the order ended; when it may have, answer
+    ///   as unknown.
     /// - **Unknown stays unknown.** When the venue's answer is lost, answer
     ///   [`OrderError::Connectivity`]. The manager then looks the order up and adopts what the
     ///   venue reports.
@@ -871,6 +880,7 @@ where
     /// [`AmendRefusal::Unsupported`]: crate::error::AmendRefusal::Unsupported
     /// [`AmendRefusal::Venue`]: crate::error::AmendRefusal::Venue
     /// [`OrderError::AmendRefused`]: crate::error::OrderError::AmendRefused
+    /// [`OrderError::AmendEndedOrder`]: crate::error::OrderError::AmendEndedOrder
     /// [`OrderError::Rejected`]: crate::error::OrderError::Rejected
     /// [`OrderError::Connectivity`]: crate::error::OrderError::Connectivity
     fn amend_order(
@@ -1166,11 +1176,8 @@ pub trait OrderStatusClient: ExecutionClient {
     {
         async move {
             let ended = self.fetch_ended_orders(std::slice::from_ref(key)).await?;
-            if let Some(order) = ended.into_iter().find(|order| order.key.cid == key.cid) {
-                return Ok(VenueOrderStatus::Ended(Box::new(Order {
-                    key: key.clone(),
-                    ..order
-                })));
+            if let Some(status) = ended_status(key, ended) {
+                return Ok(status);
             }
 
             let open = self
@@ -1187,6 +1194,26 @@ pub trait OrderStatusClient: ExecutionClient {
                 }))
         }
     }
+}
+
+/// The order under `key`'s client order id among `ended`, what
+/// [`OrderStatusClient::fetch_ended_orders`] returned for it, as ended and carrying `key`; `None`
+/// when it is not among them. The first read of the provided
+/// [`fetch_order_status`](OrderStatusClient::fetch_order_status), for a client that overrides
+/// the rest.
+pub(crate) fn ended_status(
+    key: &UnindexedOrderKey,
+    ended: Vec<UnindexedInactiveOrder>,
+) -> Option<VenueOrderStatus> {
+    ended
+        .into_iter()
+        .find(|order| order.key.cid == key.cid)
+        .map(|order| {
+            VenueOrderStatus::Ended(Box::new(Order {
+                key: key.clone(),
+                ..order
+            }))
+        })
 }
 
 /// What a venue knows of one order, as

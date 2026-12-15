@@ -5,10 +5,25 @@ use crate::engine::{
     state::instrument::data::{DefaultInstrumentMarketData, InstrumentDataState},
 };
 use rust_decimal::Decimal;
-use rustrade_data::event::{DataKind, MarketEvent};
-use rustrade_execution::market::{MarketBar, MarketDepth, MarketSnapshot};
+use rustrade_data::{
+    event::{DataKind, MarketEvent},
+    subscription::trading_status::TradingState,
+};
+use rustrade_execution::market::{
+    MarketBar, MarketDepth, MarketObservation, MarketSnapshot, MarketTrade, VenuePriceBand,
+    VenueReferencePrice, VenueTradingState,
+};
 use rustrade_instrument::instrument::InstrumentIndex;
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tracing::warn;
+
+/// How many trading-status events reported a state [`DataKind::trading`](VenueMarketUpdate::trading)
+/// does not map, for the process: its warning is logged on the 1st, 2nd, 4th, 8th … only, since a
+/// feed may repeat a status every few seconds.
+static UNMAPPED_TRADING_STATES_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// Folds a stream of market events into the [`MarketSnapshot`] a simulated venue holds.
 ///
@@ -103,6 +118,121 @@ pub trait VenueMarketUpdate: Sized {
     fn fresh(_state: &Self::State, _event: &MarketEvent<InstrumentIndex, Self>) -> bool {
         true
     }
+
+    /// The trading state `event` reports the instrument in, or `None` for an event that reports
+    /// none — see [`MarketObservation::trading`].
+    ///
+    /// What halts the instrument at a simulated venue, which then does with its orders as its
+    /// [`HaltPolicy`] says. A report that the feed cannot tell the state must answer `None`, which
+    /// keeps the last state the venue heard, rather than a guess.
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no trading statuses, whose instruments always trade at the venue.
+    ///
+    /// [`MarketObservation::trading`]: rustrade_execution::market::MarketObservation::trading
+    /// [`HaltPolicy`]: rustrade_execution::fill::HaltPolicy
+    fn trading(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenueTradingState> {
+        None
+    }
+
+    /// The price band `event` reports for the instrument, or `None` for an event that reports
+    /// none — see [`MarketObservation::band`].
+    ///
+    /// What limits where the instrument trades at a simulated venue, which then does with its
+    /// orders as its [`BandPolicy`] says. A band with neither side set removes the last one.
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no price bands, whose instruments trade at any price at the venue.
+    ///
+    /// [`MarketObservation::band`]: rustrade_execution::market::MarketObservation::band
+    /// [`BandPolicy`]: rustrade_execution::fill::BandPolicy
+    fn band(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenuePriceBand> {
+        None
+    }
+
+    /// The trade `event` is, with its size if the feed says, if folding it into `state` takes it,
+    /// or `None` for any other event — see [`MarketObservation::trade`].
+    ///
+    /// Asked **before** [`apply`](Self::apply) folds `event` in, as [`fresh`](Self::fresh) is. What
+    /// a simulated venue averages into a reference price for an instrument whose order rules hold
+    /// a [`ReferenceSource::TradeMean`], and what it caps a resting order's fill by under
+    /// [`RestingLiquidity::Capped`], and what it spends the queue ahead of a resting order with
+    /// under [`QueueModel::Displayed`], which needs the book's sizes ([`depth`](Self::depth)) and
+    /// each print delivered before the book update it belongs to. A kind whose trades carry no
+    /// size, or a zero one, reports [`MarketTrade::size`] as `None`: a zero is how a feed that
+    /// publishes no sizes looks, as for [`depth`](Self::depth), and not a trade of nothing.
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no trade prints, whose venue then has no trade to average, and whose
+    /// resting orders are reached by a last price alone, which a cap fills nothing on.
+    ///
+    /// [`ReferenceSource::TradeMean`]: rustrade_execution::rules::ReferenceSource::TradeMean
+    /// [`RestingLiquidity::Capped`]: rustrade_execution::fill::RestingLiquidity::Capped
+    /// [`QueueModel::Displayed`]: rustrade_execution::fill::QueueModel::Displayed
+    fn trade(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<MarketTrade> {
+        None
+    }
+
+    /// The reference price `event` reports the venue publishing for the instrument, or `None`
+    /// for an event that reports none — see [`MarketObservation::reference`].
+    ///
+    /// # Default body
+    ///
+    /// `None`: a kind with no reference reports, whose venue works out its own reference, if its
+    /// rules say how, or has none.
+    fn reference(
+        _state: &Self::State,
+        _event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenueReferencePrice> {
+        None
+    }
+}
+
+/// Folds `event` into `state` and returns the observation a simulated venue is given for it:
+/// [`VenueMarketUpdate::snapshot`] and [`depth`](VenueMarketUpdate::depth) after the fold, and
+/// what [`bar`](VenueMarketUpdate::bar), [`fresh`](VenueMarketUpdate::fresh),
+/// [`trading`](VenueMarketUpdate::trading), [`band`](VenueMarketUpdate::band),
+/// [`trade`](VenueMarketUpdate::trade) and
+/// [`reference`](VenueMarketUpdate::reference) answer before it.
+///
+/// One function for every driver, so that `SimRunner` and the paper venues observe the same
+/// event the same way.
+pub(crate) fn observe<Kind>(
+    state: &mut Kind::State,
+    event: &MarketEvent<InstrumentIndex, Kind>,
+) -> MarketObservation
+where
+    Kind: VenueMarketUpdate,
+{
+    // Asked before the fold, which is the only point at which the state can say whether the bar
+    // is new, or whether it takes the event at all.
+    let bar = Kind::bar(state, event);
+    let fresh = Kind::fresh(state, event);
+    let trading = Kind::trading(state, event);
+    let band = Kind::band(state, event);
+    let trade = Kind::trade(state, event);
+    let reference = Kind::reference(state, event);
+    Kind::apply(state, event);
+    MarketObservation::new(Kind::snapshot(state))
+        .with_depth(Kind::depth(state))
+        .with_bar(bar)
+        .with_fresh(fresh)
+        .with_trading(trading)
+        .with_band(band)
+        .with_trade(trade)
+        .with_reference(reference)
 }
 
 impl VenueMarketUpdate for DataKind {
@@ -151,13 +281,16 @@ impl VenueMarketUpdate for DataKind {
     ///
     /// Decided by the same rule the `Processor` keeps a candle by, so a candle it drops — one
     /// closing after its event's instant, or no newer than the one held — releases nothing.
+    /// The bar has no period, since a candle carries no interval, so a session gate never holds it.
+    /// Its volume is the candle's, `None` where the candle carries none: unknown, not zero.
     fn bar(state: &Self::State, event: &MarketEvent<InstrumentIndex, Self>) -> Option<MarketBar> {
         let DataKind::Candle(candle) = &event.kind else {
             return None;
         };
-        state
-            .takes_candle(candle, event.time_exchange)
-            .then(|| MarketBar::new(candle.open, candle.high, candle.low, candle.close))
+        state.takes_candle(candle, event.time_exchange).then(|| {
+            MarketBar::new(candle.open, candle.high, candle.low, candle.close)
+                .with_volume(candle.volume)
+        })
     }
 
     /// A trade or an L1 book the state will keep, or a candle it will keep unless the candle
@@ -193,6 +326,74 @@ impl VenueMarketUpdate for DataKind {
                 false
             }
         }
+    }
+
+    /// The state a [`TradingStatus`](DataKind::TradingStatus) reports, as the venue's own:
+    /// halted, paused and quoting only each stop it matching, and trading resumes it.
+    ///
+    /// [`TradingState::Unknown`], a feed's report that it cannot tell, is `None` and keeps the
+    /// state the venue last heard. So does a state added to [`TradingState`] later, until it is
+    /// mapped here: a venue that halted on a state it does not know could halt for good.
+    fn trading(
+        _state: &Self::State,
+        event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenueTradingState> {
+        let DataKind::TradingStatus(status) = &event.kind else {
+            return None;
+        };
+        match status.state {
+            TradingState::Trading => Some(VenueTradingState::Trading),
+            TradingState::Halted => Some(VenueTradingState::Halted),
+            TradingState::Paused => Some(VenueTradingState::Paused),
+            TradingState::QuoteOnly => Some(VenueTradingState::QuoteOnly),
+            TradingState::Unknown => None,
+            // `TradingState` is `#[non_exhaustive]`.
+            state => {
+                let ignored = UNMAPPED_TRADING_STATES_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
+                if ignored.is_power_of_two() {
+                    warn!(
+                        ?state,
+                        ignored,
+                        "simulated venue ignoring a trading state it does not map, keeping the \
+                         last one it heard. This warning is rate-limited; `ignored` is the running \
+                         total for the process"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// The band a [`PriceBand`](DataKind::PriceBand) reports, as the venue's own, each side as
+    /// published: a side with no price sets no limit, and a band with neither removes the last.
+    fn band(
+        _state: &Self::State,
+        event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<VenuePriceBand> {
+        let DataKind::PriceBand(band) = &event.kind else {
+            return None;
+        };
+        Some(VenuePriceBand::new(band.upper, band.lower))
+    }
+
+    /// A [`Trade`](DataKind::Trade)'s price and size, unless it is older than the last trade the
+    /// state has taken, which makes it a late or replayed print. A trade at that trade's own time
+    /// is a print of its own: several trades often share an exchange timestamp.
+    ///
+    /// A zero amount is no size *information*, as for [`depth`](Self::depth): a feed that
+    /// publishes no sizes reports one on every print, and reading it as a trade of nothing would
+    /// cap every resting fill at zero.
+    fn trade(
+        state: &Self::State,
+        event: &MarketEvent<InstrumentIndex, Self>,
+    ) -> Option<MarketTrade> {
+        let DataKind::Trade(trade) = &event.kind else {
+            return None;
+        };
+        state.counts_trade(event.time_exchange).then(|| {
+            MarketTrade::new(trade.price)
+                .with_size(Some(trade.amount).filter(|size| !size.is_zero()))
+        })
     }
 }
 
@@ -293,6 +494,15 @@ mod tests {
             id: "1".into(),
             price,
             amount: dec!(1),
+            side: None,
+        })
+    }
+
+    fn sized_trade(price: Decimal, amount: Decimal) -> DataKind {
+        DataKind::Trade(rustrade_data::subscription::trade::PublicTrade {
+            id: "1".into(),
+            price,
+            amount,
             side: None,
         })
     }
@@ -462,5 +672,172 @@ mod tests {
         };
 
         assert!(<LastPrice as VenueMarketUpdate>::fresh(&None, &event));
+    }
+
+    /// A kind that reports no trading statuses never halts a venue.
+    #[test]
+    fn a_kind_that_says_nothing_about_trading_reports_no_state() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::trading(&None, &event),
+            None
+        );
+    }
+
+    #[test]
+    fn a_trading_status_reports_its_state_to_the_venue_and_an_unknown_one_reports_none() {
+        use rustrade_data::subscription::trading_status::TradingStatus;
+        let state = DefaultInstrumentMarketData::default();
+        let trading = |kind| <DataKind as VenueMarketUpdate>::trading(&state, &event(1, kind));
+        let status = |state| DataKind::TradingStatus(TradingStatus::new(state));
+
+        for (reported, venue) in [
+            (TradingState::Trading, Some(VenueTradingState::Trading)),
+            (TradingState::Halted, Some(VenueTradingState::Halted)),
+            (TradingState::Paused, Some(VenueTradingState::Paused)),
+            (TradingState::QuoteOnly, Some(VenueTradingState::QuoteOnly)),
+            (TradingState::Unknown, None),
+        ] {
+            assert_eq!(trading(status(reported)), venue, "{reported:?}");
+        }
+        assert_eq!(trading(trade(dec!(100))), None, "a trade reports no state");
+    }
+
+    #[test]
+    fn a_price_band_reports_each_side_to_the_venue_and_other_events_report_none() {
+        use rustrade_data::subscription::price_band::PriceBand;
+        let state = DefaultInstrumentMarketData::default();
+        let band = |kind| <DataKind as VenueMarketUpdate>::band(&state, &event(1, kind));
+
+        assert_eq!(
+            band(DataKind::PriceBand(PriceBand::new(
+                Some(dec!(105)),
+                Some(dec!(95))
+            ))),
+            Some(VenuePriceBand::new(Some(dec!(105)), Some(dec!(95))))
+        );
+        assert_eq!(
+            band(DataKind::PriceBand(PriceBand::new(None, None))),
+            Some(VenuePriceBand::NONE),
+            "a band with neither side removes the last"
+        );
+        assert_eq!(band(trade(dec!(100))), None, "a trade reports no band");
+    }
+
+    #[test]
+    fn a_trade_the_state_takes_is_a_print_and_nothing_else_is() {
+        let mut state = DefaultInstrumentMarketData::default();
+        let print = |state: &DefaultInstrumentMarketData, kind| {
+            <DataKind as VenueMarketUpdate>::trade(state, &event(5, kind))
+        };
+
+        assert_eq!(
+            print(&state, trade(dec!(100))),
+            Some(MarketTrade::new(dec!(100)).with_size(Some(dec!(1))))
+        );
+        assert_eq!(print(&state, l1(5)), None, "a quote is no trade");
+        assert_eq!(print(&state, candle(5, Some(dec!(3)), Some(2))), None);
+
+        let _ = observe(&mut state, &event(6, trade(dec!(101))));
+        assert_eq!(
+            print(&state, trade(dec!(99))),
+            None,
+            "a trade older than one taken is not a new print"
+        );
+        assert_eq!(
+            <DataKind as VenueMarketUpdate>::trade(&state, &event(6, trade(dec!(102)))),
+            Some(MarketTrade::new(dec!(102)).with_size(Some(dec!(1)))),
+            "a trade at the same instant as the one taken is a print of its own"
+        );
+    }
+
+    #[test]
+    fn the_observation_carries_the_print_and_reports_no_reference_for_a_feed_with_none() {
+        let mut state = DefaultInstrumentMarketData::default();
+
+        let observation = observe(&mut state, &event(1, trade(dec!(100))));
+
+        assert_eq!(
+            observation.trade,
+            Some(MarketTrade::new(dec!(100)).with_size(Some(dec!(1))))
+        );
+        assert_eq!(observation.reference, None);
+        assert_eq!(observation.snapshot.last_price, Some(dec!(100)));
+    }
+
+    /// A trade's amount is the size of its print. A zero amount is what a feed that publishes no
+    /// sizes reports, so it is no size, and not a print of nothing, which would cap every resting
+    /// fill at zero.
+    #[test]
+    fn a_trades_amount_is_its_size_and_a_zero_amount_is_no_size() {
+        let state = DefaultInstrumentMarketData::default();
+        let print = |amount| {
+            <DataKind as VenueMarketUpdate>::trade(
+                &state,
+                &event(5, sized_trade(dec!(100), amount)),
+            )
+        };
+
+        assert_eq!(
+            print(dec!(0.25)),
+            Some(MarketTrade::new(dec!(100)).with_size(Some(dec!(0.25))))
+        );
+        assert_eq!(print(Decimal::ZERO), Some(MarketTrade::new(dec!(100))));
+    }
+
+    /// A candle's volume is its bar's, and a candle with none gives a bar with none: unknown, not
+    /// zero. A candle reporting zero volume says nothing traded, which the bar says too.
+    #[test]
+    fn a_candles_volume_is_its_bars_and_an_unknown_one_stays_unknown() {
+        let state = DefaultInstrumentMarketData::default();
+        let volume = |volume| {
+            <DataKind as VenueMarketUpdate>::bar(&state, &event(5, candle(5, volume, None)))
+                .expect("the state takes the candle")
+                .volume
+        };
+
+        assert_eq!(volume(Some(dec!(12.5))), Some(dec!(12.5)));
+        assert_eq!(volume(None), None);
+        assert_eq!(volume(Some(Decimal::ZERO)), Some(Decimal::ZERO));
+    }
+
+    /// A kind that reports no price bands never limits a venue.
+    #[test]
+    fn a_kind_that_says_nothing_about_bands_reports_none() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(<LastPrice as VenueMarketUpdate>::band(&None, &event), None);
+    }
+
+    /// A kind that says nothing about trades or references gives a venue no print to average and
+    /// no reference, so a reference band it is under bounds nothing.
+    #[test]
+    fn a_kind_that_says_nothing_about_trades_reports_no_print_and_no_reference() {
+        let event = MarketEvent {
+            time_exchange: Timestamp::MIN,
+            time_received: Timestamp::MIN,
+            exchange: rustrade_instrument::exchange::ExchangeId::Simulated,
+            instrument: InstrumentIndex::new(0),
+            kind: LastPrice(dec!(100)),
+        };
+
+        assert_eq!(<LastPrice as VenueMarketUpdate>::trade(&None, &event), None);
+        assert_eq!(
+            <LastPrice as VenueMarketUpdate>::reference(&None, &event),
+            None
+        );
     }
 }

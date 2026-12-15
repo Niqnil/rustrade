@@ -14,7 +14,7 @@ use super::{
     *,
 };
 use crate::{
-    client::mock::{SessionCalendarConfig, SessionCloseOverrides},
+    client::mock::{ClosedSessionPolicy, SessionCalendarConfig, SessionOverrides},
     exchange::mock::venue::{ExpiryRule, ExpiryRuleUnplaceable, VenueRestoreError},
     exercise::{ExerciseInstruction, ExerciseQuantity},
     expiry::{
@@ -397,6 +397,19 @@ fn the_orders_working_on_the_option_are_cancelled_before_it_is_sold() {
         .expect("the option is sold");
     assert!(cancelled < sold, "{events:?}");
     assert_eq!(option_position(&venue), None);
+    // The venue's own cancel, for no rule of the order's: the option has not expired yet.
+    let AccountEventKind::OrderSnapshot(report) = &events[cancelled].kind else {
+        unreachable!("found as a snapshot above");
+    };
+    assert!(
+        matches!(
+            &report.0.order.state,
+            OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                if cancelled.reason == Some(EndReason::ExchangeCancelled)
+        ),
+        "{:?}",
+        report.0.order.state
+    );
 }
 
 /// On a venue that lends, a call's exercise may borrow what the free cash lacks, so the account
@@ -936,11 +949,11 @@ fn unplaceable(source: ExpiryAnchorError) -> ExpiryRuleUnplaceable {
     }
 }
 
-/// The config of a venue selling out [`before_close`], with `session_close`.
+/// The config of a venue selling out [`before_close`], with `sessions`.
 fn before_close_config(session_close: Option<SessionCalendarConfig>) -> MockExecutionConfig {
     let mut config = option_config("10000", FeeModelConfig::default());
     selling_out("10000", "0", before_close())(&mut config);
-    config.session_close = session_close;
+    config.sessions = session_close.map(Into::into);
     config
 }
 
@@ -950,9 +963,9 @@ fn before_close_config(session_close: Option<SessionCalendarConfig>) -> MockExec
 fn a_sell_out_before_the_close_checks_before_the_options_own_close() {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
         selling_out("10000", "0", before_close())(config);
-        config.session_close = Some(closing_at(40));
-        config.session_close_overrides = SessionCloseOverrides::new()
-            .with_kind(InstrumentKindDiscriminant::Option, closing_at(80));
+        config.sessions = Some(closing_at(40).into());
+        config.session_overrides = SessionOverrides::new()
+            .with_kind(InstrumentKindDiscriminant::Option, closing_at(80).into());
     });
     feed(&mut venue, "100", "1.5", time(2));
     buy(&mut venue, "1");
@@ -1032,7 +1045,7 @@ fn a_sell_out_before_the_close_with_no_calendar_panics_when_asked_its_next_deadl
 #[test]
 fn a_calendar_given_after_build_places_the_sell_out() {
     let mut venue = uncalendared_venue()
-        .with_session_calendar(closing_at(80).calendar())
+        .with_session_calendar(closing_at(80).calendar().unwrap(), ClosedSessionPolicy::Off)
         .unwrap();
     advance(&mut venue, time(1));
 
@@ -1043,7 +1056,10 @@ fn a_calendar_given_after_build_places_the_sell_out() {
 fn a_calendar_given_after_build_that_cannot_place_the_sell_out_is_refused() {
     assert_eq!(
         uncalendared_venue()
-            .with_session_calendar(closing_at(110).calendar())
+            .with_session_calendar(
+                closing_at(110).calendar().unwrap(),
+                ClosedSessionPolicy::Off
+            )
             .err(),
         Some(VenueConfigError::ExpiryRule(unplaceable(
             ExpiryAnchorError::CloseAfterExpiry {

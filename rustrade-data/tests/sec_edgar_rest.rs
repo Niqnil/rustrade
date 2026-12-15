@@ -1,7 +1,8 @@
 //! SEC EDGAR client against a mocked SEC (`wiremock`, no network). Every filing here is synthetic.
 //!
-//! The tests pin what the client requests (paths, the declared User-Agent, which pages and
-//! headers it reads) and how it turns a filing index into earnings releases.
+//! The tests pin what the client requests (paths, the declared User-Agent, which index pages it
+//! reads, and that it reads no filing itself) and how it turns a filing index into earnings
+//! releases.
 
 #![cfg(feature = "sec-edgar")]
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
@@ -15,7 +16,7 @@ use rustrade_data::{
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path},
+    matchers::{header, method, path, path_regex},
 };
 
 const USER_AGENT: &str = "Test Suite tests@example.com";
@@ -35,25 +36,38 @@ async fn client(server: &MockServer) -> SecEdgarClient {
 /// One filing of a synthetic index: (accession, form, filing date, report date, items).
 type Row<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 
-fn columns(rows: &[Row<'_>]) -> Value {
+/// The acceptance times the index gives some filings, by accession (UTC, as SEC writes them).
+/// Every other filing is accepted at 12:00 UTC on its filing date.
+type Accepted<'a> = &'a [(&'a str, &'a str)];
+
+fn columns(rows: &[Row<'_>], accepted: Accepted<'_>) -> Value {
+    let acceptance = |row: &Row<'_>| {
+        accepted
+            .iter()
+            .find(|(accession, _)| *accession == row.0)
+            .map_or_else(
+                || format!("{}T12:00:00.000Z", row.2),
+                |(_, at)| (*at).to_owned(),
+            )
+    };
     json!({
         "accessionNumber": rows.iter().map(|r| r.0).collect::<Vec<_>>(),
         "form": rows.iter().map(|r| r.1).collect::<Vec<_>>(),
         "filingDate": rows.iter().map(|r| r.2).collect::<Vec<_>>(),
         "reportDate": rows.iter().map(|r| r.3).collect::<Vec<_>>(),
         "items": rows.iter().map(|r| r.4).collect::<Vec<_>>(),
-        "acceptanceDateTime": rows.iter().map(|r| format!("{}T12:00:00.000Z", r.2)).collect::<Vec<_>>(),
+        "acceptanceDateTime": rows.iter().map(acceptance).collect::<Vec<_>>(),
         "primaryDocument": rows.iter().map(|_| "doc.htm").collect::<Vec<_>>(),
     })
 }
 
-fn submissions(recent: &[Row<'_>], pages: Value) -> Value {
+fn submissions(recent: &[Row<'_>], pages: Value, accepted: Accepted<'_>) -> Value {
     json!({
         "cik": CIK.get().to_string(),
         "name": "Synthetic Corp",
         "tickers": ["XYZ"],
         "fiscalYearEnd": "1231",
-        "filings": { "recent": columns(recent), "files": pages },
+        "filings": { "recent": columns(recent, accepted), "files": pages },
     })
 }
 
@@ -67,26 +81,12 @@ async fn mount_submissions(server: &MockServer, body: Value) {
         .await;
 }
 
-fn header_path(accession: &str) -> String {
-    // The archive path names the CIK without padding.
-    format!(
-        "/Archives/edgar/data/1234/{}/{accession}-index-headers.html",
-        accession.replace('-', "")
-    )
-}
-
-/// Serve `accession`'s filing header with acceptance time `acceptance` (New York,
-/// `YYYYMMDDHHMMSS`), expecting `times` requests for it.
-async fn mount_header(server: &MockServer, accession: &str, acceptance: &str, times: u64) {
-    let body = format!(
-        "<html><body><pre>&lt;SEC-HEADER&gt;\n&lt;ACCEPTANCE-DATETIME&gt;{acceptance}\n\
-         ACCESSION NUMBER:\t\t{accession}\nCONFORMED SUBMISSION TYPE:\t8-K\n</pre></body></html>"
-    );
-    Mock::given(method("GET"))
-        .and(path(header_path(accession)))
-        .and(header("user-agent", USER_AGENT))
-        .respond_with(ResponseTemplate::new(200).set_body_string(body))
-        .expect(times)
+/// Fails the test if the client requests anything from the filing archive: a release's dates
+/// come from the index alone.
+async fn refuse_archive(server: &MockServer) {
+    Mock::given(path_regex("^/Archives/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
         .mount(server)
         .await;
 }
@@ -159,17 +159,20 @@ const YEAR: [Row<'static>; 9] = [
     ),
 ];
 
+/// When the index says `YEAR`'s results releases were accepted: after the close in winter
+/// (16:30:05 New York, UTC-5), during the session (12:00, UTC-4), before the open in summer
+/// (06:30:38, UTC-4).
+const YEAR_ACCEPTED: Accepted<'static> = &[
+    ("0000001234-26-000002", "2026-01-28T21:30:05.000Z"),
+    ("0000001234-26-000004", "2026-04-22T16:00:00.000Z"),
+    ("0000001234-26-000008", "2026-07-14T10:30:38.000Z"),
+];
+
 #[tokio::test]
-async fn each_period_gets_its_latest_results_8k_dated_by_its_header() {
+async fn each_period_gets_its_latest_results_8k_dated_by_its_acceptance() {
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&YEAR, json!([]))).await;
-    // After the close in winter (UTC-5), before the open in summer (UTC-4), during the session.
-    mount_header(&server, "0000001234-26-000002", "20260128163005", 1).await;
-    mount_header(&server, "0000001234-26-000004", "20260422120000", 1).await;
-    mount_header(&server, "0000001234-26-000008", "20260714063038", 1).await;
-    // The quarterly-figures filings are never paired, so their headers are never read.
-    mount_header(&server, "0000001234-26-000001", "20260105090000", 0).await;
-    mount_header(&server, "0000001234-26-000007", "20260702090000", 0).await;
+    mount_submissions(&server, submissions(&YEAR, json!([]), YEAR_ACCEPTED)).await;
+    refuse_archive(&server).await;
 
     let before = Timestamp::now();
     let releases = client(&server)
@@ -220,17 +223,12 @@ async fn each_period_gets_its_latest_results_8k_dated_by_its_header() {
 }
 
 #[tokio::test]
-async fn releases_outside_the_range_are_not_looked_up_or_are_dropped_by_their_date() {
+async fn releases_outside_the_range_are_dropped_by_their_date() {
+    // Range: 2026-04-01 to 2026-07-13. January's release was filed before it; April's is in it;
+    // July's 8-K is dated 2026-07-14, the day after it.
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&YEAR, json!([]))).await;
-    // Range: 2026-04-01 to 2026-07-13.
-    // - January's release was filed before the range: never looked up.
-    mount_header(&server, "0000001234-26-000002", "20260128163005", 0).await;
-    // - April's is in the range.
-    mount_header(&server, "0000001234-26-000004", "20260422120000", 1).await;
-    // - July's 8-K was filed within the filing lag after the range ends, so its header is read,
-    //   and its date, the day after the range, drops it.
-    mount_header(&server, "0000001234-26-000008", "20260714063038", 1).await;
+    mount_submissions(&server, submissions(&YEAR, json!([]), YEAR_ACCEPTED)).await;
+    refuse_archive(&server).await;
 
     let releases = client(&server)
         .await
@@ -243,7 +241,8 @@ async fn releases_outside_the_range_are_not_looked_up_or_are_dropped_by_their_da
 
 #[tokio::test]
 async fn an_evening_filing_dated_the_next_business_day_keeps_its_release_date() {
-    // Accepted at 18:05 New York on a Friday, so EDGAR dates the filing Monday.
+    // Accepted at 20:30 New York on a Friday, so EDGAR dates the filing Monday. That is 00:30 UTC
+    // on Saturday: the release date is the New York day, not the UTC one.
     let rows: [Row<'_>; 2] = [
         (
             "0000001234-26-000020",
@@ -260,9 +259,9 @@ async fn an_evening_filing_dated_the_next_business_day_keeps_its_release_date() 
             "2.02,9.01",
         ),
     ];
+    let accepted: Accepted<'_> = &[("0000001234-26-000019", "2026-07-18T00:30:00.000Z")];
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&rows, json!([]))).await;
-    mount_header(&server, "0000001234-26-000019", "20260717180500", 1).await;
+    mount_submissions(&server, submissions(&rows, json!([]), accepted)).await;
 
     let releases = client(&server)
         .await
@@ -272,13 +271,15 @@ async fn an_evening_filing_dated_the_next_business_day_keeps_its_release_date() 
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].date, date(2026, 7, 17));
     assert_eq!(releases[0].timing, ReleaseTiming::AfterClose);
+    assert_eq!(
+        releases[0].known_at,
+        "2026-07-18T00:30:00Z".parse::<Timestamp>().unwrap()
+    );
     drop(server);
 
-    // A range starting on the Monday the filing is dated: its header is read, and the release,
-    // dated Friday, is dropped.
+    // A range starting on the Monday the filing is dated: the release, dated Friday, is dropped.
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&rows, json!([]))).await;
-    mount_header(&server, "0000001234-26-000019", "20260717180500", 1).await;
+    mount_submissions(&server, submissions(&rows, json!([]), accepted)).await;
     let releases = client(&server)
         .await
         .earnings_releases(CIK, "XYZ", date(2026, 7, 20), date(2026, 7, 24))
@@ -315,14 +316,13 @@ async fn older_pages_are_read_only_when_the_range_reaches_them() {
 
     // A range after the page's last filing date: the page is not requested.
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&YEAR, pages.clone())).await;
+    mount_submissions(&server, submissions(&YEAR, pages.clone(), YEAR_ACCEPTED)).await;
     Mock::given(method("GET"))
         .and(path(format!("/submissions/{page_name}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&page_rows)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&page_rows, &[])))
         .expect(0)
         .mount(&server)
         .await;
-    mount_header(&server, "0000001234-26-000008", "20260714063038", 1).await;
     let releases = client(&server)
         .await
         .earnings_releases(CIK, "XYZ", date(2026, 7, 1), date(2026, 7, 31))
@@ -333,15 +333,15 @@ async fn older_pages_are_read_only_when_the_range_reaches_them() {
 
     // A range reaching back into the page: it is read, and its release paired.
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&YEAR, pages.clone())).await;
+    mount_submissions(&server, submissions(&YEAR, pages.clone(), YEAR_ACCEPTED)).await;
+    let page_accepted: Accepted<'_> = &[("0000001234-20-000001", "2020-07-21T20:10:00.000Z")];
     Mock::given(method("GET"))
         .and(path(format!("/submissions/{page_name}")))
         .and(header("user-agent", USER_AGENT))
-        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&page_rows)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&page_rows, page_accepted)))
         .expect(1)
         .mount(&server)
         .await;
-    mount_header(&server, "0000001234-20-000001", "20200721161000", 1).await;
     let releases = client(&server)
         .await
         .earnings_releases(CIK, "XYZ", date(2020, 7, 1), date(2020, 7, 31))
@@ -356,10 +356,10 @@ async fn older_pages_are_read_only_when_the_range_reaches_them() {
 
     // A range starting on the page's last filing date: the page is read.
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&YEAR, pages)).await;
+    mount_submissions(&server, submissions(&YEAR, pages, YEAR_ACCEPTED)).await;
     Mock::given(method("GET"))
         .and(path(format!("/submissions/{page_name}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&page_rows)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&page_rows, &[])))
         .expect(1)
         .mount(&server)
         .await;
@@ -384,7 +384,7 @@ async fn a_foreign_private_issuer_is_refused() {
         ),
     ];
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&rows, json!([]))).await;
+    mount_submissions(&server, submissions(&rows, json!([]), &[])).await;
     let error = client(&server)
         .await
         .earnings_releases(CIK, "XYZ", date(2026, 1, 1), date(2026, 12, 31))
@@ -453,20 +453,37 @@ async fn error_statuses_and_bad_bodies_keep_their_meaning() {
 }
 
 #[tokio::test]
-async fn a_header_without_an_acceptance_time_is_a_decode_error() {
+async fn an_unreadable_acceptance_time_fails_only_a_request_that_returns_its_release() {
+    // July's release has a time with no offset, which names no instant.
+    let accepted: Accepted<'_> = &[
+        ("0000001234-26-000004", "2026-04-22T16:00:00.000Z"),
+        ("0000001234-26-000008", "2026-07-14T06:30:38"),
+    ];
+
     let server = MockServer::start().await;
-    mount_submissions(&server, submissions(&YEAR, json!([]))).await;
-    Mock::given(method("GET"))
-        .and(path(header_path("0000001234-26-000008")))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<html>no header</html>"))
-        .mount(&server)
-        .await;
+    mount_submissions(&server, submissions(&YEAR, json!([]), accepted)).await;
     let error = client(&server)
         .await
         .earnings_releases(CIK, "XYZ", date(2026, 7, 1), date(2026, 7, 31))
         .await
         .unwrap_err();
-    assert!(matches!(error, SecEdgarError::Decode { .. }), "{error:?}");
+    assert!(
+        matches!(&error, SecEdgarError::Decode { message }
+            if message.contains("0000001234-26-000008")),
+        "{error:?}"
+    );
+    drop(server);
+
+    // A range July's release is filed long after: its time is never read.
+    let server = MockServer::start().await;
+    mount_submissions(&server, submissions(&YEAR, json!([]), accepted)).await;
+    let releases = client(&server)
+        .await
+        .earnings_releases(CIK, "XYZ", date(2026, 4, 1), date(2026, 4, 30))
+        .await
+        .unwrap();
+    let dates: Vec<_> = releases.iter().map(|r| r.date).collect();
+    assert_eq!(dates, vec![date(2026, 4, 22)]);
 }
 
 #[tokio::test]

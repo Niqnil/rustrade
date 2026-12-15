@@ -5,8 +5,8 @@ use crate::engine::{
         builder::EngineStateBuilder,
         connectivity::{ConnectivityStates, UntrackedExchange},
         instrument::{
-            FillsApplied, InstrumentStates, data::InstrumentDataState, filter::InstrumentFilter,
-            generate_unindexed_instrument_account_snapshot,
+            AccountEventApplied, CashFlowRouted, InstrumentStates, data::InstrumentDataState,
+            filter::InstrumentFilter, generate_unindexed_instrument_account_snapshot,
         },
         position::PositionDrift,
         trading::TradingState,
@@ -482,10 +482,11 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
     /// Updates the internal state from an `AccountEvent`.
     ///
-    /// Returns what the event's fills did to positions: the
-    /// [`PositionExited`](position::PositionExited) one closed, each reduce-only fill cut
-    /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade)),
-    /// and how a fee in a third asset was valued (below).
+    /// Returns what the event did: to positions, the
+    /// [`PositionExited`](position::PositionExited) its fills closed and each reduce-only fill cut
+    /// (see [`InstrumentState::update_from_trade`](instrument::InstrumentState::update_from_trade));
+    /// how a fee in a third asset was valued (below); what its order report did to its order; and,
+    /// for a cash flow, where it went (below).
     ///
     /// # A fee charged in a third asset
     /// A fill's fee can be charged in an asset that is neither the instrument's base nor its
@@ -509,8 +510,8 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     ///   [`TearSheet::fills_fee_unconverted`](crate::statistic::summary::instrument::TearSheet::fills_fee_unconverted).
     ///   The first such fill that count records logs a WARN; later ones log at DEBUG.
     ///
-    /// Either way the returned [`FillsApplied::fee_conversion`] records it: the pricing instrument
-    /// and the price, or why there was none. The `Engine` emits it as
+    /// Either way the returned [`AccountEventApplied::fee_conversion`] records it: the pricing
+    /// instrument and the price, or why there was none. The `Engine` emits it as
     /// [`EngineOutput::FeeConversion`](crate::engine::EngineOutput::FeeConversion). A zero fee
     /// needs no price, so it is valued at zero and not recorded. A fee already given a quote
     /// equivalent is kept as it is.
@@ -525,8 +526,10 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     /// [`instrument`](rustrade_execution::cash_flow::CashFlow::instrument) is set goes to that
     /// instrument's open position's carry (see
     /// [`InstrumentState::update_from_cash_flow`](instrument::InstrumentState::update_from_cash_flow)).
-    /// One with `instrument: None` is logged at DEBUG and applied to nothing. The engine does not
-    /// guess an instrument for it, because no rule is right for every account:
+    /// One with `instrument: None` is logged at DEBUG and applied to nothing. Either way the
+    /// returned [`AccountEventApplied::cash_flow`] says where it went: to the instrument, with what
+    /// applying it to carry did, or to the account. The engine does not guess an instrument for a
+    /// flow on the account, because no rule is right for every account:
     /// - Several pairs can share a base asset, so the flow's asset alone may not name one.
     /// - Cross-margin interest is charged on the account's whole net loan, which can include
     ///   borrowing that no open position caused.
@@ -547,7 +550,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
     ///   without showing it is up.
     /// - Updates the `GlobalData` with the `AccountEvent`.
     /// - Updates the associated `AssetStates` and `InstrumentStates` with the `AccountEvent`.
-    pub fn update_from_account(&mut self, event: &AccountEvent) -> FillsApplied<AssetIndex>
+    pub fn update_from_account(&mut self, event: &AccountEvent) -> AccountEventApplied<AssetIndex>
     where
         GlobalData: for<'a> Processor<&'a AccountEvent>,
         InstrumentData: InstrumentDataState,
@@ -569,7 +572,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
         &mut self,
         event: &AccountEvent,
         reduce_only_fills: &[(TradeId, ReduceOnly)],
-    ) -> FillsApplied<AssetIndex>
+    ) -> AccountEventApplied<AssetIndex>
     where
         GlobalData: for<'a> Processor<&'a AccountEvent>,
         InstrumentData: InstrumentDataState,
@@ -593,7 +596,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         .asset_index_mut(&balance.asset)
                         .update_from_balance(Snapshot(balance))
                 }
-                let mut applied = FillsApplied::default();
+                let mut applied = AccountEventApplied::default();
                 for instrument in &snapshot.instruments {
                     let instrument_state = self
                         .instruments
@@ -610,13 +613,13 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                 self.assets
                     .asset_index_mut(&balance.0.asset)
                     .update_from_balance(balance.as_ref());
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::BalanceStreamUpdate(update) => {
                 self.assets
                     .asset_index_mut(&update.0.asset)
                     .apply_balance_update(update.as_ref());
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::OrderSnapshot(order) => {
                 let instrument_state = self
@@ -639,16 +642,16 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
 
                 instrument_state.update_from_amend_response(response);
                 instrument_state.data.process(event);
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::OrderCancelled(response) => {
                 let instrument_state = self
                     .instruments
                     .instrument_index_mut(&response.key.instrument);
 
-                instrument_state.update_from_cancel_response(response);
+                let applied = instrument_state.replay_cancel_response(response, reduce_only_fills);
                 instrument_state.data.process(event);
-                FillsApplied::default()
+                applied
             }
             AccountEventKind::Trade(trade) => {
                 // Valued before the fill is applied, with the prices held when it arrives, so a
@@ -687,7 +690,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     %reason,
                     "account event stream terminated — no further account events will arrive on it",
                 );
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::FillRecoveryGaveUp(gap) => {
                 // Fills in the span may never arrive, so positions and orders may be stale. What to
@@ -702,7 +705,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     reason = %gap.reason,
                     "account stream fill recovery gave up — fills in this span may be missing",
                 );
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::ReinitFailed(failure) => {
                 // The account link is still down, so state may be going stale. Whether to keep
@@ -713,7 +716,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     error = %failure.error,
                     "account stream re-initialisation failed — retrying with backoff",
                 );
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::TradeAmended(amendment) => {
                 // The amended trade was applied as first reported, so positions and PnL built on
@@ -728,29 +731,38 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                     kind = ?amendment.kind,
                     "venue amended a trade it reported earlier — state built on that trade is stale",
                 );
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::CashFlow(flow) => {
                 // The venue's balances already include what it has posted, so a flow is applied
                 // to no balance (that would count it twice). One attributed to an instrument goes
                 // to its open position's carry, when it can be attributed without guessing.
-                match &flow.instrument {
+                let routed = match &flow.instrument {
                     Some(instrument) => {
                         let instrument_state = self.instruments.instrument_index_mut(instrument);
-                        // Not applied: already logged, and the flow stays on the account feed.
-                        let _ = instrument_state.update_from_cash_flow(flow);
+                        let carry = instrument_state.update_from_cash_flow(flow);
                         instrument_state.data.process(event);
+                        CashFlowRouted::Instrument {
+                            instrument: *instrument,
+                            carry,
+                        }
                     }
-                    None => debug!(
-                        exchange = ?event.exchange,
-                        kind = ?flow.kind,
-                        asset = ?flow.asset,
-                        amount = %flow.amount,
-                        time_exchange = %flow.time_exchange,
-                        "account-level cash flow received — not applied to positions or balances",
-                    ),
+                    None => {
+                        debug!(
+                            exchange = ?event.exchange,
+                            kind = ?flow.kind,
+                            asset = ?flow.asset,
+                            amount = %flow.amount,
+                            time_exchange = %flow.time_exchange,
+                            "account-level cash flow received — not applied to positions or balances",
+                        );
+                        CashFlowRouted::Account
+                    }
+                };
+                AccountEventApplied {
+                    cash_flow: Some(routed),
+                    ..AccountEventApplied::default()
                 }
-                FillsApplied::default()
             }
             AccountEventKind::Notice(notice) => {
                 // Reported, not acted on: what to do about a margin call or liquidation is the
@@ -778,7 +790,7 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         "venue reported a change in the account's margin state",
                     );
                 }
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             AccountEventKind::MarginDebt(update) => {
                 match &update.instrument {
@@ -796,11 +808,11 @@ impl<GlobalData, InstrumentData> EngineState<GlobalData, InstrumentData> {
                         "isolated margin debt update received — not applied to asset balances",
                     ),
                 }
-                FillsApplied::default()
+                AccountEventApplied::default()
             }
             // Changes no state. That includes `OrderDeadline`: the engine acts on it after the
             // update, in `Engine::process`, because only the engine sends the cancel.
-            _ => FillsApplied::default(),
+            _ => AccountEventApplied::default(),
         };
 
         // Update any user provided GlobalData State
@@ -986,7 +998,10 @@ mod tests {
             )),
         );
 
-        assert_eq!(state.update_from_account(&event), FillsApplied::default());
+        assert_eq!(
+            state.update_from_account(&event),
+            AccountEventApplied::default()
+        );
         assert_eq!(state.assets, before.assets);
         assert_eq!(state.instruments, before.instruments);
         assert_eq!(state.trading, before.trading);
@@ -1038,7 +1053,10 @@ mod tests {
             )),
         );
         for event in [&reinit_failed, &terminated] {
-            assert_eq!(state.update_from_account(event), FillsApplied::default());
+            assert_eq!(
+                state.update_from_account(event),
+                AccountEventApplied::default()
+            );
             assert_eq!(account_health(&state), Health::Reconnecting, "{event:?}");
         }
         assert_eq!(state.assets, before.assets);
@@ -1057,7 +1075,7 @@ mod tests {
         );
         assert_eq!(
             state.update_from_account(&from_live_stream),
-            FillsApplied::default()
+            AccountEventApplied::default()
         );
         assert_eq!(account_health(&state), Health::Healthy);
     }
@@ -1096,10 +1114,135 @@ mod tests {
             )),
         );
 
-        assert_eq!(state.update_from_account(&event), FillsApplied::default());
+        assert_eq!(
+            state.update_from_account(&event),
+            AccountEventApplied::default()
+        );
         assert_eq!(state.assets, before.assets);
         assert_eq!(state.instruments, before.instruments);
         assert_eq!(state.trading, before.trading);
+    }
+
+    /// A cancel's answer on the account stream reaches the order's instrument, and what the fills
+    /// it replays did comes back: here, the position a fill parked before the order's ack closed.
+    #[test]
+    fn a_cancel_answer_returns_what_the_fills_it_replays_did() {
+        use crate::engine::state::{
+            global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
+            position::OmsMode,
+        };
+        use jiff::Timestamp;
+        use rustrade_execution::{
+            order::{
+                Order, OrderKey, OrderKind, TimeInForce,
+                id::{OrderId, PositionId, StrategyId, VenueOrderId},
+                request::OrderResponseCancel,
+                state::{CancelInFlight, Cancelled, Open, OpenInFlight, OrderState},
+            },
+            trade::{AssetFees, Trade},
+        };
+        use rustrade_instrument::Side;
+
+        let instruments = IndexedInstruments::new([test_instrument(EXECUTION, "btc", "usdt")]);
+        let mut state: EngineState<DefaultGlobalData, DefaultInstrumentMarketData> =
+            EngineState::builder(&instruments, DefaultGlobalData, |_| {
+                DefaultInstrumentMarketData::default()
+            })
+            .build();
+        let key = |cid: &str| OrderKey {
+            exchange: ExchangeIndex::new(0),
+            instrument: InstrumentIndex::new(0),
+            strategy: StrategyId::new("strategy"),
+            cid: ClientOrderId::new(cid),
+        };
+        let order = |cid: &str, state| Order {
+            key: key(cid),
+            side: Side::Buy,
+            price: Some(Decimal::ONE),
+            quantity: Decimal::TEN,
+            kind: OrderKind::Limit,
+            time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            state,
+        };
+        let fill = |order_id: &str, side| {
+            Trade::new(
+                TradeId::new(order_id),
+                OrderId::new(order_id),
+                InstrumentIndex::new(0),
+                StrategyId::new("strategy"),
+                Timestamp::MIN,
+                side,
+                Decimal::ONE,
+                Decimal::ONE,
+                None,
+                AssetFees {
+                    asset: AssetIndex::new(0),
+                    fees: Decimal::ZERO,
+                    fees_quote: Some(Decimal::ZERO),
+                },
+            )
+        };
+        let position_id = PositionId::new("strategy-chosen");
+        let instrument = state
+            .instruments
+            .instrument_index_mut(&InstrumentIndex::new(0));
+        instrument.position.mode = OmsMode::Hedging;
+        // A long the strategy holds.
+        instrument.update_from_state_only_snapshot(Snapshot(&order(
+            "opening",
+            OrderState::active(OpenInFlight::new(Timestamp::MIN)),
+        )));
+        instrument
+            .position_ids
+            .insert(ClientOrderId::new("opening"), position_id.clone());
+        instrument.update_from_state_only_snapshot(Snapshot(&order(
+            "opening",
+            OrderState::active(Open::new(
+                VenueOrderId::Assigned(OrderId::new("oid-opening")),
+                Timestamp::MIN,
+                Decimal::ZERO,
+            )),
+        )));
+        let _ = instrument.update_from_trade(&fill("oid-opening", Side::Buy));
+        // An order closing it, cancelled before its ack, its fill parked first.
+        instrument.update_from_state_only_snapshot(Snapshot(&order(
+            "closing",
+            OrderState::active(OpenInFlight::new(Timestamp::MIN)),
+        )));
+        instrument
+            .position_ids
+            .insert(ClientOrderId::new("closing"), position_id.clone());
+        let _ = instrument.update_from_trade(&fill("oid-closing", Side::Sell));
+        instrument.update_from_state_only_snapshot(Snapshot(&order(
+            "closing",
+            OrderState::active(CancelInFlight::new(None, Timestamp::MIN, None)),
+        )));
+        assert_eq!(instrument.pending_fills.len(), 1, "precondition: parked");
+
+        let applied = state.update_from_account(&AccountEvent::new(
+            ExchangeIndex::new(0),
+            AccountEventKind::OrderCancelled(OrderResponseCancel {
+                key: key("closing"),
+                state: Ok(Cancelled::new(
+                    OrderId::new("oid-closing"),
+                    Timestamp::MIN,
+                    Some(Decimal::ONE),
+                )),
+            }),
+        ));
+
+        assert_eq!(
+            applied.exited.map(|exited| exited.position_id),
+            Some(position_id)
+        );
+        let instrument = state.instruments.instrument_index(&InstrumentIndex::new(0));
+        assert!(
+            !instrument
+                .orders
+                .0
+                .contains_key(&ClientOrderId::new("closing"))
+        );
+        assert!(instrument.pending_fills.is_empty());
     }
 
     /// A notice, rising risk or not, attributed or not, changes no engine state.
@@ -1138,7 +1281,7 @@ mod tests {
             );
             assert_eq!(
                 state.update_from_account(&event),
-                FillsApplied::default(),
+                AccountEventApplied::default(),
                 "{kind}"
             );
         }
@@ -1184,13 +1327,13 @@ mod tests {
         let before = state.clone();
         assert_eq!(
             state.update_from_account(&update(Some(InstrumentIndex::new(0)))),
-            FillsApplied::default()
+            AccountEventApplied::default()
         );
         assert_eq!(state.assets, before.assets);
 
         assert_eq!(
             state.update_from_account(&update(None)),
-            FillsApplied::default()
+            AccountEventApplied::default()
         );
         let balance = state.assets.asset_index(&base).balance.unwrap();
         assert_eq!(balance.value.margin, Some(debt));
@@ -1203,8 +1346,9 @@ mod tests {
     #[test]
     fn a_cash_flow_reaches_only_its_instruments_open_position() {
         use crate::engine::state::{
-            global::DefaultGlobalData, instrument::data::DefaultInstrumentMarketData,
-            position::PositionSeed,
+            global::DefaultGlobalData,
+            instrument::data::DefaultInstrumentMarketData,
+            position::{CarryUpdate, PositionSeed},
         };
         use jiff::Timestamp;
         use rust_decimal::Decimal;
@@ -1250,14 +1394,23 @@ mod tests {
         let before = state.clone();
         assert_eq!(
             state.update_from_account(&flow(None)),
-            FillsApplied::default()
+            AccountEventApplied {
+                cash_flow: Some(CashFlowRouted::Account),
+                ..AccountEventApplied::default()
+            }
         );
         assert_eq!(state.assets, before.assets);
         assert_eq!(state.instruments, before.instruments);
 
         assert_eq!(
             state.update_from_account(&flow(Some(InstrumentIndex::new(0)))),
-            FillsApplied::default()
+            AccountEventApplied {
+                cash_flow: Some(CashFlowRouted::Instrument {
+                    instrument: InstrumentIndex::new(0),
+                    carry: CarryUpdate::Applied,
+                }),
+                ..AccountEventApplied::default()
+            }
         );
         assert_eq!(state.assets, before.assets);
         let positions = &state

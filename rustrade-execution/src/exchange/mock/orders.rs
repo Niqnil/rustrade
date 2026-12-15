@@ -5,6 +5,7 @@ use crate::margin::MarginEffect;
 use crate::order::{
     Order, TimeInForce, UnindexedOrder,
     id::ClientOrderId,
+    request::ReduceOnly,
     state::{ActiveOrderState, Open},
 };
 use fnv::{FnvHashMap, FnvHashSet};
@@ -105,15 +106,87 @@ pub struct RestingOrder {
     pub deadline: Option<Timestamp>,
     /// When the order joined its price's queue, where that is not its [`Open::time_exchange`].
     ///
-    /// An amend that keeps the order's place still stamps [`Open::time_exchange`] with when the
-    /// venue made it, so the place is kept here. `None` for every other order, which joined its
-    /// queue at its `time_exchange`: see [`queued_at`](Self::queued_at).
+    /// An amend that keeps the order's place, and a partial fill, still stamp
+    /// [`Open::time_exchange`] with when the venue made them, so the place is kept here. `None`
+    /// for every other order, which joined its queue at its `time_exchange`: see
+    /// [`queued_at`](Self::queued_at).
     ///
     /// Read only for an order on a queue: [`OpenOrders::insert`] and
     /// [`OpenOrders::from_entries`] rank a queued order by it as given, and ignore it for a held
     /// order or one with no price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_place_since: Option<Timestamp>,
+    /// When the session opens that the order arrived outside of, if it arrived while its
+    /// instrument's session was closed and the venue queued it for the open: until then the venue
+    /// refuses to amend it, as a live broker refuses to replace an order it has queued. See
+    /// [`ClosedSessionPolicy`](crate::client::mock::ClosedSessionPolicy).
+    ///
+    /// The refusal ends at the open itself, not at the order's first match: from the open, the
+    /// order can be amended as any other, against no market until one is observed in the session.
+    /// `None` for every other order. An amend keeps it, though none can be made before it passes,
+    /// and nothing clears it once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_until: Option<Timestamp>,
+    /// How many amends of a client's the venue has made to the order, which an
+    /// [`AmendRule::AtMost`](crate::rules::AmendRule::AtMost) limits. An amend the venue refused,
+    /// and a change made from outside any client
+    /// ([`SimulatedVenue::modify_externally`](crate::exchange::mock::SimulatedVenue::modify_externally)),
+    /// count for nothing. Kept when an amend gives the order a new venue order id, since it is
+    /// still the same order. An order seeded through
+    /// [`MockExecutionConfig::initial_state`](crate::client::mock::MockExecutionConfig::initial_state)
+    /// starts at zero, whatever its venue counted before; that changes nothing today, since the
+    /// venue refuses every client amend of a seeded order.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub amends: u32,
+    /// How much was displayed at the order's price ahead of it when it joined its queue, less what
+    /// has traded or left since, if the venue models the queue and knows it: see
+    /// [`QueueModel`](crate::fill::QueueModel).
+    ///
+    /// Excludes this account's own orders, which are ranked by [`queued_at`](Self::queued_at). `None`
+    /// is "not known", which is not zero: the order is judged as if the queue were ignored. Zero
+    /// is a known queue with nothing left ahead, as an order has that has part-filled, or joined
+    /// at a better price than the book displayed. A quantity below zero, which only an edited
+    /// snapshot holds, is read as zero.
+    ///
+    /// A venue that does not model the queue books every order with none, and carries what an
+    /// order holds unchanged, as a snapshot restored into it may: it reads it as unknown.
+    ///
+    /// Kept by an amend that keeps the order's place and by a part fill, which sets a known
+    /// quantity to zero; reset by an amend that loses it ([`Rank::Lost`]), which the venue then
+    /// works out afresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ahead: Option<Decimal>,
+    /// The order's reduce-only flag, as it arrived: what
+    /// [`OrderRules::min_notional_scope`](crate::rules::OrderRules::min_notional_scope) reads when
+    /// the venue checks the order again, on an amend or when a held market order is priced. On
+    /// arrival the venue reads the request's own flag, and a held limit order released to the book
+    /// keeps the flag it was held with.
+    ///
+    /// The venue does not otherwise enforce it: the engine cuts a reduce-only order's fills at its
+    /// position. An order seeded through
+    /// [`MockExecutionConfig::initial_state`](crate::client::mock::MockExecutionConfig::initial_state)
+    /// carries none and is kept as [`ReduceOnly::No`]. Kept by an amend.
+    #[serde(default, skip_serializing_if = "is_not_reduce_only")]
+    pub reduce_only: ReduceOnly,
+}
+
+/// Whether `reduce_only` is [`ReduceOnly::No`]: serde's test for leaving a
+/// [`RestingOrder::reduce_only`] of `No` out.
+fn is_not_reduce_only(reduce_only: &ReduceOnly) -> bool {
+    *reduce_only == ReduceOnly::No
+}
+
+/// Whether `count` is zero: serde's test for leaving an [`RestingOrder::amends`] of zero out.
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// Refuses a quantity ahead of an order that is below zero: see [`RestingOrder::queue_ahead`].
+fn assert_queue_ahead(queue_ahead: Option<Decimal>) {
+    assert!(
+        queue_ahead.is_none_or(|ahead| ahead >= Decimal::ZERO),
+        "a quantity ahead of an order in its queue is {queue_ahead:?}, below zero"
+    );
 }
 
 impl RestingOrder {
@@ -124,6 +197,19 @@ impl RestingOrder {
             reservation,
             deadline: None,
             kept_place_since: None,
+            queued_until: None,
+            amends: 0,
+            queue_ahead: None,
+            reduce_only: ReduceOnly::No,
+        }
+    }
+
+    /// This order with `reduce_only` as its flag: see [`reduce_only`](Self::reduce_only).
+    #[must_use]
+    pub fn with_reduce_only(self, reduce_only: ReduceOnly) -> Self {
+        Self {
+            reduce_only,
+            ..self
         }
     }
 
@@ -131,6 +217,20 @@ impl RestingOrder {
     #[must_use]
     pub fn with_deadline(self, deadline: Option<Timestamp>) -> Self {
         Self { deadline, ..self }
+    }
+
+    /// This order with `queue_ahead` ahead of it in its queue: see
+    /// [`queue_ahead`](Self::queue_ahead).
+    ///
+    /// # Panics
+    /// If `queue_ahead` is below zero: nothing is ahead of an order by less than nothing.
+    #[must_use]
+    pub fn with_queue_ahead(self, queue_ahead: Option<Decimal>) -> Self {
+        assert_queue_ahead(queue_ahead);
+        Self {
+            queue_ahead,
+            ..self
+        }
     }
 
     /// When the order joined its price's queue, which ranks it behind the orders at its price that
@@ -370,9 +470,11 @@ impl OpenOrders {
     ///
     /// - [`Rank::Kept`] leaves it where it was in its queue. Its price must be the queued order's,
     ///   which is where it was filed. Its [`Open::time_exchange`] may move: the instant it joined
-    ///   the queue is kept as [`RestingOrder::kept_place_since`].
+    ///   the queue is kept as [`RestingOrder::kept_place_since`], and what stands ahead of it
+    ///   ([`RestingOrder::queue_ahead`]) stays.
     /// - [`Rank::Lost`] files it behind every order queued at its price and
-    ///   [`Open::time_exchange`], as [`insert`](Self::insert) files an arriving order.
+    ///   [`Open::time_exchange`], as [`insert`](Self::insert) files an arriving order. What stood
+    ///   ahead of it is no longer known: the caller sets what stands ahead of it now.
     ///
     /// # Errors
     /// [`NotQueued`], carrying `order` and `reservation` back untouched, if no order is queued
@@ -445,6 +547,14 @@ impl OpenOrders {
             reservation,
             deadline: replaced.deadline,
             kept_place_since: None,
+            queued_until: replaced.queued_until,
+            amends: replaced.amends,
+            // What stood ahead of the order stays ahead of it only where it keeps its place.
+            queue_ahead: match rank {
+                Rank::Kept => replaced.queue_ahead,
+                Rank::Lost => None,
+            },
+            reduce_only: replaced.reduce_only,
         };
         match rank {
             Rank::Kept => {
@@ -467,6 +577,66 @@ impl OpenOrders {
         }
         self.by_id.insert(cid, amended);
         Ok(replaced)
+    }
+
+    /// Records that the order queued under `cid` has filled in part, and rests what is left of it:
+    /// its state becomes `state`, which carries the quantity filled so far, and what is held
+    /// against it becomes `reservation`, which covers the unfilled remainder alone.
+    ///
+    /// The order keeps its place in its queue, its deadline and everything else it carries,
+    /// except that a known [`queue_ahead`](RestingOrder::queue_ahead) becomes zero: an order that
+    /// has traded has nothing left in front of it. An unknown one stays unknown.
+    /// [`Open::time_exchange`] moves to when the venue made the fill, as a state reports when it
+    /// was last reported, so the instant the order joined its queue is kept as
+    /// [`RestingOrder::kept_place_since`], as [`Rank::Kept`] keeps it for an amend. Nothing is
+    /// taken off the queue and filed again, which would give the order a later insertion sequence
+    /// and lose it its tie against an order that joined at the same instant.
+    ///
+    /// # Panics
+    /// If no order is queued under `cid`, or if `state` is not a partial fill of it: its
+    /// [`Open::filled_quantity`] must be above what the order has filled and below its quantity.
+    /// The caller has just read the order off this book, so either is a bug in the venue.
+    pub fn record_partial_fill(
+        &mut self,
+        cid: &ClientOrderId,
+        state: Open,
+        reservation: Option<Reservation>,
+    ) {
+        assert!(
+            self.is_queued(cid),
+            "OpenOrders recorded a partial fill of {cid}, which is not queued"
+        );
+        let Some(resting) = self.by_id.get_mut(cid) else {
+            unreachable!("OpenOrders found {cid} queued, which only an order in by_id is");
+        };
+        assert!(
+            state.filled_quantity > resting.order.state.filled_quantity
+                && state.filled_quantity < resting.order.quantity,
+            "OpenOrders recorded {} filled of {}, which is not a partial fill of {cid}, which had \
+             filled {}",
+            state.filled_quantity,
+            resting.order.quantity,
+            resting.order.state.filled_quantity
+        );
+        let queued_at = resting.queued_at();
+        resting.kept_place_since = (queued_at != state.time_exchange).then_some(queued_at);
+        resting.order.state = state;
+        resting.reservation = reservation;
+        resting.queue_ahead = resting.queue_ahead.map(|_| Decimal::ZERO);
+    }
+
+    /// Sets what stands ahead of the order queued under `cid` to `queue_ahead`: see
+    /// [`RestingOrder::queue_ahead`]. Moves nothing on the book.
+    ///
+    /// # Panics
+    /// If no order rests under `cid`, or if `queue_ahead` is below zero. The caller has just read
+    /// the order off this book, so the first is a bug in the venue.
+    pub(crate) fn set_queue_ahead(&mut self, cid: &ClientOrderId, queue_ahead: Option<Decimal>) {
+        assert_queue_ahead(queue_ahead);
+        let Some(resting) = self.by_id.get_mut(cid) else {
+            panic!("OpenOrders set the queue ahead of {cid}, which rests nowhere");
+        };
+        resting.queue_ahead = queue_ahead;
     }
 
     /// Holds `order` until its venue releases it, with `reservation` held against it: a market
@@ -495,6 +665,15 @@ impl OpenOrders {
     /// Whether any order is held on `instrument`.
     pub fn holds(&self, instrument: &InstrumentNameExchange) -> bool {
         self.held.contains_key(instrument)
+    }
+
+    /// Whether any order held on `instrument` is still working after `at`: one that does not retire
+    /// of its own accord at or before it (see [`RestingOrder::expires_at`]).
+    pub fn holds_past(&self, instrument: &InstrumentNameExchange, at: Timestamp) -> bool {
+        self.held_on(instrument)
+            .iter()
+            .filter_map(|cid| self.by_id.get(cid))
+            .any(|resting| resting.expires_at().is_none_or(|expiry| expiry > at))
     }
 
     /// The orders held on `instrument`, earliest arrival first, still held.
@@ -538,6 +717,14 @@ impl OpenOrders {
             .is_some_and(|resting| resting.order.price.is_some() && !self.unqueued.contains(cid))
     }
 
+    /// Whether the order resting under `cid` is still held until its instrument's next bar or
+    /// fresh observation: see [`hold`](Self::hold).
+    pub fn is_held(&self, cid: &ClientOrderId) -> bool {
+        self.by_id
+            .get(cid)
+            .is_some_and(|resting| self.held_on(&resting.order.key.instrument).contains(cid))
+    }
+
     /// The order resting under `cid`, with what is held against it.
     pub fn resting_order(&self, cid: &ClientOrderId) -> Option<&RestingOrder> {
         self.by_id.get(cid)
@@ -566,6 +753,22 @@ impl OpenOrders {
             .take_while(|(expiry, _)| *expiry <= now)
             .map(|(_, cid)| cid.clone())
             .collect()
+    }
+
+    /// Marks the order resting under `cid`, if one does, as queued for the open at `until`: see
+    /// [`RestingOrder::queued_until`]. Moves nothing on the book.
+    pub(crate) fn queue_until(&mut self, cid: &ClientOrderId, until: Timestamp) {
+        if let Some(resting) = self.by_id.get_mut(cid) {
+            resting.queued_until = Some(until);
+        }
+    }
+
+    /// Counts one more client amend made to the order resting under `cid`, if one does: see
+    /// [`RestingOrder::amends`]. Moves nothing on the book.
+    pub(crate) fn count_amend(&mut self, cid: &ClientOrderId) {
+        if let Some(resting) = self.by_id.get_mut(cid) {
+            resting.amends = resting.amends.saturating_add(1);
+        }
     }
 
     /// Gives each order with no deadline the one `deadline_for` answers for it, if any, and indexes
@@ -652,13 +855,23 @@ impl OpenOrders {
         instrument: &InstrumentNameExchange,
         side: Side,
     ) -> impl Iterator<Item = &OpenOrder> + '_ {
+        self.resting_entries(instrument, side)
+            .map(|resting| &resting.order)
+    }
+
+    /// [`resting`](Self::resting), each order with what the book keeps beside it, such as when it
+    /// joined its queue ([`RestingOrder::queued_at`]).
+    pub fn resting_entries(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+    ) -> impl Iterator<Item = &RestingOrder> + '_ {
         self.queues
             .get(&(instrument.clone(), side))
             .into_iter()
             .flat_map(|queue| queue.values())
             // `by_id` and `queues` are written only together, so a queued id is always present.
             .filter_map(|cid| self.by_id.get(cid))
-            .map(|resting| &resting.order)
     }
 
     /// Takes `order` out of the held index, if it is still there.
@@ -1303,6 +1516,102 @@ mod tests {
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
         }
+    }
+
+    /// `cid`'s state having filled `filled` of it, as the venue stamps it at `millis`.
+    fn filled_state(cid: &str, filled: Decimal, millis: i64) -> Open {
+        Open {
+            id: VenueOrderId::Assigned(OrderId::new(cid)),
+            time_exchange: at(millis),
+            filled_quantity: filled,
+        }
+    }
+
+    /// A part-filled order keeps the place it joined its queue in, ahead of an order that joined
+    /// after it, through further partial fills, the book's entries and a save and restore: the
+    /// stamp moves with each fill, the place does not.
+    #[test]
+    fn a_part_filled_order_keeps_its_place_through_fills_and_a_restore() {
+        let mut open = book([
+            order("first", Side::Buy, Some(dec!(100)), 1_000),
+            order("second", Side::Buy, Some(dec!(100)), 2_000),
+        ]);
+        let first = ClientOrderId::new("first");
+
+        open.record_partial_fill(
+            &first,
+            filled_state("first", dec!(0.25), 3_000),
+            Some(reservation(dec!(75))),
+        );
+
+        let resting = open.resting_order(&first).unwrap();
+        assert_eq!(resting.order.state.filled_quantity, dec!(0.25));
+        assert_eq!(resting.order.state.time_exchange, at(3_000));
+        assert_eq!(resting.reservation, Some(reservation(dec!(75))));
+        assert_eq!(resting.kept_place_since, Some(at(1_000)));
+        assert_eq!(resting.queued_at(), at(1_000));
+        assert_eq!(resting_cids(&open, Side::Buy), ["first", "second"]);
+
+        // A second part keeps the first place, not the first part's stamp.
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 4_000), None);
+        let resting = open.resting_order(&first).unwrap();
+        assert_eq!(resting.kept_place_since, Some(at(1_000)));
+        assert_eq!(resting.reservation, None);
+        assert_eq!(resting_cids(&open, Side::Buy), ["first", "second"]);
+
+        let saved = serde_json::to_string(&open.entries()).unwrap();
+        let restored =
+            OpenOrders::from_entries(serde_json::from_str::<Vec<OpenOrderEntry>>(&saved).unwrap())
+                .unwrap();
+        assert_eq!(resting_cids(&restored, Side::Buy), ["first", "second"]);
+        let resting = restored.resting_order(&first).unwrap();
+        assert_eq!(resting.order.state.filled_quantity, dec!(0.5));
+        assert_eq!(resting.queued_at(), at(1_000));
+    }
+
+    /// A part stamped at the instant its order joined needs no place kept: it is where it joined.
+    #[test]
+    fn a_part_filled_at_the_instant_the_order_joined_keeps_no_place() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+        let first = ClientOrderId::new("first");
+
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 1_000), None);
+
+        assert_eq!(open.resting_order(&first).unwrap().kept_place_since, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "which is not queued")]
+    fn a_partial_fill_of_an_order_that_is_not_queued_is_a_bug() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+
+        open.record_partial_fill(
+            &ClientOrderId::new("absent"),
+            filled_state("absent", dec!(0.5), 2_000),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "which is not a partial fill")]
+    fn a_partial_fill_that_fills_the_whole_order_is_a_bug() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+
+        open.record_partial_fill(
+            &ClientOrderId::new("first"),
+            filled_state("first", dec!(1), 2_000),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "which is not a partial fill")]
+    fn a_partial_fill_that_fills_no_more_than_before_is_a_bug() {
+        let mut open = book([order("first", Side::Buy, Some(dec!(100)), 1_000)]);
+        let first = ClientOrderId::new("first");
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 2_000), None);
+
+        open.record_partial_fill(&first, filled_state("first", dec!(0.5), 3_000), None);
     }
 
     #[test]

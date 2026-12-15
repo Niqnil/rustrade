@@ -41,7 +41,7 @@ use crate::{
     notice::{AccountNotice, NoticeKind},
 };
 use binance_sdk::margin_trading::{
-    rest_api::{KeepaliveUserDataStreamV2Params, RestApi},
+    rest_api::RestApi,
     websocket_streams::{MarginLevelStatusChange, OutboundAccountPosition},
 };
 use futures::{Sink, SinkExt as _, StreamExt as _};
@@ -91,11 +91,9 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) trait ListenKeys: Send + Sync + 'static {
     /// Get a listen key. Binance returns the account's current one while it is valid.
     fn start(&self) -> impl Future<Output = Result<String, UnindexedClientError>> + Send;
-    /// Extend the listen key's validity.
-    fn keepalive(
-        &self,
-        listen_key: &str,
-    ) -> impl Future<Output = Result<(), UnindexedClientError>> + Send;
+    /// Extend the validity of the account's listen key. The request names no key: an account has
+    /// one, the key [`start`](Self::start) returns.
+    fn keepalive(&self) -> impl Future<Output = Result<(), UnindexedClientError>> + Send;
 }
 
 /// [`ListenKeys`] over `/sapi/v2/margin/listen-key`, through binance-sdk's bindings.
@@ -125,14 +123,9 @@ impl ListenKeys for SapiListenKeys {
         })
     }
 
-    async fn keepalive(&self, listen_key: &str) -> Result<(), UnindexedClientError> {
-        let listen_key = listen_key.to_owned();
+    async fn keepalive(&self) -> Result<(), UnindexedClientError> {
         rest_call_with_retry(&self.rest, &self.rate_limiter, RequestKind::Query, |rest| {
-            let listen_key = listen_key.clone();
-            Box::pin(async move {
-                let params = KeepaliveUserDataStreamV2Params::builder(listen_key).build()?;
-                rest.keepalive_user_data_stream_v2(params).await
-            })
+            Box::pin(async move { rest.keepalive_user_data_stream_v2().await })
         })
         .await
         .map(drop)
@@ -1198,9 +1191,7 @@ impl<K: ListenKeys> MarginStream<K> {
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
-                match tokio::time::timeout(KEEPALIVE_TIMEOUT, self.keys.keepalive(&listen_key))
-                    .await
-                {
+                match tokio::time::timeout(KEEPALIVE_TIMEOUT, self.keys.keepalive()).await {
                     Ok(Ok(())) => debug!("BinanceMargin listen key kept alive"),
                     Ok(Err(e)) => warn!(
                         error = %redact_listen_key(&e.to_string(), &listen_key),
@@ -1380,7 +1371,7 @@ mod tests {
         order::{
             ConditionalFamily, OrderKind, TrailingOffsetType,
             id::ClientOrderId,
-            state::{ActiveOrderState, OrderState},
+            state::{ActiveOrderState, EndReason, InactiveOrderState, OrderState},
         },
     };
     use binance_sdk::common::config::ConfigurationRestApi;
@@ -1856,10 +1847,63 @@ mod tests {
         assert_eq!(buf.len(), 1);
         match &buf[0].kind {
             AccountEventKind::OrderCancelled(resp) => {
-                assert!(resp.state.is_ok());
+                // Not `Requested`: a margin `CANCELED` may be a forced liquidation's.
+                assert!(
+                    matches!(&resp.state, Ok(cancelled) if cancelled.reason.is_none()),
+                    "{:?}",
+                    resp.state
+                );
                 assert_eq!(resp.key.cid, ClientOrderId::new("cid-3"));
             }
             other => panic!("expected OrderCancelled, got {other:?}"),
+        }
+    }
+
+    /// The expiry the margin stream reports, cross and isolated: an `OrderSnapshot` of the order
+    /// as expired, with its reason, an IOC remainder by `eR`, self-trade prevention by its status
+    /// alone. The isolated frame carries `is: true` and an empty `d`, as margin frames do.
+    #[test]
+    fn margin_ws_expiry_reports_an_expired_snapshot_with_its_reason() {
+        let ioc = serde_json::json!({
+            "e": "executionReport", "s": "BTCUSDT", "S": "BUY", "o": "LIMIT", "f": "IOC",
+            "x": "EXPIRED", "X": "EXPIRED", "eR": "UNFILLED_IOC_QUANTITY_EXPIRED",
+            "i": 8_i64, "c": "cid-3", "C": "", "d": "", "p": "48000", "q": "1", "z": "0.25",
+            "T": 1_700_000_000_000_i64,
+        });
+        let prevented = serde_json::json!({
+            "e": "executionReport", "s": "BTCUSDT", "S": "SELL", "o": "LIMIT", "f": "GTC",
+            "x": "TRADE_PREVENTION", "X": "EXPIRED_IN_MATCH", "v": 77_i64,
+            "i": 9_i64, "c": "cid-4", "C": "", "d": "", "p": "48000", "q": "1", "z": "0",
+            "T": 1_700_000_000_000_i64,
+        });
+        for (event, cid, filled, reason) in [
+            (ioc, "cid-3", dec!(0.25), EndReason::ImmediateUnfilled),
+            (prevented, "cid-4", dec!(0), EndReason::SelfTradePrevention),
+        ] {
+            for (frame, account) in [
+                (push(event.clone()), StreamAccount::Cross),
+                (push_isolated("BTCUSDT", event.clone()), isolated()),
+            ] {
+                let (events, messages) = log_messages(|| delivered(&frame, &account));
+                assert_eq!(events.len(), 1, "{cid}: {events:?}");
+                let AccountEventKind::OrderSnapshot(snapshot) = &events[0].kind else {
+                    panic!("{cid}: expected OrderSnapshot, got {:?}", events[0].kind);
+                };
+                assert_eq!(snapshot.0.order.key.cid, ClientOrderId::new(cid));
+                let OrderState::Inactive(InactiveOrderState::Expired(expired)) =
+                    &snapshot.0.order.state
+                else {
+                    panic!("{cid}: expected Expired, got {:?}", snapshot.0.order.state);
+                };
+                assert_eq!(expired.filled_quantity, Some(filled), "{cid}");
+                assert_eq!(expired.reason, Some(reason.clone()), "{cid}");
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|m| m.contains("reporting it as cancelled")),
+                    "{cid}: no fallback: {messages:?}"
+                );
+            }
         }
     }
 
@@ -2796,9 +2840,11 @@ mod tests {
 
     // -- The session -----------------------------------------------------------------------------
 
-    /// Hands out `key-1`, `key-2`, … and counts keepalives. With `cooldown_from` set, handing out
-    /// any key after the first starts a 60 s rate-limit cooldown on it, as a refusal elsewhere
-    /// on the same tracker would while the key request ran.
+    /// Hands out `key-1`, `key-2`, … and records, at each keepalive, the key last handed out: the
+    /// account's one key, which is the one Binance's keepalive extends. The record pins when
+    /// keepalives are sent, not which session sent them. With `cooldown_from` set,
+    /// handing out any key after the first starts a 60 s rate-limit cooldown on it, as a refusal
+    /// elsewhere on the same tracker would while the key request ran.
     #[derive(Default)]
     struct FakeKeys {
         issued: Mutex<u32>,
@@ -2816,8 +2862,12 @@ mod tests {
             Ok(format!("key-{issued}"))
         }
 
-        async fn keepalive(&self, listen_key: &str) -> Result<(), UnindexedClientError> {
-            self.keepalives.lock().unwrap().push(listen_key.to_owned());
+        async fn keepalive(&self) -> Result<(), UnindexedClientError> {
+            let issued = *self.issued.lock().unwrap();
+            self.keepalives
+                .lock()
+                .unwrap()
+                .push(format!("key-{issued}"));
             Ok(())
         }
     }
@@ -2899,25 +2949,25 @@ mod tests {
         ));
     }
 
-    /// A keepalive is a `PUT` naming the key, and one Binance refuses is an error.
+    /// A keepalive is a `PUT` that names no key, and one Binance refuses is an error.
     #[tokio::test]
-    async fn a_keepalive_puts_the_key_and_reports_a_refusal() {
+    async fn a_keepalive_puts_no_key_and_reports_a_refusal() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
-            matchers::{method, path, query_param},
+            matchers::{method, path, query_param_is_missing},
         };
 
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/sapi/v2/margin/listen-key"))
-            .and(query_param("listenKey", "lk-1"))
+            .and(query_param_is_missing("listenKey"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .up_to_n_times(1)
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/sapi/v2/margin/listen-key"))
-            .and(query_param("listenKey", "lk-gone"))
             .respond_with(ResponseTemplate::new(400).set_body_json(
                 serde_json::json!({ "code": -1125, "msg": "This listenKey does not exist." }),
             ))
@@ -2925,8 +2975,8 @@ mod tests {
             .await;
         let keys = sapi_listen_keys(&server);
 
-        keys.keepalive("lk-1").await.unwrap();
-        assert!(keys.keepalive("lk-gone").await.is_err());
+        keys.keepalive().await.unwrap();
+        assert!(keys.keepalive().await.is_err());
     }
 
     /// A stream for `account` reading `url`, with no instruments to recover, so that its REST

@@ -60,10 +60,11 @@ fn cancelled_cids(events: &[UnindexedAccountEvent]) -> Vec<String> {
         .map(|order| {
             assert!(
                 matches!(
-                    order.state,
-                    OrderState::Inactive(InactiveOrderState::Cancelled(_))
+                    &order.state,
+                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+                        if cancelled.reason == Some(EndReason::CorporateAction)
                 ),
-                "a split reports each order cancelled: {order:?}"
+                "a split reports each order cancelled, for the corporate action: {order:?}"
             );
             order.key.cid.to_string()
         })
@@ -100,6 +101,7 @@ fn a_split_cancels_every_order_on_its_instrument_releasing_each_hold() {
     };
     assert_eq!(state.time_exchange, time(5), "stamped at the split");
     assert_eq!(state.filled_quantity, Some(Decimal::ZERO));
+    assert_eq!(state.reason, Some(EndReason::CorporateAction));
     assert!(venue.orders_open(&[]).unwrap().is_empty());
 }
 
@@ -186,6 +188,28 @@ fn after_a_split_a_market_order_is_refused_rather_than_held_for_the_next_bar() {
         other => panic!("expected the market order refused, got: {other:?}"),
     }
     assert!(venue.account.orders().is_empty());
+}
+
+/// A split restates the volume of the bar the venue holds as it restates a size: multiplied by the
+/// ratio, as the same trading counted in the new shares.
+#[test]
+fn a_split_restates_the_held_bars_volume() {
+    let mut venue = quoted_venue();
+    advance(&mut venue, time(2));
+    let _ = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("49000", "49100")).with_bar(Some(
+            MarketBar::new(d("49000"), d("49200"), d("48900"), d("49050"))
+                .with_volume(Some(d("10"))),
+        )),
+        time(2),
+    );
+
+    let _ = apply_split(&mut venue, "split-1", 3);
+
+    let bar = venue.market(&instrument_name()).unwrap().bar.unwrap();
+    assert_eq!(bar.volume, Some(d("20")));
+    assert_eq!(bar.close, d("24525"));
 }
 
 #[test]
@@ -1431,6 +1455,46 @@ mod options_on_the_equity {
             ))) => assert!(reason.contains("since a split"), "{reason}"),
             other => panic!("expected the market order refused, got: {other:?}"),
         }
+    }
+
+    /// The inputs to a banded option's reference price are restated with its market, so its band
+    /// stays around its price at the new scale.
+    #[test]
+    fn a_standard_split_restates_a_banded_option_s_reference() {
+        use crate::rules::{
+            Multipliers, OrderRules, ReferenceBand, ReferenceSource, SideMultipliers,
+        };
+
+        let band = ReferenceBand::new(
+            SideMultipliers::new(
+                Multipliers::new(Some(d("0.5")), Some(d("1.2"))),
+                Multipliers::OFF,
+            ),
+            SideMultipliers::default(),
+        )
+        .with_reference(ReferenceSource::TradeMean {
+            window: std::time::Duration::from_secs(300),
+        });
+        let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+            *config = config.clone().with_order_rules(
+                option_name(),
+                OrderRules::default().with_reference_band(band),
+            );
+        });
+        let _ = venue.apply_market(
+            &option_name(),
+            MarketObservation::new(MarketSnapshot::default())
+                .with_trade(Some(MarketTrade::new(d("1.5")))),
+            time(2),
+        );
+
+        let _ = split_spy(&mut venue, "split-1", "2", 5);
+
+        let band = venue.reference_band(&option_name()).unwrap();
+        assert_eq!(
+            venue.reference_price(&option_name(), &band, time(5)),
+            Some(d("0.75"))
+        );
     }
 
     #[test]

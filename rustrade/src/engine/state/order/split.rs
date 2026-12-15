@@ -214,6 +214,7 @@ fn split_state(state: &ActiveOrderState, ratio: Decimal) -> Option<ActiveOrderSt
                     None => None,
                 },
                 time_sent: cancel.time_sent,
+                open_sent: cancel.open_sent,
             })
         }
         ActiveOrderState::AmendInFlight(amend) => ActiveOrderState::AmendInFlight(AmendInFlight {
@@ -452,12 +453,28 @@ mod tests {
                 ActiveOrderState::Open(open(dec!(6))),
             ),
             (
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(open(dec!(3))), TIME)),
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(Some(open(dec!(6))), TIME)),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open(dec!(3))),
+                    TIME,
+                    None,
+                )),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    Some(open(dec!(6))),
+                    TIME,
+                    None,
+                )),
             ),
             (
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME)),
-                ActiveOrderState::CancelInFlight(CancelInFlight::new(None, TIME)),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    None,
+                    TIME,
+                    Some(Timestamp::MIN),
+                )),
+                ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                    None,
+                    TIME,
+                    Some(Timestamp::MIN),
+                )),
             ),
             (
                 ActiveOrderState::AmendInFlight(AmendInFlight::new(

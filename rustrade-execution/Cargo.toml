@@ -1,6 +1,6 @@
 [package]
 name = "rustrade-execution"
-version = "0.24.0"
+version = "0.25.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -39,6 +39,13 @@ binance = [
     # configuration takes, which hands over a reqwest 0.12 `ClientBuilder`. No new crate enters the
     # graph: it is the SDK's own reqwest.
     "dep:reqwest012",
+    # To give binance-sdk's REST client and WebSocket a rustls + aws-lc-rs TLS that prefers a
+    # post-quantum key exchange, verified against the system's trust store. No new crate enters
+    # the graph: reqwest's own `rustls` feature already builds rustls and the platform verifier,
+    # and binance-sdk builds tokio-tungstenite 0.26.
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:tokio-tungstenite026",
 ]
 ibkr = [
     "dep:ibapi",
@@ -104,11 +111,29 @@ reqwest = { workspace = true, optional = true } # HTTP client for Alpaca REST AP
 # `margin_trading` is bundled with `spot` under the single `binance` feature (one feature per
 # exchange, matching alpaca/ibkr/hyperliquid). It ships ahead of the BinanceMargin client being
 # fully wired so spot + margin compile together; spot-only users pay the margin module's build cost.
-binance-sdk = { version = "=78.3.0", features = ["spot", "margin_trading"], optional = true }
+# No default features, so the SDK's `openssl-tls` (system OpenSSL) is not built. It still needs
+# one TLS feature: its configuration builder makes a placeholder reqwest client before the
+# `HttpAgent` replaces it, and reqwest's provider-less rustls panics on that without a process
+# default provider. `rustls-tls-aws-lc-rs` installs aws-lc-rs as that default when none is set,
+# and is the SDK's fallback TLS when `client::binance::tls` cannot build its own.
+binance-sdk = { version = "=81.2.0", default-features = false, features = ["spot", "margin_trading", "rustls-tls-aws-lc-rs"], optional = true }
 anyhow = { workspace = true, optional = true }                              # Required: binance-sdk's public API returns anyhow::Result
 # The reqwest major binance-sdk builds its client with, to name `redirect::Policy` for it. Keep it
 # on the SDK's major on each SDK bump: on a mismatch the `HttpAgent` closure no longer compiles.
-reqwest012 = { package = "reqwest", version = "0.12", default-features = false, optional = true }
+# `rustls-tls-manual-roots-no-provider` builds its rustls backend (no provider, no roots) so the
+# agent can hand it a preconfigured config; the roots and the provider come with that config.
+reqwest012 = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"], optional = true }
+# The TLS handed to binance-sdk (see `client::binance::tls`). `aws_lc_rs` for its post-quantum
+# key exchange; no default features, so `logging` stays off for the whole graph, and so does
+# `prefer-post-quantum` on a lock before 0.23.48 (a no-op from 0.23.48). The group order is set
+# in code, for those earlier locks.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+# The tokio-tungstenite major binance-sdk connects its WebSocket with, to name its
+# `Connector::Rustls`. Keep it on the SDK's major on each SDK bump. The rustls feature adds the
+# variant, and its compiled-in roots join the system's (the SDK's `rustls-tls-native-roots`) in
+# the SDK's fallback WebSocket TLS, used only when `client::binance::tls` cannot build its own.
+tokio-tungstenite026 = { package = "tokio-tungstenite", version = "0.26", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 
 # Shared between "alpaca" and "binance" features
 serde_json = { workspace = true, optional = true }
@@ -116,7 +141,7 @@ lru = { workspace = true }         # Event deduplication cache for reconnect res
 parking_lot = { workspace = true } # Lighter mutex for dedup cache (no poisoning, no OS thread park)
 
 # IBKR (optional, behind "ibkr" feature)
-ibapi = { version = "=5.7.0", optional = true, default-features = false, features = [
+ibapi = { version = "=5.8.0", optional = true, default-features = false, features = [
     "sync",
 ] }
 # Only for `TimeZone::name` on the gateway's zone (`ibapi`'s `Client::time_zone`), a `time-tz`

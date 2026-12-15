@@ -513,7 +513,7 @@ where
 /// | Interactive Brokers | [`Liquidation`](Self::Liquidation), [`External`](Self::External) (opt-in), `Order` |
 /// | Binance Spot / Margin | `Order` only |
 /// | Hyperliquid | `Order` only |
-/// | Alpaca | `Order` on fills; [`Expiry`](Self::Expiry), [`Exercise`](Self::Exercise), [`Assignment`](Self::Assignment) and [`External`](Self::External) from `AlpacaClient::fetch_option_events` |
+/// | Alpaca | [`Liquidation`](Self::Liquidation), `Order` on fills; [`Expiry`](Self::Expiry), [`Exercise`](Self::Exercise), [`Assignment`](Self::Assignment) and [`External`](Self::External) from `AlpacaClient::fetch_option_events` |
 /// | [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) | [`Liquidation`](Self::Liquidation) (opt-in), [`Expiry`](Self::Expiry), [`Exercise`](Self::Exercise), [`Assignment`](Self::Assignment), `Order` |
 /// | The `rustrade` engine's expiry settlement | [`Expiry`](Self::Expiry) |
 ///
@@ -524,8 +524,11 @@ where
 ///   its order. `BinanceMargin::fetch_forced_liquidations` reads the margin orders Binance placed
 ///   to liquidate the account, for a caller to match against its fills.
 /// - **Hyperliquid** fills carry a liquidation marker, but the SDK this crate uses drops it.
-/// - **Alpaca** marks no liquidation. Option assignment, exercise and expiry are account
-///   activities, which this crate does not read.
+/// - **Alpaca** marks an order it placed itself, such as its sale of an in-the-money option on
+///   the option's expiry day, and its fills are reported as `Liquidation`. The mark is not in
+///   Alpaca's documentation, so it rests on observed behaviour. Another API client's fill is
+///   `Order`. Option assignment, exercise and expiry are account activities, which
+///   `AlpacaClient::fetch_option_events` reads.
 /// - The **simulated venue** reports the forced trades of a spot margin liquidation, which
 ///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation) opts into, and the sale of a
 ///   long option the account cannot afford to exercise, which

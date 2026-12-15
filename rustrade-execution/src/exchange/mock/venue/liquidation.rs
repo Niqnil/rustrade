@@ -13,7 +13,7 @@ use crate::{
     fill::FillContext,
     margin::{MarginEffect, SpotMarginLiquidation},
     notice::{AccountNotice, NoticeKind},
-    order::id::StrategyId,
+    order::{id::StrategyId, state::EndReason},
     trade::{TimeSource, Trade, TradeOrigin},
 };
 use jiff::Timestamp;
@@ -186,7 +186,7 @@ impl SimulatedVenue {
             events.push(self.notice(NoticeKind::Liquidation, Some(level), time_exchange));
         }
 
-        self.cancel_orders(|_| true, time_exchange, events);
+        self.cancel_orders(|_| true, time_exchange, &EndReason::Liquidation, events);
         // Valued after the cancels, so the fee is charged on what the liquidation repaid, not on
         // the loans the cancelled orders gave back.
         let debt_before = self.debt_in();

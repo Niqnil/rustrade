@@ -392,7 +392,7 @@ fn map_position_keys<AssetFrom, AssetTo, InstrumentFrom, InstrumentTo, Error>(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
-    use crate::engine::state::position::PositionSeed;
+    use crate::engine::state::{builder::EngineStateBuildError, position::PositionSeed};
     use jiff::Timestamp;
     use rust_decimal_macros::dec;
     use rustrade_execution::{
@@ -779,19 +779,23 @@ mod tests {
         unknown_instrument[0].position.instrument = InstrumentNameInternal::new("nope");
         assert_eq!(
             build(unknown_instrument),
-            Err(PositionSeedError::UnknownInstrument {
-                instrument: InstrumentNameInternal::new("nope")
-            })
+            Err(EngineStateBuildError::Position(
+                PositionSeedError::UnknownInstrument {
+                    instrument: InstrumentNameInternal::new("nope")
+                }
+            ))
         );
 
         let mut unknown_asset = saved.clone();
         unknown_asset[0].position.fees_exit.asset = AssetNameInternal::new("bnb");
         assert_eq!(
             build(unknown_asset),
-            Err(PositionSeedError::UnknownAsset {
-                instrument: spot(),
-                asset: AssetNameInternal::new("bnb")
-            })
+            Err(EngineStateBuildError::Position(
+                PositionSeedError::UnknownAsset {
+                    instrument: spot(),
+                    asset: AssetNameInternal::new("bnb")
+                }
+            ))
         );
 
         for quantity_abs in [Decimal::ZERO, dec!(-1)] {
@@ -799,10 +803,12 @@ mod tests {
             empty[0].position.quantity_abs = quantity_abs;
             assert_eq!(
                 build(empty),
-                Err(PositionSeedError::NonPositiveQuantity {
-                    instrument: spot(),
-                    quantity_abs
-                })
+                Err(EngineStateBuildError::Position(
+                    PositionSeedError::NonPositiveQuantity {
+                        instrument: spot(),
+                        quantity_abs
+                    }
+                ))
             );
         }
     }
@@ -819,10 +825,12 @@ mod tests {
             .map(|_| ());
         assert_eq!(
             twice,
-            Err(PositionSeedError::DuplicateSlot {
-                instrument: spot(),
-                position_id: PositionId::NETTING
-            })
+            Err(EngineStateBuildError::Position(
+                PositionSeedError::DuplicateSlot {
+                    instrument: spot(),
+                    position_id: PositionId::NETTING
+                }
+            ))
         );
 
         let mut hedged = saved;
@@ -833,10 +841,12 @@ mod tests {
             .map(|_| ());
         assert_eq!(
             refused,
-            Err(PositionSeedError::PositionIdInNetting {
-                instrument: spot(),
-                position_id: PositionId::new("slot")
-            })
+            Err(EngineStateBuildError::Position(
+                PositionSeedError::PositionIdInNetting {
+                    instrument: spot(),
+                    position_id: PositionId::new("slot")
+                }
+            ))
         );
         let in_hedging = EngineState::builder(&instruments, (), |_| ())
             .oms_mode(OmsMode::Hedging)
@@ -850,6 +860,59 @@ mod tests {
                 .position
                 .positions
                 .contains_key(&PositionId::new("slot"))
+        );
+    }
+
+    /// A live hedging engine can list one order in two open positions (a late fill it can no
+    /// longer route opens one of its own), so a checkpoint holding that is restored, unlike seeds
+    /// sharing an order. A seed sharing an order with a restored position is accepted too: seeds
+    /// are checked before any position is restored.
+    #[test]
+    fn restored_hedging_positions_may_share_an_entering_order() {
+        let instruments = instruments();
+        let saved = traded_state(&instruments).position_checkpoints(spot_exchange(&instruments));
+        let shared: Vec<PositionCheckpoint> = ["a", "b"]
+            .into_iter()
+            .map(|slot| {
+                let mut checkpoint = saved[0].clone();
+                checkpoint.position_id = PositionId::new(slot);
+                checkpoint
+            })
+            .collect();
+
+        let state = EngineState::builder(&instruments, (), |_| ())
+            .oms_mode(OmsMode::Hedging)
+            .restored_positions(shared)
+            .try_build::<()>()
+            .unwrap();
+
+        let positions = &state.instruments.instrument(&spot()).position.positions;
+        for slot in ["a", "b"] {
+            assert_eq!(
+                positions[&PositionId::new(slot)].orders_enter,
+                [OrderId::new("o1"), OrderId::new("o2")]
+            );
+        }
+
+        let mut restored = saved[0].clone();
+        restored.position_id = PositionId::new("restored");
+        let seed = PositionSeed::new(SPOT, Side::Buy, dec!(1), dec!(50_000), time(900))
+            .with_position_id(PositionId::new("seeded"))
+            .with_orders_enter([OrderId::new("o1")]);
+        let mixed = EngineState::builder(&instruments, (), |_| ())
+            .oms_mode(OmsMode::Hedging)
+            .positions([seed])
+            .restored_positions([restored])
+            .try_build::<()>()
+            .unwrap();
+        assert_eq!(
+            mixed
+                .instruments
+                .instrument(&spot())
+                .position
+                .positions
+                .len(),
+            2
         );
     }
 }

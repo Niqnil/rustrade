@@ -1,7 +1,8 @@
 //! Error mapping for Hyperliquid SDK errors to rustrade-execution error types.
 
 use crate::error::{
-    ApiError, ConnectivityError, UnindexedApiError, UnindexedClientError, UnindexedOrderError,
+    ApiError, ConnectivityError, OpenRefusal, UnindexedApiError, UnindexedClientError,
+    UnindexedOrderError,
 };
 use rustrade_instrument::instrument::name::InstrumentNameExchange;
 use smol_str::SmolStr;
@@ -191,8 +192,22 @@ pub(super) fn order_outcome_unknown(why: &str) -> UnindexedOrderError {
 /// - a spot order's "Order has insufficient spot balance to trade" and the
 ///   `insufficientSpotBalanceRejected` status.
 ///
+/// Three refusals of an order's terms against the market are [`ApiError::OpenRefused`], by status
+/// or by a phrase of the text, which carries a suffix such as `asset=3` and is matched
+/// without regard to case:
+/// - [`OpenRefusal::WouldTakeLiquidity`]: the `badAloPxRejected` status, or "Post only order would
+///   have immediately matched, bbo was ...";
+/// - [`OpenRefusal::ImmediateUnfilled`]: the `iocCancelRejected` status, or "Order could not
+///   immediately match against any resting orders.";
+/// - [`OpenRefusal::InsufficientLiquidity`]: the `marketOrderNoLiquidityRejected` status, or "No
+///   liquidity available for market order". The client refuses a plain market order before
+///   sending it, so this arises for a triggered market order.
+///
+/// The variant names the rule, and the venue's text is not kept in it; the placement answer's
+/// text, which for a post-only order also gives the best bid and offer, is logged.
+///
 /// Anything else (minimum notional, reduce-only, open-interest caps, oracle, margin-tier limit,
-/// ...) is [`ApiError::OrderRejected`]. Either way the venue's text is kept.
+/// ...) is [`ApiError::OrderRejected`], and the venue's text is kept.
 pub(super) fn order_rejection(reason: String) -> UnindexedApiError {
     let lower = reason.to_ascii_lowercase();
     let short_of_funds = matches!(
@@ -201,7 +216,21 @@ pub(super) fn order_rejection(reason: String) -> UnindexedApiError {
     ) || lower.contains("insufficient margin")
         || lower.contains("insufficient spot balance");
     if short_of_funds {
-        ApiError::BalanceInsufficient(None, reason)
+        return ApiError::BalanceInsufficient(None, reason);
+    }
+
+    if reason == "badAloPxRejected"
+        || lower.contains("post only order would have immediately matched")
+    {
+        ApiError::OpenRefused(OpenRefusal::WouldTakeLiquidity)
+    } else if reason == "iocCancelRejected"
+        || lower.contains("order could not immediately match against any resting orders")
+    {
+        ApiError::OpenRefused(OpenRefusal::ImmediateUnfilled)
+    } else if reason == "marketOrderNoLiquidityRejected"
+        || lower.contains("no liquidity available for market order")
+    {
+        ApiError::OpenRefused(OpenRefusal::InsufficientLiquidity)
     } else {
         ApiError::OrderRejected(reason)
     }
@@ -349,14 +378,77 @@ mod tests {
             "positionIncreaseAtOpenInterestCapRejected",
             "oracleRejected",
             "perpMaxPositionRejected",
-            "marketOrderNoLiquidityRejected",
-            "badAloPxRejected",
+            "badTriggerPxRejected",
             "Order must have minimum value of $10.",
         ] {
             assert_eq!(
                 order_rejection(reason.to_owned()),
                 ApiError::OrderRejected(reason.to_owned()),
                 "{reason}"
+            );
+        }
+    }
+
+    /// An order the market would have filled at once, a post-only one, or an immediate one that
+    /// found nothing to trade, is a refusal a caller acts on, by the status or by the text, which
+    /// carries a suffix (as the testnet answers it) and may differ in case.
+    #[test]
+    fn a_refusal_of_the_orders_terms_against_the_market_is_an_open_refusal() {
+        for (reason, refusal) in [
+            ("badAloPxRejected", OpenRefusal::WouldTakeLiquidity),
+            (
+                "Post only order would have immediately matched, bbo was 47747@47756. asset=3",
+                OpenRefusal::WouldTakeLiquidity,
+            ),
+            (
+                "POST ONLY ORDER WOULD HAVE IMMEDIATELY MATCHED, BBO WAS 1@2. ASSET=3",
+                OpenRefusal::WouldTakeLiquidity,
+            ),
+            ("iocCancelRejected", OpenRefusal::ImmediateUnfilled),
+            (
+                "Order could not immediately match against any resting orders. asset=3",
+                OpenRefusal::ImmediateUnfilled,
+            ),
+            (
+                "order could not immediately match against any resting orders.",
+                OpenRefusal::ImmediateUnfilled,
+            ),
+            (
+                "marketOrderNoLiquidityRejected",
+                OpenRefusal::InsufficientLiquidity,
+            ),
+            (
+                "No liquidity available for market order. asset=3",
+                OpenRefusal::InsufficientLiquidity,
+            ),
+        ] {
+            assert_eq!(
+                order_rejection(reason.to_owned()),
+                ApiError::OpenRefused(refusal),
+                "{reason}"
+            );
+        }
+    }
+
+    /// Through the placement answer's path too, where the instrument-not-found check reads the
+    /// text first and must not take these.
+    #[test]
+    fn a_placement_answer_that_refuses_the_terms_is_an_open_refusal() {
+        let instrument = InstrumentNameExchange::from("BTC-USDC-PERP");
+        for (text, expected) in [
+            (
+                "Post only order would have immediately matched, bbo was 47747@47756. asset=3",
+                OpenRefusal::WouldTakeLiquidity,
+            ),
+            (
+                "Order could not immediately match against any resting orders. asset=3",
+                OpenRefusal::ImmediateUnfilled,
+            ),
+        ] {
+            assert_eq!(
+                refusal(text.to_owned(), &instrument),
+                UnindexedOrderError::Rejected(ApiError::OpenRefused(expected)),
+                "{text}"
             );
         }
     }

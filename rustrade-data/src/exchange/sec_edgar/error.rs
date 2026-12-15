@@ -27,7 +27,7 @@ pub enum SecEdgarError {
     #[error("SEC throttled the request (HTTP 429): {message}")]
     Throttled { message: String },
 
-    /// No such company or filing (HTTP 404): for a company, a CIK that SEC does not know.
+    /// No such company or index page (HTTP 404): for a company, a CIK that SEC does not know.
     #[error("SEC has no such resource (HTTP 404): {url}")]
     NotFound { url: String },
 

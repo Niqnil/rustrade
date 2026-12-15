@@ -13,6 +13,7 @@
 
 use crate::{
     margin::MarginEffect,
+    market::VenueTradingState,
     order::{TimeInForce, id::ClientOrderId},
 };
 use derive_more::{Constructor, Display};
@@ -356,7 +357,8 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// does not say why: the order may have been cancelled, filled or expired, or never placed.
     ///
     /// Binance answers `-2011` "Unknown order sent." and `-2013` "Order does not exist." this way,
-    /// and Hyperliquid "Order was never placed, already canceled, or filled." Unlike
+    /// Hyperliquid "Order was never placed, already canceled, or filled.", and Alpaca a 422 naming
+    /// a status that is not an end (`order is already in "replaced" state`). Unlike
     /// [`OrderAlreadyCancelled`](Self::OrderAlreadyCancelled) and
     /// [`OrderAlreadyFullyFilled`](Self::OrderAlreadyFullyFilled), it does not say how the order
     /// ended, so it may have filled: look the order up
@@ -365,7 +367,8 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// cancelled. The `String` carries the venue's message.
     ///
     /// A venue may answer another request on an existing order the same way (Binance does, for an
-    /// amend or the cancel leg of a cancel-replace). There it means the request was not applied
+    /// amend or the cancel leg of a cancel-replace, and IBKR's 104 refuses an amend of an order
+    /// that has filled or been cancelled). There it means the request was not applied
     /// because the order is not live, and how it ended is equally unknown.
     ///
     /// Not transient — do not retry the cancel.
@@ -429,22 +432,71 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     #[error("borrow rejected: {0}")]
     BorrowRejected(BorrowReject),
 
-    /// Order refused because part of it would open or increase a position, under a venue rule that
-    /// takes only orders that close one. An order that only closes is not refused this way.
+    /// Order refused on arrival by a venue rule that [`OpenRefusal`] names: the venue's cutoff on
+    /// an option's expiry day, a post-only order the market would have filled at once, or an
+    /// immediate order that found nothing to trade.
     ///
-    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that reducing the
-    /// position is still allowed, and from [`BalanceInsufficient`](Self::BalanceInsufficient):
-    /// the account could pay for the order. [`OpenRefusal`] says which rule refused it.
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can act on the rule: only
+    /// [`OpenRefusal::ExpiryDayCutoff`] means that part of the order would open or increase a
+    /// position and that an order that only closes it may still be accepted. It is distinct from
+    /// [`BalanceInsufficient`](Self::BalanceInsufficient) too: the account could pay for the order.
     ///
-    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), under its
-    /// [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff). Other clients report such refusals as
-    /// [`OrderRejected`](Self::OrderRejected) until their venue's wording is confirmed, so a caller
-    /// trading live must handle that refusal there too.
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) for every
+    /// [`OpenRefusal`], under its [`ExpiryDayCutoff`](crate::expiry::ExpiryDayCutoff),
+    /// [`PostOnlyCrossing`](crate::fill::PostOnlyCrossing) and
+    /// [`ImmediateRemainder`](crate::fill::ImmediateRemainder); by the Binance spot and margin
+    /// clients for [`OpenRefusal::WouldTakeLiquidity`] (its wording confirmed on spot; margin
+    /// reads the same classifier); and by the Hyperliquid client for
+    /// [`OpenRefusal::WouldTakeLiquidity`], [`OpenRefusal::ImmediateUnfilled`] and
+    /// [`OpenRefusal::InsufficientLiquidity`]. Other clients report such refusals as
+    /// [`OrderRejected`](Self::OrderRejected) until their venue's wording is confirmed, so a
+    /// caller trading live must handle that refusal there too.
     ///
-    /// Not transient while the rule holds — the same order fails identically. An order that only
-    /// closes the position may be accepted.
+    /// Not transient while the rule holds, which depends on the refusal:
+    /// [`OpenRefusal::ExpiryDayCutoff`] holds until the venue's rule changes, so the same order
+    /// fails identically; the others follow the book, so the same order may be taken once the
+    /// market moves, and a post-only order can be re-priced and sent again.
     #[error("open refused: {0}")]
     OpenRefused(OpenRefusal),
+
+    /// Order or amend refused because the instrument is not trading now: halted, paused, or
+    /// quoting only. The message names the instrument and the venue.
+    ///
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that the same
+    /// order may be taken once the instrument trades again, and from
+    /// [`InstrumentInvalid`](Self::InstrumentInvalid): the instrument exists and still trades.
+    /// A cancel is never refused this way.
+    ///
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) under
+    /// [`HaltPolicy::Reject`](crate::fill::HaltPolicy::Reject), and under
+    /// [`HaltPolicy::Hold`](crate::fill::HaltPolicy::Hold) for an immediate-or-cancel or
+    /// fill-or-kill order. Other clients report a venue's refusal of an order on a halted
+    /// instrument as [`OrderRejected`](Self::OrderRejected) until their venue's wording is
+    /// confirmed, so a caller trading live must handle that refusal there too.
+    ///
+    /// Not transient while the state holds: the same request fails identically until the venue
+    /// reports the instrument trading again.
+    #[error("instrument not trading ({0}): {1}")]
+    NotTrading(VenueTradingState, String),
+
+    /// Order or amend refused because its limit price is beyond the instrument's price band, such
+    /// as a Limit Up-Limit Down band: a buy above the band's upper limit, or a sell below its
+    /// lower one. The [`BoundsViolation`] names the band's limit and the order's price.
+    ///
+    /// Distinct from [`OrderRejected`](Self::OrderRejected) so a caller can tell that the same
+    /// order may be taken once the band moves, and from
+    /// [`OrderError::OutOfBounds`], the instrument's
+    /// standing limits: a band moves with the market.
+    ///
+    /// Reported by the [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) under
+    /// [`BandPolicy::Reject`](crate::fill::BandPolicy::Reject). Other clients report a venue's
+    /// refusal of an order outside its band as [`OrderRejected`](Self::OrderRejected) until their
+    /// venue's wording is confirmed, so a caller trading live must handle that refusal there too.
+    ///
+    /// Not transient while the band holds: the same request fails identically until the band
+    /// moves.
+    #[error("outside the price band: {0}")]
+    OutsidePriceBand(BoundsViolation),
 
     /// An instruction about how a held option is exercised was refused: see
     /// [`OptionExerciseClient`](crate::client::OptionExerciseClient). [`ExerciseRefusal`] says
@@ -477,7 +529,7 @@ impl<AssetKey, InstrumentKey> ApiError<AssetKey, InstrumentKey> {
     }
 }
 
-/// Which rule refused an order that would open or increase a position, as carried by
+/// Which venue rule refused an order request on arrival, as carried by
 /// [`ApiError::OpenRefused`].
 #[non_exhaustive]
 #[derive(
@@ -495,6 +547,40 @@ pub enum OpenRefusal {
         /// The instant from which the venue refuses the option's opening orders.
         cutoff: Timestamp,
     },
+
+    /// A post-only order the market would have filled at once: it asked never to take liquidity,
+    /// and the venue refuses it rather than place it. Re-price it and send it again.
+    ///
+    /// Reported by the simulated venue under
+    /// [`PostOnlyCrossing::Refused`](crate::fill::PostOnlyCrossing::Refused), and by the Binance
+    /// spot and margin and Hyperliquid clients.
+    ///
+    /// Holds only while the market stays where it was.
+    #[error("a post-only order would have taken liquidity at once")]
+    WouldTakeLiquidity,
+
+    /// An immediate-or-cancel or fill-or-kill limit order with nothing to match at its limit: it
+    /// asked to trade now or not at all, and the venue refuses it rather than end it unfilled.
+    ///
+    /// Reported by the simulated venue under
+    /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled),
+    /// and by the Hyperliquid client.
+    ///
+    /// Holds only while the market stays where it was: the same order may trade once the book
+    /// reaches its limit.
+    #[error("an immediate order found nothing to match at its limit")]
+    ImmediateUnfilled,
+
+    /// An order with no limit price of its own, such as a market order, that found no size to
+    /// trade against.
+    ///
+    /// Reported by the simulated venue under
+    /// [`ImmediateRemainder::RefusedWhenUnfilled`](crate::fill::ImmediateRemainder::RefusedWhenUnfilled),
+    /// and by the Hyperliquid client.
+    ///
+    /// Holds only while the book has no size: the same order may trade once it has some.
+    #[error("an order with no limit price found no liquidity to trade against")]
+    InsufficientLiquidity,
 }
 
 /// Why a venue refused an exercise instruction, as carried by [`ApiError::ExerciseRefused`].
@@ -752,9 +838,25 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// An amend refused without being sent, or by the venue for a reason given in
     /// [`AmendRefusal`]: the order is unchanged.
     ///
-    /// Non-transient — change the amend, or cancel the order and place a new one.
+    /// Non-transient — change the amend, or cancel the order and place a new one — except
+    /// [`AmendRefusal::NotYetAccepted`], which the same amend may get past once the venue has
+    /// accepted the order.
     #[error("amend refused: {0}")]
     AmendRefused(AmendRefusal),
+
+    /// The venue refused the amend, for a reason given in [`AmendRefusal`], and the order ended
+    /// with it: it is no longer working.
+    ///
+    /// A venue that carries out an amend by cancelling the order and then placing it again with
+    /// the new terms answers this way when the new order is refused, since the cancel stands.
+    /// Hyperliquid does: see [`AmendSupport`](crate::order::amend::AmendSupport) as its client
+    /// declares it. So does a venue that refuses an amend by cancelling the order: IBKR, for a
+    /// modify its price check rejects. The order's fills before it ended still arrive as trades
+    /// on the account stream, which reports the end too.
+    ///
+    /// Non-transient as an answer: there is no order left to amend. Place a new one.
+    #[error("amend refused, and the order ended: {0}")]
+    AmendEndedOrder(AmendRefusal),
 
     /// A cancel concluded not made, for a reason given in [`CancelRefusal`]: the order is still
     /// working.
@@ -777,10 +879,11 @@ pub enum AmendField {
     TriggerPrice,
 }
 
-/// Why an amend was refused, leaving the order unchanged.
+/// Why an amend was refused.
 ///
-/// Carried by [`OrderError::AmendRefused`], and by the engine's refusal of an amend it does not
-/// send.
+/// Carried by [`OrderError::AmendRefused`], which leaves the order unchanged, and by the engine's
+/// refusal of an amend it does not send; and by [`OrderError::AmendEndedOrder`], for an amend
+/// whose refusal ended the order.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
 pub enum AmendRefusal {
@@ -834,6 +937,20 @@ pub enum AmendRefusal {
     #[error("the venue still lists the order as it was")]
     NotApplied,
 
+    /// The venue has not yet accepted the order for execution, and does not amend it until it
+    /// has: Alpaca's `pending_new` (routed, not yet accepted) and `accepted` (received, not yet
+    /// routed, as an equity order queued for the open is), and the simulated venue's order held
+    /// for a later bar or a fresh market, or queued for the open. The order is unchanged and still
+    /// working, and the same amend may be made once the venue accepts it, so
+    /// [`OrderError::is_transient`] is `true`: whether and when to send it again is the caller's.
+    ///
+    /// The wait is the venue's, not a fixed time: moments while an order is routed, until the
+    /// session opens for one queued for the open, and until the next bar or market observation
+    /// in the simulated venue. Bound any retry, and expect a market order, once accepted, to
+    /// fill rather than be amended.
+    #[error("the venue has not yet accepted the order")]
+    NotYetAccepted,
+
     /// The order is post-only, and its new price would cross the market: amended, it would
     /// take liquidity rather than rest.
     #[error("the order is post-only, and its new price would take liquidity")]
@@ -883,13 +1000,16 @@ pub enum NotPlacedReason {
     /// [`CancelThenOpen`](crate::order::request::CancelThenOpen) group, and was never sent because
     /// one of them failed.
     ///
-    /// `cancel` is the client order id of the first cancel in the group whose answer was an error,
-    /// a timeout included. That cancel's own answer says why it failed. Only a group whose
+    /// `cancel` is the client order id of the first cancel the group waited on whose answer was an
+    /// error, a timeout included: one of the group's own, or one it waited for in place of a held
+    /// open it cancelled, which may have been answered before the group was sent (see
+    /// [`CancelThenOpen`](crate::order::request::CancelThenOpen)). That
+    /// cancel's own answer says why it failed, and comes first. Only a group whose
     /// [`OnCancelFailure`](crate::order::request::OnCancelFailure) is
     /// [`DropOpens`](crate::order::request::OnCancelFailure::DropOpens) drops its opens.
     #[error("not sent: the preceding cancel of {cancel} failed")]
     CancelFailed {
-        /// The client order id of the first cancel in the group that failed.
+        /// The client order id of the first cancel the group waited on that failed.
         cancel: ClientOrderId,
     },
 }
@@ -951,7 +1071,8 @@ impl fmt::Display for PrecisionViolation {
 
 /// A value in an order request that is below a venue minimum or above a venue maximum.
 ///
-/// Carried by [`OrderError::OutOfBounds`].
+/// Carried by [`OrderError::OutOfBounds`], and by [`ApiError::OutsidePriceBand`] for a price
+/// beyond the instrument's price band.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 pub struct BoundsViolation {
@@ -1077,7 +1198,12 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     ///   [`InvalidPrecision`](Self::InvalidPrecision),
     ///   [`OutOfBounds`](Self::OutOfBounds),
     ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect),
-    ///   [`AmendRefused`](Self::AmendRefused) and [`CancelRefused`](Self::CancelRefused)
+    ///   [`AmendRefused`](Self::AmendRefused) (but see below) and
+    ///   [`CancelRefused`](Self::CancelRefused)
+    ///
+    /// [`AmendRefused(AmendRefusal::NotYetAccepted)`](AmendRefusal::NotYetAccepted) is transient:
+    /// the venue amends the order once it has accepted it, which may take until the session
+    /// opens, so a backoff alone may not be enough to get past it.
     ///
     /// [`NotPlaced`](Self::NotPlaced) is transient when the request was not sent for a connection
     /// failure, since a later send may get through. It is not when the venue does not know the
@@ -1090,7 +1216,8 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             Self::NotPlaced(
                 NotPlacedReason::UnknownToVenue | NotPlacedReason::CancelFailed { .. },
             ) => false,
-            Self::Rejected(ApiError::RateLimit { .. }) => true,
+            Self::Rejected(ApiError::RateLimit { .. })
+            | Self::AmendRefused(AmendRefusal::NotYetAccepted) => true,
             Self::Rejected(_) => false,
             Self::UnsupportedOrderType(_)
             | Self::InvalidPrecision(_)
@@ -1098,6 +1225,7 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             | Self::UnsupportedMarginEffect(_)
             | Self::UnsupportedTimeInForce { .. }
             | Self::AmendRefused(_)
+            | Self::AmendEndedOrder(_)
             | Self::CancelRefused(_) => false,
         }
     }
@@ -1595,6 +1723,20 @@ mod tests {
     fn test_order_error_is_transient_rate_limit() {
         let err: UnindexedOrderError = OrderError::Rejected(ApiError::rate_limited(None));
         assert!(err.is_transient(), "expected transient for {:?}", err);
+    }
+
+    /// An amend of an order the venue has not yet accepted may be made once it has; every other
+    /// amend refusal stands.
+    #[test]
+    fn test_order_error_amend_refused_transient_only_while_not_yet_accepted() {
+        let err: UnindexedOrderError = OrderError::AmendRefused(AmendRefusal::NotYetAccepted);
+        assert!(err.is_transient(), "expected transient for {err:?}");
+        for refusal in [AmendRefusal::NoChange, AmendRefusal::RequestInFlight] {
+            let err: UnindexedOrderError = OrderError::AmendRefused(refusal);
+            assert!(!err.is_transient(), "expected non-transient for {err:?}");
+        }
+        let ended: UnindexedOrderError = OrderError::AmendEndedOrder(AmendRefusal::NotYetAccepted);
+        assert!(!ended.is_transient(), "the order ended: {ended:?}");
     }
 
     #[test]

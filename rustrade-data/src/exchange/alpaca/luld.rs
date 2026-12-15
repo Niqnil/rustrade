@@ -39,13 +39,9 @@
 
 use super::{
     channel::AlpacaChannel,
-    decode::{AlpacaDecoder, AlpacaMessage},
+    decode::{AlpacaDecoder, AlpacaMessage, messages_of_kind, symbol_subscription_id},
 };
-use crate::{
-    Identifier,
-    exchange::ExchangeSub,
-    subscription::price_band::{PriceBand, PriceBandUpdate},
-};
+use crate::subscription::price_band::{PriceBand, PriceBandUpdate};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_integration::subscription::SubscriptionId;
@@ -58,8 +54,7 @@ fn de_luld_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionId, D:
 where
     D: Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|symbol| ExchangeSub::from((AlpacaChannel::Lulds, symbol)).id())
+    symbol_subscription_id(deserializer, AlpacaChannel::Lulds)
 }
 
 /// Alpaca Limit Up-Limit Down message.
@@ -98,31 +93,12 @@ impl AlpacaMessage for AlpacaLuld {
 #[derive(Debug)]
 pub struct AlpacaLuldMessage(Vec<AlpacaLuld>);
 
-/// Dispatches on the message type in one parse pass, skipping any other type.
-#[derive(Deserialize)]
-#[serde(tag = "T")]
-enum AlpacaArrayLuldMsg {
-    #[serde(rename = "l")]
-    Luld(AlpacaLuld),
-    #[serde(other)]
-    Other,
-}
-
 impl<'de> Deserialize<'de> for AlpacaLuldMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let messages = Vec::<AlpacaArrayLuldMsg>::deserialize(deserializer)?;
-        Ok(Self(
-            messages
-                .into_iter()
-                .filter_map(|message| match message {
-                    AlpacaArrayLuldMsg::Luld(luld) => Some(luld),
-                    AlpacaArrayLuldMsg::Other => None,
-                })
-                .collect(),
-        ))
+        messages_of_kind(deserializer, "l").map(Self)
     }
 }
 

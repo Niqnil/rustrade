@@ -24,7 +24,37 @@ use rustrade_instrument::{
     },
 };
 use rustrade_integration::collection::snapshot::Snapshot;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, warn};
+
+/// Why [`EngineStateBuilder::try_build`] refused the builder's data.
+///
+/// `#[non_exhaustive]`: a further check can be added without breaking downstream exhaustive
+/// matches.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
+#[non_exhaustive]
+pub enum EngineStateBuildError {
+    /// A [`PositionSeed`] given to [`EngineStateBuilder::positions`], or a [`PositionCheckpoint`]
+    /// given to [`EngineStateBuilder::restored_positions`], was invalid — see
+    /// [`PositionSeedError`].
+    #[error(transparent)]
+    Position(#[from] PositionSeedError),
+
+    /// A balance given to [`EngineStateBuilder::balances`] names an exchange asset the
+    /// [`IndexedInstruments`] do not index, so the engine has no state to hold it in.
+    #[error(
+        "balance names asset {} on {}, which the indexed instruments do not include",
+        .0.asset,
+        .0.exchange
+    )]
+    UnknownBalanceAsset(ExchangeAsset<AssetNameInternal>),
+
+    /// [`EngineStateBuilder::expiry_handling`] names an exchange none of the
+    /// [`IndexedInstruments`] trades on, so the setting would reach no instrument.
+    #[error("expiry handling set for {0}, an exchange none of the instruments trades on")]
+    UnknownExpiryExchange(ExchangeId),
+}
 
 /// Builder utility for an [`EngineState`] instance.
 #[derive(Debug, Clone)]
@@ -129,7 +159,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// closed twice, once by the engine and once by the venue.
     ///
     /// Calling this again for the same exchange replaces the earlier setting. An exchange none of
-    /// the instruments trades on is ignored, with a warning at build.
+    /// the instruments trades on is refused by [`Self::try_build`] as
+    /// [`EngineStateBuildError::UnknownExpiryExchange`].
     pub fn expiry_handling(mut self, exchange: ExchangeId, handling: ExpiryHandling) -> Self {
         self.expiry_handling.insert(exchange, handling);
         self
@@ -202,6 +233,9 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     ///
     /// Note the internal implementation uses a `HashMap`, so duplicate
     /// `ExchangeAsset<AssetNameInternal>` keys are overwritten.
+    ///
+    /// Each balance must name an exchange asset the [`IndexedInstruments`] index:
+    /// [`Self::try_build`] refuses any other as [`EngineStateBuildError::UnknownBalanceAsset`].
     pub fn balances<BalanceIter, KeyedBalance>(mut self, balances: BalanceIter) -> Self
     where
         BalanceIter: IntoIterator<Item = KeyedBalance>,
@@ -245,8 +279,11 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// venue being restored, so the two agree.
     ///
     /// Validated by [`Self::try_build`] like a [`PositionSeed`]: an unknown instrument or asset, a
-    /// slot another restored position or seed already filled, or a non-netting slot under
-    /// [`OmsMode::Netting`], is refused. Repeated calls append.
+    /// non-positive quantity, a slot another restored position or seed already filled, or a
+    /// non-netting slot under [`OmsMode::Netting`], is refused. Unlike seeds, a restored position
+    /// may list an entering order that another restored position or a seed lists, as a live
+    /// hedging engine can leave it; see [`PositionSeedError::DuplicateOrder`]. Repeated calls
+    /// append.
     pub fn restored_positions<Iter>(mut self, positions: Iter) -> Self
     where
         Iter: IntoIterator<Item = PositionCheckpoint>,
@@ -260,9 +297,11 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// If optional data is not provided (eg/ Balances), default values are used (eg/ zero Balance).
     ///
     /// # Panics
-    /// Panics if a [`PositionSeed`] provided via [`Self::positions`] is invalid — see
-    /// [`Self::try_build`], which returns that as a [`PositionSeedError`] instead. A builder with
-    /// no position seeds never panics.
+    /// Panics if a [`PositionSeed`] provided via [`Self::positions`] or a [`PositionCheckpoint`]
+    /// provided via [`Self::restored_positions`] is invalid, if [`Self::balances`] names an
+    /// exchange asset the [`IndexedInstruments`] do not index, or if [`Self::expiry_handling`]
+    /// names an exchange none of them trades on — see [`Self::try_build`], which returns those as
+    /// an [`EngineStateBuildError`] instead.
     pub fn build<InstrumentData>(self) -> EngineState<GlobalData, InstrumentData>
     where
         FnInstrumentData: Fn(
@@ -275,11 +314,25 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     }
 
     /// Use the builder data to generate the associated [`EngineState`], returning an error for
-    /// an invalid [`PositionSeed`] instead of panicking.
+    /// an invalid [`PositionSeed`], restored [`PositionCheckpoint`], balance or expiry handling
+    /// instead of panicking.
     ///
     /// A seed is rejected if it names an instrument the builder was not given, has a
-    /// non-positive quantity, targets a slot another seed already filled, or names a slot that
-    /// does not fit the [`OmsMode`] — see [`PositionSeedError`].
+    /// non-positive quantity, targets a slot another seed already filled, names a slot that
+    /// does not fit the [`OmsMode`], or names an entering order another seed on its instrument
+    /// named — see [`PositionSeedError`]. A restored position is rejected on the same grounds,
+    /// except a shared entering order, and also if it names an asset the builder was not given;
+    /// see [`Self::restored_positions`]. Both are returned as [`EngineStateBuildError::Position`].
+    ///
+    /// A balance is rejected as [`EngineStateBuildError::UnknownBalanceAsset`] if it names an
+    /// exchange asset the [`IndexedInstruments`] do not index, and an
+    /// [`expiry_handling`](Self::expiry_handling) as
+    /// [`EngineStateBuildError::UnknownExpiryExchange`] if it names an exchange none of them
+    /// trades on.
+    ///
+    /// Only the first fault found is reported. Balances are checked first, then expiry handling,
+    /// then positions; among several faulty balances, or several unknown expiry exchanges, which
+    /// one is reported is unspecified.
     ///
     /// Logs, once per build, each instrument without a quantity step (see
     /// [`Instrument::try_quantity_step`]), whose positions and close orders are therefore not
@@ -287,7 +340,7 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
     /// spec, as when a backtest runs without specs.
     pub fn try_build<InstrumentData>(
         self,
-    ) -> Result<EngineState<GlobalData, InstrumentData>, PositionSeedError>
+    ) -> Result<EngineState<GlobalData, InstrumentData>, EngineStateBuildError>
     where
         FnInstrumentData: Fn(
             &'a Keyed<InstrumentIndex, Instrument<Keyed<ExchangeIndex, ExchangeId>, AssetIndex>>,
@@ -322,34 +375,28 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
         // Update empty AssetStates from provided exchange asset Balances
         let mut assets = generate_empty_indexed_asset_states(instruments, balance_basis);
         for (key, balance) in balances {
-            assets
-                .asset_mut(&key)
-                .update_from_balance(Snapshot(&AssetBalance {
-                    asset: key.asset,
-                    balance,
-                    time_exchange: time_engine_start,
-                }))
+            let Some(state) = assets.0.get_mut(&key) else {
+                return Err(EngineStateBuildError::UnknownBalanceAsset(key));
+            };
+            state.update_from_balance(Snapshot(&AssetBalance {
+                asset: key.asset,
+                balance,
+                time_exchange: time_engine_start,
+            }))
         }
 
         // Key each exchange's ExpiryHandling by its ExchangeIndex, which is what an instrument
-        // state carries. An exchange outside the index has no instrument to apply it to.
-        let expiry_handling: FnvHashMap<ExchangeIndex, ExpiryHandling> = expiry_handling
+        // state carries. An exchange outside the index has no instrument to apply it to, so it is
+        // refused rather than leaving the instruments the caller meant on the default.
+        let expiry_handling = expiry_handling
             .into_iter()
-            .filter_map(
-                |(exchange, handling)| match instruments.find_exchange_index(exchange) {
-                    Ok(index) => Some((index, handling)),
-                    Err(_) => {
-                        warn!(
-                            %exchange,
-                            ?handling,
-                            "EngineStateBuilder::expiry_handling names an exchange no instrument \
-                             trades on — ignored"
-                        );
-                        None
-                    }
-                },
-            )
-            .collect();
+            .map(|(exchange, handling)| {
+                instruments
+                    .find_exchange_index(exchange)
+                    .map(|index| (index, handling))
+                    .map_err(|_| EngineStateBuildError::UnknownExpiryExchange(exchange))
+            })
+            .collect::<Result<FnvHashMap<ExchangeIndex, ExpiryHandling>, _>>()?;
 
         log_unavailable_quantity_steps(instruments);
 
@@ -377,7 +424,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             let Some(state) = instruments.0.get_mut(&seed.instrument) else {
                 return Err(PositionSeedError::UnknownInstrument {
                     instrument: seed.instrument,
-                });
+                }
+                .into());
             };
             let contract_size = state.instrument.kind.contract_size();
             let quote = state.instrument.underlying.quote;
@@ -389,7 +437,8 @@ impl<'a, GlobalData, FnInstrumentData> EngineStateBuilder<'a, GlobalData, FnInst
             let Some(state) = instruments.0.get_mut(restored.instrument()) else {
                 return Err(PositionSeedError::UnknownInstrument {
                     instrument: restored.instrument().clone(),
-                });
+                }
+                .into());
             };
             let exchange = indexed_instruments
                 .find_exchange(state.instrument.exchange)
@@ -524,7 +573,7 @@ mod tests {
         instruments: &IndexedInstruments,
         oms_mode: OmsMode,
         seeds: Vec<PositionSeed>,
-    ) -> Result<EngineState<(), ()>, PositionSeedError> {
+    ) -> Result<EngineState<(), ()>, EngineStateBuildError> {
         EngineState::builder(instruments, (), |_| ())
             .oms_mode(oms_mode)
             .positions(seeds)
@@ -564,13 +613,12 @@ mod tests {
     }
 
     /// [`EngineStateBuilder::expiry_handling`] reaches every instrument of the named exchange and
-    /// no other; an exchange no instrument trades on is ignored.
+    /// no other.
     #[test]
     fn expiry_handling_reaches_only_the_named_exchanges_instruments() {
         let instruments = seed_instruments();
         let state: EngineState<(), ()> = EngineState::builder(&instruments, (), |_| ())
             .expiry_handling(ExchangeId::BinanceFuturesUsd, ExpiryHandling::Venue)
-            .expiry_handling(ExchangeId::Kraken, ExpiryHandling::Venue)
             .build();
 
         let handling = |name: &str| {
@@ -583,6 +631,35 @@ mod tests {
         assert_eq!(
             handling(SPOT),
             ExpiryHandling::Engine(LongOptionExpiry::Exercise)
+        );
+    }
+
+    /// Expiry handling for an exchange no instrument trades on is refused rather than ignored,
+    /// after the balances and before the positions.
+    #[test]
+    fn expiry_handling_for_an_exchange_no_instrument_trades_on_is_refused() {
+        let instruments = seed_instruments();
+        let build = |balances: Vec<Keyed<ExchangeAsset<AssetNameInternal>, Balance>>| {
+            EngineState::builder(&instruments, (), |_| ())
+                .balances(balances)
+                .expiry_handling(ExchangeId::BinanceFuturesUsd, ExpiryHandling::Venue)
+                .expiry_handling(ExchangeId::Kraken, ExpiryHandling::Venue)
+                .positions([long_seed("unknown", dec!(1))])
+                .try_build::<()>()
+                .map(|_| ())
+        };
+
+        assert_eq!(
+            build(vec![]),
+            Err(EngineStateBuildError::UnknownExpiryExchange(
+                ExchangeId::Kraken
+            ))
+        );
+        assert_eq!(
+            build(vec![balance(ExchangeId::BinanceSpot, "eth")]),
+            Err(EngineStateBuildError::UnknownBalanceAsset(
+                ExchangeAsset::new(ExchangeId::BinanceSpot, AssetNameInternal::new("eth"))
+            ))
         );
     }
 
@@ -1127,14 +1204,121 @@ mod tests {
                     position_id: PositionId::new("a"),
                 },
             ),
+            (
+                OmsMode::Hedging,
+                vec![
+                    long_seed(SPOT, dec!(1))
+                        .with_position_id(PositionId::new("a"))
+                        .with_orders_enter(["x", "shared"].map(OrderId::new)),
+                    long_seed(SPOT, dec!(2))
+                        .with_position_id(PositionId::new("b"))
+                        .with_orders_enter(["y", "shared"].map(OrderId::new)),
+                ],
+                PositionSeedError::DuplicateOrder {
+                    instrument: spot.clone(),
+                    order_id: OrderId::new("shared"),
+                    position_id: PositionId::new("b"),
+                    other_position_id: PositionId::new("a"),
+                },
+            ),
         ];
 
         for (oms_mode, seeds, expected) in cases {
             assert_eq!(
                 try_build(&instruments, oms_mode, seeds).unwrap_err(),
-                expected
+                EngineStateBuildError::Position(expected)
             );
         }
+    }
+
+    fn balance(
+        exchange: ExchangeId,
+        asset: &str,
+    ) -> Keyed<ExchangeAsset<AssetNameInternal>, Balance> {
+        Keyed::new(
+            ExchangeAsset::new(exchange, AssetNameInternal::new(asset)),
+            Balance::new(dec!(2), dec!(1)),
+        )
+    }
+
+    /// A balance for an indexed exchange asset reaches its asset state. One for an asset the
+    /// instruments do not include, on a known exchange or an unknown one, is refused rather than
+    /// panicking, and is checked before the positions.
+    #[test]
+    fn a_balance_for_an_unindexed_asset_is_refused() {
+        let instruments = seed_instruments();
+        let usdt = ExchangeAsset::new(ExchangeId::BinanceSpot, AssetNameInternal::new("usdt"));
+
+        let state: EngineState<(), ()> = EngineState::builder(&instruments, (), |_| ())
+            .balances([balance(ExchangeId::BinanceSpot, "usdt")])
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            state.assets.asset(&usdt).balance.unwrap().value,
+            Balance::new(dec!(2), dec!(1))
+        );
+
+        for (exchange, asset) in [
+            (ExchangeId::BinanceSpot, "eth"),
+            (ExchangeId::Kraken, "usdt"),
+        ] {
+            let refused = EngineState::builder(&instruments, (), |_| ())
+                .balances([balance(exchange, asset)])
+                .positions([long_seed("unknown", dec!(1))])
+                .try_build::<()>()
+                .map(|_| ());
+            assert_eq!(
+                refused,
+                Err(EngineStateBuildError::UnknownBalanceAsset(
+                    ExchangeAsset::new(exchange, AssetNameInternal::new(asset))
+                ))
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to build EngineState: balance names asset eth on")]
+    fn build_panics_on_a_balance_for_an_unindexed_asset() {
+        let instruments = seed_instruments();
+        let _: EngineState<(), ()> = EngineState::builder(&instruments, (), |_| ())
+            .balances([balance(ExchangeId::BinanceSpot, "eth")])
+            .build();
+    }
+
+    /// An order may open seeded positions on two instruments, as a charge on its loan names its
+    /// instrument; and two hedging seeds on one instrument may name different orders.
+    #[test]
+    fn an_order_may_open_seeds_on_two_instruments() {
+        let instruments = seed_instruments();
+        let state = try_build(
+            &instruments,
+            OmsMode::Hedging,
+            vec![
+                long_seed(SPOT, dec!(1))
+                    .with_position_id(PositionId::new("a"))
+                    .with_orders_enter([OrderId::new("shared")]),
+                long_seed(PERP, dec!(1))
+                    .with_position_id(PositionId::new("a"))
+                    .with_orders_enter([OrderId::new("shared")]),
+                long_seed(SPOT, dec!(1))
+                    .with_position_id(PositionId::new("b"))
+                    .with_orders_enter([OrderId::new("other")]),
+            ],
+        )
+        .unwrap();
+
+        let positions = |name: &str| {
+            &state
+                .instruments
+                .instrument(&InstrumentNameInternal::new(name))
+                .position
+                .positions
+        };
+        assert_eq!(positions(SPOT).len(), 2);
+        assert_eq!(
+            positions(PERP)[&PositionId::new("a")].orders_enter,
+            [OrderId::new("shared")]
+        );
     }
 
     #[test]

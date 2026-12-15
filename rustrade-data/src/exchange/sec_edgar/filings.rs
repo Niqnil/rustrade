@@ -3,7 +3,10 @@
 
 use super::error::SecEdgarError;
 use crate::earnings::ReleaseTiming;
-use jiff::civil::{Date, DateTime, Time};
+use jiff::{
+    Timestamp,
+    civil::{Date, Time},
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -70,8 +73,10 @@ pub(crate) struct Filing {
     /// For a 10-Q or 10-K, the period end. For an 8-K, the date of the earliest event the filing
     /// reports, which is not necessarily its release's date.
     pub(crate) report_date: Option<Date>,
-    /// The acceptance time as the index reports it. Only used to order filings of one day: it can
-    /// be hours off (the filing header's time is the reliable one).
+    /// The acceptance time as the index reports it, in UTC (`2026-01-28T21:30:05.000Z`): the same
+    /// instant as the filing header's `ACCEPTANCE-DATETIME`, which gives it in New York time. Kept
+    /// as text, so a filing whose time cannot be read fails a request only if it is a release the
+    /// request returns; [`acceptance`] reads it. Its fixed format orders filings of one day.
     pub(crate) acceptance: String,
     /// The 8-K item numbers, comma-separated (`2.02,9.01`).
     pub(crate) items: String,
@@ -207,23 +212,15 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
     Releases::Paired(paired)
 }
 
-/// The acceptance time in a filing header (`…-index-headers.html`), New York time. The header
-/// carries it as `<ACCEPTANCE-DATETIME>YYYYMMDDHHMMSS`, raw or HTML-escaped.
-pub(crate) fn acceptance_time(header: &str) -> Result<DateTime, SecEdgarError> {
-    let digits = ["<ACCEPTANCE-DATETIME>", "&lt;ACCEPTANCE-DATETIME&gt;"]
-        .iter()
-        .filter_map(|tag| header.find(tag).map(|at| &header[at + tag.len()..]))
-        .map(|rest| {
-            let rest = rest.trim_start();
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            &rest[..end]
-        })
-        .next()
-        .ok_or_else(|| SecEdgarError::decode("filing header has no ACCEPTANCE-DATETIME"))?;
-    DateTime::strptime("%Y%m%d%H%M%S", digits)
-        .map_err(|e| SecEdgarError::decode(format!("ACCEPTANCE-DATETIME {digits:?}: {e}")))
+/// The instant `filing` was accepted, from the index's `acceptanceDateTime`
+/// (`2026-01-28T21:30:05.000Z`, UTC).
+pub(crate) fn acceptance(filing: &Filing) -> Result<Timestamp, SecEdgarError> {
+    filing.acceptance.trim().parse().map_err(|e| {
+        SecEdgarError::decode(format!(
+            "acceptanceDateTime {:?} of {}: {e}",
+            filing.acceptance, filing.accession_number
+        ))
+    })
 }
 
 /// Where a New York time of day falls against the regular session, 09:30 to 16:00. Early closes
@@ -565,24 +562,31 @@ mod tests {
     }
 
     #[test]
-    fn the_acceptance_time_is_read_raw_or_escaped() {
-        let raw = "<SEC-HEADER>\n<ACCEPTANCE-DATETIME>20261102163023\nACCESSION NUMBER:";
-        let escaped = "<pre>&lt;ACCEPTANCE-DATETIME&gt;20260414063242\n</pre>";
+    fn the_acceptance_time_is_read_as_an_instant() {
+        let accepted = |text: &str| Filing {
+            acceptance: text.into(),
+            ..filing("0000001234-26-000001", "8-K", "2026-01-28", "", "2.02")
+        };
+        let at = |text: &str| acceptance(&accepted(text)).unwrap();
         assert_eq!(
-            acceptance_time(raw).unwrap(),
-            jiff::civil::datetime(2026, 11, 2, 16, 30, 23, 0)
+            at("2026-01-28T21:30:05.000Z"),
+            "2026-01-28T21:30:05Z".parse::<Timestamp>().unwrap()
         );
+        // An offset other than `Z` names the same instant.
         assert_eq!(
-            acceptance_time(escaped).unwrap(),
-            jiff::civil::datetime(2026, 4, 14, 6, 32, 42, 0)
+            at("2026-01-28T16:30:05.000-05:00"),
+            at("2026-01-28T21:30:05.000Z")
         );
+        // A time with no offset names no instant.
         for bad in [
-            "no tag here",
-            "<ACCEPTANCE-DATETIME>2026",
-            "<ACCEPTANCE-DATETIME>2026131",
+            "",
+            "2026-01-28",
+            "2026-01-28T21:30:05.000",
+            "20260128163005",
         ] {
             assert!(
-                matches!(acceptance_time(bad), Err(SecEdgarError::Decode { .. })),
+                matches!(acceptance(&accepted(bad)), Err(SecEdgarError::Decode { message })
+                    if message.contains("0000001234-26-000001")),
                 "{bad:?}"
             );
         }

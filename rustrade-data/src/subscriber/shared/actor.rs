@@ -1029,7 +1029,10 @@ mod tests {
     #[tokio::test]
     async fn a_subscribes_writes_and_its_handshake_share_one_deadline() {
         use tokio::io::AsyncReadExt;
-        const TIMEOUT: Duration = Duration::from_secs(2);
+        // Long enough that the 64 MiB write still fits in the second half on a loaded runner (a
+        // debug build, one thread shared with the server); otherwise the write times out first
+        // and the attach fails on the wrong error.
+        const TIMEOUT: Duration = Duration::from_secs(4);
         // Reads nothing for half the timeout, so the subscribe's write completes only then, and
         // afterwards drains the socket's bytes unparsed: the frame exceeds what a WebSocket read
         // accepts by default.

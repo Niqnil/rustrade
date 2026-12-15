@@ -4,7 +4,7 @@
 //! `SEC_EDGAR_USER_AGENT` (a name and a contact email). Run with
 //! `cargo test -p rustrade-data --features sec-edgar --test sec_edgar_live -- --ignored`.
 //!
-//! About 15 requests in all, paced under SEC's limit.
+//! About 10 requests in all, paced under SEC's limit.
 
 #![cfg(feature = "sec-edgar")]
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
@@ -74,6 +74,40 @@ async fn two_years_of_a_large_issuer_are_eight_releases_one_per_quarter() {
             release.date
         );
         assert!(release.known_at <= release.source.observed_at);
+    }
+}
+
+#[tokio::test]
+#[ignore = "reaches sec.gov; needs SEC_EDGAR_USER_AGENT"]
+async fn releases_whose_header_page_is_gone_are_dated_from_the_index() {
+    // SEC answers 404 for the header page of filings before about June 2014. Apple's 2013
+    // releases, with the acceptance times their full submissions' SEC headers give (New York),
+    // as UTC instants.
+    let releases = client()
+        .earnings_releases(
+            Cik::new(320_193),
+            "AAPL",
+            date(2013, 1, 1),
+            date(2013, 12, 31),
+        )
+        .await
+        .unwrap();
+    let summary: Vec<_> = releases
+        .iter()
+        .map(|r| (r.fiscal_period_end, r.known_at.to_string()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (date(2012, 12, 29), "2013-01-23T21:31:00Z".to_owned()),
+            (date(2013, 3, 30), "2013-04-23T20:31:10Z".to_owned()),
+            (date(2013, 6, 29), "2013-07-23T20:30:58Z".to_owned()),
+            (date(2013, 9, 28), "2013-10-28T20:31:08Z".to_owned()),
+        ],
+        "{releases:#?}"
+    );
+    for release in &releases {
+        assert_eq!(release.timing, ReleaseTiming::AfterClose, "{release:#?}");
     }
 }
 

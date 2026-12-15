@@ -141,30 +141,65 @@ async fn await_no_open_orders(client: &AlpacaClient, instrument: &InstrumentName
     }
 }
 
-/// Cancel every open order on `instrument`, as best it can, then wait until none is listed: the
-/// cleanup of a test that failed before its own cancel, so the shared paper account is left flat.
+/// Cancel every open order on `instrument` until none is listed, panicking once 30 seconds have
+/// passed: the cleanup of a test that failed before its own cancel, so the shared paper account
+/// is left flat.
+///
+/// A refused cancel is sent again at the next poll. Alpaca refuses to cancel either order of a
+/// replace it has not finished ("42210000 original order pending replacement", and "order pending
+/// replacement" for the old order) and accepts once it has, which was seen to take over twelve
+/// seconds on a crypto order. A single pass would leave the replacement resting, and it would
+/// then fail every later test on the instrument. An order whose cancel was accepted is trusted to
+/// end and is not cancelled again while it waits out `pending_cancel`; were Alpaca to drop such a
+/// cancel, the order would stay listed and the deadline would fail the test.
 async fn cancel_open_orders(client: &AlpacaClient, instrument: &InstrumentNameExchange) {
-    for order in client
-        .fetch_open_orders(std::slice::from_ref(instrument))
-        .await
-        .unwrap_or_default()
-    {
-        let cancelled = client
-            .cancel_order(rustrade_execution::order::OrderEvent {
-                key: OrderKey {
-                    exchange: ExchangeId::AlpacaBroker,
-                    instrument,
-                    strategy: order.key.strategy.clone(),
-                    cid: order.key.cid.clone(),
-                },
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(order.state.id.clone()),
-                },
-            })
-            .await;
-        println!("cleanup cancel of {}: {:?}", order.key.cid, cancelled.state);
+    // During a pending replace both orders are listed, so each poll sends up to three requests:
+    // once a second stays well inside Alpaca's request rate limit.
+    const POLL: Duration = Duration::from_secs(1);
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    let instruments = [instrument.clone()];
+    let started = tokio::time::Instant::now();
+    let mut accepted = std::collections::HashSet::new();
+    loop {
+        let listed = client.fetch_open_orders(&instruments).await;
+        if matches!(&listed, Ok(orders) if orders.is_empty()) {
+            println!(
+                "{instrument}: no open orders after {:?} of cleanup",
+                started.elapsed()
+            );
+            return;
+        }
+        // Checked on a fresh listing, so the panic shows what still rests.
+        let waited = started.elapsed();
+        if waited >= DEADLINE {
+            panic!("{instrument} still lists open orders {waited:?} into the cleanup: {listed:?}");
+        }
+        // A failed read is retried until the deadline, as in `await_no_open_orders`.
+        for order in listed.iter().flatten() {
+            if accepted.contains(&order.key.cid) {
+                continue;
+            }
+            let cancelled = client
+                .cancel_order(rustrade_execution::order::OrderEvent {
+                    key: OrderKey {
+                        exchange: ExchangeId::AlpacaBroker,
+                        instrument,
+                        strategy: order.key.strategy.clone(),
+                        cid: order.key.cid.clone(),
+                    },
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(order.state.id.clone()),
+                    },
+                })
+                .await;
+            println!("cleanup cancel of {}: {:?}", order.key.cid, cancelled.state);
+            if cancelled.state.is_ok() {
+                accepted.insert(order.key.cid.clone());
+            }
+        }
+        tokio::time::sleep(POLL).await;
     }
-    await_no_open_orders(client, instrument).await;
 }
 
 // ============================================================================
@@ -1087,9 +1122,12 @@ async fn assert_a_replaced_order_is_followed(
         }
     };
 
-    // The stream's reports of either order until the old one has ended, within ten seconds.
-    let streamed = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut reports = Vec::new();
+    // The stream's reports of either order until the old one has ended, within 30 seconds: Alpaca
+    // was seen to take over twelve seconds to finish a crypto replace. Until it has, it refuses
+    // to cancel either order, so the cancel below would fail.
+    // Kept outside the timeout, so a window that runs out still shows what came.
+    let mut streamed = Vec::new();
+    let window = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = stream.next().await {
             let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
                 continue;
@@ -1100,15 +1138,16 @@ async fn assert_a_replaced_order_is_followed(
             }
             let ended = report.order.key.cid == old_cid
                 && matches!(report.order.state, OrderState::Inactive(_));
-            reports.push(report);
+            streamed.push(report);
             if ended {
                 break;
             }
         }
-        reports
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    if window.is_err() {
+        println!("the stream did not report the old order ended within 30 seconds");
+    }
     let listed = client
         .account_snapshot(&[], &instruments)
         .await
@@ -1174,6 +1213,184 @@ async fn test_a_replaced_crypto_order_is_followed() {
         TimeInForce::GoodUntilCancelled { post_only: false },
     )
     .await;
+}
+
+/// Amend a resting crypto order through the client: the answer is the replacement under a new
+/// order id, naming the old one, and the account stream reports the order under its own client
+/// order id at the new order id, without ever reporting the client order id Alpaca was sent or an
+/// end of the order replaced. Cancels what it placed, also when a step fails.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
+    use rustrade_execution::{
+        error::{AmendRefusal, OrderError},
+        order::{
+            OrderEvent,
+            amend::{AmendPatch, AmendTarget, RequestAmend},
+            request::{ReduceOnly, RequestCancel},
+        },
+    };
+
+    init_logging();
+    let client = AlpacaClient::new(test_config());
+    let instrument = btc_instrument();
+    let instruments = [instrument.clone()];
+    let mut stream = client
+        .account_stream(&[], &instruments)
+        .await
+        .expect("account_stream failed");
+    let cid = ClientOrderId::new(format!("test-amend-{}", Timestamp::now().as_millisecond()));
+    let key = || OrderKey {
+        exchange: ExchangeId::AlpacaBroker,
+        instrument: &instrument,
+        strategy: StrategyId::new("test-strategy"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+
+    let response = client
+        .open_order(OrderEvent {
+            key: key(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1000.00)),
+                dec!(0.01),
+                OrderKind::Limit,
+                time_in_force,
+            ),
+        })
+        .await;
+    // From here until the order is cancelled, a failure cancels what rests before panicking.
+    let OrderState::Active(ActiveOrderState::Open(open)) = &response.state else {
+        eprintln!("the BTC/USD limit order did not rest: {:?}", response.state);
+        cancel_open_orders(&client, &instrument).await;
+        panic!("the BTC/USD limit order did not rest: {:?}", response.state);
+    };
+
+    // Alpaca refuses to replace an order it has not yet accepted (`pending_new`), which an order
+    // amended as soon as it is placed can be: the amend is sent again, within a bound.
+    let mut tries = 0;
+    let answer = loop {
+        let answer = client
+            .amend_order(OrderEvent {
+                key: key(),
+                state: RequestAmend::new(
+                    open.id.clone(),
+                    AmendPatch::default().with_price(dec!(1001.00)),
+                    AmendTarget {
+                        side: Side::Buy,
+                        price: Some(dec!(1000.00)),
+                        quantity: dec!(0.01),
+                        kind: OrderKind::Limit,
+                        time_in_force,
+                        reduce_only: Some(ReduceOnly::No),
+                    },
+                    Decimal::ZERO,
+                ),
+            })
+            .await;
+        tries += 1;
+        match &answer.state {
+            Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted)) if tries < 20 => {
+                println!("not yet accepted (try {tries}): amending again");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            _ => break answer,
+        }
+    };
+    let amended = match answer.state {
+        Ok(amended) => amended,
+        Err(error) => {
+            eprintln!("the amend was not made: {error:?}");
+            cancel_open_orders(&client, &instrument).await;
+            panic!("the amend was not made: {error:?}");
+        }
+    };
+    let VenueOrderId::Assigned(new_id) = amended.open.id.clone() else {
+        cancel_open_orders(&client, &instrument).await;
+        panic!("the replacement has an order id: {amended:?}");
+    };
+    println!("amended: {:?} -> {new_id}", amended.previous_id);
+    assert_eq!(amended.previous_id, Some(open.id.clone()));
+    assert_ne!(amended.open.id, open.id);
+    assert_eq!(amended.price, Some(dec!(1001.00)));
+    assert_eq!(amended.quantity, dec!(0.01));
+
+    // The stream's reports of either order, until the replacement is reported: Alpaca was seen to
+    // take over twelve seconds to finish a crypto replace.
+    let mut streamed = Vec::new();
+    let window = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = stream.next().await {
+            let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
+                continue;
+            };
+            let report = snapshot.0;
+            if report.order.key.instrument != instrument {
+                continue;
+            }
+            let at_new = matches!(
+                &report.order.state,
+                OrderState::Active(ActiveOrderState::Open(open))
+                    if open.id == VenueOrderId::Assigned(new_id.clone())
+            );
+            streamed.push(report);
+            if at_new {
+                break;
+            }
+        }
+    })
+    .await;
+    if window.is_err() {
+        println!("the stream did not report the replacement within 30 seconds");
+    }
+
+    // The amend is answered once the replace has finished, so the first cancel is expected to be
+    // accepted; it is sent again in case Alpaca, which refuses to cancel either order of a replace
+    // it has not finished, still refuses.
+    let mut cancelled = None;
+    for _ in 0..30 {
+        let answer = client
+            .cancel_order(OrderEvent {
+                key: key(),
+                state: RequestCancel {
+                    id: Some(VenueOrderId::Assigned(new_id.clone())),
+                },
+            })
+            .await;
+        if answer.state.is_ok() {
+            cancelled = Some(answer);
+            break;
+        }
+        println!("cancel refused, trying again: {:?}", answer.state);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if cancelled.is_none() {
+        cancel_open_orders(&client, &instrument).await;
+    }
+    await_no_open_orders(&client, &instrument).await;
+
+    assert!(window.is_ok(), "the replacement is reported: {streamed:#?}");
+    assert!(
+        streamed.iter().all(|report| report.order.key.cid == cid),
+        "every report names the order by its own client order id: {streamed:#?}"
+    );
+    let at_new = streamed.last().expect("the replacement is reported");
+    assert_eq!(
+        at_new.replaces,
+        Some(Replaces::new(match &open.id {
+            VenueOrderId::Assigned(id) => id.clone(),
+            other => panic!("the order has an order id: {other:?}"),
+        })),
+        "the replacement is linked by order id alone: {at_new:#?}"
+    );
+    assert!(
+        !streamed
+            .iter()
+            .any(|report| matches!(&report.order.state, OrderState::Inactive(_))),
+        "the order replaced is not reported ended: {streamed:#?}"
+    );
+    assert!(cancelled.is_some(), "the replacement was cancelled");
 }
 
 /// A replaced equity order is followed (see [`assert_a_replaced_order_is_followed`]). In regular

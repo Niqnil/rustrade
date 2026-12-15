@@ -2,8 +2,8 @@
 
 use super::{
     AlpacaApiError, AlpacaClient, NOT_FOUND, SendFailure, connectivity_err, instrument_invalid,
-    not_found_refusal, occ_expiry, parse_api_error, rest_url, send_rate_limited, transport_error,
-    upper_symbol, with_alpaca_code,
+    not_found_refusal, parse_api_error, rest_url, send_rate_limited, transport_error, upper_symbol,
+    with_alpaca_code,
 };
 use crate::{
     client::OptionExerciseClient,
@@ -15,7 +15,10 @@ use jiff::{
     civil::{Date, Time},
     fmt::strtime::BrokenDownTime,
 };
-use rustrade_instrument::{instrument::name::InstrumentNameExchange, zone};
+use rustrade_instrument::{
+    instrument::{kind::option::occ::OccSymbol, name::InstrumentNameExchange},
+    zone,
+};
 
 /// Alpaca's code for a do-not-exercise refused because the account is short the contract.
 const SHORT_POSITION: i64 = 40_310_001;
@@ -126,7 +129,7 @@ impl OptionExerciseClient for AlpacaClient {
         instruction: ExerciseInstruction,
     ) -> Result<ExerciseAck, UnindexedClientError> {
         let symbol = upper_symbol(instrument.name().as_str());
-        let Some(expiry_day) = occ_expiry(&symbol) else {
+        let Ok(expiry_day) = OccSymbol::parse(&symbol).map(|contract| contract.expiration()) else {
             return Err(instrument_invalid(
                 instrument,
                 "Alpaca takes a do-not-exercise instruction only for an option contract, named \

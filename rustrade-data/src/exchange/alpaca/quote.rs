@@ -1,10 +1,11 @@
-use super::channel::AlpacaChannel;
+use super::{
+    channel::AlpacaChannel,
+    decode::{messages_of_kind, symbol_subscription_id},
+};
 use crate::{
-    Identifier,
     books::Level,
     error::DataError,
     event::MarketEvent,
-    exchange::ExchangeSub,
     subscription::{
         Map, SubscriptionKind,
         book::OrderBookL1,
@@ -28,8 +29,7 @@ fn de_quote_subscription_id<'de, D>(deserializer: D) -> Result<SubscriptionId, D
 where
     D: serde::de::Deserializer<'de>,
 {
-    <&str as Deserialize>::deserialize(deserializer)
-        .map(|symbol| ExchangeSub::from((AlpacaChannel::Quotes, symbol)).id())
+    symbol_subscription_id(deserializer, AlpacaChannel::Quotes)
 }
 
 /// Alpaca quote message.
@@ -76,31 +76,12 @@ pub struct AlpacaQuote {
 #[derive(Debug)]
 pub struct AlpacaQuoteMessage(Vec<AlpacaQuote>);
 
-/// Internal enum for single-pass deserialization of Alpaca array messages.
-/// Uses `#[serde(tag = "T")]` to dispatch on message type in one parse pass,
-/// avoiding the intermediate `Vec<serde_json::Value>` allocation.
-#[derive(Deserialize)]
-#[serde(tag = "T")]
-enum AlpacaArrayQuoteMsg {
-    #[serde(rename = "q")]
-    Quote(AlpacaQuote),
-    #[serde(other)]
-    Other,
-}
-
 impl<'de> Deserialize<'de> for AlpacaQuoteMessage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let messages = Vec::<AlpacaArrayQuoteMsg>::deserialize(deserializer)?;
-        let mut quotes = Vec::with_capacity(messages.len());
-        for msg in messages {
-            if let AlpacaArrayQuoteMsg::Quote(quote) = msg {
-                quotes.push(quote);
-            }
-        }
-        Ok(AlpacaQuoteMessage(quotes))
+        messages_of_kind(deserializer, "q").map(Self)
     }
 }
 

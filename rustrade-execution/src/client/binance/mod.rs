@@ -126,6 +126,14 @@
 //! - **Cost.** One account read per reconnect: weight 20 on spot, 10 on cross margin, and 10 per
 //!   five isolated pairs.
 //!
+//! # Amending an order
+//!
+//! [`BinanceSpot`] amends an order through Binance's keep-priority amend: it lowers the order's
+//! total quantity in place, and the order keeps its venue order id, its client order id and its
+//! place in the queue. Nothing else can be amended, and [`BinanceMargin`] amends nothing: margin
+//! has no amend. An amend Binance would refuse is refused unsent, the symbol's rules included
+//! (see `amend_order` on [`BinanceSpot`]).
+//!
 //! # Orders amended outside the client
 //!
 //! A spot keep-priority amend made outside this client, such as in Binance's interface or by
@@ -197,6 +205,40 @@
 //!   ahead of Binance's then carries into their stamps, and keeping the two within bounds is the
 //!   caller's obligation.
 //!
+//! # TLS: a post-quantum key exchange where Binance offers one
+//!
+//! binance-sdk is built without its default system OpenSSL, on its `rustls-tls-aws-lc-rs` feature.
+//! Its REST client and its WS-API WebSocket connect over rustls with the aws-lc-rs provider and
+//! offer the hybrid `X25519MLKEM768` key exchange first. A host that does not support it, or speaks
+//! only TLS 1.2, gets a classical exchange without an extra round trip.
+//!
+//! - **Trust store.** Certificates are verified against the system's trust store. On Linux these
+//!   are the usual CA bundle paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` where set; OpenSSL's own
+//!   configuration is not read. On Linux they are read once per process, when the first client
+//!   is constructed (blocking it while it reads them), so a CA installed later is trusted only
+//!   after a restart; on macOS and Windows the operating system's store is asked at each
+//!   handshake.
+//! - **No CA certificate.** Where none can be read, the clients keep the SDK's default TLS (rustls
+//!   with the process's default provider; a compiled-in root bundle for REST, and the system's
+//!   roots plus that bundle for the WebSocket) and log one `error!`. That holds for the process's
+//!   life.
+//! - **HTTP/1.1.** REST offers only `http/1.1`, with either TLS.
+//! - **The process's default rustls provider.** Each time binance-sdk builds a configuration (as
+//!   a client is constructed), it installs aws-lc-rs as the process's default
+//!   [`CryptoProvider`](rustls::crypto::CryptoProvider) if none is installed. An application that
+//!   installs its own default must do so before constructing a Binance client: afterwards
+//!   `install_default` returns `Err`, and an application that unwraps it panics. The clients' own
+//!   TLS (above) uses aws-lc-rs whatever the default is; the default governs only the SDK's TLS
+//!   used where no CA certificate can be read, and is aws-lc-rs unless the application installed
+//!   another first.
+//! - **Depending on binance-sdk directly.** An application that also depends on binance-sdk must
+//!   take it with `default-features = false` and the `rustls-tls-aws-lc-rs` feature: the SDK
+//!   fails the build when its `openssl-tls` or `rustls-tls` is on beside that one.
+//! - **Not covered.** [`BinanceMargin`]'s account stream connects through this workspace's own
+//!   WebSocket stack, not binance-sdk's, so it takes rustls's default order, which puts
+//!   `X25519MLKEM768` first from rustls 0.23.48. Binance's production spot WS-API endpoint speaks
+//!   TLS 1.2 only, so that connection stays classical until Binance moves it to TLS 1.3.
+//!
 //! # Logging: `binance_sdk` writes request credentials at `DEBUG`
 //!
 //! Both clients run on the `binance-sdk` crate, whose WebSocket API client logs every outgoing
@@ -230,6 +272,7 @@
 //! `EnvFilter::from_default_env().add_directive(..)`, gets this backwards: it silently overrides
 //! an explicit request.
 
+mod amend;
 mod cancel_replace;
 mod commission;
 mod margin;
@@ -241,10 +284,12 @@ mod sdk_errors;
 mod server_time;
 mod shared;
 mod spot;
+mod tls;
 
 pub use commission::{CommissionDiscount, CommissionPart, CommissionRates};
 pub use margin::{
     ApplyCollateralRatiosError, BinanceMargin, BinanceMarginConfig, CollateralRatioSet,
     CollateralRatioTier, CollateralRatios, MarginForcedLiquidation, apply_collateral_ratios,
 };
+pub use shared::DEFAULT_REST_TIMEOUT;
 pub use spot::{BinanceSpot, BinanceSpotConfig, BinanceSpotConfigError};
