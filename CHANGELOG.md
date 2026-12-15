@@ -768,6 +768,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A late fill of an order the venue accepted without an id, ended by a cancel or an expiry,
+  reaches the order's position** (`rustrade`, #1237, #1238). Under `OmsMode::Hedging`, a report
+  that names an order's venue order id for the first time now indexes it for fill routing,
+  whatever state the report carries. A `Cancelled` or `Expired` report of an order resting with
+  no venue order id (`VenueOrderId::ClientAssigned`) did not, so a fill arriving after it opened
+  a position under its raw venue order id; nor did a working report first naming the id, so that
+  order's fills were routed by a scan of the open orders. A report ending an order whose venue
+  order id was already indexed no longer writes it back into `InstrumentState::exchange_id_to_cid`
+  and `position_ids`: its routing for a late fill stays in `retired_routing`, as after a cancel.
+  An ack naming its order's id while only another order's fill is held no longer prunes the
+  routing tables a second time, and a report clones its order's `PositionId` only when it
+  indexes an id.
+
 - **A fill that arrives before its order's ack is replayed when the engine cancelled the order
   first** (`rustrade`, #1235, #1236; **breaking**). Under `OmsMode::Hedging`, such a fill is held
   until a report names the order's venue order id. Once the engine had sent a cancel before the
