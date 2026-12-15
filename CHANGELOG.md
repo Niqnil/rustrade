@@ -768,6 +768,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An IBKR order that IB cancels before reporting it working is answered as cancelled, with what
+  it filled, not as a refusal** (`rustrade-execution`, feature `ibkr`, #1200). IB ends an
+  immediate-or-cancel or fill-or-kill order's unfilled remainder as `Cancelled`, and that can be
+  the first status the order's placement sees. `IbkrClient::open_order` answered it
+  `OrderError::Rejected` with reason "Cancelled", dropped the quantity IB reported filled, and
+  forgot the order's IB order id, so the order's executions could no longer be matched to it. It
+  now answers with the state the account stream gives the same status (`Cancelled` with the
+  quantity filled; `Expired` for a day or good-till-date order IB ended at its expiry), and keeps
+  the order's IB order id for its executions. A bracket leg IB cancels at once still fails the
+  bracket, which is then rolled back.
+
 - **A late fill of an order the venue accepted without an id, ended by a cancel or an expiry,
   reaches the order's position** (`rustrade`, #1237, #1238). Under `OmsMode::Hedging`, a report
   that first names the venue order id its order now holds, or that ends the order under that id,

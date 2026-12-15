@@ -582,9 +582,15 @@ enum PlacementOutcome {
     /// (`ApiCancelled`/`PendingCancel`) that precede a confirmed terminal status.
     /// Carries the filled quantity reported with the status.
     Accepted { filled: f64 },
-    /// A terminal rejection: a `Cancelled`/`Inactive` `OrderStatus`, a genuine
-    /// non-informational TWS notice, or an ibapi error other than transport
-    /// loss (see [`is_transport_loss`]). Carries the human-readable reason.
+    /// IB ended the order as `Cancelled` before reporting it working, as it does an
+    /// immediate-or-cancel or fill-or-kill order's unfilled remainder (IB has no expired status).
+    /// The order was placed, and may have filled in part first, so this is not a refusal: its
+    /// order-id mapping is retained for its executions, and the placement answers with the state
+    /// the order stream gives the same status ([`order_state_from_status`]). Carries that status.
+    Cancelled(ibapi::orders::OrderStatus),
+    /// A terminal rejection: an `Inactive` `OrderStatus`, a genuine non-informational TWS notice,
+    /// or an ibapi error other than transport loss (see [`is_transport_loss`]). Carries the
+    /// human-readable reason.
     Rejected(String),
     /// The order exists, but the placement subscription could not classify its
     /// state: either an informational notice (see
@@ -1581,7 +1587,7 @@ fn open_send_error<AssetKey, InstrumentKey>(
 }
 
 /// Forget the IB order id `ib_order_id` of an open that failed with `error`: the order was never
-/// sent, or TWS rejected it (Cancelled/Inactive or a genuine notice).
+/// sent, or TWS rejected it (`Inactive` or a genuine notice).
 ///
 /// Unless the open's outcome is unknown ([`OrderError::is_outcome_unknown`]): then TWS may have
 /// placed the order, so the mapping stays, to route its status and fills on the account stream
@@ -1595,6 +1601,16 @@ fn release_failed_open<AssetKey, InstrumentKey>(
     if !error.is_outcome_unknown() {
         order_ids.remove_by_ib_id(ib_order_id);
     }
+}
+
+/// What placing a single order came to, once IB answered it without refusing it.
+enum Placed {
+    /// Working, with the quantity IB reports filled.
+    Working(Decimal),
+    /// Ended at once (see [`PlacementOutcome::Cancelled`]), with the status that ended it.
+    Ended(ibapi::orders::OrderStatus),
+    /// Live or held, or not yet reported: the order stream resolves it.
+    Unresolved,
 }
 
 /// Drive an order-placement subscription to its initial [`PlacementOutcome`].
@@ -1667,7 +1683,9 @@ where
                         filled: status.filled,
                     };
                 }
-                OrderStatusKind::Cancelled | OrderStatusKind::Inactive => {
+                // Placed and ended at once: not a refusal (see `PlacementOutcome::Cancelled`).
+                OrderStatusKind::Cancelled => return PlacementOutcome::Cancelled(status),
+                OrderStatusKind::Inactive => {
                     return PlacementOutcome::Rejected(status.status.to_string());
                 }
                 // Transitional cancel states: a cancellation was already requested
@@ -2407,6 +2425,9 @@ impl IbkrClient {
                     warn!(leg, %notice, "bracket leg held/pending; tracking via stream");
                     Some(Ok(0.0))
                 }
+                // A leg IB ended at once fails the bracket, as a refused one does: the bracket
+                // is placed whole or rolled back.
+                PlacementOutcome::Cancelled(status) => Some(Err(status.status.to_string())),
                 PlacementOutcome::Rejected(reason) => Some(Err(reason)),
                 PlacementOutcome::NoStatus => None,
             };
@@ -3583,9 +3604,10 @@ impl ExecutionClient for IbkrClient {
             match await_order_placement(sub.timeout_iter_data(PLACEMENT_STATUS_TIMEOUT)) {
                 PlacementOutcome::Accepted { filled } => {
                     let filled = parse_decimal_or_warn(filled, "status.filled");
-                    Ok(Some((ib_order_id, filled)))
+                    Ok(Placed::Working(filled))
                 }
-                // Cancelled/Inactive/unexpected status or a genuine notice/error.
+                PlacementOutcome::Cancelled(status) => Ok(Placed::Ended(status)),
+                // Inactive/unexpected status or a genuine notice/error.
                 // Don't remove the mapping here — the outer match centralizes all
                 // error-path removals.
                 PlacementOutcome::Rejected(reason) => {
@@ -3597,13 +3619,13 @@ impl ExecutionClient for IbkrClient {
                 // "no terminal status yet" (Open with zero fill), same as below.
                 PlacementOutcome::HeldPending(notice) => {
                     warn!(ib_order_id, %notice, "order held/pending; tracking via stream");
-                    Ok(None)
+                    Ok(Placed::Unresolved)
                 }
                 // Subscription exhausted/timed out without a terminal status.
                 // Do NOT remove the mapping — ExecutionData/CommissionReport may
                 // still arrive via account_stream; clear_stale_order_ids() handles
                 // stale mappings.
-                PlacementOutcome::NoStatus => Ok(None),
+                PlacementOutcome::NoStatus => Ok(Placed::Unresolved),
             }
         })
         .await;
@@ -3611,7 +3633,7 @@ impl ExecutionClient for IbkrClient {
         // Recorded only once sent: an open refused before sending, as under a client order id a
         // live order holds, must not end that order in the set.
         let order = match result {
-            Ok(Ok(Some((order_id, filled)))) => {
+            Ok(Ok(Placed::Working(filled))) => {
                 // IB always returns order status via subscription - never immediate fills.
                 // The filled quantity here is from the OrderStatus event, not a complete fill.
                 Order {
@@ -3622,13 +3644,31 @@ impl ExecutionClient for IbkrClient {
                     kind,
                     time_in_force: tif,
                     state: OrderState::active(Open::new(
-                        VenueOrderId::Assigned(OrderId::new(format_smolstr!("{}", order_id))),
+                        VenueOrderId::Assigned(OrderId::new(format_smolstr!("{}", ib_order_id))),
                         self.clock.now(),
                         filled,
                     )),
                 }
             }
-            Ok(Ok(None)) => {
+            // Ended as the order stream ends it. The mapping stays, as for a working order: the
+            // order's executions and commissions may still arrive on the stream, and the stream's
+            // own terminal status for the order reaps the mapping.
+            Ok(Ok(Placed::Ended(status))) => Order {
+                key,
+                side,
+                price,
+                quantity: req_quantity,
+                kind,
+                time_in_force: tif,
+                state: order_state_from_status(
+                    &status,
+                    req_quantity,
+                    &tif,
+                    &self.pending_cancels,
+                    self.clock.now(),
+                ),
+            },
+            Ok(Ok(Placed::Unresolved)) => {
                 // Subscription exhausted without terminal status. The order WAS submitted
                 // (we have an IB order ID), but we lost tracking. Return Open with zero
                 // filled — caller can query via fetch_open_orders or wait for account_stream.
@@ -4615,6 +4655,40 @@ fn make_order_from_status(
     now: Timestamp,
 ) -> Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>
 {
+    let state = order_state_from_status(
+        status,
+        ctx.quantity,
+        &ctx.time_in_force,
+        pending_cancels,
+        now,
+    );
+
+    Order {
+        key: OrderKey {
+            exchange: ExchangeId::Ibkr,
+            instrument: ctx.instrument.clone(),
+            strategy: StrategyId::unknown(),
+            cid: client_id,
+        },
+        side: ctx.side,
+        price: ctx.price,
+        quantity: ctx.quantity,
+        kind: ctx.kind,
+        time_in_force: ctx.time_in_force,
+        state,
+    }
+}
+
+/// The [`OrderState`] IB's `status` reports for an order of `quantity` placed with
+/// `time_in_force`, as [`make_order_from_status`] maps it: shared with the placement answer, so
+/// an order IB ends at once is reported the same whichever subscription sees its status first.
+fn order_state_from_status(
+    status: &ibapi::orders::OrderStatus,
+    quantity: Decimal,
+    time_in_force: &TimeInForce,
+    pending_cancels: &PendingCancels,
+    now: Timestamp,
+) -> OrderState<AssetNameExchange, InstrumentNameExchange> {
     use ibapi::orders::OrderStatusKind;
 
     let ib_id = status.order_id;
@@ -4629,7 +4703,7 @@ fn make_order_from_status(
     // A live order's fill only grows, so an unknown one reads as nothing filled until IB reports
     // more.
     let filled_qty = reported_fill.unwrap_or(Decimal::ZERO);
-    let state = match status.status {
+    match status.status {
         OrderStatusKind::Inactive => {
             // "Inactive" means the order was accepted by IB but is not working:
             // validation failure, margin issue, exchange closed, share location hold.
@@ -4640,7 +4714,7 @@ fn make_order_from_status(
         }
         OrderStatusKind::Cancelled => {
             let requested = pending_cancels.remove(ib_id);
-            if cancelled_at_expiry(requested, &ctx.time_in_force, now) {
+            if cancelled_at_expiry(requested, time_in_force, now) {
                 OrderState::inactive(Expired::new(order_id, now, reported_fill))
             } else {
                 // IB names no cause in the status, so only a cancel this client sent has one here;
@@ -4653,7 +4727,7 @@ fn make_order_from_status(
         }
         OrderStatusKind::Filled => {
             // A filled order filled its whole quantity, whether or not IB's figure parsed.
-            let filled_qty = reported_fill.unwrap_or(ctx.quantity);
+            let filled_qty = reported_fill.unwrap_or(quantity);
             OrderState::fully_filled(Filled::new(order_id, now, filled_qty, None))
         }
         // Working states (Submitted/PreSubmitted/PendingSubmit) and the
@@ -4689,21 +4763,6 @@ fn make_order_from_status(
             );
             OrderState::active(Open::new(VenueOrderId::Assigned(order_id), now, filled_qty))
         }
-    };
-
-    Order {
-        key: OrderKey {
-            exchange: ExchangeId::Ibkr,
-            instrument: ctx.instrument.clone(),
-            strategy: StrategyId::unknown(),
-            cid: client_id,
-        },
-        side: ctx.side,
-        price: ctx.price,
-        quantity: ctx.quantity,
-        kind: ctx.kind,
-        time_in_force: ctx.time_in_force,
-        state,
     }
 }
 
@@ -5416,8 +5475,48 @@ mod order_status_tests {
         ));
         assert!(matches!(
             await_order_placement(vec![status(OrderStatusKind::Cancelled, 0.0)]),
-            PlacementOutcome::Rejected(_)
+            PlacementOutcome::Cancelled(ended) if ended.filled == 0.0
         ));
+    }
+
+    /// An order IB ends as `Cancelled` before reporting it working, as it does an immediate
+    /// order's unfilled remainder, was placed: the placement answers it cancelled with what it
+    /// filled, as the order stream reports the same status, not as a refusal.
+    #[test]
+    fn an_immediate_order_cancelled_on_placement_answers_cancelled_with_its_fill() {
+        for (tif, filled, expected) in [
+            (
+                TimeInForce::ImmediateOrCancel,
+                380.0,
+                Some(Decimal::from(380)),
+            ),
+            (TimeInForce::ImmediateOrCancel, 0.0, Some(Decimal::ZERO)),
+            (TimeInForce::FillOrKill, 0.0, Some(Decimal::ZERO)),
+        ] {
+            let PlacementOutcome::Cancelled(ended) =
+                await_order_placement(vec![status(OrderStatusKind::Cancelled, filled)])
+            else {
+                panic!("{tif:?} {filled}: expected a cancelled placement");
+            };
+
+            let state = order_state_from_status(
+                &ended,
+                Decimal::from(582),
+                &tif,
+                &PendingCancels::new(),
+                Timestamp::now(),
+            );
+
+            match state {
+                OrderState::Inactive(crate::order::state::InactiveOrderState::Cancelled(
+                    cancelled,
+                )) => {
+                    assert_eq!(cancelled.filled_quantity, expected, "{tif:?} {filled}");
+                    assert_eq!(cancelled.id, OrderId::new("42"), "{tif:?} {filled}");
+                }
+                other => panic!("{tif:?} {filled}: expected Cancelled, got {other:?}"),
+            }
+        }
     }
 
     /// An unmodelled status must not be reported as terminal. Treating it as a
