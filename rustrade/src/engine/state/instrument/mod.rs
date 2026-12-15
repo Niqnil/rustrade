@@ -1471,10 +1471,10 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         self.prune_routing(None);
     }
 
-    /// [`Self::cleanup_routing_tables`], for an update about to index a venue order id for the
-    /// order `settling`: that order's routing is not kept by client order id, since the index
-    /// written after this prune keeps it by venue order id.
-    fn prune_routing(&mut self, settling: Option<&ClientOrderId>) {
+    /// [`Self::cleanup_routing_tables`], keeping nothing by client order id for the order
+    /// `unrouted`, if it leaves: one whose venue order id the update indexes after this prune, which
+    /// keeps its routing by that id, or an open the venue refused, which has no fill to route.
+    fn prune_routing(&mut self, unrouted: Option<&ClientOrderId>) {
         // Demote before pruning. An entry about to be dropped is precisely the routing a fill
         // arriving after its order's terminal snapshot would need, so it moves to
         // `retired_routing` instead of being discarded.
@@ -1525,7 +1525,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                 if orders.contains_key(cid) {
                     return true;
                 }
-                if hedging && settling != Some(cid) && !indexed.values().any(|held| held == cid) {
+                if hedging && unrouted != Some(cid) && !indexed.values().any(|held| held == cid) {
                     insert_bounded(retired, cid.clone(), position_id.clone());
                 }
                 false
@@ -1645,6 +1645,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     pub(crate) fn clear_order_routing(&mut self) {
         self.exchange_id_to_cid.clear();
         self.retired_routing.clear();
+        self.retired_client_routing.clear();
         self.position_ids.clear();
         self.pending_fills.clear();
         self.reduce_only.clear();
@@ -1787,9 +1788,14 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             }
             _ => None,
         };
-        // A retired order whose id is settled below keeps its routing by that id, not by its
-        // client order id.
-        self.prune_routing(settles.as_ref().map(|_| cid));
+        // Nothing is kept by client order id for a retired order whose id is settled below, which
+        // keeps its routing by that id, nor for an open the venue refused or never placed, which
+        // has no fill to route. (An open of unknown outcome leaves its order tracked.)
+        let refused_open = matches!(
+            &order.0.state,
+            OrderState::Inactive(InactiveOrderState::OpenFailed(_))
+        );
+        self.prune_routing((settles.is_some() || refused_open).then_some(cid));
 
         // Mapping settled: index the id the report first names, and replay any fills that were
         // waiting on it.
@@ -1827,12 +1833,13 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         self.reduce_only.acknowledge(cid, id);
     }
 
-    /// Index `exchange_id` as the venue order id of `cid`, the order an update just settled it
-    /// for, and replay the fills parked under it into the order's position, adding what they did
-    /// to `applied`.
+    /// Index `exchange_id` as the venue order id of `cid`, the order an update, or a fill naming
+    /// the order by its client order id, just settled it for, and replay the fills parked under it
+    /// into the order's position, adding what they did to `applied`.
     ///
-    /// `position_id` is the order's `PositionId` as it was before `cleanup_routing_tables` ran:
-    /// the update may have retired the order, and the prune then dropped it.
+    /// `position_id` is the order's `PositionId` as it was before `cleanup_routing_tables` ran,
+    /// for an update: it may have retired the order, and the prune then dropped it. `None` when
+    /// the order's entry is still in place, as for a fill.
     fn settle_venue_id(
         &mut self,
         cid: ClientOrderId,
@@ -1863,7 +1870,8 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             .extract_if(.., |f| f.order_id == exchange_id)
             .collect();
         // Fills parked for other orders only: nothing replays, so nothing below can retire the
-        // order, and the caller has already pruned.
+        // order, and nothing is left to prune: an update caller has pruned, and the order a fill
+        // named is still tracked.
         if deferred.is_empty() {
             return;
         }
@@ -2605,13 +2613,20 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     ///   [`Self::retired_routing`].
     ///
     /// The venue `OrderId` wins wherever the two disagree, so that a client order id a venue
-    /// reuses (IBKR) never pulls an earlier order's late fill into a later order:
+    /// reuses (IBKR) does not pull an earlier order's late fill into a later order:
     /// - a fill whose venue `OrderId` is indexed to another order is not routed by its client order
     ///   id, and is logged at `warn!`;
-    /// - a tracked order whose venue `OrderId` is known and differs from the fill's does not take
-    ///   it; the fill goes to an earlier order retired under that client order id, if one is kept.
+    /// - a tracked order whose venue `OrderId` is known, from a report or an earlier fill, and
+    ///   differs from the fill's does not take it; the fill goes to an earlier order retired under
+    ///   that client order id, if one is kept.
     ///
-    /// A fill whose order has no `PositionId` chosen is not routed by client order id.
+    /// Known limitation: while the later order's venue `OrderId` is not known at all, nothing tells
+    /// its fill from an earlier order's late fill under the same client order id, if that earlier
+    /// order's routing by venue `OrderId` was never kept or has been evicted. Such a fill goes to
+    /// the later order, and its venue `OrderId` is indexed to it.
+    ///
+    /// A fill whose order has no `PositionId` chosen is not routed by client order id, and nothing
+    /// is kept by client order id for an open the venue refused or never placed.
     ///
     /// # Unroutable fills in Hedging mode
     ///
@@ -3173,6 +3188,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             return self.retired_client(cid);
         };
         match order.state.open_meta().and_then(|open| open.id.assigned()) {
+            // An earlier fill already taught the order a venue order id, and not this fill's, which
+            // the check above found unindexed: the fill is of an earlier order under the same
+            // client order id.
+            None if self.exchange_id_to_cid.values().any(|held| held == cid) => {
+                self.retired_client(cid)
+            }
             // No report has named the tracked order's venue order id: the fill names the order.
             None => self
                 .position_ids
@@ -4659,6 +4680,79 @@ mod tests {
             open_position_ids(&state),
             vec![PositionId::new(exchange_id.0.clone())]
         );
+    }
+
+    /// An open the venue refused can have no fill, so nothing is kept for it by client order id:
+    /// refusals, however many, evict no routing an order retired unnamed still needs.
+    #[test]
+    fn a_refused_open_keeps_no_routing_by_client_order_id() {
+        let kept = (
+            ClientOrderId::new("cid-unnamed"),
+            PositionId::new("position-unnamed"),
+        );
+        let mut state = instrument_state(OmsMode::Hedging);
+        state
+            .retired_client_routing
+            .insert(kept.0.clone(), kept.1.clone());
+
+        for n in 0..=MAX_RETIRED_ROUTING {
+            let cid = ClientOrderId::new(format!("cid-refused-{n}"));
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )));
+            state
+                .position_ids
+                .insert(cid.clone(), PositionId::new(format!("position-{n}")));
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::inactive(OrderError::Rejected(ApiError::OrderRejected(
+                    "refused".to_owned(),
+                ))),
+            )));
+            assert!(state.orders.get(&cid).is_none(), "{n}: retired");
+        }
+
+        assert_eq!(
+            state.retired_client_routing.iter().collect::<Vec<_>>(),
+            vec![(&kept.0, &kept.1)]
+        );
+    }
+
+    /// A tracked order whose venue id an earlier fill taught it, though no report has named one,
+    /// does not take a fill naming its client order id with another venue id: that is an earlier
+    /// order's, under a reused client order id.
+    #[test]
+    fn a_fill_naming_another_venue_id_than_one_a_fill_taught_the_order_is_not_its() {
+        let (cid, learned, other) = (
+            ClientOrderId::new("cid-1"),
+            OrderId::new("oid-learned"),
+            OrderId::new("oid-other"),
+        );
+        let (position_id, old_position) = (
+            PositionId::new("strategy-chosen"),
+            PositionId::new("position-old"),
+        );
+        let mut state = instrument_state(OmsMode::Hedging);
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(OpenInFlight::new(TIME_SENT)),
+        )));
+        state.position_ids.insert(cid.clone(), position_id.clone());
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(Open::new(VenueOrderId::ClientAssigned, TIME, Decimal::ZERO)),
+        )));
+        state.update_from_trade(&fill_naming(learned.clone(), &cid, Side::Buy, dec!(4)));
+        assert_eq!(state.exchange_id_to_cid.get(&learned), Some(&cid));
+        state
+            .retired_client_routing
+            .insert(cid.clone(), old_position.clone());
+
+        state.update_from_trade(&fill_naming(other.clone(), &cid, Side::Buy, dec!(1)));
+
+        assert_eq!(open_position_ids(&state), vec![position_id, old_position]);
+        assert_eq!(state.exchange_id_to_cid.get(&other), None);
     }
 
     /// An order with no position chosen is not routed by client order id: its fill before the
@@ -8536,6 +8630,43 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
 
         assert_eq!(loaded.reduce_only, state.reduce_only);
+    }
+
+    /// The client-order-id routing of orders retired unnamed survives a round trip through JSON,
+    /// and a state serialised without it, such as before it existed, loads with none.
+    #[test]
+    fn the_retired_client_routing_round_trips_and_loads_empty_when_absent() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        state
+            .retired_client_routing
+            .insert(ClientOrderId::new("cid-1"), PositionId::new("position-1"));
+
+        let loaded: InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex> =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(loaded.retired_client_routing, state.retired_client_routing);
+
+        let mut value = serde_json::to_value(&state).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("retired_client_routing")
+            .unwrap();
+        let loaded: InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex> =
+            serde_json::from_value(value).unwrap();
+        assert!(loaded.retired_client_routing.is_empty());
+    }
+
+    /// Dropping all order routing, as at expiry, drops the routing kept by client order id too.
+    #[test]
+    fn clearing_order_routing_drops_the_retired_client_routing() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        state
+            .retired_client_routing
+            .insert(ClientOrderId::new("cid-1"), PositionId::new("position-1"));
+
+        state.clear_order_routing();
+
+        assert!(state.retired_client_routing.is_empty());
     }
 
     /// A state serialised without the reduce-only book, such as before it existed, loads with none

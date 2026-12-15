@@ -792,9 +792,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `InstrumentState::retired_client_routing` (`#[serde(default)]`, bounded at
     `MAX_RETIRED_ROUTING`).
 
-  The venue order id wins where the two disagree, so a client order id a venue reuses never pulls
-  an earlier order's late fill into a later order. An order with no `PositionId` chosen is not
-  routed this way.
+  The venue order id wins where the two disagree, so a client order id a venue reuses does not
+  pull an earlier order's late fill into a later order whose venue order id is known. Until it is,
+  the two cannot be told apart, and the fill goes to the later order. An order with no
+  `PositionId` chosen is not routed this way, and nothing is kept for an open the venue refused.
 
   A cancel sent before the open's answer and refused removed the order and dropped its held
   fills, and the open's answer then tracked it with no `PositionId`. The order now returns to
