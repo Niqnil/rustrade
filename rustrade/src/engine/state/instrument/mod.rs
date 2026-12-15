@@ -30,7 +30,7 @@ use rustrade_execution::{
         id::{ClientOrderId, OrderId, PositionId, VenueOrderId},
         report::OrderReport,
         request::{OrderResponseAmend, OrderResponseCancel, ReduceOnly},
-        state::{ActiveOrderState, CancelInFlight, InactiveOrderState, OrderState},
+        state::{ActiveOrderState, InactiveOrderState, OrderState},
     },
     position::PositionReport,
     reduce_only::{BookedOrder, ReduceOnlyBook},
@@ -772,12 +772,11 @@ fn reduce_only_position() -> ReduceOnly {
 /// Whether no report has yet named the venue order id of an order in `state`: its open is
 /// unanswered, or the engine cancelled it before that answer. A fill parked meanwhile may be its,
 /// and the next answer naming the id replays it.
+///
+/// These are the states with no working order reported, so this asks
+/// [`ActiveOrderState::open_meta`], whose exhaustive match places any new state.
 fn awaits_venue_id(state: &ActiveOrderState) -> bool {
-    matches!(
-        state,
-        ActiveOrderState::OpenInFlight(_)
-            | ActiveOrderState::CancelInFlight(CancelInFlight { order: None, .. })
-    )
+    state.open_meta().is_none()
 }
 
 /// What applying one account event did to an instrument: to its positions, through the fills it
@@ -786,7 +785,8 @@ fn awaits_venue_id(state: &ActiveOrderState) -> bool {
 /// Returned by [`InstrumentState::update_from_trade`] for one fill, by
 /// [`InstrumentState::update_from_order_snapshot`] for the fills it replays and what the snapshot
 /// did to its order, and by [`InstrumentState::update_from_cancel_response`] for the fills it
-/// replays. [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
+/// replays.
+/// [`EngineState::update_from_account`](crate::engine::state::EngineState::update_from_account)
 /// returns one for every account event, and sets [`cash_flow`](Self::cash_flow) for a cash flow.
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
@@ -1718,13 +1718,13 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // a cancel in flight as much as for one resting `Open`: each has been acknowledged, so
         // each has a mapping to lose.
 
-        // Two kinds of update settle the CID <-> OrderId mapping, and both must drive (a) and
-        // (b) below: an update naming the exchange OrderId of an order awaiting it (open
-        // unanswered, or cancelled before that answer), which learns the mapping, and a terminal update on an order the venue has acknowledged, which
-        // is about to lose it. `Cancelled` and `Expired` drive only the first, and the new venue
-        // order id case below: for an acknowledged order they end under its known id,
-        // `cleanup_routing_tables` has already moved the routing a late fill needs to
-        // `retired_routing`, so re-indexing it would add nothing.
+        // Two kinds of update settle the CID <-> OrderId mapping, and both must drive (a) and (b)
+        // below: an update naming the exchange OrderId of an order awaiting it (open unanswered, or
+        // cancelled before that answer), which learns the mapping, and a terminal update on an
+        // order the venue has acknowledged, which is about to lose it. `Cancelled` and `Expired`
+        // drive only the first, and the new venue order id case below: for an acknowledged order
+        // they end under its known id, `cleanup_routing_tables` has already moved the routing a
+        // late fill needs to `retired_routing`, so re-indexing it would add nothing.
         //
         // FullyFilled is not an edge case: a venue that answers the REST open with an
         // already-filled order reports the fill and the ack in the same response, and never
@@ -1794,24 +1794,24 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             } else {
                 None
             };
-        let reports = AccountEventApplied::with_orders(applied.orders);
 
         // Mapping settled: index it (or re-index what cleanup just pruned) and replay any fills
         // that were waiting on it.
-        match ack_exchange_id {
-            Some(exchange_id) => self.settle_venue_id(
+        let mut reports = AccountEventApplied::with_orders(applied.orders);
+        if let Some(exchange_id) = ack_exchange_id {
+            self.settle_venue_id(
                 order.0.key.cid.clone(),
                 exchange_id,
                 pre_update_pos_id,
-                reports,
+                &mut reports,
                 reduce_only_fills,
-            ),
-            None => reports,
+            );
         }
+        reports
     }
 
     /// Index `exchange_id` as the venue order id of `cid`, the order an update just settled it
-    /// for, and replay the fills parked under it into the order's position, adding their effects
+    /// for, and replay the fills parked under it into the order's position, adding what they did
     /// to `applied`.
     ///
     /// `position_id` is the order's `PositionId` as it was before the update: the update may have
@@ -1821,10 +1821,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         cid: ClientOrderId,
         exchange_id: OrderId,
         position_id: Option<PositionId>,
-        mut applied: AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>,
+        applied: &mut AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>,
         reduce_only_fills: &[(TradeId, ReduceOnly)],
-    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
-    where
+    ) where
         AssetKey: Debug + Clone + SameAsset,
         InstrumentKey: Debug + Clone + PartialEq,
     {
@@ -1846,7 +1845,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
 
         // (b) OPEN-1: Replay fills that arrived before this ack.
         if self.pending_fills.is_empty() {
-            return applied;
+            return;
         }
         // Collect matching fills first to avoid borrow-checker conflict between pending_fills
         // drain and update_from_trade's &mut self.
@@ -1886,34 +1885,58 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         // its CID is no longer in orders.0, so cleanup_routing_tables cannot remove it via the
         // normal post-ack path. Prune it explicitly here.
         self.cleanup_routing_tables();
-        applied
     }
 
     /// Updates the instrument state from an
     /// [`OrderRequestCancel`](rustrade_execution::order::request::OrderRequestCancel) response.
     ///
+    /// # Returns
+    ///
+    /// What the fills this answer replays did (see below): the position one closed, and any it
+    /// capped. Empty when it replays none, and its `orders` is always empty.
+    ///
     /// # Late-fill race after cancel ack
     ///
-    /// When the cancel ack retires the order, `cleanup_routing_tables` prunes its live routing
-    /// and keeps it in [`Self::retired_routing`], so a fill of the order arriving after the ack
-    /// (an exchange race) still reaches the order's position. Beyond that map's bound, such a
-    /// fill opens a position keyed by the raw `OrderId`, logged and counted by
-    /// `update_from_trade`.
+    /// When the cancel ack retires an order whose venue `OrderId` is indexed,
+    /// `cleanup_routing_tables` prunes its live routing and keeps it in [`Self::retired_routing`],
+    /// so a fill of the order arriving after the ack (an exchange race) still reaches the order's
+    /// position. Beyond that map's bound, or for an order retired with no venue `OrderId` known
+    /// (an error answer to a cancel sent before the open's ack), such a fill opens a position
+    /// keyed by the raw `OrderId`, logged and counted by `update_from_trade`.
     ///
     /// # Cancel-before-ack and `pending_fills`
     ///
     /// In `OmsMode::Hedging`, fills that arrive before the order's open is answered are parked
     /// in `pending_fills` and replayed once a report names the order's venue `OrderId`. A cancel
     /// sent before that answer leaves them parked: the open's answer can still name the id, and
-    /// so can this one. An `Ok` answer names the venue order it cancelled, so for an order whose
-    /// venue id was not yet known it indexes that id and replays the fills parked under it into
-    /// the order's position, returning their effects, as the open's answer would have. A later
-    /// fill of the order then routes there too.
+    /// so can this one. An `Ok` answer for an order whose venue id is not yet known (its open
+    /// unanswered, whether or not its cancel was recorded) indexes the id it names and replays
+    /// the fills parked under it into the order's position, as the open's answer would have. A
+    /// later fill of the order then routes there too.
+    ///
+    /// That relies on the answer naming the venue's own order id. A client that answers with a
+    /// stand-in (the Hyperliquid clients name a cancelled order the venue never named by its
+    /// client order id) replays nothing here: the order is gone, so its parked fills are dropped
+    /// as below.
     ///
     /// Parked fills that no tracked order can still claim (no order awaits its venue id) are
     /// then dropped with a warning, preventing unbounded accumulation: they name no order this
     /// engine sent, or one whose cancel was answered by an error, which names no venue order.
     pub fn update_from_cancel_response(
+        &mut self,
+        response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
+    ) -> AccountEventApplied<AssetKey, InstrumentKey, ExchangeKey>
+    where
+        ExchangeKey: Debug + Clone,
+        AssetKey: Debug + Clone + SameAsset,
+        InstrumentKey: Debug + Clone + PartialEq,
+    {
+        self.replay_cancel_response(response, &[])
+    }
+
+    /// [`Self::update_from_cancel_response`], with the fills in `reduce_only_fills` taken as sent
+    /// as each says when it replays them. See [`Self::replay_trade`].
+    pub(crate) fn replay_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,
         reduce_only_fills: &[(TradeId, ReduceOnly)],
@@ -1942,16 +1965,16 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             .update_from_cancel_response::<AssetKey>(response);
         self.cleanup_routing_tables();
 
-        let applied = match settles {
-            Some((exchange_id, position_id)) => self.settle_venue_id(
+        let mut applied = AccountEventApplied::default();
+        if let Some((exchange_id, position_id)) = settles {
+            self.settle_venue_id(
                 cid.clone(),
                 exchange_id,
                 position_id,
-                AccountEventApplied::default(),
+                &mut applied,
                 reduce_only_fills,
-            ),
-            None => AccountEventApplied::default(),
-        };
+            );
+        }
 
         if !self.pending_fills.is_empty()
             && !self
@@ -2897,12 +2920,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
                                 // A fill the venue reports as anything but an order fill, such as
                                 // a liquidation, is not for an order of this engine's, so it is
                                 // never (a). Queued, it would wait for an ack that cannot come.
-                                let has_in_flight = trade.origin == TradeOrigin::Order
+                                let awaits_ack = trade.origin == TradeOrigin::Order
                                     && self
                                         .orders
                                         .values()
                                         .any(|order| awaits_venue_id(&order.state));
-                                if has_in_flight {
+                                if awaits_ack {
                                     debug!(
                                         order_id = %trade.order_id,
                                         "Hedging fill arrived before order ack — queuing for \
@@ -3363,6 +3386,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use rustrade_execution::{
         cash_flow::CashFlowLoan,
+        error::{ConnectivityError, OrderError},
         order::{
             OrderKind, TimeInForce,
             amend::{AmendPatch, AmendTarget, Amended, RequestAmend},
@@ -4042,7 +4066,7 @@ mod tests {
         // A fill of an order this engine never sent, parked meanwhile.
         state.update_from_trade(&fill(OrderId::new("oid-other"), Side::Buy, dec!(1)));
 
-        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id), &[]);
+        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id));
 
         assert!(
             state.pending_fills.is_empty(),
@@ -4053,6 +4077,58 @@ mod tests {
         state.update_from_trade(&fill(exchange_id, Side::Buy, dec!(1)));
         assert_eq!(open_position_ids(&state), vec![position_id]);
         assert_eq!(state.tear_sheet.fills_unmatched, 0);
+    }
+
+    /// A cancel answer that leaves the outcome unknown keeps the order awaiting its venue id, so
+    /// the fills parked for it are kept for the answer that names it.
+    #[test]
+    fn a_cancel_answer_of_unknown_outcome_keeps_the_fills_parked() {
+        let (cid, exchange_id, position_id) = (
+            ClientOrderId::new("cid-1"),
+            OrderId::new("oid-1"),
+            PositionId::new("strategy-chosen"),
+        );
+        let mut state = cancel_sent_with_a_fill_parked(&cid, &exchange_id, &position_id);
+
+        state.update_from_cancel_response(&OrderResponseCancel {
+            key: order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )
+            .key,
+            state: Err(OrderError::Connectivity(ConnectivityError::Timeout)),
+        });
+
+        assert_eq!(state.pending_fills.len(), 1, "kept");
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid,
+            OrderState::inactive(Cancelled::new(exchange_id, TIME, Some(dec!(4)))),
+        )));
+        assert!(state.pending_fills.is_empty());
+        assert_eq!(open_position_ids(&state), vec![position_id]);
+    }
+
+    /// An open answered by a cancel's `Ok`, with no cancel recorded, settles its venue id as the
+    /// open's own answer would.
+    #[test]
+    fn a_cancel_answer_for_an_unanswered_open_replays_its_parked_fills() {
+        let (cid, exchange_id, position_id) = (
+            ClientOrderId::new("cid-1"),
+            OrderId::new("oid-1"),
+            PositionId::new("strategy-chosen"),
+        );
+        let mut state = instrument_state(OmsMode::Hedging);
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(OpenInFlight::new(TIME_SENT)),
+        )));
+        state.position_ids.insert(cid.clone(), position_id.clone());
+        state.update_from_trade(&fill(exchange_id.clone(), Side::Buy, dec!(4)));
+
+        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id));
+
+        assert!(state.pending_fills.is_empty());
+        assert_eq!(open_position_ids(&state), vec![position_id]);
     }
 
     /// An order acknowledged before its cancel already has its venue id indexed: the cancel's
@@ -4079,7 +4155,7 @@ mod tests {
             )),
         )));
 
-        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id), &[]);
+        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id));
 
         assert!(!state.position_ids.contains_key(&cid));
         assert!(!state.exchange_id_to_cid.contains_key(&exchange_id));
@@ -4113,7 +4189,7 @@ mod tests {
         )));
         assert_eq!(state.pending_fills.len(), 1, "precondition: parked");
 
-        let applied = state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id), &[]);
+        let applied = state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id));
 
         assert!(
             applied.exited.is_some(),
@@ -4146,14 +4222,14 @@ mod tests {
             )),
         )));
 
-        state.update_from_cancel_response(&cancel_answered(&other_cid, &other_id), &[]);
+        state.update_from_cancel_response(&cancel_answered(&other_cid, &other_id));
 
         assert_eq!(
             state.pending_fills.len(),
             1,
             "still awaiting cid-1's answer"
         );
-        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id), &[]);
+        state.update_from_cancel_response(&cancel_answered(&cid, &exchange_id));
         assert!(state.pending_fills.is_empty());
         assert_eq!(open_position_ids(&state), vec![position_id]);
     }
@@ -7735,6 +7811,41 @@ mod tests {
                 Decimal::ZERO,
             )),
         )));
+
+        assert_eq!(
+            applied.exited.map(|exited| exited.position_id),
+            Some(position_id)
+        );
+        assert_eq!(applied.capped.len(), 1);
+        assert!(state.position.positions.is_empty());
+    }
+
+    /// A fill a cancel answer replays is cut as the reduce-only record says, as one an ack replays
+    /// is: a replica, which records no request in flight, has only the record to go by.
+    #[test]
+    fn a_fill_a_cancel_answer_replays_is_cut_as_the_reduce_only_record_says() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let position_id = PositionId::new("pos-1");
+        let (open_cid, open_oid) = (ClientOrderId::new("open"), OrderId::new("ex-open"));
+        rest_order_at_exchange(&mut state, &open_cid, &open_oid, Some(&position_id));
+        let _ = state.update_from_trade(&fill(open_oid, Side::Sell, dec!(2)));
+        let (cid, exchange_id) = (ClientOrderId::new("close"), OrderId::new("ex-close"));
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(OpenInFlight::new(TIME_SENT)),
+        )));
+        state.position_ids.insert(cid.clone(), position_id.clone());
+        let closing = fill(exchange_id.clone(), Side::Buy, dec!(3));
+        assert!(state.update_from_trade(&closing).is_empty());
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(CancelInFlight::new(None, TIME_SENT)),
+        )));
+
+        let applied = state.replay_cancel_response(
+            &cancel_answered(&cid, &exchange_id),
+            &[(closing.id.clone(), ReduceOnly::Position)],
+        );
 
         assert_eq!(
             applied.exited.map(|exited| exited.position_id),
