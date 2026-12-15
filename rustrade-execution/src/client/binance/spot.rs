@@ -184,12 +184,15 @@ pub struct BinanceSpotConfig {
     /// go over the WebSocket API, and a cancel-replace keeps its own 5 s bound and is never sent
     /// twice. [`DEFAULT_REST_TIMEOUT`] by default.
     ///
-    /// binance-sdk tries a request again after a failed connection, a timeout or a 5xx answer to
-    /// a GET, up to three tries with waits of 1 s and 2 s between them (and once more, at once,
-    /// when an answer's body cannot be read), so one request can take several times this before
-    /// it fails. The server-time read, which signed requests wait on before the client's first,
-    /// after a suspend and after a `-1021`, is allowed that whole budget: about 24 s at the
-    /// default.
+    /// binance-sdk tries a GET again after a failed connection or a timeout, up to three tries
+    /// with waits of 1 s and 2 s between them (and once more, at once, when an answer's body
+    /// cannot be read), so one request can take several times this before it fails. An answer
+    /// with an error status is not tried again. The server-time read, which signed requests wait
+    /// on before the client's first, after a suspend and after a `-1021`, is allowed that whole
+    /// budget: about 24 s at the default. Such a request, an order or cancel included, is sent
+    /// only after the read; a caller that bounds it more tightly, as an execution manager does
+    /// with its `request_timeout`, ends the wait with the request unsent, and the manager then
+    /// handles its outcome as unknown.
     ///
     /// A host far from Binance or behind an HTTPS proxy, which needs TCP, the proxy's `CONNECT`
     /// and the TLS handshake before a request on a new connection is sent, may need more than

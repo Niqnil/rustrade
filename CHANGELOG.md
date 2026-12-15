@@ -530,6 +530,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Binance REST requests other than orders now wait up to 5 s per attempt, not 1 s, and the
+  server-time read gets every retry** (`rustrade-execution`, feature `binance`, #1255). The new
+  default of `rest_timeout` (see Added). The server-time read, which signed requests wait on before
+  the client's first, after a suspend and after a `-1021`, was cut off at a fixed 5 s; it is now
+  allowed binance-sdk's whole retry budget, about 24 s at the default. A caller whose own bound
+  on an order or cancel is shorter ends that wait with the request unsent.
+
 - **`binance-sdk` 80.1.0 → 81.2.0, built without the system OpenSSL** (`rustrade-execution`,
   feature `binance`; **breaking** for an application that also depends on binance-sdk itself).
   The SDK is now taken with `default-features = false` and its `rustls-tls-aws-lc-rs` feature, so

@@ -40,7 +40,7 @@ pub(crate) const RESYNC_AFTER: Duration = Duration::from_secs(300);
 pub(crate) const TEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Allowed on top of the REST client's own worst case in [`read_timeout`], for the work around
-/// the request itself (building and signing it, the wait for a rate-limit slot).
+/// the request itself (building it, scheduling the task).
 const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 
 /// The most a server-time read through `rest` may take: the longest binance-sdk can spend on one
@@ -48,9 +48,9 @@ const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// waits on a read only before the client's first signed request, after a suspend (see
 /// [`PAUSE_ALLOWANCE`]) and after a `-1021`.
 ///
-/// binance-sdk tries again after a failed connection, a timeout or a 5xx answer to a GET while
-/// retries are left, waiting `backoff` × the attempt's number first, and at once, with no wait,
-/// after an answer whose body cannot be read. So a request can take `retries + 1` attempts of
+/// binance-sdk tries a GET again after a failed connection or a timeout while retries are left,
+/// waiting `backoff` × the attempt's number first, and at once, with no wait, after an answer
+/// whose body cannot be read. An answer with an error status ends the request. So a request can take `retries + 1` attempts of
 /// `timeout` each, with waits of `backoff` × 1, 2, … `retries - 1` between some of them.
 pub(crate) fn read_timeout(rest: &ConfigurationRestApi) -> Duration {
     let retries = u64::from(rest.retries);
@@ -723,6 +723,42 @@ mod tests {
 
         let lead = server_time.host_lead().unwrap();
         assert!(lead >= SignedDuration::from_secs(2) && lead < SignedDuration::from_secs(3));
+    }
+
+    /// [`read_timeout`] bounds what binance-sdk spends on a read whose every attempt times out:
+    /// the attempts it makes and the waits between them. It fails if a binance-sdk version sends
+    /// more attempts or waits longer than the formula allows. Real time, since the server is a
+    /// socket: 3 attempts of 400 ms and waits of 100 and 200 ms take about 1.5 s, against a bound
+    /// of 1.9 s without the margin.
+    #[tokio::test]
+    async fn a_read_whose_every_attempt_times_out_ends_within_its_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/time"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "serverTime": SERVER_MS }))
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let config = ConfigurationRestApi::builder()
+            .base_path(server.uri())
+            .timeout(400)
+            .backoff(100)
+            .agent(crate::client::binance::shared::rest_agent())
+            .build()
+            .unwrap();
+        let bound = read_timeout(&config).saturating_sub(READ_TIMEOUT_MARGIN);
+        let rest = Arc::new(SpotRestApi::from_config(config));
+
+        let started = std::time::Instant::now();
+        let result = read_server_time(rest)().await;
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert!(elapsed <= bound, "{elapsed:?} > {bound:?}");
     }
 
     /// A server time answer with a redirect is refused, not read as an unreadable time.
