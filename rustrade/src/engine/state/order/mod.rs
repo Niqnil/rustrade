@@ -1240,7 +1240,7 @@ where
         let tracked = self.0.get_mut(&report.order.key.cid)?;
         // A link on a report that names no venue order id is ignored: the order would be left
         // addressed by none (see the producer obligations on `OrderReport`).
-        let reported = reported_assigned_id(&report.order.state)?;
+        let reported = reported_assigned_id(&report.order.state)?.clone();
         let late = tracked.is_superseded(&reported);
         let held = tracked.current_id().cloned();
         let moved = !late
@@ -1769,16 +1769,9 @@ fn reported_id<AssetKey, InstrumentKey>(
 ) -> Option<VenueOrderId> {
     match state {
         OrderState::Active(active) => active.open_meta().map(|open| open.id.clone()),
-        OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
-            Some(VenueOrderId::Assigned(cancelled.id.clone()))
-        }
-        OrderState::Inactive(InactiveOrderState::FullyFilled(filled)) => {
-            Some(VenueOrderId::Assigned(filled.id.clone()))
-        }
-        OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
-            Some(VenueOrderId::Assigned(expired.id.clone()))
-        }
-        OrderState::Inactive(InactiveOrderState::OpenFailed(_)) => None,
+        OrderState::Inactive(_) => reported_assigned_id(state)
+            .cloned()
+            .map(VenueOrderId::Assigned),
     }
 }
 
@@ -1800,13 +1793,18 @@ fn keep_held_id(held: &VenueOrderId, mut incoming: Open) -> Open {
     incoming
 }
 
-/// The venue order id `state` names, when the venue has assigned one (see [`reported_id`]).
-fn reported_assigned_id<AssetKey, InstrumentKey>(
+/// The venue order id `state` names, when the venue has assigned one: a working order's, or an
+/// ended order's. `None` for a failed open, for an order in flight with no state reported, and for
+/// one the venue accepted without assigning an id.
+pub(crate) fn reported_assigned_id<AssetKey, InstrumentKey>(
     state: &OrderState<AssetKey, InstrumentKey>,
-) -> Option<OrderId> {
-    match reported_id(state)? {
-        VenueOrderId::Assigned(id) => Some(id),
-        VenueOrderId::ClientAssigned => None,
+) -> Option<&OrderId> {
+    match state {
+        OrderState::Active(active) => active.open_meta().and_then(|open| open.id.assigned()),
+        OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => Some(&cancelled.id),
+        OrderState::Inactive(InactiveOrderState::FullyFilled(filled)) => Some(&filled.id),
+        OrderState::Inactive(InactiveOrderState::Expired(expired)) => Some(&expired.id),
+        OrderState::Inactive(InactiveOrderState::OpenFailed(_)) => None,
     }
 }
 

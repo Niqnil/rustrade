@@ -6418,10 +6418,9 @@ fn test_netting_fill_after_terminal_snapshot_opens_one_netting_position() {
 
 /// How far the window reaches.
 ///
-/// Retiring an order strips the routing a later fill needs, and `update_from_order_snapshot`
-/// restores it only into the maps keyed by `orders` — so the *next* order update prunes it again.
-/// `cleanup_routing_tables` now demotes it into `retired_routing` at that moment rather than
-/// dropping it, so the window spans `MAX_RETIRED_ROUTING` retirements rather than one.
+/// Retiring an order strips the routing a later fill needs from the maps keyed by `orders`.
+/// `cleanup_routing_tables` demotes it into `retired_routing` rather than dropping it, so the
+/// window spans `MAX_RETIRED_ROUTING` retirements rather than none.
 ///
 /// This previously pinned the opposite: that the fill could not reach the strategy's `PositionId`
 /// once a later order pruned the entry. That assertion was written so closing the window would be
@@ -6449,8 +6448,8 @@ fn test_hedging_late_fill_routes_after_a_later_order_prunes_the_live_entry() {
     send_order_ack(&mut engine, cid_a.clone(), exchange_id_a.clone(), Side::Buy);
     send_fully_filled_snapshot(&mut engine, cid_a.clone(), exchange_id_a.clone());
 
-    // A second order retires the first one's grace window: every order snapshot runs
-    // `cleanup_routing_tables`, which drops entries for CIDs no longer tracked.
+    // A second order: every order snapshot runs `cleanup_routing_tables`, which drops live
+    // entries for CIDs no longer tracked.
     let cid_b = ClientOrderId::new("cid-b");
     let exchange_id_b = OrderId::new("exch-b");
     send_open_order_with_position_id(
@@ -6552,21 +6551,20 @@ fn test_hedging_position_ids_cleanup_on_position_exit() {
         instr.position.positions.is_empty(),
         "position should be closed"
     );
-    // The order retired last keeps its routing entry for one more order update, so a fill
-    // arriving after its terminal snapshot can still reach the position the strategy chose.
+    // The order retired last was acknowledged, so its venue order id was indexed: retiring it
+    // moves its routing out of the live maps into `retired_routing`, where a fill arriving after
+    // its terminal snapshot still reaches the position the strategy chose.
+    assert!(
+        !instr.position_ids.contains_key(&cid_b),
+        "the live maps hold no retired acknowledged order"
+    );
     assert_eq!(
-        instr.position_ids.get(&cid_b),
+        instr.retired_routing.get(&exchange_id_b),
         Some(&pos_id_a),
-        "the order retired last keeps its routing entry until the next order update"
+        "the retired order's routing is held for a late fill"
     );
 
-    // Any subsequent order update closes that window: `cleanup_routing_tables` runs before the
-    // entry is restored, and drops entries for CIDs no longer tracked. That is what bounds both
-    // maps — at most one retired order is held per instrument at a time.
-    //
-    // The routing itself is not lost at that point. The same call demotes it into
-    // `retired_routing`, which is bounded separately by `MAX_RETIRED_ROUTING`. What this pins is
-    // that the *live* maps stay bounded at one retired order, which is still true.
+    // A later order update leaves the live maps as bounded: they hold only tracked orders.
     let cid_c = ClientOrderId::new("cid-c");
     send_open_order_with_position_id(
         &mut engine,

@@ -5,7 +5,7 @@ use crate::{
             fee::FeeConversion,
             instrument::{data::InstrumentDataState, filter::InstrumentFilter},
             order::{
-                Orders, applied::OrderReportsApplied, manager::OrderManager,
+                Orders, applied::OrderReportsApplied, manager::OrderManager, reported_assigned_id,
                 split::PreparedOrdersSplit,
             },
             position::{
@@ -1038,11 +1038,12 @@ pub struct InstrumentState<
     ///
     /// When a fill arrives and no `Open`/`CancelInFlight` order matches the exchange
     /// `OrderId`, but at least one order awaits its exchange `OrderId` (its open unanswered, or
-    /// cancelled before that answer), the fill is buffered here. When an order's ack names its
-    /// exchange `OrderId` -- reporting it `Open`, fully filled, cancelled or expired -- or the
-    /// answer to a cancel sent before that ack names it, or a report moves an acknowledged order
-    /// to an exchange `OrderId` not yet indexed (a replace followed, or an order adopted), fills
-    /// with that `OrderId` are replayed in order through the normal routing path.
+    /// cancelled before that answer), the fill is buffered here. When a report names an exchange
+    /// `OrderId` not yet indexed to its order -- the order's ack, reporting it `Open`, fully
+    /// filled, cancelled or expired; a later report of an order the venue accepted without one;
+    /// or one moving the order to a new `OrderId` (a replace followed, or an order adopted) -- or
+    /// the answer to a cancel sent before the ack names it, fills with that `OrderId` are replayed
+    /// in order through the normal routing path.
     ///
     /// In `OmsMode::Netting` this field is always empty (netting positions use a fixed key;
     /// fill-before-ack does not cause split slots).
@@ -1052,9 +1053,9 @@ pub struct InstrumentState<
     /// Reverse index: exchange `OrderId` → `ClientOrderId` for O(1) fill routing in
     /// `OmsMode::Hedging`.
     ///
-    /// Populated in [`Self::update_from_order_snapshot`] on every `OpenInFlight → Open`
-    /// transition. Cleaned up by `cleanup_routing_tables` when orders leave
-    /// `self.orders`.
+    /// Populated when a report names an order's exchange `OrderId` not yet indexed to it (see
+    /// [`Self::pending_fills`]), and by an amend or cancel answer naming one. Cleaned up by
+    /// `cleanup_routing_tables` when orders leave `self.orders`.
     ///
     /// Without this index, `update_from_trade` must scan all active orders on every fill
     /// to find the order whose exchange `OrderId` matches `trade.order_id` — O(active orders)
@@ -1069,10 +1070,10 @@ pub struct InstrumentState<
     ///
     /// [`Self::position_ids`] and [`Self::exchange_id_to_cid`] are keyed by orders still tracked in
     /// [`Self::orders`], and `cleanup_routing_tables` prunes them to exactly that set. Retiring an
-    /// order therefore destroys the routing a late fill for it needs. `update_from_order_snapshot`
-    /// compensates by re-inserting the entries for the order it has just retired — but into those
-    /// same live maps, so retiring the *next* order prunes them again. That compensation covers one
-    /// order per instrument; this map covers the rest.
+    /// order therefore destroys the routing a late fill for it needs, so the prune keeps it here.
+    /// An order whose exchange `OrderId` the report retiring it is the first to name, such as one
+    /// filled on its ack, has no entry to keep at that moment: `update_from_order_snapshot` then
+    /// indexes it in the live maps, and the next prune moves it here.
     ///
     /// # Population
     ///
@@ -1384,11 +1385,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// keeps nothing — deliberately, because routing a late fill there would reopen a position a
     /// reverse split floored to zero.
     ///
-    /// [`Self::update_from_order_snapshot`] separately restores the *live* entries for the order
-    /// it has just retired. That remains necessary rather than redundant: an order that fills
-    /// fully on ack has no `exchange_id_to_cid` entry at the moment this method runs — it is
-    /// written afterwards — so there is nothing here to demote, and those restored entries are
-    /// what the *next* retirement's demotion finds.
+    /// [`Self::update_from_order_snapshot`] writes *live* entries for an order it has just retired
+    /// only when the retiring report is the first to name the order's venue `OrderId`, as for an
+    /// order that fills fully on its ack. Such an order has no `exchange_id_to_cid` entry at the
+    /// moment this method runs -- it is written afterwards -- so there is nothing here to demote,
+    /// and those entries are what the *next* retirement's demotion finds. An order whose id was
+    /// already indexed is demoted here, and the report re-indexes nothing.
     ///
     /// The window is bounded at [`MAX_RETIRED_ROUTING`] venue order ids per instrument (one per id
     /// a retired order held), oldest evicted first. A fill for an order retired beyond that bound still opens a position under
@@ -1446,11 +1448,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// Record fill routing for a retired order, evicting the oldest entry at
     /// [`MAX_RETIRED_ROUTING`].
     ///
-    /// Re-recording an order already present refreshes its `PositionId` without moving it in the
-    /// insertion order and without growing the map, which `IndexMap::insert` gives for free. That
-    /// is the routine case rather than an edge one: an order tracked as `Open` is demoted at its
-    /// own retirement, `update_from_order_snapshot` then restores its live entries, and the next
-    /// retirement's cleanup demotes it a second time.
+    /// Re-recording a venue order id already present, one indexed again after an earlier
+    /// retirement, refreshes its `PositionId` without moving it in the insertion order and without
+    /// growing the map, which `IndexMap::insert` gives for free.
     fn insert_retired_routing(&mut self, exchange_id: OrderId, position_id: PositionId) {
         let at_capacity = !self.retired_routing.contains_key(&exchange_id)
             && self.retired_routing.len() >= MAX_RETIRED_ROUTING;
@@ -1606,17 +1606,20 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// # Late fills in `OmsMode::Hedging`
     ///
     /// A terminal update untracks the order, which would otherwise drop the routing entry that a
-    /// fill arriving *after* it needs. This method re-establishes that entry for the order it has
-    /// just retired, so the common ordering — venue reports the order finished, then reports the
-    /// fill — still routes to the `PositionId` the caller supplied on the open request.
+    /// fill arriving *after* it needs, so the common ordering -- venue reports the order
+    /// finished, then reports the fill -- still routes to the `PositionId` the caller supplied on
+    /// the open request:
+    /// - an order whose venue `OrderId` was already indexed keeps its routing in
+    ///   [`Self::retired_routing`];
+    /// - an order whose venue `OrderId` this update is the first to name, such as one filled on
+    ///   its ack, has its routing indexed in the maps keyed by `self.orders`, and the *next*
+    ///   retirement moves it to [`Self::retired_routing`].
     ///
-    /// Those restored entries live in the maps keyed by `self.orders`, so the *next* retirement
-    /// prunes them. What outlives it is [`Self::retired_routing`], which `cleanup_routing_tables`
-    /// demotes them into at that moment — so routing survives up to [`MAX_RETIRED_ROUTING`]
-    /// retirements per instrument rather than one. Beyond that bound, or where a corporate action
-    /// deliberately dropped the order's `PositionId` mapping, a fill opens a position under
-    /// `PositionId::new(trade.order_id)`; see [`Self::update_from_trade`] for which tear-sheet
-    /// counter records it and why they are counted apart.
+    /// So routing survives up to [`MAX_RETIRED_ROUTING`] retirements per instrument. Beyond that
+    /// bound, or where a corporate action deliberately dropped the order's `PositionId` mapping, a
+    /// fill opens a position under `PositionId::new(trade.order_id)`; see
+    /// [`Self::update_from_trade`] for which tear-sheet counter records it and why they are
+    /// counted apart.
     pub fn update_from_order_snapshot(
         &mut self,
         report: Snapshot<&OrderReport<ExchangeKey, AssetKey, InstrumentKey>>,
@@ -1674,135 +1677,59 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             self.tear_sheet.record_open_rejected(format!("{error:?}"));
         }
 
-        // Detect an OpenInFlight → Open transition BEFORE mutating orders so we can
-        // capture both the CID and the new exchange OrderId in a single pass.
-        //
-        // This drives two improvements:
-        // (a) PERF-1: Populate exchange_id_to_cid for O(1) fill routing.
-        // (b) OPEN-1: Replay fills that arrived before the ack (pending_fills).
-        //
-        // Use references for all lookups — clone is deferred to the OpenInFlight→Open
-        // transition branch below so the common steady-state path (Open or terminal
-        // orders) avoids one UUID-length SmolStr heap allocation per call.
-
-        // Capture the CID → PositionId mapping BEFORE the orders update so we can restore
-        // it if needed for deferred fill replay (C1 race: fully-filled-on-ack).
-        //
-        // When the REST ack arrives with filled_quantity == quantity, Orders::update_from_order_snapshot
-        // removes the order from orders.0 (zero remaining quantity). cleanup_routing_tables then
-        // removes position_ids[cid] because the CID is no longer in orders.0. The deferred fill
-        // replay in step (b) then calls update_from_trade, whose fast path finds the CID via
-        // exchange_id_to_cid but gets None from position_ids, falling back to opening a spurious
-        // position under the raw OrderId instead of the strategy's chosen PositionId.
-        let mut pre_update_pos_id = self.position_ids.get(&order.0.key.cid).cloned();
-
-        // An order whose open is unanswered, including one the engine cancelled before that
-        // answer: either way no report has named its venue order id yet.
-        let learning_venue_id = self
-            .orders
-            .get(&order.0.key.cid)
-            .is_some_and(|o| awaits_venue_id(&o.state));
-
-        // An order already working at the venue whose life this update ends needs the same
-        // treatment, for the opposite reason. The mapping is not being learned here, it is about
-        // to be destroyed: `Orders::update_from_order_snapshot` untracks the order, so the
-        // `cleanup_routing_tables` call below prunes both `exchange_id_to_cid` and
-        // `position_ids` for its CID. A fill arriving after the terminal snapshot would then
-        // resolve to nothing and open a position under the raw `OrderId`.
-        //
-        // The orderings are both real. A venue may report the fill before the terminal state
-        // (handled by `learning_venue_id` above) or after it -- IBKR reports a working
-        // `orderStatus` carrying `filled == quantity` while deliberately withholding the `Trade`
-        // until the matching `CommissionReport` lands, and REST reconciliation can serialise an
-        // order that completed mid-request on any venue. That holds for an order with an amend or
-        // a cancel in flight as much as for one resting `Open`: each has been acknowledged, so
-        // each has a mapping to lose.
-
-        // Two kinds of update settle the CID <-> OrderId mapping, and both must drive (a) and (b)
-        // below: an update naming the exchange OrderId of an order awaiting it (open unanswered, or
-        // cancelled before that answer), which learns the mapping, and a terminal update on an
-        // order the venue has acknowledged, which is about to lose it. `Cancelled` and `Expired`
-        // drive only the first, and the new venue order id case below: for an acknowledged order
-        // they end under its known id, `cleanup_routing_tables` has already moved the routing a
-        // late fill needs to `retired_routing`, so re-indexing it would add nothing.
-        //
-        // FullyFilled is not an edge case: a venue that answers the REST open with an
-        // already-filled order reports the fill and the ack in the same response, and never
-        // publishes an intermediate Open. Binance (`newOrderRespType=FULL`), Alpaca and IBKR all
-        // do this for marketable orders. When the corresponding Trade arrives on the websocket
-        // first -- the common case, websockets being faster than a REST round trip -- it is parked
-        // in `pending_fills` awaiting an ack that, if only Open were matched here, would never
-        // qualify. The fill would then sit unreplayed for the rest of the run: the position never
-        // opens while the balance is debited, leaving the two ledgers disagreeing.
-        //
-        // An answer ending the order with part filled is the same race: an immediate-or-cancel
-        // order whose remainder the venue dropped comes back `Expired` (Binance, Alpaca) or
-        // `Cancelled` (Alpaca, IBKR) with its fills, so both carry the id while the mapping is
-        // being learned. `OpenFailed` carries no venue order id, so it settles nothing.
-        //
-        // So does a report that moves the order to a venue order id not yet indexed: one followed
-        // across a replace at the venue, or adopted from the venue's report. Fills on that id may
-        // have been parked while an open of another order was in flight. The ids the order was
-        // replaced from stay indexed to it, so a late fill on one still routes.
-        //
-        // Nothing else qualifies. A steady-state `Open` -> `Open` update that leaves the order
-        // working needs neither: its mapping is already indexed and no pruning is coming, so
-        // widening this would pay a `ClientOrderId` clone on every call to re-insert what is
-        // already there.
-        //
-        // Whether the update ends the order's life at the exchange is `Orders`' decision: an
-        // explicitly terminal state, or an `Open` with nothing left to fill of the quantity tracked
-        // once the snapshot's terms are applied. Some venues report a completed order that way
-        // rather than with a distinct state, and it denotes the same fact.
+        let cid = &order.0.key.cid;
         let applied = self.orders.update_from_order_snapshot(report);
         // An order moved to a new client order id takes its routing with it, before the prune
         // below takes that routing for a retired order's.
         for replaced in &applied.orders.replaced {
             if let Some(old) = &replaced.replaced.cid {
                 self.rekey_order_routing(old, &replaced.key.cid);
-                // The position the order routed to under its old client order id: the report's
-                // own client order id was untracked, so it held none.
-                pre_update_pos_id = self.position_ids.get(&replaced.key.cid).cloned();
             }
         }
+
+        // The venue order id this report settles for its order: one the report names that is not
+        // yet indexed to the order. That is how the mapping is learned, and it is the same rule
+        // whatever state the report carries:
+        // - the answer to an open, or a report of an order the engine cancelled before that
+        //   answer: no report had named the id. A venue answering a marketable open names it
+        //   first on an already-ended order (`FullyFilled`, or `Expired` / `Cancelled` with part
+        //   filled for an immediate-or-cancel order), and the fill, faster over the websocket,
+        //   is parked in `pending_fills` waiting on exactly this;
+        // - an order the venue accepted without assigning an id (`VenueOrderId::ClientAssigned`),
+        //   whose id first appears on a later report, including the one ending it;
+        // - an order moved to a new venue order id, followed across a replace at the venue or
+        //   adopted from its report. Fills on that id may have been parked while an open of
+        //   another order was in flight. The ids it was replaced from stay indexed to it, so a
+        //   late fill on one still routes.
+        //
+        // An id already indexed to the order settles nothing: a steady-state `Open` -> `Open`
+        // update, or the report ending an acknowledged order, whose routing
+        // `cleanup_routing_tables` moves to `retired_routing` for a fill arriving after it.
+        //
+        // Only an id the update applied (see `venue_id_applied`): a report `Orders` refused, such
+        // as one naming a venue order other than the one held, or one of an order already
+        // retired, would index an id this order does not hold.
+        let settles = match reported_assigned_id(&order.0.state) {
+            Some(id)
+                if self.exchange_id_to_cid.get(id) != Some(cid)
+                    && self.venue_id_applied(cid, id, applied.retired) =>
+            {
+                // The order's position, read before `cleanup_routing_tables` prunes it from a
+                // retired order. Only here, so a report that settles nothing clones nothing.
+                Some((id.clone(), self.position_ids.get(cid).cloned()))
+            }
+            _ => None,
+        };
         self.cleanup_routing_tables();
 
-        let new_venue_id =
-            !applied.orders.replaced.is_empty() || !applied.orders.adopted.is_empty();
-        let ack_exchange_id: Option<OrderId> =
-            if learning_venue_id || applied.retired || new_venue_id {
-                match &order.0.state {
-                    OrderState::Active(ActiveOrderState::Open(open)) => open.id.assigned().cloned(),
-                    OrderState::Inactive(InactiveOrderState::FullyFilled(filled)) => {
-                        Some(filled.id.clone())
-                    }
-                    // Only while the mapping is being learned: an acknowledged order these end
-                    // keeps its late fills' routing in `retired_routing` (see
-                    // `cleanup_routing_tables`), so it needs no re-index.
-                    OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
-                        if learning_venue_id || new_venue_id =>
-                    {
-                        Some(cancelled.id.clone())
-                    }
-                    OrderState::Inactive(InactiveOrderState::Expired(expired))
-                        if learning_venue_id || new_venue_id =>
-                    {
-                        Some(expired.id.clone())
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-        // Mapping settled: index it (or re-index what cleanup just pruned) and replay any fills
-        // that were waiting on it.
+        // Mapping settled: index the id the report first names, and replay any fills that were
+        // waiting on it.
         let mut reports = AccountEventApplied::with_orders(applied.orders);
-        if let Some(exchange_id) = ack_exchange_id {
+        if let Some((exchange_id, position_id)) = settles {
             self.settle_venue_id(
-                order.0.key.cid.clone(),
+                cid.clone(),
                 exchange_id,
-                pre_update_pos_id,
+                position_id,
                 &mut reports,
                 reduce_only_fills,
             );
@@ -1810,12 +1737,33 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         reports
     }
 
+    /// Whether the update just applied left the order `cid` addressed by the venue order id `id`:
+    /// a tracked order holding it, or, when `retired` says the update ended the order, the id
+    /// that ended it. An order `Orders` kept under another id refused the id.
+    fn venue_id_applied(&self, cid: &ClientOrderId, id: &OrderId, retired: bool) -> bool {
+        match self.orders.get(cid) {
+            Some(order) => order
+                .state
+                .open_meta()
+                .is_some_and(|open| open.id.assigned() == Some(id)),
+            None => retired,
+        }
+    }
+
+    /// Index `id` as the venue order id of `cid`, for fill routing and in the reduce-only book,
+    /// whether the order is still live or was just retired. Every index write goes through here,
+    /// so an indexed id is always one the book was told of.
+    fn index_venue_id(&mut self, cid: &ClientOrderId, id: &OrderId) {
+        self.exchange_id_to_cid.insert(id.clone(), cid.clone());
+        self.reduce_only.acknowledge(cid, id);
+    }
+
     /// Index `exchange_id` as the venue order id of `cid`, the order an update just settled it
     /// for, and replay the fills parked under it into the order's position, adding what they did
     /// to `applied`.
     ///
-    /// `position_id` is the order's `PositionId` as it was before the update: the update may have
-    /// retired the order, and `cleanup_routing_tables` then pruned it.
+    /// `position_id` is the order's `PositionId` as it was before `cleanup_routing_tables` ran:
+    /// the update may have retired the order, and the prune then dropped it.
     fn settle_venue_id(
         &mut self,
         cid: ClientOrderId,
@@ -1828,11 +1776,7 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         InstrumentKey: Debug + Clone + PartialEq,
     {
         // (a) PERF-1: O(1) reverse index for subsequent fill routing.
-        self.exchange_id_to_cid
-            .insert(exchange_id.clone(), cid.clone());
-        // Where the venue's id reaches the reduce-only book, whether the order is still live
-        // or this update retired it.
-        self.reduce_only.acknowledge(&cid, &exchange_id);
+        self.index_venue_id(&cid, &exchange_id);
 
         // C1 fix: restore the CID → PositionId entry that cleanup_routing_tables removed
         // because this update retired the order (removed it from orders.0). Needed both by
@@ -1843,19 +1787,17 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
             self.position_ids.entry(cid).or_insert(pos_id);
         }
 
-        // (b) OPEN-1: Replay fills that arrived before this ack.
-        if self.pending_fills.is_empty() {
-            return;
-        }
-        // Collect matching fills first to avoid borrow-checker conflict between pending_fills
-        // drain and update_from_trade's &mut self.
+        // (b) OPEN-1: Replay fills that arrived before this ack, taken out first: replaying needs
+        // `&mut self`.
         let deferred: Vec<Trade<AssetKey, InstrumentKey>> = self
             .pending_fills
-            .iter()
-            .filter(|f| f.order_id == exchange_id)
-            .cloned()
+            .extract_if(.., |f| f.order_id == exchange_id)
             .collect();
-        self.pending_fills.retain(|f| f.order_id != exchange_id);
+        // Fills parked for other orders only: nothing replays, so nothing below can retire the
+        // order, and the caller has already pruned.
+        if deferred.is_empty() {
+            return;
+        }
 
         for fill in deferred {
             debug!(
@@ -2018,17 +1960,12 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
         if let Ok(amended) = &response.state
             && let Some(id) = amended.open.id.assigned()
         {
-            let applied = match self.orders.get(cid) {
-                Some(order) => order
-                    .state
-                    .open_meta()
-                    .is_some_and(|open| open.id.assigned() == Some(id)),
-                // Retired by this answer: one that leaves nothing to fill.
-                None => tracked,
-            };
-            if applied && self.exchange_id_to_cid.get(id) != Some(cid) {
-                self.exchange_id_to_cid.insert(id.clone(), cid.clone());
-                self.reduce_only.acknowledge(cid, id);
+            // An order no longer tracked was retired by this answer: one that leaves nothing to
+            // fill.
+            if self.venue_id_applied(cid, id, tracked)
+                && self.exchange_id_to_cid.get(id) != Some(cid)
+            {
+                self.index_venue_id(cid, id);
             }
         }
         // An amend that left nothing to fill retires the order.
@@ -4826,14 +4763,13 @@ mod tests {
     // --- Late-fill routing after retirement --------------------------------------------------
     //
     // `cleanup_routing_tables` demotes a retiring order's routing into `retired_routing` instead
-    // of dropping it, so the window covers `MAX_RETIRED_ROUTING` retirements rather than the one
-    // that `update_from_order_snapshot` restores live entries for.
+    // of dropping it, so the window covers `MAX_RETIRED_ROUTING` retirements.
 
     /// Retire an order by reporting it complete — an `Open` carrying its whole quantity as
     /// filled, which is how IBKR and REST reconciliation report a finished order.
     ///
-    /// This is the path `update_from_order_snapshot` restores live routing for, so after this the
-    /// order is reachable both live and (from the next retirement onwards) via `retired_routing`.
+    /// For an order whose venue id is indexed, as `rest_order_at_exchange` leaves it, this
+    /// retirement moves its routing to `retired_routing` and re-indexes nothing, as a cancel does.
     fn complete_order(
         state: &mut InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex>,
         cid: &ClientOrderId,
@@ -4851,11 +4787,9 @@ mod tests {
 
     /// Retire an order by cancelling it.
     ///
-    /// Unlike completion, a `Cancelled` snapshot carries no `OrderId` that
-    /// `update_from_order_snapshot`'s compensation recognises, so it strips the order's live
-    /// routing outright rather than restoring it. A venue reporting an IOC's partial fill after
-    /// the cancel that closed it lands exactly here — which is why `Cancelled` carries a
-    /// `filled_quantity` at all.
+    /// The order's live routing moves to `retired_routing`. A venue reporting an IOC's partial
+    /// fill after the cancel that closed it lands exactly here — which is why `Cancelled` carries
+    /// a `filled_quantity` at all.
     fn cancel_order(
         state: &mut InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex>,
         cid: &ClientOrderId,
@@ -5158,7 +5092,7 @@ mod tests {
         complete_order(&mut state, &cid_a, &oid_a);
 
         // Retiring the *next* order is what used to close the window: its `cleanup_routing_tables`
-        // call prunes the entries restored for A before any fill of A's could use them.
+        // call pruned the live entries A kept before any fill of A's could use them.
         rest_order_at_exchange(&mut state, &cid_b, &oid_b, Some(&pos_b));
         complete_order(&mut state, &cid_b, &oid_b);
 
@@ -5179,10 +5113,11 @@ mod tests {
         assert_eq!(state.tear_sheet.fills_unmatched, 0);
     }
 
-    /// An order completed while its amend or its cancel is in flight keeps its live routing for a
-    /// late fill, as a resting order completed does.
+    /// An order completed while its amend or its cancel is in flight keeps its routing for a late
+    /// fill in `retired_routing`, as a resting order completed does: its venue id was indexed, so
+    /// the completion re-indexes nothing.
     #[test]
-    fn an_order_completed_with_a_request_in_flight_keeps_its_live_routing() {
+    fn an_order_completed_with_a_request_in_flight_keeps_its_routing_for_a_late_fill() {
         let cid = ClientOrderId::new("cid-a");
         let oid = OrderId::new("oid-a");
         let pos = PositionId::new("position-a");
@@ -5207,15 +5142,26 @@ mod tests {
             )));
 
             assert!(state.orders.0.is_empty(), "{in_flight:?}");
-            assert_eq!(
-                state.exchange_id_to_cid.get(&oid),
-                Some(&cid),
+            assert!(
+                !state.exchange_id_to_cid.contains_key(&oid),
                 "{in_flight:?}"
             );
-            assert_eq!(state.position_ids.get(&cid), Some(&pos), "{in_flight:?}");
+            assert!(state.position_ids.is_empty(), "{in_flight:?}");
+            assert_eq!(state.retired_routing.get(&oid), Some(&pos), "{in_flight:?}");
+
+            state.update_from_trade(&fill(oid.clone(), Side::Buy, dec!(4)));
+
+            assert_eq!(
+                open_position_ids(&state),
+                vec![pos.clone()],
+                "{in_flight:?}"
+            );
+            assert_eq!(state.tear_sheet.fills_unmatched, 0, "{in_flight:?}");
         }
     }
 
+    /// A completion ending an acknowledged order moves its routing to `retired_routing`,
+    /// re-indexing nothing, and a late fill still routes.
     #[test]
     fn a_late_fill_on_the_most_recently_completed_order_still_routes() {
         let mut state = instrument_state(OmsMode::Hedging);
@@ -5226,13 +5172,13 @@ mod tests {
         rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
         complete_order(&mut state, &cid, &oid);
 
+        assert!(!state.exchange_id_to_cid.contains_key(&oid));
+        assert!(state.position_ids.is_empty());
+        assert_eq!(state.retired_routing.get(&oid), Some(&pos));
+
         state.update_from_trade(&fill(oid, Side::Buy, dec!(4)));
 
-        assert_eq!(
-            open_position_ids(&state),
-            vec![pos],
-            "the one-order compensation must keep working — demotion supplements it, not replaces it"
-        );
+        assert_eq!(open_position_ids(&state), vec![pos]);
         assert_eq!(state.tear_sheet.fills_unmatched, 0);
     }
 
@@ -5246,8 +5192,6 @@ mod tests {
         rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
         cancel_order(&mut state, &cid, &oid);
 
-        // No compensation runs for a cancel, so before demotion existed this order's window was
-        // zero retirements wide, not one.
         assert!(!state.exchange_id_to_cid.contains_key(&oid));
         assert_eq!(state.retired_routing.get(&oid), Some(&pos));
 
@@ -5283,6 +5227,194 @@ mod tests {
 
         assert_eq!(open_position_ids(&state), vec![pos]);
         assert_eq!(state.tear_sheet.fills_unmatched, 0);
+    }
+
+    /// Send `cid` routed to `position_id`, and report it resting with no venue order id, as a
+    /// venue that accepts an order without assigning one does.
+    fn rest_client_assigned_order(
+        state: &mut InstrumentState<(), ExchangeIndex, AssetIndex, InstrumentIndex>,
+        cid: &ClientOrderId,
+        position_id: &PositionId,
+    ) {
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(OpenInFlight::new(TIME_SENT)),
+        )));
+        state.position_ids.insert(cid.clone(), position_id.clone());
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(Open::new(VenueOrderId::ClientAssigned, TIME, Decimal::ZERO)),
+        )));
+    }
+
+    /// An order the venue accepted without an id is first named by the report ending it, whatever
+    /// that report's state: the report indexes the id, so a late fill on it still reaches the
+    /// order's position.
+    #[test]
+    fn the_report_ending_an_order_accepted_without_a_venue_id_indexes_the_id_it_names() {
+        let cid = ClientOrderId::new("cid-a");
+        let oid = OrderId::new("oid-a");
+        let pos = PositionId::new("position-a");
+
+        for (case, ended) in [
+            (
+                "cancelled",
+                OrderState::inactive(Cancelled::new(oid.clone(), TIME, Some(Decimal::ZERO))),
+            ),
+            (
+                "expired",
+                OrderState::inactive(Expired::new(oid.clone(), TIME, Some(Decimal::ZERO))),
+            ),
+            (
+                "fully filled",
+                OrderState::fully_filled(Filled::new(oid.clone(), TIME, dec!(10), None)),
+            ),
+        ] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            rest_client_assigned_order(&mut state, &cid, &pos);
+            assert!(state.exchange_id_to_cid.is_empty(), "{case}");
+
+            state.update_from_state_only_snapshot(Snapshot(&order(cid.clone(), ended)));
+
+            assert!(state.orders.0.is_empty(), "{case}");
+            assert_eq!(state.exchange_id_to_cid.get(&oid), Some(&cid), "{case}");
+
+            state.update_from_trade(&fill(oid.clone(), Side::Buy, dec!(4)));
+
+            assert_eq!(open_position_ids(&state), vec![pos.clone()], "{case}");
+            assert_eq!(state.tear_sheet.fills_routed_by_fallback, 0, "{case}");
+            assert_eq!(state.tear_sheet.fills_unmatched, 0, "{case}");
+        }
+    }
+
+    /// An order the venue accepted without an id, then reported working under one, has that id
+    /// indexed by the report: a fill on it routes without scanning the orders.
+    #[test]
+    fn a_working_report_first_naming_an_order_s_venue_id_indexes_it() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let cid = ClientOrderId::new("cid-a");
+        let oid = OrderId::new("oid-a");
+        let pos = PositionId::new("position-a");
+        rest_client_assigned_order(&mut state, &cid, &pos);
+
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid.clone(),
+            OrderState::active(Open::new(
+                VenueOrderId::Assigned(oid.clone()),
+                TIME,
+                Decimal::ZERO,
+            )),
+        )));
+
+        assert_eq!(state.exchange_id_to_cid.get(&oid), Some(&cid));
+        assert_eq!(state.position_ids.get(&cid), Some(&pos));
+    }
+
+    /// A working report naming a venue order other than the one the order holds is refused by
+    /// `Orders`, so it indexes nothing: a fill of that other order does not reach this order's
+    /// position. Whether the order rests, or has an amend or a cancel in flight.
+    #[test]
+    fn a_report_naming_another_venue_order_indexes_nothing() {
+        let cid = ClientOrderId::new("cid-a");
+        let (oid, foreign) = (OrderId::new("oid-a"), OrderId::new("oid-x"));
+        let pos = PositionId::new("position-a");
+        let working = Open::new(VenueOrderId::Assigned(oid.clone()), TIME, Decimal::ZERO);
+
+        for held in [
+            None,
+            Some(ActiveOrderState::AmendInFlight(
+                rustrade_execution::order::state::AmendInFlight {
+                    order: working.clone(),
+                    patch: rustrade_execution::order::amend::AmendPatch::default()
+                        .with_price(dec!(101)),
+                    time_sent: TIME_SENT,
+                },
+            )),
+            Some(ActiveOrderState::CancelInFlight(CancelInFlight::new(
+                Some(working.clone()),
+                TIME_SENT,
+            ))),
+        ] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
+            if let Some(held) = &held {
+                state.orders.0.get_mut(&cid).expect("tracked").order.state = held.clone();
+            }
+
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::active(Open::new(
+                    VenueOrderId::Assigned(foreign.clone()),
+                    TIME,
+                    Decimal::ZERO,
+                )),
+            )));
+
+            assert!(state.orders.0.contains_key(&cid), "{held:?}");
+            assert!(!state.exchange_id_to_cid.contains_key(&foreign), "{held:?}");
+            assert_eq!(state.exchange_id_to_cid.get(&oid), Some(&cid), "{held:?}");
+
+            state.update_from_trade(&fill(foreign.clone(), Side::Buy, dec!(4)));
+
+            assert!(
+                !state.position.positions.contains_key(&pos),
+                "{held:?}: another venue order's fill is not this order's"
+            );
+        }
+    }
+
+    /// A report of an order already retired indexes nothing: no tracked order holds the id it
+    /// names, and the routing a late fill needs is already in `retired_routing`.
+    #[test]
+    fn a_repeated_end_of_a_retired_order_indexes_nothing() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let cid = ClientOrderId::new("cid-a");
+        let oid = OrderId::new("oid-a");
+        let pos = PositionId::new("position-a");
+        rest_order_at_exchange(&mut state, &cid, &oid, Some(&pos));
+        cancel_order(&mut state, &cid, &oid);
+
+        cancel_order(&mut state, &cid, &oid);
+
+        assert!(state.exchange_id_to_cid.is_empty());
+        assert!(state.position_ids.is_empty());
+        assert_eq!(state.retired_routing.get(&oid), Some(&pos));
+    }
+
+    /// An ack that names its order's venue id while only another order's fill is parked replays
+    /// nothing, so it prunes once: the order it retired keeps the routing indexed for it in the
+    /// live maps until the next retirement moves it to `retired_routing`.
+    #[test]
+    fn an_ack_replaying_no_parked_fill_prunes_once() {
+        let mut state = instrument_state(OmsMode::Hedging);
+        let (cid_a, oid_a, pos_a) = (
+            ClientOrderId::new("cid-a"),
+            OrderId::new("oid-a"),
+            PositionId::new("position-a"),
+        );
+        for cid in [&cid_a, &ClientOrderId::new("cid-b")] {
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )));
+        }
+        state.position_ids.insert(cid_a.clone(), pos_a.clone());
+        state.update_from_trade(&fill(OrderId::new("oid-b"), Side::Buy, dec!(1)));
+        assert_eq!(state.pending_fills.len(), 1);
+
+        state.update_from_state_only_snapshot(Snapshot(&order(
+            cid_a.clone(),
+            OrderState::fully_filled(Filled::new(oid_a.clone(), TIME, dec!(10), None)),
+        )));
+
+        assert_eq!(
+            state.pending_fills.len(),
+            1,
+            "the other order's fill stays parked"
+        );
+        assert_eq!(state.exchange_id_to_cid.get(&oid_a), Some(&cid_a));
+        assert_eq!(state.position_ids.get(&cid_a), Some(&pos_a));
+        assert!(!state.retired_routing.contains_key(&oid_a));
     }
 
     #[test]
@@ -7565,7 +7697,7 @@ mod tests {
 
     /// An order filled on its acknowledgement retires before its venue order id is indexed, so
     /// the book takes the id for the retired order. A late fill naming only that id is still cut,
-    /// after a later cleanup prunes the entry restored for it too.
+    /// after a later cleanup prunes the entry indexed for it too.
     #[test]
     fn a_late_fill_of_a_reduce_only_order_filled_on_ack_is_cut_by_its_venue_order_id() {
         let mut state = instrument_state(OmsMode::Netting);
@@ -7584,7 +7716,7 @@ mod tests {
             Some(cid.clone())
         );
 
-        // Any later order update prunes the restored index entry.
+        // Any later order update prunes the index entry.
         send_order(
             &mut state,
             &ClientOrderId::new("other"),
