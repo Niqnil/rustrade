@@ -776,9 +776,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forgot the order's IB order id, so the order's executions could no longer be matched to it. It
   now answers it `Cancelled` with the quantity filled (`Expired` for a good-till-date order placed
   at or past its expiry), frees its client order id for reuse, and keeps the order's IB order id
-  for its executions. The answer names no cause: IB gives one only after the status, on the
-  account stream, whose report of the same end carries it. A bracket leg IB cancels at once still fails the
-  bracket, which is then rolled back.
+  for its executions. The account stream reports the same end alike (a day order ended as it is
+  placed is `Cancelled` on both, not `Expired`), and with IB's cause, which the answer cannot name:
+  IB gives it only after the status, on the stream. A bracket leg IB cancels at once still fails
+  the bracket, which is then rolled back.
 
 - **A late fill of an order the venue accepted without an id, ended by a cancel or an expiry,
   reaches the order's position** (`rustrade`, #1237, #1238). Under `OmsMode::Hedging`, a report

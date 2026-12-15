@@ -249,15 +249,26 @@ struct OrderIdMapInner {
     /// The IB order ids of the entries adopted from a listing ([`OrderIdMap::adopt`]) rather than
     /// placed through this client, whose registration time says nothing of when they were placed.
     adopted: FnvHashSet<i32>,
+    /// The IB order ids of the entries whose order IB ended as it was placed, which the placement
+    /// already answered ended ([`OrderIdMap::release_ended_at_placement`]).
+    ended_at_placement: FnvHashSet<i32>,
 }
 
 impl OrderIdMapInner {
     /// Removes `ib_id`'s entry, and its id's mapping if that still names `ib_id`.
     fn remove(&mut self, ib_id: i32) -> Option<(ClientOrderId, OrderContext)> {
+        self.remove_ended(ib_id)
+            .map(|(client_id, ctx, _)| (client_id, ctx))
+    }
+
+    /// Removes `ib_id`'s entry as [`remove`](Self::remove) does, and says whether its order ended
+    /// as it was placed.
+    fn remove_ended(&mut self, ib_id: i32) -> Option<(ClientOrderId, OrderContext, bool)> {
         let (client_id, ctx, _) = self.ib_to_entry.remove(&ib_id)?;
         self.adopted.remove(&ib_id);
+        let ended_at_placement = self.ended_at_placement.remove(&ib_id);
         self.release(&client_id, ib_id);
-        Some((client_id, ctx))
+        Some((client_id, ctx, ended_at_placement))
     }
 
     /// Whether `client_id` is held by a live order, or named twice among `orders`: the refusal
@@ -451,6 +462,30 @@ impl OrderIdMap {
         let (client_id, ctx) = (client_id.clone(), ctx.clone());
         inner.release(&client_id, ib_id);
         Some((client_id, ctx))
+    }
+
+    /// Free the id of the order `ib_id`, which IB ended as it was placed, keeping its entry and
+    /// marking it so, in a single write lock acquisition.
+    ///
+    /// Use this when the placement answers the order ended: the id may then name a new order,
+    /// while the executions and commissions IB may still send for this one resolve to it by IB id,
+    /// and the account stream's report of the same end ([`remove_ended`](Self::remove_ended))
+    /// learns that the placement answered it. Does nothing once the entry is gone.
+    pub(crate) fn release_ended_at_placement(&self, ib_id: i32) {
+        let mut inner = self.inner.write();
+        let Some((client_id, _, _)) = inner.ib_to_entry.get(&ib_id) else {
+            return;
+        };
+        let client_id = client_id.clone();
+        inner.release(&client_id, ib_id);
+        inner.ended_at_placement.insert(ib_id);
+    }
+
+    /// Remove `ib_id`'s mapping as [`remove_and_get_context`](Self::remove_and_get_context) does,
+    /// and say whether its order ended as it was placed
+    /// ([`release_ended_at_placement`](Self::release_ended_at_placement)).
+    pub(crate) fn remove_ended(&self, ib_id: i32) -> Option<(ClientOrderId, OrderContext, bool)> {
+        self.inner.write().remove_ended(ib_id)
     }
 
     /// Remove mapping and return context in a single write lock acquisition.
@@ -1490,6 +1525,47 @@ mod tests {
         assert_eq!(retrieved_cid, cid);
         assert_eq!(retrieved_ctx.side, Side::Buy);
         assert_eq!(retrieved_ctx.price, Some(Decimal::from(150)));
+    }
+
+    /// An order the placement answered ended frees its id at once, keeps its entry for its
+    /// executions, and says so when the stream's report of its end removes the entry; another
+    /// order's removal says it did not. A later order under the freed id keeps it.
+    #[test]
+    fn an_order_ended_at_placement_frees_its_id_and_its_removal_says_so() {
+        let map = OrderIdMap::new();
+        let cid = ClientOrderId::new("placed");
+        map.register(cid.clone(), 42, test_context()).unwrap();
+        map.register(ClientOrderId::new("other"), 43, test_context())
+            .unwrap();
+
+        map.release_ended_at_placement(42);
+        assert!(map.live_order(&cid).is_none());
+        assert!(map.get_client_id_and_context(42).is_some());
+
+        map.register(cid.clone(), 44, test_context()).unwrap();
+        assert_eq!(
+            map.remove_ended(42).map(|(id, _, ended)| (id, ended)),
+            Some((cid.clone(), true))
+        );
+        assert_eq!(map.live_order(&cid).map(|(ib_id, _)| ib_id), Some(44));
+        assert_eq!(map.remove_ended(43).map(|(_, _, ended)| ended), Some(false));
+
+        // Once the entry is gone there is nothing to mark.
+        map.release_ended_at_placement(42);
+        assert!(map.get_client_id_and_context(42).is_none());
+        assert!(map.inner.read().ended_at_placement.is_empty());
+    }
+
+    /// A stale entry reaped while marked ended at placement takes its mark with it.
+    #[test]
+    fn reaping_an_entry_ended_at_placement_drops_its_mark() {
+        let map = OrderIdMap::new();
+        map.register(ClientOrderId::new("placed"), 42, test_context())
+            .unwrap();
+        map.release_ended_at_placement(42);
+
+        assert_eq!(map.clear_stale(std::time::Duration::ZERO), 1);
+        assert!(map.inner.read().ended_at_placement.is_empty());
     }
 
     /// The live order under an id comes back with its IB order id and held terms. An id no live

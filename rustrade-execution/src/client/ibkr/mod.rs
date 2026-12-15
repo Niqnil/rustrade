@@ -1309,19 +1309,32 @@ impl OrderUpdateReader {
                     // the order, freeing its client id. Only `Cancelled`/`Inactive` remove its entry:
                     // a `Filled` order's is retained so late-arriving ExecutionData/CommissionReport
                     // events still resolve it (reaped later by `OrderIdMap::clear_stale`).
+                    // An order the placement already answered ended is read as the placement read
+                    // it, so that both report its end alike.
+                    let later = |(client_id, ctx)| (client_id, ctx, StatusSeen::Later);
                     let lookup_result = match status.status {
-                        OrderStatusKind::Cancelled | OrderStatusKind::Inactive => {
-                            self.order_ids.remove_and_get_context(ib_id)
+                        OrderStatusKind::Cancelled | OrderStatusKind::Inactive => self
+                            .order_ids
+                            .remove_ended(ib_id)
+                            .map(|(client_id, ctx, ended_at_placement)| {
+                                let seen = if ended_at_placement {
+                                    StatusSeen::AtPlacement
+                                } else {
+                                    StatusSeen::Later
+                                };
+                                (client_id, ctx, seen)
+                            }),
+                        OrderStatusKind::Filled => {
+                            self.order_ids.release_client_id(ib_id).map(later)
                         }
-                        OrderStatusKind::Filled => self.order_ids.release_client_id(ib_id),
-                        _ => self.order_ids.get_client_id_and_context(ib_id),
+                        _ => self.order_ids.get_client_id_and_context(ib_id).map(later),
                     };
 
                     match lookup_result {
                         // An order that already ended, whose id now names a later order: IB re-sent
                         // a status for it. Forwarded under the id, it would be read as the later
                         // order's, and a re-sent `Filled` would end that order.
-                        Some((client_id, _))
+                        Some((client_id, _, _))
                             if self.order_ids.names_other_order(&client_id, ib_id) =>
                         {
                             debug!(
@@ -1331,13 +1344,14 @@ impl OrderUpdateReader {
                             );
                             None
                         }
-                        Some((client_id, ctx)) => {
+                        Some((client_id, ctx, seen)) => {
                             let order = make_order_from_status(
                                 &status,
                                 client_id,
                                 &ctx,
                                 &self.pending_cancels,
                                 self.clock.now(),
+                                seen,
                             );
                             // `ctx` holds the terms the `OpenOrder` before this status restated.
                             let report = if terms_restated {
@@ -4580,14 +4594,15 @@ fn adopt_listed_order(
 /// takes time to arrive.
 const GTD_EXPIRY_TOLERANCE: SignedDuration = SignedDuration::from_secs(5);
 
-/// When an order's status was seen: a `Cancelled` means different things at each.
+/// When the status that ended an order came: a `Cancelled` means different things at each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusSeen {
-    /// On the placement subscription, before IB reported the order working: the order was placed
-    /// an instant before, so a day order cannot have reached its end of day.
+    /// As the order was placed, before IB reported it working: seen on the placement
+    /// subscription, or on the account stream for an order the placement marked so
+    /// ([`OrderIdMap::release_ended_at_placement`]). A day order cannot have reached its end of
+    /// day then.
     AtPlacement,
-    /// On the account stream or in a read of ended orders, at any point in the order's life. The
-    /// account stream owns the order's [`PendingCancels`] entry.
+    /// At any point in the order's life: on the account stream or in a read of ended orders.
     Later,
 }
 
@@ -4649,7 +4664,9 @@ fn cancel_accepted(ib_order_id: i32, time_exchange: Timestamp) -> Cancelled {
 /// time-based expiration. We differentiate using:
 ///
 /// 1. If order ID is in `pending_cancels` (set by `cancel_order`) → `Cancelled`
-/// 2. Else if `time_in_force == GoodUntilEndOfDay` → `Expired` (DAY order expired)
+/// 2. Else if `time_in_force == GoodUntilEndOfDay` → `Expired` (DAY order expired), unless `seen`
+///    is [`StatusSeen::AtPlacement`]: the order ended as it was placed (the stream learns this
+///    from [`OrderIdMap::remove_ended`]), so it was cancelled, as the placement answered it
 /// 3. Else if `time_in_force` is `GoodTillDate` and its expiry has passed, give or take
 ///    [`GTD_EXPIRY_TOLERANCE`] → `Expired`
 /// 4. Else → `Cancelled` (broker-initiated or external cancellation)
@@ -4672,14 +4689,15 @@ fn make_order_from_status(
     ctx: &OrderContext,
     pending_cancels: &PendingCancels,
     now: Timestamp,
+    seen: StatusSeen,
 ) -> Order<ExchangeId, InstrumentNameExchange, OrderState<AssetNameExchange, InstrumentNameExchange>>
 {
     let state = order_state_from_status(
         status,
         ctx.quantity,
         &ctx.time_in_force,
-        pending_cancels,
-        StatusSeen::Later,
+        |ib_id| pending_cancels.remove(ib_id),
+        seen,
         now,
     );
 
@@ -4705,8 +4723,10 @@ fn make_order_from_status(
 /// The state is the one the account stream gives the same status ([`order_state_from_status`]),
 /// except that a day order is answered `Cancelled`, not `Expired`, as it cannot have reached its
 /// end of day. The order's client order id is freed at once, as the order has ended and may be
-/// reused, but its IB order id's entry stays: its executions and commissions may still arrive on
-/// the stream, and the stream's own report of the order's end removes the entry.
+/// reused, but its IB order id's entry stays, marked ended at placement
+/// ([`OrderIdMap::release_ended_at_placement`]): its executions and commissions may still arrive
+/// on the stream, and the stream's own report of the order's end removes the entry and reads the
+/// status as this answer does.
 fn ended_at_placement(
     status: &ibapi::orders::OrderStatus,
     quantity: Decimal,
@@ -4715,13 +4735,12 @@ fn ended_at_placement(
     pending_cancels: &PendingCancels,
     now: Timestamp,
 ) -> OrderState<AssetNameExchange, InstrumentNameExchange> {
-    // `None` when the stream already reported the order's end and removed its entry.
-    let _ = order_ids.release_client_id(status.order_id);
+    order_ids.release_ended_at_placement(status.order_id);
     order_state_from_status(
         status,
         quantity,
         time_in_force,
-        pending_cancels,
+        |ib_id| pending_cancels.contains(ib_id),
         StatusSeen::AtPlacement,
         now,
     )
@@ -4729,15 +4748,17 @@ fn ended_at_placement(
 
 /// The [`OrderState`] IB's `status` reports for an order of `quantity` placed with
 /// `time_in_force`, as [`make_order_from_status`] maps it: shared with the placement answer
-/// ([`ended_at_placement`]), so an order IB ends at once is reported alike whichever subscription
-/// sees its status first. A `Cancelled` seen on the stream removes the order's
-/// [`PendingCancels`] entry; one seen on the placement only reads it, leaving it for the stream's
-/// report of the same end.
+/// ([`ended_at_placement`]), so an order IB ends at once is reported alike by the placement and by
+/// the account stream, which passes the `seen` the placement marked on the order's entry.
+///
+/// `cancel_requested` says, for a `Cancelled` status only, whether this client sent a cancel of
+/// the IB order id it is given: the account stream removes the order's [`PendingCancels`] entry
+/// there, while the placement only reads it, leaving it for the stream's report of the same end.
 fn order_state_from_status(
     status: &ibapi::orders::OrderStatus,
     quantity: Decimal,
     time_in_force: &TimeInForce,
-    pending_cancels: &PendingCancels,
+    cancel_requested: impl FnOnce(i32) -> bool,
     seen: StatusSeen,
     now: Timestamp,
 ) -> OrderState<AssetNameExchange, InstrumentNameExchange> {
@@ -4765,10 +4786,7 @@ fn order_state_from_status(
             )))
         }
         OrderStatusKind::Cancelled => {
-            let requested = match seen {
-                StatusSeen::Later => pending_cancels.remove(ib_id),
-                StatusSeen::AtPlacement => pending_cancels.contains(ib_id),
-            };
+            let requested = cancel_requested(ib_id);
             if cancelled_at_expiry(requested, time_in_force, now, seen) {
                 OrderState::inactive(Expired::new(order_id, now, reported_fill))
             } else {
@@ -5670,6 +5688,7 @@ mod order_status_tests {
             &ctx(),
             &PendingCancels::new(),
             Timestamp::now(),
+            StatusSeen::Later,
         );
 
         assert!(
@@ -5696,6 +5715,7 @@ mod order_status_tests {
                 &ctx(),
                 &PendingCancels::new(),
                 Timestamp::now(),
+                StatusSeen::Later,
             )
             .state
         };
@@ -5742,6 +5762,7 @@ mod order_status_tests {
                 &ctx,
                 &PendingCancels::new(),
                 Timestamp::now(),
+                StatusSeen::Later,
             )
             .state
         };
@@ -5780,6 +5801,7 @@ mod order_status_tests {
                 &ctx(),
                 pending,
                 Timestamp::now(),
+                StatusSeen::Later,
             )
             .state
             {
@@ -5814,6 +5836,7 @@ mod order_status_tests {
             &ctx(),
             &pending,
             Timestamp::now(),
+            StatusSeen::Later,
         );
 
         assert!(
@@ -6108,6 +6131,74 @@ mod order_reader_tests {
                 "{kind:?}: entry"
             );
             assert_eq!(order_ids.get_ib_id(&cid).is_some(), id_held, "{kind:?}: id");
+        }
+    }
+
+    /// A day order IB ended as it was placed, which the placement answered `Cancelled`, is
+    /// reported `Cancelled` by the stream too, not `Expired` as a day order ending later is.
+    #[test]
+    fn the_stream_reports_a_day_order_ended_at_placement_as_the_placement_answered_it() {
+        use crate::order::state::InactiveOrderState;
+        use ibapi::orders::OrderStatusKind;
+
+        for (placement_answered_it, expected_expired) in [(true, false), (false, true)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let sink = recovery::EventSink::new(
+                tx,
+                new_dedup_cache(),
+                KnownLiveOrders::shared(ExchangeId::Ibkr),
+                OrderClock::default(),
+            );
+            let order_ids = OrderIdMap::new();
+            order_ids
+                .register(
+                    ClientOrderId::new("cid-7"),
+                    7,
+                    OrderContext {
+                        instrument: InstrumentNameExchange::new("AAPL"),
+                        side: Side::Buy,
+                        price: Some(Decimal::from(100)),
+                        quantity: Decimal::ONE,
+                        kind: OrderKind::Limit,
+                        time_in_force: TimeInForce::GoodUntilEndOfDay,
+                    },
+                )
+                .unwrap();
+            let status = OrderStatus {
+                order_id: 7,
+                status: OrderStatusKind::Cancelled,
+                ..OrderStatus::default()
+            };
+            if placement_answered_it {
+                let _ = ended_at_placement(
+                    &status,
+                    Decimal::ONE,
+                    &TimeInForce::GoodUntilEndOfDay,
+                    &order_ids,
+                    &PendingCancels::new(),
+                    Timestamp::now(),
+                );
+            }
+
+            reader(scope(0), &ContractRegistry::new(), &order_ids)
+                .forward_frames([Ok(OrderUpdate::OrderStatus(status))], &sink);
+
+            let Ok(event) = rx.try_recv() else {
+                panic!("{placement_answered_it}: no report");
+            };
+            let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
+                panic!("{placement_answered_it}: {:?}", event.kind);
+            };
+            match snapshot.0.order.state {
+                OrderState::Inactive(InactiveOrderState::Expired(_)) => {
+                    assert!(expected_expired, "{placement_answered_it}: Expired");
+                }
+                OrderState::Inactive(InactiveOrderState::Cancelled(_)) => {
+                    assert!(!expected_expired, "{placement_answered_it}: Cancelled");
+                }
+                other => panic!("{placement_answered_it}: {other:?}"),
+            }
+            assert!(order_ids.get_client_id(7).is_none(), "entry kept");
         }
     }
 
