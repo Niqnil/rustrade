@@ -130,8 +130,9 @@ reqwest012 = { package = "reqwest", version = "0.12", default-features = false, 
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 # The tokio-tungstenite major binance-sdk connects its WebSocket with, to name its
-# `Connector::Rustls`. Keep it on the SDK's major on each SDK bump. The rustls feature only adds
-# the variant (and roots this crate never uses: it always passes its own config).
+# `Connector::Rustls`. Keep it on the SDK's major on each SDK bump. The rustls feature adds the
+# variant, and its compiled-in roots join the system's (the SDK's `rustls-tls-native-roots`) in
+# the SDK's fallback WebSocket TLS, used only when `client::binance::tls` cannot build its own.
 tokio-tungstenite026 = { package = "tokio-tungstenite", version = "0.26", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 
 # Shared between "alpaca" and "binance" features

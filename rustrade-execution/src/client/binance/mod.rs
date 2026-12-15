@@ -219,14 +219,22 @@
 //!   after a restart; on macOS and Windows the operating system's store is asked at each
 //!   handshake.
 //! - **No CA certificate.** Where none can be read, the clients keep the SDK's default TLS (rustls
-//!   with the process's default provider; a compiled-in root bundle for REST) and log one
-//!   `error!`. That holds for the process's life.
+//!   with the process's default provider; a compiled-in root bundle for REST, and the system's
+//!   roots plus that bundle for the WebSocket) and log one `error!`. That holds for the process's
+//!   life.
 //! - **HTTP/1.1.** REST offers only `http/1.1`, with either TLS.
 //! - **The process's default rustls provider.** Each time binance-sdk builds a configuration (as
 //!   a client is constructed), it installs aws-lc-rs as the process's default
 //!   [`CryptoProvider`](rustls::crypto::CryptoProvider) if none is installed. An application that
-//!   installs its own default should do so before constructing a Binance client; once one is
-//!   installed, `install_default` refuses another.
+//!   installs its own default must do so before constructing a Binance client: afterwards
+//!   `install_default` returns `Err`, and an application that unwraps it panics. The clients' own
+//!   TLS (above) uses aws-lc-rs whatever the default is; the default governs only the SDK's TLS
+//!   used where no CA certificate can be read. An application that compiles in more than one
+//!   rustls provider must install a default before constructing a Binance client, or that
+//!   fallback's WebSocket cannot choose one.
+//! - **Depending on binance-sdk directly.** An application that also depends on binance-sdk must
+//!   take it with `default-features = false` and the `rustls-tls-aws-lc-rs` feature: the SDK
+//!   fails the build when its `openssl-tls` or `rustls-tls` is on beside that one.
 //! - **Not covered.** [`BinanceMargin`]'s account stream connects through this workspace's own
 //!   WebSocket stack, not binance-sdk's, so it takes rustls's default order, which puts
 //!   `X25519MLKEM768` first from rustls 0.23.48. Binance's production spot WS-API endpoint speaks

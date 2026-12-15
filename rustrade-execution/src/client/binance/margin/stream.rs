@@ -2841,7 +2841,8 @@ mod tests {
     // -- The session -----------------------------------------------------------------------------
 
     /// Hands out `key-1`, `key-2`, … and records, at each keepalive, the key last handed out: the
-    /// account's one key, which is the one Binance's keepalive extends. With `cooldown_from` set,
+    /// account's one key, which is the one Binance's keepalive extends. The record pins when
+    /// keepalives are sent, not which session sent them. With `cooldown_from` set,
     /// handing out any key after the first starts a 60 s rate-limit cooldown on it, as a refusal
     /// elsewhere on the same tracker would while the key request ran.
     #[derive(Default)]

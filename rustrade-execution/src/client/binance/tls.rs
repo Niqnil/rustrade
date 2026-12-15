@@ -3,7 +3,7 @@
 //! binance-sdk is built with its `rustls-tls-aws-lc-rs` feature, not its default system OpenSSL.
 //! That feature's own TLS takes the process's default rustls provider, which the SDK sets to
 //! aws-lc-rs when none is set, and verifies against a compiled-in root bundle (REST) or the
-//! system's roots (WebSocket). Both of the SDK's transports take a TLS from the caller
+//! system's roots plus that bundle (WebSocket). Both of the SDK's transports take a TLS from the caller
 //! instead: the REST client through the
 //! [`HttpAgent`](binance_sdk::common::config::HttpAgent) its configuration applies last to the
 //! reqwest `ClientBuilder`, the WebSocket through the
@@ -323,6 +323,22 @@ mod tests {
 
         assert!(!offered.groups.is_empty(), "a supported_groups extension");
         assert_eq!(offered.alpn, [b"http/1.1".to_vec()]);
+    }
+
+    /// Building a REST configuration leaves a process default rustls provider installed, as the
+    /// `binance` module's docs tell applications. Nothing in this crate installs one itself, so
+    /// this holds only while binance-sdk's TLS feature does: if a bump stops it, the docs (and the
+    /// "No provider set" reasoning in the manifest) need revisiting.
+    #[test]
+    fn building_a_rest_configuration_installs_a_default_provider() {
+        binance_sdk::common::config::ConfigurationRestApi::builder()
+            .api_key("key")
+            .api_secret("secret")
+            .agent(crate::client::binance::shared::rest_agent())
+            .build()
+            .unwrap();
+
+        assert!(CryptoProvider::get_default().is_some());
     }
 
     /// binance-sdk's WebSocket, given the crate's connector, opens with this crate's TLS: a
