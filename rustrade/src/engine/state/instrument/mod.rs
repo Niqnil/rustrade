@@ -1900,9 +1900,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// When the cancel ack retires an order whose venue `OrderId` is indexed,
     /// `cleanup_routing_tables` prunes its live routing and keeps it in [`Self::retired_routing`],
     /// so a fill of the order arriving after the ack (an exchange race) still reaches the order's
-    /// position. Beyond that map's bound, or for an order retired with no venue `OrderId` known
-    /// (an error answer to a cancel sent before the open's ack), such a fill opens a position
-    /// keyed by the raw `OrderId`, logged and counted by `update_from_trade`.
+    /// position. Beyond that map's bound, or for an order retired or removed with no venue
+    /// `OrderId` known (an error answer to a cancel sent before the open's ack), such a fill
+    /// opens a position keyed by the raw `OrderId`, logged and counted by `update_from_trade`.
     ///
     /// # Cancel-before-ack and `pending_fills`
     ///
@@ -1914,14 +1914,16 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// the fills parked under it into the order's position, as the open's answer would have. A
     /// later fill of the order then routes there too.
     ///
-    /// That relies on the answer naming the venue's own order id. A client that answers with a
-    /// stand-in (the Hyperliquid clients name a cancelled order the venue never named by its
-    /// client order id) replays nothing here: the order is gone, so its parked fills are dropped
-    /// as below.
+    /// That relies on the answer naming the venue's own order id: an answer naming a stand-in
+    /// replays nothing here, and the order is gone, so its parked fills are dropped as below. A
+    /// client that cannot cancel an order whose venue id it has not seen answers with an error
+    /// instead (the Hyperliquid clients refuse it), which drops them too.
     ///
     /// Parked fills that no tracked order can still claim (no order awaits its venue id) are
     /// then dropped with a warning, preventing unbounded accumulation: they name no order this
-    /// engine sent, or one whose cancel was answered by an error, which names no venue order.
+    /// engine sent, or one whose cancel was answered by an error that ended the order or refused
+    /// the cancel, which names no venue order. An error leaving the outcome unknown keeps the
+    /// order, and its fills stay parked. A fill replayed here is not cut as reduce-only.
     pub fn update_from_cancel_response(
         &mut self,
         response: &OrderResponseCancel<ExchangeKey, AssetKey, InstrumentKey>,

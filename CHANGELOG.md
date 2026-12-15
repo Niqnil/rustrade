@@ -776,9 +776,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it names the order they belong to. The balance then moved while the position did not. An order
   cancelled before its ack now awaits its venue order id as an unanswered open does: the open's
   ack, working or ended, replays its held fills, and so does an `Ok(Cancelled)` answer naming the
-  venue's own order id. Two cases still drop the held fills: an error answer to such a cancel,
-  which names no venue order, and a Hyperliquid answer for an order the venue never named, which
-  carries the client order id instead. `InstrumentState::update_from_cancel_response` now returns
+  venue's own order id. An error answer to such a cancel that ends the order or refuses the
+  cancel names no venue order, so it still drops the held fills; the Hyperliquid clients refuse a
+  cancel of an order the venue has not yet named this way. An error leaving the outcome unknown
+  keeps them. `InstrumentState::update_from_cancel_response` now returns
   an `AccountEventApplied` for the fills it replays, which `EngineState::update_from_account`
   passes on.
 
