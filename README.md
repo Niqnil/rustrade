@@ -73,7 +73,7 @@ types each execution client accepts.
 |----------|---------------|-------|
 | **Massive** | Stocks, Crypto, Forex, Options, Futures | Historical + live streaming (Futures historical only) |
 | **Databento** | Equities, Futures, Options | Nanosecond precision, DBN format |
-| **London Strategic Edge** | FX, Crypto, Equities/ETFs (US, UK, Europe, Canada), Options, Futures proxies, CFDs, Prediction markets (Kalshi), Macroeconomic series | Live ticks, historical candles, option prints and Greeks, verified exports. ⚠️ Data is **not redistributable**; organisations need a licence |
+| **London Strategic Edge** | FX, Crypto, Equities/ETFs (US, UK, Europe, Canada), Options, Futures proxies, CFDs, Prediction markets (Kalshi; history only), Macroeconomic series | Live ticks, historical candles, option prints and Greeks, verified exports. ⚠️ Data is **not redistributable**; organisations need a licence |
 | **ThetaData** | US Options, Stocks, Indices, Interest rates | Historical quotes, bars, open interest and snapshots, through the local Theta Terminal. ⚠️ Data is **not redistributable** |
 | **Alpha Vantage** | Stocks | Earnings releases (coming and past), cash dividends with declaration dates, stock splits. ⚠️ Personal, non-commercial use only |
 | **SEC EDGAR** | US Stocks | Past earnings releases from company filings |
