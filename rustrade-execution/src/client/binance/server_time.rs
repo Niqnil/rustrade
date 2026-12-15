@@ -49,9 +49,10 @@ const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// [`PAUSE_ALLOWANCE`]) and after a `-1021`.
 ///
 /// binance-sdk tries a GET again after a failed connection or a timeout while retries are left,
-/// waiting `backoff` × the attempt's number first, and at once, with no wait, after an answer
-/// whose body cannot be read. An answer with an error status ends the request. So a request can take `retries + 1` attempts of
-/// `timeout` each, with waits of `backoff` × 1, 2, … `retries - 1` between some of them.
+/// waiting `backoff` × the attempt's number first, and at once, with no wait, after an answer whose
+/// body cannot be read. An answer with an error status ends the request. So a request can take
+/// `retries + 1` attempts of `timeout` each, with waits of `backoff` × 1, 2, … `retries - 1`
+/// between some of them.
 pub(crate) fn read_timeout(rest: &ConfigurationRestApi) -> Duration {
     let retries = u64::from(rest.retries);
     let attempts = retries.saturating_add(1);
@@ -725,11 +726,12 @@ mod tests {
         assert!(lead >= SignedDuration::from_secs(2) && lead < SignedDuration::from_secs(3));
     }
 
-    /// [`read_timeout`] bounds what binance-sdk spends on a read whose every attempt times out:
-    /// the attempts it makes and the waits between them. It fails if a binance-sdk version sends
-    /// more attempts or waits longer than the formula allows. Real time, since the server is a
-    /// socket: 3 attempts of 400 ms and waits of 100 and 200 ms take about 1.5 s, against a bound
-    /// of 1.9 s without the margin.
+    /// [`read_timeout`] bounds what binance-sdk spends on a read whose every attempt times out,
+    /// the transport-failure path: with 3 retries it makes 3 attempts, pinned here, with waits of
+    /// 1 and 2 × `backoff` between them. A binance-sdk version that sends more attempts on this
+    /// path, or waits much longer, fails it. Real time, since the server is a socket: 3 attempts
+    /// of 400 ms and waits of 100 and 200 ms take about 1.5 s, against a bound of 1.9 s without
+    /// the margin.
     #[tokio::test]
     async fn a_read_whose_every_attempt_times_out_ends_within_its_timeout() {
         let server = MockServer::start().await;
@@ -745,6 +747,7 @@ mod tests {
         let config = ConfigurationRestApi::builder()
             .base_path(server.uri())
             .timeout(400)
+            .retries(3)
             .backoff(100)
             .agent(crate::client::binance::shared::rest_agent())
             .build()

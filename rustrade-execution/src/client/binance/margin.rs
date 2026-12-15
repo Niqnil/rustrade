@@ -271,10 +271,11 @@ pub struct BinanceMarginConfig {
     /// cannot be read), so one request can take several times this before it fails. An answer
     /// with an error status is not tried again. The server-time read, which signed requests wait
     /// on before the client's first, after a suspend and after a `-1021`, is allowed that whole
-    /// budget: about 24 s at the default. Such a request, an order or cancel included, is sent
-    /// only after the read; a caller that bounds it more tightly, as an execution manager does
-    /// with its `request_timeout`, ends the wait with the request unsent, and the manager then
-    /// handles its outcome as unknown.
+    /// budget: about 24 s at the default. Before the first request and after a suspend, a request
+    /// (an order or cancel included) is sent only after the read, so a caller that bounds it more
+    /// tightly, as an execution manager does with its `request_timeout`, ends it unsent, and the
+    /// manager handles its outcome as unknown. After a `-1021` the read comes before the refusal
+    /// is returned, so such a bound turns that refusal into an unknown outcome.
     ///
     /// A host far from Binance or behind an HTTPS proxy, which needs TCP, the proxy's `CONNECT`
     /// and the TLS handshake before a request on a new connection is sent, may need more than
