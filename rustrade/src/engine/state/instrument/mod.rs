@@ -2623,7 +2623,9 @@ impl<InstrumentData, ExchangeKey, AssetKey, InstrumentKey>
     /// Known limitation: while the later order's venue `OrderId` is not known at all, nothing tells
     /// its fill from an earlier order's late fill under the same client order id, if that earlier
     /// order's routing by venue `OrderId` was never kept or has been evicted. Such a fill goes to
-    /// the later order, and its venue `OrderId` is indexed to it.
+    /// the later order, and its venue `OrderId` is indexed to it. Once a fill has taught a tracked
+    /// order a venue `OrderId`, a fill naming a second, different venue `OrderId` for it is not
+    /// routed by client order id: it is parked until a report names that id.
     ///
     /// A fill whose order has no `PositionId` chosen is not routed by client order id, and nothing
     /// is kept by client order id for an open the venue refused or never placed.
