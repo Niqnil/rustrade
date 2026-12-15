@@ -892,12 +892,15 @@ where
                         cid = %response.key.cid,
                         update = ?response,
                         ?error,
-                        "OrderManager received Err(Cancelled) for previously non-Open order - removing"
+                        "OrderManager received Err(Cancelled) for an order whose open is unanswered - setting OpenInFlight"
                     );
-                    // Likely previously OpenInFlight, and attempted cancel before Open snapshot
-                    // -> it's expected that an Order snapshot is inbound. Not retired, so that
-                    // snapshot is still applied when it arrives.
-                    order.remove();
+                    // Cancelled before its open was answered: the order awaits that answer again,
+                    // which settles it as for any open, and names the venue order id its fills
+                    // parked meanwhile wait on. In flight since the cancel was sent: the open's
+                    // own send time is not kept, so an overdue open is flagged that much later.
+                    order.get_mut().order.state = ActiveOrderState::OpenInFlight(
+                        OpenInFlight::new(in_flight_cancel.time_sent),
+                    );
                 }
             }
         }
@@ -3501,7 +3504,9 @@ mod tests {
                 expected: orders([order(cid.clone(), ActiveOrderState::from(open(time_base)))]),
             },
             TestCase {
-                name: "tracked CancelInFlight w/ None Open, response Err, so remove",
+                // The open is unanswered: the order awaits that answer again, in flight since
+                // the cancel was sent.
+                name: "tracked CancelInFlight w/ None Open, response Err, so set OpenInFlight",
                 state: orders([order(
                     cid.clone(),
                     ActiveOrderState::from(CancelInFlight {
@@ -3509,7 +3514,25 @@ mod tests {
                         time_sent: TIME_SENT,
                     }),
                 )]),
-                input: response_cancel_err(cid),
+                input: response_cancel_err(cid.clone()),
+                expected: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::from(OpenInFlight::new(TIME_SENT)),
+                )]),
+            },
+            TestCase {
+                name: "tracked CancelInFlight w/ None Open, response Err proving it ended, so remove",
+                state: orders([order(
+                    cid.clone(),
+                    ActiveOrderState::from(CancelInFlight {
+                        order: None,
+                        time_sent: TIME_SENT,
+                    }),
+                )]),
+                input: response_cancel_with(
+                    cid,
+                    OrderError::Rejected(ApiError::OrderAlreadyFullyFilled),
+                ),
                 expected: Orders::default(),
             },
         ];
@@ -3863,21 +3886,27 @@ mod tests {
         );
     }
 
-    /// An order removed only because a cancel failed before its open was answered is not
-    /// retired: the open response it still waits for must track it.
+    /// An order whose cancel was refused before its open was answered awaits that answer again,
+    /// and the answer settles it as for any open.
     #[test]
-    fn an_order_whose_cancel_failed_before_its_open_was_answered_is_not_retired() {
+    fn an_order_whose_cancel_was_refused_before_its_open_was_answered_awaits_that_answer() {
         let cid = ClientOrderId::new("unanswered");
         let mut state = Orders::<ExchangeId, u64>::default();
         state.record_in_flight_open(&request_open(cid.clone()), TIME_SENT);
         state.record_in_flight_cancel(&request_cancel(cid.clone()), TIME_SENT);
         state.update_from_cancel_response(&response_cancel_err(cid.clone()));
-        assert!(!state.0.contains_key(&cid), "precondition: untracked");
+        assert!(matches!(
+            state.get(&cid).map(|order| &order.state),
+            Some(ActiveOrderState::OpenInFlight(_))
+        ));
 
         state.update_from_state_only_snapshot(
             order_snapshot_open(cid.clone(), Timestamp::MIN).as_ref(),
         );
-        assert!(state.0.contains_key(&cid));
+        assert!(matches!(
+            state.get(&cid).map(|order| &order.state),
+            Some(ActiveOrderState::Open(_))
+        ));
     }
 
     /// An open recorded under the id of an order already tracked keeps that order, as the venue
