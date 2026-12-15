@@ -519,6 +519,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The IBKR client refuses a bracket order with an immediate-or-cancel or fill-or-kill time in
+  force** (`rustrade-execution`, feature `ibkr`, breaking, #1200).
+  `IbkrClient::open_bracket_order` now returns every leg `Inactive` with
+  `OrderError::UnsupportedTimeInForce` before anything is sent, as it already did for `AtClose`.
+  All three legs share the time in force, so the exits of such a bracket would end as soon as the
+  entry's fill released them, and an entry IB ended at once after filling in part was rolled back
+  as refused, its fill unreported. Send the entry as its own immediate order and place the exits
+  once it fills.
+
 - **The simulated venue answers a client's amend of an order queued for the open** while the
   session is closed with `AmendRefused(AmendRefusal::NotYetAccepted)`, as Alpaca does, in place of
   `Rejected(ApiError::NotTrading)`. Code matching the old error for that case must match the new
@@ -778,8 +787,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at or past its expiry), frees its client order id for reuse, and keeps the order's IB order id
   for its executions. The account stream reports the same end alike (a day order ended as it is
   placed is `Cancelled` on both, not `Expired`), and with IB's cause, which the answer cannot name:
-  IB gives it only after the status, on the stream. A bracket leg IB cancels at once still fails
-  the bracket, which is then rolled back.
+  IB gives it only after the status, on the stream. An immediate bracket, which this could not
+  report, is now refused (see Changed).
 
 - **A late fill of an order the venue accepted without an id, ended by a cancel or an expiry,
   reaches the order's position** (`rustrade`, #1237, #1238). Under `OmsMode::Hedging`, a report
