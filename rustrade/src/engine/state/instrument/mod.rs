@@ -4242,6 +4242,10 @@ mod tests {
             "this order's fill replayed; the other dropped, as nothing awaits an answer"
         );
         assert_eq!(open_position_ids(&state), vec![position_id.clone()]);
+        assert!(
+            state.retired_client_routing.is_empty(),
+            "kept by the venue id the answer names, not by client order id"
+        );
 
         state.update_from_trade(&fill(exchange_id, Side::Buy, dec!(1)));
         assert_eq!(open_position_ids(&state), vec![position_id]);
@@ -4505,7 +4509,10 @@ mod tests {
     }
 
     /// The venue order id wins over the client order id: a fill whose venue id is indexed to
-    /// another order is not routed by the client order id it names.
+    /// another order is not routed by the client order id it names. A resting order holding it
+    /// is found by the scan of resting orders first. One the scan does not cover, such as one
+    /// with an amend in flight, reaches the routing by client order id, which declines and says
+    /// so; the fill is then parked, as before, while the order it names awaits its venue id.
     #[test]
     fn a_fill_whose_venue_id_is_another_orders_is_not_routed_by_its_client_order_id() {
         let (cid, other, exchange_id, position_id) = (
@@ -4514,23 +4521,65 @@ mod tests {
             OrderId::new("oid-1"),
             PositionId::new("strategy-chosen"),
         );
-        let mut state = instrument_state(OmsMode::Hedging);
-        // An order with no position chosen holds the venue id.
-        rest_order_at_exchange(&mut state, &other, &exchange_id, None);
-        state.update_from_state_only_snapshot(Snapshot(&order(
-            cid.clone(),
-            OrderState::active(OpenInFlight::new(TIME_SENT)),
-        )));
-        state.position_ids.insert(cid.clone(), position_id.clone());
+        for amending in [false, true] {
+            let mut state = instrument_state(OmsMode::Hedging);
+            // An order with no position chosen holds the venue id.
+            rest_order_at_exchange(&mut state, &other, &exchange_id, None);
+            if amending {
+                state.orders.0.get_mut(&other).expect("tracked").order.state =
+                    ActiveOrderState::AmendInFlight(
+                        rustrade_execution::order::state::AmendInFlight {
+                            order: Open::new(
+                                VenueOrderId::Assigned(exchange_id.clone()),
+                                TIME,
+                                Decimal::ZERO,
+                            ),
+                            patch: AmendPatch::default().with_price(dec!(101)),
+                            time_sent: TIME_SENT,
+                        },
+                    );
+            }
+            state.update_from_state_only_snapshot(Snapshot(&order(
+                cid.clone(),
+                OrderState::active(OpenInFlight::new(TIME_SENT)),
+            )));
+            state.position_ids.insert(cid.clone(), position_id.clone());
 
-        state.update_from_trade(&fill_naming(exchange_id.clone(), &cid, Side::Buy, dec!(4)));
+            let ((), events) = rustrade_instrument::test_utils::logs::capture(|| {
+                state.update_from_trade(&fill_naming(
+                    exchange_id.clone(),
+                    &cid,
+                    Side::Buy,
+                    dec!(4),
+                ));
+            });
 
-        assert_eq!(
-            open_position_ids(&state),
-            vec![PositionId::new(exchange_id.0.clone())],
-            "the venue id's order, which has no position chosen, routes it as before"
-        );
-        assert_eq!(state.exchange_id_to_cid.get(&exchange_id), Some(&other));
+            assert!(
+                !open_position_ids(&state).contains(&position_id),
+                "{amending}: not routed to the order it names"
+            );
+            assert_eq!(
+                state.exchange_id_to_cid.get(&exchange_id),
+                Some(&other),
+                "{amending}"
+            );
+            let declined = events.iter().any(|event| {
+                event.level == tracing::Level::WARN
+                    && event
+                        .message()
+                        .contains("names a client order id other than")
+            });
+            assert_eq!(declined, amending, "{amending}: {events:?}");
+            if amending {
+                assert_eq!(state.pending_fills.len(), 1, "parked as before");
+            } else {
+                assert_eq!(
+                    open_position_ids(&state),
+                    vec![PositionId::new(exchange_id.0.clone())],
+                    "the resting order, which has no position chosen, routes it as before"
+                );
+            }
+        }
     }
 
     /// A venue reusing client order ids: a late fill of an earlier order under the id, naming a
@@ -4574,6 +4623,42 @@ mod tests {
                 "{retired_unnamed}"
             );
         }
+    }
+
+    /// A fill naming its tracked order's own venue id, which no lookup by venue id found, is not
+    /// sent to an earlier order retired under the same client order id. Reached only by an order
+    /// the index has lost, as here, and one the scan of resting orders does not cover, such as
+    /// one with an amend in flight.
+    #[test]
+    fn a_fill_naming_its_tracked_orders_own_venue_id_is_not_routed_to_a_retired_order() {
+        let (cid, exchange_id, position_id) = (
+            ClientOrderId::new("cid-1"),
+            OrderId::new("oid-1"),
+            PositionId::new("strategy-chosen"),
+        );
+        let mut state = instrument_state(OmsMode::Hedging);
+        rest_order_at_exchange(&mut state, &cid, &exchange_id, Some(&position_id));
+        state.orders.0.get_mut(&cid).expect("tracked").order.state =
+            ActiveOrderState::AmendInFlight(rustrade_execution::order::state::AmendInFlight {
+                order: Open::new(
+                    VenueOrderId::Assigned(exchange_id.clone()),
+                    TIME,
+                    Decimal::ZERO,
+                ),
+                patch: AmendPatch::default().with_price(dec!(101)),
+                time_sent: TIME_SENT,
+            });
+        state.exchange_id_to_cid.clear();
+        state
+            .retired_client_routing
+            .insert(cid.clone(), PositionId::new("position-old"));
+
+        state.update_from_trade(&fill_naming(exchange_id.clone(), &cid, Side::Buy, dec!(4)));
+
+        assert_eq!(
+            open_position_ids(&state),
+            vec![PositionId::new(exchange_id.0.clone())]
+        );
     }
 
     /// An order with no position chosen is not routed by client order id: its fill before the
@@ -6088,6 +6173,27 @@ mod tests {
             vec![pos_live],
             "a live order's routing wins over a retired entry for the same exchange id"
         );
+    }
+
+    /// Re-recording a key the map already holds, at capacity, refreshes its `PositionId` in place
+    /// and evicts nothing: the map is not growing.
+    #[test]
+    fn retired_routing_at_capacity_refreshes_a_key_it_holds_without_evicting() {
+        let mut map = FnvIndexMap::default();
+        for n in 0..MAX_RETIRED_ROUTING {
+            insert_bounded(
+                &mut map,
+                OrderId::new(format!("oid-{n}")),
+                PositionId::new(format!("position-{n}")),
+            );
+        }
+        let last = OrderId::new(format!("oid-{}", MAX_RETIRED_ROUTING - 1));
+
+        insert_bounded(&mut map, last.clone(), PositionId::new("refreshed"));
+
+        assert_eq!(map.len(), MAX_RETIRED_ROUTING);
+        assert!(map.contains_key(&OrderId::new("oid-0")), "nothing evicted");
+        assert_eq!(map.get(&last), Some(&PositionId::new("refreshed")));
     }
 
     #[test]
