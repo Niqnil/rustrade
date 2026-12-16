@@ -8,7 +8,10 @@
 //! between every client that draws on the same limit, so that a refusal one of them receives
 //! holds the others back before they send.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -44,15 +47,20 @@ use tracing::{debug, info, warn};
 pub struct RequestWeightPool {
     name: String,
     window: Duration,
+    /// `window` in whole milliseconds, the unit the window arithmetic works in.
+    window_ms: i64,
     pause_percent: u8,
-    clock_slack: Duration,
+    /// The clock slack in whole milliseconds.
+    clock_slack_ms: i64,
     max_cooldown_sleep: Duration,
+    /// The weight allowed per window. Outside `state`, so a response under the pause threshold,
+    /// and a limit report that changes nothing, read it without the lock.
+    limit: AtomicU32,
     state: Mutex<State>,
 }
 
 #[derive(Debug)]
 struct State {
-    limit: u32,
     /// The latest weight the venue reported, and the start of the window it was counted in, in
     /// Unix milliseconds.
     used: Option<(i64, u32)>,
@@ -77,6 +85,7 @@ pub enum RequestClass {
 /// A request held back unsent: the pool's cooldown has more than its
 /// [`max_cooldown_sleep`](RequestWeightPool::with_max_cooldown_sleep) left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 #[error("rate-limit cooldown active for {remaining:?} more; request not sent")]
 pub struct CooldownActive {
     /// How long the cooldown has left.
@@ -95,8 +104,10 @@ impl RequestWeightPool {
     /// A pool named `name` (used in its log lines), allowing `limit` weight per `window`.
     ///
     /// # Panics
-    /// If `window` is shorter than a millisecond.
+    /// If `limit` is 0, which would pause every routine request, or `window` is shorter than a
+    /// millisecond.
     pub fn new(name: impl Into<String>, limit: u32, window: Duration) -> Self {
+        assert!(limit > 0, "a request-weight limit must be above 0");
         assert!(
             window >= Duration::from_millis(1),
             "a request-weight window must last at least a millisecond"
@@ -104,11 +115,12 @@ impl RequestWeightPool {
         Self {
             name: name.into(),
             window,
+            window_ms: duration_ms(window),
             pause_percent: Self::DEFAULT_PAUSE_PERCENT,
-            clock_slack: Self::DEFAULT_CLOCK_SLACK,
+            clock_slack_ms: duration_ms(Self::DEFAULT_CLOCK_SLACK),
             max_cooldown_sleep: Self::DEFAULT_MAX_COOLDOWN_SLEEP,
+            limit: AtomicU32::new(limit),
             state: Mutex::new(State {
-                limit,
                 used: None,
                 paused_until: None,
                 cooldown_until: None,
@@ -134,7 +146,7 @@ impl RequestWeightPool {
     /// host's clock and the venue's.
     #[must_use]
     pub fn with_clock_slack(mut self, slack: Duration) -> Self {
-        self.clock_slack = slack;
+        self.clock_slack_ms = duration_ms(slack);
         self
     }
 
@@ -152,30 +164,51 @@ impl RequestWeightPool {
         &self.name
     }
 
+    /// The length of the pool's windows.
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    /// The longest cooldown a request sleeps through before it is sent
+    /// ([`with_max_cooldown_sleep`](Self::with_max_cooldown_sleep)). A caller deciding whether to
+    /// wait for the cooldown itself should use this, so it agrees with [`wait`](Self::wait).
+    pub fn max_cooldown_sleep(&self) -> Duration {
+        self.max_cooldown_sleep
+    }
+
     /// The weight allowed per window.
     pub fn limit(&self) -> u32 {
-        self.state.lock().limit
+        // Relaxed: the limit guards no other data, and a reader seeing the old value for one
+        // more response only shifts the threshold that one response is checked against.
+        self.limit.load(Ordering::Relaxed)
     }
 
     /// Replace the weight allowed per window, as when the venue reports it. A limit of 0 is
     /// ignored, since it would pause every routine request: the last good value stays.
     pub fn set_limit(&self, limit: u32) {
-        let mut state = self.state.lock();
-        if limit > 0 && limit != state.limit {
+        if limit == 0 {
+            return;
+        }
+        let previous = self.limit.swap(limit, Ordering::Relaxed);
+        if previous != limit {
             debug!(
                 pool = %self.name,
-                previous = state.limit,
+                previous,
                 limit,
                 "Request-weight limit updated"
             );
-            state.limit = limit;
         }
     }
 
     /// The weight the venue last reported as used in the current window, or `None` when no
     /// response reported one during it.
     pub fn used(&self) -> Option<u32> {
-        let current = window_start_ms(Timestamp::now().as_millisecond(), self.window_ms());
+        self.used_at(Timestamp::now().as_millisecond())
+    }
+
+    /// [`used`](Self::used), with the current window the one `now_ms` (Unix milliseconds) falls in.
+    fn used_at(&self, now_ms: i64) -> Option<u32> {
+        let current = window_start_ms(now_ms, self.window_ms);
         self.state
             .lock()
             .used
@@ -191,28 +224,30 @@ impl RequestWeightPool {
     /// so it pauses nothing.
     pub fn observe_used(&self, used: u32, sent: Timestamp) {
         let sent_ms = sent.as_millisecond();
-        let window = window_start_ms(sent_ms, self.window_ms());
-        let mut state = self.state.lock();
-        // Responses can arrive out of order: keep the highest weight of the latest window.
-        state.used = match state.used {
-            Some((latest, previous)) if latest > window => Some((latest, previous)),
-            Some((latest, previous)) if latest == window => Some((window, previous.max(used))),
-            _ => Some((window, used)),
-        };
-        let limit = state.limit;
+        let window = window_start_ms(sent_ms, self.window_ms);
+        {
+            let mut state = self.state.lock();
+            // Responses can arrive out of order: keep the highest weight of the latest window.
+            state.used = match state.used {
+                Some((latest, previous)) if latest > window => Some((latest, previous)),
+                Some((latest, previous)) if latest == window => Some((window, previous.max(used))),
+                _ => Some((window, used)),
+            };
+        }
+        let limit = self.limit();
         if u64::from(used) * 100 < u64::from(limit) * u64::from(self.pause_percent) {
             return;
         }
         let Some(pause) = pause_after(
             sent_ms,
             Timestamp::now().as_millisecond(),
-            self.window_ms(),
-            duration_ms(self.clock_slack),
+            self.window_ms,
+            self.clock_slack_ms,
         ) else {
             return;
         };
-        let was_paused = extend_deadline(&mut state.paused_until, Instant::now(), pause);
-        drop(state);
+        let now = Instant::now();
+        let was_paused = extend_deadline(&mut self.state.lock().paused_until, now, pause);
         // info!, not warn!: nothing was refused. The pause keeps the next request from being.
         if !was_paused {
             info!(
@@ -263,6 +298,12 @@ impl RequestWeightPool {
     /// # Errors
     /// [`CooldownActive`], at once or after sleeping, when the cooldown has more than the pool's
     /// [`max_cooldown_sleep`](Self::with_max_cooldown_sleep) left: the request must not be sent.
+    ///
+    /// # Panics
+    /// When it has to sleep outside a Tokio runtime with the time driver enabled.
+    ///
+    /// # Cancel safety
+    /// Cancel safe: it records nothing, so dropping it before it returns loses nothing.
     pub async fn wait(&self, class: RequestClass) -> Result<(), CooldownActive> {
         loop {
             let now = Instant::now();
@@ -293,10 +334,6 @@ impl RequestWeightPool {
                 _ => return Ok(()),
             }
         }
-    }
-
-    fn window_ms(&self) -> i64 {
-        i64::try_from(self.window.as_millis()).unwrap_or(i64::MAX)
     }
 }
 
@@ -441,26 +478,37 @@ mod tests {
         assert_eq!(pool.used(), None, "nor is it the current window's weight");
     }
 
+    /// A whole minute in Unix milliseconds, for tests of the window arithmetic at fixed times.
+    const MINUTE_START_MS: i64 = 1_700_000_040_000;
+
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::from_millisecond(ms).unwrap()
+    }
+
     #[test]
     fn used_is_the_highest_weight_reported_in_the_current_window() {
         let pool = pool();
-        assert_eq!(pool.used(), None);
-        let now = Timestamp::now();
-        pool.observe_used(30, now);
-        pool.observe_used(12, now);
+        let now = MINUTE_START_MS + 30_000;
+        assert_eq!(pool.used_at(now), None);
+        pool.observe_used(30, at(now));
+        pool.observe_used(12, at(now));
         assert_eq!(
-            pool.used(),
+            pool.used_at(now),
             Some(30),
             "a late, lower report does not lower it"
         );
-        pool.observe_used(45, now);
-        assert_eq!(pool.used(), Some(45));
-        let earlier = now - jiff::SignedDuration::from_secs(120);
-        pool.observe_used(900, earlier);
+        pool.observe_used(45, at(now));
+        assert_eq!(pool.used_at(now), Some(45));
+        pool.observe_used(900, at(now - 120_000));
         assert_eq!(
-            pool.used(),
+            pool.used_at(now),
             Some(45),
             "an older window's report does not replace it"
+        );
+        assert_eq!(
+            pool.used_at(now + 60_000),
+            None,
+            "nor does it outlast its window"
         );
     }
 
@@ -535,18 +583,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_keeps_its_name() {
-        assert_eq!(pool().name(), "test");
+    fn a_pool_reports_its_settings() {
+        let pool = pool().with_max_cooldown_sleep(Duration::from_secs(30));
+        assert_eq!(pool.name(), "test");
+        assert_eq!(pool.window(), MINUTE);
+        assert_eq!(pool.max_cooldown_sleep(), Duration::from_secs(30));
     }
 
     #[test]
     fn a_report_from_a_new_window_replaces_the_last_windows_weight() {
         let pool = pool();
-        let now = Timestamp::now();
-        pool.observe_used(900, now - jiff::SignedDuration::from_secs(120));
-        pool.observe_used(12, now);
+        let now = MINUTE_START_MS + 30_000;
+        pool.observe_used(900, at(now - 120_000));
+        pool.observe_used(12, at(now));
         assert_eq!(
-            pool.used(),
+            pool.used_at(now),
             Some(12),
             "the old window's higher weight does not carry over"
         );
@@ -555,11 +606,8 @@ mod tests {
     #[test]
     fn a_report_sent_earlier_in_the_current_window_still_counts() {
         let pool = pool();
-        let now = Timestamp::now().as_millisecond();
-        let window_start = window_start_ms(now, 60_000);
-        pool.observe_used(30, Timestamp::from_millisecond(window_start).unwrap());
-        // Fails only if the minute ends between the two calls.
-        assert_eq!(pool.used(), Some(30));
+        pool.observe_used(30, at(MINUTE_START_MS));
+        assert_eq!(pool.used_at(MINUTE_START_MS + 59_999), Some(30));
     }
 
     #[tokio::test(start_paused = true)]
@@ -593,6 +641,12 @@ mod tests {
         assert_eq!(pool.limit(), 1_000);
         pool.set_limit(6_000);
         assert_eq!(pool.limit(), 6_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "limit must be above 0")]
+    fn a_zero_limit_at_construction_panics() {
+        let _ = RequestWeightPool::new("test", 0, MINUTE);
     }
 
     #[test]

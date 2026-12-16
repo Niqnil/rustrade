@@ -978,14 +978,15 @@ pub(crate) enum RequestKind {
 /// Binance weight pool (`with_spot_weight_pool` and siblings on the client configs):
 /// - a cooldown after Binance answered with a rate-limit error, which every request honours. It
 ///   lasts as long as Binance asked, uncapped: a ban lasts from minutes to days, and a request
-///   sent inside one lengthens it. A request sleeps through at most [`MAX_COOLDOWN_SLEEP`] of it,
-///   and fails with [`CooldownActive`] when more is left;
-/// - a pause until the next minute once the weight used reaches [`WEIGHT_PAUSE_PERCENT`] of the
-///   per-minute limit, which only [`RequestKind::Query`] requests honour, so the weight left
-///   stays free for orders, cancels and [`RequestKind::Essential`] reads. The weight used comes
-///   from successful responses ([`observe_rest`](Self::observe_rest),
-///   [`observe_ws_api`](Self::observe_ws_api)); a rejected request's response is not observed,
-///   so usage can only be under-counted.
+///   sent inside one lengthens it. A request sleeps through at most the pool's
+///   [`max_cooldown_sleep`](RequestWeightPool::max_cooldown_sleep) of it, and fails with
+///   [`CooldownActive`] when more is left;
+/// - a pause until the next minute once the weight used reaches the pool's pause threshold
+///   ([`WEIGHT_PAUSE_PERCENT`] in the pools this crate makes) of the per-minute limit, which only
+///   [`RequestKind::Query`] requests honour, so the weight left stays free for orders, cancels and
+///   [`RequestKind::Essential`] reads. The weight used comes from successful responses
+///   ([`observe_rest`](Self::observe_rest), [`observe_ws_api`](Self::observe_ws_api)); a rejected
+///   request's response is not observed, so usage can only be under-counted.
 ///
 /// Every request passes [`wait_if_blocked`](Self::wait_if_blocked) before it is sent, so the
 /// tracker also holds the client's [`ServerTime`], when it keeps one: the wait then includes the
@@ -1012,6 +1013,12 @@ impl RateLimitTracker {
     #[must_use]
     pub(crate) fn with_weight_pool(mut self, shared: Option<Arc<RequestWeightPool>>) -> Self {
         if let Some(shared) = shared {
+            // Binance's weight counters, and the headers this tracker reads, are per minute.
+            debug_assert_eq!(
+                shared.window(),
+                Duration::from_secs(60),
+                "a Binance weight pool counts per minute"
+            );
             self.weight = shared;
         }
         self
@@ -1074,7 +1081,7 @@ impl RateLimitTracker {
     /// # Errors
     ///
     /// [`CooldownActive`], at once or after sleeping, when the rate-limit cooldown has more than
-    /// [`MAX_COOLDOWN_SLEEP`] left: the request must not be sent.
+    /// [`max_cooldown_sleep`](Self::max_cooldown_sleep) left: the request must not be sent.
     ///
     /// Loops after waking to re-check the deadline: another task may have extended it while this
     /// task was sleeping.
@@ -1160,7 +1167,8 @@ impl RateLimitTracker {
     }
 
     /// Wait, before an account stream connects or reconnects, for a rate-limit cooldown short
-    /// enough to sleep through ([`MAX_COOLDOWN_SLEEP`]), as a request would.
+    /// enough to sleep through ([`max_cooldown_sleep`](Self::max_cooldown_sleep)), as a request
+    /// would.
     ///
     /// # Errors
     /// [`StreamTerminationReason::RateLimited`] with the time left, when the cooldown is longer:
@@ -1202,8 +1210,16 @@ impl RateLimitTracker {
 
     /// How long the cooldown has left, when that is longer than a request sleeps through.
     fn too_long_to_wait(&self) -> Option<Duration> {
+        let max = self.max_cooldown_sleep();
         self.cooldown_remaining()
-            .filter(|remaining| too_long_to_sleep(*remaining))
+            .filter(|remaining| *remaining > max)
+    }
+
+    /// The longest cooldown a request sleeps through before it is sent: the weight pool's, so
+    /// that every check agrees with [`wait_if_blocked`](Self::wait_if_blocked).
+    /// [`MAX_COOLDOWN_SLEEP`] for the pools this crate makes.
+    pub(crate) fn max_cooldown_sleep(&self) -> Duration {
+        self.weight.max_cooldown_sleep()
     }
 
     /// Record the weight a successful REST response reports as used, for a request sent at
@@ -1288,7 +1304,8 @@ pub(crate) fn unix_ms() -> u128 {
         .as_millis()
 }
 
-/// A request held back unsent: the rate-limit cooldown has more than [`MAX_COOLDOWN_SLEEP`] left.
+/// A request held back unsent: the rate-limit cooldown has more than the weight pool's
+/// [`max_cooldown_sleep`](RateLimitTracker::max_cooldown_sleep) left.
 ///
 /// [`rest_call_with_retry`] returns it inside its `anyhow::Error`, and
 /// [`classify_rest_query_error`] and [`classify_rest_order_error`] report it as
@@ -1537,12 +1554,6 @@ pub(crate) fn disconnect_error(heartbeat_timed_out: bool) -> String {
     } else {
         "WebSocket disconnected (server close/error)".to_string()
     }
-}
-
-/// Whether a cooldown with `remaining` left is longer than a request, or a stream's connect, sleeps
-/// through: [`MAX_COOLDOWN_SLEEP`].
-fn too_long_to_sleep(remaining: Duration) -> bool {
-    remaining > MAX_COOLDOWN_SLEEP
 }
 
 /// End an account stream for a rate-limit cooldown with `remaining` left.
@@ -4143,7 +4154,8 @@ pub(crate) fn optional_decimal(
 ///
 /// A rate-limit refusal ([`is_rate_limit_error`]) is retried in place, up to
 /// [`MAX_RATE_LIMIT_RETRIES`] times, after the longer of an exponential backoff (1 s, 2 s, 4 s)
-/// and the wait Binance sent, so long as that is at most [`MAX_COOLDOWN_SLEEP`]. A 418 ban is
+/// and the wait Binance sent, so long as that is at most the weight pool's
+/// [`max_cooldown_sleep`](RateLimitTracker::max_cooldown_sleep). A 418 ban is
 /// never retried in place: a request sent inside a ban lengthens it. Every refusal pauses all
 /// requests on the shared [`RateLimitTracker`]; one returned to the caller pauses them for the
 /// wait Binance sent, or [`DEFAULT_RATE_LIMIT_DELAY_SECS`] without one.
@@ -4270,7 +4282,10 @@ where
                 // but never sooner than Binance asked.
                 let backoff = Duration::from_secs(2u64.saturating_pow(attempt).min(30));
                 let delay = venue_wait.map_or(backoff, |wait| wait.max(backoff));
-                if attempt < MAX_RATE_LIMIT_RETRIES && !banned && delay <= MAX_COOLDOWN_SLEEP {
+                if attempt < MAX_RATE_LIMIT_RETRIES
+                    && !banned
+                    && delay <= rate_limiter.max_cooldown_sleep()
+                {
                     warn!(
                         attempt = attempt.saturating_add(1),
                         max = MAX_RATE_LIMIT_RETRIES,
@@ -7852,6 +7867,40 @@ mod tests {
         let sapi = sapi_weight_pool();
         assert_eq!(sapi.limit(), SAPI_IP_WEIGHT_PER_MINUTE);
         assert_eq!(sapi.name(), "Binance /sapi IP weight");
+    }
+
+    /// The weight one client's response reports pauses the queries of another client sharing
+    /// its pool, and not its orders.
+    #[tokio::test]
+    async fn a_weight_report_pauses_every_client_sharing_the_pool() {
+        tokio::time::pause();
+        let shared = spot_weight_pool();
+        let reporting =
+            RateLimitTracker::new(WeightPool::Spot).with_weight_pool(Some(Arc::clone(&shared)));
+        let other = RateLimitTracker::new(WeightPool::Spot).with_weight_pool(Some(shared));
+        reporting.observe_ws_api(Some(&ws_weight(1_000, 1_000)), unix_ms());
+        assert!(waits(&other, RequestKind::Query).await);
+        assert!(!waits(&other, RequestKind::Order).await);
+    }
+
+    /// A shared pool's own cooldown cap decides what is too long to wait for, so the tracker's
+    /// checks agree with the pool's wait.
+    #[tokio::test]
+    async fn the_cooldown_cap_comes_from_the_pool() {
+        tokio::time::pause();
+        let pool = RequestWeightPool::new("test", 6_000, Duration::from_secs(60))
+            .with_max_cooldown_sleep(Duration::from_secs(30));
+        let tracker =
+            RateLimitTracker::new(WeightPool::Spot).with_weight_pool(Some(Arc::new(pool)));
+        assert_eq!(tracker.max_cooldown_sleep(), Duration::from_secs(30));
+        tracker.on_rate_limited(Some(Duration::from_secs(20)));
+        assert_eq!(
+            tracker.too_long_to_wait(),
+            None,
+            "the pool sleeps through 20 s"
+        );
+        tracker.on_rate_limited(Some(Duration::from_secs(31)));
+        assert_eq!(tracker.too_long_to_wait(), Some(Duration::from_secs(31)));
     }
 
     /// At the threshold, queries pause and orders do not; one under it, nothing pauses.

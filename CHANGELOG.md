@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limits). A refusal any client sharing it receives then holds the others back before they send,
   and the weight any response reports pauses all of their queries. A caller's own requests can
   wait on it and report to it too. Without one, each client keeps a pool of its own, as before.
+  A shared pool's own cooldown cap (`max_cooldown_sleep`) decides which cooldowns a client
+  sleeps through; a pool given to a Binance client must count per minute.
 
 ### Changed
 

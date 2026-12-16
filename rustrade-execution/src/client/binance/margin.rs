@@ -387,6 +387,11 @@ impl BinanceMarginConfig {
     /// every client in this process that draws on it the same pool ([`spot_weight_pool`] makes
     /// one), as [`BinanceSpotConfig::with_spot_weight_pool`] describes.
     ///
+    /// Make the pool with [`spot_weight_pool`]. A pool built by hand must count per minute, as
+    /// Binance does (debug builds panic otherwise), and must not be the `/sapi` pool: its pause
+    /// threshold, clock slack and cooldown cap then apply in place of the defaults the client
+    /// documents.
+    ///
     /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
     /// [`BinanceSpotConfig::with_spot_weight_pool`]: crate::client::binance::BinanceSpotConfig::with_spot_weight_pool
     #[must_use]
@@ -402,6 +407,11 @@ impl BinanceMarginConfig {
     /// ([`sapi_weight_pool`] makes one), so that a rate-limit refusal any of them receives holds
     /// the others back before they send, and the weight any response reports pauses all of their
     /// queries near the limit.
+    ///
+    /// Make the pool with [`sapi_weight_pool`]. A pool built by hand must count per minute, as
+    /// Binance does (debug builds panic otherwise), and must not be the spot pool: its pause
+    /// threshold, clock slack and cooldown cap then apply in place of the defaults the client
+    /// documents.
     ///
     /// [`sapi_weight_pool`]: crate::client::binance::sapi_weight_pool
     #[must_use]
@@ -590,6 +600,11 @@ impl BinanceMarginConfig {
 /// it fails at once with [`ApiError::RateLimit`] carrying the time left, rather than hanging
 /// through a ban that can last days. A 418 (an IP ban) is never retried in place.
 ///
+/// These waits are the client's own unless its config shares pools with other clients
+/// ([`BinanceMarginConfig::with_sapi_weight_pool`], and
+/// [`BinanceMarginConfig::with_spot_weight_pool`] for its spot reads): then a cooldown or a pause
+/// any of them starts holds this client back too.
+///
 /// The account stream follows the same rule. It does not open, or reconnect, during a cooldown:
 /// it waits out one of 10 s or less, without spending a reconnect attempt, and a longer one fails
 /// the open with [`ApiError::RateLimit`], unsent, or ends a running stream with
@@ -643,7 +658,8 @@ pub struct BinanceMargin {
     // `exchangeInfo`. Shared by every clone.
     rules: Arc<RulesLoader>,
     // Spot REST client for the spot endpoints margin has no counterpart of (`exchangeInfo` for
-    // `rules`, the account's commission rates), with its own tracker for the spot weight pool.
+    // `rules`, the account's commission rates), with its own tracker for the spot weight pool,
+    // which follows the config's shared spot pool when it gives one.
     spot_rest: Arc<binance_sdk::spot::rest_api::RestApi>,
     spot_rate_limiter: Arc<RateLimitTracker>,
 }

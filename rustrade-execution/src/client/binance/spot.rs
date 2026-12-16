@@ -284,6 +284,11 @@ impl BinanceSpotConfig {
     /// send, and the weight any response reports pauses all of their queries near the limit.
     /// Requests from other processes on the IP count only through the weight Binance reports.
     ///
+    /// Make the pool with [`spot_weight_pool`]. A pool built by hand must count per minute, as
+    /// Binance does (debug builds panic otherwise), and must not be the `/sapi` pool: its pause
+    /// threshold, clock slack and cooldown cap then apply in place of the defaults the client
+    /// documents.
+    ///
     /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
     #[must_use]
     pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
@@ -466,6 +471,10 @@ impl WsApiUnavailable {
 /// through a ban that can last days. A REST 418 (an IP ban) is never retried in place. The
 /// WebSocket API names the end of a ban as a time on Binance's clock, which the client measures
 /// against the local clock, plus 1 s, so keep the host's clock synchronised.
+///
+/// These waits are the client's own unless its config shares a pool with other clients
+/// ([`BinanceSpotConfig::with_spot_weight_pool`]): then a cooldown or a pause any of them starts
+/// holds this client back too.
 ///
 /// The account stream follows the same rule. It does not open, or reconnect, during a cooldown:
 /// it waits out one of 10 s or less, without spending a reconnect attempt, and a longer one fails
@@ -904,12 +913,12 @@ impl BinanceSpot {
     /// If the previous session was cleared (due to a connectivity error),
     /// establishes a new connection.
     ///
-    /// Every order and cancel comes through here, so it first waits out a rate-limit cooldown,
-    /// as REST requests do: Binance counts the WS API against the same limits, and a request
-    /// sent during a ban lengthens it. A cooldown with more than `MAX_COOLDOWN_SLEEP` left fails
-    /// at once with the time left. Nor does it connect during a cooldown that another request
-    /// started meanwhile: a handshake then counts against the limit that set it. A handshake
-    /// Binance refuses with 429 or 418 starts a cooldown, so REST calls back off too.
+    /// Every order and cancel comes through here, so it first waits out a rate-limit cooldown, as
+    /// REST requests do: Binance counts the WS API against the same limits, and a request sent
+    /// during a ban lengthens it. A cooldown with more than the weight pool's `max_cooldown_sleep`
+    /// left fails at once with the time left. Nor does it connect during a cooldown that another
+    /// request started meanwhile: a handshake then counts against the limit that set it. A
+    /// handshake Binance refuses with 429 or 418 starts a cooldown, so REST calls back off too.
     async fn get_ws_api(&self) -> Result<WebsocketApi, WsApiUnavailable> {
         if let Err(cooldown) = self.rate_limiter.wait_if_blocked(RequestKind::Order).await {
             return Err(WsApiUnavailable::RateLimited {
