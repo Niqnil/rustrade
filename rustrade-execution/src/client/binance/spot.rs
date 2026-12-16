@@ -7353,6 +7353,45 @@ mod tests {
         })
     }
 
+    /// A WS-API session that drops while a cancel waits for its answer fails the cancel as a
+    /// connectivity error once the answer's 5 s wait ends, and the client lets go of the session,
+    /// so the next request connects afresh.
+    #[tokio::test]
+    async fn a_session_dropped_under_a_cancel_is_let_go() {
+        use futures::StreamExt as _;
+        let connections = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let url = ws_server({
+            let connections = Arc::clone(&connections);
+            move |stream| {
+                let connections = Arc::clone(&connections);
+                async move {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    // Read the request, then drop the connection without answering.
+                    let _ = ws.next().await;
+                }
+            }
+        })
+        .await;
+        let client = client_with_ws_api(url);
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        let response = client.cancel_order(cancel_request(&instrument)).await;
+
+        assert!(
+            matches!(&response.state, Err(UnindexedOrderError::Connectivity(_))),
+            "{:?}",
+            response.state
+        );
+        assert!(
+            client.ws_api.read().await.is_none(),
+            "the dropped session is let go"
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
     /// A cancel on an open WS-API session honours a cooldown too: one too long to sleep through
     /// rejects it unsent, with the time left as its wait.
     #[tokio::test]
