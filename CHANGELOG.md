@@ -26,6 +26,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sleeps through; a pool given to a Binance client must count per minute (the config builders
   panic otherwise).
 
+- **How long a Binance order or cancel can take, for a caller's bound** (`rustrade-execution`,
+  feature `binance`, #1265). `BinanceSpotConfig::order_request_budget()` and
+  `BinanceMarginConfig::order_request_budget()` return an `OrderRequestBudget`: the longest each
+  wait inside the client can take before an order or cancel request returns, and its `total()`. The
+  waits are the rate-limit cooldown slept through, the server-time read before a signed request,
+  the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
+  WebSocket API session's close after a transport error, and the retries after rate-limit
+  refusals. A caller that bounds these requests, such as an execution manager's `request_timeout`,
+  can check its bound against `total()` instead of copying the client's figures: below it, a
+  request the client would have finished can be cut short, and a sent order's outcome left unknown.
+  At the defaults (5 s `rest_timeout`, server-time sync on) it is 123 s on spot, whose
+  cancel-replace is sent over REST and retried, and 108 s on margin. It does not count loading a
+  symbol's order rules, which an order with `pre_send_rules` enforced can wait on (#1266). The spot
+  client now sets its WebSocket API's wait for an answer (5 s) and both clients their REST retries
+  (3, 1 s apart times the retry's number) themselves, at binance-sdk's defaults, so the budget
+  states the client's own figures.
+
 ### Changed
 
 - **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP

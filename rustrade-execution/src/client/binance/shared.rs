@@ -578,16 +578,16 @@ pub(crate) fn drop_after<T: BinanceExecutionFields>(page: &mut Vec<T>, end_ms: i
     page.len() < len
 }
 
-/// How long an order request sent over REST waits for its answer, in milliseconds: a margin
-/// order or cancel, or a spot cancel-replace. It matches the WS-API session's wait for an order's
-/// answer (the SDK's default for that session). Such a request is never sent again, so an answer
-/// later than this leaves the order's outcome unknown; the bound is generous so that a slow venue
-/// rarely does. The SDK sets a timeout per HTTP client, so the requests it bounds have a client,
-/// and a connection pool, of their own.
+/// How long an order request waits for its answer, in milliseconds: over REST, a margin order or
+/// cancel and a spot cancel-replace; over the WebSocket API, every request on a spot client's
+/// session, which is configured with this same value. Such a request is never sent again, so an
+/// answer later than this leaves the order's outcome unknown; the bound is generous so that a slow
+/// venue rarely does. The SDK sets a timeout per HTTP client, so the requests it bounds have a
+/// client, and a connection pool, of their own.
 ///
 /// The rustdoc of `BinanceMargin::open_margin_order` and `cancel_order`, which cannot link a
 /// crate-private item, and the CHANGELOG state this value: update them with it.
-pub(crate) const ORDER_REST_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const ORDER_REQUEST_TIMEOUT_MS: u64 = 5_000;
 
 /// How long one attempt at a Binance REST request other than an order may take by default: see
 /// [`BinanceSpotConfig::rest_timeout`](super::BinanceSpotConfig::rest_timeout) and
@@ -643,8 +643,130 @@ pub(crate) const DEFAULT_RATE_LIMIT_DELAY_SECS: u64 = 10;
 /// Equal to [`DEFAULT_RATE_LIMIT_DELAY_SECS`], so only a wait Binance sent can exceed it: without
 /// one, every cooldown is slept through.
 const MAX_COOLDOWN_SLEEP: Duration = Duration::from_secs(DEFAULT_RATE_LIMIT_DELAY_SECS);
+
+/// The longest cooldown a client sleeps through before a request: that of `shared`, the pool a
+/// config gives it, or else [`MAX_COOLDOWN_SLEEP`], that of the pool it makes of its own
+/// ([`WeightPool::new_shared`]).
+pub(crate) fn max_cooldown_sleep(shared: Option<&Arc<RequestWeightPool>>) -> Duration {
+    shared.map_or(MAX_COOLDOWN_SLEEP, |pool| pool.max_cooldown_sleep())
+}
 /// Maximum number of REST retry attempts on rate-limit errors.
 pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
+/// How many times binance-sdk tries a REST request other than an order again after a failed
+/// connection, a timeout or an unreadable answer. Set on every REST client so that the budgets
+/// that depend on it ([`server_time::read_budget`](super::server_time::read_budget)) are this
+/// crate's figures, not the SDK's defaults; it equals the SDK's default.
+pub(crate) const REST_RETRIES: u32 = 3;
+/// How long binance-sdk waits before a retry of a REST request, times the retry's number, in
+/// milliseconds; set with [`REST_RETRIES`], and equal to the SDK's default.
+pub(crate) const REST_BACKOFF_MS: u64 = 1_000;
+/// How long a spot client waits inline for a dropped WebSocket API session to close before it
+/// returns: past this, the close continues in the background. Both such waits use it, after an
+/// order request's transport error and after the account stream's subscribe fails, and the
+/// order-request budget ([`OrderRequestBudget::after_failure`]) counts it.
+pub(crate) const WS_DISCONNECT_WAIT: Duration = Duration::from_secs(5);
+
+/// An upper bound on how long one order or cancel request can take inside a Binance client before
+/// it returns, from
+/// [`BinanceSpotConfig::order_request_budget`](super::BinanceSpotConfig::order_request_budget) and
+/// [`BinanceMarginConfig::order_request_budget`](super::BinanceMarginConfig::order_request_budget).
+///
+/// It counts only the waits the client makes itself on the request's path, each at the most its own
+/// bound allows, and [`total`](Self::total) adds them up. Where a client's order requests take
+/// different paths, each part is the most any of them waits there, so no single request need reach
+/// the total. A caller that bounds the request from outside, such as an execution manager's
+/// `request_timeout`, can compare that bound with `total()`: a shorter bound may end a request the
+/// client would have finished, and when the request was already sent, its outcome is then unknown.
+/// Each field is the most that wait takes, not what it usually takes. A wait that does not apply to
+/// the client or its configuration is zero, and a request that does not need a wait does not pay
+/// it.
+///
+/// # Not counted
+/// - Loading a symbol's order rules, which comes before an order or an amend when
+///   `pre_send_rules` is enforced and the symbol's rules are missing or more than an hour old. It
+///   honours the weight pool's pause near the limit, which can last until the minute ends, so it
+///   has no useful bound. [`PreSendRules::Off`](crate::rules::PreSendRules::Off) removes it.
+/// - Contention: other requests extending the rate-limit cooldown while this one waits, other
+///   clients sharing the weight pool, other requests waiting on the same WebSocket API connect.
+/// - The binance-sdk's own work before its timer starts (queueing a WebSocket API frame), and
+///   the caller's scheduling delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OrderRequestBudget {
+    /// Sleeping through a rate-limit cooldown before the request is first sent: the weight pool's
+    /// [`max_cooldown_sleep`](rustrade_integration::rate_limit::RequestWeightPool::max_cooldown_sleep).
+    /// A longer cooldown fails the request unsent instead.
+    pub cooldown: Duration,
+    /// Waiting for a read of Binance's server time before the request is sent: before the
+    /// client's first signed request, and after this host was suspended. It is allowed every
+    /// retry of a REST request at the config's `rest_timeout`. Zero with `server_time_sync` off.
+    pub server_time_read: Duration,
+    /// Opening the WebSocket API session when none is held. Zero for a client that sends its
+    /// orders over REST.
+    pub connect: Duration,
+    /// One attempt at the request itself, waiting for its answer.
+    pub request: Duration,
+    /// After a failed request, before the client returns: the server-time read that follows a
+    /// refused timestamp (`-1021`), or closing a WebSocket API session after a transport error,
+    /// whichever is longer.
+    pub after_failure: Duration,
+    /// Sending the request again after rate-limit refusals, which Binance answers without acting
+    /// on the request: for each retry, the cooldown slept through and one more attempt. Order
+    /// requests sent over REST are retried; a spot client's WebSocket API requests are not, but its
+    /// cancel-replace is sent over REST.
+    pub rate_limit_retries: Duration,
+}
+
+impl OrderRequestBudget {
+    /// The sum of every field, saturating at [`Duration::MAX`].
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        // Destructured in full, so that a new field fails to compile until it is summed here.
+        let Self {
+            cooldown,
+            server_time_read,
+            connect,
+            request,
+            after_failure,
+            rate_limit_retries,
+        } = *self;
+        [
+            server_time_read,
+            connect,
+            request,
+            after_failure,
+            rate_limit_retries,
+        ]
+        .into_iter()
+        .fold(cooldown, Duration::saturating_add)
+    }
+
+    /// The budget of a client whose weight pool sleeps through `cooldown`, whose server-time
+    /// read takes up to `server_time_read` (zero without one), and which connects a WebSocket API
+    /// session within `connect` (zero over REST) and waits up to `disconnect` for a dropped one to
+    /// close (zero over REST). Both clients send some order requests over REST, which are retried
+    /// after rate-limit refusals.
+    pub(crate) fn new(
+        cooldown: Duration,
+        server_time_read: Duration,
+        connect: Duration,
+        disconnect: Duration,
+    ) -> Self {
+        let request = Duration::from_millis(ORDER_REQUEST_TIMEOUT_MS);
+        let rate_limit_retries = cooldown
+            .saturating_add(request)
+            .saturating_mul(MAX_RATE_LIMIT_RETRIES);
+        Self {
+            cooldown,
+            server_time_read,
+            connect,
+            request,
+            after_failure: server_time_read.max(disconnect),
+            rate_limit_retries,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // WS-API user-data frames
@@ -7902,6 +8024,25 @@ mod tests {
         reporting.observe_ws_api(Some(&ws_weight(1_000, 1_000)), unix_ms());
         assert!(waits(&other, RequestKind::Query).await);
         assert!(!waits(&other, RequestKind::Order).await);
+    }
+
+    /// With no shared pool, the order-request budget's cooldown part is the cap of the pool
+    /// `new_shared` would make for either pool, so the budget cannot drift from that pool's cap.
+    /// With a shared pool, it is that pool's own cap.
+    #[test]
+    fn the_budgets_cooldown_cap_is_the_pools() {
+        for pool in [WeightPool::Spot, WeightPool::Sapi] {
+            assert_eq!(
+                max_cooldown_sleep(None),
+                pool.new_shared().max_cooldown_sleep(),
+                "{pool:?}"
+            );
+        }
+        let shared = Arc::new(
+            RequestWeightPool::new("test", 6_000, Duration::from_secs(60))
+                .with_max_cooldown_sleep(Duration::from_secs(3)),
+        );
+        assert_eq!(max_cooldown_sleep(Some(&shared)), Duration::from_secs(3));
     }
 
     /// A shared pool's own cooldown cap decides what is too long to wait for, so the tracker's

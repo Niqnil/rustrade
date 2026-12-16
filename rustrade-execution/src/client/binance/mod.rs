@@ -291,5 +291,5 @@ pub use margin::{
     ApplyCollateralRatiosError, BinanceMargin, BinanceMarginConfig, CollateralRatioSet,
     CollateralRatioTier, CollateralRatios, MarginForcedLiquidation, apply_collateral_ratios,
 };
-pub use shared::{DEFAULT_REST_TIMEOUT, sapi_weight_pool, spot_weight_pool};
+pub use shared::{DEFAULT_REST_TIMEOUT, OrderRequestBudget, sapi_weight_pool, spot_weight_pool};
 pub use spot::{BinanceSpot, BinanceSpotConfig, BinanceSpotConfigError};
