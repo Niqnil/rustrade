@@ -11,7 +11,7 @@ use super::{
     LISTING_STALL_TIMEOUT, ListingLock, StatusSeen, cancelled_at_expiry,
     clock::OrderClock,
     execution::{self, EXECUTIONS_COVER, ExecutionRevision, try_decimal_or_warn},
-    order::{self, OrderContext, OrderIdMap, PendingCancels, Registration},
+    order::{self, IbAlgoFields, OrderContext, OrderIdMap, PendingCancels, Registration},
     read_error, read_listing,
 };
 use crate::{
@@ -319,6 +319,7 @@ pub(super) fn ended_order<E>(
                     quantity: execution::parse_decimal_or_warn(quantity, "total_quantity"),
                     kind: shape.kind,
                     time_in_force: shape.time_in_force,
+                    algo: IbAlgoFields::of_ib_order(&data.order),
                 }
             }
             Err(reason) => {
@@ -609,6 +610,7 @@ mod tests {
                 quantity: dec!(10),
                 kind: OrderKind::Limit,
                 time_in_force,
+                algo: IbAlgoFields::default(),
             },
             registration: Registration {
                 age: Duration::from_secs(age_days * 24 * 60 * 60),

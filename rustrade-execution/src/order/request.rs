@@ -7,6 +7,7 @@ use crate::{
         amend::{AmendPatch, Amended, RequestAmend},
         id::{PositionId, VenueOrderId},
         state::{Cancelled, UnindexedOrderState},
+        venue_options::VenueOrderOptions,
     },
 };
 use derive_more::Constructor;
@@ -225,13 +226,26 @@ pub struct RequestOpen {
     /// `#[serde(default)]` so requests serialised before this field existed still load.
     #[serde(default)]
     pub cancel_after: Option<Duration>,
+
+    /// Options that one venue alone takes, such as an IB algo, or `None` for an order every venue
+    /// can take as it is: see [`VenueOrderOptions`].
+    ///
+    /// Only the client for the venue the options name reads them. Every other client refuses the
+    /// order unsent with [`OrderError::UnsupportedVenueOptions`], and so does a
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) unless told to fill such orders as
+    /// the order without them, because placing it without them would work it differently from
+    /// what its sender asked.
+    ///
+    /// `#[serde(default)]` so requests serialised before this field existed still load.
+    #[serde(default)]
+    pub venue_options: Option<VenueOrderOptions>,
 }
 
 impl RequestOpen {
     /// A request with no [`position_id`](Self::position_id), not
     /// [`reduce_only`](Self::reduce_only), no [`market`](Self::market) snapshot, no
-    /// [`margin_effect`](Self::margin_effect) and no [`cancel_after`](Self::cancel_after). Set
-    /// those with the `with_*` methods.
+    /// [`margin_effect`](Self::margin_effect), no [`cancel_after`](Self::cancel_after) and no
+    /// [`venue_options`](Self::venue_options). Set those with the `with_*` methods.
     pub fn new(
         side: Side,
         price: Option<Decimal>,
@@ -250,6 +264,7 @@ impl RequestOpen {
             market: None,
             margin_effect: None,
             cancel_after: None,
+            venue_options: None,
         }
     }
 
@@ -297,6 +312,25 @@ impl RequestOpen {
     pub fn with_cancel_after(self, cancel_after: Duration) -> Self {
         Self {
             cancel_after: Some(cancel_after),
+            ..self
+        }
+    }
+
+    /// The request's [`venue_options`](Self::venue_options) when they name a venue other than
+    /// `venue`: options a client for `venue` refuses with
+    /// [`OrderError::UnsupportedVenueOptions`].
+    pub fn venue_options_not_for(&self, venue: ExchangeId) -> Option<&VenueOrderOptions> {
+        self.venue_options
+            .as_ref()
+            .filter(|options| options.venue() != venue)
+    }
+
+    /// This request with the [`venue_options`](Self::venue_options) of the one venue that takes
+    /// them, such as `IbkrOrderOptions` for IBKR.
+    #[must_use]
+    pub fn with_venue_options(self, venue_options: impl Into<VenueOrderOptions>) -> Self {
+        Self {
+            venue_options: Some(venue_options.into()),
             ..self
         }
     }
@@ -682,6 +716,7 @@ mod tests {
         assert_eq!(request.market, None);
         assert_eq!(request.margin_effect, None);
         assert_eq!(request.cancel_after, None);
+        assert_eq!(request.venue_options, None);
         assert_eq!(
             request
                 .with_cancel_after(Duration::from_secs(5))
@@ -699,6 +734,41 @@ mod tests {
         let request: RequestOpen = serde_json::from_value(json).unwrap();
 
         assert_eq!(request.cancel_after, None);
+    }
+
+    /// Venue options are set by the venue's own type, and named as not for any other venue.
+    #[test]
+    fn venue_options_are_not_for_another_venue() {
+        use crate::order::venue_options::{IbkrOrderOptions, VenueOrderOptions, ibkr_adaptive};
+
+        assert_eq!(
+            limit().venue_options_not_for(ExchangeId::AlpacaBroker),
+            None
+        );
+
+        let request = limit().with_venue_options(IbkrOrderOptions::new());
+        assert_eq!(
+            request.venue_options,
+            Some(VenueOrderOptions::Ibkr(IbkrOrderOptions::new()))
+        );
+        assert_eq!(request.venue_options_not_for(ExchangeId::Ibkr), None);
+
+        let request = limit().with_venue_options(ibkr_adaptive());
+        assert_eq!(
+            request.venue_options_not_for(ExchangeId::BinanceSpot),
+            Some(&ibkr_adaptive())
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+    fn a_request_serialised_without_venue_options_still_loads() {
+        let mut json = serde_json::to_value(limit()).unwrap();
+        json.as_object_mut().unwrap().remove("venue_options");
+
+        let request: RequestOpen = serde_json::from_value(json).unwrap();
+
+        assert_eq!(request.venue_options, None);
     }
 
     #[test]

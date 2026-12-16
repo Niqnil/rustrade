@@ -48,6 +48,11 @@ pub mod report;
 /// [`OrderDeadline`](deadline::OrderDeadline).
 pub mod deadline;
 
+/// Order options that one venue alone takes, set on
+/// [`RequestOpen::venue_options`](request::RequestOpen::venue_options):
+/// [`VenueOrderOptions`](venue_options::VenueOrderOptions).
+pub mod venue_options;
+
 /// Convenient type alias for an [`Order`] keyed with [`ExchangeId`] and [`InstrumentNameExchange`].
 pub type UnindexedOrder = Order<ExchangeId, InstrumentNameExchange, UnindexedOrderState>;
 
@@ -541,6 +546,7 @@ where
                     market: _,      // decision-time provenance; not part of the resulting Order
                     margin_effect: _, // an instruction to the venue; not part of the resulting Order
                     cancel_after: _, // an instruction to the driver and engine; not part of the Order
+                    venue_options: _, // an instruction to the venue; not part of the Order
                 },
         } = request;
 

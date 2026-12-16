@@ -1809,6 +1809,17 @@ impl ExecutionClient for BinanceSpot {
                 state: OrderState::inactive(OrderError::UnsupportedMarginEffect(effect)),
             };
         }
+        if let Some(options) = request.state.venue_options_not_for(ExchangeId::BinanceSpot) {
+            return Order {
+                key: order_key,
+                side,
+                price,
+                quantity,
+                kind,
+                time_in_force,
+                state: OrderState::inactive(OrderError::UnsupportedVenueOptions(options.clone())),
+            };
+        }
 
         // A kind or time in force Binance does not take is refused before any request.
         let fields = match SpotOrderFields::new(kind, time_in_force, price) {
@@ -2059,6 +2070,10 @@ impl ExecutionClient for BinanceSpot {
                 .state
                 .margin_effect
                 .is_some_and(|effect| effect != MarginEffect::NoSideEffect)
+            || open
+                .state
+                .venue_options_not_for(ExchangeId::BinanceSpot)
+                .is_some()
         {
             return None;
         }
@@ -3578,6 +3593,43 @@ mod tests {
                 "{order:?}"
             );
         }
+    }
+
+    /// Another venue's options are refused before the client opens a connection.
+    #[tokio::test]
+    async fn open_order_refuses_another_venues_options_unsent() {
+        use crate::{
+            client::ExecutionClient,
+            order::{request::RequestOpen, venue_options::ibkr_adaptive},
+        };
+
+        let client = BinanceSpot::new(
+            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false),
+        );
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+        let order = client
+            .open_order(OrderRequestOpen {
+                key: OrderKey::new(
+                    ExchangeId::BinanceSpot,
+                    &instrument,
+                    StrategyId::new("strategy"),
+                    ClientOrderId::new("cid"),
+                ),
+                state: RequestOpen::new(
+                    Side::Buy,
+                    Some(Decimal::from(50_000)),
+                    Decimal::ONE,
+                    OrderKind::Limit,
+                    TimeInForce::GoodUntilCancelled { post_only: false },
+                )
+                .with_venue_options(ibkr_adaptive()),
+            })
+            .await;
+
+        assert_eq!(
+            order.state,
+            OrderState::inactive(OrderError::UnsupportedVenueOptions(ibkr_adaptive()))
+        );
     }
 
     /// A time in force Binance does not take for the order is refused with
@@ -10685,7 +10737,8 @@ mod tests {
         }
 
         /// A pair the request cannot carry exactly is declined unsent, for the sequential path:
-        /// two symbols, a kind Binance Spot does not take, a borrow, a non-numeric venue id.
+        /// two symbols, a kind Binance Spot does not take, a borrow, another venue's options, a
+        /// non-numeric venue id.
         #[tokio::test]
         async fn a_pair_the_request_cannot_carry_is_declined() {
             let server = wiremock::MockServer::start().await;
@@ -10700,6 +10753,7 @@ mod tests {
                 TimeInForce::GoodUntilEndOfDay,
             );
             let borrowing = limit().with_margin_effect(MarginEffect::Borrow);
+            let foreign = limit().with_venue_options(crate::order::venue_options::ibkr_adaptive());
 
             let declined = [
                 (cancel(&instrument, Some("11")), open(&other, limit())),
@@ -10711,6 +10765,7 @@ mod tests {
                     cancel(&instrument, Some("11")),
                     open(&instrument, borrowing),
                 ),
+                (cancel(&instrument, Some("11")), open(&instrument, foreign)),
                 (cancel(&instrument, Some("x11")), open(&instrument, limit())),
             ];
             for (cancel, open) in declined {

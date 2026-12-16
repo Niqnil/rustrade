@@ -807,6 +807,9 @@ impl AccountEventIndexer {
             UnindexedOrderError::UnsupportedMarginEffect(effect) => {
                 OrderError::UnsupportedMarginEffect(effect)
             }
+            UnindexedOrderError::UnsupportedVenueOptions(options) => {
+                OrderError::UnsupportedVenueOptions(options)
+            }
             UnindexedOrderError::UnsupportedTimeInForce {
                 time_in_force,
                 reason,

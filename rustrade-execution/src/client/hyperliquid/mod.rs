@@ -1256,6 +1256,12 @@ impl ExecutionClient for HyperliquidClient {
         if let Some(effect) = request.state.margin_effect {
             return make_inactive(OrderError::UnsupportedMarginEffect(effect));
         }
+        if let Some(options) = request
+            .state
+            .venue_options_not_for(ExchangeId::HyperliquidPerp)
+        {
+            return make_inactive(OrderError::UnsupportedVenueOptions(options.clone()));
+        }
         let make_invalid_instrument = |reason: String| {
             make_inactive(OrderError::Rejected(
                 crate::error::ApiError::InstrumentInvalid(request.key.instrument.clone(), reason),
@@ -2182,6 +2188,47 @@ mod tests {
             )
             .await;
             assert!(order.state.is_outcome_unknown(), "{:?}", order.state);
+        }
+
+        /// Another venue's options are refused unsent.
+        #[tokio::test]
+        async fn another_venues_options_are_refused_without_sending() {
+            use crate::order::venue_options::ibkr_adaptive;
+
+            let server = MockServer::start().await;
+            let client = client_against(&server, HashMap::from([("BTC".to_owned(), 0)])).await;
+            let instrument = InstrumentNameExchange::from("BTC-USDC-PERP");
+            let order = client
+                .open_order(OrderEvent {
+                    key: OrderKey {
+                        exchange: ExchangeId::HyperliquidPerp,
+                        instrument: &instrument,
+                        strategy: StrategyId::new("strategy"),
+                        cid: ClientOrderId::uuid(),
+                    },
+                    state: RequestOpen::new(
+                        Side::Buy,
+                        Some(dec!(50000)),
+                        dec!(0.001),
+                        OrderKind::Limit,
+                        TimeInForce::GoodUntilCancelled { post_only: false },
+                    )
+                    .with_venue_options(ibkr_adaptive()),
+                })
+                .await;
+            assert_eq!(
+                order.state,
+                OrderState::inactive(OrderError::UnsupportedVenueOptions(ibkr_adaptive()))
+            );
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.url.path() != "/exchange"),
+                "a refused order is never sent"
+            );
         }
 
         /// A 4xx turned the request away, so the open ends as refused; a 429 as rate-limited.

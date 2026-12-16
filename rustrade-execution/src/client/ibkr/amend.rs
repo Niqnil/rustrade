@@ -356,6 +356,7 @@ const ORDER_REJECTED: i32 = 201;
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::client::ibkr::order::IbAlgoFields;
     use crate::order::TimeInForce;
     use ibapi::orders::{Order as IbOrder, OrderData, OrderStatus};
     use rust_decimal_macros::dec;
@@ -373,6 +374,7 @@ mod tests {
                 trigger_price: dec!(99),
             },
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         }
     }
 

@@ -93,9 +93,18 @@
 //! # Limitations
 //!
 //! - **Order types**: Market, Limit, Stop, StopLimit, TrailingStop, TrailingStopLimit,
-//!   and Bracket (entry + take-profit + stop-loss) supported. No Algo orders. The client
-//!   refuses any other kind, a trailing stop with an activation price, and a `BasisPoints`
-//!   trailing offset unsent with [`OrderError::UnsupportedOrderType`]
+//!   and Bracket (entry + take-profit + stop-loss) supported. The client refuses any other kind,
+//!   a trailing stop with an activation price, and a `BasisPoints` trailing offset unsent with
+//!   [`OrderError::UnsupportedOrderType`]
+//! - **IB algos**: an order can be worked by IB's Adaptive algo, set with
+//!   [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options) and
+//!   [`IbkrOrderOptions`](crate::order::venue_options::IbkrOrderOptions). The client keeps the
+//!   algo with its record of the order and sends it again with every amend, since IB refuses a
+//!   modify that leaves it out (error 440); an order adopted from IB's listing keeps the algo IB
+//!   lists, one this client does not model included. The client refuses an algo on a combo
+//!   unsent; IB refuses one on an order routed to a named exchange and on products it does not
+//!   cover, and holds one sent outside regular trading hours until the session opens. Brackets
+//!   take no algo
 //! - **TimeInForce**: No `post_only` (IB has no maker-only orders), and `AtClose` only on a
 //!   market or limit order (sent as market- or limit-on-close); a bracket takes none of
 //!   `AtClose`, `ImmediateOrCancel` or `FillOrKill` (its exits share the time in force). The client
@@ -228,7 +237,7 @@ use crate::{
     },
     error::{
         ApiError, ConnectivityError, NotPlacedReason, OrderError, StreamTerminationReason,
-        UnindexedClientError,
+        UnindexedClientError, UnindexedOrderError,
     },
     order::{
         Order, OrderEvent, OrderKey, OrderKind, TimeInForce, UnindexedOrderSnapshot,
@@ -247,6 +256,7 @@ use crate::{
             Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open, OrderState,
             UnindexedOrderState,
         },
+        venue_options::VenueOrderOptions,
     },
     position::PositionReport,
     trade::{Trade, TradeOrigin, TradesRead},
@@ -269,6 +279,7 @@ use ibapi::{
     client::blocking::Client,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use order::IbAlgoFields;
 pub use order::{BracketOrderRequest, BracketOrderResult};
 use order::{
     OrderContext, OrderIdMap, OrderMappingError, PendingCancels, build_ib_bracket_with_oca,
@@ -2351,6 +2362,7 @@ impl IbkrClient {
             quantity: request.quantity,
             kind: OrderKind::Limit,
             time_in_force: request.time_in_force,
+            algo: IbAlgoFields::default(),
         };
         let tp_ctx = OrderContext {
             instrument: instrument.clone(),
@@ -2359,6 +2371,7 @@ impl IbkrClient {
             quantity: request.quantity,
             kind: OrderKind::Limit,
             time_in_force: request.time_in_force,
+            algo: IbAlgoFields::default(),
         };
         let sl_ctx = OrderContext {
             instrument: instrument.clone(),
@@ -2369,6 +2382,7 @@ impl IbkrClient {
                 trigger_price: request.stop_loss_price,
             },
             time_in_force: request.time_in_force,
+            algo: IbAlgoFields::default(),
         };
 
         // All three or none, before anything is sent: a leg under an id a live order holds would
@@ -3529,6 +3543,15 @@ impl ExecutionClient for IbkrClient {
 
     /// Submit an order to IB.
     ///
+    /// # Venue options
+    /// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options) may carry
+    /// [`IbkrOrderOptions`](crate::order::venue_options::IbkrOrderOptions), such as an
+    /// [IB algo](crate::order::venue_options::IbAlgo) to work the order; options for another
+    /// venue are refused unsent with [`OrderError::UnsupportedVenueOptions`], and so is an algo on
+    /// a combo. IB answers an algo it refuses for the order with an error that rejects it, such as
+    /// 442 for an order routed to a named exchange. An algo order sent outside regular trading
+    /// hours is held until the session opens: this client never lets an order work outside them.
+    ///
     /// # Client order ids
     ///
     /// The client order id is sent as the order's IB order reference, so it must be at most 128
@@ -3591,6 +3614,18 @@ impl ExecutionClient for IbkrClient {
                 state: OrderState::inactive(OrderError::UnsupportedMarginEffect(effect)),
             };
         }
+        let refused = |error: UnindexedOrderError| Order {
+            key: key.clone(),
+            side: request.state.side,
+            price: request.state.price,
+            quantity: request.state.quantity,
+            kind: request.state.kind,
+            time_in_force: request.state.time_in_force,
+            state: OrderState::inactive(error),
+        };
+        if let Some(options) = request.state.venue_options_not_for(ExchangeId::Ibkr) {
+            return refused(OrderError::UnsupportedVenueOptions(options.clone()));
+        }
 
         let contract = match self.contracts.get_contract(request.key.instrument) {
             Some(c) => c,
@@ -3610,6 +3645,16 @@ impl ExecutionClient for IbkrClient {
             }
         };
 
+        let algo = match &request.state.venue_options {
+            None => IbAlgoFields::default(),
+            Some(VenueOrderOptions::Ibkr(options)) => {
+                if let Err(error) = order::check_algo(options, &contract) {
+                    return refused(error);
+                }
+                IbAlgoFields::of(options.algo.as_ref())
+            }
+        };
+
         let ib_order = match order::build_named_ib_order(
             &request.key.cid,
             request.state.side,
@@ -3617,6 +3662,7 @@ impl ExecutionClient for IbkrClient {
             &request.state.kind,
             request.state.price,
             &request.state.time_in_force,
+            &algo,
         ) {
             Ok(o) => o,
             Err(error) => {
@@ -3642,6 +3688,7 @@ impl ExecutionClient for IbkrClient {
             quantity: request.state.quantity,
             kind: request.state.kind,
             time_in_force: request.state.time_in_force,
+            algo,
         };
         // Before anything is sent: TWS does not check the uniqueness of the order reference that
         // carries the client order id, so this is the only place a second live order under it can
@@ -3917,6 +3964,7 @@ impl ExecutionClient for IbkrClient {
             &amended.kind,
             amended.price,
             &time_in_force,
+            &held.algo,
         ) {
             Ok(order) => order,
             Err(error) => return refused(key, error),
@@ -4445,6 +4493,7 @@ fn open_order_from_listing(
                 quantity: parse_decimal_or_warn(data.order.total_quantity, "total_quantity"),
                 kind: shape.kind,
                 time_in_force: shape.time_in_force,
+                algo: IbAlgoFields::of_ib_order(&data.order),
             };
             match order_ref {
                 Some(cid) if adopt_listed_order(order_ids, &cid, ib_id, &ctx) => (cid, ctx, true),
@@ -5349,6 +5398,7 @@ mod order_status_tests {
             quantity: Decimal::from(10),
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         }
     }
 
@@ -6220,6 +6270,7 @@ mod order_reader_tests {
                         quantity: Decimal::ONE,
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -6292,6 +6343,7 @@ mod order_reader_tests {
                 quantity: Decimal::ONE,
                 kind: OrderKind::Limit,
                 time_in_force: tif,
+                algo: IbAlgoFields::default(),
             };
             let cid = ClientOrderId::new("cid-7");
             match placement {
@@ -6387,6 +6439,7 @@ mod order_reader_tests {
             quantity: Decimal::ONE,
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::ImmediateOrCancel,
+            algo: IbAlgoFields::default(),
         };
         let cid = ClientOrderId::new("cid-7");
         order_ids
@@ -6441,6 +6494,7 @@ mod order_reader_tests {
                     quantity: Decimal::ONE,
                     kind: OrderKind::Limit,
                     time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    algo: IbAlgoFields::default(),
                 },
             )
             .unwrap();
@@ -6489,6 +6543,7 @@ mod order_reader_tests {
             quantity: Decimal::ONE,
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         };
         let status = |order_id, status| {
             Ok(OrderUpdate::OrderStatus(OrderStatus {
@@ -6568,6 +6623,7 @@ mod order_reader_tests {
                     quantity: Decimal::ONE,
                     kind: OrderKind::Limit,
                     time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                    algo: IbAlgoFields::default(),
                 },
             )
             .unwrap();
@@ -7063,6 +7119,7 @@ mod order_reader_tests {
                         quantity: dec!(10),
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -7148,6 +7205,7 @@ mod order_reader_tests {
                 quantity: dec!(10),
                 kind: OrderKind::Limit,
                 time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                algo: IbAlgoFields::default(),
             };
             order_ids
                 .register(ClientOrderId::new("tracked"), 2, held)
@@ -7242,6 +7300,7 @@ mod order_reader_tests {
                     trigger_price: dec!(140.5),
                 },
                 time_in_force: TimeInForce::GoodUntilEndOfDay,
+                algo: IbAlgoFields::default(),
             };
             let list = |trigger: f64, state: OrderStatusKind| {
                 let order_ids = OrderIdMap::new();
@@ -7346,13 +7405,25 @@ mod order_reader_tests {
         }
 
         /// An order this client does not track, such as one placed before a restart, is named by
-        /// the client order id its order reference carries, and tracked from then on.
+        /// the client order id its order reference carries, and tracked from then on, with the
+        /// algo IB lists for it, so an amend sends it again.
         #[test]
         fn an_untracked_order_is_named_by_its_reference_and_adopted() {
             let order_ids = OrderIdMap::new();
+            let adaptive = IbAlgoFields::of(Some(&crate::order::venue_options::IbAlgo::Adaptive {
+                priority: crate::order::venue_options::AdaptivePriority::Patient,
+            }));
             let listed = open_orders_from_listing(
                 [
-                    listed(API_CLIENT, 7, referenced("before-restart")),
+                    listed(
+                        API_CLIENT,
+                        7,
+                        ibapi::orders::Order {
+                            algo_strategy: adaptive.strategy.clone(),
+                            algo_params: adaptive.params.clone(),
+                            ..referenced("before-restart")
+                        },
+                    ),
                     status(API_CLIENT, 7, OrderStatusKind::Submitted, 1.0),
                 ],
                 API_CLIENT,
@@ -7373,6 +7444,7 @@ mod order_reader_tests {
             );
             let (_, ctx) = order_ids.get_client_id_and_context(7).unwrap();
             assert_eq!(ctx.quantity, dec!(3));
+            assert_eq!(ctx.algo, adaptive);
         }
 
         /// A tracked order under the listed order's IB order id but another client order id is an
@@ -7393,6 +7465,7 @@ mod order_reader_tests {
                         quantity: dec!(10),
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -7438,6 +7511,7 @@ mod order_reader_tests {
                         quantity: dec!(10),
                         kind: OrderKind::Limit,
                         time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -7699,6 +7773,7 @@ mod order_reader_tests {
                 quantity: dec!(10),
                 kind: OrderKind::Limit,
                 time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+                algo: IbAlgoFields::default(),
             }
         }
 
@@ -8075,6 +8150,7 @@ mod end_reason_tests {
                         quantity: Decimal::ONE,
                         kind: OrderKind::Limit,
                         time_in_force,
+                        algo: IbAlgoFields::default(),
                     },
                 )
                 .unwrap();
@@ -8363,6 +8439,7 @@ mod made_amend_tests {
             quantity: dec!(10),
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         };
         let open = || {
             Open::new(

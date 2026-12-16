@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **IBKR orders can be worked by IB's Adaptive algo** (`rustrade-execution`, #882). A new
+  `RequestOpen::venue_options` (builder `with_venue_options`) carries options that one venue alone
+  takes, as a `VenueOrderOptions` with one variant per venue; the first is
+  `VenueOrderOptions::Ibkr(IbkrOrderOptions)`, whose `algo` is an `IbAlgo`, today
+  `IbAlgo::Adaptive { priority }` with `AdaptivePriority::{Urgent, Normal, Patient}`. The IBKR
+  client sends the algo with the order, keeps it with its record of the order and sends it again
+  with every amend, since IB refuses a modify that leaves it out; an order adopted from IB's
+  listing keeps the algo IB lists. It refuses an algo on a combo unsent. Every other client
+  refuses a request carrying another venue's options unsent, with the new
+  `OrderError::UnsupportedVenueOptions`, rather than place the order without them.
+- **A simulated venue refuses an order carrying venue options, or fills it as the order beneath
+  them** (`rustrade-execution`, #882). `MockExecutionConfig::venue_options`
+  (`VenueOptionsPolicy`: `Refused` by default, or `FilledAsBase`) says which. `FilledAsBase`
+  fills the limit or market order as if it carried no options, so its fills can differ from the
+  live venue's: an algo such as Adaptive works the order over time, inside the spread.
+
+### Changed
+
+- **Breaking:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
+  algo as IB names it), so a struct literal of it needs one.
+
 ## [0.25.0] - 2026-12-15
 
 ### Added
