@@ -4,12 +4,12 @@ use crate::{
         Order as RustradeOrder, OrderKind, TimeInForce, TrailingOffsetType,
         id::{ClientOrderId, StrategyId},
         state::UnindexedOrderState,
-        venue_options::{IbAlgo, IbkrOrderOptions, VenueOrderOptions},
+        venue_options::{IbAlgo, VenueOrderOptions},
     },
 };
 use fnv::{FnvHashMap, FnvHashSet};
 use ibapi::{
-    contracts::{Contract, SecurityType, TagValue},
+    contracts::{Contract, TagValue},
     orders::{
         Action, OcaType, Order, TimeInForce as IbTimeInForce, builder::BracketPrices, order_builder,
     },
@@ -199,6 +199,7 @@ impl OrderContext {
 ///
 /// Kept as IB names it, not as an [`IbAlgo`], so an order placed with an algo this client does
 /// not model, such as one placed by hand, is amended with its algo too.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IbAlgoFields {
     /// IB's name for the algo (`algoStrategy`), empty for none.
@@ -1055,21 +1056,27 @@ pub(super) fn states_unvalidated_terms(status: &ibapi::orders::OrderStatusKind) 
     )
 }
 
-/// Whether `options` can be sent for an order on `contract`: an IB algo works a single-leg order
-/// only, so a combo is refused unsent.
+/// The IB algo fields an open sends for an order on `contract` carrying `venue_options`: none
+/// without options, else the algo the IBKR options name. An IB algo works a single-leg order only,
+/// so an algo on a combo is refused unsent.
 ///
 /// # Errors
 /// [`OrderError::UnsupportedVenueOptions`] for an algo on a combo (`BAG`) contract.
-pub(super) fn check_algo(
-    options: &IbkrOrderOptions,
+pub(super) fn algo_for(
+    venue_options: Option<&VenueOrderOptions>,
     contract: &Contract,
-) -> Result<(), UnindexedOrderError> {
-    if options.algo.is_some() && contract.security_type == SecurityType::Spread {
-        return Err(OrderError::UnsupportedVenueOptions(
-            VenueOrderOptions::Ibkr(options.clone()),
-        ));
+) -> Result<IbAlgoFields, UnindexedOrderError> {
+    match venue_options {
+        None => Ok(IbAlgoFields::default()),
+        Some(VenueOrderOptions::Ibkr(options)) => {
+            if options.algo.is_some() && contract.is_bag() {
+                return Err(OrderError::UnsupportedVenueOptions(
+                    VenueOrderOptions::Ibkr(options.clone()),
+                ));
+            }
+            Ok(IbAlgoFields::of(options.algo.as_ref()))
+        }
     }
-    Ok(())
 }
 
 /// The IB order for `cid`'s order with these terms, as [`build_ib_order`] builds it, carrying
@@ -1451,7 +1458,7 @@ pub fn build_ib_bracket_with_oca(
 #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
 mod tests {
     use super::*;
-    use crate::order::venue_options::AdaptivePriority;
+    use crate::order::venue_options::{AdaptivePriority, IbkrOrderOptions};
     use rust_decimal::Decimal;
 
     /// A time in force the client cannot send for the order is refused as
@@ -3343,10 +3350,13 @@ mod tests {
         assert!(IbAlgoFields::default().strategy.is_empty());
     }
 
-    /// An algo works a single-leg order only: one on a combo is refused unsent, and a combo with
-    /// no algo, or an algo on a single leg, passes.
+    /// An open sends no algo without options, and the algo the IBKR options name otherwise. An
+    /// algo works a single-leg order only: one on a combo is refused unsent, and a combo with no
+    /// algo, or an algo on a single leg, passes.
     #[test]
-    fn an_algo_on_a_combo_is_refused() {
+    fn an_open_sends_the_algo_its_options_name() {
+        use ibapi::contracts::SecurityType;
+
         let adaptive = IbkrOrderOptions::new().with_algo(IbAlgo::Adaptive {
             priority: AdaptivePriority::Normal,
         });
@@ -3354,18 +3364,34 @@ mod tests {
             security_type: SecurityType::Spread,
             ..Contract::default()
         };
-        assert_eq!(
-            check_algo(&adaptive, &combo),
-            Err(OrderError::UnsupportedVenueOptions(
-                VenueOrderOptions::Ibkr(adaptive.clone())
-            ))
-        );
-        assert_eq!(check_algo(&IbkrOrderOptions::new(), &combo), Ok(()));
         let stock = Contract {
             security_type: SecurityType::Stock,
             ..Contract::default()
         };
-        assert_eq!(check_algo(&adaptive, &stock), Ok(()));
+        let ibkr = |options: &IbkrOrderOptions| VenueOrderOptions::Ibkr(options.clone());
+
+        assert_eq!(algo_for(None, &stock), Ok(IbAlgoFields::default()));
+        assert_eq!(algo_for(None, &combo), Ok(IbAlgoFields::default()));
+        assert_eq!(
+            algo_for(Some(&ibkr(&IbkrOrderOptions::new())), &stock),
+            Ok(IbAlgoFields::default())
+        );
+        assert_eq!(
+            algo_for(Some(&ibkr(&adaptive)), &stock),
+            Ok(IbAlgoFields::of(adaptive.algo.as_ref()))
+        );
+        assert_ne!(
+            IbAlgoFields::of(adaptive.algo.as_ref()),
+            IbAlgoFields::default()
+        );
+        assert_eq!(
+            algo_for(Some(&ibkr(&adaptive)), &combo),
+            Err(OrderError::UnsupportedVenueOptions(ibkr(&adaptive)))
+        );
+        assert_eq!(
+            algo_for(Some(&ibkr(&IbkrOrderOptions::new())), &combo),
+            Ok(IbAlgoFields::default())
+        );
     }
 
     fn limit_context(price: Decimal, quantity: Decimal) -> OrderContext {

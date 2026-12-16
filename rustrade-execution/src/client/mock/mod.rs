@@ -186,7 +186,7 @@ pub struct MockExecutionConfig {
     /// since it cannot work the order as the options ask.
     /// [`VenueOptionsPolicy::FilledAsBase`] places the order as if it carried none.
     #[serde(default)]
-    pub venue_options: VenueOptionsPolicy,
+    pub venue_order_options: VenueOptionsPolicy,
     /// What trade price the mock exchange takes as having filled a resting limit order: a print
     /// on a feed with no book, and a bar's low or high.
     ///
@@ -398,7 +398,7 @@ pub struct MockExecutionConfig {
 
 /// What a simulated venue does with an order carrying
 /// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options), as
-/// [`MockExecutionConfig::venue_options`] selects. Defaults to [`Refused`](Self::Refused).
+/// [`MockExecutionConfig::venue_order_options`] selects. Defaults to [`Refused`](Self::Refused).
 ///
 /// Venue options ask the venue to work the order its own way, such as IB's Adaptive algo, which
 /// works a limit or market order between the bid and the ask. A simulated venue models none of
@@ -538,7 +538,7 @@ impl MockExecutionConfig {
             band_policy: BandPolicy::default(),
             immediate_remainder: ImmediateRemainder::default(),
             post_only_crossing: PostOnlyCrossing::default(),
-            venue_options: VenueOptionsPolicy::default(),
+            venue_order_options: VenueOptionsPolicy::default(),
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
             resting_queue: QueueModel::default(),
@@ -643,11 +643,12 @@ impl MockExecutionConfig {
         }
     }
 
-    /// This config with its [`venue_options`](Self::venue_options) policy set to `venue_options`.
+    /// This config with its [`venue_order_options`](Self::venue_order_options) policy set to
+    /// `policy`.
     #[must_use]
-    pub fn with_venue_options(self, venue_options: VenueOptionsPolicy) -> Self {
+    pub fn with_venue_order_options(self, policy: VenueOptionsPolicy) -> Self {
         Self {
-            venue_options,
+            venue_order_options: policy,
             ..self
         }
     }
@@ -2180,17 +2181,20 @@ mod tests {
             },
             VenueLatency::ZERO,
         );
-        assert_eq!(config.venue_options, VenueOptionsPolicy::Refused);
+        assert_eq!(config.venue_order_options, VenueOptionsPolicy::Refused);
 
-        let config = config.with_venue_options(VenueOptionsPolicy::FilledAsBase);
+        let config = config.with_venue_order_options(VenueOptionsPolicy::FilledAsBase);
         let mut json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["venue_options"], serde_json::json!("FilledAsBase"));
+        assert_eq!(
+            json["venue_order_options"],
+            serde_json::json!("FilledAsBase")
+        );
         let read: MockExecutionConfig = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(read.venue_options, VenueOptionsPolicy::FilledAsBase);
+        assert_eq!(read.venue_order_options, VenueOptionsPolicy::FilledAsBase);
 
-        json.as_object_mut().unwrap().remove("venue_options");
+        json.as_object_mut().unwrap().remove("venue_order_options");
         let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(read.venue_options, VenueOptionsPolicy::Refused);
+        assert_eq!(read.venue_order_options, VenueOptionsPolicy::Refused);
     }
 
     #[test]

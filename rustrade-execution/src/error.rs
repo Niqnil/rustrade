@@ -821,8 +821,8 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     UnsupportedMarginEffect(MarginEffect),
 
     /// The request carries [`VenueOrderOptions`] this client or venue does not take, so the order
-    /// was refused without being sent: options for another venue, or a simulated venue not set to
-    /// fill such orders.
+    /// was refused without being sent: options for another venue or ones this client does not
+    /// read, an IB algo on a combo, or a simulated venue not set to fill such orders.
     ///
     /// Non-transient — drop the options, or send the order to the venue they name. A client
     /// refuses rather than ignores them, because placing the order without them would work it

@@ -1030,10 +1030,9 @@ impl BinanceMargin {
             borrowed: None,
         };
 
-        if let Some(options) = request
-            .state
-            .venue_options_not_for(ExchangeId::BinanceMargin)
-        {
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
             return inactive(OrderState::inactive(OrderError::UnsupportedVenueOptions(
                 options.clone(),
             )));

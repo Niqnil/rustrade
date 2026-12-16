@@ -1030,10 +1030,9 @@ impl ExecutionClient for HyperliquidSpotClient {
         if let Some(effect) = request.state.margin_effect {
             return make_inactive(OrderError::UnsupportedMarginEffect(effect));
         }
-        if let Some(options) = request
-            .state
-            .venue_options_not_for(ExchangeId::HyperliquidSpot)
-        {
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
             return make_inactive(OrderError::UnsupportedVenueOptions(options.clone()));
         }
 

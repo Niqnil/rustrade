@@ -12,7 +12,7 @@ fn offering(policy: VenueOptionsPolicy) -> SimulatedVenue {
         maker_taker_fee(),
         SimFillConfig::BidAsk(BidAskFillModel),
     )
-    .with_venue_options(policy);
+    .with_venue_order_options(policy);
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
     advance(&mut venue, time(1));
     assert!(

@@ -1894,7 +1894,9 @@ impl ExecutionClient for BinanceSpot {
                 state: OrderState::inactive(OrderError::UnsupportedMarginEffect(effect)),
             };
         }
-        if let Some(options) = request.state.venue_options_not_for(ExchangeId::BinanceSpot) {
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
             return Order {
                 key: order_key,
                 side,
@@ -2155,10 +2157,7 @@ impl ExecutionClient for BinanceSpot {
                 .state
                 .margin_effect
                 .is_some_and(|effect| effect != MarginEffect::NoSideEffect)
-            || open
-                .state
-                .venue_options_not_for(ExchangeId::BinanceSpot)
-                .is_some()
+            || open.state.venue_options.is_some()
         {
             return None;
         }

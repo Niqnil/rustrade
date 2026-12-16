@@ -231,7 +231,8 @@ pub struct RequestOpen {
     /// can take as it is: see [`VenueOrderOptions`].
     ///
     /// Only the client for the venue the options name reads them. Every other client refuses the
-    /// order unsent with [`OrderError::UnsupportedVenueOptions`], and so does a
+    /// order unsent with [`OrderError::UnsupportedVenueOptions`], as does a client for that venue
+    /// that does not read such options yet, and so does a
     /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) unless told to fill such orders as
     /// the order without them, because placing it without them would work it differently from
     /// what its sender asked.
@@ -314,15 +315,6 @@ impl RequestOpen {
             cancel_after: Some(cancel_after),
             ..self
         }
-    }
-
-    /// The request's [`venue_options`](Self::venue_options) when they name a venue other than
-    /// `venue`: options a client for `venue` refuses with
-    /// [`OrderError::UnsupportedVenueOptions`].
-    pub fn venue_options_not_for(&self, venue: ExchangeId) -> Option<&VenueOrderOptions> {
-        self.venue_options
-            .as_ref()
-            .filter(|options| options.venue() != venue)
     }
 
     /// This request with the [`venue_options`](Self::venue_options) of the one venue that takes
@@ -736,27 +728,15 @@ mod tests {
         assert_eq!(request.cancel_after, None);
     }
 
-    /// Venue options are set by the venue's own type, and named as not for any other venue.
+    /// Venue options are set by the venue's own type.
     #[test]
-    fn venue_options_are_not_for_another_venue() {
-        use crate::order::venue_options::{IbkrOrderOptions, VenueOrderOptions, ibkr_adaptive};
-
-        assert_eq!(
-            limit().venue_options_not_for(ExchangeId::AlpacaBroker),
-            None
-        );
+    fn venue_options_are_set_by_the_venues_own_type() {
+        use crate::order::venue_options::{IbkrOrderOptions, VenueOrderOptions};
 
         let request = limit().with_venue_options(IbkrOrderOptions::new());
         assert_eq!(
             request.venue_options,
             Some(VenueOrderOptions::Ibkr(IbkrOrderOptions::new()))
-        );
-        assert_eq!(request.venue_options_not_for(ExchangeId::Ibkr), None);
-
-        let request = limit().with_venue_options(ibkr_adaptive());
-        assert_eq!(
-            request.venue_options_not_for(ExchangeId::BinanceSpot),
-            Some(&ibkr_adaptive())
         );
     }
 
@@ -903,6 +883,8 @@ mod tests {
 
     #[test]
     fn with_methods_set_only_their_own_field() {
+        use crate::order::venue_options::{IbkrOrderOptions, ibkr_adaptive};
+
         // Every optional field away from its default, so a builder that reset another field
         // would show.
         let set = RequestOpen {
@@ -910,6 +892,8 @@ mod tests {
             reduce_only: ReduceOnly::Position,
             market: Some(MarketSnapshot::from_last_price(Some(dec!(100)))),
             margin_effect: Some(MarginEffect::Borrow),
+            cancel_after: Some(Duration::from_secs(5)),
+            venue_options: Some(ibkr_adaptive()),
             ..limit()
         };
 
@@ -940,6 +924,20 @@ mod tests {
             set.clone().with_margin_effect(MarginEffect::Repay),
             RequestOpen {
                 margin_effect: Some(MarginEffect::Repay),
+                ..set.clone()
+            }
+        );
+        assert_eq!(
+            set.clone().with_cancel_after(Duration::from_secs(9)),
+            RequestOpen {
+                cancel_after: Some(Duration::from_secs(9)),
+                ..set.clone()
+            }
+        );
+        assert_eq!(
+            set.clone().with_venue_options(IbkrOrderOptions::new()),
+            RequestOpen {
+                venue_options: Some(IbkrOrderOptions::new().into()),
                 ..set
             }
         );

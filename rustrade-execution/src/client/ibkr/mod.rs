@@ -258,7 +258,6 @@ use crate::{
             Cancelled, EndReason, Expired, Filled, InactiveOrderState, Open, OrderState,
             UnindexedOrderState,
         },
-        venue_options::VenueOrderOptions,
     },
     position::PositionReport,
     trade::{Trade, TradeOrigin, TradesRead},
@@ -1556,12 +1555,14 @@ impl OrderUpdateReader {
             // Ended, and its entry reaped, since it was looked up.
             return;
         };
-        if !before.same_terms(&stated) {
+        // The algo is compared here, not in `same_terms`, which also decides whether a listed
+        // order's terms await an amend.
+        if !before.same_terms(&stated) || before.algo != stated.algo {
             debug!(
                 ib_order_id = ib_id,
                 %cid,
-                from = ?(before.price, before.quantity, before.kind, before.time_in_force),
-                to = ?(stated.price, stated.quantity, stated.kind, stated.time_in_force),
+                from = ?(before.price, before.quantity, before.kind, before.time_in_force, &before.algo),
+                to = ?(stated.price, stated.quantity, stated.kind, stated.time_in_force, &stated.algo),
                 "IBKR restated an order's terms"
             );
         }
@@ -3625,10 +3626,6 @@ impl ExecutionClient for IbkrClient {
             time_in_force: request.state.time_in_force,
             state: OrderState::inactive(error),
         };
-        if let Some(options) = request.state.venue_options_not_for(ExchangeId::Ibkr) {
-            return refused(OrderError::UnsupportedVenueOptions(options.clone()));
-        }
-
         let contract = match self.contracts.get_contract(request.key.instrument) {
             Some(c) => c,
             None => {
@@ -3647,14 +3644,9 @@ impl ExecutionClient for IbkrClient {
             }
         };
 
-        let algo = match &request.state.venue_options {
-            None => IbAlgoFields::default(),
-            Some(VenueOrderOptions::Ibkr(options)) => {
-                if let Err(error) = order::check_algo(options, &contract) {
-                    return refused(error);
-                }
-                IbAlgoFields::of(options.algo.as_ref())
-            }
+        let algo = match order::algo_for(request.state.venue_options.as_ref(), &contract) {
+            Ok(algo) => algo,
+            Err(error) => return refused(error),
         };
 
         let ib_order = match order::build_named_ib_order(

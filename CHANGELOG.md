@@ -19,10 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listing keeps the algo IB lists. It refuses an algo on a combo unsent, and leaves the order's
   type and time in force to IB, which has accepted and worked Adaptive stop-limit and
   good-till-cancelled orders as well as the limit and market day orders it documents. Every other
-  client refuses a request carrying another venue's options unsent, with the new
+  client reads no venue options, and refuses a request carrying any unsent, with the new
   `OrderError::UnsupportedVenueOptions`, rather than place the order without them.
 - **A simulated venue refuses an order carrying venue options, or fills it as the order beneath
-  them** (`rustrade-execution`, #882). `MockExecutionConfig::venue_options`
+  them** (`rustrade-execution`, #882). `MockExecutionConfig::venue_order_options`
   (`VenueOptionsPolicy`: `Refused` by default, or `FilledAsBase`) says which. `FilledAsBase`
   fills the order as if it carried no options, so its fills can differ from the live venue's: an
   algo such as Adaptive works the order over time, inside the spread.
@@ -63,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
+- **BREAKING:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
   algo as IB names it), so a struct literal of it needs one.
 
 - **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP

@@ -87,7 +87,7 @@ impl fmt::Display for IbkrOrderOptions {
 ///
 /// `#[non_exhaustive]`, so an algo can be added without breaking a caller.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IbAlgo {
     /// IB's Adaptive algo: IB works the order between the bid and the ask, trading time for
