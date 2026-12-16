@@ -3063,6 +3063,91 @@ fn amend_request<'a>(
     }
 }
 
+/// An order worked by IB's Adaptive algo rests with the algo, and an amend of its price is made:
+/// the client sends the algo again with the modify, which IB refuses without it (error 440).
+/// Outside regular trading hours too: IB holds the order for the open, far from the market.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_amend_an_adaptive_order() {
+    use rustrade_execution::order::{
+        amend::{AmendPatch, AmendTarget},
+        venue_options::{AdaptivePriority, IbAlgo, IbkrOrderOptions},
+    };
+    const OFFSET: i32 = 41;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let cid = ClientOrderId::new(format!("adaptive-{}", Timestamp::now().as_millisecond()));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-adaptive"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilEndOfDay;
+    println!("Placing Adaptive (Normal) limit order: BUY 1 AAPL @ $1.00 DAY");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1.00)),
+                dec!(1),
+                OrderKind::Limit,
+                time_in_force,
+            )
+            .with_venue_options(IbkrOrderOptions::new().with_algo(IbAlgo::Adaptive {
+                priority: AdaptivePriority::Normal,
+            })),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(1.00)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: None,
+    };
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("Amending the price to $1.01");
+    let answer = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(1.01)),
+        ))
+        .await;
+    println!("  answered: {:?}", answer.state);
+
+    let cancel = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: rustrade_execution::order::request::RequestCancel {
+                id: Some(id.clone()),
+            },
+        })
+        .await;
+    assert!(cancel.state.is_ok(), "cancel failed: {cancel:?}");
+
+    let made = answer
+        .state
+        .expect("the amend is made, the algo sent again");
+    assert_eq!(made.price, Some(dec!(1.01)));
+    assert_eq!(made.kind, OrderKind::Limit);
+    assert_eq!(made.open.id, id, "the order keeps its IB order id");
+}
+
 /// Amends a resting limit order's price, then raises its quantity, then changes both, each made in
 /// place under the same IB order id; then an amend IB refuses (a price off the tick) leaves it as
 /// it was, and an amend of the cancelled order is refused. Outside regular trading hours too: the
