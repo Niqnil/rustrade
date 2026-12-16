@@ -69,6 +69,7 @@ use rustrade_instrument::{
     instrument::name::InstrumentNameExchange,
 };
 use rustrade_integration::protocol::websocket::WsError;
+use rustrade_integration::rate_limit::{RequestClass, RequestWeightPool};
 use serde::{
     Deserialize, Deserializer,
     de::{self, Visitor},
@@ -81,13 +82,13 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 // ---------------------------------------------------------------------------
 // AbortOnDropStream — ensures connection_manager task is cleaned up
@@ -885,7 +886,7 @@ pub(crate) const SPOT_REQUEST_WEIGHT_PER_MINUTE: u32 = 6_000;
 pub(crate) const SAPI_IP_WEIGHT_PER_MINUTE: u32 = 12_000;
 /// Used weight, as a percentage of the per-minute limit, at which queries pause until the next
 /// minute. Orders and cancels keep the remainder.
-const WEIGHT_PAUSE_PERCENT: u64 = 90;
+const WEIGHT_PAUSE_PERCENT: u8 = 90;
 /// Added to a wait that ends at a time on Binance's clock, to cover skew between this host's clock
 /// and Binance's: the next minute, when its weight counters reset, and the end of a ban the WS API
 /// reports (see [`wait_until_epoch_ms`]).
@@ -909,6 +910,50 @@ impl WeightPool {
             Self::Sapi => SAPI_IP_WEIGHT_PER_MINUTE,
         }
     }
+
+    /// The name the pool's log lines give it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Spot => "Binance spot /api",
+            Self::Sapi => "Binance /sapi IP weight",
+        }
+    }
+
+    /// A new [`RequestWeightPool`] for this pool: Binance's documented per-minute limit, queries
+    /// paused at [`WEIGHT_PAUSE_PERCENT`] of it, [`CLOCK_SKEW_SLACK_MS`] of slack, and cooldowns
+    /// slept through up to [`MAX_COOLDOWN_SLEEP`].
+    pub(crate) fn new_shared(self) -> Arc<RequestWeightPool> {
+        Arc::new(
+            RequestWeightPool::new(self.name(), self.default_limit(), Duration::from_secs(60))
+                .with_pause_percent(WEIGHT_PAUSE_PERCENT)
+                .with_clock_slack(Duration::from_millis(CLOCK_SKEW_SLACK_MS))
+                .with_max_cooldown_sleep(MAX_COOLDOWN_SLEEP),
+        )
+    }
+}
+
+/// A new [`RequestWeightPool`] for Binance's spot request weight: REST `/api` and the WebSocket
+/// API, 6,000 per minute per IP by Binance's documentation (a client updates the limit from what
+/// WebSocket API responses report). Queries pause at 90% of it until the minute ends.
+///
+/// Share it between every client in this process that draws on spot weight from one IP, through
+/// [`BinanceSpotConfig::with_spot_weight_pool`](super::BinanceSpotConfig::with_spot_weight_pool)
+/// and [`BinanceMarginConfig::with_spot_weight_pool`](super::BinanceMarginConfig::with_spot_weight_pool),
+/// and with a caller's own requests: [`RequestWeightPool::wait`] before each, and
+/// [`RequestWeightPool::observe_used`] with the `x-mbx-used-weight-1m` each response reports.
+/// Testnet and production are separate pools.
+pub fn spot_weight_pool() -> Arc<RequestWeightPool> {
+    WeightPool::Spot.new_shared()
+}
+
+/// A new [`RequestWeightPool`] for Binance's `/sapi` IP weight: 12,000 per minute per IP by
+/// Binance's documentation, reported in `x-sapi-used-ip-weight-1m`. Queries pause at 90% of it
+/// until the minute ends. Binance's separate per-UID `/sapi` limit is not tracked.
+///
+/// Share it through
+/// [`BinanceMarginConfig::with_sapi_weight_pool`](super::BinanceMarginConfig::with_sapi_weight_pool).
+pub fn sapi_weight_pool() -> Arc<RequestWeightPool> {
+    WeightPool::Sapi.new_shared()
 }
 
 /// What a request does, which decides the rate-limit waits it honours.
@@ -926,17 +971,11 @@ pub(crate) enum RequestKind {
     Essential,
 }
 
-#[derive(Default)]
-struct Deadlines {
-    /// Set by a rate-limit response. Every request waits for it.
-    blocked_until: Option<tokio::time::Instant>,
-    /// Set when the weight used nears the per-minute limit. Only queries wait for it.
-    throttled_until: Option<tokio::time::Instant>,
-}
-
 /// Tracks rate-limit state across REST API calls.
 ///
-/// Two waits, both shared by clones of the client (which share one `Arc<RateLimitTracker>`):
+/// Two waits, kept in a [`RequestWeightPool`] that clones of the client share (they share one
+/// `Arc<RateLimitTracker>`), and that the caller may share with other clients drawing on the same
+/// Binance weight pool (`with_spot_weight_pool` and siblings on the client configs):
 /// - a cooldown after Binance answered with a rate-limit error, which every request honours. It
 ///   lasts as long as Binance asked, uncapped: a ban lasts from minutes to days, and a request
 ///   sent inside one lengthens it. A request sleeps through at most [`MAX_COOLDOWN_SLEEP`] of it,
@@ -952,11 +991,10 @@ struct Deadlines {
 /// tracker also holds the client's [`ServerTime`], when it keeps one: the wait then includes the
 /// client's first server-time read, and starts a refresh when the last read is old.
 pub(crate) struct RateLimitTracker {
-    // parking_lot::Mutex — never poisons, consistent with SharedDedupCache
-    deadlines: parking_lot::Mutex<Deadlines>,
+    /// The pool's weight limit, the weight used, the pause near the limit and the cooldown.
+    weight: Arc<RequestWeightPool>,
+    /// Which of Binance's weight pools `weight` follows, which decides the header read.
     pool: WeightPool,
-    /// The pool's per-minute weight limit.
-    weight_limit: AtomicU32,
     /// The clock signed requests are stamped with, kept read from Binance's server time.
     server_time: Option<ServerTime>,
 }
@@ -964,11 +1002,19 @@ pub(crate) struct RateLimitTracker {
 impl RateLimitTracker {
     pub(crate) fn new(pool: WeightPool) -> Self {
         Self {
-            deadlines: parking_lot::Mutex::new(Deadlines::default()),
+            weight: pool.new_shared(),
             pool,
-            weight_limit: AtomicU32::new(pool.default_limit()),
             server_time: None,
         }
+    }
+
+    /// The tracker, following `shared` in place of a pool of its own, when given one.
+    #[must_use]
+    pub(crate) fn with_weight_pool(mut self, shared: Option<Arc<RequestWeightPool>>) -> Self {
+        if let Some(shared) = shared {
+            self.weight = shared;
+        }
+        self
     }
 
     /// The tracker, keeping `server_time` read before the requests it lets through.
@@ -1045,62 +1091,33 @@ impl RateLimitTracker {
 
     /// The rate-limit waits of [`wait_if_blocked`](Self::wait_if_blocked).
     async fn wait_for_deadlines(&self, kind: RequestKind) -> Result<(), CooldownActive> {
-        loop {
-            let (blocked_until, deadline) = {
-                let deadlines = self.deadlines.lock();
-                let deadline = match kind {
-                    RequestKind::Order | RequestKind::Essential => deadlines.blocked_until,
-                    // `None` orders below `Some`, so this is whichever deadline is later.
-                    RequestKind::Query => deadlines.blocked_until.max(deadlines.throttled_until),
-                };
-                (deadlines.blocked_until, deadline)
-            };
-            let now = tokio::time::Instant::now();
-            if let Some(remaining) = blocked_until.map(|until| until.saturating_duration_since(now))
-                && too_long_to_sleep(remaining)
-            {
-                return Err(CooldownActive { remaining });
-            }
-            match deadline {
-                None => return Ok(()),
-                Some(until) => {
-                    if until <= now {
-                        return Ok(());
-                    }
-                    // debug! not warn! — on_rate_limited and observe_used_weight already log
-                    // the event; multiple concurrent callers all waiting during recover_fills
-                    // would otherwise flood the log with identical lines.
-                    // as_millis() returns u128; truncation impossible (u64::MAX ms ≈ 584M years)
-                    #[allow(clippy::cast_possible_truncation)]
-                    let delay_ms = (until - now).as_millis() as u64;
-                    debug!(delay_ms, ?kind, "Binance request held back, waiting");
-                    tokio::time::sleep_until(until).await;
-                }
-            }
-        }
+        let class = match kind {
+            RequestKind::Order | RequestKind::Essential => RequestClass::Reserved,
+            RequestKind::Query => RequestClass::Routine,
+        };
+        self.weight
+            .wait(class)
+            .await
+            .map_err(|cooldown| CooldownActive {
+                remaining: cooldown.remaining,
+            })
     }
 
     /// The per-minute weight limit the pause is measured against.
     #[cfg(test)]
     pub(crate) fn weight_limit(&self) -> u32 {
-        self.weight_limit.load(Ordering::Relaxed)
+        self.weight.limit()
     }
 
     /// Pause queries for `pause`, as a response near the weight limit would.
     #[cfg(test)]
     pub(crate) fn throttle(&self, pause: Duration) {
-        let now = tokio::time::Instant::now();
-        extend_deadline(&mut self.deadlines.lock().throttled_until, now, pause);
+        self.weight.pause_for(pause);
     }
 
     /// How long the rate-limit cooldown has left, or `None` when none is active.
     pub(crate) fn cooldown_remaining(&self) -> Option<Duration> {
-        let now = tokio::time::Instant::now();
-        self.deadlines
-            .lock()
-            .blocked_until
-            .map(|until| until.saturating_duration_since(now))
-            .filter(|remaining| !remaining.is_zero())
+        self.weight.cooldown_remaining()
     }
 
     /// Whether a rate-limit cooldown is active now.
@@ -1119,21 +1136,7 @@ impl RateLimitTracker {
     /// requires an active runtime).
     pub(crate) fn on_rate_limited(&self, retry_after: Option<Duration>) {
         let delay = retry_after.unwrap_or(Duration::from_secs(DEFAULT_RATE_LIMIT_DELAY_SECS));
-        let now = tokio::time::Instant::now();
-        let was_blocked = extend_deadline(&mut self.deadlines.lock().blocked_until, now, delay);
-        // only warn on mode entry; subsequent calls from the retry loop extend
-        // the cooldown silently to avoid duplicate "entering degradation mode" lines.
-        if was_blocked {
-            debug!(
-                delay_secs = delay.as_secs(),
-                "Binance rate-limit cooldown extended"
-            );
-        } else {
-            warn!(
-                delay_secs = delay.as_secs(),
-                "Binance entering rate-limit degradation mode"
-            );
-        }
+        self.weight.hold_for(delay);
     }
 
     /// Record `e`, a failed account-stream connect or subscribe, in the cooldown when it is
@@ -1250,72 +1253,25 @@ impl RateLimitTracker {
         }) else {
             return;
         };
-        // A limit of 0 would pause every query; keep the last good value instead. It rarely
-        // changes, so it is only written when it does.
-        let previous = self.weight_limit.load(Ordering::Relaxed);
-        if weight.limit > 0 && weight.limit != previous {
-            self.weight_limit.store(weight.limit, Ordering::Relaxed);
-            debug!(
-                previous,
-                limit = weight.limit,
-                "Binance request-weight limit per minute updated"
-            );
-        }
+        // The pool ignores a limit of 0, which would pause every query.
+        self.weight.set_limit(weight.limit);
         self.observe_used_weight(weight.count, sent_ms);
     }
 
-    /// Pause queries until the end of the minute the request was sent in, `sent_ms`, if `used`
-    /// has reached [`WEIGHT_PAUSE_PERCENT`] of the limit.
-    ///
-    /// Binance counts a request in the minute it receives it, which is the minute it was sent in
-    /// barring clock skew and a request in flight across the boundary. A response observed after
-    /// that minute has ended describes a counter that has since reset, so it pauses nothing,
-    /// rather than holding queries back for the whole of the next minute.
+    /// Record `used` in the weight pool, for a request sent at `sent_ms` (Unix milliseconds): it
+    /// pauses queries until the minute the request was sent in ends, once `used` reaches
+    /// [`WEIGHT_PAUSE_PERCENT`] of the limit ([`RequestWeightPool::observe_used`]).
     fn observe_used_weight(&self, used: u32, sent_ms: u128) {
-        let limit = self.weight_limit.load(Ordering::Relaxed);
-        if u64::from(used) * 100 < u64::from(limit) * WEIGHT_PAUSE_PERCENT {
-            return;
-        }
-        let Some(pause) = pause_after(sent_ms, unix_ms()) else {
-            return;
-        };
-        let now = tokio::time::Instant::now();
-        let was_throttled = extend_deadline(&mut self.deadlines.lock().throttled_until, now, pause);
-        // info! not warn!: nothing was refused. The pause keeps the next query from being refused.
-        if !was_throttled {
-            // as_millis() returns u128; truncation impossible (at most ~61 s here)
-            #[allow(clippy::cast_possible_truncation)]
-            let pause_ms = pause.as_millis() as u64;
-            info!(
-                used,
-                limit,
-                pause_ms,
-                "Binance request weight near the per-minute limit, pausing queries until the next minute"
-            );
-        }
+        let sent = i64::try_from(sent_ms)
+            .ok()
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+            .unwrap_or_else(Timestamp::now);
+        self.weight.observe_used(used, sent);
     }
 
     // no clear() method — cooldowns expire naturally via wait_if_blocked().
     // A previous unconditional clear() on success raced with concurrent calls:
     // call A succeeds → clears cooldown → call B's 429 cooldown is erased.
-}
-
-/// Push `deadline` out to `now + delay` unless it is already later, and return whether it was
-/// still active at `now`.
-fn extend_deadline(
-    deadline: &mut Option<tokio::time::Instant>,
-    now: tokio::time::Instant,
-    delay: Duration,
-) -> bool {
-    let was_active = deadline.is_some_and(|until| until > now);
-    // A wait read from Binance is not bounded, and one past the clock's range would panic on
-    // `+`. The longest a REST `Retry-After` can carry, `u32::MAX` seconds (~136 years), stands
-    // in for it: the cooldown still outlasts the process.
-    let new_deadline = now
-        .checked_add(delay)
-        .unwrap_or_else(|| now + Duration::from_secs(u64::from(u32::MAX)));
-    *deadline = Some(deadline.map_or(new_deadline, |existing| existing.max(new_deadline)));
-    was_active
 }
 
 /// Whether a reported rate limit is the per-minute request weight, the one the pause follows.
@@ -1330,16 +1286,6 @@ pub(crate) fn unix_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
-}
-
-/// How long queries pause, observed at `now_ms`, for a request sent at `sent_ms` (both Unix
-/// milliseconds): until just after the UTC minute it was sent in ends, or `None` once it has.
-fn pause_after(sent_ms: u128, now_ms: u128) -> Option<Duration> {
-    let resume_ms = sent_ms - sent_ms % 60_000 + 60_000 + u128::from(CLOCK_SKEW_SLACK_MS);
-    let remaining_ms = resume_ms.checked_sub(now_ms).filter(|&ms| ms > 0)?;
-    // At most a minute plus the slack, so it fits in a u64.
-    #[allow(clippy::cast_possible_truncation)]
-    Some(Duration::from_millis(remaining_ms as u64))
 }
 
 /// A request held back unsent: the rate-limit cooldown has more than [`MAX_COOLDOWN_SLEEP`] left.
@@ -5391,7 +5337,7 @@ mod tests {
     /// A connection that counts its closes, and whose close never finishes while `stall` is set.
     #[derive(Clone, Default)]
     struct CountingWs {
-        closes: Arc<AtomicU32>,
+        closes: Arc<std::sync::atomic::AtomicU32>,
         stall: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -7897,24 +7843,15 @@ mod tests {
             .is_err()
     }
 
-    /// The pause runs to just past the end of the minute the request was sent in, and a
-    /// response observed after that pauses nothing.
+    /// The pools a caller shares start from Binance's documented limits.
     #[test]
-    fn pause_after_ends_just_past_the_send_minute() {
-        let minute = 29_000_000 * 60_000_u128;
-        let slack = CLOCK_SKEW_SLACK_MS;
-        let ms = |ms: u64| Some(Duration::from_millis(ms));
-        assert_eq!(
-            pause_after(minute + 15_000, minute + 15_000),
-            ms(45_000 + slack)
-        );
-        assert_eq!(pause_after(minute, minute + 100), ms(59_900 + slack));
-        assert_eq!(pause_after(minute + 59_999, minute + 59_999), ms(1 + slack));
-        // Sent in the previous minute, observed during the slack: only the slack's rest.
-        assert_eq!(pause_after(minute - 100, minute + 400), ms(slack - 400));
-        // Sent in the previous minute, observed after it and the slack ended.
-        assert_eq!(pause_after(minute - 100, minute + u128::from(slack)), None);
-        assert_eq!(pause_after(minute - 100, minute + 30_000), None);
+    fn the_public_pools_start_from_binances_limits() {
+        let spot = spot_weight_pool();
+        assert_eq!(spot.limit(), SPOT_REQUEST_WEIGHT_PER_MINUTE);
+        assert_eq!(spot.name(), "Binance spot /api");
+        let sapi = sapi_weight_pool();
+        assert_eq!(sapi.limit(), SAPI_IP_WEIGHT_PER_MINUTE);
+        assert_eq!(sapi.name(), "Binance /sapi IP weight");
     }
 
     /// At the threshold, queries pause and orders do not; one under it, nothing pauses.
@@ -8267,14 +8204,11 @@ mod tests {
         tokio::time::pause();
         let tracker = RateLimitTracker::new(WeightPool::Spot);
         tracker.observe_ws_api(Some(&ws_weight(0, 1_000)), unix_ms());
-        assert_eq!(
-            tracker.weight_limit.load(Ordering::Relaxed),
-            SPOT_REQUEST_WEIGHT_PER_MINUTE
-        );
+        assert_eq!(tracker.weight_limit(), SPOT_REQUEST_WEIGHT_PER_MINUTE);
         assert!(!waits(&tracker, RequestKind::Query).await);
 
         tracker.observe_ws_api(Some(&ws_weight(1_100, 1_000)), unix_ms());
-        assert_eq!(tracker.weight_limit.load(Ordering::Relaxed), 1_100);
+        assert_eq!(tracker.weight_limit(), 1_100);
         assert!(waits(&tracker, RequestKind::Query).await);
     }
 
@@ -8298,10 +8232,7 @@ mod tests {
         tokio::time::pause();
         let tracker = RateLimitTracker::new(WeightPool::Sapi);
         tracker.observe_ws_api(Some(&ws_weight(1_000, 1_000)), unix_ms());
-        assert_eq!(
-            tracker.weight_limit.load(Ordering::Relaxed),
-            SAPI_IP_WEIGHT_PER_MINUTE
-        );
+        assert_eq!(tracker.weight_limit(), SAPI_IP_WEIGHT_PER_MINUTE);
         assert!(!waits(&tracker, RequestKind::Query).await);
     }
 
@@ -8312,10 +8243,7 @@ mod tests {
         let tracker = RateLimitTracker::new(WeightPool::Spot);
         tracker.observe_ws_api(None, unix_ms());
         tracker.observe_ws_api(Some(&ws_weight(1_000, 1_000)[..1]), unix_ms());
-        assert_eq!(
-            tracker.weight_limit.load(Ordering::Relaxed),
-            SPOT_REQUEST_WEIGHT_PER_MINUTE
-        );
+        assert_eq!(tracker.weight_limit(), SPOT_REQUEST_WEIGHT_PER_MINUTE);
         assert!(!waits(&tracker, RequestKind::Query).await);
     }
 

@@ -158,6 +158,7 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
 use std::{
@@ -287,6 +288,19 @@ pub struct BinanceMarginConfig {
         deserialize_with = "crate::client::duration_millis::deserialize"
     )]
     pub rest_timeout: Duration,
+
+    /// The spot request-weight pool (REST `/api`, which the rules and commission reads draw on)
+    /// this client follows, set with [`with_spot_weight_pool`](Self::with_spot_weight_pool) to
+    /// share it with other clients on the same IP. `None`, the default, gives the client a pool of
+    /// its own. Not deserialised.
+    #[serde(skip)]
+    spot_weight_pool: Option<Arc<RequestWeightPool>>,
+
+    /// The `/sapi` IP-weight pool this client follows, set with
+    /// [`with_sapi_weight_pool`](Self::with_sapi_weight_pool). `None`, the default, gives the
+    /// client a pool of its own. Not deserialised.
+    #[serde(skip)]
+    sapi_weight_pool: Option<Arc<RequestWeightPool>>,
 }
 
 // custom Debug to avoid leaking credentials in logs
@@ -303,6 +317,14 @@ impl std::fmt::Debug for BinanceMarginConfig {
             .field("pre_send_rules", &self.pre_send_rules)
             .field("server_time_sync", &self.server_time_sync)
             .field("rest_timeout", &self.rest_timeout)
+            .field(
+                "spot_weight_pool",
+                &self.spot_weight_pool.as_ref().map(|pool| pool.name()),
+            )
+            .field(
+                "sapi_weight_pool",
+                &self.sapi_weight_pool.as_ref().map(|pool| pool.name()),
+            )
             .finish()
     }
 }
@@ -338,6 +360,8 @@ impl BinanceMarginConfig {
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
+            spot_weight_pool: None,
+            sapi_weight_pool: None,
         }
     }
 
@@ -353,6 +377,36 @@ impl BinanceMarginConfig {
     #[must_use]
     pub fn with_server_time_sync(mut self, server_time_sync: bool) -> Self {
         self.server_time_sync = server_time_sync;
+        self
+    }
+
+    /// Follow `pool` for Binance's spot request weight, in place of a pool of the client's own:
+    /// the pool its symbol-rules and commission reads draw on.
+    ///
+    /// Binance meters spot request weight per IP, across REST `/api` and the WebSocket API. Give
+    /// every client in this process that draws on it the same pool ([`spot_weight_pool`] makes
+    /// one), as [`BinanceSpotConfig::with_spot_weight_pool`] describes.
+    ///
+    /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
+    /// [`BinanceSpotConfig::with_spot_weight_pool`]: crate::client::binance::BinanceSpotConfig::with_spot_weight_pool
+    #[must_use]
+    pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        self.spot_weight_pool = Some(pool);
+        self
+    }
+
+    /// Follow `pool` for Binance's `/sapi` IP weight, in place of a pool of the client's own: the
+    /// pool the margin endpoints draw on.
+    ///
+    /// Binance meters it per IP. Give every client in this process that draws on it the same pool
+    /// ([`sapi_weight_pool`] makes one), so that a rate-limit refusal any of them receives holds
+    /// the others back before they send, and the weight any response reports pauses all of their
+    /// queries near the limit.
+    ///
+    /// [`sapi_weight_pool`]: crate::client::binance::sapi_weight_pool
+    #[must_use]
+    pub fn with_sapi_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        self.sapi_weight_pool = Some(pool);
         self
     }
 
@@ -1339,9 +1393,8 @@ impl ExecutionClient for BinanceMargin {
         let read_timeout = server_time::read_timeout(&rest_config);
         let rest = Arc::new(MarginTradingRestApi::production(rest_config.clone()));
         // The rules come from the spot `exchangeInfo`, a public endpoint on the spot weight pool,
-        // and the commission rates from the spot account. Their tracker is this client's own: a
-        // `BinanceSpot` in the same process keeps another for the same IP pool, which is cheap,
-        // as rules load once per pair an hour and rates are read on request.
+        // and the commission rates from the spot account. Their tracker follows the caller's
+        // shared spot pool when the config gives one, and a pool of its own otherwise.
         let spot_rest = Arc::new(binance_sdk::spot::SpotRestApi::production(
             rest_config.clone(),
         ));
@@ -1351,21 +1404,27 @@ impl ExecutionClient for BinanceMargin {
         let server_time = signing.map(|signing| {
             ServerTime::new(signing, read_server_time(spot_rest.clone()), read_timeout)
         });
-        let spot_rate_limiter =
-            Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(server_time.clone()));
+        let spot_rate_limiter = Arc::new(
+            RateLimitTracker::new(WeightPool::Spot)
+                .with_weight_pool(config.spot_weight_pool.clone())
+                .with_server_time(server_time.clone()),
+        );
         let rules = Arc::new(RulesLoader::new(
             config.pre_send_rules,
             spot_rest.clone(),
             spot_rate_limiter.clone(),
         ));
         let rest_config = Arc::new(rest_config);
+        let sapi_weight_pool = config.sapi_weight_pool.clone();
         Self {
             config: Arc::new(config),
             rest,
             rest_config,
             order_rest_config,
             rate_limiter: Arc::new(
-                RateLimitTracker::new(WeightPool::Sapi).with_server_time(server_time),
+                RateLimitTracker::new(WeightPool::Sapi)
+                    .with_weight_pool(sapi_weight_pool)
+                    .with_server_time(server_time),
             ),
             known_live: KnownLiveOrders::shared(ExchangeId::BinanceMargin),
             loans: SharedLoans::default(),
@@ -3994,6 +4053,37 @@ mod tests {
         assert!(config.is_isolated);
         assert_eq!(config.isolated_symbols, symbols);
         assert_eq!(config.margin_effect, MarginEffect::NoSideEffect);
+    }
+
+    /// A client given shared weight pools follows them: the spot pool for its rules and
+    /// commission reads, the `/sapi` pool for the margin endpoints. Without them, it keeps pools of
+    /// its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_follows_the_weight_pools_it_is_given() {
+        let config = BinanceMarginConfig::cross_margin("k".to_string(), "s".to_string())
+            .with_server_time_sync(false);
+        let spot = crate::client::binance::spot_weight_pool();
+        let sapi = crate::client::binance::sapi_weight_pool();
+        let client = BinanceMargin::new(
+            config
+                .clone()
+                .with_spot_weight_pool(Arc::clone(&spot))
+                .with_sapi_weight_pool(Arc::clone(&sapi)),
+        );
+        spot.hold_for(Duration::from_secs(3));
+        sapi.hold_for(Duration::from_secs(5));
+        assert_eq!(
+            client.spot_rate_limiter.cooldown_remaining(),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            client.rate_limiter.cooldown_remaining(),
+            Some(Duration::from_secs(5))
+        );
+
+        let own = BinanceMargin::new(config);
+        assert_eq!(own.spot_rate_limiter.cooldown_remaining(), None);
+        assert_eq!(own.rate_limiter.cooldown_remaining(), None);
     }
 
     #[test]

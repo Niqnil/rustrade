@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
+  feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request
+  weight per IP across every caller behind it. `rate_limit::RequestWeightPool` follows one such
+  limit for any venue that reports the weight used: the weight last reported, a pause for routine
+  requests once it nears the limit (90% by default) until the window ends, and a cooldown after a
+  rate-limit refusal that every request waits for (`wait`, `observe_used`, `hold_for`,
+  `pause_for`, `used`, `cooldown_remaining`). The Binance clients now keep their rate-limit state
+  in one: `BinanceSpotConfig::with_spot_weight_pool`, and `BinanceMarginConfig::with_spot_weight_pool`
+  and `with_sapi_weight_pool`, make a client follow a pool the caller shares
+  (`client::binance::spot_weight_pool` and `sapi_weight_pool` make one with Binance's documented
+  limits). A refusal any client sharing it receives then holds the others back before they send,
+  and the weight any response reports pauses all of their queries. A caller's own requests can
+  wait on it and report to it too. Without one, each client keeps a pool of its own, as before.
+
+### Changed
+
+- **The Binance clients' rate-limit log lines name the weight pool** (`rustrade-execution`,
+  #1260): a cooldown starts with the warning "Rate-limit cooldown started" and the pause near the
+  limit logs "Request weight near the limit, pausing routine requests until the window ends", each
+  with a `pool` field (`Binance spot /api` or `Binance /sapi IP weight`), in place of "Binance
+  entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
+  pausing queries until the next minute".
+
 ## [0.25.0] - 2026-12-15
 
 ### Added

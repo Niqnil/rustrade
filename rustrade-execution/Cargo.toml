@@ -28,6 +28,7 @@ alpaca = [
 ]
 binance = [
     "dep:binance-sdk",
+    "rustrade-integration/rate-limit",
     "dep:serde_json",
     "serde_json/raw_value", # RawValue borrow for zero-copy WS user-data frame parsing
     "dep:anyhow",

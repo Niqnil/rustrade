@@ -18,7 +18,7 @@ all-features = true
 
 [features]
 default = ["collection", "error", "protocol", "serde", "subscription", "socket", "stream", "corporate-action"]
-full = ["collection", "channel", "error", "metric", "protocol", "serde", "subscription", "socket", "stream", "corporate-action"]
+full = ["collection", "channel", "error", "metric", "protocol", "rate-limit", "serde", "subscription", "socket", "stream", "corporate-action"]
 collection = ["dep:indexmap", "dep:fnv", "dep:itertools", "dep:derive_more"]
 # PULL corporate-action sourcing trait + filter. Needs `stream` (jiff + futures), `subscription`
 # (smol_str symbol key), `rustrade-instrument` (descriptor), and `derive_more` for the `Constructor`
@@ -30,6 +30,8 @@ channel = ["dep:tokio", "dep:tokio-stream", "dep:futures", "dep:derive_more", "d
 # `SubscriptionId`.
 error = ["subscription", "dep:url", "dep:serde_qs", "dep:serde_urlencoded", "dep:thiserror", "dep:serde_json", "dep:prost", "dep:reqwest", "dep:tokio-tungstenite"]
 metric = []
+# A venue's request-weight limit, shared by the clients that draw on it (`rate_limit`).
+rate-limit = ["dep:tokio", "dep:tracing", "dep:parking_lot", "dep:jiff", "dep:thiserror"]
 protocol = ["error", "metric", "serde", "subscription", "dep:futures", "dep:tokio-tungstenite", "dep:reqwest", "dep:hmac", "dep:hex", "dep:base64", "dep:tokio", "dep:jiff", "dep:bytes", "dep:tracing"]
 serde = ["dep:serde_json", "dep:prost", "dep:bytes", "dep:thiserror", "dep:tracing", "dep:jiff"]
 subscription = ["dep:smol_str"]
@@ -56,6 +58,9 @@ rustrade-instrument = { workspace = true, optional = true }
 
 # Logging
 tracing = { workspace = true, optional = true }
+
+# Locks
+parking_lot = { workspace = true, optional = true }
 
 # SerDe
 serde = { workspace = true, features = ["derive"] }

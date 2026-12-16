@@ -133,6 +133,7 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
 use std::{
@@ -205,6 +206,12 @@ pub struct BinanceSpotConfig {
         deserialize_with = "crate::client::duration_millis::deserialize"
     )]
     pub rest_timeout: Duration,
+
+    /// The spot request-weight pool (REST `/api` and the WebSocket API) this client follows, set
+    /// with [`with_spot_weight_pool`](Self::with_spot_weight_pool) to share it with other clients
+    /// on the same IP. `None`, the default, gives the client a pool of its own. Not deserialised.
+    #[serde(skip)]
+    spot_weight_pool: Option<Arc<RequestWeightPool>>,
 }
 
 /// Serde default for [`BinanceSpotConfig::testnet`]: an absent `testnet` field deserializes to the
@@ -226,6 +233,10 @@ impl std::fmt::Debug for BinanceSpotConfig {
             .field("pre_send_rules", &self.pre_send_rules)
             .field("server_time_sync", &self.server_time_sync)
             .field("rest_timeout", &self.rest_timeout)
+            .field(
+                "spot_weight_pool",
+                &self.spot_weight_pool.as_ref().map(|pool| pool.name()),
+            )
             .finish()
     }
 }
@@ -246,6 +257,7 @@ impl BinanceSpotConfig {
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
+            spot_weight_pool: None,
         }
     }
 
@@ -261,6 +273,21 @@ impl BinanceSpotConfig {
     #[must_use]
     pub fn with_server_time_sync(mut self, server_time_sync: bool) -> Self {
         self.server_time_sync = server_time_sync;
+        self
+    }
+
+    /// Follow `pool` for Binance's spot request weight, in place of a pool of the client's own.
+    ///
+    /// Binance meters spot request weight per IP, across REST `/api` and the WebSocket API. Give
+    /// every client in this process that draws on it the same pool ([`spot_weight_pool`] makes
+    /// one), so that a rate-limit refusal any of them receives holds the others back before they
+    /// send, and the weight any response reports pauses all of their queries near the limit.
+    /// Requests from other processes on the IP count only through the weight Binance reports.
+    ///
+    /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
+    #[must_use]
+    pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        self.spot_weight_pool = Some(pool);
         self
     }
 
@@ -284,6 +311,7 @@ impl BinanceSpotConfig {
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
+            spot_weight_pool: None,
         }
     }
 
@@ -1352,8 +1380,11 @@ impl ExecutionClient for BinanceSpot {
         let server_time = signing.map(|signing| {
             ServerTime::new(signing, read_server_time(Arc::clone(&rest)), read_timeout)
         });
-        let rate_limiter =
-            Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(server_time));
+        let rate_limiter = Arc::new(
+            RateLimitTracker::new(WeightPool::Spot)
+                .with_weight_pool(config.spot_weight_pool.clone())
+                .with_server_time(server_time),
+        );
         let rules = Arc::new(RulesLoader::new(
             config.pre_send_rules,
             Arc::clone(&rest),
@@ -9210,6 +9241,29 @@ mod tests {
             "NOPEUSDT",
             SymbolOnly
         ));
+    }
+
+    /// A client given a shared spot weight pool follows it: a cooldown another client records
+    /// there holds this one back, and one this client records holds the others. Without one, a
+    /// client keeps a pool of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_follows_the_spot_weight_pool_it_is_given() {
+        let config =
+            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false);
+        let shared = crate::client::binance::spot_weight_pool();
+        let client = BinanceSpot::new(config.clone().with_spot_weight_pool(Arc::clone(&shared)));
+        shared.hold_for(Duration::from_secs(3));
+        assert_eq!(
+            client.rate_limiter.cooldown_remaining(),
+            Some(Duration::from_secs(3))
+        );
+        client
+            .rate_limiter
+            .on_rate_limited(Some(Duration::from_secs(7)));
+        assert_eq!(shared.cooldown_remaining(), Some(Duration::from_secs(7)));
+
+        let own = BinanceSpot::new(config);
+        assert_eq!(own.rate_limiter.cooldown_remaining(), None);
     }
 
     /// `new` keeps the client's signing clock read from Binance's server time, unless
