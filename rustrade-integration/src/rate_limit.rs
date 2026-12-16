@@ -591,6 +591,19 @@ mod tests {
     }
 
     #[test]
+    fn used_reads_the_current_window_by_this_hosts_clock() {
+        let pool = pool();
+        let before = Timestamp::now();
+        pool.observe_used(30, before);
+        let used = pool.used();
+        let window = |at: Timestamp| window_start_ms(at.as_millisecond(), 60_000);
+        // The minute may end between the two clock reads; then the report is rightly stale.
+        if window(before) == window(Timestamp::now()) {
+            assert_eq!(used, Some(30));
+        }
+    }
+
+    #[test]
     fn a_report_from_a_new_window_replaces_the_last_windows_weight() {
         let pool = pool();
         let now = MINUTE_START_MS + 30_000;
