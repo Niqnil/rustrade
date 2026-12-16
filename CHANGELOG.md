@@ -30,21 +30,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP
   ban from a throttle** (`rustrade-data`, #1260). `BinanceHistoricalClient` now keeps a
-  `RequestWeightPool` for its surface (spot 6,000 per minute, USD-M futures `/fapi` 2,400), its
-  own unless `with_weight_pool` gives one to share; `weight_pool()` hands it out. To share spot
-  weight with the execution crate's Binance clients too, pass all of them one pool from
-  `rustrade_execution::client::binance::spot_weight_pool()`. Before each
-  page it waits while the weight Binance last reported (`x-mbx-used-weight-1m`, read from every
-  response) is at 90% of the limit or more, until that minute ends, and through a cooldown of
-  up to 10 s; with a longer cooldown it sends nothing and yields `RateLimited`. A `429` or `418`
-  now starts a cooldown for every client sharing the pool (`Retry-After`, or 10 s and 2 minutes
-  without one) before the stream yields and ends, as before. A `418` now yields the new
+  `RequestWeightPool` for its surface (spot 6,000 per minute, USD-M futures `/fapi` 2,400), its own
+  unless `with_weight_pool` gives one to share; `weight_pool()` hands it out. To share spot weight
+  with the execution crate's Binance clients too, pass all of them one pool from
+  `rustrade_execution::client::binance::spot_weight_pool()`. Before each page it waits while the
+  weight Binance last reported (`x-mbx-used-weight-1m`, read from every response) is at 90% of the
+  limit or more, until that minute ends, and through a cooldown of up to 10 s; with a longer
+  cooldown it sends nothing and yields `RateLimited`. A `429` or `418` now starts a cooldown for
+  every client sharing the pool (`Retry-After`, or 10 s and 2 minutes without one) before the stream
+  yields and ends, as before. A `418` now yields the new
   `BinanceDataError::IpBanned { retry_after }` in place of `RateLimited`. Both carry the time left
   on the pool's cooldown as a plain `Duration`, no longer an `Option`, so a `429` without
-  `Retry-After` now reports 10 s, not `None`. Migration: read `retry_after` as a `Duration`, match
-  `IpBanned` wherever `BinanceDataError` is matched exhaustively, and wait its `retry_after` in full before resuming, since a request sent during a ban lengthens it. A
-  backfill near the limit now pauses for up to a minute instead of drawing a `429`.
-  `with_weight_pool` panics on a pool that does not count per minute.
+  `Retry-After` now reports 10 s, not `None`.
+  Migration: read `retry_after` as a `Duration`, match `IpBanned` wherever `BinanceDataError` is
+  matched exhaustively, and wait its `retry_after` in full before resuming, since a request sent
+  during a ban lengthens it. A backfill near the limit now pauses for up to a minute instead of
+  drawing a `429`. `with_weight_pool` panics on a pool that does not count per minute.
 
 - **The Binance clients' rate-limit log lines name the weight pool** (`rustrade-execution`,
   #1260): a cooldown starts with the warning "Rate-limit cooldown started" and the pause near the

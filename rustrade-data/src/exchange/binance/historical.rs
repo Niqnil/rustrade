@@ -107,8 +107,8 @@ const DEFAULT_FUTURES_PACE: Duration = Duration::from_millis(250);
 /// Per-request HTTP timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-// The two limits below mirror the ones `rustrade-execution`'s Binance clients use, so a pool made
-// here and one made there agree on Binance's documented figures.
+// The spot limit mirrors the one `rustrade-execution`'s Binance clients use, so a spot pool made
+// here and one made there agree on Binance's documented figure.
 
 /// Binance's documented spot request-weight limit per minute per IP (REST `/api` and the
 /// WebSocket API).
@@ -258,11 +258,11 @@ impl BinanceHistoricalClient {
     /// they count different requests against different limits.
     ///
     /// [`weight_pool`](Self::weight_pool) hands out a client's pool to share. To share spot weight
-    /// with `rustrade-execution`'s Binance clients as well, pass the pool its
-    /// `client::binance::spot_weight_pool()` makes, the same one those clients are given. A pool
-    /// built by hand needs Binance's limit for the surface (6,000 per minute for spot, 2,400 for
-    /// futures), and its own pause threshold, clock slack and cooldown cap apply in place of the
-    /// defaults above.
+    /// with `rustrade-execution`'s Binance clients as well, make one pool with its
+    /// `client::binance::spot_weight_pool()`, and give that same pool to this client and to those
+    /// clients' configs: each call makes a new pool. A pool built by hand needs Binance's limit for
+    /// the surface (6,000 per minute for spot, 2,400 for futures), and its own pause threshold,
+    /// clock slack and cooldown cap apply in place of the defaults above.
     ///
     /// # Panics
     /// If `pool`'s window is not a minute: Binance counts weight per minute.
