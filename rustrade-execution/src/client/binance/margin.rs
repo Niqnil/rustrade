@@ -79,16 +79,16 @@ use super::server_time::{
 use super::shared::{
     AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
     BinanceTimeInForce, CallerText, DEFAULT_REST_TIMEOUT, FILL_RECOVERY_TIMEOUT_SECS, MyTradesFrom,
-    ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS, OpenOrderListing, OrderRequestBudget,
+    ORDER_EXECUTIONS_BUDGET, ORDER_REQUEST_TIMEOUT_MS, OpenOrderListing, OrderRequestBudget,
     PlacementResponse, REST_BACKOFF_MS, REST_RETRIES, RateLimitTracker, RequestKind,
     SharedDedupCache, TrailingOrderError, Unclassified, UnrecoveredFills, WeightPool, WireInt,
     answer_time, binance_filled_qty, classify_order_kind_tif, classify_rest_order_error,
     classify_rest_query_error, classify_rest_symbol_query_error, convert_ended_order,
     convert_open_order_listing, convert_open_order_owned_symbol, dedup_key_from_event, drop_after,
-    gap_failed, gap_time, is_duplicate, is_unknown_order, new_dedup_cache, optional_decimal,
-    placed_order_state, recovered_order_cids, recovered_order_totals, response_decode_error,
-    rest_agent, rest_call_with_retry, rest_read_with_retry, sdk_timeout_ms, trailing_params,
-    unreadable_answer,
+    gap_failed, gap_time, is_duplicate, is_unknown_order, max_cooldown_sleep, new_dedup_cache,
+    optional_decimal, placed_order_state, recovered_order_cids, recovered_order_totals,
+    response_decode_error, rest_agent, rest_call_with_retry, rest_read_with_retry, sdk_timeout_ms,
+    trailing_params, unreadable_answer,
 };
 use crate::client::listed_order::ListedOrder;
 use crate::rules::{InstrumentSpecError, OrderRules, PreSendRules};
@@ -437,9 +437,9 @@ impl BinanceMarginConfig {
         self
     }
 
-    /// The longest an order or cancel request can take inside a client built from this config
-    /// before it returns, part by part (see [`OrderRequestBudget`] for what it counts and what it
-    /// does not).
+    /// An upper bound on how long an order or cancel request can take inside a client built from
+    /// this config before it returns, part by part (see [`OrderRequestBudget`] for what it counts
+    /// and what it does not).
     ///
     /// A caller that bounds these requests from outside, such as an execution manager's
     /// `request_timeout`, should allow at least [`total`](OrderRequestBudget::total): a shorter
@@ -449,10 +449,6 @@ impl BinanceMarginConfig {
     /// ([`with_sapi_weight_pool`](Self::with_sapi_weight_pool)), whose cooldown counts here.
     #[must_use]
     pub fn order_request_budget(&self) -> OrderRequestBudget {
-        let pool = self
-            .sapi_weight_pool
-            .clone()
-            .unwrap_or_else(|| WeightPool::Sapi.new_shared());
         let server_time_read = if self.server_time_sync {
             server_time::read_budget(
                 sdk_timeout_ms(self.rest_timeout),
@@ -463,11 +459,10 @@ impl BinanceMarginConfig {
             Duration::ZERO
         };
         OrderRequestBudget::new(
-            pool.max_cooldown_sleep(),
+            max_cooldown_sleep(self.sapi_weight_pool.as_ref()),
             server_time_read,
             Duration::ZERO,
             Duration::ZERO,
-            true,
         )
     }
 
@@ -682,8 +677,8 @@ pub struct BinanceMargin {
     // surface, since the SDK's response type cannot decode its answer whole (see
     // `fetch_collateral_ratios`).
     rest_config: Arc<ConfigurationRestApi>,
-    // `rest_config` with the SDK's retries off and `ORDER_REST_TIMEOUT_MS`, for the new-order and
-    // cancel requests, also sent through `send_request` (see `NewOrderAnswer` and
+    // `rest_config` with the SDK's retries off and `ORDER_REQUEST_TIMEOUT_MS`, for the new-order
+    // and cancel requests, also sent through `send_request` (see `NewOrderAnswer` and
     // `CancelOrderAnswer`). The SDK re-sends a request whose answer body it could not read, and a
     // GET or DELETE that failed without an answer. By then the venue may have acted, so a re-sent
     // order could be placed twice, and a re-sent cancel answered "unknown order" for an order the
@@ -1260,16 +1255,16 @@ impl BinanceMargin {
 
     /// [`rest_config_builder`](Self::rest_config_builder)'s configuration for the new-order and
     /// cancel requests: the SDK's retries off, so the SDK sends each once, and each bounded by
-    /// [`ORDER_REST_TIMEOUT_MS`]. A request whose answer is lost therefore fails with a transport
-    /// error, which leaves its outcome unknown for the caller to look up, rather than being sent
-    /// again after the venue may have acted on it. [`rest_call_with_retry`] still sends a request
-    /// again after a rate-limit refusal, which Binance answers without acting on it.
+    /// [`ORDER_REQUEST_TIMEOUT_MS`]. A request whose answer is lost therefore fails with a
+    /// transport error, which leaves its outcome unknown for the caller to look up, rather than
+    /// being sent again after the venue may have acted on it. [`rest_call_with_retry`] still sends
+    /// a request again after a rate-limit refusal, which Binance answers without acting on it.
     fn order_rest_config_builder(
         config: &BinanceMarginConfig,
         signing: Option<&SigningClock>,
     ) -> ConfigurationRestApiBuilder {
         Self::rest_config_builder(config, signing)
-            .timeout(ORDER_REST_TIMEOUT_MS)
+            .timeout(ORDER_REQUEST_TIMEOUT_MS)
             .retries(0)
     }
 
@@ -8401,8 +8396,8 @@ mod tests {
 
     /// Both REST configs sign with the config's credentials, on the signing clock when there is
     /// one, against production. The order config sends each request once, bounded by
-    /// `ORDER_REST_TIMEOUT_MS`; the other keeps the SDK's retries for the reads, which are safe to
-    /// send again.
+    /// `ORDER_REQUEST_TIMEOUT_MS`; the other keeps the SDK's retries for the reads, which are safe
+    /// to send again.
     #[test]
     fn the_margin_rest_configs_sign_alike_and_the_order_config_sends_once() {
         let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
@@ -8434,7 +8429,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(order.retries, 0);
-        assert_eq!(order.timeout, ORDER_REST_TIMEOUT_MS);
+        assert_eq!(order.timeout, ORDER_REQUEST_TIMEOUT_MS);
         let rest = BinanceMargin::rest_config_builder(&config, None)
             .build()
             .unwrap();
@@ -8457,10 +8452,10 @@ mod tests {
         };
         let config = BinanceMarginConfig::cross_margin("key".into(), "secret".into());
         assert_eq!(config.rest_timeout, DEFAULT_REST_TIMEOUT);
-        assert_eq!(timeouts(&config), (5_000, ORDER_REST_TIMEOUT_MS));
+        assert_eq!(timeouts(&config), (5_000, ORDER_REQUEST_TIMEOUT_MS));
 
         let config = config.with_rest_timeout(Duration::from_millis(12_500));
-        assert_eq!(timeouts(&config), (12_500, ORDER_REST_TIMEOUT_MS));
+        assert_eq!(timeouts(&config), (12_500, ORDER_REQUEST_TIMEOUT_MS));
 
         let config: BinanceMarginConfig = serde_json::from_str(
             r#"{"api_key":"k","secret_key":"s","testnet":false,"rest_timeout_ms":8000}"#,
@@ -8493,6 +8488,14 @@ mod tests {
         let rest =
             BinanceMargin::build_rest_config(BinanceMargin::rest_config_builder(&config, None));
         assert_eq!(budget.server_time_read, server_time::read_timeout(&rest));
+        let slower = BinanceMarginConfig::cross_margin("key".into(), "secret".into())
+            .with_rest_timeout(Duration::from_millis(2_500));
+        let rest =
+            BinanceMargin::build_rest_config(BinanceMargin::rest_config_builder(&slower, None));
+        assert_eq!(
+            slower.order_request_budget().server_time_read,
+            server_time::read_timeout(&rest)
+        );
 
         let pool = |max: u64| {
             Arc::new(
