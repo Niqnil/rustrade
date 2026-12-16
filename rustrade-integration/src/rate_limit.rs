@@ -186,7 +186,8 @@ impl RequestWeightPool {
     /// Replace the weight allowed per window, as when the venue reports it. A limit of 0 is
     /// ignored, since it would pause every routine request: the last good value stays.
     pub fn set_limit(&self, limit: u32) {
-        if limit == 0 {
+        // A load first: most reports repeat the limit, and need not write the shared line.
+        if limit == 0 || self.limit.load(Ordering::Relaxed) == limit {
             return;
         }
         let previous = self.limit.swap(limit, Ordering::Relaxed);

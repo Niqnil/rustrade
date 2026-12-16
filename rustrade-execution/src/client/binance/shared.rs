@@ -932,6 +932,20 @@ impl WeightPool {
     }
 }
 
+/// `pool`, checked to count per minute as Binance's weight counters, and the headers the clients
+/// read, do.
+///
+/// # Panics
+/// If `pool`'s window is not a minute.
+pub(crate) fn per_minute(pool: Arc<RequestWeightPool>) -> Arc<RequestWeightPool> {
+    assert_eq!(
+        pool.window(),
+        Duration::from_secs(60),
+        "a Binance weight pool must count per minute"
+    );
+    pool
+}
+
 /// A new [`RequestWeightPool`] for Binance's spot request weight: REST `/api` and the WebSocket
 /// API, 6,000 per minute per IP by Binance's documentation (a client updates the limit from what
 /// WebSocket API responses report). Queries pause at 90% of it until the minute ends.
@@ -1013,12 +1027,6 @@ impl RateLimitTracker {
     #[must_use]
     pub(crate) fn with_weight_pool(mut self, shared: Option<Arc<RequestWeightPool>>) -> Self {
         if let Some(shared) = shared {
-            // Binance's weight counters, and the headers this tracker reads, are per minute.
-            debug_assert_eq!(
-                shared.window(),
-                Duration::from_secs(60),
-                "a Binance weight pool counts per minute"
-            );
             self.weight = shared;
         }
         self
@@ -7858,6 +7866,19 @@ mod tests {
             .is_err()
     }
 
+    /// A config refuses a shared pool that does not count per minute, as Binance does.
+    #[test]
+    #[should_panic(expected = "must count per minute")]
+    fn a_pool_not_counting_per_minute_is_refused() {
+        let pool = Arc::new(RequestWeightPool::new(
+            "test",
+            6_000,
+            Duration::from_secs(10),
+        ));
+        let _ = super::super::BinanceSpotConfig::testnet("key".into(), "secret".into())
+            .with_spot_weight_pool(pool);
+    }
+
     /// The pools a caller shares start from Binance's documented limits.
     #[test]
     fn the_public_pools_start_from_binances_limits() {
@@ -8225,6 +8246,40 @@ mod tests {
         assert_eq!(
             tracker.cooldown_remaining(),
             Some(Duration::from_secs(DEFAULT_RATE_LIMIT_DELAY_SECS))
+        );
+    }
+
+    /// A throttle naming a wait within the pool's cooldown cap is retried in place, though it is
+    /// longer than the cap of the pools this crate makes.
+    #[tokio::test]
+    async fn a_throttle_within_the_pools_cap_is_retried() {
+        tokio::time::pause();
+        let pool = RequestWeightPool::new("test", 6_000, Duration::from_secs(60))
+            .with_max_cooldown_sleep(Duration::from_secs(30));
+        let tracker =
+            RateLimitTracker::new(WeightPool::Spot).with_weight_pool(Some(Arc::new(pool)));
+        let mut calls = 0_u32;
+        let result = rest_call_with_retry::<(), RestApiResponse<()>>(
+            &Arc::new(()),
+            &tracker,
+            RequestKind::Query,
+            |_| {
+                calls += 1;
+                Box::pin(async {
+                    Err(anyhow::Error::new(sdk_errors::rest_error(
+                        429,
+                        r#"{"code":-1003,"msg":"Too many requests."}"#,
+                        &[("retry-after", "20")],
+                    )))
+                })
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            calls,
+            MAX_RATE_LIMIT_RETRIES + 1,
+            "20 s is within the 30 s cap"
         );
     }
 

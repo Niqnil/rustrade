@@ -387,16 +387,19 @@ impl BinanceMarginConfig {
     /// every client in this process that draws on it the same pool ([`spot_weight_pool`] makes
     /// one), as [`BinanceSpotConfig::with_spot_weight_pool`] describes.
     ///
-    /// Make the pool with [`spot_weight_pool`]. A pool built by hand must count per minute, as
-    /// Binance does (debug builds panic otherwise), and must not be the `/sapi` pool: its pause
-    /// threshold, clock slack and cooldown cap then apply in place of the defaults the client
-    /// documents.
+    /// Make the pool with [`spot_weight_pool`], and never pass the `/sapi` pool: the two count
+    /// different requests against different limits. A pool built by hand must count per minute,
+    /// as Binance does, and its own pause threshold, clock slack and cooldown cap apply in place
+    /// of the defaults the client documents.
+    ///
+    /// # Panics
+    /// If `pool`'s window is not a minute.
     ///
     /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
     /// [`BinanceSpotConfig::with_spot_weight_pool`]: crate::client::binance::BinanceSpotConfig::with_spot_weight_pool
     #[must_use]
     pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
-        self.spot_weight_pool = Some(pool);
+        self.spot_weight_pool = Some(super::shared::per_minute(pool));
         self
     }
 
@@ -408,15 +411,18 @@ impl BinanceMarginConfig {
     /// the others back before they send, and the weight any response reports pauses all of their
     /// queries near the limit.
     ///
-    /// Make the pool with [`sapi_weight_pool`]. A pool built by hand must count per minute, as
-    /// Binance does (debug builds panic otherwise), and must not be the spot pool: its pause
-    /// threshold, clock slack and cooldown cap then apply in place of the defaults the client
-    /// documents.
+    /// Make the pool with [`sapi_weight_pool`], and never pass the spot pool: the two count
+    /// different requests against different limits. A pool built by hand must count per minute,
+    /// as Binance does, and its own pause threshold, clock slack and cooldown cap apply in place
+    /// of the defaults the client documents.
+    ///
+    /// # Panics
+    /// If `pool`'s window is not a minute.
     ///
     /// [`sapi_weight_pool`]: crate::client::binance::sapi_weight_pool
     #[must_use]
     pub fn with_sapi_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
-        self.sapi_weight_pool = Some(pool);
+        self.sapi_weight_pool = Some(super::shared::per_minute(pool));
         self
     }
 
