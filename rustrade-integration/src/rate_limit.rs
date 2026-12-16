@@ -527,6 +527,66 @@ mod tests {
     }
 
     #[test]
+    fn a_deadline_reached_exactly_now_is_no_longer_active() {
+        let now = Instant::now();
+        let mut deadline = Some(now);
+        assert!(!extend_deadline(&mut deadline, now, Duration::from_secs(1)));
+        assert_eq!(remaining(Some(now), now), None);
+    }
+
+    #[test]
+    fn a_pool_keeps_its_name() {
+        assert_eq!(pool().name(), "test");
+    }
+
+    #[test]
+    fn a_report_from_a_new_window_replaces_the_last_windows_weight() {
+        let pool = pool();
+        let now = Timestamp::now();
+        pool.observe_used(900, now - jiff::SignedDuration::from_secs(120));
+        pool.observe_used(12, now);
+        assert_eq!(
+            pool.used(),
+            Some(12),
+            "the old window's higher weight does not carry over"
+        );
+    }
+
+    #[test]
+    fn a_report_sent_earlier_in_the_current_window_still_counts() {
+        let pool = pool();
+        let now = Timestamp::now().as_millisecond();
+        let window_start = window_start_ms(now, 60_000);
+        pool.observe_used(30, Timestamp::from_millisecond(window_start).unwrap());
+        // Fails only if the minute ends between the two calls.
+        assert_eq!(pool.used(), Some(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_from_the_last_window_pauses_until_its_slack_ends() {
+        let pool = pool().with_clock_slack(Duration::from_secs(120));
+        let now = Timestamp::now().as_millisecond();
+        let last_window = window_start_ms(now, 60_000) - 1;
+        pool.observe_used(1_000, Timestamp::from_millisecond(last_window).unwrap());
+        let pause = pool
+            .pause_remaining()
+            .expect("the slack outlasts the window by two minutes");
+        assert!(
+            pause > Duration::from_secs(59) && pause <= Duration::from_secs(120),
+            "{pause:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cooldown_equal_to_the_sleep_cap_is_slept_through() {
+        let pool = pool().with_max_cooldown_sleep(Duration::from_secs(10));
+        pool.hold_for(Duration::from_secs(10));
+        let started = Instant::now();
+        pool.wait(RequestClass::Reserved).await.unwrap();
+        assert_eq!(Instant::now() - started, Duration::from_secs(10));
+    }
+
+    #[test]
     fn a_zero_limit_is_ignored() {
         let pool = pool();
         pool.set_limit(0);
