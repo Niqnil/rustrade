@@ -1190,8 +1190,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_naming_no_wait_holds_for_the_default() {
-        for (status, default_secs) in [(429, 10), (418, 120)] {
-            let (url, server) = spawn_mock(vec![refusal(status, None)]);
+        // A zero wait names none.
+        for (status, sent, default_secs) in [
+            (429, None, 10),
+            (418, None, 120),
+            (429, Some(0), 10),
+            (418, Some(0), 120),
+        ] {
+            let (url, server) = spawn_mock(vec![refusal(status, sent)]);
             let client = BinanceHistoricalClient::futures()
                 .with_base_url(url)
                 .with_pace(Duration::ZERO);

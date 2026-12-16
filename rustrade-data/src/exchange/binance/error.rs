@@ -111,3 +111,25 @@ impl From<reqwest::Error> for BinanceDataError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_displays_its_kind_and_wait() {
+        let wait = Some(Duration::from_secs(120));
+        assert_eq!(
+            BinanceDataError::IpBanned { retry_after: wait }.to_string(),
+            "Binance IP banned (retry after 120s)"
+        );
+        assert_eq!(
+            BinanceDataError::IpBanned { retry_after: None }.to_string(),
+            "Binance IP banned"
+        );
+        assert_eq!(
+            BinanceDataError::RateLimited { retry_after: wait }.to_string(),
+            "Binance rate limited (retry after 120s)"
+        );
+    }
+}
