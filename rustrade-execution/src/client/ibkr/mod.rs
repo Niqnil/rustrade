@@ -102,7 +102,9 @@
 //!   algo with its record of the order and sends it again with every amend, since IB refuses a
 //!   modify that leaves it out (error 440); an order adopted from IB's listing keeps the algo IB
 //!   lists, one this client does not model included. The client refuses an algo on a combo
-//!   unsent; IB refuses one on an order routed to a named exchange and on products it does not
+//!   unsent, and leaves the order's type and time in force to IB, which has worked Adaptive
+//!   stop-limit and good-till-cancelled orders beyond the limit and market day orders it
+//!   documents; IB refuses one on an order routed to a named exchange and on products it does not
 //!   cover, and holds one sent outside regular trading hours until the session opens. Brackets
 //!   take no algo
 //! - **TimeInForce**: No `post_only` (IB has no maker-only orders), and `AtClose` only on a

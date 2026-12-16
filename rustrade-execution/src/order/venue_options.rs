@@ -90,12 +90,15 @@ impl fmt::Display for IbkrOrderOptions {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IbAlgo {
-    /// IB's Adaptive algo: IB works a limit or market order between the bid and the ask, trading
-    /// time for price as `priority` says.
+    /// IB's Adaptive algo: IB works the order between the bid and the ask, trading time for
+    /// price as `priority` says.
     ///
     /// IB takes it on a SMART-routed, single-leg order, and works it in regular trading hours
     /// only: one sent outside them is held until the session opens. IB refuses one routed to a
-    /// named exchange; which products it covers is IB's call.
+    /// named exchange; which products it covers is IB's call. IB documents it for limit and
+    /// market orders good for the day, but has also accepted and worked a stop-limit order and a
+    /// good-till-cancelled one, so the IBKR client leaves the order's type and time in force to
+    /// IB's answer rather than refuse them unsent.
     Adaptive {
         /// How urgently IB fills the order.
         priority: AdaptivePriority,

@@ -420,8 +420,7 @@ pub enum VenueOptionsPolicy {
     #[default]
     Refused,
 
-    /// Ignore the options and place the order as the limit or market order beneath them, as if
-    /// it carried none.
+    /// Ignore the options and place the order beneath them, as if it carried none.
     ///
     /// # Known gap
     /// The fill is the base order's, not the live venue's: an algo such as IB's Adaptive may fill
