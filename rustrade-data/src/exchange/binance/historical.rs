@@ -107,6 +107,9 @@ const DEFAULT_FUTURES_PACE: Duration = Duration::from_millis(250);
 /// Per-request HTTP timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+// The two limits below mirror the ones `rustrade-execution`'s Binance clients use, so a pool made
+// here and one made there agree on Binance's documented figures.
+
 /// Binance's documented spot request-weight limit per minute per IP (REST `/api` and the
 /// WebSocket API).
 const SPOT_WEIGHT_PER_MINUTE: u32 = 6_000;
@@ -254,10 +257,12 @@ impl BinanceHistoricalClient {
     /// USD-M futures `/fapi` weight. Never give a spot client the futures pool, or the reverse:
     /// they count different requests against different limits.
     ///
-    /// [`weight_pool`](Self::weight_pool) hands out a client's pool to share. A pool built by
-    /// hand needs Binance's limit for the surface (6,000 per minute for spot, 2,400 for futures),
-    /// and its own pause threshold, clock slack and cooldown cap apply in place of the defaults
-    /// above.
+    /// [`weight_pool`](Self::weight_pool) hands out a client's pool to share. To share spot weight
+    /// with `rustrade-execution`'s Binance clients as well, pass the pool its
+    /// `client::binance::spot_weight_pool()` makes, the same one those clients are given. A pool
+    /// built by hand needs Binance's limit for the surface (6,000 per minute for spot, 2,400 for
+    /// futures), and its own pause threshold, clock slack and cooldown cap apply in place of the
+    /// defaults above.
     ///
     /// # Panics
     /// If `pool`'s window is not a minute: Binance counts weight per minute.
@@ -499,11 +504,19 @@ impl BinanceHistoricalClient {
         }
     }
 
+    /// Hold the weight pool for at least `delay`, and return the time left on its cooldown: a
+    /// longer one another client set wins over `delay`.
+    fn hold(&self, delay: Duration) -> Duration {
+        self.weight_pool.hold_for(delay);
+        // `None` only if the hold ran out between the two calls; `delay` is then the safe answer.
+        self.weight_pool.cooldown_remaining().unwrap_or(delay)
+    }
+
     /// Fetch and deserialise a single page of klines, once the weight pool lets it through.
     async fn fetch_page(&self, url: &str) -> Result<Vec<BinanceKlineRow>, BinanceDataError> {
         if let Err(cooldown) = self.weight_pool.wait(RequestClass::Routine).await {
             return Err(BinanceDataError::RateLimited {
-                retry_after: Some(cooldown.remaining),
+                retry_after: cooldown.remaining,
             });
         }
         // Taken before the request: Binance counts it in the minute it arrives.
@@ -533,18 +546,12 @@ impl BinanceHistoricalClient {
         // A refusal holds back every client sharing the pool, then ends the stream: the
         // consumer decides when to resume.
         if status == StatusCode::TOO_MANY_REQUESTS {
-            self.weight_pool
-                .hold_for(retry_after.unwrap_or(DEFAULT_THROTTLE_HOLD));
-            return Err(BinanceDataError::RateLimited {
-                retry_after: self.weight_pool.cooldown_remaining(),
-            });
+            let retry_after = self.hold(retry_after.unwrap_or(DEFAULT_THROTTLE_HOLD));
+            return Err(BinanceDataError::RateLimited { retry_after });
         }
         if status == StatusCode::IM_A_TEAPOT {
-            self.weight_pool
-                .hold_for(retry_after.unwrap_or(DEFAULT_BAN_HOLD));
-            return Err(BinanceDataError::IpBanned {
-                retry_after: self.weight_pool.cooldown_remaining(),
-            });
+            let retry_after = self.hold(retry_after.unwrap_or(DEFAULT_BAN_HOLD));
+            return Err(BinanceDataError::IpBanned { retry_after });
         }
 
         // A non-success body is only a diagnostic that `truncate_str` caps for the error message, so
@@ -1097,7 +1104,7 @@ mod tests {
         assert!(
             matches!(
                 first,
-                Err(BinanceDataError::RateLimited { retry_after: Some(d) })
+                Err(BinanceDataError::RateLimited { retry_after: d })
                     if d > Duration::from_secs(29) && d <= Duration::from_secs(30)
             ),
             "429 must yield RateLimited carrying the Retry-After's cooldown, got {first:?}",
@@ -1167,9 +1174,9 @@ mod tests {
         first
     }
 
-    /// Whether `retry_after` is the time left on a cooldown set to `secs` just before.
-    fn just_under(retry_after: Option<Duration>, secs: u64) -> bool {
-        retry_after
+    /// Whether `left` is the time left on a cooldown set to `secs` just before.
+    fn just_under(left: impl Into<Option<Duration>>, secs: u64) -> bool {
+        left.into()
             .is_some_and(|d| d > Duration::from_secs(secs - 1) && d <= Duration::from_secs(secs))
     }
 
@@ -1240,13 +1247,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_still_records_the_weight_it_reports() {
+        let (url, server) = spawn_mock(vec![MockResponse {
+            used_weight: Some(5_400),
+            ..refusal(429, Some(5))
+        }]);
+        let client = BinanceHistoricalClient::spot()
+            .with_base_url(url)
+            .with_pace(Duration::ZERO);
+        assert!(matches!(
+            first_item(&client).await,
+            Some(Err(BinanceDataError::RateLimited { .. }))
+        ));
+        assert!(
+            client.weight_pool().pause_remaining().is_some(),
+            "the 429's 5,400 of 6,000 must pause routine requests"
+        );
+        server.join().expect("mock server panicked");
+    }
+
+    #[tokio::test]
     async fn a_short_cooldown_is_waited_through_before_the_page() {
         let (url, server) = spawn_mock(vec![ok(page([BASE_MS]))]);
         let client = BinanceHistoricalClient::spot()
             .with_base_url(url)
             .with_pace(Duration::ZERO);
-        client.weight_pool().hold_for(Duration::from_millis(200));
         let started = std::time::Instant::now();
+        client.weight_pool().hold_for(Duration::from_millis(200));
         let candles = client
             .collect_candles(
                 "BTCUSDT",

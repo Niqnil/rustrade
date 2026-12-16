@@ -34,7 +34,7 @@ pub enum BinanceDataError {
     /// `close_time`-inclusive, so resuming exactly at the last `close_time` would re-yield that
     /// final candle; the `+1ms` step skips it without leaving a gap (pagination keys off
     /// `open_time`, and `open ≡ close − interval`).
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited { retry_after: Duration },
 
     /// IP-banned: Binance refused a page with HTTP `418`, which it sends to an IP that kept
     /// sending after a `429`. A ban lasts from 2 minutes to 3 days, and grows with each repeat.
@@ -44,7 +44,7 @@ pub enum BinanceDataError {
     /// The stream yields this error and ends, as for
     /// [`RateLimited`](Self::RateLimited), and resumes the same way. Every request sent from the
     /// IP before the ban ends lengthens it, so wait out `retry_after` in full.
-    IpBanned { retry_after: Option<Duration> },
+    IpBanned { retry_after: Duration },
 
     /// API returned a non-success, non-rate-limit response (e.g. `400 Invalid
     /// symbol`, `400 Invalid interval`).
@@ -66,18 +66,10 @@ impl std::fmt::Display for BinanceDataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BinanceDataError::RateLimited { retry_after } => {
-                write!(f, "Binance rate limited")?;
-                if let Some(duration) = retry_after {
-                    write!(f, " (retry after {:?})", duration)?;
-                }
-                Ok(())
+                write!(f, "Binance rate limited (retry after {retry_after:?})")
             }
             BinanceDataError::IpBanned { retry_after } => {
-                write!(f, "Binance IP banned")?;
-                if let Some(duration) = retry_after {
-                    write!(f, " (retry after {:?})", duration)?;
-                }
-                Ok(())
+                write!(f, "Binance IP banned (retry after {retry_after:?})")
             }
             BinanceDataError::Api { status, message } => {
                 write!(f, "Binance API error ({}): {}", status, message)
@@ -118,14 +110,10 @@ mod tests {
 
     #[test]
     fn a_refusal_displays_its_kind_and_wait() {
-        let wait = Some(Duration::from_secs(120));
+        let wait = Duration::from_secs(120);
         assert_eq!(
             BinanceDataError::IpBanned { retry_after: wait }.to_string(),
             "Binance IP banned (retry after 120s)"
-        );
-        assert_eq!(
-            BinanceDataError::IpBanned { retry_after: None }.to_string(),
-            "Binance IP banned"
         );
         assert_eq!(
             BinanceDataError::RateLimited { retry_after: wait }.to_string(),
