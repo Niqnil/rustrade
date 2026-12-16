@@ -7960,6 +7960,47 @@ mod order_reader_tests {
             }
         }
 
+        /// A restatement is logged when IB states other terms or another algo than the ones held,
+        /// and not when it states the ones held.
+        #[test]
+        fn a_restatement_is_logged_when_the_terms_or_the_algo_change() {
+            use crate::test_log::capture_logs;
+
+            let as_placed = IbOrder {
+                tif: ibapi::orders::TimeInForce::GoodTillCanceled,
+                ..modified(100.0, 10.0)
+            };
+            let other_algo = IbOrder {
+                algo_strategy: "Adaptive".to_owned(),
+                algo_params: vec![ibapi::contracts::TagValue {
+                    tag: "adaptivePriority".to_owned(),
+                    value: "Normal".to_owned(),
+                }],
+                ..as_placed.clone()
+            };
+            let other_price = IbOrder {
+                limit_price: Some(101.5),
+                ..as_placed.clone()
+            };
+
+            for (case, order, logged) in [
+                ("the terms held", as_placed, false),
+                ("another algo", other_algo, true),
+                ("another price", other_price, true),
+            ] {
+                let (log, guard) = capture_logs(tracing::Level::DEBUG);
+                let (_, held) = read(vec![open_order(order)]);
+                drop(guard);
+                assert_eq!(
+                    log.text().contains("IBKR restated an order's terms"),
+                    logged,
+                    "{case}: {}",
+                    log.text()
+                );
+                assert_eq!(held.quantity, dec!(10), "{case}");
+            }
+        }
+
         /// An `OpenOrder` that does not read back clears the mark an earlier one left, so the
         /// status after it states nothing.
         #[test]

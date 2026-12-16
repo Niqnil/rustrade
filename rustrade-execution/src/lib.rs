@@ -165,8 +165,11 @@ pub mod slippage;
 pub use shortability::{Shortability, ShortabilityProvider, ShortabilityTable};
 pub use slippage::{SlippageConfig, SlippageConfigError};
 pub mod stored;
-// Only the venue clients' tests assert on logged warnings.
-#[cfg(all(test, any(feature = "alpaca", feature = "hyperliquid")))]
+// Only the venue clients' tests assert on logged lines.
+#[cfg(all(
+    test,
+    any(feature = "alpaca", feature = "hyperliquid", feature = "ibkr")
+))]
 mod test_log;
 pub mod trade;
 

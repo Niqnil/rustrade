@@ -29,10 +29,17 @@ impl CapturedLog {
 /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs on one
 /// thread, so this sees every event of code it awaits inline.
 pub(crate) fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+    capture_logs(tracing::Level::WARN)
+}
+
+/// Capture `level` and above on this thread until the guard drops, as [`capture_warnings`] does.
+pub(crate) fn capture_logs(
+    level: tracing::Level,
+) -> (CapturedLog, tracing::subscriber::DefaultGuard) {
     let log = CapturedLog::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
