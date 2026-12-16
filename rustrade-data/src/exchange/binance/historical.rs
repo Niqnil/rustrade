@@ -41,10 +41,15 @@
 //!
 //! # Rate limits & resumable backfill
 //!
-//! On HTTP `429`/`418` the stream yields
-//! [`BinanceDataError::RateLimited`] and **ends** — it never waits, retries, or
-//! runs a process-global limiter (the consumer owns retry/backoff). The stream is
-//! **resumable**: on a `RateLimited` error, wait `retry_after`, then re-invoke
+//! Binance meters request weight per IP, across every caller behind it. Each client follows the
+//! IP's weight through a [`RequestWeightPool`] (see
+//! [`BinanceHistoricalClient`](BinanceHistoricalClient#rate-limits)): it waits before a page
+//! while the weight is near the limit or a short cooldown runs, and records each refusal so
+//! other clients sharing the pool hold back too.
+//!
+//! On HTTP `429` the stream yields [`BinanceDataError::RateLimited`], and on `418` (an IP ban)
+//! [`BinanceDataError::IpBanned`], and **ends**: it never retries. The stream is
+//! **resumable**: on either error, wait `retry_after`, then re-invoke
 //! `fetch_candles` with `start` advanced to **1ms past the last `close_time`
 //! already received** (`last_close_time + 1ms`, i.e. the next candle's open). The
 //! `[start, end]` range is `close_time`-inclusive, so resuming exactly at
@@ -68,8 +73,9 @@ use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use reqwest::{Client, StatusCode};
 use rust_decimal::Decimal;
+use rustrade_integration::rate_limit::{RequestClass, RequestWeightPool};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tracing::debug;
 
 /// Spot REST base URL (`/api/v3/klines`).
@@ -101,6 +107,21 @@ const DEFAULT_FUTURES_PACE: Duration = Duration::from_millis(250);
 /// Per-request HTTP timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Binance's documented spot request-weight limit per minute per IP (REST `/api` and the
+/// WebSocket API).
+const SPOT_WEIGHT_PER_MINUTE: u32 = 6_000;
+/// Binance's documented USD-M futures request-weight limit per minute per IP (`/fapi`).
+const FUTURES_WEIGHT_PER_MINUTE: u32 = 2_400;
+/// The window Binance counts request weight in, and the one a shared pool must count in.
+const WEIGHT_WINDOW: Duration = Duration::from_secs(60);
+/// The header in which Binance reports the IP's request weight used in the current minute, on
+/// both surfaces.
+const USED_WEIGHT_HEADER: &str = "x-mbx-used-weight-1m";
+/// How long a `429` with no `Retry-After` holds the pool's requests back.
+const DEFAULT_THROTTLE_HOLD: Duration = Duration::from_secs(10);
+/// How long a `418` with no `Retry-After` holds the pool's requests back: Binance's shortest ban.
+const DEFAULT_BAN_HOLD: Duration = Duration::from_secs(120);
+
 /// Which Binance REST surface a [`BinanceHistoricalClient`] targets.
 ///
 /// Selects the endpoint path, page cap, and market query parameter. Set once at
@@ -115,6 +136,17 @@ enum Surface {
 }
 
 impl Surface {
+    /// A new pool for this surface's request weight, with Binance's documented limit.
+    fn new_weight_pool(self) -> Arc<RequestWeightPool> {
+        let (name, limit) = match self {
+            Surface::Spot => ("Binance spot /api", SPOT_WEIGHT_PER_MINUTE),
+            Surface::FuturesContinuous => {
+                ("Binance USD-M futures /fapi", FUTURES_WEIGHT_PER_MINUTE)
+            }
+        };
+        Arc::new(RequestWeightPool::new(name, limit, WEIGHT_WINDOW))
+    }
+
     /// Maximum klines returned per page on this surface.
     fn page_limit(self) -> u32 {
         match self {
@@ -134,15 +166,34 @@ impl Surface {
 /// A fixed, bounded delay is applied **between pages** so a single backfill stays
 /// within Binance's weight budget without tripping `429`/`418`. It is
 /// `tracing`-observable (logged at `debug`) and **caller-overridable** via
-/// [`with_pace`](Self::with_pace). This is *proactive courtesy only* — it never
-/// inspects a `429`, never retries, and never adapts to `retry_after`; the
-/// surface-`RateLimited`-and-end contract is unchanged.
+/// [`with_pace`](Self::with_pace). It is a fixed courtesy: the waits that follow Binance's
+/// reports are the weight pool's, below.
+///
+/// # Rate limits
+///
+/// The client follows the IP's request weight for its surface through a [`RequestWeightPool`],
+/// its own unless [`with_weight_pool`](Self::with_weight_pool) gives one to share. Before each
+/// page it waits for the pool, as a routine request:
+/// - while the weight Binance last reported is at 90% of the limit or more, until the minute it
+///   was counted in ends (plus 1 s of slack), up to about a minute;
+/// - through a cooldown after a refusal, when it has at most 10 s left. With more left, the page
+///   is not sent, and the stream yields [`BinanceDataError::RateLimited`] and ends.
+///
+/// After each response it records the weight Binance reports in `x-mbx-used-weight-1m`. A `429`
+/// starts a cooldown for Binance's `Retry-After` (10 s without one) and yields
+/// [`RateLimited`](BinanceDataError::RateLimited); a `418` (an IP ban) one for its `Retry-After`
+/// (2 minutes without one) and yields [`IpBanned`](BinanceDataError::IpBanned). Either ends the
+/// stream: resume it as the [module docs](self#rate-limits--resumable-backfill) describe.
+///
+/// Clones of a client share its pool. Requests from other processes on the IP count only
+/// through the weight Binance reports.
 #[derive(Clone, Debug)]
 pub struct BinanceHistoricalClient {
     client: Client,
     base_url: String,
     surface: Surface,
     pace: Duration,
+    weight_pool: Arc<RequestWeightPool>,
 }
 
 impl BinanceHistoricalClient {
@@ -155,6 +206,7 @@ impl BinanceHistoricalClient {
             base_url: SPOT_BASE_URL.to_owned(),
             surface: Surface::Spot,
             pace: DEFAULT_SPOT_PACE,
+            weight_pool: Surface::Spot.new_weight_pool(),
         }
     }
 
@@ -177,18 +229,54 @@ impl BinanceHistoricalClient {
             base_url: FUTURES_BASE_URL.to_owned(),
             surface: Surface::FuturesContinuous,
             pace: DEFAULT_FUTURES_PACE,
+            weight_pool: Surface::FuturesContinuous.new_weight_pool(),
         }
     }
 
     /// Override the inter-page [pre-pace](#pre-pacing).
     ///
     /// Use a smaller value on a higher API weight tier, or [`Duration::ZERO`] to
-    /// disable pacing entirely (the caller then owns staying within the weight
-    /// budget). The default is sized to the surface's *public* weight budget.
+    /// disable pacing entirely: the weight pool's waits (see [Rate limits](#rate-limits)) still
+    /// apply. The default is sized to the surface's *public* weight budget.
     #[must_use]
     pub fn with_pace(mut self, pace: Duration) -> Self {
         self.pace = pace;
         self
+    }
+
+    /// Follow `pool` for the IP's request weight, in place of a pool of the client's own (see
+    /// [Rate limits](#rate-limits)).
+    ///
+    /// Give every client in this process that draws on the same Binance weight the same pool, so
+    /// that a refusal any of them receives holds the others back before they send, and the weight
+    /// any response reports pauses all of their routine requests near the limit: a spot client
+    /// shares Binance's spot weight (REST `/api` and the WebSocket API), and a futures client the
+    /// USD-M futures `/fapi` weight. Never give a spot client the futures pool, or the reverse:
+    /// they count different requests against different limits.
+    ///
+    /// [`weight_pool`](Self::weight_pool) hands out a client's pool to share. A pool built by
+    /// hand needs Binance's limit for the surface (6,000 per minute for spot, 2,400 for futures),
+    /// and its own pause threshold, clock slack and cooldown cap apply in place of the defaults
+    /// above.
+    ///
+    /// # Panics
+    /// If `pool`'s window is not a minute: Binance counts weight per minute.
+    #[must_use]
+    pub fn with_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        assert_eq!(
+            pool.window(),
+            WEIGHT_WINDOW,
+            "a Binance weight pool must count per minute"
+        );
+        self.weight_pool = pool;
+        self
+    }
+
+    /// The pool the client follows for the IP's request weight, to share with other clients
+    /// ([`with_weight_pool`](Self::with_weight_pool)).
+    #[must_use]
+    pub fn weight_pool(&self) -> &Arc<RequestWeightPool> {
+        &self.weight_pool
     }
 
     /// Override the REST base URL (for tests against a mock server).
@@ -253,8 +341,9 @@ impl BinanceHistoricalClient {
     ///
     /// # Errors
     ///
-    /// Each yielded item is a `Result`. On HTTP `429`/`418` the stream yields
-    /// [`BinanceDataError::RateLimited`] and ends (resume by re-calling with
+    /// Each yielded item is a `Result`. On HTTP `429`, or a cooldown too long to wait for (see
+    /// [Rate limits](#rate-limits)), the stream yields [`BinanceDataError::RateLimited`], and on
+    /// `418` [`BinanceDataError::IpBanned`], and ends (resume by re-calling with
     /// `start` = last received `close_time` **+ 1ms**, the next candle's open —
     /// resuming exactly at the last `close_time` re-yields that candle, as the
     /// range is `close_time`-inclusive). Other failures surface as
@@ -348,8 +437,8 @@ impl BinanceHistoricalClient {
                     break;
                 }
 
-                // Proactive courtesy pace between pages (see struct docs). Bounded,
-                // observable, never reacts to a 429.
+                // Proactive courtesy pace between pages (see struct docs). Bounded and
+                // observable; the weight pool's waits come before each page.
                 if !self.pace.is_zero() {
                     debug!(pace_ms = self.pace.as_millis(), "Pacing before next klines page");
                     tokio::time::sleep(self.pace).await;
@@ -410,25 +499,52 @@ impl BinanceHistoricalClient {
         }
     }
 
-    /// Fetch and deserialise a single page of klines.
+    /// Fetch and deserialise a single page of klines, once the weight pool lets it through.
     async fn fetch_page(&self, url: &str) -> Result<Vec<BinanceKlineRow>, BinanceDataError> {
+        if let Err(cooldown) = self.weight_pool.wait(RequestClass::Routine).await {
+            return Err(BinanceDataError::RateLimited {
+                retry_after: Some(cooldown.remaining),
+            });
+        }
+        // Taken before the request: Binance counts it in the minute it arrives.
+        let sent = Timestamp::now();
         let response = self.client.get(url).timeout(REQUEST_TIMEOUT).send().await?;
         let status = response.status();
+        let headers = response.headers();
 
-        // Extract retry-after before consuming the body. Only the integer
-        // delay-seconds form is parsed; the RFC 7231 §7.1.3 HTTP-date form is
-        // not supported (Binance sends delay-seconds) and yields `None`.
-        let retry_after = response
-            .headers()
+        // Every answer reports the weight used, a refusal's included.
+        if let Some(used) = headers
+            .get(USED_WEIGHT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.weight_pool.observe_used(used, sent);
+        }
+
+        // Only the integer delay-seconds form is parsed; the RFC 7231 §7.1.3 HTTP-date form is
+        // not supported (Binance sends delay-seconds) and counts as no wait, as does 0.
+        let retry_after = headers
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .map(Duration::from_secs)
+            .filter(|wait| !wait.is_zero());
 
-        // 429 (rate limited) and 418 (IP banned for repeat violations) both end
-        // the stream with RateLimited — the consumer owns retry/backoff/resume.
-        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::IM_A_TEAPOT {
-            return Err(BinanceDataError::RateLimited { retry_after });
+        // A refusal holds back every client sharing the pool, then ends the stream: the
+        // consumer decides when to resume.
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            self.weight_pool
+                .hold_for(retry_after.unwrap_or(DEFAULT_THROTTLE_HOLD));
+            return Err(BinanceDataError::RateLimited {
+                retry_after: self.weight_pool.cooldown_remaining(),
+            });
+        }
+        if status == StatusCode::IM_A_TEAPOT {
+            self.weight_pool
+                .hold_for(retry_after.unwrap_or(DEFAULT_BAN_HOLD));
+            return Err(BinanceDataError::IpBanned {
+                retry_after: self.weight_pool.cooldown_remaining(),
+            });
         }
 
         // A non-success body is only a diagnostic that `truncate_str` caps for the error message, so
@@ -754,6 +870,8 @@ mod tests {
     struct MockResponse {
         status: u16,
         retry_after_secs: Option<u64>,
+        /// The `x-mbx-used-weight-1m` the response reports, if any.
+        used_weight: Option<u32>,
         body: String,
     }
 
@@ -761,7 +879,18 @@ mod tests {
         MockResponse {
             status: 200,
             retry_after_secs: None,
+            used_weight: None,
             body,
+        }
+    }
+
+    /// A refusal with `status`, naming `retry_after_secs` when given.
+    fn refusal(status: u16, retry_after_secs: Option<u64>) -> MockResponse {
+        MockResponse {
+            status,
+            retry_after_secs,
+            used_weight: None,
+            body: "{}".to_owned(),
         }
     }
 
@@ -789,8 +918,12 @@ mod tests {
                     .retry_after_secs
                     .map(|s| format!("Retry-After: {s}\r\n"))
                     .unwrap_or_default();
+                let used = resp
+                    .used_weight
+                    .map(|w| format!("X-MBX-USED-WEIGHT-1M: {w}\r\n"))
+                    .unwrap_or_default();
                 let http = format!(
-                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{retry}{used}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                     resp.status,
                     resp.body.len(),
                     resp.body,
@@ -944,11 +1077,7 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limited_yields_once_then_ends() {
-        let (url, server) = spawn_mock(vec![MockResponse {
-            status: 429,
-            retry_after_secs: Some(30),
-            body: "{}".to_owned(),
-        }]);
+        let (url, server) = spawn_mock(vec![refusal(429, Some(30))]);
 
         let client = BinanceHistoricalClient::spot()
             .with_base_url(url)
@@ -964,12 +1093,14 @@ mod tests {
             .next()
             .await
             .expect("the stream must yield the rate-limit error");
+        // The cooldown's time left, read just after the 30 s it was set to.
         assert!(
             matches!(
                 first,
-                Err(BinanceDataError::RateLimited { retry_after: Some(d) }) if d == Duration::from_secs(30)
+                Err(BinanceDataError::RateLimited { retry_after: Some(d) })
+                    if d > Duration::from_secs(29) && d <= Duration::from_secs(30)
             ),
-            "429 must yield RateLimited carrying the parsed Retry-After, got {first:?}",
+            "429 must yield RateLimited carrying the Retry-After's cooldown, got {first:?}",
         );
         assert!(
             stream.next().await.is_none(),
@@ -993,6 +1124,7 @@ mod tests {
         let (url, server) = spawn_mock(vec![MockResponse {
             status: 400,
             retry_after_secs: None,
+            used_weight: None,
             body: r#"{"code":-1121,"msg":"Invalid symbol."}"#.to_owned(),
         }]);
 
@@ -1015,6 +1147,169 @@ mod tests {
             other => panic!("expected Api, got {other:?}"),
         }
         server.join().expect("mock server panicked");
+    }
+
+    /// The first item of a one-candle fetch from `client`.
+    async fn first_item(
+        client: &BinanceHistoricalClient,
+    ) -> Option<Result<Candle, BinanceDataError>> {
+        let mut stream = std::pin::pin!(client.fetch_candles(
+            "BTCUSDT",
+            CandleInterval::Min1,
+            ms(0),
+            ms(MIN_MS)
+        ));
+        let first = stream.next().await;
+        assert!(
+            stream.next().await.is_none(),
+            "the stream must end after its first item"
+        );
+        first
+    }
+
+    /// Whether `retry_after` is the time left on a cooldown set to `secs` just before.
+    fn just_under(retry_after: Option<Duration>, secs: u64) -> bool {
+        retry_after
+            .is_some_and(|d| d > Duration::from_secs(secs - 1) && d <= Duration::from_secs(secs))
+    }
+
+    #[tokio::test]
+    async fn an_ip_ban_yields_ip_banned_and_holds_the_pool_back() {
+        let (url, server) = spawn_mock(vec![refusal(418, Some(300))]);
+        let client = BinanceHistoricalClient::spot()
+            .with_base_url(url)
+            .with_pace(Duration::ZERO);
+        let first = first_item(&client).await;
+        assert!(
+            matches!(&first, Some(Err(BinanceDataError::IpBanned { retry_after })) if just_under(*retry_after, 300)),
+            "418 must yield IpBanned with the ban's time left, got {first:?}"
+        );
+        assert!(just_under(client.weight_pool().cooldown_remaining(), 300));
+        server.join().expect("mock server panicked");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_naming_no_wait_holds_for_the_default() {
+        for (status, default_secs) in [(429, 10), (418, 120)] {
+            let (url, server) = spawn_mock(vec![refusal(status, None)]);
+            let client = BinanceHistoricalClient::futures()
+                .with_base_url(url)
+                .with_pace(Duration::ZERO);
+            let first = first_item(&client).await;
+            let retry_after = match first {
+                Some(Err(
+                    BinanceDataError::RateLimited { retry_after }
+                    | BinanceDataError::IpBanned { retry_after },
+                )) => retry_after,
+                other => panic!("{status} must end the stream with a refusal, got {other:?}"),
+            };
+            assert!(
+                just_under(retry_after, default_secs),
+                "{status}: {retry_after:?}"
+            );
+            server.join().expect("mock server panicked");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_holds_back_every_client_sharing_the_pool() {
+        let (url, server) = spawn_mock(vec![refusal(429, Some(60))]);
+        let refused = BinanceHistoricalClient::spot()
+            .with_base_url(url)
+            .with_pace(Duration::ZERO);
+        let other = BinanceHistoricalClient::spot()
+            .with_base_url("http://127.0.0.1:9")
+            .with_weight_pool(Arc::clone(refused.weight_pool()));
+        assert!(matches!(
+            first_item(&refused).await,
+            Some(Err(BinanceDataError::RateLimited { .. }))
+        ));
+        server.join().expect("mock server panicked");
+        // The other client sends nothing: its base URL would fail with Http if it did.
+        let held = first_item(&other).await;
+        assert!(
+            matches!(&held, Some(Err(BinanceDataError::RateLimited { retry_after })) if just_under(*retry_after, 60)),
+            "a cooldown over the sleep cap must refuse unsent, got {held:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_cooldown_is_waited_through_before_the_page() {
+        let (url, server) = spawn_mock(vec![ok(page([BASE_MS]))]);
+        let client = BinanceHistoricalClient::spot()
+            .with_base_url(url)
+            .with_pace(Duration::ZERO);
+        client.weight_pool().hold_for(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let candles = client
+            .collect_candles(
+                "BTCUSDT",
+                CandleInterval::Min1,
+                ms(BASE_MS + MIN_MS),
+                ms(BASE_MS + MIN_MS),
+            )
+            .await
+            .unwrap();
+        assert_eq!(candles.len(), 1);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        server.join().expect("mock server panicked");
+    }
+
+    #[tokio::test]
+    async fn the_reported_weight_pauses_routine_requests_near_the_limit() {
+        for (used, pauses) in [(5_399, false), (5_400, true)] {
+            let (url, server) = spawn_mock(vec![MockResponse {
+                used_weight: Some(used),
+                ..ok(page([BASE_MS]))
+            }]);
+            let client = BinanceHistoricalClient::spot()
+                .with_base_url(url)
+                .with_pace(Duration::ZERO);
+            client
+                .collect_candles(
+                    "BTCUSDT",
+                    CandleInterval::Min1,
+                    ms(BASE_MS + MIN_MS),
+                    ms(BASE_MS + MIN_MS),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                client.weight_pool().pause_remaining().is_some(),
+                pauses,
+                "{used} of 6,000"
+            );
+            server.join().expect("mock server panicked");
+        }
+    }
+
+    #[test]
+    fn each_surface_starts_with_its_own_pool_at_binances_limit() {
+        let spot = BinanceHistoricalClient::spot();
+        assert_eq!(spot.weight_pool().limit(), 6_000);
+        assert_eq!(spot.weight_pool().name(), "Binance spot /api");
+        let futures = BinanceHistoricalClient::futures();
+        assert_eq!(futures.weight_pool().limit(), 2_400);
+        assert_eq!(futures.weight_pool().name(), "Binance USD-M futures /fapi");
+        assert!(!Arc::ptr_eq(
+            spot.weight_pool(),
+            BinanceHistoricalClient::spot().weight_pool()
+        ));
+        assert!(
+            Arc::ptr_eq(spot.weight_pool(), spot.clone().weight_pool()),
+            "clones share it"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must count per minute")]
+    fn a_pool_not_counting_per_minute_is_refused() {
+        let pool = Arc::new(RequestWeightPool::new(
+            "test",
+            6_000,
+            Duration::from_secs(10),
+        ));
+        let _ = BinanceHistoricalClient::spot().with_weight_pool(pool);
     }
 
     // --- Transport ---------------------------------------------------------------------------
