@@ -28,6 +28,11 @@ impl CapturedLog {
 
 /// Capture `WARN` and above on this thread until the guard drops. A `#[tokio::test]` runs on one
 /// thread, so this sees every event of code it awaits inline.
+// Only the Alpaca and Hyperliquid tests capture warnings; an IBKR-only build has none.
+#[cfg_attr(
+    not(any(feature = "alpaca", feature = "hyperliquid")),
+    allow(dead_code)
+)]
 pub(crate) fn capture_warnings() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
     capture_logs(tracing::Level::WARN)
 }
