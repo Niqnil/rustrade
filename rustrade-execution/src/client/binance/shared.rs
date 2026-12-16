@@ -8026,6 +8026,25 @@ mod tests {
         assert!(!waits(&other, RequestKind::Order).await);
     }
 
+    /// With no shared pool, the order-request budget's cooldown part is the cap of the pool
+    /// `new_shared` would make for either pool, so the budget cannot drift from that pool's cap.
+    /// With a shared pool, it is that pool's own cap.
+    #[test]
+    fn the_budgets_cooldown_cap_is_the_pools() {
+        for pool in [WeightPool::Spot, WeightPool::Sapi] {
+            assert_eq!(
+                max_cooldown_sleep(None),
+                pool.new_shared().max_cooldown_sleep(),
+                "{pool:?}"
+            );
+        }
+        let shared = Arc::new(
+            RequestWeightPool::new("test", 6_000, Duration::from_secs(60))
+                .with_max_cooldown_sleep(Duration::from_secs(3)),
+        );
+        assert_eq!(max_cooldown_sleep(Some(&shared)), Duration::from_secs(3));
+    }
+
     /// A shared pool's own cooldown cap decides what is too long to wait for, so the tracker's
     /// checks agree with the pool's wait.
     #[tokio::test]

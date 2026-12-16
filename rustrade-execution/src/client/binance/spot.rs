@@ -1031,14 +1031,14 @@ impl BinanceSpot {
     async fn clear_ws_api(&self) {
         // release the write lock before awaiting disconnect. Taking `ws` under the lock then
         // dropping the lock means `get_ws_api()` can establish a new session concurrently while the
-        // old TCP connection is being torn down (two- connection window). This is safe: each
+        // old TCP connection is being torn down (two-connection window). This is safe: each
         // `WebsocketApi` holds fully independent connection state (separate auth sessions, separate
         // TCP sockets). No duplicate events are received on both connections because the user data
         // stream subscription lives only on the connection_manager WS session, not on the ws_api
         // order session managed here. Awaiting inline (rather than spawning) bounds task
         // accumulation under rapid retries during a network partition: a disconnect that outlasts
-        // `WS_DISCONNECT_WAIT` continues in a task the guard spawns, which binance-sdk bounds to 30
-        // s.
+        // `WS_DISCONNECT_WAIT` continues in a task the guard spawns, which binance-sdk bounds to
+        // 30 s.
         let ws = {
             let mut guard = self.ws_api.write().await;
             guard.take()
