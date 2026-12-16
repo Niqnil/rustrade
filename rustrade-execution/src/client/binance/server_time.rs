@@ -54,14 +54,19 @@ const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// `retries + 1` attempts of `timeout` each, with waits of `backoff` × 1, 2, … `retries - 1`
 /// between some of them.
 pub(crate) fn read_timeout(rest: &ConfigurationRestApi) -> Duration {
-    let retries = u64::from(rest.retries);
+    read_budget(rest.timeout, rest.retries, rest.backoff)
+}
+
+/// [`read_timeout`] for a REST client with `timeout` and `backoff` in milliseconds and `retries`,
+/// without building its configuration.
+pub(crate) fn read_budget(timeout: u64, retries: u32, backoff: u64) -> Duration {
+    let retries = u64::from(retries);
     let attempts = retries.saturating_add(1);
     // backoff × (1 + 2 + … + (retries - 1)).
     let waits = retries.saturating_mul(retries.saturating_sub(1)) / 2;
-    let millis = rest
-        .timeout
+    let millis = timeout
         .saturating_mul(attempts)
-        .saturating_add(rest.backoff.saturating_mul(waits));
+        .saturating_add(backoff.saturating_mul(waits));
     Duration::from_millis(millis).saturating_add(READ_TIMEOUT_MARGIN)
 }
 

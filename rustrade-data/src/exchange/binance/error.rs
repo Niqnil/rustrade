@@ -1,9 +1,10 @@
 //! Error type for the Binance historical klines REST client.
 //!
-//! Modelled on `MassiveError` (the `massive` feature's REST error): the
-//! library surfaces these errors **without** automatic retry, reconnection, or
-//! adaptive backoff. The consumer decides how to handle rate limits and API
-//! failures (see [`BinanceDataError::RateLimited`] for the resume contract).
+//! The library surfaces these errors **without** automatic retry or reconnection. Before each page
+//! the client waits on its request-weight pool (see
+//! [`BinanceHistoricalClient`](crate::exchange::binance::historical::BinanceHistoricalClient#rate-limits)),
+//! and a refusal ends the stream: the consumer decides when to resume (see
+//! [`BinanceDataError::RateLimited`] for the resume contract).
 //!
 //! It is deliberately a **dedicated** type rather than a new variant on the
 //! shared [`DataError`](crate::error::DataError) — that shared enum derives
@@ -21,21 +22,29 @@ use std::time::Duration;
 /// `Connector`, not here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinanceDataError {
-    /// Rate limited by the API (HTTP `429`) or IP-banned for repeat violations
-    /// (HTTP `418`). Carries the optional `Retry-After` duration parsed from the
-    /// response header.
+    /// Rate limited: Binance refused a page with HTTP `429`, or the client's request-weight pool
+    /// holds a cooldown longer than it sleeps through, so the page was not sent. `retry_after`
+    /// is the time left on the pool's cooldown, which covers the wait Binance sent.
     ///
     /// # Contract
     ///
-    /// The historical `Stream` **yields this error and ends** — it does **not**
-    /// wait, retry, or run a process-global limiter. The consumer owns
-    /// retry/backoff and **resumes** losslessly by re-invoking `fetch_candles`
-    /// with `start` advanced to `last_close_time + 1ms` (the next candle's open).
-    /// The `[start, end]` range is `close_time`-inclusive, so resuming exactly at
-    /// the last `close_time` would re-yield that final candle; the `+1ms` step
-    /// skips it without leaving a gap (pagination keys off `open_time`, and
-    /// `open ≡ close − interval`).
-    RateLimited { retry_after: Option<Duration> },
+    /// The historical `Stream` **yields this error and ends**; it does not retry. Wait
+    /// `retry_after`, then **resume** losslessly by re-invoking `fetch_candles` with `start`
+    /// advanced to `last_close_time + 1ms` (the next candle's open). The `[start, end]` range is
+    /// `close_time`-inclusive, so resuming exactly at the last `close_time` would re-yield that
+    /// final candle; the `+1ms` step skips it without leaving a gap (pagination keys off
+    /// `open_time`, and `open ≡ close − interval`).
+    RateLimited { retry_after: Duration },
+
+    /// IP-banned: Binance refused a page with HTTP `418`, which it sends to an IP that kept
+    /// sending after a `429`. A ban lasts from 2 minutes to 3 days, and grows with each repeat.
+    /// `retry_after` is the time left on the pool's cooldown, which covers the wait Binance sent
+    /// (2 minutes when it sent none).
+    ///
+    /// The stream yields this error and ends, as for
+    /// [`RateLimited`](Self::RateLimited), and resumes the same way. Every request sent from the
+    /// IP before the ban ends lengthens it, so wait out `retry_after` in full.
+    IpBanned { retry_after: Duration },
 
     /// API returned a non-success, non-rate-limit response (e.g. `400 Invalid
     /// symbol`, `400 Invalid interval`).
@@ -57,11 +66,10 @@ impl std::fmt::Display for BinanceDataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BinanceDataError::RateLimited { retry_after } => {
-                write!(f, "Binance rate limited")?;
-                if let Some(duration) = retry_after {
-                    write!(f, " (retry after {:?})", duration)?;
-                }
-                Ok(())
+                write!(f, "Binance rate limited (retry after {retry_after:?})")
+            }
+            BinanceDataError::IpBanned { retry_after } => {
+                write!(f, "Binance IP banned (retry after {retry_after:?})")
             }
             BinanceDataError::Api { status, message } => {
                 write!(f, "Binance API error ({}): {}", status, message)
@@ -93,5 +101,23 @@ impl From<reqwest::Error> for BinanceDataError {
         BinanceDataError::Http {
             message: err.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_displays_its_kind_and_wait() {
+        let wait = Duration::from_secs(120);
+        assert_eq!(
+            BinanceDataError::IpBanned { retry_after: wait }.to_string(),
+            "Binance IP banned (retry after 120s)"
+        );
+        assert_eq!(
+            BinanceDataError::RateLimited { retry_after: wait }.to_string(),
+            "Binance rate limited (retry after 120s)"
+        );
     }
 }

@@ -110,7 +110,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 
 [dependencies]
 # Rustrade Ecosystem
-rustrade-integration = { workspace = true, features = ["channel", "collection", "corporate-action", "error", "protocol", "serde", "subscription", "stream"] }
+rustrade-integration = { workspace = true, features = ["channel", "collection", "corporate-action", "error", "protocol", "rate-limit", "serde", "subscription", "stream"] }
 rustrade-instrument = { workspace = true }
 rustrade-macro = { workspace = true }
 

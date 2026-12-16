@@ -52,15 +52,16 @@ use super::shared::{
     AbortOnDropStream, BINANCE_MAX_TRADES, BINANCE_TIME_IN_FORCE, BinanceOrderType,
     BinanceTimeInForce, CONNECT_TIMEOUT_SECS, CallerText, DEFAULT_REST_TIMEOUT, Disconnect,
     DisconnectOnDrop, ExecutionReport, FILL_RECOVERY_TIMEOUT_SECS, HEARTBEAT_TIMEOUT_SECS,
-    HandshakeRefusal, MyTradesFrom, ORDER_EXECUTIONS_BUDGET, ORDER_REST_TIMEOUT_MS,
-    OpenOrderListing, PlacementResponse, RateLimitTracker, RequestKind, SharedDedupCache,
-    UnhandledEvents, UnrecoveredFills, UnsubscribeOnDrop, UserDataFrame, WeightPool,
-    account_position_time, answer_time, binance_filled_qty, classify_order_kind_tif,
-    classify_rest_order_error, classify_rest_query_error, classify_rest_symbol_query_error,
-    classify_ws_order_error, convert_ended_order, convert_execution_report,
-    convert_open_order_listing, convert_open_order_owned_symbol, convert_order_report,
-    dedup_key_from_event, disconnect_error, disconnect_lookback, drop_after, gap_failed, gap_time,
-    is_duplicate, is_unknown_order, log_unhandled_event, log_unrecognised_frame, new_dedup_cache,
+    HandshakeRefusal, MyTradesFrom, ORDER_EXECUTIONS_BUDGET, ORDER_REQUEST_TIMEOUT_MS,
+    OpenOrderListing, OrderRequestBudget, PlacementResponse, REST_BACKOFF_MS, REST_RETRIES,
+    RateLimitTracker, RequestKind, SharedDedupCache, UnhandledEvents, UnrecoveredFills,
+    UnsubscribeOnDrop, UserDataFrame, WS_DISCONNECT_WAIT, WeightPool, account_position_time,
+    answer_time, binance_filled_qty, classify_order_kind_tif, classify_rest_order_error,
+    classify_rest_query_error, classify_rest_symbol_query_error, classify_ws_order_error,
+    convert_ended_order, convert_execution_report, convert_open_order_listing,
+    convert_open_order_owned_symbol, convert_order_report, dedup_key_from_event, disconnect_error,
+    disconnect_lookback, drop_after, gap_failed, gap_time, is_duplicate, is_unknown_order,
+    log_unhandled_event, log_unrecognised_frame, max_cooldown_sleep, new_dedup_cache,
     parse_user_data_frame, placed_order_state, recovered_order_cids, recovered_order_totals,
     response_decode_error, rest_agent, rest_call_with_retry, rest_read_with_retry, retry_or_end,
     sdk_timeout_ms, trailing_params, unix_ms, unreadable_answer,
@@ -133,6 +134,7 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
 use std::{
@@ -194,6 +196,8 @@ pub struct BinanceSpotConfig {
     /// tightly, as an execution manager does with its `request_timeout`, ends it unsent, and the
     /// manager handles its outcome as unknown. After a `-1021` the read comes before the refusal
     /// is returned, so such a bound turns that refusal into an unknown outcome.
+    /// [`order_request_budget`](Self::order_request_budget) gives the most an order or cancel
+    /// request can take, these waits included, for such a bound to be checked against.
     ///
     /// A host far from Binance or behind an HTTPS proxy, which needs TCP, the proxy's `CONNECT`
     /// and the TLS handshake before a request on a new connection is sent, may need more than
@@ -205,6 +209,12 @@ pub struct BinanceSpotConfig {
         deserialize_with = "crate::client::duration_millis::deserialize"
     )]
     pub rest_timeout: Duration,
+
+    /// The spot request-weight pool (REST `/api` and the WebSocket API) this client follows, set
+    /// with [`with_spot_weight_pool`](Self::with_spot_weight_pool) to share it with other clients
+    /// on the same IP. `None`, the default, gives the client a pool of its own. Not deserialised.
+    #[serde(skip)]
+    spot_weight_pool: Option<Arc<RequestWeightPool>>,
 }
 
 /// Serde default for [`BinanceSpotConfig::testnet`]: an absent `testnet` field deserializes to the
@@ -226,6 +236,10 @@ impl std::fmt::Debug for BinanceSpotConfig {
             .field("pre_send_rules", &self.pre_send_rules)
             .field("server_time_sync", &self.server_time_sync)
             .field("rest_timeout", &self.rest_timeout)
+            .field(
+                "spot_weight_pool",
+                &self.spot_weight_pool.as_ref().map(|pool| pool.name()),
+            )
             .finish()
     }
 }
@@ -246,6 +260,7 @@ impl BinanceSpotConfig {
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
+            spot_weight_pool: None,
         }
     }
 
@@ -264,12 +279,67 @@ impl BinanceSpotConfig {
         self
     }
 
+    /// Follow `pool` for Binance's spot request weight, in place of a pool of the client's own.
+    ///
+    /// Binance meters spot request weight per IP, across REST `/api` and the WebSocket API. Give
+    /// every client in this process that draws on it the same pool ([`spot_weight_pool`] makes
+    /// one), so that a rate-limit refusal any of them receives holds the others back before they
+    /// send, and the weight any response reports pauses all of their queries near the limit.
+    /// Requests from other processes on the IP count only through the weight Binance reports.
+    ///
+    /// Make the pool with [`spot_weight_pool`], and never pass the `/sapi` pool: the two count
+    /// different requests against different limits. A pool built by hand must count per minute,
+    /// as Binance does, and its own pause threshold, clock slack and cooldown cap apply in place
+    /// of the defaults the client documents.
+    ///
+    /// # Panics
+    /// If `pool`'s window is not a minute.
+    ///
+    /// [`spot_weight_pool`]: crate::client::binance::spot_weight_pool
+    #[must_use]
+    pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
+        self.spot_weight_pool = Some(super::shared::per_minute(pool));
+        self
+    }
+
     /// Set how long one attempt at a REST request other than a cancel-replace may take
     /// ([`rest_timeout`](Self::rest_timeout)).
     #[must_use]
     pub fn with_rest_timeout(mut self, rest_timeout: Duration) -> Self {
         self.rest_timeout = rest_timeout;
         self
+    }
+
+    /// An upper bound on how long an order, cancel, amend or cancel-replace request can take inside
+    /// a client built from this config before it returns, part by part (see [`OrderRequestBudget`]
+    /// for what it counts and what it does not).
+    ///
+    /// A caller that bounds these requests from outside, such as an execution manager's
+    /// `request_timeout`, should allow at least [`total`](OrderRequestBudget::total): a shorter
+    /// bound can end a request the client would have finished, leaving a sent order's outcome
+    /// unknown. Orders, cancels and amends go over the WebSocket API, and a cancel-replace over
+    /// REST with retries after rate-limit refusals, so each part is the most any of them takes, and
+    /// no single request reaches the total: a WebSocket API request has no retries, and a
+    /// cancel-replace no connect.
+    /// The cooldown is that of the weight pool the client follows
+    /// ([`with_spot_weight_pool`](Self::with_spot_weight_pool)).
+    #[must_use]
+    pub fn order_request_budget(&self) -> OrderRequestBudget {
+        let server_time_read = if self.server_time_sync {
+            server_time::read_budget(
+                sdk_timeout_ms(self.rest_timeout),
+                REST_RETRIES,
+                REST_BACKOFF_MS,
+            )
+        } else {
+            Duration::ZERO
+        };
+        OrderRequestBudget::new(
+            max_cooldown_sleep(self.spot_weight_pool.as_ref()),
+            server_time_read,
+            Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            WS_DISCONNECT_WAIT,
+        )
     }
 
     /// Create a config targeting Binance Spot's **production** endpoints.
@@ -284,6 +354,7 @@ impl BinanceSpotConfig {
             pre_send_rules: PreSendRules::default(),
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
+            spot_weight_pool: None,
         }
     }
 
@@ -438,6 +509,10 @@ impl WsApiUnavailable {
 /// through a ban that can last days. A REST 418 (an IP ban) is never retried in place. The
 /// WebSocket API names the end of a ban as a time on Binance's clock, which the client measures
 /// against the local clock, plus 1 s, so keep the host's clock synchronised.
+///
+/// These waits are the client's own unless its config shares a pool with other clients
+/// ([`BinanceSpotConfig::with_spot_weight_pool`]): then a cooldown or a pause any of them starts
+/// holds this client back too.
 ///
 /// The account stream follows the same rule. It does not open, or reconnect, during a cooldown:
 /// it waits out one of 10 s or less, without spending a reconnect attempt, and a longer one fails
@@ -655,7 +730,7 @@ impl BinanceSpot {
     /// The REST client for order requests sent over REST, a cancel-replace: to the same API as
     /// [`build_rest`](Self::build_rest)'s and stamped on the same clock.
     ///
-    /// Each request is bounded by [`ORDER_REST_TIMEOUT_MS`], the WS-API session's wait for an
+    /// Each request is bounded by [`ORDER_REQUEST_TIMEOUT_MS`], the WS-API session's wait for an
     /// order's answer, as a cancel-replace stands in for two such requests. And none is sent
     /// again: the SDK re-sends a request whose answer it could not read, which for an order the
     /// venue may have acted on.
@@ -675,7 +750,7 @@ impl BinanceSpot {
         signing: Option<&SigningClock>,
     ) -> ConfigurationRestApiBuilder {
         Self::rest_config_builder(config, signing)
-            .timeout(ORDER_REST_TIMEOUT_MS)
+            .timeout(ORDER_REQUEST_TIMEOUT_MS)
             .retries(0)
     }
 
@@ -689,6 +764,8 @@ impl BinanceSpot {
             .api_key(config.api_key.clone())
             .api_secret(config.secret_key.clone())
             .timeout(sdk_timeout_ms(config.rest_timeout))
+            .retries(REST_RETRIES)
+            .backoff(REST_BACKOFF_MS)
             .agent(rest_agent());
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
@@ -857,9 +934,12 @@ impl BinanceSpot {
         config: &BinanceSpotConfig,
         signing: Option<&SigningClock>,
     ) -> ConfigurationWebsocketApi {
+        // The wait for an order's answer is set here, not left to the SDK's default, so that the
+        // order-request budget states it.
         let mut builder = ConfigurationWebsocketApi::builder()
             .api_key(config.api_key.clone())
-            .api_secret(config.secret_key.clone());
+            .api_secret(config.secret_key.clone())
+            .timeout(ORDER_REQUEST_TIMEOUT_MS);
         if let Some(signing) = signing {
             builder = builder.timestamp_provider(signing.provider());
         }
@@ -876,12 +956,12 @@ impl BinanceSpot {
     /// If the previous session was cleared (due to a connectivity error),
     /// establishes a new connection.
     ///
-    /// Every order and cancel comes through here, so it first waits out a rate-limit cooldown,
-    /// as REST requests do: Binance counts the WS API against the same limits, and a request
-    /// sent during a ban lengthens it. A cooldown with more than `MAX_COOLDOWN_SLEEP` left fails
-    /// at once with the time left. Nor does it connect during a cooldown that another request
-    /// started meanwhile: a handshake then counts against the limit that set it. A handshake
-    /// Binance refuses with 429 or 418 starts a cooldown, so REST calls back off too.
+    /// Every order and cancel comes through here, so it first waits out a rate-limit cooldown, as
+    /// REST requests do: Binance counts the WS API against the same limits, and a request sent
+    /// during a ban lengthens it. A cooldown with more than the weight pool's `max_cooldown_sleep`
+    /// left fails at once with the time left. Nor does it connect during a cooldown that another
+    /// request started meanwhile: a handshake then counts against the limit that set it. A
+    /// handshake Binance refuses with 429 or 418 starts a cooldown, so REST calls back off too.
     async fn get_ws_api(&self) -> Result<WebsocketApi, WsApiUnavailable> {
         if let Err(cooldown) = self.rate_limiter.wait_if_blocked(RequestKind::Order).await {
             return Err(WsApiUnavailable::RateLimited {
@@ -949,26 +1029,25 @@ impl BinanceSpot {
     /// Clear the cached WS session after a connectivity error, so the next
     /// `get_ws_api()` call establishes a fresh connection.
     async fn clear_ws_api(&self) {
-        // release the write lock before awaiting disconnect. Taking `ws` under
-        // the lock then dropping the lock means `get_ws_api()` can establish a new
-        // session concurrently while the old TCP connection is being torn down (two-
-        // connection window). This is safe: each `WebsocketApi` holds fully independent
-        // connection state (separate auth sessions, separate TCP sockets). No duplicate
-        // events are received on both connections because the user data stream
-        // subscription lives only on the connection_manager WS session, not on the
-        // ws_api order session managed here.
-        // Awaiting inline (rather than spawning) bounds task accumulation under rapid retries
-        // during a network partition: a disconnect that outlasts the 5 s wait continues in a
-        // task the guard spawns, which binance-sdk bounds to 30 s.
+        // release the write lock before awaiting disconnect. Taking `ws` under the lock then
+        // dropping the lock means `get_ws_api()` can establish a new session concurrently while the
+        // old TCP connection is being torn down (two-connection window). This is safe: each
+        // `WebsocketApi` holds fully independent connection state (separate auth sessions, separate
+        // TCP sockets). No duplicate events are received on both connections because the user data
+        // stream subscription lives only on the connection_manager WS session, not on the ws_api
+        // order session managed here. Awaiting inline (rather than spawning) bounds task
+        // accumulation under rapid retries during a network partition: a disconnect that outlasts
+        // `WS_DISCONNECT_WAIT` continues in a task the guard spawns, which binance-sdk bounds to
+        // 30 s.
         let ws = {
             let mut guard = self.ws_api.write().await;
             guard.take()
         };
         if let Some(ws) = ws {
             // On timeout the dropped guard spawns the disconnect again, in the background.
-            match tokio::time::timeout(Duration::from_secs(5), ws.disconnect()).await {
+            match tokio::time::timeout(WS_DISCONNECT_WAIT, ws.disconnect()).await {
                 Ok(Err(e)) => warn!(%e, "BinanceSpot failed to disconnect stale WS session"),
-                Err(_) => warn!("BinanceSpot WS disconnect timed out (5s)"),
+                Err(_) => warn!(wait = ?WS_DISCONNECT_WAIT, "BinanceSpot WS disconnect timed out"),
                 Ok(Ok(())) => {}
             }
         }
@@ -1352,8 +1431,11 @@ impl ExecutionClient for BinanceSpot {
         let server_time = signing.map(|signing| {
             ServerTime::new(signing, read_server_time(Arc::clone(&rest)), read_timeout)
         });
-        let rate_limiter =
-            Arc::new(RateLimitTracker::new(WeightPool::Spot).with_server_time(server_time));
+        let rate_limiter = Arc::new(
+            RateLimitTracker::new(WeightPool::Spot)
+                .with_weight_pool(config.spot_weight_pool.clone())
+                .with_server_time(server_time),
+        );
         let rules = Arc::new(RulesLoader::new(
             config.pre_send_rules,
             Arc::clone(&rest),
@@ -1584,12 +1666,15 @@ impl ExecutionClient for BinanceSpot {
                 // Awaiting the disconnect inline (rather than leaving it to the guard's drop)
                 // ensures the socket is cleaned up before returning Err, matching the pattern
                 // used in clear_ws_api.
-                match tokio::time::timeout(Duration::from_secs(5), initial_ws.disconnect()).await {
+                match tokio::time::timeout(WS_DISCONNECT_WAIT, initial_ws.disconnect()).await {
                     Ok(Err(de)) => {
                         warn!(%de, "BinanceSpot failed to disconnect WS after subscribe failure")
                     }
                     Err(_) => {
-                        warn!("BinanceSpot WS disconnect timed out (5s) after subscribe failure")
+                        warn!(
+                            wait = ?WS_DISCONNECT_WAIT,
+                            "BinanceSpot WS disconnect timed out after subscribe failure"
+                        )
                     }
                     Ok(Ok(())) => {}
                 }
@@ -7316,6 +7401,57 @@ mod tests {
         })
     }
 
+    /// A WS-API session that drops while a cancel waits for its answer fails the cancel as a
+    /// connectivity error once the answer's wait ends, and the client lets go of the session, so
+    /// the next request connects afresh. The answer's wait is short and the SDK's own reconnect
+    /// delay long, so only the client's next request can open the second connection.
+    #[tokio::test]
+    async fn a_session_dropped_under_a_cancel_is_let_go() {
+        use futures::StreamExt as _;
+        let connections = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let url = ws_server({
+            let connections = Arc::clone(&connections);
+            move |stream| {
+                let connections = Arc::clone(&connections);
+                async move {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    // Read the request, then drop the connection without answering.
+                    let _ = ws.next().await;
+                }
+            }
+        })
+        .await;
+        let mut client = client_with_ws_api(url.clone());
+        client.ws_handle = SpotWsApi::from_config(
+            ConfigurationWebsocketApi::builder()
+                .api_key("key")
+                .api_secret("secret")
+                .ws_url(url)
+                .timeout(300)
+                .reconnect_delay(60_000)
+                .build()
+                .unwrap(),
+        );
+        let instrument = InstrumentNameExchange::new("BTCUSDT");
+
+        for connected in 1..=2 {
+            let response = client.cancel_order(cancel_request(&instrument)).await;
+            assert!(
+                matches!(&response.state, Err(UnindexedOrderError::Connectivity(_))),
+                "{:?}",
+                response.state
+            );
+            assert!(
+                client.ws_api.read().await.is_none(),
+                "the dropped session is let go"
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), connected);
+        }
+    }
+
     /// A cancel on an open WS-API session honours a cooldown too: one too long to sleep through
     /// rejects it unsent, with the time left as its wait.
     #[tokio::test]
@@ -9135,7 +9271,7 @@ mod tests {
         let order = BinanceSpot::order_rest_config_builder(&config, None)
             .build()
             .unwrap();
-        assert_eq!(order.timeout, ORDER_REST_TIMEOUT_MS);
+        assert_eq!(order.timeout, ORDER_REQUEST_TIMEOUT_MS);
         assert_eq!(order.retries, 0);
     }
 
@@ -9154,10 +9290,10 @@ mod tests {
             (rest.timeout, order.timeout)
         };
         let config = BinanceSpotConfig::new("key".into(), "secret".into());
-        assert_eq!(timeouts(&config), (5_000, ORDER_REST_TIMEOUT_MS));
+        assert_eq!(timeouts(&config), (5_000, ORDER_REQUEST_TIMEOUT_MS));
 
         let config = config.with_rest_timeout(Duration::from_millis(12_500));
-        assert_eq!(timeouts(&config), (12_500, ORDER_REST_TIMEOUT_MS));
+        assert_eq!(timeouts(&config), (12_500, ORDER_REQUEST_TIMEOUT_MS));
     }
 
     /// `rest_timeout` is read from whole milliseconds under `rest_timeout_ms`, and is 5 s when
@@ -9172,8 +9308,61 @@ mod tests {
         assert_eq!(config.rest_timeout, Duration::from_secs(8));
     }
 
-    /// The WS-API session signs as the REST clients do, and connects over this crate's TLS rather
-    /// than the SDK's default.
+    /// The order-request budget's parts at the defaults (5 s `rest_timeout`, server-time sync on,
+    /// a pool of the client's own): a 10 s cooldown, a 24 s server-time read, the 15 s WS-API
+    /// connect, the 5 s answer, the read again after a `-1021` (longer than the 5 s disconnect),
+    /// and three rate-limit retries of a cancel-replace at 10 s + 5 s each: 123 s.
+    #[test]
+    fn the_order_request_budget_counts_every_wait_at_the_defaults() {
+        let budget = BinanceSpotConfig::new("key".into(), "secret".into()).order_request_budget();
+        let secs = Duration::from_secs;
+        assert_eq!(
+            budget,
+            OrderRequestBudget {
+                cooldown: secs(10),
+                server_time_read: secs(24),
+                connect: secs(15),
+                request: secs(5),
+                after_failure: secs(24),
+                rate_limit_retries: secs(45),
+            }
+        );
+        assert_eq!(budget.total(), secs(123));
+    }
+
+    /// The budget follows the config: its server-time read is the one the client is given for its
+    /// `rest_timeout`, none without server-time sync (the disconnect wait is then the longest
+    /// after a failure), and the cooldown is the shared pool's.
+    #[test]
+    fn the_order_request_budget_follows_the_config() {
+        let config = BinanceSpotConfig::new("key".into(), "secret".into())
+            .with_rest_timeout(Duration::from_millis(2_500));
+        let rest = BinanceSpot::build_rest_config(BinanceSpot::rest_config_builder(&config, None));
+        assert_eq!(
+            config.order_request_budget().server_time_read,
+            server_time::read_timeout(&rest)
+        );
+
+        let config = config.with_server_time_sync(false);
+        let budget = config.order_request_budget();
+        assert_eq!(budget.server_time_read, Duration::ZERO);
+        assert_eq!(budget.after_failure, WS_DISCONNECT_WAIT);
+
+        let pool = Arc::new(
+            rustrade_integration::rate_limit::RequestWeightPool::new(
+                "test",
+                6_000,
+                Duration::from_secs(60),
+            )
+            .with_max_cooldown_sleep(Duration::from_secs(3)),
+        );
+        let budget = config.with_spot_weight_pool(pool).order_request_budget();
+        assert_eq!(budget.cooldown, Duration::from_secs(3));
+        assert_eq!(budget.rate_limit_retries, Duration::from_secs(3 * (3 + 5)));
+    }
+
+    /// The WS-API session signs as the REST clients do, waits `ORDER_REQUEST_TIMEOUT_MS` for an
+    /// answer, and connects over this crate's TLS rather than the SDK's default.
     #[test]
     fn the_ws_api_session_signs_alike_and_takes_the_crate_tls() {
         let config = BinanceSpotConfig::new("key".into(), "secret".into());
@@ -9183,6 +9372,7 @@ mod tests {
             assert_eq!(built.api_key.as_deref(), Some("key"));
             assert_eq!(built.api_secret.as_deref(), Some("secret"));
             assert_eq!(built.timestamp_provider.is_some(), signing.is_some());
+            assert_eq!(built.timeout, ORDER_REQUEST_TIMEOUT_MS);
             assert!(
                 built.agent.is_some(),
                 "the WS-API session keeps the SDK's default TLS (does the test host have system CA \
@@ -9262,6 +9452,29 @@ mod tests {
             "NOPEUSDT",
             SymbolOnly
         ));
+    }
+
+    /// A client given a shared spot weight pool follows it: a cooldown another client records
+    /// there holds this one back, and one this client records holds the others. Without one, a
+    /// client keeps a pool of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_follows_the_spot_weight_pool_it_is_given() {
+        let config =
+            BinanceSpotConfig::testnet("key".into(), "secret".into()).with_server_time_sync(false);
+        let shared = crate::client::binance::spot_weight_pool();
+        let client = BinanceSpot::new(config.clone().with_spot_weight_pool(Arc::clone(&shared)));
+        shared.hold_for(Duration::from_secs(3));
+        assert_eq!(
+            client.rate_limiter.cooldown_remaining(),
+            Some(Duration::from_secs(3))
+        );
+        client
+            .rate_limiter
+            .on_rate_limited(Some(Duration::from_secs(7)));
+        assert_eq!(shared.cooldown_remaining(), Some(Duration::from_secs(7)));
+
+        let own = BinanceSpot::new(config);
+        assert_eq!(own.rate_limiter.cooldown_remaining(), None);
     }
 
     /// `new` keeps the client's signing clock read from Binance's server time, unless

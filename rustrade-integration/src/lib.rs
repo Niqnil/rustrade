@@ -82,6 +82,9 @@ pub mod protocol;
 #[cfg(feature = "metric")]
 pub mod metric;
 
+#[cfg(feature = "rate-limit")]
+pub mod rate_limit;
+
 /// Defines a [`SubscriptionId`](subscription::SubscriptionId) new type representing a unique
 /// `SmolStr` identifier for a data stream (market data, account data) that has been
 /// subscribed to.

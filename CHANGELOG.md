@@ -24,13 +24,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A simulated venue refuses an order carrying venue options, or fills it as the order beneath
   them** (`rustrade-execution`, #882). `MockExecutionConfig::venue_options`
   (`VenueOptionsPolicy`: `Refused` by default, or `FilledAsBase`) says which. `FilledAsBase`
-  fills the order as if it carried no options, so its fills can differ from the
-  live venue's: an algo such as Adaptive works the order over time, inside the spread.
+  fills the order as if it carried no options, so its fills can differ from the live venue's: an
+  algo such as Adaptive works the order over time, inside the spread.
+
+- **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
+  feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request
+  weight per IP across every caller behind it. `rate_limit::RequestWeightPool` follows one such
+  limit for any venue that reports the weight used: the weight last reported, a pause for routine
+  requests once it nears the limit (90% by default) until the window ends, and a cooldown after a
+  rate-limit refusal that every request waits for (`wait`, `observe_used`, `hold_for`,
+  `pause_for`, `used`, `cooldown_remaining`). The Binance clients now keep their rate-limit state
+  in one: `BinanceSpotConfig::with_spot_weight_pool`, and `BinanceMarginConfig::with_spot_weight_pool`
+  and `with_sapi_weight_pool`, make a client follow a pool the caller shares
+  (`client::binance::spot_weight_pool` and `sapi_weight_pool` make one with Binance's documented
+  limits). A refusal any client sharing it receives then holds the others back before they send,
+  and the weight any response reports pauses all of their queries. A caller's own requests can
+  wait on it and report to it too. Without one, each client keeps a pool of its own, as before.
+  A shared pool's own cooldown cap (`max_cooldown_sleep`) decides which cooldowns a client
+  sleeps through; a pool given to a Binance client must count per minute (the config builders
+  panic otherwise).
+
+- **How long a Binance order or cancel can take, for a caller's bound** (`rustrade-execution`,
+  feature `binance`, #1265). `BinanceSpotConfig::order_request_budget()` and
+  `BinanceMarginConfig::order_request_budget()` return an `OrderRequestBudget`: the longest each
+  wait inside the client can take before an order or cancel request returns, and its `total()`. The
+  waits are the rate-limit cooldown slept through, the server-time read before a signed request,
+  the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
+  WebSocket API session's close after a transport error, and the retries after rate-limit
+  refusals. A caller that bounds these requests, such as an execution manager's `request_timeout`,
+  can check its bound against `total()` instead of copying the client's figures: below it, a
+  request the client would have finished can be cut short, and a sent order's outcome left unknown.
+  At the defaults (5 s `rest_timeout`, server-time sync on) it is 123 s on spot, whose
+  cancel-replace is sent over REST and retried, and 108 s on margin. It does not count loading a
+  symbol's order rules, which an order with `pre_send_rules` enforced can wait on (#1266). The spot
+  client now sets its WebSocket API's wait for an answer (5 s) and both clients their REST retries
+  (3, 1 s apart times the retry's number) themselves, at binance-sdk's defaults, so the budget
+  states the client's own figures.
 
 ### Changed
 
 - **Breaking:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
   algo as IB names it), so a struct literal of it needs one.
+
+- **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP
+  ban from a throttle** (`rustrade-data`, #1260). `BinanceHistoricalClient` now keeps a
+  `RequestWeightPool` for its surface (spot 6,000 per minute, USD-M futures `/fapi` 2,400), its own
+  unless `with_weight_pool` gives one to share; `weight_pool()` hands it out. To share spot weight
+  with the execution crate's Binance clients too, pass all of them one pool from
+  `rustrade_execution::client::binance::spot_weight_pool()`. Before each page it waits while the
+  weight Binance last reported (`x-mbx-used-weight-1m`, read from every response) is at 90% of the
+  limit or more, until that minute ends, and through a cooldown of up to 10 s; with a longer
+  cooldown it sends nothing and yields `RateLimited`. A `429` or `418` now starts a cooldown for
+  every client sharing the pool (`Retry-After`, or 10 s and 2 minutes without one) before the stream
+  yields and ends, as before. A `418` now yields the new
+  `BinanceDataError::IpBanned { retry_after }` in place of `RateLimited`. Both carry the time left
+  on the pool's cooldown as a plain `Duration`, no longer an `Option`, so a `429` without
+  `Retry-After` now reports 10 s, not `None`.
+  Migration: read `retry_after` as a `Duration`, match `IpBanned` wherever `BinanceDataError` is
+  matched exhaustively, and wait its `retry_after` in full before resuming, since a request sent
+  during a ban lengthens it. A backfill near the limit now pauses for up to a minute instead of
+  drawing a `429`. `with_weight_pool` panics on a pool that does not count per minute.
+
+- **The Binance clients' rate-limit log lines name the weight pool** (`rustrade-execution`,
+  #1260): a cooldown starts with the warning "Rate-limit cooldown started" and the pause near the
+  limit logs "Request weight near the limit, pausing routine requests until the window ends", each
+  with a `pool` field (`Binance spot /api` or `Binance /sapi IP weight`), in place of "Binance
+  entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
+  pausing queries until the next minute".
 
 ## [0.25.0] - 2026-12-15
 

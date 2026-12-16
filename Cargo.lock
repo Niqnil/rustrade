@@ -4642,6 +4642,7 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "jiff",
+ "parking_lot",
  "pin-project",
  "prost",
  "reqwest 0.13.5",
