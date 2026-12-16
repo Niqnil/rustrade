@@ -2138,8 +2138,8 @@ impl ExecutionClient for BinanceSpot {
     /// together, and the new order gets an order id of its own.
     ///
     /// Declines, leaving the group to be sequenced, a pair on two symbols, an open the plain
-    /// [`open_order`](Self::open_order) would refuse unsent for its kind, time in force or margin
-    /// effect, and a cancel whose venue id does not read as Binance's numeric id. An open the
+    /// [`open_order`](Self::open_order) would refuse unsent for its kind, time in force, margin
+    /// effect or venue options, and a cancel whose venue id does not read as Binance's numeric id. An open the
     /// symbol's rules refuse is caught after the cancel-replace is chosen: the cancel is then sent
     /// alone, and the open answered with the rules' refusal, as when sequenced.
     ///

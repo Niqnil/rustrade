@@ -3549,9 +3549,8 @@ impl ExecutionClient for IbkrClient {
     /// # Venue options
     /// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options) may carry
     /// [`IbkrOrderOptions`](crate::order::venue_options::IbkrOrderOptions), such as an
-    /// [IB algo](crate::order::venue_options::IbAlgo) to work the order; options for another
-    /// venue are refused unsent with [`OrderError::UnsupportedVenueOptions`], and so is an algo on
-    /// a combo. IB answers an algo it refuses for the order with an error that rejects it, such as
+    /// [IB algo](crate::order::venue_options::IbAlgo) to work the order; an algo on a combo is
+    /// refused unsent with [`OrderError::UnsupportedVenueOptions`]. IB answers an algo it refuses for the order with an error that rejects it, such as
     /// 442 for an order routed to a named exchange. An algo order sent outside regular trading
     /// hours is held until the session opens: this client never lets an order work outside them.
     ///
