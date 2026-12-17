@@ -559,6 +559,49 @@ mod tests {
         assert!(matches!(err, IndexError::ExchangeIndex(_)));
     }
 
+    // An exchange miss names the exchange sought and lists at most 20 of those held.
+    #[test]
+    fn an_exchange_miss_lists_at_most_twenty_exchanges() {
+        let exchanges = [
+            ExchangeId::BinanceFuturesCoin,
+            ExchangeId::BinanceFuturesUsd,
+            ExchangeId::BinanceMargin,
+            ExchangeId::BinanceOptions,
+            ExchangeId::BinancePortfolioMargin,
+            ExchangeId::BinanceSpot,
+            ExchangeId::BinanceUs,
+            ExchangeId::Bitazza,
+            ExchangeId::Bitfinex,
+            ExchangeId::Bitflyer,
+            ExchangeId::Bitget,
+            ExchangeId::Bitmart,
+            ExchangeId::BitmartFuturesUsd,
+            ExchangeId::Bitmex,
+            ExchangeId::Bitso,
+            ExchangeId::Bitstamp,
+            ExchangeId::Bitvavo,
+            ExchangeId::Bithumb,
+            ExchangeId::BybitPerpetualsUsd,
+            ExchangeId::BybitSpot,
+            ExchangeId::Cexio,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, exchange)| Keyed::new(ExchangeIndex(index), exchange))
+        .collect::<Vec<_>>();
+        assert_eq!(exchanges.len(), 21);
+
+        let Err(IndexError::ExchangeIndex(message)) =
+            find_exchange_by_exchange_id(&exchanges, &ExchangeId::Kraken)
+        else {
+            panic!("expected an ExchangeIndex miss");
+        };
+        assert!(message.contains("Exchange: kraken "), "{message}");
+        assert!(message.contains("binance_futures_coin"), "{message}");
+        assert!(message.ends_with(", ... and 1 more]"), "{message}");
+        assert!(!message.contains("cexio"), "{message}");
+    }
+
     #[test]
     fn test_private_find_asset_by_exchange_and_name_internal() {
         let assets = vec![
@@ -859,8 +902,9 @@ mod tests {
     fn a_name_before_between_or_after_the_listed_ones_misses() {
         let indexed = IndexedInstruments::new(scrambled_instruments());
         for exchange in indexed.exchanges().iter().map(|keyed| keyed.value) {
-            // Before the first, between two (`n000` and `n001` are listed, on different
-            // exchanges), and after the last of each exchange's names.
+            // Before the first and after the last of each exchange's names, and names that sort
+            // between two listed ones: on Kraken between its own `n000` and `n003`, elsewhere
+            // before the exchange's first.
             for name in ["", "a", "n000a", "n0005", "z"] {
                 let name = InstrumentNameInternal::new(name);
                 assert!(

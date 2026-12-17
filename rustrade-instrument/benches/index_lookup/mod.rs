@@ -5,9 +5,11 @@
 //!
 //! - `by_name/<n>`: one `find_instrument_index` per instrument, the whole collection in a
 //!   scrambled order, as a caller does when it resolves every contract of a book by name from a
-//!   list in no particular order. Reported per lookup.
-//! - `by_index/<n>`: one `find_instrument` per instrument, in a scrambled order. Reported per
-//!   lookup.
+//!   list in no particular order.
+//! - `by_index/<n>`: one `find_instrument` per instrument, in a scrambled order.
+//!
+//!   Each iteration of these two is `n` lookups, so `time:` is the whole pass: read the `thrpt:`
+//!   line, or divide by `n`, for the cost of one.
 //! - `miss/<n>`: one `find_instrument_index` of a name the collection does not hold, error message
 //!   included, as a caller that asks whether a contract is listed pays it.
 //! - `build_chain/<n>`: `IndexedInstruments::new` over an option chain: `n` contracts on one
@@ -15,7 +17,9 @@
 //! - `build_equities/<n>`: `IndexedInstruments::new` over `n` equities, each its own base asset,
 //!   so the collection holds `n + 1` assets and every instrument resolves its assets among them.
 //! - `name/<case>`: `InstrumentNameInternal::new` of a 32-byte OCC-style name, already lowercase
-//!   (`lowercase`) or not (`uppercase`).
+//!   (`lowercase`) or not (`uppercase`). The timing includes a few nanoseconds of the batch's own
+//!   iteration and output write, and the input's drop is a reference-count decrement, not the free
+//!   a caller passing a fresh name would pay.
 //!
 //! The chain's names are OCC-style option symbols behind the venue prefix
 //! (`alpaca_broker-spy261218c00580000`), longer than `SmolStr` keeps inline, as real contract names

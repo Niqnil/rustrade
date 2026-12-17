@@ -92,9 +92,9 @@ pub struct Instrument<ExchangeKey, AssetKey> {
     /// Declared **last** by convention, not by necessity. No field's position decides how
     /// instruments are numbered: `IndexedInstrumentsBuilder::try_build` sorts by
     /// `(exchange, name_internal)` explicitly, and rejects a duplicate `name_internal`, so in any
-    /// collection that builds, that key alone orders two distinct instruments, and the derived
-    /// `Ord` of the later fields, this one among them, only breaks ties between exact duplicates.
-    /// Last is simply the least surprising place for it.
+    /// collection that builds, that key alone orders two distinct instruments. The derived `Ord` of
+    /// the later fields, this one among them, would only order two instruments sharing the key,
+    /// which the build rejects. Last is simply the least surprising place for it.
     ///
     /// `default = "Option::default"` rather than a bare `default`: the bare form makes serde infer
     /// an `ExchangeKey: Default` bound on the whole `Deserialize` impl, which `Keyed<ExchangeIndex,
@@ -469,7 +469,7 @@ mod tests {
     /// `IndexedInstrumentsBuilder::try_build` sorts by `(exchange, name_internal)` first (see the
     /// field's docs).
     #[test]
-    fn data_venue_sorts_last_so_it_renumbers_no_existing_collection() {
+    fn data_venue_is_compared_after_every_other_field() {
         // Identical up to `spec`, which is declared BEFORE `data_venue`. `Option: None < Some`, so
         // each field on its own would order these opposite ways: `spec` puts the specless
         // instrument first, `data_venue` puts the venueless one first. Only one of them can decide,

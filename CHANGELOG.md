@@ -94,7 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A lookup miss lists at most 20 entries** (`rustrade-instrument`, #1280). The error of a
   `find_instrument_index`, `find_asset_index` or `find_exchange_index` miss named every
   instrument, asset or exchange of the collection; it now lists the first 20 and how many more
-  there are. The lookups by index no longer build their error message on a hit.
+  there are. No lookup builds its error message on a hit any more.
 - **`InstrumentNameInternal::new` and `AssetNameInternal::new` copy only a name that needs
   lowercasing** (`rustrade-instrument`, #1279). A lowercase ASCII name, such as
   `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
