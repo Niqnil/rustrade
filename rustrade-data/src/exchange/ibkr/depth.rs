@@ -8,14 +8,13 @@ use crate::{
     books::{Asks, Bids, Level, OrderBook, OrderBookSide, OrderBookTimes},
     subscription::book::OrderBookEvent,
 };
-use ibapi::market_data::realtime::{MarketDepth, MarketDepths};
+use ibapi::market_data::realtime::{DepthOperation, DepthSide, MarketDepth, MarketDepths};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 
 use super::decimal_from_f64;
 
 /// IB API depth operation: delete level at price
-const IB_DEPTH_OP_DELETE: i32 = 2;
 
 /// Aggregates IB market depth updates into OrderBook snapshots.
 ///
@@ -62,6 +61,8 @@ impl DepthAggregator {
                 None
             }
             MarketDepths::Reset => Some(self.on_venue_reset(time_received)),
+            // The subscription's worker ends on it, naming the contract to request instead.
+            MarketDepths::Reroute(_) => None,
         }
     }
 
@@ -77,7 +78,7 @@ impl DepthAggregator {
 
         // For delete operations, size is irrelevant and may be NaN.
         // Only validate size for insert/update operations.
-        let size = if depth.operation == IB_DEPTH_OP_DELETE {
+        let size = if depth.operation == DepthOperation::Delete {
             Decimal::ZERO
         } else {
             decimal_from_f64(depth.size)?
@@ -85,13 +86,13 @@ impl DepthAggregator {
 
         // IB API: side 0=Ask, 1=Bid (per EWrapper.updateMktDepth documentation)
         match depth.side {
-            0 => self.update_asks(price, size),
-            1 => self.update_bids(price, size),
-            other => {
+            DepthSide::Ask => self.update_asks(price, size),
+            DepthSide::Bid => self.update_bids(price, size),
+            other @ DepthSide::Unknown(_) => {
                 // Unknown side from IB: skip to avoid corrupting book state.
                 // IB protocol is stable so this branch should never execute.
                 tracing::warn!(
-                    side = other,
+                    side = ?other,
                     price = %price,
                     "Unknown IB depth side, skipping"
                 );
@@ -185,8 +186,8 @@ mod tests {
     fn depth(side: i32, operation: i32, price: f64, size: f64) -> MarketDepths {
         MarketDepths::MarketDepth(MarketDepth {
             position: 0,
-            operation,
-            side,
+            operation: DepthOperation::from(operation),
+            side: DepthSide::from(side),
             price,
             size,
         })

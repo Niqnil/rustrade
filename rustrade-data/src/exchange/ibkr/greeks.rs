@@ -65,7 +65,7 @@ mod tests {
         use ibapi::contracts::OptionComputation;
 
         TickTypes::OptionComputation(OptionComputation {
-            field: TickType::ModelOption,
+            tick_type: TickType::ModelOption,
             tick_attribute: Some(1),
             delta,
             gamma,

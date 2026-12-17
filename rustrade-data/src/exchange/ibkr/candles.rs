@@ -122,7 +122,8 @@ impl From<IbkrLiveBarSize> for BarSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum IbkrBarSource {
-    /// Trade prices, with volume and trade count.
+    /// Trade prices, with volume and trade count. Crypto contracts stream through this too: IB's
+    /// aggregated-trades series, which it serves for historical crypto bars, cannot be streamed.
     Trades,
     /// The bid/ask midpoint. No volume or trade count.
     MidPoint,
@@ -130,9 +131,6 @@ pub enum IbkrBarSource {
     Bid,
     /// Ask prices. No volume or trade count.
     Ask,
-    /// Aggregated trades, which IB requires for crypto contracts in place of
-    /// [`Trades`](Self::Trades).
-    AggTrades,
 }
 
 impl From<IbkrBarSource> for WhatToShow {
@@ -142,7 +140,6 @@ impl From<IbkrBarSource> for WhatToShow {
             IbkrBarSource::MidPoint => WhatToShow::MidPoint,
             IbkrBarSource::Bid => WhatToShow::Bid,
             IbkrBarSource::Ask => WhatToShow::Ask,
-            IbkrBarSource::AggTrades => WhatToShow::AggTrades,
         }
     }
 }
@@ -311,7 +308,6 @@ mod tests {
             (IbkrBarSource::MidPoint, WhatToShow::MidPoint),
             (IbkrBarSource::Bid, WhatToShow::Bid),
             (IbkrBarSource::Ask, WhatToShow::Ask),
-            (IbkrBarSource::AggTrades, WhatToShow::AggTrades),
         ];
         for (source, what_to_show) in pairs {
             assert_eq!(WhatToShow::from(source), what_to_show);

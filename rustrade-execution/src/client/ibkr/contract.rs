@@ -1,7 +1,7 @@
 //! Contract builders for IB integration.
 
 use crate::error::ConnectivityError;
-use ibapi::contracts::{Contract, Currency, Exchange, OptionRight, SecurityType, Symbol};
+use ibapi::contracts::{Contract, Currency, Exchange, Expiry, OptionRight, SecurityType, Symbol};
 use thiserror::Error;
 
 /// Reasons a [`ContractConfig`](super::ContractConfig) cannot be mapped to a
@@ -125,6 +125,18 @@ pub fn stock_contract(symbol: &str, exchange: &str, currency: &str) -> Contract 
         .build()
 }
 
+/// `text` as the contract's expiry, sent as written: a `YYYYMMDD` date or `YYYYMM` month as one,
+/// any other text as is, and an empty one as none.
+fn expiry_as_written(text: &str) -> Option<Expiry> {
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        text.parse()
+            .unwrap_or_else(|_| Expiry::Unknown(text.to_owned())),
+    )
+}
+
 /// Build a futures contract.
 pub fn futures_contract(
     symbol: &str,
@@ -134,8 +146,8 @@ pub fn futures_contract(
 ) -> Contract {
     Contract {
         symbol: Symbol::new(symbol),
-        security_type: SecurityType::Future,
-        last_trade_date_or_contract_month: last_trade_date.to_string(),
+        security_type: Some(SecurityType::Future),
+        last_trade_date_or_contract_month: expiry_as_written(last_trade_date),
         exchange: Exchange::new(exchange),
         currency: Currency::new(currency),
         ..Default::default()
@@ -171,9 +183,9 @@ pub fn option_contract(
         })?;
     Ok(Contract {
         symbol: Symbol::new(symbol),
-        security_type: SecurityType::Option,
-        last_trade_date_or_contract_month: last_trade_date.to_string(),
-        strike,
+        security_type: Some(SecurityType::Option),
+        last_trade_date_or_contract_month: expiry_as_written(last_trade_date),
+        strike: Some(strike),
         right: Some(right),
         exchange: Exchange::new(exchange),
         currency: Currency::new(currency),
@@ -185,7 +197,7 @@ pub fn option_contract(
 pub fn forex_contract(symbol: &str, currency: &str) -> Contract {
     Contract {
         symbol: Symbol::new(symbol),
-        security_type: SecurityType::ForexPair,
+        security_type: Some(SecurityType::ForexPair),
         exchange: Exchange::new("IDEALPRO"),
         currency: Currency::new(currency),
         ..Default::default()

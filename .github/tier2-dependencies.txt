@@ -16,7 +16,7 @@
 # cannot land while leaving this record behind. CI cannot verify that the re-verification a
 # pinned entry mandates was actually performed — only that this file was not left untouched.
 
-ibapi=5.8.0  # 2026-12-08 | Financial protocol, community-maintained, no official SDK. Latest re-verification: the =5.8.0 record below (git a9fcc45afb6a5b756d8fdf8505a1f8a9ba03c1fa; standing properties 1-5 hold). The rest of this line is the 3.2.0->3.3.0 review: all four properties recorded at 3.2.0 re-verified and still hold: zero unsafe (also no transmute/from_raw/extern "C"/asm!; holds by inspection, not by lint — upstream has no #![forbid(unsafe_code)]), no build.rs, dependency tree byte-identical vs 3.2.0 (both Cargo.toml and Cargo.lock differ by the version line alone; 9 direct deps under our `default-features = false, features = ["sync"]` selection, unchanged), still only a caller-supplied TWS socket (reconnect reuses the caller's address — no fallback host, no telemetry) + the opt-in local recorder dir (IBAPI_RECORDING_DIR; recorder.rs byte-identical). Env set unchanged (IBAPI_RECORDING_DIR, IBAPI_TIMEZONE_ALIASES); no process spawn, no obfuscation; published from git b140b312d1136d240f3b5651a89f4778e01aa222.
+ibapi=6.2.0  # 2026-12-17 | Financial protocol, community-maintained, no official SDK. Latest re-verification: the =6.2.0 record below (git 2dd48dfa2307d92b9687b9a098f28dbb1cb282fe; standing properties 1-5 hold, property 2 amended). The rest of this line is the 3.2.0->3.3.0 review: all four properties recorded at 3.2.0 re-verified and still hold: zero unsafe (also no transmute/from_raw/extern "C"/asm!; holds by inspection, not by lint — upstream has no #![forbid(unsafe_code)]), no build.rs, dependency tree byte-identical vs 3.2.0 (both Cargo.toml and Cargo.lock differ by the version line alone; 9 direct deps under our `default-features = false, features = ["sync"]` selection, unchanged), still only a caller-supplied TWS socket (reconnect reuses the caller's address — no fallback host, no telemetry) + the opt-in local recorder dir (IBAPI_RECORDING_DIR; recorder.rs byte-identical). Env set unchanged (IBAPI_RECORDING_DIR, IBAPI_TIMEZONE_ALIASES); no process spawn, no obfuscation; published from git b140b312d1136d240f3b5651a89f4778e01aa222.
 #   New in 3.3.0, reviewed: `src/config` — despite the name it reads NO local files and NO env vars. It wraps two TWS wire messages (ReqConfig=108/UpdateConfig=109) over the already-open socket, whose protobuf types already existed in 3.2.0. Version-gated, #[must_use] builder, not reachable during connect/handshake.
 #   NOTE (capability, not vulnerability): `update_config()` can write the gateway's own safety settings — read_only_api, the bypass_* order precautions, trusted_ips, allow_localhost_only, socket_port, master_client_id. rustrade does not call it and does not re-export it; keep it out of the wrapper surface unless there is a deliberate reason.
 #   Upstream BREAKING in a minor release: the `fundamental` module was removed (IBKR retired reqFundamentalData in TWS API 10.47). rustrade never used it — verified no reference to fundamental_data / FundamentalData / FundamentalReportType / TickType::FundamentalRatios.
@@ -628,6 +628,30 @@ ibapi=5.8.0  # 2026-12-08 | Financial protocol, community-maintained, no officia
 #     async connect's 30 s startup limit: not used or not compiled here. The blocking startup stall keeps its
 #     30 s limit with a new message; no code here matches the text.
 #   No public item the sync build uses was removed or changed signature; `Error` still #[non_exhaustive].
+#
+# Re-verified against the =6.2.0 crates.io source on 2026-12-16 (5.8.0 -> 6.2.0, a major bump). Published
+# 2026-12-06 by the same crates.io owner as every 5.x release, from git 2dd48dfa2307d92b9687b9a098f28dbb1cb282fe;
+# crate sha256 b3a8ec59d733f0275dff6cad08285968da897c85928ba50952b35558b2ebe823 (= Cargo.lock), matching the index.
+# Not yanked. Dependency requirements, `[features]`, edition 2021, rust-version 1.88 and `[lints]` identical to
+# 5.8.0. Cargo.lock: ibapi's version and checksum only, zero packages added or removed.
+#
+# Standing properties, all hold:
+#   1. ZERO unsafe, still by inspection (no #![forbid(unsafe_code)] upstream). An async-only `mem::forget` is
+#      not compiled under our `sync` selection.
+#   2. NO build.rs (`build = false`), no proc macros, no include_bytes!. AMENDED: new include_str! of the
+#      crate's own docs sit in `#[cfg(test)]` `common::test_utils` only, never in our build.
+#   3. DEPENDENCY TREE: 9 direct deps under `default-features = false, features = ["sync"]`, unchanged
+#      (byteorder, log, prost, serde, serde_json, thiserror, time, time-tz, crossbeam).
+#   4. NETWORK SURFACE: the caller's address only. `ClientBuilder::connector` is now blocking too; it only calls
+#      the caller's stream opener, on connect and on every reconnect. No fallback host, no telemetry, no process
+#      spawn, no obfuscation.
+#   5. ENV SURFACE: IBAPI_RECORDING_DIR, IBAPI_RAW_CAPTURE_DIR (the byte tap, transport/raw_capture.rs; already
+#      in 5.8.0), IBAPI_TIMEZONE_ALIASES. The package also ships inert `.claude/` and `CLAUDE.md` text files.
+#
+# Diff: 264 files, ~55 new modules (pacer, link state, notices, route table, connector), all TWS wire I/O over
+# the caller's socket. The API changes (renamed order and execution types, `SubscriptionItem::Gap`, new
+# `Reconnecting` / `TwsLinkLost` errors, `ConnectionReset` now meaning a write that may have reached TWS,
+# notice 404 a warning, default one-shot timeouts) are handled in the IBKR clients; see CHANGELOG.
 binance-sdk=81.2.0  # 2026-12-15 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery

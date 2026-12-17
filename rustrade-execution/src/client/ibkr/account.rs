@@ -349,17 +349,18 @@ fn entry_price(report: &ibapi::accounts::Position) -> Option<Decimal> {
             )
         })
         .ok()?;
-    let multiplier = Decimal::from_str(&contract.multiplier)
-        .ok()
+    let multiplier = contract
+        .multiplier
+        .and_then(|m| Decimal::try_from(m).ok())
         .filter(|m| m.is_sign_positive() && !m.is_zero());
-    match (multiplier, &contract.security_type) {
+    match (multiplier, contract.security_type.as_ref()) {
         (Some(multiplier), _) => average_cost.checked_div(multiplier),
-        (None, SecurityType::Stock | SecurityType::ForexPair) => Some(average_cost),
+        (None, Some(SecurityType::Stock | SecurityType::ForexPair)) => Some(average_cost),
         (None, security_type) => {
             warn!(
                 contract_id = contract.contract_id,
-                %security_type,
-                multiplier = %contract.multiplier,
+                ?security_type,
+                multiplier = ?contract.multiplier,
                 "IB sent no contract multiplier; leaving the entry price unset"
             );
             None
@@ -568,8 +569,8 @@ mod tests {
             account: account.to_string(),
             contract: ibapi::contracts::Contract {
                 contract_id: 42,
-                security_type,
-                multiplier: multiplier.to_string(),
+                security_type: Some(security_type),
+                multiplier: multiplier.parse().ok(),
                 ..Default::default()
             },
             position: quantity,

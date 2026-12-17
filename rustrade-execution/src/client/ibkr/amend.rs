@@ -102,6 +102,12 @@ fn read_amend_answer(
                 warn!(%notice, "IB notice during an amend");
                 continue;
             }
+            // Frames of the answer were lost, so whether IB made the amend is not known.
+            Some(Ok(SubscriptionItem::Gap(gap))) => {
+                return AmendAnswer::Unknown(ConnectivityError::Socket(format!(
+                    "IB's answer to the amend lost frames ({gap})"
+                )));
+            }
             Some(Err(error)) => Err(error),
         };
         if let Some(answer) = reader.read(event) {
@@ -193,7 +199,7 @@ impl<'a> AmendReader<'a> {
     fn read(&mut self, event: Result<PlaceOrder, ibapi::Error>) -> Option<AmendAnswer> {
         let ib_order_id = self.ib_order_id;
         match event {
-            Ok(PlaceOrder::OpenOrder(data)) if data.order_id == ib_order_id => {
+            Ok(PlaceOrder::OpenOrder(data)) if data.order.order_id == ib_order_id => {
                 let status = &data.order_state.status;
                 if is_cancelling(status) {
                     self.cancelling = true;
@@ -392,11 +398,10 @@ mod tests {
     /// The stop-limit IB holds: `quantity` triggering at `trigger` with limit `price`.
     fn sent(price: f64, quantity: f64, trigger: f64) -> Result<PlaceOrder, ibapi::Error> {
         Ok(PlaceOrder::OpenOrder(OrderData {
-            order_id: IB_ID,
             order: IbOrder {
                 order_id: IB_ID,
                 action: ibapi::orders::Action::Buy,
-                order_type: "STP LMT".to_owned(),
+                order_type: Some(ibapi::orders::OrderType::StopLimit),
                 total_quantity: quantity,
                 limit_price: Some(price),
                 aux_price: Some(trigger),
@@ -416,12 +421,12 @@ mod tests {
     }
 
     fn notice(code: i32, message: &str) -> Result<PlaceOrder, ibapi::Error> {
-        Err(ibapi::Error::Notice(ibapi::Notice {
+        Err(ibapi::Error::Notice(ibapi::notices::Notice {
             request_id: Some(IB_ID),
             code,
             message: message.to_owned(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }))
     }
 
@@ -483,10 +488,10 @@ mod tests {
     #[test]
     fn only_the_order_carrying_the_amends_values_answers_it() {
         let other_order = || match sent(100.0, 8.0, 99.0) {
-            Ok(PlaceOrder::OpenOrder(data)) => Ok(PlaceOrder::OpenOrder(OrderData {
-                order_id: IB_ID + 1,
-                ..data
-            })),
+            Ok(PlaceOrder::OpenOrder(mut data)) => {
+                data.order.order_id = IB_ID + 1;
+                Ok(PlaceOrder::OpenOrder(data))
+            }
             _ => unreachable!(),
         };
         let patch = AmendPatch::default().with_quantity(dec!(8));
@@ -872,12 +877,12 @@ mod tests {
                     _ => {
                         lefts.push(left);
                         clock.set(clock.get() + Duration::from_millis(5));
-                        Some(Ok(SubscriptionItem::Notice(ibapi::Notice {
+                        Some(Ok(SubscriptionItem::Notice(ibapi::notices::Notice {
                             request_id: Some(IB_ID),
                             code: 399,
                             message: "Warning: held".to_owned(),
                             error_time: None,
-                            advanced_order_reject_json: String::new(),
+                            advanced_order_reject_json: None,
                         })))
                     }
                 }
