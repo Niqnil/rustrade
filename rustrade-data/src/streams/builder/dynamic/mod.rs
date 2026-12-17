@@ -214,9 +214,10 @@ impl DynamicSubscribers {
 /// connector and kind.
 ///
 /// Which connectors it covers depends on the cargo features enabled: with `alpaca` it also
-/// requires [`AlpacaInstrument`], with `lse` [`LseInstrument`], with `massive`
-/// [`MassiveInstrument`], with `hyperliquid` [`HyperliquidInstrument`]. The three types above
-/// satisfy every combination.
+/// requires `AlpacaInstrument`, with `lse` `LseInstrument`, with `massive` `MassiveInstrument`,
+/// with `hyperliquid` `HyperliquidInstrument` (see [`DynamicAlpacaInstrument`],
+/// [`DynamicLseInstrument`], [`DynamicMassiveInstrument`] and [`DynamicHyperliquidInstrument`],
+/// which exist in every build). The three types above satisfy every combination.
 ///
 /// # Only this crate's instrument types implement it
 /// It is sealed: its supertrait lives in a private module, so no crate but this one can name it
@@ -227,7 +228,8 @@ impl DynamicSubscribers {
 /// this one. So the set of qualifying types is exactly the three above, in every build, whichever
 /// features any crate in the build enables. A custom instrument type streams through the typed
 /// [`Streams`](crate::streams::Streams) builder instead, for a connector whose identifier it can
-/// provide: [`LseInstrument`] is implementable for a downstream type, for example.
+/// provide: `LseInstrument`, behind the `lse` feature, is implementable for a downstream type, for
+/// example.
 pub trait DynamicInstrument: Route {}
 
 impl<Instrument> DynamicInstrument for Instrument where Instrument: Route {}
