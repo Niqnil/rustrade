@@ -138,8 +138,10 @@ pub fn generate_indexed_market_data_subscription_batches(
 /// # Errors
 /// [`DataError::Index`] for the first subscription whose base or quote asset is not registered on
 /// its exchange ([`IndexError::AssetIndex`]), or that no instrument matches
-/// ([`IndexError::InstrumentIndex`]). An unmatched subscription's error lists at most 20 of the
-/// indexed instruments, then how many more there are.
+/// ([`IndexError::InstrumentIndex`]). An unmatched subscription's error lists at most
+/// [`MISS_LISTED`] of the indexed instruments, then how many more there are.
+///
+/// [`MISS_LISTED`]: rustrade_instrument::index::MISS_LISTED
 ///
 /// # Arguments
 /// * `instruments` - Collection of `IndexedInstruments` used for indexing
@@ -471,8 +473,8 @@ mod tests {
         assert!(message.ends_with(", ... and 6 more]"), "{message}");
     }
 
-    // Two instruments that differ only by their names share a key: the lower index answers, as the first
-    // match of a scan did.
+    // Two instruments that differ only by their names share a key: the lower index answers, as the
+    // first match of a scan did.
     #[test]
     fn the_first_of_two_instruments_sharing_a_key_resolves() {
         let spot = |name: &str| Instrument::spot(ExchangeId::Ibkr, name, name, spy_usd(), None);
