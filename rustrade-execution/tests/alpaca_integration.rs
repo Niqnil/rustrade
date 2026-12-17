@@ -155,10 +155,13 @@ async fn flat_on_panic<T>(instrument: &InstrumentNameExchange, test: impl Future
         Ok(output) => output,
         Err(panic) => {
             eprintln!("{instrument}: the test failed; cancelling what rests before it ends");
-            let client = AlpacaClient::new(test_config());
-            let cleanup = AssertUnwindSafe(cancel_open_orders(&client, instrument))
-                .catch_unwind()
-                .await;
+            // The client is built inside the caught future too, so nothing in the cleanup can
+            // replace the test's own panic.
+            let cleanup = AssertUnwindSafe(async {
+                cancel_open_orders(&AlpacaClient::new(test_config()), instrument).await
+            })
+            .catch_unwind()
+            .await;
             if cleanup.is_err() {
                 eprintln!(
                     "{instrument}: the cleanup failed too; the paper account may not be flat"
