@@ -70,7 +70,7 @@ fn option_chain(n: usize) -> Vec<Instrument<ExchangeId, Asset>> {
         .map(|i| {
             // A stride coprime to `n` scatters the names, so the input is not presorted.
             let k = (i * 7_919) % n;
-            let right = if k % 2 == 0 { 'C' } else { 'P' };
+            let right = if k.is_multiple_of(2) { 'C' } else { 'P' };
             let expiry = 261_218 + (k / 2) / 500;
             let strike = 100_000 + ((k / 2) % 500) * 1_000;
             instrument("spy", format!("SPY{expiry}{right}{strike:08}"))

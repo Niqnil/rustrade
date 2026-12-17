@@ -941,6 +941,51 @@ mod tests {
         assert!(message.contains("usdt.e"), "{message}");
     }
 
+    // Distinct instruments, or assets, sharing a key are named in one order whichever was added
+    // first: the build sorts by every field after the key, so the same configuration always
+    // reports the same collision.
+    #[test]
+    fn a_name_collision_is_reported_the_same_whatever_the_order_added() {
+        let report = |first, second| {
+            format!(
+                "{:?}",
+                IndexedInstrumentsBuilder::default()
+                    .add_instrument(first)
+                    .add_instrument(second)
+                    .try_build()
+                    .expect_err("a collision must be rejected")
+            )
+        };
+
+        let btc_usdt = |name_exchange: &str| {
+            Instrument::spot(
+                ExchangeId::BinanceSpot,
+                "binance_spot-btc_usdt",
+                name_exchange,
+                Underlying::new(
+                    Asset::new_from_exchange("btc"),
+                    Asset::new_from_exchange("usdt"),
+                ),
+                None,
+            )
+        };
+        assert_eq!(
+            report(btc_usdt("BTCUSDT"), btc_usdt("BTC-USDT")),
+            report(btc_usdt("BTC-USDT"), btc_usdt("BTCUSDT"))
+        );
+
+        assert_eq!(
+            report(
+                spot_quoted_in("btc", "USDT"),
+                spot_quoted_in("eth", "usdt.e")
+            ),
+            report(
+                spot_quoted_in("eth", "usdt.e"),
+                spot_quoted_in("btc", "USDT")
+            )
+        );
+    }
+
     #[test]
     fn two_instruments_whose_name_exchange_differs_only_in_case_are_rejected() {
         let mut lower = aapl_on_ibkr("ibkr-aapl-cfd", aapl_cfd());
