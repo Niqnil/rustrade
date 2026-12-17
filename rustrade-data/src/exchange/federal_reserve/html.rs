@@ -180,7 +180,7 @@ mod tests {
         );
         assert_eq!(text("A&amp;B&nbsp;&#8211;&#x41;"), "A&B \u{2013}A");
         assert_eq!(text("&lt;b&gt; &quot;Q&apos;s&quot;"), "<b> \"Q's\"");
-        // A reference is read up to ten bytes, `&` and `;` included; a longer one is text.
+        // A reference is read up to eleven bytes, `&` and `;` included; a longer one is text.
         assert_eq!(text("&#00000065;"), "A");
         assert_eq!(text("&#000000065;"), "&#000000065;");
         // A number is digits alone, with no sign.
