@@ -45,7 +45,7 @@ async fn read_body_limited(
 /// The User-Agent the file-reading clients send: this crate and its version.
 pub(crate) const USER_AGENT: &str = concat!("rustrade-data/", env!("CARGO_PKG_VERSION"));
 
-/// Why [`get_file`] returned no file.
+/// Why a file or page was not returned.
 #[derive(Debug)]
 pub(crate) enum FileError {
     /// The request failed in transport, or the body was cut off midway.
@@ -81,10 +81,35 @@ pub(crate) enum FileError {
 ///
 /// Classifies every other answer as a [`FileError`] for the caller to map onto its own error type:
 /// what a status means (a missing file, a refusal) differs by provider.
+#[cfg(any(feature = "us-treasury", feature = "cboe"))]
 pub(crate) async fn get_file(
     http: &reqwest::Client,
     url: &str,
     limit: usize,
+) -> Result<Vec<u8>, FileError> {
+    get(http, url, limit, false).await
+}
+
+/// The whole body of a successful `GET` of `url`: a web page, read up to `limit` bytes.
+///
+/// As `get_file`, except that an HTML answer is what is asked for, so it is never a
+/// [`FileError::Page`].
+#[cfg(feature = "federal-reserve")]
+pub(crate) async fn get_page(
+    http: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>, FileError> {
+    get(http, url, limit, true).await
+}
+
+/// The body of a successful `GET` of `url`, read up to `limit` bytes: a page if `page`, else a
+/// file, for which an HTML answer is a [`FileError::Page`].
+async fn get(
+    http: &reqwest::Client,
+    url: &str,
+    limit: usize,
+    page: bool,
 ) -> Result<Vec<u8>, FileError> {
     use reqwest::header;
     let response = http.get(url).send().await.map_err(FileError::Transport)?;
@@ -116,7 +141,7 @@ pub(crate) async fn get_file(
             body,
         });
     }
-    if is_html(&content_type) {
+    if !page && is_html(&content_type) {
         return Err(FileError::Page { content_type });
     }
     let body = read_body_limited(response, limit)
@@ -125,7 +150,7 @@ pub(crate) async fn get_file(
             LimitedBodyError::TooLarge => FileError::TooLarge,
             LimitedBodyError::Transport(e) => FileError::Transport(e),
         })?;
-    if starts_like_markup(&body) {
+    if !page && starts_like_markup(&body) {
         return Err(FileError::Page {
             content_type: "text/html".to_owned(),
         });

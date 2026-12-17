@@ -103,7 +103,7 @@ pub(crate) async fn read_body_capped(
 
 /// Fetching a whole file (CSV or JSON) for the file-reading clients, and classifying every other
 /// answer.
-#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+#[cfg(any(feature = "us-treasury", feature = "cboe", feature = "federal-reserve"))]
 pub(crate) mod file;
 
 #[cfg(test)]
