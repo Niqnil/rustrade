@@ -203,3 +203,34 @@ pub fn forex_contract(symbol: &str, currency: &str) -> Contract {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An expiry is sent as written: a date or a month as one, any other text as is, and an
+    /// empty one as none.
+    #[test]
+    fn an_expiry_is_kept_as_written() {
+        assert_eq!(expiry_as_written(""), None);
+        for written in ["20261218", "202612", "20430504 16:00 Europe/London", "2026"] {
+            assert_eq!(
+                expiry_as_written(written).map(|expiry| expiry.to_string()),
+                Some(written.to_owned()),
+                "{written}"
+            );
+        }
+        assert!(matches!(
+            expiry_as_written("20261218"),
+            Some(Expiry::Date(_))
+        ));
+        assert!(matches!(
+            expiry_as_written("202612"),
+            Some(Expiry::Month(_))
+        ));
+        assert!(matches!(
+            expiry_as_written("2026"),
+            Some(Expiry::Unknown(text)) if text == "2026"
+        ));
+    }
+}

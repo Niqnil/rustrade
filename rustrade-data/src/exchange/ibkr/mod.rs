@@ -1152,7 +1152,8 @@ where
         rows: i32,
         worker: Worker<K>,
     ) -> Result<(), DataError> {
-        // A subscription with rows outside 1-20 is refused before it reaches a connection.
+        // The subscription's 1-20 row range is checked when it is built; this only narrows the
+        // type to the `u16` ibapi takes.
         let rows = u16::try_from(rows).map_err(|_| {
             DataError::Socket(format!(
                 "depth subscription {}: {rows} rows is not a row count",
@@ -1401,7 +1402,7 @@ trait BarFeed {
     fn next_within(&self, wait: std::time::Duration) -> Next;
 }
 
-impl BarFeed for ibapi::subscriptions::Subscription<HistoricalDataFrame> {
+impl BarFeed for ibapi::client::blocking::Subscription<HistoricalDataFrame> {
     fn next_now(&self) -> Next {
         next_from(self.try_next(), self.is_terminated(), true)
     }
@@ -1416,7 +1417,7 @@ impl BarFeed for ibapi::subscriptions::Subscription<HistoricalDataFrame> {
 /// What a look at a subscription returned, as a [`Next`]: `item`, else whether the subscription
 /// is `terminated`, else whether the look `waited_out` its wait. `ibapi` returns nothing before
 /// the wait is out, from a subscription it has not ended, only when the channel has closed (as
-/// read in `ibapi` 5.7's source: recheck on an upgrade).
+/// read in `ibapi` 6.2's source: recheck on an upgrade).
 fn next_from(
     item: Option<Result<SubscriptionItem<HistoricalDataFrame>, ibapi::Error>>,
     terminated: bool,
@@ -1613,8 +1614,9 @@ fn link_event(event: &NoticeEvent, link_down: &AtomicBool, down_at_open: bool) -
         NoticeEvent::Gap(gap) => Some(format!(
             "the IB notice stream has a gap ({gap}), so the link state is unknown"
         )),
+        // ibapi logs each one at `warn!` itself.
         NoticeEvent::DroppedFrame(frame) => {
-            warn!(%frame, "IB frame ibapi could not deliver");
+            debug!(%frame, "IB frame ibapi could not deliver");
             None
         }
     }
@@ -2124,6 +2126,46 @@ mod tests {
             error_time: None,
             advanced_order_reject_json: None,
         }
+    }
+
+    /// A subscription that lost items ends with the connection lost, so the stream starts its
+    /// subscriptions afresh, unless the connection's own close explains it.
+    #[test]
+    fn a_subscription_gap_reports_the_connection_lost() {
+        let lost = |closing| {
+            let (worker, mut rx) = worker("AAPL", closing);
+            worker.gap(Gap::Lagged { skipped: 3 });
+            rx.try_recv().ok()
+        };
+        assert!(matches!(
+            lost(false),
+            Some(Err(DataError::ConnectionLost { exchange: ExchangeId::Ibkr, reason }))
+                if reason.starts_with("quotes subscription AAPL: ")
+                    && reason.contains("lost items")
+        ));
+        assert!(lost(true).is_none());
+    }
+
+    /// A subscription IB reroutes to a CFD's underlying fails naming that contract, unless the
+    /// connection's own close explains its end.
+    #[test]
+    fn a_rerouted_subscription_names_the_underlying_to_request() {
+        let reroute = Reroute {
+            contract_id: 265598,
+            exchange: "SMART".to_owned(),
+        };
+        let sent = |closing| {
+            let (worker, mut rx) = worker("AAPL", closing);
+            worker.rerouted(&reroute);
+            rx.try_recv().ok()
+        };
+        assert!(matches!(
+            sent(false),
+            Some(Err(DataError::Socket(reason)))
+                if reason.starts_with("quotes subscription AAPL: ")
+                    && reason.contains("contract 265598 on SMART")
+        ));
+        assert!(sent(true).is_none());
     }
 
     #[test]

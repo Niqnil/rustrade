@@ -756,7 +756,10 @@ pub(crate) fn order_shape_from_ib(
     order: &Order,
     session_zone: Option<&TimeZone>,
 ) -> Result<OrderShape, String> {
-    let order_type = order.order_type.as_ref().map_or("", IbOrderType::as_str);
+    let order_type = order
+        .order_type
+        .as_ref()
+        .map_or("unreported", IbOrderType::as_str);
     let decimal = |value: Option<f64>, field: &str| -> Result<Decimal, String> {
         let value = value.ok_or_else(|| format!("{order_type} order without {field}"))?;
         Decimal::try_from(value).map_err(|e| format!("{order_type} order's {field} {value}: {e}"))

@@ -62,8 +62,8 @@ use crate::{
 };
 use fnv::FnvHashSet;
 use ibapi::{
-    client::blocking::{Client, Subscription},
-    notices::{NoticeEvent, NoticeStream},
+    client::blocking::{Client, NoticeStream, Subscription},
+    notices::NoticeEvent,
     orders::{ExecutionData, ExecutionFilter, Executions},
     subscriptions::SubscriptionItem,
 };
@@ -937,7 +937,8 @@ fn order_check_due(unchecked: &UncheckedOrders) -> bool {
 
 fn observe_notice(tracker: &mut GapTracker, event: &NoticeEvent) {
     match event {
-        NoticeEvent::DroppedFrame(frame) => warn!(%frame, "IB frame ibapi could not deliver"),
+        // ibapi logs each one at `warn!` itself.
+        NoticeEvent::DroppedFrame(frame) => debug!(%frame, "IB frame ibapi could not deliver"),
         _ => {
             if let Some(kind) = classify_event(event) {
                 info!(?event, "IBKR connectivity notice");

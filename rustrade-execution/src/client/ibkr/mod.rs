@@ -71,7 +71,7 @@
 //!
 //! # Fill fees
 //!
-//! A fill's [`Trade::fees`](crate::trade::Trade::fees) is the `commission` of the
+//! A fill's [`Trade::fees`](crate::trade::Trade::fees) is the `commission_and_fees` of the
 //! `CommissionAndFeesReport` IB sends for its execution, in that report's currency, unchanged. That
 //! figure includes the regulatory fees IB passes through and any tax IB charges on the commission
 //! itself, such as GST. Taxes IB bills separately from commissions, such as stamp duty or a
@@ -124,8 +124,10 @@
 //!
 //! `ibapi` reconnects its socket to TWS/Gateway by itself, with the same client ID.
 //! In-flight requests fail with `ConnectionReset` at the drop, and new sends are refused
-//! with `Reconnecting` until the reconnect completes. Order sends classify that as a transient
-//! [`OrderError::Connectivity`], and the account reads as a transient
+//! with `Reconnecting` until the reconnect completes. An open refused that way was not sent,
+//! so it fails with [`OrderError::NotPlaced`]; an open cut off by the drop may have reached
+//! TWS, so it fails with a transient [`OrderError::Connectivity`], whose outcome is unknown, as
+//! does a cancel or amend either way. The account reads fail with a transient
 //! [`ConnectivityError`] (see [Account read errors](#account-read-errors)). If the reconnect
 //! fails, `ibapi` shuts the client down.
 //!
@@ -2455,12 +2457,12 @@ impl IbkrClient {
                 (failed.into_iter().map(|(id, _)| id).collect(), suffix)
             };
 
-            // A later leg's send failed after the legs in `sent` were written:
-            // roll them back. A leg whose cancel was refused may be held at TWS,
-            // so it is unresolved. The failing leg itself is treated as never
-            // having reached TWS, as in `send_error`.
-            let leg_send_failure = |e: &ibapi::Error, message: String, sent: &[i32]| {
-                let (cancel_failed, rollback) = rollback(sent);
+            // A leg's send failed after the legs in `sent` were written: roll them back,
+            // with the failing leg too unless ibapi refused it before writing it (see
+            // `legs_to_roll_back`). A leg whose cancel was refused may be held at TWS, so
+            // it is unresolved.
+            let leg_send_failure = |e: &ibapi::Error, message: String, sent: &[i32], failing: i32| {
+                let (cancel_failed, rollback) = rollback(&legs_to_roll_back(e, sent, failing));
                 BracketFailure {
                     error: leg_send_error(e, message, &rollback),
                     unresolved: cancel_failed,
@@ -2471,10 +2473,12 @@ impl IbkrClient {
             let parent_sub = match client.place_order(parent_ib_id, &contract, &ib_orders[0]) {
                 Ok(s) => s,
                 Err(e) => {
-                    return Err(BracketFailure {
-                        error: send_error(&e, format!("parent order failed: {e}")),
-                        unresolved: Vec::new(),
-                    });
+                    return Err(leg_send_failure(
+                        &e,
+                        format!("parent order failed: {e}"),
+                        &[],
+                        parent_ib_id,
+                    ));
                 }
             };
 
@@ -2486,6 +2490,7 @@ impl IbkrClient {
                         &e,
                         format!("take_profit order failed: {e}"),
                         &[parent_ib_id],
+                        tp_ib_id,
                     ));
                 }
             };
@@ -2498,6 +2503,7 @@ impl IbkrClient {
                         &e,
                         format!("stop_loss order failed: {e}"),
                         &[parent_ib_id, tp_ib_id],
+                        sl_ib_id,
                     ));
                 }
             };
@@ -2707,7 +2713,20 @@ fn unresolved_legs<T, E>(
         .collect()
 }
 
-/// Classify a later bracket leg's send failure, after the legs sent before it
+/// The bracket legs to cancel after the send of leg `failing` failed with `e`: the legs in `sent`,
+/// written before it, and `failing` itself unless ibapi refused it before writing anything
+/// ([`ibapi::Error::is_unsent`]). Any other failure, such as a `ConnectionReset` that cut the
+/// write off, may have reached TWS; a stop-loss leg sent with `transmit` may even have
+/// released the whole bracket.
+fn legs_to_roll_back(e: &ibapi::Error, sent: &[i32], failing: i32) -> Vec<i32> {
+    let mut legs = sent.to_vec();
+    if !e.is_unsent() {
+        legs.push(failing);
+    }
+    legs
+}
+
+/// Classify a bracket leg's send failure, after the legs sent before it
 /// were rolled back. `rollback` is the suffix naming the cancels that could
 /// not be sent, empty when every cancel went out.
 ///
@@ -6021,6 +6040,29 @@ mod order_status_tests {
             unresolved_legs([(1, &rejected), (2, &accepted), (3, &accepted)], &[1, 2, 3]),
             vec![2, 3]
         );
+    }
+
+    /// A leg ibapi refused before writing it is not rolled back, as it never reached TWS; a leg
+    /// whose send failed any other way may have, so it is cancelled with the legs before it.
+    #[test]
+    fn a_leg_whose_send_may_have_reached_tws_is_rolled_back() {
+        assert_eq!(
+            legs_to_roll_back(&ibapi::Error::Reconnecting, &[1, 2], 3),
+            vec![1, 2]
+        );
+        assert_eq!(
+            legs_to_roll_back(&ibapi::Error::InvalidArgument("no".into()), &[], 1),
+            Vec::<i32>::new()
+        );
+        for e in [
+            ibapi::Error::ConnectionReset,
+            ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            ibapi::Error::Shutdown,
+        ] {
+            let label = e.to_string();
+            assert_eq!(legs_to_roll_back(&e, &[1, 2], 3), vec![1, 2, 3], "{label}");
+            assert_eq!(legs_to_roll_back(&e, &[], 1), vec![1], "{label}");
+        }
     }
 
     /// A later leg's send failure keeps `send_error`'s classification only when

@@ -69,7 +69,7 @@ use crate::{
     },
 };
 use ibapi::{
-    client::blocking::Client,
+    client::blocking::{Client, Subscription},
     contracts::{Contract, OptionChain, SecurityType},
     market_data::{
         IgnoreSize, TradingHours,
@@ -78,7 +78,7 @@ use ibapi::{
             tick_anchor::TickAnchor,
         },
     },
-    subscriptions::{Subscription, SubscriptionItem},
+    subscriptions::SubscriptionItem,
 };
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
@@ -407,6 +407,9 @@ impl IbkrHistoricalData {
     ///   request is not sent.
     /// - A `number_of_ticks` outside 1-1000 fails with `DataError::Socket`,
     ///   nothing sent.
+    /// - `ibapi` reads a size TWS did not send as `0.0`, so such a trade has a
+    ///   zero amount rather than being dropped. TWS sent a size on every
+    ///   historical tick probed.
     pub async fn fetch_historical_ticks(
         &self,
         request: HistoricalTickRequest,
@@ -496,6 +499,9 @@ impl IbkrHistoricalData {
     ///   request is not sent.
     /// - A `number_of_ticks` outside 1-1000 fails with `DataError::Socket`,
     ///   nothing sent.
+    /// - `ibapi` reads a size TWS did not send as `0.0`, so such a quote has a
+    ///   zero-size level rather than being dropped; with `ignore_size` every
+    ///   size is zero.
     pub async fn fetch_historical_bid_ask(
         &self,
         request: HistoricalTickRequest,
@@ -745,7 +751,10 @@ impl IbkrHistoricalData {
     ///
     /// # Errors
     ///
-    /// Returns `DataError::Socket` if IB rejects the request up front.
+    /// Returns `DataError::Socket` if IB rejects the request up front, and with nothing sent
+    /// when `exchange` is set for an underlying other than a future: the exchange names a
+    /// futures underlying's exchange, and IB answers any other underlying's request that names
+    /// one with an empty chain.
     ///
     /// [`DataError::RequestTimeout`] if IB gives no complete answer within the connection's
     /// [`request_timeout`](IbkrHistoricalDataConfig::request_timeout).
@@ -756,9 +765,7 @@ impl IbkrHistoricalData {
     /// disconnect) does **not** discard the entries already decoded: each entry
     /// is built from one complete IB message, so every received entry is valid
     /// in isolation. This method logs a `warn!`, ends enumeration, and sets
-    /// [`OptionChainResult::truncation_error`] on the returned value — the
-    /// same contract as [`fetch_historical_ticks`](Self::fetch_historical_ticks).
-    /// Check `truncation_error.is_none()` before treating the entry list as the
+    /// [`OptionChainResult::truncation_error`] on the returned value. Check `truncation_error.is_none()` before treating the entry list as the
     /// complete chain catalog.
     ///
     /// # Example
@@ -785,6 +792,7 @@ impl IbkrHistoricalData {
         security_type: SecurityType,
         contract_id: i32,
     ) -> Result<OptionChainResult, DataError> {
+        check_option_chain_exchange(exchange, &security_type)?;
         let deadline = deadline(self.request_timeout);
         let client = self.client.clone();
         let symbol = symbol.to_string();
@@ -797,17 +805,10 @@ impl IbkrHistoricalData {
         );
 
         let chains = tokio::task::spawn_blocking(move || {
-            // The exchange names a futures underlying's exchange. IB answers a stock's request
-            // that names one with an empty chain, so `ibapi` has no way to send it: refuse it.
+            // `check_option_chain_exchange` let an exchange through for a future only.
             let builder = match exchange.as_deref() {
-                Some(exchange) if security_type == SecurityType::Future => {
-                    client.futures_option_chain(symbol.as_str(), contract_id, exchange)
-                }
                 Some(exchange) => {
-                    return Err(DataError::Socket(format!(
-                        "fetch_option_chain: the exchange {exchange} applies only to a futures \
-                         underlying, not a {security_type:?} one"
-                    )));
+                    client.futures_option_chain(symbol.as_str(), contract_id, exchange)
                 }
                 None => client.option_chain(symbol.as_str(), security_type, contract_id),
             };
@@ -861,6 +862,25 @@ impl IbkrHistoricalData {
         })??;
 
         Ok(chains)
+    }
+}
+
+/// Refuses an option chain request naming an `exchange` for an underlying other than a future.
+///
+/// The exchange names a futures underlying's exchange. IB answers any other underlying's request
+/// that names one with an empty chain, so `ibapi` has no way to send it.
+fn check_option_chain_exchange(
+    exchange: Option<&str>,
+    security_type: &SecurityType,
+) -> Result<(), DataError> {
+    match exchange {
+        Some(exchange) if *security_type != SecurityType::Future => {
+            Err(DataError::Socket(format!(
+                "fetch_option_chain: the exchange {exchange} applies only to a futures \
+                 underlying, not a {security_type:?} one"
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1342,13 +1362,11 @@ fn tick_reply<T: TickTerminal>(
 
 /// Warn when a historical tick fetch returned fewer raw ticks than requested.
 ///
-/// With ibapi 3.1+, an explicit mid-stream IB error is surfaced as an `Err` on
-/// the tick iterator and logged separately by the fetch loop. This warning
-/// therefore covers the *residual* ambiguous case: the stream ended gracefully
-/// (end-of-data) with fewer than `requested` ticks, which is indistinguishable
-/// through the public API from a genuine end-of-data within the requested range.
+/// IB answers a tick request whole, and an error fails the request, so a short
+/// answer is IB's complete one: usually the end of the available history within
+/// the requested range.
 ///
-/// This is therefore a **best-effort, flag-for-investigation** signal, **not** a
+/// This is a **best-effort, flag-for-investigation** signal, **not** a
 /// precise error indicator: it fires on every legitimately short batch (e.g. the
 /// available history ends before `requested` ticks) as well as on truncation.
 /// Callers needing completeness guarantees should treat it as a prompt to retry
@@ -2107,6 +2125,26 @@ mod tests {
     #[test]
     fn a_tick_request_with_neither_has_no_anchor() {
         assert_eq!(tick_anchor(&tick_request(None, None)), None);
+    }
+
+    /// An exchange names a futures underlying's exchange, so it is refused for any other
+    /// underlying, and a request without one is sent for any.
+    #[test]
+    fn an_option_chain_exchange_is_taken_for_a_future_only() {
+        assert!(check_option_chain_exchange(Some("CME"), &SecurityType::Future).is_ok());
+        for security_type in [
+            SecurityType::Stock,
+            SecurityType::Index,
+            SecurityType::Future,
+        ] {
+            assert!(check_option_chain_exchange(None, &security_type).is_ok());
+        }
+        for security_type in [SecurityType::Stock, SecurityType::Index] {
+            assert!(matches!(
+                check_option_chain_exchange(Some("CBOE"), &security_type),
+                Err(DataError::Socket(reason)) if reason.contains("CBOE")
+            ));
+        }
     }
 
     // ========================================================================

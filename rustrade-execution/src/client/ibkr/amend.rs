@@ -835,6 +835,27 @@ mod tests {
         None
     }
 
+    /// Frames of the answer lost to a gap leave whether IB made the amend unknown, even after an
+    /// echo of its values.
+    #[test]
+    fn a_gap_in_the_answer_leaves_it_unknown() {
+        let mut reads = vec![
+            Some(Ok(SubscriptionItem::Gap(
+                ibapi::subscriptions::Gap::Reconnected,
+            ))),
+            echo(),
+        ]
+        .into_iter();
+        let (answer, _) =
+            read_price_amend(Duration::from_secs(10), Duration::from_secs(1), |_, _| {
+                reads.next().flatten()
+            });
+        assert!(matches!(
+            answer,
+            AmendAnswer::Unknown(ConnectivityError::Socket(reason)) if reason.contains("lost frames")
+        ));
+    }
+
     /// Each read is given the time left, never more than the timeout; with nothing answering,
     /// the answer is unknown at the deadline.
     #[test]
