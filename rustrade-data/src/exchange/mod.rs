@@ -85,6 +85,10 @@ pub mod us_treasury;
 #[cfg(feature = "cboe")]
 pub mod cboe;
 
+// No `///` here, for the reason given on `lse` above.
+#[cfg(feature = "federal-reserve")]
+pub mod federal_reserve;
+
 /// New York wall-clock times, shared by the providers that report US market times without an
 /// offset.
 #[cfg(any(

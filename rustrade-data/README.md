@@ -6,8 +6,8 @@ Integration library for streaming public market data from exchanges and data pro
 
 Binance, Bitfinex, Bitmex, Bybit, Coinbase, Gate.io, Kraken and OKX are always available. The other
 exchanges and the data providers are each behind a Cargo feature, none enabled by default:
-`alpaca`, `alpha-vantage`, `cboe`, `databento`, `hyperliquid`, `ibkr`, `lse` (`lse-parquet` adds
-Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
+`alpaca`, `alpha-vantage`, `cboe`, `databento`, `federal-reserve`, `hyperliquid`, `ibkr`, `lse`
+(`lse-parquet` adds Parquet export decoding), `massive`, `sec-edgar`, `thetadata` and `us-treasury`.
 
 | Exchange | Constructor | InstrumentKinds | SubscriptionKinds |
 |:--------:|:-----------:|:---------------:|:-----------------:|
