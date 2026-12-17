@@ -26,12 +26,9 @@ test-utils = ["dep:tracing", "dep:tracing-subscriber"]
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }
 serde_json = { workspace = true }
+# Times IndexedInstruments' lookups and build, and the internal name constructors
+# (benches/index_lookup).
 criterion = { workspace = true }
-
-[[bench]]
-name = "index_lookup"
-path = "benches/index_lookup/mod.rs"
-harness = false
 
 [dependencies]
 # IBKR (optional, behind "ibkr" feature)
@@ -62,3 +59,8 @@ thiserror = { workspace = true }
 [[test]]
 name = "log_capture"
 required-features = ["test-utils"]
+
+[[bench]]
+name = "index_lookup"
+path = "benches/index_lookup/mod.rs"
+harness = false

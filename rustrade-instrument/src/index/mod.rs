@@ -124,14 +124,12 @@ impl IndexedInstruments {
         &self.instruments
     }
 
-    /// Finds the [`ExchangeIndex`] associated with the provided [`ExchangeId`].
+    /// Finds the [`ExchangeIndex`] of `exchange`, scanning the collection's exchanges, which are
+    /// few.
     ///
-    /// # Arguments
-    /// * `exchange` - The exchange ID to look up
-    ///
-    /// # Returns
-    /// * `Ok(ExchangeIndex)` - exchange found.
-    /// * `Err(IndexError)` - exchange not found.
+    /// # Errors
+    /// Returns [`IndexError::ExchangeIndex`] if this collection holds no such exchange. Its
+    /// message lists at most the first 20 exchanges, then how many more there are.
     pub fn find_exchange_index(&self, exchange: ExchangeId) -> Result<ExchangeIndex, IndexError> {
         find_exchange_by_exchange_id(&self.exchanges, &exchange)
     }
@@ -145,20 +143,19 @@ impl IndexedInstruments {
             .get(index.index())
             .filter(|keyed| keyed.key == index)
             .map(|keyed| keyed.value)
-            .ok_or(IndexError::ExchangeIndex(format!(
-                "ExchangeIndex: {index} is not present in indexed instrument exchanges"
-            )))
+            .ok_or_else(|| {
+                IndexError::ExchangeIndex(format!(
+                    "ExchangeIndex: {index} is not present in indexed instrument exchanges"
+                ))
+            })
     }
 
-    /// Finds the [`AssetIndex`] associated with the provided `ExchangeId` and `AssetNameInterval`.
+    /// Finds the [`AssetIndex`] of the asset `name` (eg/ "btc", "usdt") on `exchange`, by binary
+    /// search, in O(log n).
     ///
-    /// # Arguments
-    /// * `exchange` - The `ExchangeId` associated with the asset.
-    /// * `name` - The `AssetNameInternal` associated with the asset (eg/ "btc", "usdt", etc).
-    ///
-    /// # Returns
-    /// * `Ok(AssetIndex)` - exchange asset found.
-    /// * `Err(IndexError)` - exchange asset not found.
+    /// # Errors
+    /// Returns [`IndexError::AssetIndex`] if this collection holds no such asset. Its message
+    /// lists at most the first 20 assets, then how many more there are.
     pub fn find_asset_index(
         &self,
         exchange: ExchangeId,
@@ -176,21 +173,19 @@ impl IndexedInstruments {
             .get(index.index())
             .filter(|keyed| keyed.key == index)
             .map(|keyed| &keyed.value)
-            .ok_or(IndexError::AssetIndex(format!(
-                "AssetIndex: {index} is not present in indexed instrument assets"
-            )))
+            .ok_or_else(|| {
+                IndexError::AssetIndex(format!(
+                    "AssetIndex: {index} is not present in indexed instrument assets"
+                ))
+            })
     }
 
-    /// Finds the [`InstrumentIndex`] associated with the provided `ExchangeId` and
-    /// `InstrumentNameInternal`.
+    /// Finds the [`InstrumentIndex`] of the instrument `name` (eg/ `binance_spot-btc_usdt`) on
+    /// `exchange`, its execution venue, by binary search, in O(log n).
     ///
-    /// # Arguments
-    /// * `exchange` - The `ExchangeId` associated with the instrument.
-    /// * `name` - The `InstrumentNameInternal` associated with the instrument (eg/ binance_spot_btc_usdt).
-    ///
-    /// # Returns
-    /// * `Ok(InstrumentIndex)` - instrument found.
-    /// * `Err(IndexError::InstrumentIndex)` - instrument not found.
+    /// # Errors
+    /// Returns [`IndexError::InstrumentIndex`] if this collection holds no such instrument. Its
+    /// message lists at most the first 20 instruments, then how many more there are.
     pub fn find_instrument_index(
         &self,
         exchange: ExchangeId,
@@ -224,9 +219,11 @@ impl IndexedInstruments {
             .get(index.index())
             .filter(|keyed| keyed.key == index)
             .map(|keyed| &keyed.value)
-            .ok_or(IndexError::InstrumentIndex(format!(
-                "InstrumentIndex: {index} is not present in indexed instrument instruments"
-            )))
+            .ok_or_else(|| {
+                IndexError::InstrumentIndex(format!(
+                    "InstrumentIndex: {index} is not present in indexed instrument instruments"
+                ))
+            })
     }
 }
 
@@ -297,9 +294,12 @@ fn find_exchange_by_exchange_id(
     haystack
         .iter()
         .find_map(|indexed| (indexed.value == *needle).then_some(indexed.key))
-        .ok_or(IndexError::ExchangeIndex(format!(
-            "Exchange: {needle} is not present in indexed instrument exchanges: {haystack:?}"
-        )))
+        .ok_or_else(|| {
+            IndexError::ExchangeIndex(format!(
+                "Exchange: {needle} is not present in indexed instrument exchanges: {}",
+                list_for_miss(haystack.iter().map(|keyed| keyed.value.to_string()))
+            ))
+        })
 }
 
 fn find_asset_by_exchange_and_name_internal(
@@ -769,7 +769,9 @@ mod tests {
 
     /// Instruments on three exchanges, given in scrambled order, whose `name_exchange` and assets
     /// sort opposite to their `name_internal`, so only the `(exchange, name_internal)` order puts
-    /// them where the lookups search.
+    /// them where the lookups search. Names carry no exchange prefix and interleave across the
+    /// exchanges (`n000` on one, `n001` on the next), so ordering by name alone differs from
+    /// ordering by exchange then name.
     fn scrambled_instruments() -> Vec<Instrument<ExchangeId, Asset>> {
         const PER_EXCHANGE: usize = 23;
         let exchanges = [
@@ -786,7 +788,7 @@ mod tests {
                 let reversed = total - i;
                 Instrument::new(
                     exchange,
-                    InstrumentNameInternal::new(format!("{}-n{i:03}", exchange.as_str())),
+                    InstrumentNameInternal::new(format!("n{i:03}")),
                     InstrumentNameExchange::from(format!("X{reversed:03}")),
                     Underlying::new(
                         Asset::new(format!("b{i:03}"), format!("Z{reversed:03}")),
@@ -856,40 +858,87 @@ mod tests {
     #[test]
     fn a_name_before_between_or_after_the_listed_ones_misses() {
         let indexed = IndexedInstruments::new(scrambled_instruments());
-        for name in [
-            // Before the first, between two, and after the last listed on Kraken.
-            "kraken-a",
-            "kraken-n000a",
-            "kraken-z",
-            // Before every exchange's names, and after.
-            "",
-            "zzz",
-        ] {
-            let name = InstrumentNameInternal::new(name);
-            assert!(matches!(
-                indexed.find_instrument_index(ExchangeId::Kraken, &name),
-                Err(IndexError::InstrumentIndex(_))
-            ));
-        }
-        for name in ["a", "b000a", "z"] {
-            assert!(matches!(
-                indexed.find_asset_index(ExchangeId::Kraken, &AssetNameInternal::new(name)),
-                Err(IndexError::AssetIndex(_))
-            ));
+        for exchange in indexed.exchanges().iter().map(|keyed| keyed.value) {
+            // Before the first, between two (`n000` and `n001` are listed, on different
+            // exchanges), and after the last of each exchange's names.
+            for name in ["", "a", "n000a", "n0005", "z"] {
+                let name = InstrumentNameInternal::new(name);
+                assert!(
+                    matches!(
+                        indexed.find_instrument_index(exchange, &name),
+                        Err(IndexError::InstrumentIndex(_))
+                    ),
+                    "{name} on {exchange}"
+                );
+            }
+            for name in ["", "a", "b000a", "b0005", "z"] {
+                let name = AssetNameInternal::new(name);
+                assert!(
+                    matches!(
+                        indexed.find_asset_index(exchange, &name),
+                        Err(IndexError::AssetIndex(_))
+                    ),
+                    "{name} on {exchange}"
+                );
+            }
         }
 
-        // A listed name on another exchange than its own misses.
-        let first = &indexed.instruments()[0].value;
-        let other = indexed
-            .exchanges()
+        // Every listed instrument and base asset misses on each exchange other than its own.
+        for keyed in indexed.instruments() {
+            let instrument = &keyed.value;
+            for other in indexed
+                .exchanges()
+                .iter()
+                .map(|keyed| keyed.value)
+                .filter(|exchange| *exchange != instrument.exchange.value)
+            {
+                assert!(matches!(
+                    indexed.find_instrument_index(other, &instrument.name_internal),
+                    Err(IndexError::InstrumentIndex(_))
+                ));
+                let base = indexed
+                    .find_asset(instrument.underlying.base)
+                    .unwrap()
+                    .asset
+                    .name_internal
+                    .clone();
+                assert!(matches!(
+                    indexed.find_asset_index(other, &base),
+                    Err(IndexError::AssetIndex(_))
+                ));
+            }
+        }
+    }
+
+    // The build numbers instruments and assets in their derived `Ord` order, as it did before it
+    // named its sort key: an index assigned before is the index assigned now.
+    #[test]
+    fn the_build_numbers_instruments_and_assets_in_their_derived_order() {
+        let instruments = scrambled_instruments();
+        let indexed = IndexedInstruments::new(instruments.clone());
+
+        let mut sorted = instruments;
+        sorted.sort();
+        assert_eq!(
+            indexed
+                .instruments()
+                .iter()
+                .map(|keyed| &keyed.value.name_internal)
+                .collect::<Vec<_>>(),
+            sorted
+                .iter()
+                .map(|instrument| &instrument.name_internal)
+                .collect::<Vec<_>>()
+        );
+
+        let assets = indexed
+            .assets()
             .iter()
-            .map(|keyed| keyed.value)
-            .find(|exchange| *exchange != first.exchange.value)
-            .unwrap();
-        assert!(matches!(
-            indexed.find_instrument_index(other, &first.name_internal),
-            Err(IndexError::InstrumentIndex(_))
-        ));
+            .map(|keyed| keyed.value.clone())
+            .collect::<Vec<_>>();
+        let mut sorted = assets.clone();
+        sorted.sort();
+        assert_eq!(assets, sorted);
     }
 
     #[test]

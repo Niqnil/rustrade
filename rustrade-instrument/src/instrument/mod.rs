@@ -89,17 +89,12 @@ pub struct Instrument<ExchangeKey, AssetKey> {
     /// [`Self::data_name_exchange`] so the fallback to `exchange`/`name_exchange` is applied in
     /// one place.
     ///
-    /// Declared **last** by convention, not by necessity — worth stating precisely so a future
-    /// maintainer does not infer a tighter constraint than exists. `Instrument` derives `Ord` and
-    /// `IndexedInstrumentsBuilder` sorts the collection before assigning each `InstrumentIndex`, so
-    /// field order is in principle part of how indices are numbered; this field is nonetheless
-    /// unreachable as a sort key in both of the cases that matter. A collection whose instruments
-    /// all carry `None` — every collection built before this field existed — compares `Equal` here
-    /// wherever the field sits, so adding it renumbers nothing regardless of position. And
-    /// `IndexedInstrumentsBuilder::try_build` rejects a duplicate `name_internal`, so in any
-    /// collection that builds at all, `Ord` between two distinct instruments is already decided by
-    /// an earlier field and never reaches this one to break a tie. Last is simply the least
-    /// surprising place for it.
+    /// Declared **last** by convention, not by necessity. No field's position decides how
+    /// instruments are numbered: `IndexedInstrumentsBuilder::try_build` sorts by
+    /// `(exchange, name_internal)` explicitly, and rejects a duplicate `name_internal`, so in any
+    /// collection that builds, that key alone orders two distinct instruments, and the derived
+    /// `Ord` of the later fields, this one among them, only breaks ties between exact duplicates.
+    /// Last is simply the least surprising place for it.
     ///
     /// `default = "Option::default"` rather than a bare `default`: the bare form makes serde infer
     /// an `ExchangeKey: Default` bound on the whole `Deserialize` impl, which `Keyed<ExchangeIndex,
@@ -469,12 +464,10 @@ mod tests {
         }
     }
 
-    /// `data_venue` is declared **last**, and that is load-bearing rather than stylistic:
-    /// `Instrument` derives `Ord` from field order and `IndexedInstrumentsBuilder` sorts the
-    /// collection before assigning each `InstrumentIndex`, so the field's *position* is part of how
-    /// instruments are numbered. Move it above `spec` and this test fails while every existing
-    /// collection silently renumbers — indices that are serialized into engine state, the audit
-    /// replica and backtest replay streams.
+    /// `data_venue` is declared **last**, so `Instrument`'s derived `Ord` compares it after every
+    /// other field. This pins the derived `Ord` only: index numbering does not depend on it, as
+    /// `IndexedInstrumentsBuilder::try_build` sorts by `(exchange, name_internal)` first (see the
+    /// field's docs).
     #[test]
     fn data_venue_sorts_last_so_it_renumbers_no_existing_collection() {
         // Identical up to `spec`, which is declared BEFORE `data_venue`. `Option: None < Some`, so

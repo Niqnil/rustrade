@@ -200,10 +200,12 @@ impl IndexedInstrumentsBuilder {
     /// rather than left for a lookup to pick one.
     pub fn try_build(mut self) -> Result<IndexedInstruments, IndexError> {
         // Sort & dedup. Instruments and assets sort first by the key their lookups binary-search
-        // on, `(exchange, name_internal)` (`instrument_key`, `asset_key`), then by every field,
-        // so `dedup` still finds exact duplicates side by side. That is the order the derived
-        // `Ord`s give, as both lead with those fields; naming the key keeps the lookups correct
-        // should a field ever move.
+        // on, `(exchange, name_internal)`, then by every field, so `dedup` still finds exact
+        // duplicates side by side. That is the order the derived `Ord`s give, as both lead with
+        // those fields; naming the key keeps the lookups correct should a field ever move. The
+        // assets' key is `asset_key`; the instruments' is spelled out here because they are not
+        // indexed yet, and the `debug_assert!` after indexing checks it agrees with
+        // `instrument_key`.
         self.exchanges.sort();
         self.exchanges.dedup();
         self.instruments.sort_by(|a, b| {
