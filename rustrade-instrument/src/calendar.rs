@@ -543,9 +543,13 @@ pub enum CalendarError {
     #[error("no session within {days} days of {after}")]
     #[non_exhaustive]
     NoSessionWithin {
-        /// The instant the calendar was asked from.
+        /// The instant the scan ran from: the one the calendar was asked from, or, for a session
+        /// after the first in [`SessionCalendar::sessions_after`], the open of the last session
+        /// found.
         after: Timestamp,
-        /// How many dates were looked at.
+        /// How many dates were looked at from there: for
+        /// [`SessionCalendar::sessions_after`]'s later sessions, the dates after the last session
+        /// found's date.
         days: u32,
     },
     /// A range was asked for whose start is after its end.
@@ -2502,6 +2506,28 @@ mod tests {
             assert_eq!(close.next_session_after(after), Ok(session));
             after = session.open();
         }
+    }
+
+    #[test]
+    fn sessions_after_starts_from_a_session_dated_the_day_before_the_instant() {
+        // Each date's session opens half an hour after the next midnight, as one moved past local
+        // midnight would: the first after midnight on Thursday 2026-11-19 is Wednesday's.
+        let past_midnight = Broken {
+            answer: |date| {
+                let open = TimeZone::UTC
+                    .to_timestamp(date.tomorrow().unwrap().at(0, 30, 0, 0))
+                    .unwrap();
+                Some(Session::new(date, open, open + SignedDuration::from_hours(1)).unwrap())
+            },
+        };
+        let thursday_midnight = utc(2026, 11, 19, 0, 0, 0);
+        let sessions = past_midnight.sessions_after(thursday_midnight, 3).unwrap();
+        let dates: Vec<Date> = sessions.iter().map(Session::date).collect();
+        assert_eq!(
+            dates,
+            [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+        );
+        assert_eq!(sessions[0].open(), utc(2026, 11, 19, 0, 30, 0));
     }
 
     #[test]
