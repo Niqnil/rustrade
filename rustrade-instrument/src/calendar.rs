@@ -2492,11 +2492,13 @@ mod tests {
             date(2026, 12, 1)
         );
 
-        // A year of sessions, each the one next_session_after gives from the one before.
-        let year = close.sessions_after(wednesday_noon, 260).unwrap();
-        assert_eq!(year.len(), 260);
+        // Four years of sessions, each the one next_session_after gives from the one before.
+        // Their weekends and holidays add up to more dates than the closure bound, which limits
+        // only a run of them.
+        let years = close.sessions_after(wednesday_noon, 1100).unwrap();
+        assert_eq!(years.len(), 1100);
         let mut after = wednesday_noon;
-        for session in year {
+        for session in years {
             assert_eq!(close.next_session_after(after), Ok(session));
             after = session.open();
         }
