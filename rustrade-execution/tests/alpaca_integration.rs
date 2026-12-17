@@ -142,18 +142,28 @@ async fn await_no_open_orders(client: &AlpacaClient, instrument: &InstrumentName
     }
 }
 
-/// Run `step`, a test's steps after it places orders on `instrument`, so that a failure in it
-/// leaves the shared paper account flat: on a panic, every open order on `instrument` is
-/// cancelled (`cancel_open_orders`) before the panic carries on. Without it, a test that fails
-/// between placing an order and cancelling it (a transient error on any request in between)
-/// leaves the order resting, and every later test on the instrument then fails waiting for it
-/// to go.
-async fn flat_on_panic<T>(instrument: &InstrumentNameExchange, step: impl Future<Output = T>) -> T {
-    match AssertUnwindSafe(step).catch_unwind().await {
+/// Run `test`, a test's body that places orders on `instrument`, so that a failure in it leaves
+/// the shared paper account flat: on a panic, every open order on `instrument` is cancelled
+/// (`cancel_open_orders`) before the panic carries on. Without it, a test that fails between
+/// placing an order and cancelling it (a transient error on any request in between) leaves the
+/// order resting, and every later test on the instrument then fails waiting for it to go.
+///
+/// The test's own panic is the one that carries on: if the cleanup panics too (orders still
+/// listed at its deadline), that is reported on stderr and the account may not be flat.
+async fn flat_on_panic<T>(instrument: &InstrumentNameExchange, test: impl Future<Output = T>) -> T {
+    match AssertUnwindSafe(test).catch_unwind().await {
         Ok(output) => output,
         Err(panic) => {
             eprintln!("{instrument}: the test failed; cancelling what rests before it ends");
-            cancel_open_orders(&AlpacaClient::new(test_config()), instrument).await;
+            let client = AlpacaClient::new(test_config());
+            let cleanup = AssertUnwindSafe(cancel_open_orders(&client, instrument))
+                .catch_unwind()
+                .await;
+            if cleanup.is_err() {
+                eprintln!(
+                    "{instrument}: the cleanup failed too; the paper account may not be flat"
+                );
+            }
             std::panic::resume_unwind(panic)
         }
     }
@@ -1623,119 +1633,126 @@ async fn test_account_stream() {
 async fn test_account_stream_with_order() {
     init_logging();
     flat_on_panic(&spy_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let assets: Vec<AssetNameExchange> = vec![];
+        let instruments: Vec<InstrumentNameExchange> = vec![];
 
-    let assets: Vec<AssetNameExchange> = vec![];
-    let instruments: Vec<InstrumentNameExchange> = vec![];
+        println!("Starting account stream...");
+        let stream_result = client.account_stream(&assets, &instruments).await;
+        assert!(
+            stream_result.is_ok(),
+            "account_stream failed: {:?}",
+            stream_result.err()
+        );
+        let mut stream = stream_result.unwrap();
 
-    println!("Starting account stream...");
-    let stream_result = client.account_stream(&assets, &instruments).await;
-    assert!(
-        stream_result.is_ok(),
-        "account_stream failed: {:?}",
-        stream_result.err()
-    );
-    let mut stream = stream_result.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+        let instrument = spy_instrument();
+        let strategy = StrategyId::new("test-stream");
+        let order_cid =
+            ClientOrderId::new(format!("stream-test-{}", Timestamp::now().as_millisecond()));
 
-    let instrument = spy_instrument();
-    let strategy = StrategyId::new("test-stream");
-    let order_cid =
-        ClientOrderId::new(format!("stream-test-{}", Timestamp::now().as_millisecond()));
+        let order_key = OrderKey {
+            exchange: ExchangeId::AlpacaBroker,
+            instrument: &instrument,
+            strategy: strategy.clone(),
+            cid: order_cid.clone(),
+        };
 
-    let order_key = OrderKey {
-        exchange: ExchangeId::AlpacaBroker,
-        instrument: &instrument,
-        strategy: strategy.clone(),
-        cid: order_cid.clone(),
-    };
+        let request_open = RequestOpen::new(
+            Side::Buy,
+            Some(dec!(1.00)),
+            dec!(1),
+            OrderKind::Limit,
+            TimeInForce::GoodUntilEndOfDay,
+        );
 
-    let request_open = RequestOpen::new(
-        Side::Buy,
-        Some(dec!(1.00)),
-        dec!(1),
-        OrderKind::Limit,
-        TimeInForce::GoodUntilEndOfDay,
-    );
+        println!("Placing order to trigger stream events...");
+        let response = client
+            .open_order(rustrade_execution::order::OrderEvent {
+                key: order_key,
+                state: request_open,
+            })
+            .await;
 
-    println!("Placing order to trigger stream events...");
-    let response = client
-        .open_order(rustrade_execution::order::OrderEvent {
-            key: order_key,
-            state: request_open,
+        let order_id = match &response.state {
+            OrderState::Active(ActiveOrderState::Open(o)) => Some(o.id.clone()),
+            _ => None,
+        };
+
+        println!("Waiting for order events on stream (5s timeout)...");
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                println!("Stream event: {:?}", event.kind);
+                events.push(event);
+                if events.len() >= 2 {
+                    break;
+                }
+            }
+            events
         })
         .await;
 
-    let order_id = match &response.state {
-        OrderState::Active(ActiveOrderState::Open(o)) => Some(o.id.clone()),
-        _ => None,
-    };
-
-    println!("Waiting for order events on stream (5s timeout)...");
-    let events = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut events = Vec::new();
-        while let Some(event) = stream.next().await {
-            println!("Stream event: {:?}", event.kind);
-            events.push(event);
-            if events.len() >= 2 {
-                break;
-            }
-        }
-        events
-    })
-    .await;
-
-    match events {
-        Ok(evts) => {
-            println!("Received {} event(s) from stream", evts.len());
-            for evt in &evts {
-                match &evt.kind {
-                    AccountEventKind::OrderSnapshot(snapshot) => {
-                        let order = snapshot.value();
-                        println!(
-                            "  OrderSnapshot: {:?} {} {}",
-                            order.order.side, order.order.quantity, order.order.key.instrument
-                        );
-                    }
-                    AccountEventKind::OrderCancelled(resp) => {
-                        println!("  OrderCancelled: {:?}", resp.state);
-                    }
-                    AccountEventKind::Trade(trade) => {
-                        println!("  Trade: {} @ {}", trade.quantity, trade.price);
-                    }
-                    _ => {
-                        println!("  Other event type");
+        match events {
+            Ok(evts) => {
+                println!("Received {} event(s) from stream", evts.len());
+                for evt in &evts {
+                    match &evt.kind {
+                        AccountEventKind::OrderSnapshot(snapshot) => {
+                            let order = snapshot.value();
+                            println!(
+                                "  OrderSnapshot: {:?} {} {}",
+                                order.order.side, order.order.quantity, order.order.key.instrument
+                            );
+                        }
+                        AccountEventKind::OrderCancelled(resp) => {
+                            println!("  OrderCancelled: {:?}", resp.state);
+                        }
+                        AccountEventKind::Trade(trade) => {
+                            println!("  Trade: {} @ {}", trade.quantity, trade.price);
+                        }
+                        _ => {
+                            println!("  Other event type");
+                        }
                     }
                 }
             }
+            Err(_) => {
+                println!(
+                    "Timeout waiting for stream events \
+                 (may be normal if order wasn't acknowledged yet)"
+                );
+            }
         }
-        Err(_) => {
-            println!(
-                "Timeout waiting for stream events (may be normal if order wasn't acknowledged yet)"
-            );
-        }
-    }
 
-    if let Some(oid) = order_id {
-        println!("Cleaning up: canceling test order...");
-        let cancel_key = OrderKey {
-            exchange: ExchangeId::AlpacaBroker,
-            instrument: &instrument,
-            strategy,
-            cid: order_cid,
-        };
-        let _ = client
-            .cancel_order(rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel { id: Some(oid) },
-            })
-            .await;
-        await_no_open_orders(&client, &instrument).await;
-        println!("Cleanup complete");
-    }
+        if let Some(oid) = order_id {
+            println!("Cleaning up: canceling test order...");
+            let cancel_key = OrderKey {
+                exchange: ExchangeId::AlpacaBroker,
+                instrument: &instrument,
+                strategy,
+                cid: order_cid,
+            };
+            let _ = client
+                .cancel_order(rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel { id: Some(oid) },
+                })
+                .await;
+            await_no_open_orders(&client, &instrument).await;
+            println!("Cleanup complete");
+        } else {
+            // An answer that is not `Open` can still leave an order resting at Alpaca.
+            println!(
+                "The order did not rest: {:?}; cancelling anything left",
+                response.state
+            );
+            cancel_open_orders(&client, &instrument).await;
+        }
     })
     .await;
 }
