@@ -343,12 +343,16 @@ fn asset_key(asset: &ExchangeAsset<Asset>) -> (ExchangeId, &AssetNameInternal) {
 }
 
 /// How many entries a lookup miss's error lists before it gives the rest as a count.
-const MISS_LISTED: usize = 20;
+pub const MISS_LISTED: usize = 20;
 
-/// `entries` as a list of at most [`MISS_LISTED`] entries, followed by how many more there are.
-/// A miss's error names what the collection holds without growing with it: a caller that asks
-/// whether an instrument is listed, and handles the miss, pays for the message every time.
-fn list_for_miss(entries: impl ExactSizeIterator<Item = String>) -> String {
+/// `entries` as a list of at most [`MISS_LISTED`] entries, followed by how many more there are:
+/// `[a, b, ... and 3 more]`.
+///
+/// For the message of an [`IndexError`] miss. It names what the collection holds without growing
+/// with it: a caller that asks whether an instrument is listed, and handles the miss, pays for the
+/// message every time. Only the listed entries are consumed, but build the message lazily
+/// (`ok_or_else`) all the same, so a hit formats nothing.
+pub fn list_for_miss(entries: impl ExactSizeIterator<Item = String>) -> String {
     let total = entries.len();
     let mut listed = entries.take(MISS_LISTED).collect::<Vec<_>>().join(", ");
     if total > MISS_LISTED {
