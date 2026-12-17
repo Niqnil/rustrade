@@ -3017,7 +3017,7 @@ fn test_shortability_raw_ticks() {
         let contract = Contract::stock(symbol.as_str()).build();
         let subscription = match client
             .market_data(&contract)
-            .generic_ticks(&[GenericTick::SHORTABLE])
+            .generic_ticks([GenericTick::SHORTABLE])
             .subscribe()
         {
             Ok(subscription) => subscription,

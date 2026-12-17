@@ -14,8 +14,6 @@ use rust_decimal::Decimal;
 
 use super::decimal_from_f64;
 
-/// IB API depth operation: delete level at price
-
 /// Aggregates IB market depth updates into OrderBook snapshots.
 ///
 /// Maintains local order book state and emits updates on each depth event.
