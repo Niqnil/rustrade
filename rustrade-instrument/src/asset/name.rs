@@ -3,6 +3,22 @@ use serde::Serialize;
 use smol_str::{SmolStr, StrExt};
 use std::borrow::Borrow;
 
+/// `name` in lowercase, as [`StrExt::to_lowercase_smolstr`] gives it, without a copy when `name`
+/// is ASCII with no uppercase letter.
+///
+/// An ASCII name with no uppercase letter is already lowercase, so it is returned as is. Any other
+/// name is lowercased in full: the fast path cannot be widened to "no uppercase character",
+/// because titlecase letters (U+01C5 and others) are neither upper- nor lowercase and still change
+/// under lowercasing. Shared by the internal asset and instrument name constructors, whose names
+/// (`binance_spot-btc_usdt`, an OCC option symbol) are almost always lowercase ASCII already.
+pub(crate) fn to_lowercase_name(name: SmolStr) -> SmolStr {
+    if name.is_ascii() && !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        name
+    } else {
+        name.to_lowercase_smolstr()
+    }
+}
+
 /// Lowercase `SmolStr` representation for an [`Asset`](super::Asset) - not unique across
 /// exchanges.
 ///
@@ -18,12 +34,7 @@ impl AssetNameInternal {
     where
         S: Into<SmolStr>,
     {
-        let name = name.into();
-        if name.chars().all(char::is_lowercase) {
-            Self(name)
-        } else {
-            Self(name.to_lowercase_smolstr())
-        }
+        Self(to_lowercase_name(name.into()))
     }
 
     /// Return the internal asset `SmolStr` name of [`Self`].
@@ -131,5 +142,62 @@ impl<'de> serde::de::Deserialize<'de> for AssetNameExchange {
     {
         let name = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
         Ok(AssetNameExchange::new(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The fast path must never change the result: for every char, the name is what a full
+    // lowercase gives.
+    #[test]
+    fn to_lowercase_name_matches_a_full_lowercase_for_every_char() {
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let name = SmolStr::from(c.to_string());
+            assert_eq!(
+                to_lowercase_name(name.clone()),
+                name.to_lowercase_smolstr(),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+
+    // Titlecase letters are neither upper- nor lowercase but change under lowercasing, so a
+    // name holding one beside lowercase ASCII still takes the full path.
+    #[test]
+    fn to_lowercase_name_lowercases_a_titlecase_letter() {
+        for name in ["\u{01C5}", "btc_\u{01C5}", "\u{1F88}-usdt"] {
+            let name = SmolStr::new(name);
+            assert_eq!(to_lowercase_name(name.clone()), name.to_lowercase_smolstr());
+            assert_ne!(to_lowercase_name(name.clone()), name);
+        }
+    }
+
+    #[test]
+    fn to_lowercase_name_lowercases_uppercase_ascii() {
+        assert_eq!(to_lowercase_name(SmolStr::new("BTC")), "btc");
+        assert_eq!(
+            to_lowercase_name(SmolStr::new("ALPACA_BROKER-SPY261218C00580000")),
+            "alpaca_broker-spy261218c00580000"
+        );
+    }
+
+    // A lowercase ASCII name longer than `SmolStr`'s inline capacity is returned as is: the
+    // result shares the input's heap buffer, so no copy was made.
+    #[test]
+    fn to_lowercase_name_does_not_copy_a_lowercase_ascii_name() {
+        let name = SmolStr::new("alpaca_broker-spy261218c00580000");
+        assert!(name.is_heap_allocated());
+        let lowered = to_lowercase_name(name.clone());
+        assert_eq!(lowered, name);
+        assert_eq!(lowered.as_ptr(), name.as_ptr());
+    }
+
+    #[test]
+    fn asset_name_internal_new_lowercases() {
+        assert_eq!(AssetNameInternal::new("USDT").name(), "usdt");
+        assert_eq!(AssetNameInternal::new("usdt").name(), "usdt");
     }
 }

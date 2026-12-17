@@ -1,7 +1,10 @@
-use crate::{asset::name::AssetNameExchange, exchange::ExchangeId};
+use crate::{
+    asset::name::{AssetNameExchange, to_lowercase_name},
+    exchange::ExchangeId,
+};
 use derive_more::Display;
 use serde::Serialize;
-use smol_str::{SmolStr, StrExt, format_smolstr};
+use smol_str::{SmolStr, format_smolstr};
 use std::borrow::Borrow;
 
 /// Lowercase `SmolStr` representation for an [`Instrument`](super::Instrument) - unique
@@ -19,12 +22,7 @@ impl InstrumentNameInternal {
     where
         S: Into<SmolStr>,
     {
-        let name = name.into();
-        if name.chars().all(char::is_lowercase) {
-            Self(name)
-        } else {
-            Self(name.to_lowercase_smolstr())
-        }
+        Self(to_lowercase_name(name.into()))
     }
 
     /// Construct a new lowercase [`Self`], combining the [`ExchangeId`] and

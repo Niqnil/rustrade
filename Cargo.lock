@@ -4612,6 +4612,7 @@ dependencies = [
 name = "rustrade-instrument"
 version = "0.25.0"
 dependencies = [
+ "criterion",
  "derive_more 2.1.1",
  "fnv",
  "ibapi",

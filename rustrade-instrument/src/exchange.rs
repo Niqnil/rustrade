@@ -32,8 +32,8 @@ impl std::fmt::Display for ExchangeIndex {
 ///
 /// `ExchangeId` derives [`Ord`] from declaration order, and
 /// [`IndexedInstrumentsBuilder::build`](crate::index::builder::IndexedInstrumentsBuilder::build)
-/// sorts exchanges and instruments by it — [`Instrument`](crate::instrument::Instrument)'s own
-/// `Ord` leads with `exchange`. Inserting a variant mid-enum therefore renumbers
+/// sorts exchanges by it, and instruments and assets by `(exchange, name_internal)`, which leads
+/// with it. Inserting a variant mid-enum therefore renumbers
 /// [`ExchangeIndex`] and [`InstrumentIndex`](crate::instrument::InstrumentIndex) for every
 /// existing configuration containing an exchange that sorts after the insertion point.
 ///
