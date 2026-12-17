@@ -14,7 +14,7 @@
 use crate::{
     margin::MarginEffect,
     market::VenueTradingState,
-    order::{TimeInForce, id::ClientOrderId},
+    order::{TimeInForce, id::ClientOrderId, venue_options::VenueOrderOptions},
 };
 use derive_more::{Constructor, Display};
 use jiff::{Timestamp, civil::Date};
@@ -820,6 +820,16 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     #[error("unsupported margin effect: {0:?}")]
     UnsupportedMarginEffect(MarginEffect),
 
+    /// The request carries [`VenueOrderOptions`] this client or venue does not take, so the order
+    /// was refused without being sent: options for another venue or ones this client does not
+    /// read, an IB algo on a combo, or a simulated venue not set to fill such orders.
+    ///
+    /// Non-transient — drop the options, or send the order to the venue they name. A client
+    /// refuses rather than ignores them, because placing the order without them would work it
+    /// differently from what its sender asked.
+    #[error("unsupported venue options: {0}")]
+    UnsupportedVenueOptions(VenueOrderOptions),
+
     /// The order's [`TimeInForce`] is one this client or venue does not take for it, so the order
     /// was refused without being sent.
     ///
@@ -1198,6 +1208,7 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     ///   [`InvalidPrecision`](Self::InvalidPrecision),
     ///   [`OutOfBounds`](Self::OutOfBounds),
     ///   [`UnsupportedMarginEffect`](Self::UnsupportedMarginEffect),
+    ///   [`UnsupportedVenueOptions`](Self::UnsupportedVenueOptions),
     ///   [`AmendRefused`](Self::AmendRefused) (but see below) and
     ///   [`CancelRefused`](Self::CancelRefused)
     ///
@@ -1223,6 +1234,7 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
             | Self::InvalidPrecision(_)
             | Self::OutOfBounds(_)
             | Self::UnsupportedMarginEffect(_)
+            | Self::UnsupportedVenueOptions(_)
             | Self::UnsupportedTimeInForce { .. }
             | Self::AmendRefused(_)
             | Self::AmendEndedOrder(_)

@@ -3458,6 +3458,19 @@ impl AlpacaClient {
                 state: OrderState::inactive(OrderError::UnsupportedMarginEffect(effect)),
             };
         }
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
+            return Order {
+                key: order_key,
+                side,
+                price,
+                quantity,
+                kind,
+                time_in_force,
+                state: OrderState::inactive(OrderError::UnsupportedVenueOptions(options.clone())),
+            };
+        }
 
         // Refuse a time in force Alpaca would reject for this order before building the request.
         let asset_class = OrderAssetClass::of(instrument.name().as_str());
@@ -12450,6 +12463,62 @@ mod tests {
                     "{order:?}"
                 );
             }
+            assert!(
+                server.received_requests().await.unwrap().is_empty(),
+                "a refused order is never sent"
+            );
+        }
+
+        /// Another venue's options are refused unsent: placing the order without them would work
+        /// it differently from what was asked.
+        #[tokio::test]
+        async fn open_order_refuses_another_venues_options_without_sending() {
+            use crate::client::ExecutionClient;
+            use crate::error::OrderError;
+            use crate::order::request::{OrderRequestOpen, RequestOpen};
+            use crate::order::state::InactiveOrderState;
+            use crate::order::venue_options::ibkr_adaptive;
+            use crate::order::{
+                OrderKey, OrderKind, TimeInForce,
+                id::{ClientOrderId, StrategyId},
+            };
+            use rust_decimal::Decimal;
+            use rustrade_instrument::Side;
+            use rustrade_instrument::exchange::ExchangeId;
+            use rustrade_instrument::instrument::name::InstrumentNameExchange;
+
+            let server = MockServer::start().await;
+            let client = client_for(&server);
+            let instrument = InstrumentNameExchange::new("AAPL");
+
+            let order = client
+                .open_order(OrderRequestOpen {
+                    key: OrderKey {
+                        exchange: ExchangeId::AlpacaBroker,
+                        instrument: &instrument,
+                        strategy: StrategyId::new("test-strategy"),
+                        cid: ClientOrderId::new("test-cid"),
+                    },
+                    state: RequestOpen::new(
+                        Side::Buy,
+                        Some(Decimal::new(100, 0)),
+                        Decimal::new(10, 0),
+                        OrderKind::Limit,
+                        TimeInForce::GoodUntilEndOfDay,
+                    )
+                    .with_venue_options(ibkr_adaptive()),
+                })
+                .await;
+
+            assert!(
+                matches!(
+                    &order.state,
+                    OrderState::Inactive(InactiveOrderState::OpenFailed(
+                        OrderError::UnsupportedVenueOptions(refused)
+                    )) if *refused == ibkr_adaptive()
+                ),
+                "{order:?}"
+            );
             assert!(
                 server.received_requests().await.unwrap().is_empty(),
                 "a refused order is never sent"

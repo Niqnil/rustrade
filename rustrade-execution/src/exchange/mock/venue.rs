@@ -7,6 +7,7 @@ use crate::{
     cash_flow::{CashFlow, CashFlowId, CashFlowKind, CashFlowLoan, InterestTiming},
     client::mock::{
         AmendConfig, ClosedSessionPolicy, MockExecutionConfig, SplitConfig, TimeInForceRules,
+        VenueOptionsPolicy,
     },
     error::{
         AmendRefusal, ApiError, BorrowReject, BorrowRejectReason, Bound, BoundsViolation,
@@ -1228,6 +1229,9 @@ pub struct SimulatedVenue {
     /// What an order does that is post-only and would trade at once on arrival. Fixed at
     /// construction from [`MockExecutionConfig::post_only_crossing`].
     post_only_crossing: PostOnlyCrossing,
+    /// What it does with an order carrying venue options. Fixed at construction from
+    /// [`MockExecutionConfig::venue_order_options`].
+    venue_order_options: VenueOptionsPolicy,
     /// What trade price fills a resting limit order. Fixed at construction from
     /// [`MockExecutionConfig::resting_fill`].
     resting_fill: RestingFill,
@@ -1570,6 +1574,7 @@ impl SimulatedVenue {
             band_policy: config.band_policy,
             immediate_remainder: config.immediate_remainder,
             post_only_crossing: config.post_only_crossing,
+            venue_order_options: config.venue_order_options,
             resting_fill: config.resting_fill,
             resting_liquidity: config.resting_liquidity,
             resting_queue: config.resting_queue,
@@ -7303,6 +7308,15 @@ impl SimulatedVenue {
                 ),
                 None,
             );
+        }
+
+        // Before anything touches the ledger: options this venue cannot work the order by are
+        // refused unless it is set to fill such an order as the order beneath them.
+        if let Some(options) = &request.state.venue_options
+            && self.venue_order_options == VenueOptionsPolicy::Refused
+        {
+            let error = UnindexedOrderError::UnsupportedVenueOptions(options.clone());
+            return (build_open_order_err_response(request, error), None);
         }
 
         // Before anything touches the ledger, and for every kind: see the type's note on client
@@ -23766,4 +23780,5 @@ mod tests {
     mod sell_out;
     mod session_close;
     mod snapshot;
+    mod venue_options;
 }

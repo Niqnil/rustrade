@@ -177,6 +177,16 @@ pub struct MockExecutionConfig {
     /// post-only order take liquidity is refused under both: see [`PostOnlyCrossing`].
     #[serde(default)]
     pub post_only_crossing: PostOnlyCrossing,
+    /// What the mock exchange does with an order carrying
+    /// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options), such as
+    /// an IB algo. See [`VenueOptionsPolicy`].
+    ///
+    /// Defaults to [`VenueOptionsPolicy::Refused`]: it refuses the order with
+    /// [`OrderError::UnsupportedVenueOptions`],
+    /// since it cannot work the order as the options ask.
+    /// [`VenueOptionsPolicy::FilledAsBase`] places the order as if it carried none.
+    #[serde(default)]
+    pub venue_order_options: VenueOptionsPolicy,
     /// What trade price the mock exchange takes as having filled a resting limit order: a print
     /// on a feed with no book, and a bar's low or high.
     ///
@@ -386,6 +396,42 @@ pub struct MockExecutionConfig {
     pub order_rules: BTreeMap<InstrumentNameExchange, OrderRules>,
 }
 
+/// What a simulated venue does with an order carrying
+/// [`RequestOpen::venue_options`](crate::order::request::RequestOpen::venue_options), as
+/// [`MockExecutionConfig::venue_order_options`] selects. Defaults to [`Refused`](Self::Refused).
+///
+/// Venue options ask the venue to work the order its own way, such as IB's Adaptive algo, which
+/// works a limit or market order between the bid and the ask. A simulated venue models none of
+/// them, so it cannot fill such an order as the live venue would.
+///
+/// `#[non_exhaustive]`: other ways of standing in for an option may be added.
+///
+/// Serialised as the variant's name (`"Refused"`, `"FilledAsBase"`). The names are a stored format:
+/// they are not renamed. A config naming a variant a build does not know does not deserialise in
+/// that build.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[non_exhaustive]
+pub enum VenueOptionsPolicy {
+    /// Refuse the order unsent with
+    /// [`OrderError::UnsupportedVenueOptions`],
+    /// so a backtest never fills an order the way its live venue would not.
+    #[default]
+    Refused,
+
+    /// Ignore the options and place the order beneath them, as if it carried none.
+    ///
+    /// # Known gap
+    /// The fill is the base order's, not the live venue's: an algo such as IB's Adaptive may fill
+    /// later and at a better price than the base order (inside the spread for a market order), or
+    /// not at all where the base order would. It also skips the live venue's rules for the
+    /// options: IB works Adaptive in regular trading hours only, and refuses it on an order routed
+    /// to a named exchange, neither of which this checks. Use it where those differences do not
+    /// matter to the result.
+    FilledAsBase,
+}
+
 /// How long a request takes to reach a simulated venue, and how long the venue's answer takes to
 /// come back: the two legs of a round trip, set separately.
 ///
@@ -492,6 +538,7 @@ impl MockExecutionConfig {
             band_policy: BandPolicy::default(),
             immediate_remainder: ImmediateRemainder::default(),
             post_only_crossing: PostOnlyCrossing::default(),
+            venue_order_options: VenueOptionsPolicy::default(),
             resting_fill: RestingFill::default(),
             resting_liquidity: RestingLiquidity::default(),
             resting_queue: QueueModel::default(),
@@ -592,6 +639,16 @@ impl MockExecutionConfig {
     pub fn with_post_only_crossing(self, post_only_crossing: PostOnlyCrossing) -> Self {
         Self {
             post_only_crossing,
+            ..self
+        }
+    }
+
+    /// This config with its [`venue_order_options`](Self::venue_order_options) policy set to
+    /// `policy`.
+    #[must_use]
+    pub fn with_venue_order_options(self, policy: VenueOptionsPolicy) -> Self {
+        Self {
+            venue_order_options: policy,
             ..self
         }
     }
@@ -2111,6 +2168,33 @@ mod tests {
         json.as_object_mut().unwrap().remove("post_only_crossing");
         let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
         assert_eq!(read.post_only_crossing, PostOnlyCrossing::Refused);
+    }
+
+    #[test]
+    fn a_stored_config_without_a_venue_options_policy_refuses() {
+        let config = MockExecutionConfig::new(
+            ExchangeId::Simulated,
+            UnindexedAccountSnapshot {
+                exchange: ExchangeId::Simulated,
+                balances: vec![],
+                instruments: vec![],
+            },
+            VenueLatency::ZERO,
+        );
+        assert_eq!(config.venue_order_options, VenueOptionsPolicy::Refused);
+
+        let config = config.with_venue_order_options(VenueOptionsPolicy::FilledAsBase);
+        let mut json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["venue_order_options"],
+            serde_json::json!("FilledAsBase")
+        );
+        let read: MockExecutionConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.venue_order_options, VenueOptionsPolicy::FilledAsBase);
+
+        json.as_object_mut().unwrap().remove("venue_order_options");
+        let read: MockExecutionConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(read.venue_order_options, VenueOptionsPolicy::Refused);
     }
 
     #[test]

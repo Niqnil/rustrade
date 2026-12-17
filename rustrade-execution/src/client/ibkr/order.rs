@@ -4,11 +4,15 @@ use crate::{
         Order as RustradeOrder, OrderKind, TimeInForce, TrailingOffsetType,
         id::{ClientOrderId, StrategyId},
         state::UnindexedOrderState,
+        venue_options::{IbAlgo, VenueOrderOptions},
     },
 };
 use fnv::{FnvHashMap, FnvHashSet};
-use ibapi::orders::{
-    Action, OcaType, Order, TimeInForce as IbTimeInForce, builder::BracketPrices, order_builder,
+use ibapi::{
+    contracts::{Contract, TagValue},
+    orders::{
+        Action, OcaType, Order, TimeInForce as IbTimeInForce, builder::BracketPrices, order_builder,
+    },
 };
 use jiff::{
     Timestamp, civil,
@@ -118,6 +122,9 @@ pub struct OrderContext {
     pub quantity: Decimal,
     pub kind: OrderKind,
     pub time_in_force: TimeInForce,
+    /// The IB algo working the order, as IB names it: none for an order no algo works. An amend
+    /// sends it again, since IB refuses a modify that leaves it out (error 440).
+    pub algo: IbAlgoFields,
 }
 
 impl OrderContext {
@@ -131,7 +138,8 @@ impl OrderContext {
 
     /// This context with the price, quantity, kind and time in force IB states for the order in
     /// `order`, as [`order_shape_from_ib`] reads them back, with a good-till-date that names no
-    /// zone read in `session_zone`. The instrument and side are kept: IB modifies neither.
+    /// zone read in `session_zone`, and the algo IB states for it. The instrument and side are
+    /// kept: IB modifies neither.
     ///
     /// A time in force that reads back as [`TimeInForce::Unreported`] replaces the one held, rather
     /// than keeping it: IB states that the order no longer has it. So a cancellation of the order is
@@ -181,7 +189,52 @@ impl OrderContext {
             quantity,
             kind,
             time_in_force: shape.time_in_force,
+            algo: IbAlgoFields::of_ib_order(order),
         })
+    }
+}
+
+/// The IB algo working an order, as IB names it: the strategy (`algoStrategy`) and its
+/// parameters (`algoParams`). Empty for an order no algo works.
+///
+/// Kept as IB names it, not as an [`IbAlgo`], so an order placed with an algo this client does
+/// not model, such as one placed by hand, is amended with its algo too.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IbAlgoFields {
+    /// IB's name for the algo (`algoStrategy`), empty for none.
+    pub strategy: String,
+    /// The algo's parameters (`algoParams`), as IB names them.
+    pub params: Vec<TagValue>,
+}
+
+impl IbAlgoFields {
+    /// The fields IB takes for `algo`, or none for `None`.
+    pub fn of(algo: Option<&IbAlgo>) -> Self {
+        match algo {
+            None => Self::default(),
+            Some(IbAlgo::Adaptive { priority }) => Self {
+                strategy: "Adaptive".to_owned(),
+                params: vec![TagValue {
+                    tag: "adaptivePriority".to_owned(),
+                    value: priority.as_str().to_owned(),
+                }],
+            },
+        }
+    }
+
+    /// The algo IB states for `order`.
+    pub fn of_ib_order(order: &Order) -> Self {
+        Self {
+            strategy: order.algo_strategy.clone(),
+            params: order.algo_params.clone(),
+        }
+    }
+
+    /// `order` worked by this algo.
+    fn write_to(&self, order: &mut Order) {
+        order.algo_strategy.clone_from(&self.strategy);
+        order.algo_params.clone_from(&self.params);
     }
 }
 
@@ -1003,8 +1056,32 @@ pub(super) fn states_unvalidated_terms(status: &ibapi::orders::OrderStatusKind) 
     )
 }
 
+/// The IB algo fields an open sends for an order on `contract` carrying `venue_options`: none
+/// without options, else the algo the IBKR options name. An IB algo works a single-leg order only,
+/// so an algo on a combo is refused unsent.
+///
+/// # Errors
+/// [`OrderError::UnsupportedVenueOptions`] for an algo on a combo (`BAG`) contract.
+pub(super) fn algo_for(
+    venue_options: Option<&VenueOrderOptions>,
+    contract: &Contract,
+) -> Result<IbAlgoFields, UnindexedOrderError> {
+    match venue_options {
+        None => Ok(IbAlgoFields::default()),
+        Some(VenueOrderOptions::Ibkr(options)) => {
+            if options.algo.is_some() && contract.is_bag() {
+                return Err(OrderError::UnsupportedVenueOptions(
+                    VenueOrderOptions::Ibkr(options.clone()),
+                ));
+            }
+            Ok(IbAlgoFields::of(options.algo.as_ref()))
+        }
+    }
+}
+
 /// The IB order for `cid`'s order with these terms, as [`build_ib_order`] builds it, carrying
-/// `cid` as its order reference ([`order_ref`]). An open and an amend both send this.
+/// `cid` as its order reference ([`order_ref`]) and worked by `algo`. An open and an amend both
+/// send this.
 ///
 /// # Errors
 /// [`ApiError::OrderRejected`] when `quantity` does not fit an `f64`; otherwise
@@ -1016,6 +1093,7 @@ pub(super) fn build_named_ib_order(
     kind: &OrderKind,
     price: Option<Decimal>,
     time_in_force: &TimeInForce,
+    algo: &IbAlgoFields,
 ) -> Result<Order, UnindexedOrderError> {
     let Ok(ib_quantity) = f64::try_from(quantity) else {
         return Err(OrderError::Rejected(ApiError::OrderRejected(format!(
@@ -1024,8 +1102,11 @@ pub(super) fn build_named_ib_order(
     };
     order_ref(cid)
         .and_then(|order_ref| {
-            build_ib_order(side, ib_quantity, kind, price, time_in_force)
-                .map(|order| Order { order_ref, ..order })
+            build_ib_order(side, ib_quantity, kind, price, time_in_force).map(|order| {
+                let mut order = Order { order_ref, ..order };
+                algo.write_to(&mut order);
+                order
+            })
         })
         .map_err(|error| error.into_order_error(*time_in_force))
 }
@@ -1377,6 +1458,7 @@ pub fn build_ib_bracket_with_oca(
 #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
 mod tests {
     use super::*;
+    use crate::order::venue_options::{AdaptivePriority, IbkrOrderOptions};
     use rust_decimal::Decimal;
 
     /// A time in force the client cannot send for the order is refused as
@@ -1537,6 +1619,7 @@ mod tests {
             quantity: Decimal::from(100),
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         }
     }
 
@@ -1656,10 +1739,13 @@ mod tests {
     }
 
     /// The order an open or an amend sends carries the client order id as its order reference,
-    /// and the terms given; a client order id IB cannot carry refuses it.
+    /// the terms given and the algo given; a client order id IB cannot carry refuses it.
     #[test]
     fn a_named_ib_order_carries_its_client_order_id() {
         let tif = TimeInForce::GoodUntilCancelled { post_only: false };
+        let algo = IbAlgoFields::of(Some(&IbAlgo::Adaptive {
+            priority: AdaptivePriority::Patient,
+        }));
         let order = build_named_ib_order(
             &ClientOrderId::new("named-1"),
             Side::Sell,
@@ -1667,12 +1753,35 @@ mod tests {
             &OrderKind::Limit,
             Some(Decimal::new(10125, 2)),
             &tif,
+            &algo,
         )
         .unwrap();
         assert_eq!(order.order_ref, "named-1");
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 2.5);
         assert_eq!(order.limit_price, Some(101.25));
+        assert_eq!(order.algo_strategy, "Adaptive");
+        assert_eq!(
+            order.algo_params,
+            vec![TagValue {
+                tag: "adaptivePriority".to_owned(),
+                value: "Patient".to_owned(),
+            }]
+        );
+        assert_eq!(IbAlgoFields::of_ib_order(&order), algo);
+
+        let plain = build_named_ib_order(
+            &ClientOrderId::new("named-2"),
+            Side::Buy,
+            Decimal::ONE,
+            &OrderKind::Market,
+            None,
+            &tif,
+            &IbAlgoFields::default(),
+        )
+        .unwrap();
+        assert_eq!(plain.algo_strategy, "");
+        assert!(plain.algo_params.is_empty());
 
         assert!(matches!(
             build_named_ib_order(
@@ -1682,6 +1791,7 @@ mod tests {
                 &OrderKind::Limit,
                 Some(Decimal::ONE),
                 &tif,
+                &IbAlgoFields::default(),
             ),
             Err(OrderError::Rejected(_))
         ));
@@ -3166,6 +3276,124 @@ mod tests {
         }
     }
 
+    /// A context takes the algo IB states for the order, as IB names it, so an amend sends it again:
+    /// one this client places, one it does not model, and none once IB states none.
+    #[test]
+    fn a_context_takes_the_algo_ib_states() {
+        let adaptive = IbAlgoFields::of(Some(&IbAlgo::Adaptive {
+            priority: AdaptivePriority::Urgent,
+        }));
+        let held = OrderContext {
+            algo: adaptive.clone(),
+            ..limit_context(Decimal::from(100), Decimal::from(1))
+        };
+        let listed = |strategy: &str, params: Vec<TagValue>| Order {
+            action: Action::Buy,
+            order_type: "LMT".to_owned(),
+            total_quantity: 1.0,
+            limit_price: Some(101.0),
+            tif: IbTimeInForce::Day,
+            algo_strategy: strategy.to_owned(),
+            algo_params: params,
+            ..Order::default()
+        };
+
+        let stated = held
+            .with_terms_of(&listed("Adaptive", adaptive.params.clone()), None)
+            .unwrap();
+        assert_eq!(stated.algo, adaptive);
+        assert_eq!(
+            stated.kind,
+            OrderKind::Limit,
+            "IB lists an algo order's base type"
+        );
+
+        let vwap = vec![TagValue {
+            tag: "maxPctVol".to_owned(),
+            value: "0.1".to_owned(),
+        }];
+        let stated = held
+            .with_terms_of(&listed("Vwap", vwap.clone()), None)
+            .unwrap();
+        assert_eq!(
+            stated.algo,
+            IbAlgoFields {
+                strategy: "Vwap".to_owned(),
+                params: vwap,
+            }
+        );
+
+        let stated = held.with_terms_of(&listed("", vec![]), None).unwrap();
+        assert_eq!(stated.algo, IbAlgoFields::default());
+    }
+
+    /// Each Adaptive priority is sent under the name IB takes, and no algo as empty fields.
+    #[test]
+    fn algo_fields_name_the_algo_as_ib_takes_it() {
+        for (priority, name) in [
+            (AdaptivePriority::Urgent, "Urgent"),
+            (AdaptivePriority::Normal, "Normal"),
+            (AdaptivePriority::Patient, "Patient"),
+        ] {
+            assert_eq!(
+                IbAlgoFields::of(Some(&IbAlgo::Adaptive { priority })),
+                IbAlgoFields {
+                    strategy: "Adaptive".to_owned(),
+                    params: vec![TagValue {
+                        tag: "adaptivePriority".to_owned(),
+                        value: name.to_owned(),
+                    }],
+                }
+            );
+        }
+        assert_eq!(IbAlgoFields::of(None), IbAlgoFields::default());
+        assert!(IbAlgoFields::default().strategy.is_empty());
+    }
+
+    /// An open sends no algo without options, and the algo the IBKR options name otherwise. An
+    /// algo works a single-leg order only: one on a combo is refused unsent, and a combo with no
+    /// algo, or an algo on a single leg, passes.
+    #[test]
+    fn an_open_sends_the_algo_its_options_name() {
+        use ibapi::contracts::SecurityType;
+
+        let adaptive = IbkrOrderOptions::new().with_algo(IbAlgo::Adaptive {
+            priority: AdaptivePriority::Normal,
+        });
+        let combo = Contract {
+            security_type: SecurityType::Spread,
+            ..Contract::default()
+        };
+        let stock = Contract {
+            security_type: SecurityType::Stock,
+            ..Contract::default()
+        };
+        let ibkr = |options: &IbkrOrderOptions| VenueOrderOptions::Ibkr(options.clone());
+
+        assert_eq!(algo_for(None, &stock), Ok(IbAlgoFields::default()));
+        assert_eq!(algo_for(None, &combo), Ok(IbAlgoFields::default()));
+        assert_eq!(
+            algo_for(Some(&ibkr(&IbkrOrderOptions::new())), &stock),
+            Ok(IbAlgoFields::default())
+        );
+        assert_eq!(
+            algo_for(Some(&ibkr(&adaptive)), &stock),
+            Ok(IbAlgoFields::of(adaptive.algo.as_ref()))
+        );
+        assert_ne!(
+            IbAlgoFields::of(adaptive.algo.as_ref()),
+            IbAlgoFields::default()
+        );
+        assert_eq!(
+            algo_for(Some(&ibkr(&adaptive)), &combo),
+            Err(OrderError::UnsupportedVenueOptions(ibkr(&adaptive)))
+        );
+        assert_eq!(
+            algo_for(Some(&ibkr(&IbkrOrderOptions::new())), &combo),
+            Ok(IbAlgoFields::default())
+        );
+    }
+
     fn limit_context(price: Decimal, quantity: Decimal) -> OrderContext {
         OrderContext {
             instrument: InstrumentNameExchange::new("AAPL"),
@@ -3174,6 +3402,7 @@ mod tests {
             quantity,
             kind: OrderKind::Limit,
             time_in_force: TimeInForce::GoodUntilCancelled { post_only: false },
+            algo: IbAlgoFields::default(),
         }
     }
 
@@ -3199,6 +3428,7 @@ mod tests {
         assert_eq!(stated.quantity, Decimal::new(125, 1));
         assert_eq!(stated.kind, OrderKind::Limit);
         assert_eq!(stated.time_in_force, TimeInForce::GoodUntilEndOfDay);
+        assert_eq!(stated.algo, IbAlgoFields::default());
 
         let unreadable = Order {
             order_type: "REL".to_owned(),

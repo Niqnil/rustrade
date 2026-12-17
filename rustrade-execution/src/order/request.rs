@@ -7,6 +7,7 @@ use crate::{
         amend::{AmendPatch, Amended, RequestAmend},
         id::{PositionId, VenueOrderId},
         state::{Cancelled, UnindexedOrderState},
+        venue_options::VenueOrderOptions,
     },
 };
 use derive_more::Constructor;
@@ -225,13 +226,27 @@ pub struct RequestOpen {
     /// `#[serde(default)]` so requests serialised before this field existed still load.
     #[serde(default)]
     pub cancel_after: Option<Duration>,
+
+    /// Options that one venue alone takes, such as an IB algo, or `None` for an order every venue
+    /// can take as it is: see [`VenueOrderOptions`].
+    ///
+    /// Only the client for the venue the options name reads them. Every other client refuses the
+    /// order unsent with [`OrderError::UnsupportedVenueOptions`], as does a client for that venue
+    /// that does not read such options yet, and so does a
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue) unless told to fill such orders as
+    /// the order without them, because placing it without them would work it differently from
+    /// what its sender asked.
+    ///
+    /// `#[serde(default)]` so requests serialised before this field existed still load.
+    #[serde(default)]
+    pub venue_options: Option<VenueOrderOptions>,
 }
 
 impl RequestOpen {
     /// A request with no [`position_id`](Self::position_id), not
     /// [`reduce_only`](Self::reduce_only), no [`market`](Self::market) snapshot, no
-    /// [`margin_effect`](Self::margin_effect) and no [`cancel_after`](Self::cancel_after). Set
-    /// those with the `with_*` methods.
+    /// [`margin_effect`](Self::margin_effect), no [`cancel_after`](Self::cancel_after) and no
+    /// [`venue_options`](Self::venue_options). Set those with the `with_*` methods.
     pub fn new(
         side: Side,
         price: Option<Decimal>,
@@ -250,6 +265,7 @@ impl RequestOpen {
             market: None,
             margin_effect: None,
             cancel_after: None,
+            venue_options: None,
         }
     }
 
@@ -297,6 +313,16 @@ impl RequestOpen {
     pub fn with_cancel_after(self, cancel_after: Duration) -> Self {
         Self {
             cancel_after: Some(cancel_after),
+            ..self
+        }
+    }
+
+    /// This request with the [`venue_options`](Self::venue_options) of the one venue that takes
+    /// them, such as `IbkrOrderOptions` for IBKR.
+    #[must_use]
+    pub fn with_venue_options(self, venue_options: impl Into<VenueOrderOptions>) -> Self {
+        Self {
+            venue_options: Some(venue_options.into()),
             ..self
         }
     }
@@ -682,6 +708,7 @@ mod tests {
         assert_eq!(request.market, None);
         assert_eq!(request.margin_effect, None);
         assert_eq!(request.cancel_after, None);
+        assert_eq!(request.venue_options, None);
         assert_eq!(
             request
                 .with_cancel_after(Duration::from_secs(5))
@@ -699,6 +726,29 @@ mod tests {
         let request: RequestOpen = serde_json::from_value(json).unwrap();
 
         assert_eq!(request.cancel_after, None);
+    }
+
+    /// Venue options are set by the venue's own type.
+    #[test]
+    fn venue_options_are_set_by_the_venues_own_type() {
+        use crate::order::venue_options::{IbkrOrderOptions, VenueOrderOptions};
+
+        let request = limit().with_venue_options(IbkrOrderOptions::new());
+        assert_eq!(
+            request.venue_options,
+            Some(VenueOrderOptions::Ibkr(IbkrOrderOptions::new()))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+    fn a_request_serialised_without_venue_options_still_loads() {
+        let mut json = serde_json::to_value(limit()).unwrap();
+        json.as_object_mut().unwrap().remove("venue_options");
+
+        let request: RequestOpen = serde_json::from_value(json).unwrap();
+
+        assert_eq!(request.venue_options, None);
     }
 
     #[test]
@@ -833,6 +883,8 @@ mod tests {
 
     #[test]
     fn with_methods_set_only_their_own_field() {
+        use crate::order::venue_options::{IbkrOrderOptions, ibkr_adaptive};
+
         // Every optional field away from its default, so a builder that reset another field
         // would show.
         let set = RequestOpen {
@@ -840,6 +892,8 @@ mod tests {
             reduce_only: ReduceOnly::Position,
             market: Some(MarketSnapshot::from_last_price(Some(dec!(100)))),
             margin_effect: Some(MarginEffect::Borrow),
+            cancel_after: Some(Duration::from_secs(5)),
+            venue_options: Some(ibkr_adaptive()),
             ..limit()
         };
 
@@ -870,6 +924,20 @@ mod tests {
             set.clone().with_margin_effect(MarginEffect::Repay),
             RequestOpen {
                 margin_effect: Some(MarginEffect::Repay),
+                ..set.clone()
+            }
+        );
+        assert_eq!(
+            set.clone().with_cancel_after(Duration::from_secs(9)),
+            RequestOpen {
+                cancel_after: Some(Duration::from_secs(9)),
+                ..set.clone()
+            }
+        );
+        assert_eq!(
+            set.clone().with_venue_options(IbkrOrderOptions::new()),
+            RequestOpen {
+                venue_options: Some(IbkrOrderOptions::new().into()),
                 ..set
             }
         );

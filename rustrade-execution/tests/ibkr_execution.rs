@@ -71,6 +71,7 @@
 //! | `test_a_modify_made_away_is_reported_after_a_restart` | A modify made while disconnected is listed, and stated on the stream, after a restart |
 //! | `test_amend_a_resting_limit_order` | Amend a limit's price, quantity and both in place; a refused amend leaves it; two back to back are never answered made when IB did not make them; an amend of a cancelled order is refused |
 //! | `test_amend_a_resting_stop_limit_order` | Amend a stop-limit's trigger and limit together |
+//! | `test_amend_an_adaptive_order` | Place an Adaptive limit and amend its price: IB lists the algo after both, and the amend is made |
 //! | `test_place_moo_order_premarket` | Market-on-Open (timing-sensitive) |
 //! | `test_place_loo_order_premarket` | Limit-on-Open (timing-sensitive) |
 //! | `test_orders_found_by_client_order_id_across_a_restart` | Snapshot orders, adoption after a restart, ended-order lookup |
@@ -3061,6 +3062,145 @@ fn amend_request<'a>(
             dec!(0),
         ),
     }
+}
+
+/// The algo and its parameters IB lists for the order whose reference is `order_ref`, read by a raw
+/// client under its own client id (`all_open_orders` lists every client's orders). An error, not a
+/// panic, when it cannot be read, so the test cancels its order before failing.
+fn listed_algo(order_ref: String) -> Result<(String, Vec<(String, String)>), String> {
+    let config = test_config(42);
+    let address = format!("{}:{}", config.host, config.port);
+    let raw = ibapi::client::blocking::Client::connect(&address, config.client_id)
+        .map_err(|error| format!("raw connection failed: {error}"))?;
+    raw.all_open_orders()
+        .map_err(|error| format!("all_open_orders failed: {error}"))?
+        .timeout_iter_data(Duration::from_secs(10))
+        .find_map(|item| match item {
+            Ok(ibapi::orders::Orders::OrderData(data)) if data.order.order_ref == order_ref => {
+                Some((
+                    data.order.algo_strategy,
+                    data.order
+                        .algo_params
+                        .into_iter()
+                        .map(|param| (param.tag, param.value))
+                        .collect(),
+                ))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "the order is not listed".to_owned())
+}
+
+/// [`listed_algo`] off the runtime, its panic as an error.
+async fn read_listed_algo(order_ref: String) -> Result<(String, Vec<(String, String)>), String> {
+    tokio::task::spawn_blocking(move || listed_algo(order_ref))
+        .await
+        .unwrap_or_else(|error| Err(format!("the read panicked: {error}")))
+}
+
+/// An order worked by IB's Adaptive algo rests with the algo, and an amend of its price is made:
+/// the client sends the algo again with the modify, which IB refuses without it (error 440).
+/// Outside regular trading hours too: IB holds the order for the open, far from the market.
+/// IB's own listing shows the algo after the placement and after the amend.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_amend_an_adaptive_order() {
+    use rustrade_execution::order::{
+        amend::{AmendPatch, AmendTarget},
+        venue_options::{AdaptivePriority, IbAlgo, IbkrOrderOptions},
+    };
+    const OFFSET: i32 = 41;
+
+    init_logging();
+    let aapl = aapl_instrument();
+    let client = connect_client(resolved_aapl_config(OFFSET))
+        .await
+        .expect("connection failed");
+    let cid = ClientOrderId::new(format!("adaptive-{}", Timestamp::now().as_millisecond()));
+    let key = OrderKey {
+        exchange: ExchangeId::Ibkr,
+        instrument: &aapl,
+        strategy: StrategyId::new("test-adaptive"),
+        cid: cid.clone(),
+    };
+    let time_in_force = TimeInForce::GoodUntilEndOfDay;
+    println!("Placing Adaptive (Normal) limit order: BUY 1 AAPL @ $1.00 DAY");
+    let placed = client
+        .open_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1.00)),
+                dec!(1),
+                OrderKind::Limit,
+                time_in_force,
+            )
+            .with_venue_options(IbkrOrderOptions::new().with_algo(IbAlgo::Adaptive {
+                priority: AdaptivePriority::Normal,
+            })),
+        })
+        .await;
+    let OrderState::Active(ActiveOrderState::Open(open)) = &placed.state else {
+        panic!("open failed: {placed:?}");
+    };
+    let id = open.id.clone();
+    let current = AmendTarget {
+        side: Side::Buy,
+        price: Some(dec!(1.00)),
+        quantity: dec!(1),
+        kind: OrderKind::Limit,
+        time_in_force,
+        reduce_only: None,
+    };
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let adaptive_normal = (
+        "Adaptive".to_owned(),
+        vec![("adaptivePriority".to_owned(), "Normal".to_owned())],
+    );
+    let order_ref = cid.0.to_string();
+    let placed_algo = read_listed_algo(order_ref).await;
+    println!("Amending the price to $1.01");
+    let answer = client
+        .amend_order(amend_request(
+            &key,
+            &id,
+            &current,
+            AmendPatch::default().with_price(dec!(1.01)),
+        ))
+        .await;
+    println!("  answered: {:?}", answer.state);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let order_ref = cid.0.to_string();
+    let amended_algo = read_listed_algo(order_ref).await;
+
+    let cancel = client
+        .cancel_order(rustrade_execution::order::OrderEvent {
+            key: key.clone(),
+            state: rustrade_execution::order::request::RequestCancel {
+                id: Some(id.clone()),
+            },
+        })
+        .await;
+    assert!(cancel.state.is_ok(), "cancel failed: {cancel:?}");
+
+    let made = answer
+        .state
+        .expect("the amend is made, the algo sent again");
+    assert_eq!(made.price, Some(dec!(1.01)));
+    assert_eq!(made.kind, OrderKind::Limit);
+    assert_eq!(made.open.id, id, "the order keeps its IB order id");
+    assert_eq!(
+        placed_algo,
+        Ok(adaptive_normal.clone()),
+        "IB lists the order with the algo"
+    );
+    assert_eq!(
+        amended_algo,
+        Ok(adaptive_normal),
+        "the amended order keeps the algo"
+    );
 }
 
 /// Amends a resting limit order's price, then raises its quantity, then changes both, each made in

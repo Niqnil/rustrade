@@ -1030,6 +1030,14 @@ impl BinanceMargin {
             borrowed: None,
         };
 
+        // This client reads no venue options, so it refuses any, for any venue, rather than
+        // place the order without them.
+        if let Some(options) = request.state.venue_options.as_ref() {
+            return inactive(OrderState::inactive(OrderError::UnsupportedVenueOptions(
+                options.clone(),
+            )));
+        }
+
         let params = match build_new_order_params(
             instrument.name().to_string(),
             side,
@@ -7610,6 +7618,30 @@ mod tests {
             .await;
         let client = margin_client_at(&server, false);
         assert_eq!(client.load_rules(&[]).await, Ok(HashMap::new()));
+    }
+
+    /// Another venue's options are refused before any request.
+    #[tokio::test]
+    async fn another_venues_options_are_refused_unsent() {
+        use crate::order::venue_options::ibkr_adaptive;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = margin_client_at(&server, false);
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+        let mut request = margin_open_request(&btcusdt, "venue-options");
+        request.state = request.state.with_venue_options(ibkr_adaptive());
+
+        let refused = client.open_order(request).await;
+
+        assert_eq!(
+            refused.state,
+            OrderState::inactive(OrderError::UnsupportedVenueOptions(ibkr_adaptive()))
+        );
     }
 
     /// A time in force Binance does not take for the order is refused with
