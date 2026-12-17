@@ -2224,20 +2224,17 @@ impl IbkrClient {
     ///
     /// # Legs of Unknown Fate
     ///
-    /// Cancelling does not settle a leg whose fate is unknown: a leg that
-    /// reported no status, or whose rollback cancel could not be sent (ibapi
-    /// refuses sends while its transport is down), may still be live or held
-    /// at TWS. That includes a leg whose own send the drop cut off: its cancel
-    /// is usually refused too, as the transport is still down, so it comes back
-    /// `Open` though TWS may never have received it. Such a leg comes back `Open` with zero fill and keeps its
-    /// order-id mapping, as a no-status single order does, so the account
-    /// stream can report how it ends. The other legs come back `Inactive` with
-    /// the error. A leg IB rejected is settled even if its cancel was refused.
-    /// So a failed bracket can return a mix of `Open` and `Inactive` legs, and
-    /// every leg can be `Open` when none reported a status: an all-`Open`
-    /// result is then indistinguishable from success, and the failure shows
-    /// only in the log and on the account stream. Treat an `Open` leg as
-    /// working until the account stream or
+    /// Cancelling does not settle a leg whose fate is unknown: a leg that reported no status, or
+    /// whose rollback cancel could not be sent (ibapi refuses sends while its transport is down),
+    /// may still be live or held at TWS. That includes a leg whose own send the drop cut off: its
+    /// cancel is usually refused too, as the transport is still down, so it comes back `Open`
+    /// though TWS may never have received it. Such a leg comes back `Open` with zero fill and keeps
+    /// its order-id mapping, as a no-status single order does, so the account stream can report how
+    /// it ends. The other legs come back `Inactive` with the error. A leg IB rejected is settled
+    /// even if its cancel was refused. So a failed bracket can return a mix of `Open` and
+    /// `Inactive` legs, and every leg can be `Open` when none reported a status: an all-`Open`
+    /// result is then indistinguishable from success, and the failure shows only in the log and on
+    /// the account stream. Treat an `Open` leg as working until the account stream or
     /// [`ExecutionClient::fetch_open_orders`] says otherwise.
     ///
     /// # Cancellation Safety
@@ -2740,9 +2737,9 @@ fn legs_to_roll_back(e: &ibapi::Error, sent: &[i32], failing: i32) -> Vec<i32> {
     legs
 }
 
-/// Classify a bracket leg's send failure, after the legs sent before it, and the
-/// failing leg unless `ibapi` refused it unwritten, were rolled back. `rollback` is the suffix naming the cancels that could
-/// not be sent, empty when every cancel went out.
+/// Classify a bracket leg's send failure, after the legs sent before it, and the failing leg unless
+/// `ibapi` refused it unwritten, were rolled back. `rollback` is the suffix naming the cancels that
+/// could not be sent, empty when every cancel went out.
 ///
 /// Retrying is only safe when every rollback cancel went out, so only then does
 /// the failure keep [`send_error`]'s classification. Otherwise a leg may still
@@ -6208,34 +6205,43 @@ mod order_status_tests {
     }
 
     /// With no unresolved leg the failure keeps its all-inactive shape and
-    /// releases every mapping.
+    /// releases every mapping, whether IB refused it or it was never sent; either
+    /// way its outcome is known.
     #[test]
     fn failed_bracket_without_unresolved_legs_is_all_inactive() {
-        let request = bracket_request();
-        let (tp_cid, sl_cid) = derive_child_cids(&request.parent_cid);
-        let order_ids = OrderIdMap::new();
-        order_ids
-            .register(request.parent_cid.clone(), 10, ctx())
-            .unwrap();
-        order_ids.register(tp_cid, 11, ctx()).unwrap();
-        order_ids.register(sl_cid, 12, ctx()).unwrap();
+        for error in [
+            OrderError::Rejected(ApiError::OrderRejected("boom".into())),
+            OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(
+                "reconnecting".into(),
+            ))),
+        ] {
+            let request = bracket_request();
+            let (tp_cid, sl_cid) = derive_child_cids(&request.parent_cid);
+            let order_ids = OrderIdMap::new();
+            order_ids
+                .register(request.parent_cid.clone(), 10, ctx())
+                .unwrap();
+            order_ids.register(tp_cid, 11, ctx()).unwrap();
+            order_ids.register(sl_cid, 12, ctx()).unwrap();
 
-        let result = failed_bracket(
-            &request,
-            [10, 11, 12],
-            BracketFailure {
-                error: OrderError::Rejected(ApiError::OrderRejected("boom".into())),
-                unresolved: Vec::new(),
-            },
-            &order_ids,
-            Timestamp::now(),
-        );
+            let result = failed_bracket(
+                &request,
+                [10, 11, 12],
+                BracketFailure {
+                    error,
+                    unresolved: Vec::new(),
+                },
+                &order_ids,
+                Timestamp::now(),
+            );
 
-        for leg in [&result.parent, &result.take_profit, &result.stop_loss] {
-            assert!(matches!(leg.state, OrderState::Inactive(_)));
-        }
-        for ib_id in [10, 11, 12] {
-            assert!(order_ids.get_client_id(ib_id).is_none());
+            for leg in [&result.parent, &result.take_profit, &result.stop_loss] {
+                assert!(matches!(leg.state, OrderState::Inactive(_)));
+                assert!(!leg.state.is_outcome_unknown());
+            }
+            for ib_id in [10, 11, 12] {
+                assert!(order_ids.get_client_id(ib_id).is_none());
+            }
         }
     }
 }
