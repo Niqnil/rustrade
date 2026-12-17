@@ -112,6 +112,7 @@ fn bar(
             close,
             volume: Some(dec!(10)),
             trade_count: Some(5),
+            spread: None,
         }),
     }))
 }

@@ -282,7 +282,8 @@ impl VenueMarketUpdate for DataKind {
     /// Decided by the same rule the `Processor` keeps a candle by, so a candle it drops — one
     /// closing after its event's instant, or no newer than the one held — releases nothing.
     /// The bar has no period, since a candle carries no interval, so a session gate never holds it.
-    /// Its volume is the candle's, `None` where the candle carries none: unknown, not zero.
+    /// Its volume is the candle's, `None` where the candle carries none: unknown, not zero. So is
+    /// its spread, which prices a market order held for this bar.
     fn bar(state: &Self::State, event: &MarketEvent<InstrumentIndex, Self>) -> Option<MarketBar> {
         let DataKind::Candle(candle) = &event.kind else {
             return None;
@@ -290,6 +291,7 @@ impl VenueMarketUpdate for DataKind {
         state.takes_candle(candle, event.time_exchange).then(|| {
             MarketBar::new(candle.open, candle.high, candle.low, candle.close)
                 .with_volume(candle.volume)
+                .with_spread(candle.spread)
         })
     }
 
@@ -524,6 +526,7 @@ mod tests {
             close: dec!(100),
             volume,
             trade_count,
+            spread: None,
         })
     }
 

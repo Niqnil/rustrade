@@ -2250,10 +2250,47 @@ mod tests {
                     close,
                     volume: Some(volume),
                     trade_count: None,
+                    spread: None,
                 }),
             })),
             at(millis),
         )
+    }
+
+    /// A candle closing at `millis` with `volume` traded in it and a bid/ask `spread` at its
+    /// close.
+    fn candle_with_spread(
+        millis: i64,
+        [open, high, low, close]: [Decimal; 4],
+        volume: Decimal,
+        spread: Decimal,
+    ) -> Timed<EngineEvent<DataKind>> {
+        Timed::new(
+            EngineEvent::Market(MarketStreamEvent::Item(MarketEvent {
+                time_exchange: at(millis),
+                time_received: at(millis),
+                exchange: EXCHANGE,
+                instrument: instrument_key(),
+                kind: DataKind::Candle(Candle {
+                    close_time: at(millis),
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: Some(volume),
+                    trade_count: None,
+                    spread: Some(spread),
+                }),
+            })),
+            at(millis),
+        )
+    }
+
+    /// `config` filling a taker at the side of the book it crosses.
+    fn crossing(config: MockExecutionConfig) -> MockExecutionConfig {
+        config.with_fill_model(rustrade_execution::fill::SimFillConfig::BidAsk(
+            rustrade_execution::fill::BidAskFillModel,
+        ))
     }
 
     /// The fixture's configuration, holding each market order for its instrument's next bar and
@@ -5165,6 +5202,189 @@ mod tests {
             ),
             "{:?}",
             last_order_state(&events)
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A bid/ask spread carried on bars.
+    // ---------------------------------------------------------------------------------------
+
+    /// A market buy on a bar that gives its spread crosses half of it: the bar's close plus half
+    /// the spread, with no quote sent beside the bar.
+    #[tokio::test]
+    async fn a_taker_on_a_bar_with_a_spread_crosses_half_of_it() {
+        let mut harness = Harness::with_config(
+            crossing(config(0)),
+            vec![candle_with_spread(
+                10,
+                [dec!(95), dec!(105), dec!(90), dec!(100)],
+                dec!(1),
+                dec!(2),
+            )],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        harness.send_open(dec!(100));
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            trade_prices(&events),
+            vec![dec!(101)],
+            "the close, 100, plus half the spread of 2"
+        );
+    }
+
+    /// A limit buy at a bar's close rests below the ask its spread gives, as it would against a
+    /// book, where without a spread the close itself crosses it.
+    #[tokio::test]
+    async fn a_limit_at_the_close_of_a_bar_with_a_spread_rests_below_its_ask() {
+        for (spread, expected) in [(Some(dec!(2)), vec![]), (None, vec![dec!(100)])] {
+            let bar = [dec!(95), dec!(105), dec!(90), dec!(100)];
+            let source = match spread {
+                Some(spread) => candle_with_spread(10, bar, dec!(1), spread),
+                None => candle(10, bar),
+            };
+            let mut harness = Harness::with_config(crossing(config(0)), vec![source]);
+
+            assert_eq!(harness.next().await, Some("snapshot"));
+            assert_eq!(harness.next().await, Some("market"));
+
+            harness.clock.advance_to(at(10));
+            harness.send_limit(dec!(100));
+
+            let events = harness.rest_events().await;
+            assert_eq!(trade_prices(&events), expected, "spread {spread:?}");
+        }
+    }
+
+    /// A bar's spread is part of the bar, so it does not make a bar reported with zero volume
+    /// fresh: a market order sent after one waits for the next bar something traded in, and
+    /// crosses that bar's spread, not the one carried forward.
+    #[tokio::test]
+    async fn a_spread_on_a_bar_where_nothing_traded_does_not_make_its_market_fresh() {
+        let mut harness = Harness::with_config(
+            crossing(stale_wait_config()),
+            vec![
+                candle_with_spread(
+                    10,
+                    [dec!(95), dec!(105), dec!(90), dec!(100)],
+                    dec!(1),
+                    dec!(2),
+                ),
+                candle_with_spread(20, [dec!(100); 4], Decimal::ZERO, dec!(2)),
+                candle_with_spread(
+                    30,
+                    [dec!(102), dec!(110), dec!(98), dec!(108)],
+                    dec!(1),
+                    dec!(4),
+                ),
+            ],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(20));
+        harness.send_market(
+            dec!(100),
+            TimeInForce::GoodUntilCancelled { post_only: false },
+        );
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            events.iter().map(label).collect::<Vec<_>>(),
+            vec![
+                // Held, not filled at the stale bar's 101...
+                "balance",
+                "order",
+                // ...until the fresh bar at 30 releases it.
+                "market",
+                "after_drain",
+                "balance",
+                "balance",
+                "trade",
+                "order",
+            ],
+        );
+        assert_eq!(
+            trade_prices(&events),
+            vec![dec!(110)],
+            "the fresh bar's close, 108, plus half its spread of 4"
+        );
+    }
+
+    /// An immediate-or-cancel order on a bar reported with zero volume is refused, its spread
+    /// notwithstanding.
+    #[tokio::test]
+    async fn an_immediate_order_on_a_bar_where_nothing_traded_is_refused_whatever_its_spread() {
+        let mut harness = Harness::with_config(
+            crossing(stale_wait_config()),
+            vec![
+                candle_with_spread(
+                    10,
+                    [dec!(95), dec!(105), dec!(90), dec!(100)],
+                    dec!(1),
+                    dec!(2),
+                ),
+                candle_with_spread(20, [dec!(100); 4], Decimal::ZERO, dec!(2)),
+            ],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(20));
+        harness.send_open(dec!(100));
+
+        let events = harness.rest_events().await;
+        assert!(trade_prices(&events).is_empty());
+        assert!(
+            matches!(
+                last_order_state(&events),
+                OrderState::Inactive(InactiveOrderState::OpenFailed(_))
+            ),
+            "{:?}",
+            last_order_state(&events)
+        );
+    }
+
+    /// A market order held for the next bar crosses half that bar's spread around its open.
+    #[tokio::test]
+    async fn a_market_order_held_for_the_next_bar_crosses_half_its_spread() {
+        let mut harness = Harness::with_config(
+            crossing(next_bar_config(0)),
+            vec![
+                candle_with_spread(
+                    10,
+                    [dec!(95), dec!(105), dec!(90), dec!(100)],
+                    dec!(1),
+                    dec!(2),
+                ),
+                candle_with_spread(
+                    20,
+                    [dec!(102), dec!(110), dec!(98), dec!(108)],
+                    dec!(1),
+                    dec!(4),
+                ),
+            ],
+        );
+
+        assert_eq!(harness.next().await, Some("snapshot"));
+        assert_eq!(harness.next().await, Some("market"));
+
+        harness.clock.advance_to(at(10));
+        harness.send_open(dec!(100));
+
+        let events = harness.rest_events().await;
+        assert_eq!(
+            trade_prices(&events),
+            vec![dec!(104)],
+            "the next bar's open, 102, plus half its spread of 4"
         );
     }
 

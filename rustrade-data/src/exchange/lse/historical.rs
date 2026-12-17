@@ -601,6 +601,7 @@ impl CandleSeries {
             close: row.close,
             volume: row.volume,
             trade_count: row.trades,
+            spread: None,
         })
     }
 }

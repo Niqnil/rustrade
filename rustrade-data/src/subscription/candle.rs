@@ -65,7 +65,76 @@ mod tests {
             close,
             volume: Some(volume),
             trade_count: Some(trade_count),
+            spread: None,
         }
+    }
+
+    /// A spread is measured at the close, so a bucket takes its last candle's, unknown included.
+    #[test]
+    fn an_aggregated_candle_carries_its_last_candle_s_spread() {
+        let spread = |close_time, spread| Candle {
+            spread,
+            ..bar(
+                close_time,
+                dec!(10),
+                dec!(10),
+                dec!(10),
+                dec!(10),
+                dec!(1),
+                1,
+            )
+        };
+        let aggregate = |candles: &[Candle]| {
+            aggregate_candles(
+                candles,
+                SignedDuration::from_secs(1),
+                SignedDuration::from_secs(2),
+            )
+            .unwrap()
+            .iter()
+            .map(|candle| candle.spread)
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            aggregate(&[
+                spread("2024-01-15T12:00:01Z", Some(dec!(1))),
+                spread("2024-01-15T12:00:02Z", Some(dec!(3))),
+            ]),
+            vec![Some(dec!(3))]
+        );
+        assert_eq!(
+            aggregate(&[
+                spread("2024-01-15T12:00:01Z", Some(dec!(1))),
+                spread("2024-01-15T12:00:02Z", None),
+            ]),
+            vec![None]
+        );
+    }
+
+    /// A candle written before `spread` existed loads with no spread, and one with a spread
+    /// round-trips it.
+    #[test]
+    fn a_candle_without_a_spread_key_deserialises_as_no_spread() {
+        let candle = bar(
+            "2024-01-15T12:00:01Z",
+            dec!(10),
+            dec!(11),
+            dec!(9),
+            dec!(10),
+            dec!(1),
+            1,
+        );
+        let mut json = serde_json::to_value(candle).unwrap();
+        json.as_object_mut().unwrap().remove("spread").unwrap();
+        assert_eq!(serde_json::from_value::<Candle>(json).unwrap(), candle);
+
+        let with_spread = Candle {
+            spread: Some(dec!(0.02)),
+            ..candle
+        };
+        let json = serde_json::to_string(&with_spread).unwrap();
+        assert_eq!(serde_json::from_str::<Candle>(&json).unwrap(), with_spread);
     }
 
     #[test]
@@ -703,6 +772,7 @@ mod tests {
             close: dec!(1),
             volume: Some(dec!(1)),
             trade_count: Some(1),
+            spread: None,
         }];
         assert_eq!(
             aggregate_candles(&bars, SignedDuration::from_millis(1), target).unwrap_err(),
@@ -722,6 +792,7 @@ mod tests {
                 close: Decimal::from(101 + i),
                 volume: Some(Decimal::from(2)),
                 trade_count: Some(3),
+                spread: None,
             })
             .collect::<Vec<_>>();
         let out = aggregate_candles(
@@ -741,6 +812,7 @@ mod tests {
                 close: Decimal::from(160),
                 volume: Some(Decimal::from(120)),
                 trade_count: Some(180),
+                spread: None,
             }]
         );
     }
@@ -759,6 +831,7 @@ mod tests {
             close: dec!(1),
             volume: v,
             trade_count: n,
+            spread: None,
         };
         let bars = [
             cell("2024-01-15T12:00:01Z", Some(dec!(1)), Some(1)),
@@ -977,6 +1050,7 @@ mod tests {
             close: dec!(1),
             volume: Some(dec!(1)),
             trade_count: Some(1),
+            spread: None,
         }];
         assert_eq!(
             aggregate_candles(
@@ -1004,6 +1078,7 @@ mod tests {
             close: dec!(1),
             volume: Some(dec!(1)),
             trade_count: Some(1),
+            spread: None,
         }];
         assert_eq!(
             aggregate_candles(&bars, base, SignedDuration::from_hours(72)).unwrap_err(),
@@ -1138,6 +1213,7 @@ mod tests {
             close: dec!(11),
             volume: None,
             trade_count: None,
+            spread: None,
         };
         let encoded = serde_json::to_value(unknown).unwrap();
         assert_eq!(encoded["volume"], serde_json::Value::Null);
@@ -1236,6 +1312,29 @@ pub struct Candle {
     /// aggregated bucket `None`; an absent key deserialises to `None`; and a
     /// pre-migration `"trade_count": 0` still reads back as `Some(0)`.
     pub trade_count: Option<u64>,
+    /// The full bid/ask spread at the candle's close, in price units, or `None` when neither the
+    /// feed nor the caller says.
+    ///
+    /// The whole spread, ask minus bid, not the half a taker pays on one side. Some feeds publish
+    /// one with each bar; a caller on a feed that does not can set its own estimate here, from
+    /// whatever estimator it chooses. A consumer that models a book from candles reads the market
+    /// at the close as bid `close − spread/2` and ask `close + spread/2`: see the `rustrade`
+    /// crate's `DefaultInstrumentMarketData`.
+    ///
+    /// It describes this candle alone: a candle with `None` says nothing about the spread at its
+    /// close, and does not inherit an earlier candle's. A consumer then has no book from the bar,
+    /// and prices at the close.
+    ///
+    /// Measured at the close, so [`aggregate_candles`] gives a bucket the spread of its last
+    /// candle, `None` included. A spread below zero describes no market, and a consumer treats it
+    /// as `None`.
+    ///
+    /// # Serde contract
+    ///
+    /// An absent `spread` key deserialises to `None`, so a candle written before this field
+    /// existed still loads. `None` serialises as `"spread": null`, as for
+    /// [`volume`](Self::volume).
+    pub spread: Option<Decimal>,
 }
 
 /// One step from a candle's open instant to its exclusive close boundary.
@@ -1415,6 +1514,7 @@ pub enum AggregateCandlesError {
 /// - `close`: the latest sub-bar's `close`
 /// - `high` / `low`: the maximum / minimum across the bucket
 /// - `volume` / `trade_count`: sums across the bucket
+/// - `spread`: the latest sub-bar's `spread`, since a spread is measured at the close
 /// - `close_time`: the bucket's exclusive close boundary
 ///   (`bucket_open + target`), computed via [`close_time_from_open`] so the
 ///   [`Candle::close_time`] contract stays single-sourced
@@ -1550,6 +1650,9 @@ pub fn aggregate_candles(
         volume: Option<Decimal>,
         /// `None` under the same any-`None`-poisons rule as [`volume`](Self::volume).
         trade_count: Option<u64>,
+        /// The last sub-bar's: a spread is measured at the close, like
+        /// [`close`](Self::close).
+        spread: Option<Decimal>,
     }
 
     /// Emit a completed bucket as an aggregated [`Candle`], deriving its
@@ -1573,6 +1676,7 @@ pub fn aggregate_candles(
             close: bucket.close,
             volume: bucket.volume,
             trade_count: bucket.trade_count,
+            spread: bucket.spread,
         })
     }
 
@@ -1617,6 +1721,7 @@ pub fn aggregate_candles(
                 current.high = current.high.max(candle.high);
                 current.low = current.low.min(candle.low);
                 current.close = candle.close;
+                current.spread = candle.spread;
                 // Any-`None`-poisons: a bucket with one unknown component sums to
                 // an unknown total, never a silent under-count of the known parts.
                 current.volume = match (current.volume, candle.volume) {
@@ -1652,6 +1757,7 @@ pub fn aggregate_candles(
                     close: candle.close,
                     volume: candle.volume,
                     trade_count: candle.trade_count,
+                    spread: candle.spread,
                 });
             }
         }

@@ -657,6 +657,7 @@ impl BinanceKlineRow {
             // (a gap-filled bar reports a genuine `0`, not an absent value).
             volume: Some(self.volume),
             trade_count: Some(self.trade_count),
+            spread: None,
         })
     }
 }

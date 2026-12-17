@@ -4428,12 +4428,13 @@ impl SimulatedVenue {
         // Each with the market it is priced from, which the price band is checked against.
         let (reference, priced_from) = match release {
             Release::Bar(bar, price) => {
-                // The bar's price is handed to the model as the only price there is, so a model
-                // reading the last price prices from it, and the configured slippage moves it, as
-                // for any taker. A model that needs a book cannot price from it and is given the
-                // reference itself.
+                // The bar's price is handed to the model as the last price, with the bar's spread
+                // around it where the bar gives one, so a model reading the last price prices from
+                // it, one reading the book crosses that spread, and the configured slippage moves
+                // either, as for any taker. A model that needs a book, from a bar with no spread,
+                // cannot price from it and is given the reference itself.
                 let reference = price.reference(side, bar);
-                let at_reference = MarketSnapshot::from_last_price(Some(reference));
+                let at_reference = MarketSnapshot::from_price_and_spread(reference, bar.spread);
                 let priced = self
                     .fill_model
                     .fill_price(&FillContext::new(side, quantity, &at_reference))
@@ -4733,7 +4734,7 @@ impl SimulatedVenue {
             Release::Bar(bar, price) => {
                 let reference = price.reference(side, bar);
                 (
-                    MarketSnapshot::from_last_price(Some(reference)),
+                    MarketSnapshot::from_price_and_spread(reference, bar.spread),
                     Some(reference),
                 )
             }
