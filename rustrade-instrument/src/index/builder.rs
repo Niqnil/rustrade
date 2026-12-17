@@ -3,8 +3,8 @@ use crate::{
     asset::{Asset, AssetIndex, ExchangeAsset},
     exchange::{ExchangeId, ExchangeIndex},
     index::{
-        IndexedInstruments, error::IndexError, find_asset_by_exchange_and_name_internal,
-        find_exchange_by_exchange_id,
+        IndexedInstruments, asset_key, error::IndexError, find_asset_by_exchange_and_name_internal,
+        find_exchange_by_exchange_id, instrument_key,
     },
     instrument::{Instrument, InstrumentIndex, spec::OrderQuantityUnits},
 };
@@ -199,12 +199,21 @@ impl IndexedInstrumentsBuilder {
     /// names that differ only in case are therefore one name, and registering both is rejected
     /// rather than left for a lookup to pick one.
     pub fn try_build(mut self) -> Result<IndexedInstruments, IndexError> {
-        // Sort & dedup
+        // Sort & dedup. Instruments and assets sort first by the key their lookups binary-search
+        // on, `(exchange, name_internal)` (`instrument_key`, `asset_key`), then by every field,
+        // so `dedup` still finds exact duplicates side by side. That is the order the derived
+        // `Ord`s give, as both lead with those fields; naming the key keeps the lookups correct
+        // should a field ever move.
         self.exchanges.sort();
         self.exchanges.dedup();
-        self.instruments.sort();
+        self.instruments.sort_by(|a, b| {
+            (a.exchange, &a.name_internal)
+                .cmp(&(b.exchange, &b.name_internal))
+                .then_with(|| a.cmp(b))
+        });
         self.instruments.dedup();
-        self.assets.sort();
+        self.assets
+            .sort_by(|a, b| asset_key(a).cmp(&asset_key(b)).then_with(|| a.cmp(b)));
         self.assets.dedup();
 
         // Enforce that every contract multiplier is positive. Applied through
@@ -348,6 +357,13 @@ impl IndexedInstrumentsBuilder {
             .map(|(index, exchange_asset)| Keyed::new(AssetIndex::new(index), exchange_asset))
             .collect::<Vec<_>>();
 
+        // Checked before the instruments below resolve their assets by binary search on this key,
+        // which the sort above orders and the uniqueness checks make distinct.
+        debug_assert!(
+            assets.is_sorted_by(|a, b| asset_key(&a.value) < asset_key(&b.value)),
+            "indexed assets are not strictly increasing by (exchange, name_internal)"
+        );
+
         // Index Instruments (also maps any Instrument AssetKeys -> AssetIndex)
         let instruments = self
             .instruments
@@ -381,7 +397,14 @@ impl IndexedInstrumentsBuilder {
 
                 Keyed::new(InstrumentIndex::new(index), instrument)
             })
-            .collect();
+            .collect::<Vec<_>>();
+
+        // The lookups by name binary-search on this key, which the sort above orders and the
+        // uniqueness checks make distinct.
+        debug_assert!(
+            instruments.is_sorted_by(|a, b| instrument_key(a) < instrument_key(b)),
+            "indexed instruments are not strictly increasing by (exchange, name_internal)"
+        );
 
         Ok(IndexedInstruments {
             exchanges,

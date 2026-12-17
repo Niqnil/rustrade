@@ -85,6 +85,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
+  `find_instrument`, `find_asset` and `find_exchange` read the index's position, in O(1).
+  `find_instrument_index` and `find_asset_index` binary-search, in O(log n), so resolving every
+  instrument of a large book by name, such as a few option chains, is no longer quadratic, and
+  neither is building a collection with many assets. The build now sorts instruments and assets
+  by `(exchange, name_internal)` explicitly, the order it already produced, so no index changes.
+- **A lookup miss lists at most 20 entries** (`rustrade-instrument`, #1280). The error of a
+  `find_instrument_index` or `find_asset_index` miss named every instrument or asset of the
+  collection; it now lists the first 20 and how many more there are.
+- **`InstrumentNameInternal::new` and `AssetNameInternal::new` copy only a name that needs
+  lowercasing** (`rustrade-instrument`, #1279). A lowercase ASCII name, such as
+  `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
+  digit was copied. The name produced is unchanged for every input.
+
 - **BREAKING:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
   algo as IB names it), so a struct literal of it needs one.
 
