@@ -101,9 +101,9 @@ pub(crate) async fn read_body_capped(
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
-/// Fetching a whole file (CSV or JSON) for the file-reading clients, and classifying every other
-/// answer.
-#[cfg(any(feature = "us-treasury", feature = "cboe"))]
+/// Fetching a whole file (CSV or JSON) or web page for the clients that read them, and
+/// classifying every other answer.
+#[cfg(any(feature = "us-treasury", feature = "cboe", feature = "federal-reserve"))]
 pub(crate) mod file;
 
 #[cfg(test)]

@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The FOMC's meeting calendar and statement release times, from the Federal Reserve's website**
+  (`rustrade-data`, feature `federal-reserve`, #1263). `FederalReserveClient::fomc_meetings(years)`
+  reads each meeting of a range of years as an `FomcMeeting`:
+  - its first and last day, and its kind (`FomcMeetingKind`: scheduled, unscheduled, conference
+    call, notation vote, cancelled);
+  - whether projections go with it, and whether its date is still tentative, by the Board's rule
+    that a date is tentative until confirmed at the meeting before it;
+  - the link to the policy statement it issued.
+
+  `FederalReserveClient::statement_release(&link)` reads a statement's press release for its date,
+  and for the instant it was released where the release states one. Press releases state a time
+  only from 2016 on; those from 2008 to 2015 give a date alone (`released_at: None`). Any
+  convention for the time is left to the caller. The reader is checked against the Board's pages
+  from 2008 on; older pages link statements in other forms. The Board's pages are in the public
+  domain; cite the Board as the source.
+- **The next given number of sessions after an instant** (`rustrade-instrument`, #1273).
+  `SessionCalendar::sessions_after(after, count) -> Result<Vec<Session>, CalendarError>` answers
+  the first `count` sessions opening strictly after `after`, in order, for a horizon counted in
+  sessions rather than time: a settlement lag, an event window, a holding limit in trading days.
+  It is a provided method, so every calendar has it and the trait stays usable as `dyn
+  SessionCalendar`. It reads each date once, rather than rescanning from each session as repeated
+  `next_session_after` calls do.
 - **IBKR orders can be worked by IB's Adaptive algo** (`rustrade-execution`, #882). A new
   `RequestOpen::venue_options` (builder `with_venue_options`) carries options that one venue alone
   takes, as a `VenueOrderOptions` with one variant per venue; the first is
@@ -102,6 +124,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Option chains.** `fetch_option_chain` with an exchange set is now answered for a futures
     underlying only; for any other it fails with `DataError::Socket` and sends nothing, where
     `ibapi` 5 returned an empty chain.
+- **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
+  `find_instrument`, `find_asset` and `find_exchange` read the index's position, in O(1).
+  `find_instrument_index` and `find_asset_index` binary-search, in O(log n), so resolving every
+  instrument of a large book by name, such as a few option chains, is no longer quadratic, and
+  neither is building a collection with many assets. The build now sorts instruments and assets
+  by `(exchange, name_internal)` explicitly, the order it already produced, so no index changes.
+- **A lookup miss lists at most 20 entries** (`rustrade-instrument`, #1280). The error of a
+  `find_instrument_index`, `find_asset_index` or `find_exchange_index` miss named every
+  instrument, asset or exchange of the collection; it now lists the first 20 and how many more
+  there are. No lookup builds its error message on a hit any more.
+- **`InstrumentNameInternal::new` and `AssetNameInternal::new` copy only a name that needs
+  lowercasing** (`rustrade-instrument`, #1279). A lowercase ASCII name, such as
+  `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
+  digit was copied. The name produced is unchanged for every input.
 
 - **BREAKING:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
   algo as IB names it), so a struct literal of it needs one.

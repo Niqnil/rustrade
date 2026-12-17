@@ -3,8 +3,8 @@ use crate::{
     asset::{Asset, AssetIndex, ExchangeAsset},
     exchange::{ExchangeId, ExchangeIndex},
     index::{
-        IndexedInstruments, error::IndexError, find_asset_by_exchange_and_name_internal,
-        find_exchange_by_exchange_id,
+        IndexedInstruments, asset_key, error::IndexError, find_asset_by_exchange_and_name_internal,
+        find_exchange_by_exchange_id, instrument_key,
     },
     instrument::{Instrument, InstrumentIndex, spec::OrderQuantityUnits},
 };
@@ -199,12 +199,23 @@ impl IndexedInstrumentsBuilder {
     /// names that differ only in case are therefore one name, and registering both is rejected
     /// rather than left for a lookup to pick one.
     pub fn try_build(mut self) -> Result<IndexedInstruments, IndexError> {
-        // Sort & dedup
+        // Sort & dedup. Instruments and assets sort first by the key their lookups binary-search
+        // on, `(exchange, name_internal)`, then by every field, so `dedup` still finds exact
+        // duplicates side by side. That is the order the derived `Ord`s give, as both lead with
+        // those fields; naming the key keeps the lookups correct should a field ever move. The
+        // assets' key is `asset_key`; the instruments' is spelled out here because they are not
+        // indexed yet, and the `debug_assert!` after indexing checks it agrees with
+        // `instrument_key`.
         self.exchanges.sort();
         self.exchanges.dedup();
-        self.instruments.sort();
+        self.instruments.sort_by(|a, b| {
+            (a.exchange, &a.name_internal)
+                .cmp(&(b.exchange, &b.name_internal))
+                .then_with(|| a.cmp(b))
+        });
         self.instruments.dedup();
-        self.assets.sort();
+        self.assets
+            .sort_by(|a, b| asset_key(a).cmp(&asset_key(b)).then_with(|| a.cmp(b)));
         self.assets.dedup();
 
         // Enforce that every contract multiplier is positive. Applied through
@@ -348,6 +359,13 @@ impl IndexedInstrumentsBuilder {
             .map(|(index, exchange_asset)| Keyed::new(AssetIndex::new(index), exchange_asset))
             .collect::<Vec<_>>();
 
+        // Checked before the instruments below resolve their assets by binary search on this key,
+        // which the sort above orders and the uniqueness checks make distinct.
+        debug_assert!(
+            assets.is_sorted_by(|a, b| asset_key(&a.value) < asset_key(&b.value)),
+            "indexed assets are not strictly increasing by (exchange, name_internal)"
+        );
+
         // Index Instruments (also maps any Instrument AssetKeys -> AssetIndex)
         let instruments = self
             .instruments
@@ -381,7 +399,14 @@ impl IndexedInstrumentsBuilder {
 
                 Keyed::new(InstrumentIndex::new(index), instrument)
             })
-            .collect();
+            .collect::<Vec<_>>();
+
+        // The lookups by name binary-search on this key, which the sort above orders and the
+        // uniqueness checks make distinct.
+        debug_assert!(
+            instruments.is_sorted_by(|a, b| instrument_key(a) < instrument_key(b)),
+            "indexed instruments are not strictly increasing by (exchange, name_internal)"
+        );
 
         Ok(IndexedInstruments {
             exchanges,
@@ -916,6 +941,51 @@ mod tests {
         // Both spellings are named: they are the only thing telling the operator what collided.
         assert!(message.contains("USDT"), "{message}");
         assert!(message.contains("usdt.e"), "{message}");
+    }
+
+    // Distinct instruments, or assets, sharing a key are named in one order whichever was added
+    // first: the build sorts by every field after the key, so the same configuration always
+    // reports the same collision.
+    #[test]
+    fn a_name_collision_is_reported_the_same_whatever_the_order_added() {
+        let report = |first, second| {
+            format!(
+                "{:?}",
+                IndexedInstrumentsBuilder::default()
+                    .add_instrument(first)
+                    .add_instrument(second)
+                    .try_build()
+                    .expect_err("a collision must be rejected")
+            )
+        };
+
+        let btc_usdt = |name_exchange: &str| {
+            Instrument::spot(
+                ExchangeId::BinanceSpot,
+                "binance_spot-btc_usdt",
+                name_exchange,
+                Underlying::new(
+                    Asset::new_from_exchange("btc"),
+                    Asset::new_from_exchange("usdt"),
+                ),
+                None,
+            )
+        };
+        assert_eq!(
+            report(btc_usdt("BTCUSDT"), btc_usdt("BTC-USDT")),
+            report(btc_usdt("BTC-USDT"), btc_usdt("BTCUSDT"))
+        );
+
+        assert_eq!(
+            report(
+                spot_quoted_in("btc", "USDT"),
+                spot_quoted_in("eth", "usdt.e")
+            ),
+            report(
+                spot_quoted_in("eth", "usdt.e"),
+                spot_quoted_in("btc", "USDT")
+            )
+        );
     }
 
     #[test]

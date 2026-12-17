@@ -9,6 +9,8 @@
 //! - the sessions in a range, and the trading time in it, the time spent inside sessions
 //!   ([`sessions_between`](SessionCalendar::sessions_between),
 //!   [`trading_time_between`](SessionCalendar::trading_time_between));
+//! - the next given number of sessions after an instant, for a horizon counted in sessions
+//!   ([`sessions_after`](SessionCalendar::sessions_after));
 //! - the close of the session on an instant's own date, which is what a rule set before the close
 //!   of a given day needs ([`session_close_on`](SessionCalendar::session_close_on)).
 //!
@@ -169,8 +171,10 @@ pub enum SessionError {
 /// [`session_at`](Self::session_at), one when the instant is in its own date's session, two when
 /// it is before or after that session, and three when its own date has none; for the scans after
 /// an instant, the dates from the day before the instant's to the first session that opens (or,
-/// for [`next_close_after`](Self::next_close_after), closes) after it; and for a range, every date
-/// in it and up to one either side, however long the range.
+/// for [`next_close_after`](Self::next_close_after), closes) after it; for
+/// [`sessions_after`](Self::sessions_after), that scan for the first session, then each date
+/// after it once, to the last session's; and for a range, every date in it and up to one either
+/// side, however long the range.
 pub trait SessionCalendar: Debug + Send + Sync {
     /// The time zone the calendar dates its sessions in.
     fn zone(&self) -> &TimeZone;
@@ -235,6 +239,62 @@ pub trait SessionCalendar: Debug + Send + Sync {
     /// - Any other [`CalendarError`] if the calendar cannot say.
     fn next_session_after(&self, after: Timestamp) -> Result<Session, CalendarError> {
         first_session_after(self, after, |session| session.open > after)
+    }
+
+    /// The first `count` sessions opening strictly after `after`, in order: none if `count` is
+    /// zero. For a horizon counted in sessions rather than time, such as a settlement lag or a
+    /// holding limit in trading days.
+    ///
+    /// The first is [`next_session_after`](Self::next_session_after)'s; each later one is the
+    /// next session dated after the one before it.
+    ///
+    /// # Errors
+    /// - As [`next_session_after`](Self::next_session_after) for the first session.
+    /// - [`CalendarError::NoSessionWithin`] if, after a later session's date, more than
+    ///   [`max_closure_days`](Self::max_closure_days) dates in a row have none: its `after` is
+    ///   that session's open, and `days` the dates read after its date.
+    /// - Any other [`CalendarError`] if the calendar cannot say, such as
+    ///   [`CalendarError::OutOfRange`] past the last date it knows.
+    ///
+    /// On an error, the sessions found before it are not returned.
+    fn sessions_after(
+        &self,
+        after: Timestamp,
+        count: usize,
+    ) -> Result<Vec<Session>, CalendarError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut previous = self.next_session_after(after)?;
+        // Capped: `count` is the caller's, and a huge one must not reserve memory up front.
+        let mut sessions = Vec::with_capacity(count.min(MAX_RESERVED_SESSIONS));
+        sessions.push(previous);
+        let gap_limit = self.max_closure_days().saturating_add(1);
+        let mut label = previous.date;
+        let mut gap = 0;
+        while sessions.len() < count {
+            label = label
+                .tomorrow()
+                .map_err(|_| CalendarError::out_of_range(label))?;
+            match checked_session_on(self, label)? {
+                Some(session) => {
+                    check_follows(Some(previous), &session)?;
+                    sessions.push(session);
+                    previous = session;
+                    gap = 0;
+                }
+                None => {
+                    gap += 1;
+                    if gap >= gap_limit {
+                        return Err(CalendarError::NoSessionWithin {
+                            after: previous.open,
+                            days: gap,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(sessions)
     }
 
     /// The first session open strictly after `after`.
@@ -332,6 +392,10 @@ pub trait SessionCalendar: Debug + Send + Sync {
         Ok(session.is_some_and(|session| session.closes_early))
     }
 }
+
+/// The most sessions [`SessionCalendar::sessions_after`] reserves room for before it reads any:
+/// about four years of weekday sessions.
+const MAX_RESERVED_SESSIONS: usize = 1024;
 
 /// `calendar`'s session on `date`, refused as inconsistent if it is dated otherwise.
 fn checked_session_on<C: SessionCalendar + ?Sized>(
@@ -479,9 +543,13 @@ pub enum CalendarError {
     #[error("no session within {days} days of {after}")]
     #[non_exhaustive]
     NoSessionWithin {
-        /// The instant the calendar was asked from.
+        /// The instant the scan ran from: the one the calendar was asked from, or, for a session
+        /// after the first in [`SessionCalendar::sessions_after`], the open of the last session
+        /// found.
         after: Timestamp,
-        /// How many dates were looked at.
+        /// How many dates were looked at from there: for
+        /// [`SessionCalendar::sessions_after`]'s later sessions, the dates after the last session
+        /// found's date.
         days: u32,
     },
     /// A range was asked for whose start is after its end.
@@ -2398,6 +2466,154 @@ mod tests {
             closed.trading_time_between(instant, instant + SignedDuration::from_hours(240)),
             Ok(SignedDuration::ZERO)
         );
+    }
+
+    #[test]
+    fn sessions_after_counts_sessions_past_weekends_and_holidays() {
+        let close = thanksgiving_close();
+        // Wednesday 2026-11-25 at noon EST, inside Wednesday's session: strictly after, so the
+        // first is Friday's half day (Thursday is Thanksgiving), then Monday to Wednesday.
+        let wednesday_noon = utc(2026, 11, 25, 17, 0, 0);
+        let sessions = close.sessions_after(wednesday_noon, 4).unwrap();
+        let dates: Vec<Date> = sessions.iter().map(Session::date).collect();
+        assert_eq!(
+            dates,
+            [
+                date(2026, 11, 27),
+                date(2026, 11, 30),
+                date(2026, 12, 1),
+                date(2026, 12, 2)
+            ]
+        );
+        assert!(sessions[0].closes_early());
+        assert!(!sessions[1].closes_early());
+        assert_eq!(close.sessions_after(wednesday_noon, 0), Ok(vec![]));
+
+        // At exactly an open, that session is not after it.
+        let monday_open = utc(2026, 11, 30, 14, 30, 0);
+        assert_eq!(
+            close.sessions_after(monday_open, 1).unwrap()[0].date(),
+            date(2026, 12, 1)
+        );
+
+        // Four years of sessions, each the one next_session_after gives from the one before.
+        // Their weekends and holidays add up to more dates than the closure bound, which limits
+        // only a run of them.
+        let years = close.sessions_after(wednesday_noon, 1100).unwrap();
+        assert_eq!(years.len(), 1100);
+        let mut after = wednesday_noon;
+        for session in years {
+            assert_eq!(close.next_session_after(after), Ok(session));
+            after = session.open();
+        }
+    }
+
+    #[test]
+    fn sessions_after_starts_from_a_session_dated_the_day_before_the_instant() {
+        // Each date's session opens half an hour after the next midnight, as one moved past local
+        // midnight would: the first after midnight on Thursday 2026-11-19 is Wednesday's.
+        let past_midnight = Broken {
+            answer: |date| {
+                let open = TimeZone::UTC
+                    .to_timestamp(date.tomorrow().unwrap().at(0, 30, 0, 0))
+                    .unwrap();
+                Some(Session::new(date, open, open + SignedDuration::from_hours(1)).unwrap())
+            },
+        };
+        let thursday_midnight = utc(2026, 11, 19, 0, 0, 0);
+        let sessions = past_midnight.sessions_after(thursday_midnight, 3).unwrap();
+        let dates: Vec<Date> = sessions.iter().map(Session::date).collect();
+        assert_eq!(
+            dates,
+            [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+        );
+        assert_eq!(sessions[0].open(), utc(2026, 11, 19, 0, 30, 0));
+    }
+
+    #[test]
+    fn sessions_after_fails_past_the_dates_a_calendar_knows() {
+        // Monday 2026-11-16 to Friday 2026-11-20, New York.
+        let calendar = Bounded {
+            rule: new_york_close(),
+            first: date(2026, 11, 16),
+            last: date(2026, 11, 20),
+        };
+        let monday_morning = utc(2026, 11, 16, 12, 0, 0);
+        let week = calendar.sessions_after(monday_morning, 5).unwrap();
+        assert_eq!(week.first().map(Session::date), Some(date(2026, 11, 16)));
+        assert_eq!(week.last().map(Session::date), Some(date(2026, 11, 20)));
+        // One more needs Saturday's date, which the calendar does not know; so does any count
+        // past it, without reserving room for it first.
+        let past = Err(CalendarError::out_of_range(date(2026, 11, 21)));
+        assert_eq!(calendar.sessions_after(monday_morning, 6), past);
+        assert_eq!(calendar.sessions_after(monday_morning, usize::MAX), past);
+
+        // No session ever: the first is looked for as next_session_after looks; a count of none
+        // reads nothing.
+        let closed = Broken { answer: |_| None };
+        let instant = utc(2026, 11, 18, 12, 0, 0);
+        assert_eq!(
+            closed.sessions_after(instant, 1),
+            Err(CalendarError::NoSessionWithin {
+                after: instant,
+                days: 404
+            })
+        );
+        let unavailable = Broken {
+            answer: |_| panic!("no date is read for a count of none"),
+        };
+        assert_eq!(unavailable.sessions_after(instant, 0), Ok(vec![]));
+    }
+
+    #[test]
+    fn sessions_after_refuses_a_closure_too_long_and_overlapping_sessions() {
+        // An hour from each midnight, up to Friday 2026-11-20 and none after.
+        let ending = Broken {
+            answer: |date| {
+                let open = TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).unwrap();
+                (date <= civil::date(2026, 11, 20)).then(|| {
+                    Session::new(date, open, open + SignedDuration::from_hours(1)).unwrap()
+                })
+            },
+        };
+        let wednesday_noon = utc(2026, 11, 18, 12, 0, 0);
+        assert_eq!(
+            ending
+                .sessions_after(wednesday_noon, 2)
+                .map(|sessions| sessions.len()),
+            Ok(2)
+        );
+        // After Friday's session, the closure bound plus one dates with none.
+        assert_eq!(
+            ending.sessions_after(wednesday_noon, 3),
+            Err(CalendarError::NoSessionWithin {
+                after: utc(2026, 11, 20, 0, 0, 0),
+                days: 401
+            })
+        );
+
+        // Thursday 2026-11-19's session runs two days, over Friday's open.
+        let overlapping = Broken {
+            answer: |date| {
+                let open = TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).unwrap();
+                let hours = if date == civil::date(2026, 11, 19) {
+                    48
+                } else {
+                    1
+                };
+                Some(Session::new(date, open, open + SignedDuration::from_hours(hours)).unwrap())
+            },
+        };
+        assert_eq!(
+            overlapping
+                .sessions_after(wednesday_noon, 1)
+                .map(|sessions| sessions.len()),
+            Ok(1)
+        );
+        assert!(matches!(
+            overlapping.sessions_after(wednesday_noon, 2),
+            Err(CalendarError::Inconsistent { .. })
+        ));
     }
 
     #[test]
