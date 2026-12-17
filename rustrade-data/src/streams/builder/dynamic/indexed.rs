@@ -9,13 +9,17 @@ use crate::{
     },
     subscription::{SubKind, Subscription},
 };
+use fnv::FnvHashMap;
 use futures::Stream;
 use itertools::Itertools;
 use rustrade_instrument::{
     Keyed,
     exchange::ExchangeId,
-    index::{IndexedInstruments, error::IndexError},
-    instrument::{InstrumentIndex, market_data::MarketDataInstrument},
+    index::{IndexedInstruments, error::IndexError, list_for_miss},
+    instrument::{
+        InstrumentIndex,
+        market_data::{MarketDataInstrument, kind::MarketDataInstrumentKind},
+    },
 };
 use tracing::warn;
 
@@ -128,6 +132,16 @@ pub fn generate_indexed_market_data_subscription_batches(
 ///    assets.
 /// 3. Creating new `Subscriptions` with indexed instruments.
 ///
+/// The instruments are keyed once per call, so resolving `S` subscriptions over `N` instruments
+/// takes O(N + S) time.
+///
+/// # Errors
+/// [`DataError::Index`] for the first subscription whose base or quote asset is not registered on
+/// its exchange ([`IndexError::AssetIndex`]), or that no instrument matches
+/// ([`IndexError::InstrumentIndex`]). An unmatched subscription's error lists at most
+/// [`MISS_LISTED`] of the indexed instruments, then how many more there are.
+///
+/// [`MISS_LISTED`]: rustrade_instrument::index::MISS_LISTED
 ///
 /// # Arguments
 /// * `instruments` - Collection of `IndexedInstruments` used for indexing
@@ -135,8 +149,8 @@ pub fn generate_indexed_market_data_subscription_batches(
 ///
 /// # Limitation: this function cannot honour a [`DataVenue`]
 /// Both lookups below resolve against `Subscription::exchange` as the instrument's **execution**
-/// venue — its assets via `find_asset_index`, and the instrument itself via `exchange.value ==
-/// exchange`. An instrument carrying a [`DataVenue`] is priced by one venue and executed on another,
+/// venue — its assets via `find_asset_index`, and the instrument itself by its `exchange`. An
+/// instrument carrying a [`DataVenue`] is priced by one venue and executed on another,
 /// and its assets are registered only under the latter, so **hand-written subscriptions do not
 /// support dual-venue instruments**. The two spellings fail differently, and only one of them fails
 /// loudly:
@@ -165,44 +179,58 @@ where
     SubIter: IntoIterator<Item = Sub>,
     Sub: Into<Subscription<ExchangeId, MarketDataInstrument, SubKind>>,
 {
+    // One map for the whole call, so resolving S subscriptions over N instruments is O(N + S)
+    // rather than a scan of every instrument per subscription. Converting an instrument's kind
+    // keeps exactly the fields `InstrumentKind::eq_market_data_instrument_kind` compares, so a
+    // key matches where that comparison would. The first instrument with a key wins, as the
+    // first match of a scan did.
+    let mut by_key =
+        FnvHashMap::with_capacity_and_hasher(instruments.instruments().len(), Default::default());
+    for indexed in instruments.instruments() {
+        by_key
+            .entry((
+                indexed.value.exchange.value,
+                MarketDataInstrumentKind::from(&indexed.value.kind),
+                indexed.value.underlying.base,
+                indexed.value.underlying.quote,
+            ))
+            .or_insert(indexed.key);
+    }
+
     batches
         .into_iter()
-        .map(|batch| batch
-            .into_iter()
-            .map(|sub| {
-                let sub = sub.into();
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|sub| {
+                    let sub = sub.into();
 
-                let base_index = instruments.find_asset_index(sub.exchange, &sub.instrument.base)?;
-                let quote_index = instruments.find_asset_index(sub.exchange, &sub.instrument.quote)?;
+                    let base = instruments.find_asset_index(sub.exchange, &sub.instrument.base)?;
+                    let quote = instruments.find_asset_index(sub.exchange, &sub.instrument.quote)?;
 
-                let find_instrument = |exchange, kind, base, quote| {
-                    instruments
-                        .instruments()
-                        .iter()
-                        .find_map(|indexed| {
-                            (
-                                indexed.value.exchange.value == exchange
-                                    && indexed.value.kind.eq_market_data_instrument_kind(kind)
-                                    && indexed.value.underlying.base == base
-                                    && indexed.value.underlying.quote == quote
-                            ).then_some(indexed.key)
-                        })
-                        .ok_or(IndexError::InstrumentIndex(format!(
-                            "Instrument: ({}, {}, {}, {}) must be present in indexed instruments: {:?}",
-                            exchange, kind, base, quote, instruments.instruments()
-                        )))
-                };
+                    let key = (sub.exchange, sub.instrument.kind.clone(), base, quote);
+                    let instrument_index = by_key.get(&key).copied().ok_or_else(|| {
+                        IndexError::InstrumentIndex(format!(
+                            "Instrument: ({}, {}, {}, {}) must be present in indexed instruments: {}",
+                            sub.exchange,
+                            sub.instrument.kind,
+                            base,
+                            quote,
+                            list_for_miss(instruments.instruments().iter().map(|keyed| format!(
+                                "({}, {})",
+                                keyed.value.exchange.value, keyed.value.name_internal
+                            )))
+                        ))
+                    })?;
 
-                let instrument_index = find_instrument(sub.exchange, &sub.instrument.kind, base_index, quote_index)?;
-
-                Ok(Subscription {
-                    exchange: sub.exchange,
-                    instrument: Keyed::new(instrument_index, sub.instrument),
-                    kind: sub.kind,
+                    Ok(Subscription {
+                        exchange: sub.exchange,
+                        instrument: Keyed::new(instrument_index, sub.instrument),
+                        kind: sub.kind,
+                    })
                 })
-            })
-            .collect()
-        )
+                .collect()
+        })
         .collect()
 }
 
@@ -210,13 +238,21 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use rust_decimal::Decimal;
     use rustrade_instrument::{
         Underlying,
         asset::Asset,
         index::error::IndexError,
         instrument::{
-            Instrument, data_venue::DataVenue, market_data::kind::MarketDataInstrumentKind,
+            Instrument, InstrumentIndex,
+            data_venue::DataVenue,
+            kind::{
+                InstrumentKind,
+                option::{OptionContract, OptionExercise, OptionKind, OptionSettlement},
+            },
+            market_data::kind::MarketDataInstrumentKind,
             name::InstrumentNameExchange,
+            quote::InstrumentQuoteAsset,
         },
     };
 
@@ -323,6 +359,143 @@ mod tests {
                 .all(|sub| sub.exchange == ExchangeId::LseEquities),
             "{:?}",
             batches[0]
+        );
+    }
+
+    fn spy_usd() -> Underlying<Asset> {
+        Underlying::new(
+            Asset::new_from_exchange("spy"),
+            Asset::new_from_exchange("usd"),
+        )
+    }
+
+    /// One expiry's calls on IBKR, strikes 1 to `strikes`, and the underlying's spot.
+    fn chain(strikes: u32) -> Vec<Instrument<ExchangeId, Asset>> {
+        let expiry = jiff::Timestamp::from_second(1_800_000_000).expect("a valid timestamp");
+        let mut instruments = (1..=strikes)
+            .map(|strike| {
+                Instrument::new(
+                    ExchangeId::Ibkr,
+                    format!("ibkr-spy-c{strike:03}"),
+                    format!("SPY C{strike}"),
+                    spy_usd(),
+                    InstrumentQuoteAsset::UnderlyingQuote,
+                    InstrumentKind::Option(OptionContract {
+                        contract_size: Decimal::ONE_HUNDRED,
+                        settlement_asset: Asset::new_from_exchange("usd"),
+                        kind: OptionKind::Call,
+                        exercise: OptionExercise::American,
+                        settlement: OptionSettlement::Physical,
+                        expiry,
+                        strike: Decimal::from(strike),
+                    }),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        instruments.push(Instrument::spot(
+            ExchangeId::Ibkr,
+            "ibkr-spy",
+            "SPY",
+            spy_usd(),
+            None,
+        ));
+        instruments
+    }
+
+    // Every contract of a chain shares its exchange, base and quote, so only the kind's contract
+    // fields tell them apart.
+    #[test]
+    fn every_subscription_of_a_chain_resolves_to_its_own_instrument() {
+        let instruments = IndexedInstruments::new(chain(30));
+
+        let expected = instruments
+            .instruments()
+            .iter()
+            .rev()
+            .map(|keyed| keyed.key)
+            .collect::<Vec<_>>();
+        let batches = instruments
+            .instruments()
+            .iter()
+            .rev()
+            .map(|keyed| {
+                Subscription::new(
+                    keyed.value.exchange.value,
+                    MarketDataInstrument::new(
+                        "spy",
+                        "usd",
+                        MarketDataInstrumentKind::from(&keyed.value.kind),
+                    ),
+                    SubKind::PublicTrades,
+                )
+            })
+            .chunks(10)
+            .into_iter()
+            .map(Iterator::collect::<Vec<_>>)
+            .collect::<Vec<_>>();
+
+        let indexed = index_market_data_subscription_batches(&instruments, batches)
+            .expect("every subscription names a listed instrument");
+
+        assert_eq!(
+            indexed.iter().map(Vec::len).collect::<Vec<_>>(),
+            [10, 10, 10, 1]
+        );
+        let resolved = indexed
+            .iter()
+            .flatten()
+            .map(|subscription| subscription.instrument.key)
+            .collect::<Vec<_>>();
+        assert_eq!(resolved, expected);
+    }
+
+    // A miss names the subscription and lists at most 20 instruments, then a count.
+    #[test]
+    fn an_unmatched_subscription_lists_at_most_twenty_instruments() {
+        let instruments = IndexedInstruments::new(chain(25));
+        let subscription = Subscription::new(
+            ExchangeId::Ibkr,
+            MarketDataInstrument::new("spy", "usd", MarketDataInstrumentKind::Perpetual),
+            SubKind::PublicTrades,
+        );
+
+        let Err(DataError::Index(IndexError::InstrumentIndex(message))) =
+            index_market_data_subscription_batches(&instruments, [[subscription]])
+        else {
+            panic!("expected an InstrumentIndex miss");
+        };
+
+        assert!(message.contains("(ibkr, perpetual, "), "{message}");
+        assert!(message.contains("(ibkr, ibkr-spy)"), "{message}");
+        assert!(message.contains("(ibkr, ibkr-spy-c019)"), "{message}");
+        assert!(!message.contains("ibkr-spy-c020"), "{message}");
+        assert!(message.ends_with(", ... and 6 more]"), "{message}");
+    }
+
+    // Two instruments that differ only by their names share a key: the lower index answers, as the
+    // first match of a scan did.
+    #[test]
+    fn the_first_of_two_instruments_sharing_a_key_resolves() {
+        let spot = |name: &str| Instrument::spot(ExchangeId::Ibkr, name, name, spy_usd(), None);
+        let instruments = IndexedInstruments::new([spot("ibkr-spy-b"), spot("ibkr-spy-a")]);
+        let subscription = Subscription::new(
+            ExchangeId::Ibkr,
+            MarketDataInstrument::new("spy", "usd", MarketDataInstrumentKind::Spot),
+            SubKind::PublicTrades,
+        );
+
+        let indexed = index_market_data_subscription_batches(&instruments, [[subscription]])
+            .expect("both instruments match");
+
+        let key = indexed[0][0].instrument.key;
+        assert_eq!(key, InstrumentIndex(0));
+        assert_eq!(
+            instruments.instruments()[key.index()]
+                .value
+                .name_internal
+                .as_ref(),
+            "ibkr-spy-a"
         );
     }
 

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`rustrade_instrument::index::list_for_miss` and `MISS_LISTED`** (`rustrade-instrument`,
+  #1282): the capped list (at most 20 entries, then a count) that `IndexedInstruments`' lookup
+  misses put in their `IndexError`, for other lookups' miss messages to share.
 - **The FOMC's meeting calendar and statement release times, from the Federal Reserve's website**
   (`rustrade-data`, feature `federal-reserve`, #1263). `FederalReserveClient::fomc_meetings(years)`
   reads each meeting of a range of years as an `FomcMeeting`:
@@ -95,6 +98,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `find_instrument_index`, `find_asset_index` or `find_exchange_index` miss named every
   instrument, asset or exchange of the collection; it now lists the first 20 and how many more
   there are. No lookup builds its error message on a hit any more.
+- **`index_market_data_subscription_batches` keys the instruments once rather than scanning them
+  per subscription** (`rustrade-data`, #1282). It formatted the whole instrument list on every
+  subscription it resolved, and dropped it unused, so indexing a large book's subscriptions was
+  quadratic in time and allocation. It now resolves `S` subscriptions over `N` instruments in
+  O(N + S), formats nothing on a hit, and an unmatched subscription's error lists at most 20
+  instruments, then a count. Which instrument a subscription resolves to is unchanged.
 - **`InstrumentNameInternal::new` and `AssetNameInternal::new` copy only a name that needs
   lowercasing** (`rustrade-instrument`, #1279). A lowercase ASCII name, such as
   `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
