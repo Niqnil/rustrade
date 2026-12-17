@@ -24,11 +24,9 @@ pub(super) fn parse_calendar(page: &str) -> Result<BTreeMap<i16, Vec<FomcMeeting
         let heading_end = rest.find("</h4>").ok_or("a year's heading is not closed")?;
         let heading = html::text(&rest[..heading_end]);
         rest = &rest[heading_end..];
-        let panel_end = html::find_tag(rest, "h4")
-            .into_iter()
-            .chain(rest.find("<footer"))
-            .min()
-            .unwrap_or(rest.len());
+        // It ends at the next heading, or at the page's footer before that.
+        let next = html::find_tag(rest, "h4").unwrap_or(rest.len());
+        let panel_end = rest[..next].find("<footer").unwrap_or(next);
         let panel = &rest[..panel_end];
         let year = calendar_year(&heading)?;
         let meetings = calendar_rows(panel, year)?;
@@ -111,11 +109,9 @@ pub(super) fn parse_historical(page: &str, year: i16) -> Result<Vec<FomcMeeting>
             .ok_or("a meeting's heading is not closed")?;
         let heading = html::text(&rest[..heading_end]);
         rest = &rest[heading_end..];
-        let block_end = html::find_tag(rest, "h5")
-            .into_iter()
-            .chain(rest.find("<footer"))
-            .min()
-            .unwrap_or(rest.len());
+        // It ends at the next heading, or at the page's footer before that.
+        let next = html::find_tag(rest, "h5").unwrap_or(rest.len());
+        let block_end = rest[..next].find("<footer").unwrap_or(next);
         let block = &rest[..block_end];
         let (words, heading_year) = heading
             .rsplit_once(" - ")

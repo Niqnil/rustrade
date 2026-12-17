@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   `FederalReserveClient::statement_release(&link)` reads a statement's press release for its date,
   and for the instant it was released where the release states one. Press releases state a time
-  only from 2016 on; those from 2010 to 2015 give a date alone (`released_at: None`). Any
-  convention for the time is left to the caller. The Board's pages are in the public domain; cite
-  the Board as the source.
+  only from 2016 on; those from 2008 to 2015 give a date alone (`released_at: None`). Any
+  convention for the time is left to the caller. The reader is checked against the Board's pages
+  from 2008 on; older pages link statements in other forms. The Board's pages are in the public
+  domain; cite the Board as the source.
 - **The next given number of sessions after an instant** (`rustrade-instrument`, #1273).
   `SessionCalendar::sessions_after(after, count) -> Result<Vec<Session>, CalendarError>` answers
   the first `count` sessions opening strictly after `after`, in order, for a horizon counted in

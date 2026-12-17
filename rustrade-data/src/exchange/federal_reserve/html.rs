@@ -34,20 +34,21 @@ pub(super) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The most bytes a reference this reads takes, `&` and `;` included. A reference is short; a `;`
+/// further on belongs to something else.
+const MAX_REFERENCE_BYTES: usize = 11;
+
 /// The character a reference at the start of `text` (which starts with `&`) stands for, and the
 /// bytes it takes. `None`, taking the `&` alone, for one that is not a reference this reads.
 fn reference(text: &str) -> (Option<char>, usize) {
     let Some(end) = text
-        .get(1..)
-        .and_then(|rest| rest.find(';'))
-        .map(|end| end + 1)
+        .bytes()
+        .take(MAX_REFERENCE_BYTES)
+        .position(|byte| byte == b';')
     else {
         return (None, 1);
     };
-    // A reference is short; a `;` further on belongs to something else.
-    if end > 10 {
-        return (None, 1);
-    }
+    // `;` is ASCII, so `end` is on a character boundary.
     let name = &text[1..end];
     let decoded = match name {
         "amp" => Some('&'),
@@ -57,11 +58,17 @@ fn reference(text: &str) -> (Option<char>, usize) {
         "apos" => Some('\''),
         "nbsp" => Some('\u{a0}'),
         _ => name.strip_prefix('#').and_then(|number| {
-            let code = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => number.parse().ok(),
+            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (number, 10),
             };
-            code.and_then(char::from_u32)
+            // Digits alone: the number parse would also take a sign.
+            if !digits.chars().all(|digit| digit.is_digit(radix)) {
+                return None;
+            }
+            u32::from_str_radix(digits, radix)
+                .ok()
+                .and_then(char::from_u32)
         }),
     };
     match decoded {
@@ -88,7 +95,7 @@ pub(super) fn links(fragment: &str) -> Vec<Link> {
         };
         let tag = &rest[..open_end];
         let body = &rest[open_end + 1..];
-        let close = body.find("</a>").unwrap_or(body.len());
+        let close = find_ignore_ascii_case(body, "</a>").unwrap_or(body.len());
         if let Some(href) = attribute(tag, "href") {
             links.push(Link {
                 href: text(href),
@@ -121,10 +128,10 @@ pub(super) fn find_tag(fragment: &str, name: &str) -> Option<usize> {
     None
 }
 
-/// The value of attribute `name` in a start tag, quoted with `"` or `'`.
+/// The value of attribute `name` (in any case) in a start tag, quoted with `"` or `'`.
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let mut from = 0;
-    while let Some(at) = tag[from..].find(name).map(|at| at + from) {
+    while let Some(at) = find_ignore_ascii_case(&tag[from..], name).map(|at| at + from) {
         let before_ok = tag[..at]
             .chars()
             .next_back()
@@ -141,6 +148,15 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         from = at + name.len();
     }
     None
+}
+
+/// Where `needle`, which is ASCII and not empty, first occurs in `haystack`, in any case. The
+/// match is ASCII, so it starts on a character boundary.
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// The text of the element whose start tag holds `marker` (such as a class name), up to the
@@ -167,6 +183,8 @@ mod tests {
         // A reference is read up to ten bytes, `&` and `;` included; a longer one is text.
         assert_eq!(text("&#00000065;"), "A");
         assert_eq!(text("&#000000065;"), "&#000000065;");
+        // A number is digits alone, with no sign.
+        assert_eq!(text("&#+65; &#x+41; &#; &#x;"), "&#+65; &#x+41; &#; &#x;");
         // Not references: left as written.
         assert_eq!(text("R&D; 5 & 6 &bogus;"), "R&D; 5 & 6 &bogus;");
         assert_eq!(text("a &amp"), "a &amp");
@@ -183,7 +201,15 @@ mod tests {
             .iter()
             .map(|link| (link.href.as_str(), link.text.as_str()))
             .collect();
-        assert_eq!(read, [("/a.htm", "HTML"), ("/b.pdf", "PDF")]);
+        // Tag, attribute and close tag are read in any case.
+        assert_eq!(
+            read,
+            [
+                ("/a.htm", "HTML"),
+                ("/b.pdf", "PDF"),
+                ("/c.htm", "Statement")
+            ]
+        );
     }
 
     #[test]
@@ -202,6 +228,7 @@ mod tests {
             Some("/yes")
         );
         assert_eq!(attribute("<a href = '/q'>", "href"), Some("/q"));
+        assert_eq!(attribute(r#"<A HREF="/upper">"#, "href"), Some("/upper"));
         assert_eq!(attribute("<a href=/bare>", "href"), None);
         assert_eq!(attribute("<a>", "href"), None);
     }

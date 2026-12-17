@@ -82,11 +82,10 @@ impl FederalReserveClient {
     }
 
     /// The same client sending its requests to `base_url` in place of [`DEFAULT_BASE_URL`], such
-    /// as a test server or a mirror.
+    /// as a test server or a mirror. A trailing `/` is ignored. Clones keep sharing the pace.
     ///
     /// # Errors
-    /// [`FederalReserveError::InvalidInput`] unless the URL is `http` or `https`; a trailing `/`
-    /// is ignored. Clones keep sharing the pace.
+    /// [`FederalReserveError::InvalidInput`] unless the URL is `http` or `https`.
     pub fn with_base_url(self, base_url: &str) -> Result<Self, FederalReserveError> {
         Ok(Self {
             base_url: http_base_url(base_url).map_err(FederalReserveError::invalid_input)?,
@@ -109,8 +108,8 @@ impl FederalReserveClient {
     /// meetings of each year in `years` before the calendar's first: one request plus one per such
     /// year, at the client's pace. The years each page holds are read from the pages, so a year
     /// that moves from the calendar to the pages of past years is read from where it is. Years
-    /// after the calendar's last have no meetings yet. The Board's pages of past years go back to
-    /// 1936.
+    /// after the calendar's last have no meetings yet. The reader is checked from 2008: see the
+    /// [module documentation](super#years) for earlier years.
     ///
     /// Reads no statement: [`statement_release`](Self::statement_release) reads one.
     ///
@@ -214,7 +213,9 @@ impl FederalReserveClient {
                     limit: MAX_BODY_BYTES,
                 },
             })?;
-        Ok((String::from_utf8_lossy(&body).into_owned(), url))
+        let page = String::from_utf8(body)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((page, url))
     }
 }
 

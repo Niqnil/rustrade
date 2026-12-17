@@ -2,7 +2,7 @@
 //!
 //! Prints one line per meeting: its days, kind, whether projections go with it, whether it is
 //! tentative, and when its statement was released (`date only` where the press release states no
-//! time, as from 2010 to 2015). No account or key is needed. Source: Board of Governors of the
+//! time, as from 2008 to 2015). No account or key is needed. Source: Board of Governors of the
 //! Federal Reserve System.
 //!
 //! Run it with a first and a last year (both included). It reads one page per year before the

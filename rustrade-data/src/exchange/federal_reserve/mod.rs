@@ -29,10 +29,18 @@
 //!   preceding it." The page marks no meeting as tentative, so the reader applies that rule to the
 //!   page with no clock: see [`FomcMeeting::tentative`].
 //!
+//! # Years
+//! The reader is checked against every page from 2008 on and every statement's press release
+//! from 2008 on. The Board's pages of past years go back to 1936, but the older ones link
+//! statements in other forms (a folder rather than a page, or under an older press release path):
+//! a year before 2008 can fail with [`FederalReserveError::PageChanged`], or give a statement link
+//! whose press release does not read.
+//!
 //! # Release times
 //! A statement's press release states the time it was released only from 2016 on. Those from
-//! 2010 to 2015 say "For immediate release", with no time, apart from one (the conference call of
-//! 9 May 2010 states 9:15 p.m.). For those the release has its date and no instant
+//! 2008 to 2015 say "For immediate release", with no time, apart from two: the rate cut of
+//! 8 October 2008, coordinated with other central banks, states 7:00 a.m., and the conference call
+//! of 9 May 2010 states 9:15 p.m. For the others the release has its date and no instant
 //! ([`StatementRelease::released_at`] is `None`): any convention for the time, such as the
 //! Committee's usual announcement time in those years, is the caller's to choose.
 //!
@@ -74,8 +82,10 @@ use std::fmt;
 
 /// One meeting of the Federal Open Market Committee, as the Board's calendar lists it.
 ///
-/// `#[non_exhaustive]`: fields may be added without a major-version bump.
+/// `#[non_exhaustive]`: fields may be added without a major-version bump. Build one with
+/// [`FomcMeeting::new`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "MeetingFields")]
 #[non_exhaustive]
 pub struct FomcMeeting {
     /// The first day of the meeting.
@@ -98,10 +108,65 @@ pub struct FomcMeeting {
     pub statement: Option<StatementLink>,
 }
 
+impl FomcMeeting {
+    /// A meeting with these fields, such as one saved from an earlier read or built for a test.
+    ///
+    /// # Errors
+    /// [`FederalReserveError::InvalidInput`] if `last_day` is before `first_day`.
+    pub fn new(
+        first_day: Date,
+        last_day: Date,
+        kind: FomcMeetingKind,
+        projections: bool,
+        tentative: bool,
+        statement: Option<StatementLink>,
+    ) -> Result<Self, FederalReserveError> {
+        if last_day < first_day {
+            return Err(FederalReserveError::invalid_input(format!(
+                "a meeting cannot end on {last_day}, before it starts on {first_day}"
+            )));
+        }
+        Ok(Self {
+            first_day,
+            last_day,
+            kind,
+            projections,
+            tentative,
+            statement,
+        })
+    }
+}
+
+/// [`FomcMeeting`]'s fields as stored, checked through [`FomcMeeting::new`] when read back.
+#[derive(Deserialize)]
+struct MeetingFields {
+    first_day: Date,
+    last_day: Date,
+    kind: FomcMeetingKind,
+    projections: bool,
+    tentative: bool,
+    statement: Option<StatementLink>,
+}
+
+impl TryFrom<MeetingFields> for FomcMeeting {
+    type Error = FederalReserveError;
+
+    fn try_from(fields: MeetingFields) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.first_day,
+            fields.last_day,
+            fields.kind,
+            fields.projections,
+            fields.tentative,
+            fields.statement,
+        )
+    }
+}
+
 /// The kind of an FOMC meeting.
 ///
 /// `#[non_exhaustive]`: kinds may be added without a major-version bump.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum FomcMeetingKind {
     /// One of the meetings scheduled for the year.
@@ -204,16 +269,24 @@ impl From<StatementLink> for String {
 
 /// When a policy statement was released, as its press release states.
 ///
-/// `#[non_exhaustive]`: fields may be added without a major-version bump.
+/// `#[non_exhaustive]`: fields may be added without a major-version bump. Build one with
+/// [`StatementRelease::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StatementRelease {
     /// The date the press release gives, in Washington.
     pub date: Date,
     /// The instant it was released, from the time and zone (`EST` or `EDT`) its "For release at"
-    /// line states. `None` where it states none ("For immediate release", as from 2010 to 2015):
+    /// line states. `None` where it states none ("For immediate release", as from 2008 to 2015):
     /// see the [module documentation](self#release-times).
     pub released_at: Option<Timestamp>,
+}
+
+impl StatementRelease {
+    /// A release with these fields, such as one saved from an earlier read or built for a test.
+    pub fn new(date: Date, released_at: Option<Timestamp>) -> Self {
+        Self { date, released_at }
+    }
 }
 
 #[cfg(test)]
@@ -268,5 +341,37 @@ mod tests {
         assert_eq!(json, "\"/newsevents/pressreleases/monetary20261209a.htm\"");
         assert_eq!(serde_json::from_str::<StatementLink>(&json).unwrap(), link);
         assert!(serde_json::from_str::<StatementLink>("\"/a.pdf\"").is_err());
+    }
+
+    #[test]
+    fn a_meeting_cannot_end_before_it_starts_built_or_read_back() {
+        use jiff::civil::date;
+        let one_day = FomcMeeting::new(
+            date(2020, 3, 15),
+            date(2020, 3, 15),
+            FomcMeetingKind::Unscheduled,
+            false,
+            false,
+            Some(StatementLink::new("/newsevents/pressreleases/monetary20200315a.htm").unwrap()),
+        )
+        .unwrap();
+        let json = serde_json::to_string(&one_day).unwrap();
+        assert_eq!(serde_json::from_str::<FomcMeeting>(&json).unwrap(), one_day);
+
+        let reversed = FomcMeeting::new(
+            date(2026, 1, 28),
+            date(2026, 1, 27),
+            FomcMeetingKind::Scheduled,
+            false,
+            false,
+            None,
+        );
+        assert!(
+            matches!(reversed, Err(FederalReserveError::InvalidInput { .. })),
+            "{reversed:?}"
+        );
+        let json = json.replace("\"last_day\":\"2020-03-15\"", "\"last_day\":\"2020-03-14\"");
+        assert!(json.contains("2020-03-14"), "{json}");
+        assert!(serde_json::from_str::<FomcMeeting>(&json).is_err());
     }
 }

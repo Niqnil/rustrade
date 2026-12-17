@@ -4,8 +4,8 @@
 //! `cargo test -p rustrade-data --features federal-reserve --test federal_reserve_live --
 //! --ignored`.
 //!
-//! About 155 requests at the client's default pace of one a second, so about three minutes: the
-//! calendar, the pages of 2008 to 2020, and every policy statement's press release from 2010 on.
+//! About 185 requests at the client's default pace of one a second, so about three minutes: the
+//! calendar, the pages of 2008 to 2020, and every policy statement's press release from 2008 on.
 //! The checks assert what the mocked tests cannot: that every page and press release the Board
 //! serves today still reads, in every kind of meeting and release line it uses.
 
@@ -13,7 +13,7 @@
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use jiff::{SignedDuration, civil::date};
+use jiff::{SignedDuration, Timestamp, civil::date};
 use rustrade_data::exchange::federal_reserve::{FederalReserveClient, FomcMeetingKind};
 use rustrade_instrument::zone;
 
@@ -51,6 +51,22 @@ async fn every_meeting_and_statement_since_2008_reads() {
             "{kind:?}"
         );
     }
+    // Every scheduled meeting held has its statement: a link the reader dropped would read as none.
+    let yesterday = zone::new_york()
+        .to_datetime(Timestamp::now())
+        .date()
+        .yesterday()
+        .unwrap();
+    let missing: Vec<_> = meetings
+        .iter()
+        .filter(|meeting| {
+            meeting.kind == FomcMeetingKind::Scheduled
+                && meeting.last_day < yesterday
+                && meeting.statement.is_none()
+        })
+        .map(|meeting| meeting.last_day)
+        .collect();
+    assert!(missing.is_empty(), "held with no statement: {missing:?}");
     // Only meetings not yet held can be tentative, and the next one is not.
     assert!(
         meetings
@@ -59,10 +75,10 @@ async fn every_meeting_and_statement_since_2008_reads() {
             .all(|meeting| meeting.statement.is_none())
     );
 
-    let mut timed_before_2016 = 0;
+    let mut timed_before_2016 = Vec::new();
     for meeting in meetings
         .iter()
-        .filter(|meeting| meeting.last_day >= date(2010, 1, 1))
+        .filter(|meeting| meeting.last_day >= date(2008, 1, 1))
     {
         let Some(statement) = &meeting.statement else {
             continue;
@@ -85,12 +101,19 @@ async fn every_meeting_and_statement_since_2008_reads() {
                 let gap = instant.duration_since(noon).abs();
                 assert!(gap < SignedDuration::from_hours(13), "{statement}");
                 if release.date.year() < 2016 {
-                    timed_before_2016 += 1;
+                    timed_before_2016.push((release.date, instant));
                 }
             }
             None => assert!(release.date.year() < 2016, "{statement} states no time"),
         }
     }
-    // The 9 May 2010 conference call's statement is the one before 2016 that states a time.
-    assert_eq!(timed_before_2016, 1);
+    // Before 2016 only two state a time: the coordinated rate cut of 8 October 2008 (7:00 a.m.
+    // EDT) and the conference call of 9 May 2010 (9:15 p.m. EDT).
+    assert_eq!(
+        timed_before_2016,
+        [
+            (date(2008, 10, 8), "2008-10-08T11:00:00Z".parse().unwrap()),
+            (date(2010, 5, 9), "2010-05-10T01:15:00Z".parse().unwrap()),
+        ]
+    );
 }

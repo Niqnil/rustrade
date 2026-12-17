@@ -17,7 +17,8 @@ pub(crate) const MESSAGE_BYTES: usize = 512;
 pub enum FederalReserveError {
     /// A page does not read as the reader expects: a marker of its template is missing, or a
     /// meeting's dates, kind, statement link or release time is written in a way the reader does
-    /// not know. The Board changed the page; not transient.
+    /// not know. The Board changed the page; not transient. An answer that is not the page at all,
+    /// such as an interstitial served with status 200, reads this way too.
     #[error("the Federal Reserve's page {url} changed: {message}")]
     PageChanged {
         /// The page's URL.
