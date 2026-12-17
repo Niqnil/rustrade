@@ -163,6 +163,10 @@ mod tests {
             "January 27-28*"
         );
         assert_eq!(text("A&amp;B&nbsp;&#8211;&#x41;"), "A&B \u{2013}A");
+        assert_eq!(text("&lt;b&gt; &quot;Q&apos;s&quot;"), "<b> \"Q's\"");
+        // A reference is read up to ten bytes, `&` and `;` included; a longer one is text.
+        assert_eq!(text("&#00000065;"), "A");
+        assert_eq!(text("&#000000065;"), "&#000000065;");
         // Not references: left as written.
         assert_eq!(text("R&D; 5 & 6 &bogus;"), "R&D; 5 & 6 &bogus;");
         assert_eq!(text("a &amp"), "a &amp");

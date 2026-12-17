@@ -227,6 +227,51 @@ async fn a_redirect_or_an_error_status_is_an_api_error() {
     assert!(busy.is_transient());
 }
 
+#[tokio::test]
+async fn a_page_over_8_mib_is_too_large_and_not_transient() {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(STATEMENT_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b' '; LIMIT + 1], "text/html"))
+        .mount(&server)
+        .await;
+    // Just under the limit is read, and fails only as a page.
+    Mock::given(method("GET"))
+        .and(path(CALENDAR_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b' '; LIMIT], "text/html"))
+        .mount(&server)
+        .await;
+    let client = client(&server);
+
+    let error = client
+        .statement_release(&StatementLink::new(STATEMENT_PATH).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FederalReserveError::TooLarge {
+            url: format!("{}{STATEMENT_PATH}", server.uri()),
+            limit: LIMIT,
+        }
+    );
+    assert!(!error.is_transient());
+
+    let blank = client.fomc_meetings(2026..=2026).await.unwrap_err();
+    assert!(
+        matches!(blank, FederalReserveError::PageChanged { .. }),
+        "{blank:?}"
+    );
+}
+
+#[tokio::test]
+async fn debug_names_the_server() {
+    let server = MockServer::start().await;
+    let debug = format!("{:?}", client(&server));
+    assert!(debug.starts_with("FederalReserveClient"), "{debug}");
+    assert!(debug.contains(&server.uri()), "{debug}");
+}
+
 #[test]
 fn a_base_url_must_be_http() {
     let client = FederalReserveClient::new().unwrap();

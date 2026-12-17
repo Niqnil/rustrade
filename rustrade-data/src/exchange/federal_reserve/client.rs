@@ -226,3 +226,17 @@ impl std::fmt::Debug for FederalReserveClient {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pace_is_one_request_a_second_unless_set() {
+        let client = FederalReserveClient::new().unwrap();
+        assert_eq!(client.pacer.interval(), Duration::from_secs(1));
+        let fast = client.with_max_requests_per_second(NonZeroU32::new(4).unwrap());
+        assert_eq!(fast.pacer.interval(), Duration::from_millis(250));
+    }
+}

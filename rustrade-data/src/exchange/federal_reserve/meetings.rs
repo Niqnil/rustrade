@@ -289,15 +289,21 @@ pub(super) fn month_number(name: &str) -> Option<i8> {
 
 /// A day of the month written as one or two digits.
 fn day_number(text: &str) -> Option<i8> {
-    if text.is_empty() || text.len() > 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
+    parse_digits(text, 1..=2)
 }
 
 /// A year written as four digits.
 fn year_number(text: &str) -> Option<i16> {
-    if text.len() != 4 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    parse_digits(text, 4..=4)
+}
+
+/// The number `text` writes in ASCII digits alone, as many as `lengths` allows: no sign (which
+/// [`str::parse`] would take), no space.
+pub(super) fn parse_digits<T: std::str::FromStr>(
+    text: &str,
+    lengths: std::ops::RangeInclusive<usize>,
+) -> Option<T> {
+    if !lengths.contains(&text.len()) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     text.parse().ok()
@@ -618,5 +624,18 @@ mod tests {
         // The first, with nothing before it to confirm it; then confirmed by a held one (an
         // unscheduled meeting between confirms nothing); then waiting on one not yet held.
         assert_eq!(tentative, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn days_and_years_are_digits_alone() {
+        assert_eq!(day_number("7"), Some(7));
+        assert_eq!(day_number("31"), Some(31));
+        for day in ["", "123", "+1", " 1", "1a"] {
+            assert_eq!(day_number(day), None, "{day:?}");
+        }
+        assert_eq!(year_number("2026"), Some(2026));
+        for year in ["", "202", "20265", "+202", "-202"] {
+            assert_eq!(year_number(year), None, "{year:?}");
+        }
     }
 }

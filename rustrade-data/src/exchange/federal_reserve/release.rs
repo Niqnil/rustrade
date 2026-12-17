@@ -4,7 +4,10 @@
 //! (`<p class="releaseTime">For release at 2:00 p.m. EST`, or `For immediate release`, which
 //! states no time). The line is not closed, so its text runs to the next tag.
 
-use super::{StatementRelease, html, meetings::month_number};
+use super::{
+    StatementRelease, html,
+    meetings::{month_number, parse_digits},
+};
 use jiff::{
     Timestamp,
     civil::Date,
@@ -35,10 +38,12 @@ pub(super) fn parse_release(page: &str) -> Result<StatementRelease, String> {
 fn release_date(text: &str) -> Option<Date> {
     let (month, rest) = text.split_once(' ')?;
     let (day, year) = rest.split_once(", ")?;
-    if day.is_empty() || day.len() > 2 || year.len() != 4 {
-        return None;
-    }
-    Date::new(year.parse().ok()?, month_number(month)?, day.parse().ok()?).ok()
+    Date::new(
+        parse_digits(year, 4..=4)?,
+        month_number(month)?,
+        parse_digits(day, 1..=2)?,
+    )
+    .ok()
 }
 
 /// The instant a release line states on `date`: `None` for "For immediate release", which
@@ -84,14 +89,6 @@ fn release_instant(date: Date, line: &str) -> Result<Option<Timestamp>, String> 
         ));
     }
     Ok(Some(instant))
-}
-
-/// `text` as a number, if it is between `lengths` ASCII digits long.
-fn parse_digits(text: &str, lengths: std::ops::RangeInclusive<usize>) -> Option<i8> {
-    if !lengths.contains(&text.len()) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
 }
 
 #[cfg(test)]
@@ -162,6 +159,10 @@ mod tests {
             release_instant(day, "For release at 2:00 p.m. EST"),
             Ok(Some(utc("2020-03-03T19:00:00Z")))
         );
+        assert_eq!(
+            release_instant(day, "For release at 11:59 p.m. EST"),
+            Ok(Some(utc("2020-03-04T04:59:00Z")))
+        );
     }
 
     #[test]
@@ -201,6 +202,10 @@ mod tests {
         for text in [
             "January 27 2010",
             "January 127, 2010",
+            "January 007, 2010",
+            "January +7, 2010",
+            "January , 2010",
+            "January 7, +201",
             "January 27, 10",
             "February 30, 2010",
         ] {
