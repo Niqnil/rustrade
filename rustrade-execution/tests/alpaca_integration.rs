@@ -47,6 +47,7 @@
 // Test code: unwrap/expect panics are the correct failure mode for test assertions
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use futures::FutureExt;
 use jiff::{SignedDuration, Timestamp, civil::Date};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -69,7 +70,7 @@ use rustrade_instrument::{
     instrument::name::InstrumentNameExchange,
 };
 use serial_test::serial;
-use std::time::Duration;
+use std::{panic::AssertUnwindSafe, time::Duration};
 use tokio_stream::StreamExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -138,6 +139,23 @@ async fn await_no_open_orders(client: &AlpacaClient, instrument: &InstrumentName
             panic!("{instrument} still lists open orders {waited:?} after the cancel: {listed:?}");
         }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Run `step`, a test's steps after it places orders on `instrument`, so that a failure in it
+/// leaves the shared paper account flat: on a panic, every open order on `instrument` is
+/// cancelled (`cancel_open_orders`) before the panic carries on. Without it, a test that fails
+/// between placing an order and cancelling it (a transient error on any request in between)
+/// leaves the order resting, and every later test on the instrument then fails waiting for it
+/// to go.
+async fn flat_on_panic<T>(instrument: &InstrumentNameExchange, step: impl Future<Output = T>) -> T {
+    match AssertUnwindSafe(step).catch_unwind().await {
+        Ok(output) => output,
+        Err(panic) => {
+            eprintln!("{instrument}: the test failed; cancelling what rests before it ends");
+            cancel_open_orders(&AlpacaClient::new(test_config()), instrument).await;
+            std::panic::resume_unwind(panic)
+        }
     }
 }
 
@@ -615,88 +633,91 @@ async fn test_instruct_exercise_without_a_position() {
 #[serial]
 async fn test_place_and_cancel_limit_order() {
     init_logging();
+    flat_on_panic(&spy_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let instrument = spy_instrument();
+        let strategy = StrategyId::new("test-strategy");
+        let order_cid =
+            ClientOrderId::new(format!("test-order-{}", Timestamp::now().as_millisecond()));
 
-    let instrument = spy_instrument();
-    let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!("test-order-{}", Timestamp::now().as_millisecond()));
+        let order_key = OrderKey {
+            exchange: ExchangeId::AlpacaBroker,
+            instrument: &instrument,
+            strategy: strategy.clone(),
+            cid: order_cid.clone(),
+        };
 
-    let order_key = OrderKey {
-        exchange: ExchangeId::AlpacaBroker,
-        instrument: &instrument,
-        strategy: strategy.clone(),
-        cid: order_cid.clone(),
-    };
+        let request_open = RequestOpen::new(
+            Side::Buy,
+            Some(dec!(1.00)),
+            dec!(1),
+            OrderKind::Limit,
+            TimeInForce::GoodUntilEndOfDay,
+        );
 
-    let request_open = RequestOpen::new(
-        Side::Buy,
-        Some(dec!(1.00)),
-        dec!(1),
-        OrderKind::Limit,
-        TimeInForce::GoodUntilEndOfDay,
-    );
+        let open_request = rustrade_execution::order::OrderEvent {
+            key: order_key.clone(),
+            state: request_open,
+        };
 
-    let open_request = rustrade_execution::order::OrderEvent {
-        key: order_key.clone(),
-        state: request_open,
-    };
+        println!("Placing limit order: BUY 1 SPY @ $1.00 (won't fill - price too low)");
 
-    println!("Placing limit order: BUY 1 SPY @ $1.00 (won't fill - price too low)");
+        let response = client.open_order(open_request).await;
 
-    let response = client.open_order(open_request).await;
+        match &response.state {
+            OrderState::Active(ActiveOrderState::Open(open_state)) => {
+                println!("Order placed successfully!");
+                println!("  Client Order ID: {}", response.key.cid);
+                println!("  Exchange Order ID: {:?}", open_state.id);
+                println!("  Side: {:?}", response.side);
+                println!("  Quantity: {}", response.quantity);
+                println!("  Price: {:?}", response.price);
 
-    match &response.state {
-        OrderState::Active(ActiveOrderState::Open(open_state)) => {
-            println!("Order placed successfully!");
-            println!("  Client Order ID: {}", response.key.cid);
-            println!("  Exchange Order ID: {:?}", open_state.id);
-            println!("  Side: {:?}", response.side);
-            println!("  Quantity: {}", response.quantity);
-            println!("  Price: {:?}", response.price);
+                tokio::time::sleep(Duration::from_millis(500)).await;
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+                let cancel_key = OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument: &instrument,
+                    strategy: response.key.strategy.clone(),
+                    cid: response.key.cid.clone(),
+                };
 
-            let cancel_key = OrderKey {
-                exchange: ExchangeId::AlpacaBroker,
-                instrument: &instrument,
-                strategy: response.key.strategy.clone(),
-                cid: response.key.cid.clone(),
-            };
+                let cancel_request = rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(open_state.id.clone()),
+                    },
+                };
 
-            let cancel_request = rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(open_state.id.clone()),
-                },
-            };
+                println!("Canceling order...");
+                let cancel_response = client.cancel_order(cancel_request).await;
 
-            println!("Canceling order...");
-            let cancel_response = client.cancel_order(cancel_request).await;
-
-            match &cancel_response.state {
-                Ok(cancelled) => {
-                    println!("Order canceled successfully!");
-                    println!("  Exchange Order ID: {:?}", cancelled.id);
+                match &cancel_response.state {
+                    Ok(cancelled) => {
+                        println!("Order canceled successfully!");
+                        println!("  Exchange Order ID: {:?}", cancelled.id);
+                    }
+                    Err(e) => {
+                        panic!("Cancel rejected: {:?}", e);
+                    }
                 }
-                Err(e) => {
-                    panic!("Cancel rejected: {:?}", e);
-                }
+
+                await_no_open_orders(&client, &instrument).await;
             }
-
-            await_no_open_orders(&client, &instrument).await;
+            OrderState::Inactive(InactiveOrderState::FullyFilled(_)) => {
+                panic!("Unexpected full fill at $1.00 - market moved unexpectedly");
+            }
+            OrderState::Inactive(e) => {
+                panic!("Order rejected or expired: {:?}", e);
+            }
+            OrderState::Active(other) => {
+                panic!("Unexpected active state: {:?}", other);
+            }
         }
-        OrderState::Inactive(InactiveOrderState::FullyFilled(_)) => {
-            panic!("Unexpected full fill at $1.00 - market moved unexpectedly");
-        }
-        OrderState::Inactive(e) => {
-            panic!("Order rejected or expired: {:?}", e);
-        }
-        OrderState::Active(other) => {
-            panic!("Unexpected active state: {:?}", other);
-        }
-    }
+    })
+    .await;
 }
 
 /// Place `request` on `instrument`, then check the account snapshot lists it under the client id
@@ -811,16 +832,19 @@ async fn assert_snapshot_lists_the_order_then_drops_it(
 #[serial]
 async fn test_snapshot_lists_an_equity_order_under_its_client_id_and_complete() {
     init_logging();
-    assert_snapshot_lists_the_order_then_drops_it(
-        spy_instrument(),
-        RequestOpen::new(
-            Side::Buy,
-            Some(dec!(1.00)),
-            dec!(1),
-            OrderKind::Limit,
-            TimeInForce::GoodUntilEndOfDay,
-        ),
-    )
+    flat_on_panic(&spy_instrument(), async {
+        assert_snapshot_lists_the_order_then_drops_it(
+            spy_instrument(),
+            RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1.00)),
+                dec!(1),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilEndOfDay,
+            ),
+        )
+        .await;
+    })
     .await;
 }
 
@@ -830,16 +854,19 @@ async fn test_snapshot_lists_an_equity_order_under_its_client_id_and_complete() 
 #[serial]
 async fn test_snapshot_lists_a_crypto_order_under_its_client_id_and_complete() {
     init_logging();
-    assert_snapshot_lists_the_order_then_drops_it(
-        btc_instrument(),
-        RequestOpen::new(
-            Side::Buy,
-            Some(dec!(1000.00)),
-            dec!(0.01),
-            OrderKind::Limit,
-            TimeInForce::GoodUntilCancelled { post_only: false },
-        ),
-    )
+    flat_on_panic(&btc_instrument(), async {
+        assert_snapshot_lists_the_order_then_drops_it(
+            btc_instrument(),
+            RequestOpen::new(
+                Side::Buy,
+                Some(dec!(1000.00)),
+                dec!(0.01),
+                OrderKind::Limit,
+                TimeInForce::GoodUntilCancelled { post_only: false },
+            ),
+        )
+        .await;
+    })
     .await;
 }
 
@@ -938,27 +965,30 @@ async fn reports_of_a_resting_order(
 #[serial]
 async fn test_a_resting_crypto_order_states_its_terms() {
     init_logging();
-    let request = RequestOpen::new(
-        Side::Buy,
-        Some(dec!(1000.00)),
-        dec!(0.01),
-        OrderKind::Limit,
-        TimeInForce::GoodUntilCancelled { post_only: false },
-    );
-    let expected = (
-        request.quantity,
-        request.price,
-        request.kind,
-        request.time_in_force,
-    );
-    let (streamed, listed) = reports_of_a_resting_order(&btc_instrument(), request).await;
+    flat_on_panic(&btc_instrument(), async {
+        let request = RequestOpen::new(
+            Side::Buy,
+            Some(dec!(1000.00)),
+            dec!(0.01),
+            OrderKind::Limit,
+            TimeInForce::GoodUntilCancelled { post_only: false },
+        );
+        let expected = (
+            request.quantity,
+            request.price,
+            request.kind,
+            request.time_in_force,
+        );
+        let (streamed, listed) = reports_of_a_resting_order(&btc_instrument(), request).await;
 
-    let streamed = streamed.expect("the stream reports the order");
-    assert_eq!(streamed.reported, ReportedTerms::ALL, "{streamed:?}");
-    assert_eq!(terms(&streamed), expected);
-    let listed = listed.expect("the account snapshot lists the order");
-    assert_eq!(listed.reported, ReportedTerms::ALL, "{listed:?}");
-    assert_eq!(terms(&listed), expected);
+        let streamed = streamed.expect("the stream reports the order");
+        assert_eq!(streamed.reported, ReportedTerms::ALL, "{streamed:?}");
+        assert_eq!(terms(&streamed), expected);
+        let listed = listed.expect("the account snapshot lists the order");
+        assert_eq!(listed.reported, ReportedTerms::ALL, "{listed:?}");
+        assert_eq!(terms(&listed), expected);
+    })
+    .await;
 }
 
 /// A resting equity order is listed on the terms it was placed with, every one stated. Outside
@@ -969,31 +999,34 @@ async fn test_a_resting_crypto_order_states_its_terms() {
 #[serial]
 async fn test_a_resting_equity_order_states_its_terms() {
     init_logging();
-    let request = RequestOpen::new(
-        Side::Buy,
-        Some(dec!(1.00)),
-        dec!(1),
-        OrderKind::Limit,
-        TimeInForce::GoodUntilCancelled { post_only: false },
-    );
-    let expected = (
-        request.quantity,
-        request.price,
-        request.kind,
-        request.time_in_force,
-    );
-    let (streamed, listed) = reports_of_a_resting_order(&spy_instrument(), request).await;
+    flat_on_panic(&spy_instrument(), async {
+        let request = RequestOpen::new(
+            Side::Buy,
+            Some(dec!(1.00)),
+            dec!(1),
+            OrderKind::Limit,
+            TimeInForce::GoodUntilCancelled { post_only: false },
+        );
+        let expected = (
+            request.quantity,
+            request.price,
+            request.kind,
+            request.time_in_force,
+        );
+        let (streamed, listed) = reports_of_a_resting_order(&spy_instrument(), request).await;
 
-    match streamed {
-        Some(streamed) => {
-            assert_eq!(streamed.reported, ReportedTerms::ALL, "{streamed:?}");
-            assert_eq!(terms(&streamed), expected);
+        match streamed {
+            Some(streamed) => {
+                assert_eq!(streamed.reported, ReportedTerms::ALL, "{streamed:?}");
+                assert_eq!(terms(&streamed), expected);
+            }
+            None => println!("the stream did not report the equity order within ten seconds"),
         }
-        None => println!("the stream did not report the equity order within ten seconds"),
-    }
-    let listed = listed.expect("the account snapshot lists the order");
-    assert_eq!(listed.reported, ReportedTerms::ALL, "{listed:?}");
-    assert_eq!(terms(&listed), expected);
+        let listed = listed.expect("the account snapshot lists the order");
+        assert_eq!(listed.reported, ReportedTerms::ALL, "{listed:?}");
+        assert_eq!(terms(&listed), expected);
+    })
+    .await;
 }
 
 /// Replace a resting buy limit order on `instrument` at Alpaca, by a `PATCH` to `new_price` this
@@ -1205,13 +1238,16 @@ async fn assert_a_replaced_order_is_followed(
 #[serial]
 async fn test_a_replaced_crypto_order_is_followed() {
     init_logging();
-    assert_a_replaced_order_is_followed(
-        btc_instrument(),
-        dec!(0.01),
-        dec!(1000.00),
-        "1001",
-        TimeInForce::GoodUntilCancelled { post_only: false },
-    )
+    flat_on_panic(&btc_instrument(), async {
+        assert_a_replaced_order_is_followed(
+            btc_instrument(),
+            dec!(0.01),
+            dec!(1000.00),
+            "1001",
+            TimeInForce::GoodUntilCancelled { post_only: false },
+        )
+        .await;
+    })
     .await;
 }
 
@@ -1233,164 +1269,167 @@ async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
     };
 
     init_logging();
-    let client = AlpacaClient::new(test_config());
-    let instrument = btc_instrument();
-    let instruments = [instrument.clone()];
-    let mut stream = client
-        .account_stream(&[], &instruments)
-        .await
-        .expect("account_stream failed");
-    let cid = ClientOrderId::new(format!("test-amend-{}", Timestamp::now().as_millisecond()));
-    let key = || OrderKey {
-        exchange: ExchangeId::AlpacaBroker,
-        instrument: &instrument,
-        strategy: StrategyId::new("test-strategy"),
-        cid: cid.clone(),
-    };
-    let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
+    flat_on_panic(&btc_instrument(), async {
+        let client = AlpacaClient::new(test_config());
+        let instrument = btc_instrument();
+        let instruments = [instrument.clone()];
+        let mut stream = client
+            .account_stream(&[], &instruments)
+            .await
+            .expect("account_stream failed");
+        let cid = ClientOrderId::new(format!("test-amend-{}", Timestamp::now().as_millisecond()));
+        let key = || OrderKey {
+            exchange: ExchangeId::AlpacaBroker,
+            instrument: &instrument,
+            strategy: StrategyId::new("test-strategy"),
+            cid: cid.clone(),
+        };
+        let time_in_force = TimeInForce::GoodUntilCancelled { post_only: false };
 
-    let response = client
-        .open_order(OrderEvent {
-            key: key(),
-            state: RequestOpen::new(
-                Side::Buy,
-                Some(dec!(1000.00)),
-                dec!(0.01),
-                OrderKind::Limit,
-                time_in_force,
-            ),
-        })
-        .await;
-    // From here until the order is cancelled, a failure cancels what rests before panicking.
-    let OrderState::Active(ActiveOrderState::Open(open)) = &response.state else {
-        eprintln!("the BTC/USD limit order did not rest: {:?}", response.state);
-        cancel_open_orders(&client, &instrument).await;
-        panic!("the BTC/USD limit order did not rest: {:?}", response.state);
-    };
-
-    // Alpaca refuses to replace an order it has not yet accepted (`pending_new`), which an order
-    // amended as soon as it is placed can be: the amend is sent again, within a bound.
-    let mut tries = 0;
-    let answer = loop {
-        let answer = client
-            .amend_order(OrderEvent {
+        let response = client
+            .open_order(OrderEvent {
                 key: key(),
-                state: RequestAmend::new(
-                    open.id.clone(),
-                    AmendPatch::default().with_price(dec!(1001.00)),
-                    AmendTarget {
-                        side: Side::Buy,
-                        price: Some(dec!(1000.00)),
-                        quantity: dec!(0.01),
-                        kind: OrderKind::Limit,
-                        time_in_force,
-                        reduce_only: Some(ReduceOnly::No),
-                    },
-                    Decimal::ZERO,
+                state: RequestOpen::new(
+                    Side::Buy,
+                    Some(dec!(1000.00)),
+                    dec!(0.01),
+                    OrderKind::Limit,
+                    time_in_force,
                 ),
             })
             .await;
-        tries += 1;
-        match &answer.state {
-            Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted)) if tries < 20 => {
-                println!("not yet accepted (try {tries}): amending again");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            _ => break answer,
-        }
-    };
-    let amended = match answer.state {
-        Ok(amended) => amended,
-        Err(error) => {
-            eprintln!("the amend was not made: {error:?}");
+        // From here until the order is cancelled, a failure cancels what rests before panicking.
+        let OrderState::Active(ActiveOrderState::Open(open)) = &response.state else {
+            eprintln!("the BTC/USD limit order did not rest: {:?}", response.state);
             cancel_open_orders(&client, &instrument).await;
-            panic!("the amend was not made: {error:?}");
-        }
-    };
-    let VenueOrderId::Assigned(new_id) = amended.open.id.clone() else {
-        cancel_open_orders(&client, &instrument).await;
-        panic!("the replacement has an order id: {amended:?}");
-    };
-    println!("amended: {:?} -> {new_id}", amended.previous_id);
-    assert_eq!(amended.previous_id, Some(open.id.clone()));
-    assert_ne!(amended.open.id, open.id);
-    assert_eq!(amended.price, Some(dec!(1001.00)));
-    assert_eq!(amended.quantity, dec!(0.01));
+            panic!("the BTC/USD limit order did not rest: {:?}", response.state);
+        };
 
-    // The stream's reports of either order, until the replacement is reported: Alpaca was seen to
-    // take over twelve seconds to finish a crypto replace.
-    let mut streamed = Vec::new();
-    let window = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(event) = stream.next().await {
-            let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
-                continue;
-            };
-            let report = snapshot.0;
-            if report.order.key.instrument != instrument {
-                continue;
+        // Alpaca refuses to replace an order it has not yet accepted (`pending_new`), which an order
+        // amended as soon as it is placed can be: the amend is sent again, within a bound.
+        let mut tries = 0;
+        let answer = loop {
+            let answer = client
+                .amend_order(OrderEvent {
+                    key: key(),
+                    state: RequestAmend::new(
+                        open.id.clone(),
+                        AmendPatch::default().with_price(dec!(1001.00)),
+                        AmendTarget {
+                            side: Side::Buy,
+                            price: Some(dec!(1000.00)),
+                            quantity: dec!(0.01),
+                            kind: OrderKind::Limit,
+                            time_in_force,
+                            reduce_only: Some(ReduceOnly::No),
+                        },
+                        Decimal::ZERO,
+                    ),
+                })
+                .await;
+            tries += 1;
+            match &answer.state {
+                Err(OrderError::AmendRefused(AmendRefusal::NotYetAccepted)) if tries < 20 => {
+                    println!("not yet accepted (try {tries}): amending again");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                _ => break answer,
             }
-            let at_new = matches!(
-                &report.order.state,
-                OrderState::Active(ActiveOrderState::Open(open))
-                    if open.id == VenueOrderId::Assigned(new_id.clone())
-            );
-            streamed.push(report);
-            if at_new {
+        };
+        let amended = match answer.state {
+            Ok(amended) => amended,
+            Err(error) => {
+                eprintln!("the amend was not made: {error:?}");
+                cancel_open_orders(&client, &instrument).await;
+                panic!("the amend was not made: {error:?}");
+            }
+        };
+        let VenueOrderId::Assigned(new_id) = amended.open.id.clone() else {
+            cancel_open_orders(&client, &instrument).await;
+            panic!("the replacement has an order id: {amended:?}");
+        };
+        println!("amended: {:?} -> {new_id}", amended.previous_id);
+        assert_eq!(amended.previous_id, Some(open.id.clone()));
+        assert_ne!(amended.open.id, open.id);
+        assert_eq!(amended.price, Some(dec!(1001.00)));
+        assert_eq!(amended.quantity, dec!(0.01));
+
+        // The stream's reports of either order, until the replacement is reported: Alpaca was seen to
+        // take over twelve seconds to finish a crypto replace.
+        let mut streamed = Vec::new();
+        let window = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = stream.next().await {
+                let AccountEventKind::OrderSnapshot(snapshot) = event.kind else {
+                    continue;
+                };
+                let report = snapshot.0;
+                if report.order.key.instrument != instrument {
+                    continue;
+                }
+                let at_new = matches!(
+                    &report.order.state,
+                    OrderState::Active(ActiveOrderState::Open(open))
+                        if open.id == VenueOrderId::Assigned(new_id.clone())
+                );
+                streamed.push(report);
+                if at_new {
+                    break;
+                }
+            }
+        })
+        .await;
+        if window.is_err() {
+            println!("the stream did not report the replacement within 30 seconds");
+        }
+
+        // The amend is answered once the replace has finished, so the first cancel is expected to be
+        // accepted; it is sent again in case Alpaca, which refuses to cancel either order of a replace
+        // it has not finished, still refuses.
+        let mut cancelled = None;
+        for _ in 0..30 {
+            let answer = client
+                .cancel_order(OrderEvent {
+                    key: key(),
+                    state: RequestCancel {
+                        id: Some(VenueOrderId::Assigned(new_id.clone())),
+                    },
+                })
+                .await;
+            if answer.state.is_ok() {
+                cancelled = Some(answer);
                 break;
             }
+            println!("cancel refused, trying again: {:?}", answer.state);
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        if cancelled.is_none() {
+            cancel_open_orders(&client, &instrument).await;
+        }
+        await_no_open_orders(&client, &instrument).await;
+
+        assert!(window.is_ok(), "the replacement is reported: {streamed:#?}");
+        assert!(
+            streamed.iter().all(|report| report.order.key.cid == cid),
+            "every report names the order by its own client order id: {streamed:#?}"
+        );
+        let at_new = streamed.last().expect("the replacement is reported");
+        assert_eq!(
+            at_new.replaces,
+            Some(Replaces::new(match &open.id {
+                VenueOrderId::Assigned(id) => id.clone(),
+                other => panic!("the order has an order id: {other:?}"),
+            })),
+            "the replacement is linked by order id alone: {at_new:#?}"
+        );
+        assert!(
+            !streamed
+                .iter()
+                .any(|report| matches!(&report.order.state, OrderState::Inactive(_))),
+            "the order replaced is not reported ended: {streamed:#?}"
+        );
+        assert!(cancelled.is_some(), "the replacement was cancelled");
     })
     .await;
-    if window.is_err() {
-        println!("the stream did not report the replacement within 30 seconds");
-    }
-
-    // The amend is answered once the replace has finished, so the first cancel is expected to be
-    // accepted; it is sent again in case Alpaca, which refuses to cancel either order of a replace
-    // it has not finished, still refuses.
-    let mut cancelled = None;
-    for _ in 0..30 {
-        let answer = client
-            .cancel_order(OrderEvent {
-                key: key(),
-                state: RequestCancel {
-                    id: Some(VenueOrderId::Assigned(new_id.clone())),
-                },
-            })
-            .await;
-        if answer.state.is_ok() {
-            cancelled = Some(answer);
-            break;
-        }
-        println!("cancel refused, trying again: {:?}", answer.state);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    if cancelled.is_none() {
-        cancel_open_orders(&client, &instrument).await;
-    }
-    await_no_open_orders(&client, &instrument).await;
-
-    assert!(window.is_ok(), "the replacement is reported: {streamed:#?}");
-    assert!(
-        streamed.iter().all(|report| report.order.key.cid == cid),
-        "every report names the order by its own client order id: {streamed:#?}"
-    );
-    let at_new = streamed.last().expect("the replacement is reported");
-    assert_eq!(
-        at_new.replaces,
-        Some(Replaces::new(match &open.id {
-            VenueOrderId::Assigned(id) => id.clone(),
-            other => panic!("the order has an order id: {other:?}"),
-        })),
-        "the replacement is linked by order id alone: {at_new:#?}"
-    );
-    assert!(
-        !streamed
-            .iter()
-            .any(|report| matches!(&report.order.state, OrderState::Inactive(_))),
-        "the order replaced is not reported ended: {streamed:#?}"
-    );
-    assert!(cancelled.is_some(), "the replacement was cancelled");
 }
 
 /// A replaced equity order is followed (see [`assert_a_replaced_order_is_followed`]). In regular
@@ -1405,14 +1444,17 @@ async fn test_an_amended_crypto_order_keeps_its_client_order_id() {
 #[serial]
 async fn test_a_replaced_equity_order_is_followed_market_hours() {
     init_logging();
-    require_regular_session().await;
-    assert_a_replaced_order_is_followed(
-        spy_instrument(),
-        dec!(1),
-        dec!(1.00),
-        "1.01",
-        TimeInForce::GoodUntilEndOfDay,
-    )
+    flat_on_panic(&spy_instrument(), async {
+        require_regular_session().await;
+        assert_a_replaced_order_is_followed(
+            spy_instrument(),
+            dec!(1),
+            dec!(1.00),
+            "1.01",
+            TimeInForce::GoodUntilEndOfDay,
+        )
+        .await;
+    })
     .await;
 }
 
@@ -1444,76 +1486,79 @@ async fn require_regular_session() {
 #[serial]
 async fn test_place_crypto_limit_order() {
     init_logging();
+    flat_on_panic(&btc_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let instrument = btc_instrument();
+        let strategy = StrategyId::new("test-crypto");
+        let order_cid =
+            ClientOrderId::new(format!("test-btc-{}", Timestamp::now().as_millisecond()));
 
-    let instrument = btc_instrument();
-    let strategy = StrategyId::new("test-crypto");
-    let order_cid = ClientOrderId::new(format!("test-btc-{}", Timestamp::now().as_millisecond()));
+        let order_key = OrderKey {
+            exchange: ExchangeId::AlpacaBroker,
+            instrument: &instrument,
+            strategy: strategy.clone(),
+            cid: order_cid.clone(),
+        };
 
-    let order_key = OrderKey {
-        exchange: ExchangeId::AlpacaBroker,
-        instrument: &instrument,
-        strategy: strategy.clone(),
-        cid: order_cid.clone(),
-    };
+        let request_open = RequestOpen::new(
+            Side::Buy,
+            Some(dec!(1000.00)),
+            dec!(0.01),
+            OrderKind::Limit,
+            TimeInForce::GoodUntilCancelled { post_only: false },
+        );
 
-    let request_open = RequestOpen::new(
-        Side::Buy,
-        Some(dec!(1000.00)),
-        dec!(0.01),
-        OrderKind::Limit,
-        TimeInForce::GoodUntilCancelled { post_only: false },
-    );
+        let open_request = rustrade_execution::order::OrderEvent {
+            key: order_key.clone(),
+            state: request_open,
+        };
 
-    let open_request = rustrade_execution::order::OrderEvent {
-        key: order_key.clone(),
-        state: request_open,
-    };
+        println!("Placing crypto limit order: BUY 0.01 BTC/USD @ $1000 (won't fill, $10 value)");
 
-    println!("Placing crypto limit order: BUY 0.01 BTC/USD @ $1000 (won't fill, $10 value)");
+        let response = client.open_order(open_request).await;
 
-    let response = client.open_order(open_request).await;
+        match &response.state {
+            OrderState::Active(ActiveOrderState::Open(open_state)) => {
+                println!("Crypto order placed successfully!");
+                println!("  Exchange Order ID: {:?}", open_state.id);
 
-    match &response.state {
-        OrderState::Active(ActiveOrderState::Open(open_state)) => {
-            println!("Crypto order placed successfully!");
-            println!("  Exchange Order ID: {:?}", open_state.id);
+                tokio::time::sleep(Duration::from_millis(500)).await;
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+                let cancel_key = OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument: &instrument,
+                    strategy: response.key.strategy.clone(),
+                    cid: response.key.cid.clone(),
+                };
 
-            let cancel_key = OrderKey {
-                exchange: ExchangeId::AlpacaBroker,
-                instrument: &instrument,
-                strategy: response.key.strategy.clone(),
-                cid: response.key.cid.clone(),
-            };
+                let cancel_request = rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(open_state.id.clone()),
+                    },
+                };
 
-            let cancel_request = rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(open_state.id.clone()),
-                },
-            };
+                println!("Canceling crypto order...");
+                let cancel_response = client.cancel_order(cancel_request).await;
 
-            println!("Canceling crypto order...");
-            let cancel_response = client.cancel_order(cancel_request).await;
+                match &cancel_response.state {
+                    Ok(_) => println!("Crypto order canceled successfully!"),
+                    Err(e) => panic!("Cancel rejected: {:?}", e),
+                }
 
-            match &cancel_response.state {
-                Ok(_) => println!("Crypto order canceled successfully!"),
-                Err(e) => panic!("Cancel rejected: {:?}", e),
+                await_no_open_orders(&client, &instrument).await;
             }
-
-            await_no_open_orders(&client, &instrument).await;
+            OrderState::Inactive(e) => {
+                panic!("Crypto order rejected: {:?}", e);
+            }
+            _ => {
+                panic!("Unexpected order state: {:?}", response.state);
+            }
         }
-        OrderState::Inactive(e) => {
-            panic!("Crypto order rejected: {:?}", e);
-        }
-        _ => {
-            panic!("Unexpected order state: {:?}", response.state);
-        }
-    }
+    })
+    .await;
 }
 
 // ============================================================================
@@ -1577,6 +1622,7 @@ async fn test_account_stream() {
 #[serial]
 async fn test_account_stream_with_order() {
     init_logging();
+    flat_on_panic(&spy_instrument(), async {
 
     let config = test_config();
     let client = AlpacaClient::new(config);
@@ -1690,6 +1736,8 @@ async fn test_account_stream_with_order() {
         await_no_open_orders(&client, &instrument).await;
         println!("Cleanup complete");
     }
+    })
+    .await;
 }
 
 // ============================================================================
@@ -1701,87 +1749,90 @@ async fn test_account_stream_with_order() {
 #[serial]
 async fn test_place_and_cancel_stop_order() {
     init_logging();
+    flat_on_panic(&spy_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let instrument = spy_instrument();
+        let strategy = StrategyId::new("test-strategy");
+        let order_cid =
+            ClientOrderId::new(format!("test-stop-{}", Timestamp::now().as_millisecond()));
 
-    let instrument = spy_instrument();
-    let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!("test-stop-{}", Timestamp::now().as_millisecond()));
+        let order_key = OrderKey {
+            exchange: ExchangeId::AlpacaBroker,
+            instrument: &instrument,
+            strategy: strategy.clone(),
+            cid: order_cid.clone(),
+        };
 
-    let order_key = OrderKey {
-        exchange: ExchangeId::AlpacaBroker,
-        instrument: &instrument,
-        strategy: strategy.clone(),
-        cid: order_cid.clone(),
-    };
+        // Stop order: triggers a market order when SPY drops to $1.00
+        // This price is unrealistically low so the order will never trigger
+        let request_open = RequestOpen::new(
+            Side::Sell,
+            None,
+            dec!(1),
+            OrderKind::Stop {
+                trigger_price: dec!(1.00),
+            },
+            TimeInForce::GoodUntilEndOfDay,
+        );
 
-    // Stop order: triggers a market order when SPY drops to $1.00
-    // This price is unrealistically low so the order will never trigger
-    let request_open = RequestOpen::new(
-        Side::Sell,
-        None,
-        dec!(1),
-        OrderKind::Stop {
-            trigger_price: dec!(1.00),
-        },
-        TimeInForce::GoodUntilEndOfDay,
-    );
+        let open_request = rustrade_execution::order::OrderEvent {
+            key: order_key.clone(),
+            state: request_open,
+        };
 
-    let open_request = rustrade_execution::order::OrderEvent {
-        key: order_key.clone(),
-        state: request_open,
-    };
+        println!("Placing stop order: SELL 1 SPY @ stop $1.00 (won't trigger - price too low)");
 
-    println!("Placing stop order: SELL 1 SPY @ stop $1.00 (won't trigger - price too low)");
+        let response = client.open_order(open_request).await;
 
-    let response = client.open_order(open_request).await;
+        match &response.state {
+            OrderState::Active(ActiveOrderState::Open(open_state)) => {
+                println!("Stop order placed successfully!");
+                println!("  Client Order ID: {}", response.key.cid);
+                println!("  Exchange Order ID: {:?}", open_state.id);
+                println!("  Kind: {:?}", response.kind);
 
-    match &response.state {
-        OrderState::Active(ActiveOrderState::Open(open_state)) => {
-            println!("Stop order placed successfully!");
-            println!("  Client Order ID: {}", response.key.cid);
-            println!("  Exchange Order ID: {:?}", open_state.id);
-            println!("  Kind: {:?}", response.kind);
+                tokio::time::sleep(Duration::from_millis(500)).await;
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+                let cancel_key = OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument: &instrument,
+                    strategy: response.key.strategy.clone(),
+                    cid: response.key.cid.clone(),
+                };
 
-            let cancel_key = OrderKey {
-                exchange: ExchangeId::AlpacaBroker,
-                instrument: &instrument,
-                strategy: response.key.strategy.clone(),
-                cid: response.key.cid.clone(),
-            };
+                let cancel_request = rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(open_state.id.clone()),
+                    },
+                };
 
-            let cancel_request = rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(open_state.id.clone()),
-                },
-            };
+                println!("Canceling stop order...");
+                let cancel_response = client.cancel_order(cancel_request).await;
 
-            println!("Canceling stop order...");
-            let cancel_response = client.cancel_order(cancel_request).await;
-
-            match &cancel_response.state {
-                Ok(cancelled) => {
-                    println!("Stop order canceled successfully!");
-                    println!("  Exchange Order ID: {:?}", cancelled.id);
+                match &cancel_response.state {
+                    Ok(cancelled) => {
+                        println!("Stop order canceled successfully!");
+                        println!("  Exchange Order ID: {:?}", cancelled.id);
+                    }
+                    Err(e) => {
+                        panic!("Cancel rejected: {:?}", e);
+                    }
                 }
-                Err(e) => {
-                    panic!("Cancel rejected: {:?}", e);
-                }
+
+                await_no_open_orders(&client, &instrument).await;
             }
-
-            await_no_open_orders(&client, &instrument).await;
+            OrderState::Inactive(e) => {
+                panic!("Stop order rejected: {:?}", e);
+            }
+            OrderState::Active(other) => {
+                panic!("Unexpected active state: {:?}", other);
+            }
         }
-        OrderState::Inactive(e) => {
-            panic!("Stop order rejected: {:?}", e);
-        }
-        OrderState::Active(other) => {
-            panic!("Unexpected active state: {:?}", other);
-        }
-    }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1789,88 +1840,91 @@ async fn test_place_and_cancel_stop_order() {
 #[serial]
 async fn test_place_and_cancel_trailing_stop_order() {
     init_logging();
+    flat_on_panic(&spy_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let instrument = spy_instrument();
+        let strategy = StrategyId::new("test-strategy");
+        let order_cid =
+            ClientOrderId::new(format!("test-trail-{}", Timestamp::now().as_millisecond()));
 
-    let instrument = spy_instrument();
-    let strategy = StrategyId::new("test-strategy");
-    let order_cid = ClientOrderId::new(format!("test-trail-{}", Timestamp::now().as_millisecond()));
+        let order_key = OrderKey {
+            exchange: ExchangeId::AlpacaBroker,
+            instrument: &instrument,
+            strategy: strategy.clone(),
+            cid: order_cid.clone(),
+        };
 
-    let order_key = OrderKey {
-        exchange: ExchangeId::AlpacaBroker,
-        instrument: &instrument,
-        strategy: strategy.clone(),
-        cid: order_cid.clone(),
-    };
+        // Trailing stop order with 5% trail distance
+        let request_open = RequestOpen::new(
+            Side::Sell,
+            None,
+            dec!(1),
+            OrderKind::TrailingStop {
+                offset: dec!(5.0),
+                offset_type: TrailingOffsetType::Percentage,
+                activation_price: None,
+            },
+            TimeInForce::GoodUntilEndOfDay,
+        );
 
-    // Trailing stop order with 5% trail distance
-    let request_open = RequestOpen::new(
-        Side::Sell,
-        None,
-        dec!(1),
-        OrderKind::TrailingStop {
-            offset: dec!(5.0),
-            offset_type: TrailingOffsetType::Percentage,
-            activation_price: None,
-        },
-        TimeInForce::GoodUntilEndOfDay,
-    );
+        let open_request = rustrade_execution::order::OrderEvent {
+            key: order_key.clone(),
+            state: request_open,
+        };
 
-    let open_request = rustrade_execution::order::OrderEvent {
-        key: order_key.clone(),
-        state: request_open,
-    };
+        println!("Placing trailing stop order: SELL 1 SPY with 5% trail");
 
-    println!("Placing trailing stop order: SELL 1 SPY with 5% trail");
+        let response = client.open_order(open_request).await;
 
-    let response = client.open_order(open_request).await;
+        match &response.state {
+            OrderState::Active(ActiveOrderState::Open(open_state)) => {
+                println!("Trailing stop order placed successfully!");
+                println!("  Client Order ID: {}", response.key.cid);
+                println!("  Exchange Order ID: {:?}", open_state.id);
+                println!("  Kind: {:?}", response.kind);
 
-    match &response.state {
-        OrderState::Active(ActiveOrderState::Open(open_state)) => {
-            println!("Trailing stop order placed successfully!");
-            println!("  Client Order ID: {}", response.key.cid);
-            println!("  Exchange Order ID: {:?}", open_state.id);
-            println!("  Kind: {:?}", response.kind);
+                tokio::time::sleep(Duration::from_millis(500)).await;
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+                let cancel_key = OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument: &instrument,
+                    strategy: response.key.strategy.clone(),
+                    cid: response.key.cid.clone(),
+                };
 
-            let cancel_key = OrderKey {
-                exchange: ExchangeId::AlpacaBroker,
-                instrument: &instrument,
-                strategy: response.key.strategy.clone(),
-                cid: response.key.cid.clone(),
-            };
+                let cancel_request = rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(open_state.id.clone()),
+                    },
+                };
 
-            let cancel_request = rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(open_state.id.clone()),
-                },
-            };
+                println!("Canceling trailing stop order...");
+                let cancel_response = client.cancel_order(cancel_request).await;
 
-            println!("Canceling trailing stop order...");
-            let cancel_response = client.cancel_order(cancel_request).await;
-
-            match &cancel_response.state {
-                Ok(cancelled) => {
-                    println!("Trailing stop order canceled successfully!");
-                    println!("  Exchange Order ID: {:?}", cancelled.id);
+                match &cancel_response.state {
+                    Ok(cancelled) => {
+                        println!("Trailing stop order canceled successfully!");
+                        println!("  Exchange Order ID: {:?}", cancelled.id);
+                    }
+                    Err(e) => {
+                        panic!("Cancel rejected: {:?}", e);
+                    }
                 }
-                Err(e) => {
-                    panic!("Cancel rejected: {:?}", e);
-                }
+
+                await_no_open_orders(&client, &instrument).await;
             }
-
-            await_no_open_orders(&client, &instrument).await;
+            OrderState::Inactive(e) => {
+                panic!("Trailing stop order rejected: {:?}", e);
+            }
+            OrderState::Active(other) => {
+                panic!("Unexpected active state: {:?}", other);
+            }
         }
-        OrderState::Inactive(e) => {
-            panic!("Trailing stop order rejected: {:?}", e);
-        }
-        OrderState::Active(other) => {
-            panic!("Unexpected active state: {:?}", other);
-        }
-    }
+    })
+    .await;
 }
 
 // ============================================================================
@@ -1884,110 +1938,112 @@ async fn test_place_and_cancel_bracket_order_with_stop() {
     use rustrade_execution::client::alpaca::{AlpacaBracketOrderRequest, AlpacaBracketOrderResult};
 
     init_logging();
+    flat_on_panic(&spy_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let instrument = spy_instrument();
+        let strategy = StrategyId::new("test-bracket");
+        let order_cid = ClientOrderId::new(format!(
+            "test-bracket-{}",
+            Timestamp::now().as_millisecond()
+        ));
 
-    let instrument = spy_instrument();
-    let strategy = StrategyId::new("test-bracket");
-    let order_cid = ClientOrderId::new(format!(
-        "test-bracket-{}",
-        Timestamp::now().as_millisecond()
-    ));
+        // Bracket order with stop-loss as a simple stop order
+        // Entry at $100 (way below market ~$580+, won't fill), TP at $120, SL at $90
+        let request = AlpacaBracketOrderRequest::new(
+            instrument.clone(),
+            strategy.clone(),
+            order_cid.clone(),
+            Side::Buy,
+            dec!(1),
+            dec!(100.00),
+            dec!(120.00),
+            dec!(90.00),
+            TimeInForce::GoodUntilCancelled { post_only: false },
+        );
 
-    // Bracket order with stop-loss as a simple stop order
-    // Entry at $100 (way below market ~$580+, won't fill), TP at $120, SL at $90
-    let request = AlpacaBracketOrderRequest::new(
-        instrument.clone(),
-        strategy.clone(),
-        order_cid.clone(),
-        Side::Buy,
-        dec!(1),
-        dec!(100.00),
-        dec!(120.00),
-        dec!(90.00),
-        TimeInForce::GoodUntilCancelled { post_only: false },
-    );
+        println!("Placing bracket order: BUY 1 SPY @ $100 entry, $120 TP, $90 SL (stop)");
 
-    println!("Placing bracket order: BUY 1 SPY @ $100 entry, $120 TP, $90 SL (stop)");
+        let result: AlpacaBracketOrderResult = client.open_bracket_order(request).await;
 
-    let result: AlpacaBracketOrderResult = client.open_bracket_order(request).await;
+        match &result.parent.state {
+            OrderState::Active(ActiveOrderState::Open(open_state)) => {
+                println!("Bracket order placed successfully!");
+                println!("  Client Order ID: {}", result.parent.key.cid);
+                println!("  Exchange Order ID: {:?}", open_state.id);
+                println!("  Entry Price: {:?}", result.parent.price);
 
-    match &result.parent.state {
-        OrderState::Active(ActiveOrderState::Open(open_state)) => {
-            println!("Bracket order placed successfully!");
-            println!("  Client Order ID: {}", result.parent.key.cid);
-            println!("  Exchange Order ID: {:?}", open_state.id);
-            println!("  Entry Price: {:?}", result.parent.price);
+                // Verify the order is on the book
+                tokio::time::sleep(Duration::from_millis(500)).await;
 
-            // Verify the order is on the book
-            tokio::time::sleep(Duration::from_millis(500)).await;
-
-            // Fetch open orders to see all legs
-            let instruments: Vec<InstrumentNameExchange> = vec![instrument.clone()];
-            let open_orders = client.fetch_open_orders(&instruments).await;
-            match open_orders {
-                Ok(orders) => {
-                    println!("Open orders after bracket placement: {}", orders.len());
-                    for order in &orders {
-                        println!(
-                            "  {:?} {} {} @ {:?} (kind: {:?})",
-                            order.side,
-                            order.quantity,
-                            order.key.instrument,
-                            order.price,
-                            order.kind
+                // Fetch open orders to see all legs
+                let instruments: Vec<InstrumentNameExchange> = vec![instrument.clone()];
+                let open_orders = client.fetch_open_orders(&instruments).await;
+                match open_orders {
+                    Ok(orders) => {
+                        println!("Open orders after bracket placement: {}", orders.len());
+                        for order in &orders {
+                            println!(
+                                "  {:?} {} {} @ {:?} (kind: {:?})",
+                                order.side,
+                                order.quantity,
+                                order.key.instrument,
+                                order.price,
+                                order.kind
+                            );
+                        }
+                        // Bracket order should create 3 legs (entry, TP, SL)
+                        // but we only assert >= 1 since entry might be the only one visible before fill
+                        assert!(
+                            !orders.is_empty(),
+                            "Expected at least the entry order to be visible"
                         );
                     }
-                    // Bracket order should create 3 legs (entry, TP, SL)
-                    // but we only assert >= 1 since entry might be the only one visible before fill
-                    assert!(
-                        !orders.is_empty(),
-                        "Expected at least the entry order to be visible"
-                    );
+                    Err(e) => {
+                        println!("Warning: fetch_open_orders failed: {:?}", e);
+                    }
                 }
-                Err(e) => {
-                    println!("Warning: fetch_open_orders failed: {:?}", e);
+
+                // Cancel the bracket order (canceling parent cancels all legs)
+                let cancel_key = OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument: &instrument,
+                    strategy: result.parent.key.strategy.clone(),
+                    cid: result.parent.key.cid.clone(),
+                };
+
+                let cancel_request = rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(open_state.id.clone()),
+                    },
+                };
+
+                println!("Canceling bracket order...");
+                let cancel_response = client.cancel_order(cancel_request).await;
+
+                match &cancel_response.state {
+                    Ok(cancelled) => {
+                        println!("Bracket order canceled successfully!");
+                        println!("  Exchange Order ID: {:?}", cancelled.id);
+                    }
+                    Err(e) => {
+                        panic!("Cancel rejected: {:?}", e);
+                    }
                 }
+
+                await_no_open_orders(&client, &instrument).await;
             }
-
-            // Cancel the bracket order (canceling parent cancels all legs)
-            let cancel_key = OrderKey {
-                exchange: ExchangeId::AlpacaBroker,
-                instrument: &instrument,
-                strategy: result.parent.key.strategy.clone(),
-                cid: result.parent.key.cid.clone(),
-            };
-
-            let cancel_request = rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(open_state.id.clone()),
-                },
-            };
-
-            println!("Canceling bracket order...");
-            let cancel_response = client.cancel_order(cancel_request).await;
-
-            match &cancel_response.state {
-                Ok(cancelled) => {
-                    println!("Bracket order canceled successfully!");
-                    println!("  Exchange Order ID: {:?}", cancelled.id);
-                }
-                Err(e) => {
-                    panic!("Cancel rejected: {:?}", e);
-                }
+            OrderState::Inactive(e) => {
+                panic!("Bracket order rejected: {:?}", e);
             }
-
-            await_no_open_orders(&client, &instrument).await;
+            OrderState::Active(other) => {
+                panic!("Unexpected active state: {:?}", other);
+            }
         }
-        OrderState::Inactive(e) => {
-            panic!("Bracket order rejected: {:?}", e);
-        }
-        OrderState::Active(other) => {
-            panic!("Unexpected active state: {:?}", other);
-        }
-    }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1997,80 +2053,82 @@ async fn test_place_and_cancel_bracket_order_with_stop_limit() {
     use rustrade_execution::client::alpaca::{AlpacaBracketOrderRequest, AlpacaBracketOrderResult};
 
     init_logging();
+    flat_on_panic(&spy_instrument(), async {
+        let config = test_config();
+        let client = AlpacaClient::new(config);
 
-    let config = test_config();
-    let client = AlpacaClient::new(config);
+        let instrument = spy_instrument();
+        let strategy = StrategyId::new("test-bracket-sl");
+        let order_cid = ClientOrderId::new(format!(
+            "test-bracket-sl-{}",
+            Timestamp::now().as_millisecond()
+        ));
 
-    let instrument = spy_instrument();
-    let strategy = StrategyId::new("test-bracket-sl");
-    let order_cid = ClientOrderId::new(format!(
-        "test-bracket-sl-{}",
-        Timestamp::now().as_millisecond()
-    ));
+        // Bracket order with stop-loss as a stop-limit order
+        // Entry at $100 (way below market, won't fill), TP at $120, SL triggers at $90, limit at $88
+        let request = AlpacaBracketOrderRequest::new(
+            instrument.clone(),
+            strategy.clone(),
+            order_cid.clone(),
+            Side::Buy,
+            dec!(1),
+            dec!(100.00),
+            dec!(120.00),
+            dec!(90.00),
+            TimeInForce::GoodUntilEndOfDay,
+        )
+        .with_stop_loss_limit_price(dec!(88.00));
 
-    // Bracket order with stop-loss as a stop-limit order
-    // Entry at $100 (way below market, won't fill), TP at $120, SL triggers at $90, limit at $88
-    let request = AlpacaBracketOrderRequest::new(
-        instrument.clone(),
-        strategy.clone(),
-        order_cid.clone(),
-        Side::Buy,
-        dec!(1),
-        dec!(100.00),
-        dec!(120.00),
-        dec!(90.00),
-        TimeInForce::GoodUntilEndOfDay,
-    )
-    .with_stop_loss_limit_price(dec!(88.00));
+        println!("Placing bracket order: BUY 1 SPY @ $100 entry, $120 TP, $90/$88 SL (stop-limit)");
 
-    println!("Placing bracket order: BUY 1 SPY @ $100 entry, $120 TP, $90/$88 SL (stop-limit)");
+        let result: AlpacaBracketOrderResult = client.open_bracket_order(request).await;
 
-    let result: AlpacaBracketOrderResult = client.open_bracket_order(request).await;
+        match &result.parent.state {
+            OrderState::Active(ActiveOrderState::Open(open_state)) => {
+                println!("Bracket order (stop-limit SL) placed successfully!");
+                println!("  Client Order ID: {}", result.parent.key.cid);
+                println!("  Exchange Order ID: {:?}", open_state.id);
+                println!("  Entry Price: {:?}", result.parent.price);
 
-    match &result.parent.state {
-        OrderState::Active(ActiveOrderState::Open(open_state)) => {
-            println!("Bracket order (stop-limit SL) placed successfully!");
-            println!("  Client Order ID: {}", result.parent.key.cid);
-            println!("  Exchange Order ID: {:?}", open_state.id);
-            println!("  Entry Price: {:?}", result.parent.price);
+                tokio::time::sleep(Duration::from_millis(500)).await;
 
-            tokio::time::sleep(Duration::from_millis(500)).await;
+                // Cancel the bracket order
+                let cancel_key = OrderKey {
+                    exchange: ExchangeId::AlpacaBroker,
+                    instrument: &instrument,
+                    strategy: result.parent.key.strategy.clone(),
+                    cid: result.parent.key.cid.clone(),
+                };
 
-            // Cancel the bracket order
-            let cancel_key = OrderKey {
-                exchange: ExchangeId::AlpacaBroker,
-                instrument: &instrument,
-                strategy: result.parent.key.strategy.clone(),
-                cid: result.parent.key.cid.clone(),
-            };
+                let cancel_request = rustrade_execution::order::OrderEvent {
+                    key: cancel_key,
+                    state: rustrade_execution::order::request::RequestCancel {
+                        id: Some(open_state.id.clone()),
+                    },
+                };
 
-            let cancel_request = rustrade_execution::order::OrderEvent {
-                key: cancel_key,
-                state: rustrade_execution::order::request::RequestCancel {
-                    id: Some(open_state.id.clone()),
-                },
-            };
+                println!("Canceling bracket order (stop-limit)...");
+                let cancel_response = client.cancel_order(cancel_request).await;
 
-            println!("Canceling bracket order (stop-limit)...");
-            let cancel_response = client.cancel_order(cancel_request).await;
-
-            match &cancel_response.state {
-                Ok(cancelled) => {
-                    println!("Bracket order (stop-limit) canceled successfully!");
-                    println!("  Exchange Order ID: {:?}", cancelled.id);
+                match &cancel_response.state {
+                    Ok(cancelled) => {
+                        println!("Bracket order (stop-limit) canceled successfully!");
+                        println!("  Exchange Order ID: {:?}", cancelled.id);
+                    }
+                    Err(e) => {
+                        panic!("Cancel rejected: {:?}", e);
+                    }
                 }
-                Err(e) => {
-                    panic!("Cancel rejected: {:?}", e);
-                }
+
+                await_no_open_orders(&client, &instrument).await;
             }
-
-            await_no_open_orders(&client, &instrument).await;
+            OrderState::Inactive(e) => {
+                panic!("Bracket order (stop-limit) rejected: {:?}", e);
+            }
+            OrderState::Active(other) => {
+                panic!("Unexpected active state: {:?}", other);
+            }
         }
-        OrderState::Inactive(e) => {
-            panic!("Bracket order (stop-limit) rejected: {:?}", e);
-        }
-        OrderState::Active(other) => {
-            panic!("Unexpected active state: {:?}", other);
-        }
-    }
+    })
+    .await;
 }
