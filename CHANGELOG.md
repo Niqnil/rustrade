@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The next given number of sessions after an instant** (`rustrade-instrument`, #1273).
+  `SessionCalendar::sessions_after(after, count) -> Result<Vec<Session>, CalendarError>` answers
+  the first `count` sessions opening strictly after `after`, in order, for a horizon counted in
+  sessions rather than time: a settlement lag, an event window, a holding limit in trading days.
+  It is a provided method, so every calendar has it and the trait stays usable as `dyn
+  SessionCalendar`. It reads each date once, rather than rescanning from each session as repeated
+  `next_session_after` calls do.
 - **IBKR orders can be worked by IB's Adaptive algo** (`rustrade-execution`, #882). A new
   `RequestOpen::venue_options` (builder `with_venue_options`) carries options that one venue alone
   takes, as a `VenueOrderOptions` with one variant per venue; the first is
