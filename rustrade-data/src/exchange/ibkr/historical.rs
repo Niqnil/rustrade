@@ -470,7 +470,8 @@ impl IbkrHistoricalData {
     /// # Arguments
     ///
     /// * `request` - Historical tick request parameters
-    /// * `ignore_size` - If true, return ticks even when size is zero
+    /// * `ignore_size` - If true, IB leaves out the updates that change only a size; every
+    ///   tick still carries its sizes
     ///
     /// # Returns
     ///
@@ -500,8 +501,8 @@ impl IbkrHistoricalData {
     /// - A `number_of_ticks` outside 1-1000 fails with `DataError::Socket`,
     ///   nothing sent.
     /// - `ibapi` reads a size TWS did not send as `0.0`, so such a quote has a
-    ///   zero-size level rather than being dropped; with `ignore_size` every
-    ///   size is zero.
+    ///   zero-size level rather than being dropped. TWS sent both sizes on
+    ///   every historical bid/ask tick probed, with `ignore_size` or without.
     pub async fn fetch_historical_bid_ask(
         &self,
         request: HistoricalTickRequest,

@@ -2200,6 +2200,10 @@ impl IbkrClient {
     /// If any leg is rejected by IB (e.g., insufficient margin, invalid price),
     /// or cannot be sent, this method cancels every leg already sent and
     /// returns the legs as `Inactive`, except for legs of unknown fate (below).
+    /// A leg whose send failed is cancelled too, unless `ibapi` refused it before
+    /// writing anything: a send the connection's drop cut off may have reached
+    /// TWS. A bracket whose parent `ibapi` refused unwritten while it reconnects
+    /// fails with [`OrderError::NotPlaced`], as a single open does.
     ///
     /// The same all-legs cancellation applies if any leg fails to report a
     /// status within the placement timeout, or the transport drops while
@@ -2223,7 +2227,9 @@ impl IbkrClient {
     /// Cancelling does not settle a leg whose fate is unknown: a leg that
     /// reported no status, or whose rollback cancel could not be sent (ibapi
     /// refuses sends while its transport is down), may still be live or held
-    /// at TWS. Such a leg comes back `Open` with zero fill and keeps its
+    /// at TWS. That includes a leg whose own send the drop cut off: its cancel
+    /// is usually refused too, as the transport is still down, so it comes back
+    /// `Open` though TWS may never have received it. Such a leg comes back `Open` with zero fill and keeps its
     /// order-id mapping, as a no-status single order does, so the account
     /// stream can report how it ends. The other legs come back `Inactive` with
     /// the error. A leg IB rejected is settled even if its cancel was refused.
@@ -2472,6 +2478,14 @@ impl IbkrClient {
             // Place parent (transmit=false, held until SL is sent)
             let parent_sub = match client.place_order(parent_ib_id, &contract, &ib_orders[0]) {
                 Ok(s) => s,
+                // Nothing was written: the bracket was not placed, as a single open refused
+                // so is not.
+                Err(e) if e.is_unsent() => {
+                    return Err(BracketFailure {
+                        error: open_send_error(&e, format!("parent order failed: {e}")),
+                        unresolved: Vec::new(),
+                    });
+                }
                 Err(e) => {
                     return Err(leg_send_failure(
                         &e,
@@ -2726,8 +2740,8 @@ fn legs_to_roll_back(e: &ibapi::Error, sent: &[i32], failing: i32) -> Vec<i32> {
     legs
 }
 
-/// Classify a bracket leg's send failure, after the legs sent before it
-/// were rolled back. `rollback` is the suffix naming the cancels that could
+/// Classify a bracket leg's send failure, after the legs sent before it, and the
+/// failing leg unless `ibapi` refused it unwritten, were rolled back. `rollback` is the suffix naming the cancels that could
 /// not be sent, empty when every cancel went out.
 ///
 /// Retrying is only safe when every rollback cancel went out, so only then does

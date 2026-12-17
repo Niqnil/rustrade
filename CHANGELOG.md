@@ -79,7 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `Reconnecting`, or an open-orders listing refused with the new `TwsLinkLost` while TWS's own
     link to IB is down, are transient `ConnectivityError`s. A bracket leg whose send failed in a
     way that may have reached TWS is cancelled with the legs sent before it, and stays tracked
-    if that cancel cannot be sent.
+    (`Open`) if that cancel cannot be sent, as it usually cannot while the connection is down. A
+    bracket whose parent was refused with `Reconnecting` is `NotPlaced::NotSent`, as a single
+    open is.
   - **Held for a locate.** `ibapi` 6.2 treats IB's notice 404 (a short sale held while shares are
     located) as a warning and goes on reading the order, so such an open now reports the order's
     `Submitted` status rather than ending held pending on the notice.

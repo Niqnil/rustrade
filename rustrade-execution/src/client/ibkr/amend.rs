@@ -836,14 +836,14 @@ mod tests {
     }
 
     /// Frames of the answer lost to a gap leave whether IB made the amend unknown, even after an
-    /// echo of its values.
+    /// echo of its values that the amend would otherwise settle on.
     #[test]
     fn a_gap_in_the_answer_leaves_it_unknown() {
         let mut reads = vec![
+            echo(),
             Some(Ok(SubscriptionItem::Gap(
                 ibapi::subscriptions::Gap::Reconnected,
             ))),
-            echo(),
         ]
         .into_iter();
         let (answer, _) =
