@@ -2475,21 +2475,10 @@ impl IbkrClient {
             // Place parent (transmit=false, held until SL is sent)
             let parent_sub = match client.place_order(parent_ib_id, &contract, &ib_orders[0]) {
                 Ok(s) => s,
-                // Nothing was written: the bracket was not placed, as a single open refused
-                // so is not.
-                Err(e) if e.is_unsent() => {
-                    return Err(BracketFailure {
-                        error: open_send_error(&e, format!("parent order failed: {e}")),
-                        unresolved: Vec::new(),
-                    });
-                }
                 Err(e) => {
-                    return Err(leg_send_failure(
-                        &e,
-                        format!("parent order failed: {e}"),
-                        &[],
-                        parent_ib_id,
-                    ));
+                    return Err(parent_send_failure(&e, |e, message| {
+                        leg_send_failure(e, message, &[], parent_ib_id)
+                    }));
                 }
             };
 
@@ -2700,6 +2689,27 @@ struct BracketFailure {
     /// IB order ids of legs that may be live at TWS: no placement status
     /// arrived for them, or their rollback cancel could not be sent.
     unresolved: Vec<i32>,
+}
+
+/// The failure of a bracket whose parent's send failed with `e`, before any other leg was sent.
+///
+/// If `ibapi` refused the parent before writing it ([`ibapi::Error::is_unsent`]), nothing reached
+/// TWS: the bracket was not placed, as a single open refused so is not ([`open_send_error`]).
+/// Otherwise the parent may have reached TWS, so `rolled_back` cancels it and classifies the
+/// failure, given `e` and the message.
+fn parent_send_failure(
+    e: &ibapi::Error,
+    rolled_back: impl FnOnce(&ibapi::Error, String) -> BracketFailure,
+) -> BracketFailure {
+    let message = format!("parent order failed: {e}");
+    if e.is_unsent() {
+        BracketFailure {
+            error: open_send_error(e, message),
+            unresolved: Vec::new(),
+        }
+    } else {
+        rolled_back(e, message)
+    }
 }
 
 /// The legs of a bracket that failed after all three were sent whose fate at
@@ -6074,6 +6084,38 @@ mod order_status_tests {
             assert_eq!(legs_to_roll_back(&e, &[1, 2], 3), vec![1, 2, 3], "{label}");
             assert_eq!(legs_to_roll_back(&e, &[], 1), vec![1], "{label}");
         }
+    }
+
+    /// A parent ibapi refused unwritten leaves the bracket not placed, with nothing rolled back;
+    /// a parent whose write may have reached TWS is rolled back.
+    #[test]
+    fn a_parent_send_failure_rolls_back_only_a_parent_that_may_have_been_written() {
+        let unsent = parent_send_failure(&ibapi::Error::Reconnecting, |_, _| {
+            panic!("a parent refused unwritten has nothing to roll back")
+        });
+        assert!(matches!(
+            &unsent.error,
+            OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(m)))
+                if m.starts_with("parent order failed: ")
+        ));
+        assert!(unsent.unresolved.is_empty());
+
+        let mut rolled_back = None;
+        let written = parent_send_failure(&ibapi::Error::ConnectionReset, |e, message| {
+            rolled_back = Some((e.is_unsent(), message));
+            BracketFailure {
+                error: OrderError::Rejected(ApiError::OrderRejected("rolled back".into())),
+                unresolved: vec![7],
+            }
+        });
+        let (unsent_error, message) = rolled_back.expect("a parent maybe written is rolled back");
+        assert!(!unsent_error);
+        assert!(message.starts_with("parent order failed: "), "{message}");
+        assert_eq!(written.unresolved, vec![7]);
+        assert!(matches!(
+            written.error,
+            OrderError::Rejected(ApiError::OrderRejected(m)) if m == "rolled back"
+        ));
     }
 
     /// A later leg's send failure keeps `send_error`'s classification only when
