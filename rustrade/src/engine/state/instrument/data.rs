@@ -260,8 +260,9 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// a simulated venue's [`StaleMarketPolicy`](rustrade_execution::fill::StaleMarketPolicy)
     /// judges it by the candle's own freshness, and a bar reported with zero volume stays stale.
     ///
-    /// A candle's spread is its own: a newer candle with no spread, or one below zero, gives no
-    /// sides, and an earlier candle's spread does not carry over to its close. What stands then is
+    /// A candle's spread is its own: a newer candle with no spread, or one that quotes no market
+    /// (below zero, or too wide for `Decimal`), gives no sides, and an earlier candle's spread
+    /// does not carry over to its close. What stands then is
     /// the L1 book's sides, if one was ever received, or none, and a taker fills at the close.
     fn market_snapshot(&self) -> MarketSnapshot {
         let newest = self.newest();
@@ -292,7 +293,8 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
 static LOOKAHEAD_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Candles whose spread [`DefaultInstrumentMarketData`] read as unknown because it was below zero,
-/// or too wide to quote around the close, in this process. Rate-limits their warning, as [`LOOKAHEAD_CANDLES_DROPPED`] does.
+/// or too wide to quote around the close, in this process. Rate-limits their warning, as
+/// [`LOOKAHEAD_CANDLES_DROPPED`] does.
 static INVALID_CANDLE_SPREADS_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// How many market events of a [`DataKind`] the crate does not handle yet have been ignored,
@@ -842,27 +844,27 @@ mod tests {
         );
     }
 
-    /// A spread below zero describes no market: the candle's prices stand, its spread is read as
-    /// unknown, and the process is told.
+    /// A spread below zero describes no market, and one too wide for `Decimal` quotes none: the
+    /// candle's prices stand, its spread is read as unknown, and the process is told.
     #[test]
-    fn a_candle_with_a_spread_below_zero_prices_without_it_and_says_so() {
-        let mut data = DefaultInstrumentMarketData::default();
-        let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
-            data.process(&event(
-                at(10),
-                candle_with_spread(at(10), dec!(100), dec!(-2)),
-            ));
-        });
+    fn a_candle_with_a_spread_that_quotes_no_market_prices_without_it_and_says_so() {
+        for (close, spread) in [(dec!(100), dec!(-2)), (Decimal::MAX, dec!(2))] {
+            let mut data = DefaultInstrumentMarketData::default();
+            let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+                data.process(&event(at(10), candle_with_spread(at(10), close, spread)));
+            });
 
-        assert_eq!(
-            data.market_snapshot(),
-            MarketSnapshot::from_last_price(Some(dec!(100)))
-        );
-        assert!(
-            logs.iter()
-                .any(|logged| logged.message().contains("spread below zero")),
-            "{logs:?}"
-        );
+            assert_eq!(
+                data.market_snapshot(),
+                MarketSnapshot::from_last_price(Some(close)),
+                "{spread}"
+            );
+            assert!(
+                logs.iter()
+                    .any(|logged| logged.message().contains("too wide to quote")),
+                "{spread}: {logs:?}"
+            );
+        }
     }
 
     #[test]
