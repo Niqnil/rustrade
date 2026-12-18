@@ -169,6 +169,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Retry-After` sent (10 s without one), yields `RateLimited`, and ends the stream, and it logs the
   start of the response body as a warning. The klines endpoints need no auth, so a `403` there is
   never an auth failure. Code that matched `Api { status: 403, .. }` should match `RateLimited`.
+- **A simulated venue no longer prices against an L1 book the market has moved past** (`rustrade`,
+  #1285). On a feed that turns from quotes to bars, `DefaultInstrumentMarketData::market_snapshot`
+  passed the last book's bid and ask through, however old, beside a newer candle's close. Under
+  `SimFillConfig::BidAsk`, and in marketability and post-only checks, a simulated venue then priced
+  against a book that might be days older than the price it marked positions at. Now, when the
+  newest input is a candle with no spread and its close falls outside the older book's bid and ask,
+  the snapshot drops both sides: a taker fills at the close, and the venue reads the book's depth as
+  unknown. A book that still brackets the close keeps its sides, however old, since a quiet book can
+  stay right, and on a connector that stamps its book from the host clock, a candle can close after
+  a book that is still current. Each drop is logged as a warning, rate-limited.
 
 ## [0.25.0] - 2026-12-15
 
