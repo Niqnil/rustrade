@@ -269,12 +269,12 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// close.
     ///
     /// # An older book beside a newer candle with no usable spread
-    /// When the newest input is a candle with no usable spread and the book was last updated before it
-    /// closed, the book's sides stand only while they still bracket the candle's close: bid at or
-    /// below it, ask at or above it. A close outside them means the market has moved past the
-    /// book, so the snapshot drops both sides rather than price a taker, a marketability check or
-    /// a post-only order against a book that no longer describes it. A taker then fills at the
-    /// close, and the venue reads the book's depth as unknown. The `Processor` logs the drop,
+    /// When the newest input is a candle with no usable spread and the book was last updated before
+    /// it closed, the book's sides stand only while they still bracket the candle's close: bid at
+    /// or below it, ask at or above it. A close outside them means the market has moved past the
+    /// book, so the snapshot drops both sides rather than price a taker, a marketability check or a
+    /// post-only order against a book that no longer describes it. A taker then fills at the close,
+    /// and the venue reads the book's depth as unknown. The `Processor` logs the drop,
     /// rate-limited, when the candle or the book that causes it arrives.
     ///
     /// Age alone does not drop a book: a quiet book can stay right for a long time, and on a
@@ -410,9 +410,9 @@ impl DefaultInstrumentMarketData {
                 "candle with no usable spread closes outside the bid and ask of an L1 book older \
                  than it: the market snapshot drops the book's sides, so a taker fills at the \
                  close and the book's depth is unknown, until a book stamped at or after the \
-                 candle's close arrives, a later candle closes inside the book, or one gives a \
-                 spread. This warning is rate-limited; `dropped` is the running total for the \
-                 process"
+                 candle's close, or one that brackets it, arrives, a later candle closes inside \
+                 the book, or one gives a spread. This warning is rate-limited; `dropped` is the \
+                 running total for the process"
             );
         }
     }
@@ -926,7 +926,7 @@ mod tests {
         let mut data = DefaultInstrumentMarketData::default();
         data.process(&event(at(1), l1_without_sizes(at(1), dec!(97), dec!(99))));
         // Many candles, since a drop counted here would log only on the shared counter's powers
-        // of two: as many as the warning tests above take to find one.
+        // of two: the same 4096 cap as the warning tests below.
         for second in 2..=4096 {
             let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
                 data.process(&event(
@@ -983,8 +983,8 @@ mod tests {
 
         // The warning is rate-limited by a counter every test in this binary shares, logging on
         // its 1st, 2nd, 4th … drop, so any one drop here may fall between two lines. Drop until
-        // one is logged: from a count c, the next power of two is at most c + 1 drops away, and
-        // other tests drop only a handful of times, so the cap is never reached.
+        // one is logged: from a count c, the next power of two is at most c drops away, and other
+        // tests drop only a handful of times, so the cap is never reached.
         let mut data = DefaultInstrumentMarketData::default();
         data.process(&event(at(5), l1_without_sizes(at(5), dec!(97), dec!(99))));
         let logged = (1..=4096).any(|second| {
