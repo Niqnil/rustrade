@@ -149,8 +149,10 @@ impl<AssetKey, InstrumentKey> ClientError<AssetKey, InstrumentKey> {
 
 /// Represents all connectivity-centric errors.
 ///
-/// Connectivity errors are generally intermittent / non-deterministic (eg/ Timeout).
-/// All variants are transient — retry with exponential backoff (typically 1-30s).
+/// Connectivity errors are generally intermittent / non-deterministic (eg/ Timeout), and
+/// transient — retry with exponential backoff (typically 1-30s) — except
+/// [`Closed`](Self::Closed), whose connection will not come back. Read retryability from
+/// [`is_transient`](Self::is_transient).
 #[non_exhaustive]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize, Error)]
 pub enum ConnectivityError {
@@ -175,6 +177,16 @@ pub enum ConnectivityError {
     /// issues, incorrect endpoint configuration, or prolonged server outage.
     #[error("{0}")]
     Socket(String),
+
+    /// The client's connection is closed for good, and it will not reconnect: it was shut down,
+    /// or gave up reconnecting. The request may have been written before it closed, so its
+    /// outcome is unknown.
+    ///
+    /// Not transient: retrying on the same client cannot succeed. For an open or a cancel, settle
+    /// what the request did by looking the order up once a connection is back, through a new
+    /// client if need be.
+    #[error("connection closed: {0}")]
+    Closed(String),
 }
 
 impl From<SocketError> for ConnectivityError {
@@ -186,13 +198,14 @@ impl From<SocketError> for ConnectivityError {
 impl ConnectivityError {
     /// Returns `true` if this connectivity error is transient.
     ///
-    /// All connectivity errors are considered transient — they represent
-    /// temporary network or server conditions that may resolve with retry.
+    /// Every variant but [`Closed`](Self::Closed) is: each is a temporary network or server
+    /// condition that may resolve with retry. A closed connection does not come back.
     pub fn is_transient(&self) -> bool {
         match self {
             Self::ExchangeOffline(_) => true,
             Self::Timeout => true,
             Self::Socket(_) => true,
+            Self::Closed(_) => false,
         }
     }
 }
@@ -749,9 +762,11 @@ pub enum OrderError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     /// Connectivity-based error (timeout, socket failure, exchange offline), or a venue failure
     /// that leaves the order's status unknown.
     ///
-    /// Transient — retry with backoff. See [`ConnectivityError`] for details. The order may or
-    /// may not have reached the matching engine, so before resubmitting an open request,
-    /// reconcile its state (open orders, fills); a blind retry can place it twice.
+    /// Transient — retry with backoff — unless the connection is
+    /// [`Closed`](ConnectivityError::Closed): read [`is_transient`](Self::is_transient). See
+    /// [`ConnectivityError`] for details. The order may or may not have reached the matching
+    /// engine, so before resubmitting an open request, reconcile its state (open orders, fills); a
+    /// blind retry can place it twice.
     ///
     /// For an open request, this means **the outcome is unknown**, not that the open failed: see
     /// [`is_outcome_unknown`](Self::is_outcome_unknown). A client that knows the request never
@@ -1503,6 +1518,24 @@ mod tests {
         assert!(ConnectivityError::Timeout.is_transient());
         assert!(ConnectivityError::Socket("connection refused".into()).is_transient());
         assert!(ConnectivityError::ExchangeOffline(ExchangeId::BinanceSpot).is_transient());
+    }
+
+    /// A closed connection does not come back, so an order error on one is not retried, though
+    /// its outcome is as unknown as on any other connectivity failure.
+    #[test]
+    fn a_closed_connection_leaves_the_outcome_unknown_and_is_not_transient() {
+        let closed = ConnectivityError::Closed("shut down".into());
+        assert!(!closed.is_transient());
+
+        let error: OrderError = OrderError::Connectivity(closed.clone());
+        assert!(!error.is_transient());
+        assert!(error.is_outcome_unknown());
+        assert!(error.is_cancel_outcome_unknown());
+
+        let not_sent: OrderError = OrderError::NotPlaced(NotPlacedReason::NotSent(closed.clone()));
+        assert!(!not_sent.is_transient());
+        let client: ClientError = ClientError::Connectivity(closed);
+        assert!(!client.is_transient());
     }
 
     #[test]
