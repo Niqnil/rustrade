@@ -145,6 +145,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Option chains.** `fetch_option_chain` with an exchange set is now answered for a futures
     underlying only; for any other it fails with `DataError::Socket` and sends nothing, where
     `ibapi` 5 returned an empty chain.
+- **WebSocket connections send small frames without delay** (`rustrade-integration`). Every
+  WebSocket opened through `protocol::websocket::connect` or `connect_with_timeout` now sets
+  `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca trade-updates
+  and Binance margin user-data streams. Before, Nagle's
+  algorithm could hold a small frame (a subscription, a pong, an authentication message) until the
+  peer acknowledged the previous one.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
@@ -197,6 +203,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a `pool` field (`Binance spot /api` or `Binance /sapi IP weight`), in place of "Binance
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
+
+### Fixed
+
+- **Binance's historical klines client backs off from a `403`** (`rustrade-data`, #1264). Binance
+  answers `403` when a request breaks its web application firewall limit, and a CDN in front of it
+  answers `403` when it blocks a client. `BinanceHistoricalClient` reported either as
+  `BinanceDataError::Api { status: 403, .. }` and started no cooldown, so other clients sharing its
+  weight pool kept sending. It now treats a `403` as it treats a `429`: it holds the pool for the
+  `Retry-After` sent (10 s without one), yields `RateLimited`, and ends the stream, and it logs the
+  start of the response body as a warning. The klines endpoints need no auth, so a `403` there is
+  never an auth failure. Code that matched `Api { status: 403, .. }` should match `RateLimited`.
+- **A simulated venue no longer prices against an L1 book the market has moved past** (`rustrade`,
+  #1285). On a feed that turns from quotes to bars, `DefaultInstrumentMarketData::market_snapshot`
+  passed the last book's bid and ask through, however old, beside a newer candle's close. Under
+  `SimFillConfig::BidAsk`, and in marketability and post-only checks, a simulated venue then priced
+  against a book that might be days older than the price it marked positions at. Now, when the
+  newest input is a candle with no usable spread and its close falls outside the older book's bid
+  and ask, the snapshot drops both sides: a taker fills at the close, and the venue reads the book's
+  depth as unknown. A book that still brackets the close keeps its sides, however old, since a quiet
+  book can stay right, and on a connector that stamps its book from the host clock, a candle can
+  close after a book that is still current. A drop is logged as a warning, rate-limited, when the
+  candle or the book that causes it arrives.
+- **A newer one-sided L1 book keeps its side beside an older candle's spread** (`rustrade`, #1293).
+  `DefaultInstrumentMarketData::market_snapshot` took both sides from a candle's `spread` whenever
+  the candle was the newest price input, and ranked a book against the candle only through the
+  book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
+  only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
+  lacked filled in from it. A book stamped at or after the close now gives the sides even with one
+  side or neither: a side it has stands, and a side it lacks stays missing. `BidAskFillModel` still falls back to
+  the last price for a missing side (#1294).
 
 ## [0.25.0] - 2026-12-15
 
