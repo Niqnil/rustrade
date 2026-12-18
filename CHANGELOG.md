@@ -23,8 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`with_spread`) carries it to the venue, and a market order held for the next bar
   (`MarketOrderTiming::NextBar`) crosses half of that bar's spread around its reference price.
   `MarketSnapshot::from_price_and_spread` and `MarketSnapshot::quoted_around` build such a market.
-  `aggregate_candles` gives a bucket its last candle's spread. A spread below zero is read as
-  unknown, with a warning.
+  `aggregate_candles` gives a bucket its last candle's spread. Where a candle's spread gives the
+  sides, a simulated venue on a feed with a book too sees no size at them, since the book's sizes
+  describe other sides. A spread below zero, or one too wide to quote, is read as unknown, with a
+  warning; a spread wider than twice the close quotes a bid below zero.
 - **`rustrade_instrument::index::list_for_miss` and `MISS_LISTED`** (`rustrade-instrument`,
   #1282): the capped list (at most 20 entries, then a count) that `IndexedInstruments`' lookup
   misses put in their `IndexError`, for other lookups' miss messages to share.

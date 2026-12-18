@@ -1327,7 +1327,8 @@ pub struct Candle {
     ///
     /// Measured at the close, so [`aggregate_candles`] gives a bucket the spread of its last
     /// candle, `None` included. A spread below zero describes no market, and a consumer treats it
-    /// as `None`.
+    /// as `None`. One wider than twice the close quotes a bid below zero, which is a market only
+    /// for an instrument that trades below zero: for any other, keep the spread narrower.
     ///
     /// # Serde contract
     ///

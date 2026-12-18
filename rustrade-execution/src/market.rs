@@ -75,7 +75,8 @@ impl MarketSnapshot {
     /// the spread the feed or its caller gives for it (see [`MarketBar::spread`]). The spread is
     /// the whole width, ask minus bid, so a taker crossing it pays half.
     ///
-    /// With no spread, or one below zero, which describes no market, this is
+    /// With no spread, or one [`quoted_around`](Self::quoted_around) cannot quote (below zero,
+    /// which describes no market, or too wide for `Decimal`), this is
     /// [`from_last_price`](Self::from_last_price): a price and no claim about either side of a
     /// book. A zero spread gives a book with both sides at `price`.
     pub fn from_price_and_spread(price: Decimal, spread: Option<Decimal>) -> Self {
@@ -86,15 +87,19 @@ impl MarketSnapshot {
 
     /// The market at `price` with a bid/ask `spread` wide around it, as
     /// [`from_price_and_spread`](Self::from_price_and_spread) gives it, or `None` for a spread
-    /// below zero, which describes no market.
+    /// below zero, which describes no market, or one so wide that a side overflows `Decimal`.
+    ///
+    /// The sides are not floored: a spread wider than twice `price` gives a bid below zero. That
+    /// is a market only for an instrument that trades below zero, so for any other the caller
+    /// keeps the spread narrower.
     pub fn quoted_around(price: Decimal, spread: Decimal) -> Option<Self> {
         if spread.is_sign_negative() && !spread.is_zero() {
             return None;
         }
         let half = spread / Decimal::TWO;
         Some(Self {
-            best_bid: Some(price - half),
-            best_ask: Some(price + half),
+            best_bid: Some(price.checked_sub(half)?),
+            best_ask: Some(price.checked_add(half)?),
             last_price: Some(price),
         })
     }
@@ -190,7 +195,9 @@ pub struct MarketBar {
     /// in for the spread at that moment.
     ///
     /// `None` is "the feed does not say", and a held order is then priced from the bare
-    /// reference price. A spread below zero describes no market and counts as `None`.
+    /// reference price. A spread below zero describes no market and counts as `None`. One wider
+    /// than twice the reference price quotes a bid below zero (see
+    /// [`MarketSnapshot::quoted_around`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread: Option<Decimal>,
 }
@@ -717,6 +724,26 @@ mod tests {
                 "{spread:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_spread_too_wide_for_decimal_quotes_no_market_rather_than_panicking() {
+        // The ask overflows above the price, and the bid below it.
+        assert_eq!(MarketSnapshot::quoted_around(Decimal::MAX, dec!(2)), None);
+        assert_eq!(MarketSnapshot::quoted_around(Decimal::MIN, dec!(2)), None);
+        assert_eq!(
+            MarketSnapshot::from_price_and_spread(Decimal::MAX, Some(dec!(2))),
+            MarketSnapshot::from_last_price(Some(Decimal::MAX))
+        );
+    }
+
+    #[test]
+    fn a_spread_wider_than_twice_the_price_quotes_a_bid_below_zero() {
+        // Not floored: an instrument that trades below zero quotes such a bid.
+        assert_eq!(
+            MarketSnapshot::quoted_around(dec!(1), dec!(4)).and_then(|market| market.best_bid),
+            Some(dec!(-1))
+        );
     }
 
     #[test]
