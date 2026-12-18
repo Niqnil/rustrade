@@ -919,6 +919,30 @@ mod tests {
         );
     }
 
+    /// A candle whose spread gives the sides drops nothing, however far outside an older book it
+    /// closes, so it logs no drop.
+    #[test]
+    fn a_candle_with_a_spread_closing_outside_an_older_book_logs_no_drop() {
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(1), l1_without_sizes(at(1), dec!(97), dec!(99))));
+        // Many candles, since a drop counted here would log only on the shared counter's powers
+        // of two: as many as the warning tests above take to find one.
+        for second in 2..=4096 {
+            let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+                data.process(&event(
+                    at(second),
+                    candle_with_spread(at(second), dec!(100), dec!(2)),
+                ));
+            });
+            assert!(logs.is_empty(), "{second}: {logs:?}");
+        }
+        assert!(!data.shows_book_sides());
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), Some(dec!(100)))
+        );
+    }
+
     /// A candle with no spread says nothing about the book's sides, which stand beside the
     /// candle's close while they bracket it, bounds included, however old the book is.
     #[test]
