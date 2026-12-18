@@ -122,53 +122,73 @@ fn the_side_a_one_sided_book_quotes_trades_as_ever() {
     }
 }
 
-/// A sell limit below the last trade would have crossed it, but no one is bidding: it rests, under
-/// every model, and nothing trades.
-#[test]
-fn a_sell_limit_below_the_last_price_rests_on_a_book_with_no_bid() {
-    for model in models() {
-        let mut venue = venue_at(model, ask_only());
-
-        let outcome = venue.open_order(limit_request("sell", Side::Sell, "1", "99", gtc()));
-
-        assert_eq!(
-            rested_open(&outcome).filled_quantity,
-            Decimal::ZERO,
-            "{model:?}"
-        );
-        assert!(
-            outcome
-                .events
-                .iter()
-                .all(|event| !matches!(event.kind, AccountEventKind::Trade(_))),
-            "{model:?}: {:?}",
-            outcome.events
-        );
+/// Bids at 99 and no offers, after a trade at 100.
+fn bid_only() -> MarketSnapshot {
+    MarketSnapshot {
+        best_bid: Some(d("99")),
+        best_ask: None,
+        last_price: Some(d("100")),
     }
 }
 
-/// An immediate-or-cancel sell finds nothing to take, so it ends having traded nothing rather than
-/// filling at the last price.
+/// A limit the last trade would have crossed, on the side a one-sided book lacks: a sell below
+/// it with no one bidding, a buy above it with no one offering.
+fn uncrossable() -> [(Side, MarketSnapshot, &'static str); 2] {
+    [
+        (Side::Sell, ask_only(), "99"),
+        (Side::Buy, bid_only(), "101"),
+    ]
+}
+
+/// A limit the last trade would have crossed rests when no one stands on the far side, under every
+/// model, and nothing trades.
 #[test]
-fn an_immediate_sell_limit_on_a_book_with_no_bid_ends_unfilled() {
-    let mut venue = venue_at(SimFillConfig::BidAsk(BidAskFillModel), ask_only());
+fn a_limit_past_the_last_price_rests_on_a_book_lacking_its_far_side() {
+    for model in models() {
+        for (side, market, limit) in uncrossable() {
+            let mut venue = venue_at(model, market);
 
-    let outcome = venue.open_order(limit_request(
-        "ioc",
-        Side::Sell,
-        "1",
-        "99",
-        TimeInForce::ImmediateOrCancel,
-    ));
+            let outcome = venue.open_order(limit_request("limit", side, "1", limit, gtc()));
 
-    match &outcome.response.state {
-        OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
-            assert_eq!(cancelled.filled_quantity, Some(Decimal::ZERO));
+            assert_eq!(
+                rested_open(&outcome).filled_quantity,
+                Decimal::ZERO,
+                "{model:?} {side:?}"
+            );
+            assert!(
+                outcome
+                    .events
+                    .iter()
+                    .all(|event| !matches!(event.kind, AccountEventKind::Trade(_))),
+                "{model:?} {side:?}: {:?}",
+                outcome.events
+            );
         }
-        OrderState::Inactive(InactiveOrderState::Expired(expired)) => {
-            assert_eq!(expired.filled_quantity, Some(Decimal::ZERO));
+    }
+}
+
+/// An immediate limit finds nothing to take, so it ends as the default `ImmediateRemainder`
+/// ends it, having traded nothing rather than filling at the last price: immediate-or-cancel and
+/// fill-or-kill alike, on either side.
+#[test]
+fn an_immediate_limit_on_a_book_lacking_its_far_side_ends_unfilled() {
+    for tif in [TimeInForce::ImmediateOrCancel, TimeInForce::FillOrKill] {
+        for (side, market, limit) in uncrossable() {
+            let mut venue = venue_at(SimFillConfig::BidAsk(BidAskFillModel), market);
+
+            let outcome = venue.open_order(limit_request("now", side, "1", limit, tif));
+
+            match &outcome.response.state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    assert_eq!(
+                        cancelled.filled_quantity,
+                        Some(Decimal::ZERO),
+                        "{tif:?} {side:?}"
+                    );
+                }
+                other => panic!("{tif:?} {side:?}: expected a cancel, got: {other:?}"),
+            }
         }
-        other => panic!("expected the order to end unfilled, got: {other:?}"),
     }
 }
 
@@ -202,4 +222,40 @@ fn a_market_with_no_book_still_trades_at_its_last_price() {
         taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::BidAsk(BidAskFillModel)));
     let outcome = venue.open_order(sell_request("1", Some(traded("100"))));
     assert_eq!(filled_trade(&outcome).price, d("100"));
+}
+
+/// A market order held for a fresh observation is estimated from the market it arrived to. Where
+/// that book lacks the order's side, nothing prices it, and the refusal names the missing side
+/// rather than holding it on a price no one quotes.
+#[test]
+fn a_market_order_arriving_to_a_stale_book_lacking_its_side_is_refused_naming_it() {
+    const MAX_AGE: Duration = Duration::from_secs(10);
+    let config = spot_config_with_fill(
+        "10",
+        "1000000",
+        FeeModelConfig::default(),
+        SimFillConfig::BidAsk(BidAskFillModel),
+    )
+    .with_stale_market(StaleMarketPolicy::Wait { max_age: MAX_AGE });
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments());
+    advance(&mut venue, time(1));
+    assert!(
+        venue
+            .apply_market(
+                &instrument_name(),
+                MarketObservation::new(ask_only()),
+                time(1)
+            )
+            .is_empty()
+    );
+
+    // The market is now stale, so a market order would be held for a fresh observation.
+    advance(&mut venue, time(12));
+    let outcome = venue.open_order(market_order("held", Side::Sell, "1", gtc()));
+
+    let reason = refusal(&outcome);
+    assert!(
+        reason.contains("the book quotes no bid to sell to"),
+        "{reason}"
+    );
 }

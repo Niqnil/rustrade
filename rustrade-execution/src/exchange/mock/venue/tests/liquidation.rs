@@ -1644,3 +1644,82 @@ fn collateral_worth_no_more_than_its_ticket_is_not_sold() {
         assert_eq!(balance_now(&venue, base()).total, d(held));
     }
 }
+
+/// `best_bid` or `best_ask` alone, after a trade at `last`: a book with one side.
+fn one_sided(best_bid: Option<&str>, best_ask: Option<&str>, last: &str) -> MarketSnapshot {
+    MarketSnapshot {
+        best_bid: best_bid.map(d),
+        best_ask: best_ask.map(d),
+        last_price: Some(d(last)),
+    }
+}
+
+/// A buy-back takes from the offers. A pair whose book quotes bids and no offers has no one to buy
+/// from, so the leg waits for a later observation rather than trading at the last price.
+#[test]
+fn a_buy_back_waits_while_the_book_quotes_no_offer() {
+    let mut venue = short_one_btc(liquidation("1.1", "0.02"));
+
+    let first = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(one_sided(Some("18200"), None, "18200")),
+        time(2),
+    );
+    assert_eq!(notices(&first), [NoticeKind::Liquidation]);
+    assert!(trades(&first).is_empty(), "{:?}", shape(&first));
+    assert_eq!(balance_now(&venue, base()).margin.unwrap().borrowed, d("1"));
+
+    let second = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("18150", "18250")),
+        time(3),
+    );
+    assert!(notices(&second).is_empty());
+    let bought = trades(&second);
+    assert!(
+        bought
+            .iter()
+            .all(|trade| trade.side == Side::Buy && trade.price == d("18250")),
+        "{bought:?}"
+    );
+    assert_eq!(
+        balance_now(&venue, base()).margin.unwrap(),
+        MarginDetails::default()
+    );
+}
+
+/// A sale takes from the bids. A pair whose book quotes offers and no bids has no one to sell to,
+/// so the liquidation raises nothing there until a bid appears.
+#[test]
+fn a_sale_waits_while_the_book_quotes_no_bid() {
+    let mut venue = long_two_btc(liquidation("1.1", "0.02"));
+
+    let first = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(one_sided(None, Some("5500"), "5500")),
+        time(2),
+    );
+    assert_eq!(notices(&first), [NoticeKind::Liquidation]);
+    assert!(trades(&first).is_empty(), "{:?}", shape(&first));
+    assert_eq!(
+        balance_now(&venue, quote()).margin.unwrap().borrowed,
+        d("10000")
+    );
+
+    let second = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("5450", "5550")),
+        time(3),
+    );
+    let sold = trades(&second);
+    assert!(!sold.is_empty());
+    assert!(
+        sold.iter()
+            .all(|trade| trade.side == Side::Sell && trade.price == d("5450")),
+        "{sold:?}"
+    );
+    assert_eq!(
+        balance_now(&venue, quote()).margin.unwrap(),
+        MarginDetails::default()
+    );
+}
