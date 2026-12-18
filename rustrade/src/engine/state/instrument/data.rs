@@ -262,6 +262,12 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// a simulated venue's [`StaleMarketPolicy`](rustrade_execution::fill::StaleMarketPolicy)
     /// judges it by the candle's own freshness, and a bar reported with zero volume stays stale.
     ///
+    /// A book stamped at the candle's close or later gives the sides instead, even with one side
+    /// or neither, though such a book has no mid to give `price`: the newer book says what the
+    /// market quotes, so a side it has stands and a side it lacks stays missing. What a fill model
+    /// does with the missing side is its own rule:
+    /// [`BidAskFillModel`](rustrade_execution::fill::BidAskFillModel) falls back to `last_price`.
+    ///
     /// A candle's spread is its own: a newer candle with no spread, or one that quotes no market
     /// (below zero, or too wide for `Decimal`), gives no sides, and an earlier candle's spread
     /// does not carry over to its close. What stands then is the L1 book's sides, if one was ever
@@ -423,6 +429,12 @@ impl DefaultInstrumentMarketData {
         let Some(Newest::Candle(candle)) = newest else {
             return Sides::Book;
         };
+        // A one-sided book has no mid, so `newest` ranked the candle against the last trade
+        // instead, and the book may be the newer input. A book stamped at the close belongs to the
+        // next period, as in `newest`.
+        if self.l1.last_update_time >= candle.close_time {
+            return Sides::Book;
+        }
         if let Some(quoted) = candle_quote(candle) {
             return Sides::Candle(quoted);
         }
@@ -437,9 +449,7 @@ impl DefaultInstrumentMarketData {
     /// close or later, or each side it has brackets the close (bid at or below, ask at or above).
     /// A book with no sides has nothing to drop, so it describes it too.
     fn book_describes_market_at(&self, candle: &Candle) -> bool {
-        // A book stamped at the close belongs to the next period, as in `newest`. Checked
-        // explicitly because a one-sided book has no mid, so `newest` ranked the candle against
-        // the last trade instead, and the book itself may be the newer input.
+        // The same boundary as in `sides` and `newest`: a book stamped at the close is newer.
         self.l1.last_update_time >= candle.close_time
             || (self.l1.best_bid.is_none_or(|bid| bid.price <= candle.close)
                 && self.l1.best_ask.is_none_or(|ask| candle.close <= ask.price))
@@ -1055,6 +1065,73 @@ mod tests {
             MarketSnapshot::new(Some(dec!(99.5)), Some(dec!(100.5)), Some(dec!(100))),
             "a book as new as the candle"
         );
+    }
+
+    /// A one-sided book newer than a candle with a spread keeps its own side, and the side it lacks
+    /// stays missing: the older candle's quote gives neither.
+    #[test]
+    fn a_one_sided_book_newer_than_a_candle_with_a_spread_gives_the_sides() {
+        let ask_only = |time, ask| {
+            DataKind::OrderBookL1(OrderBookL1 {
+                last_update_time: time,
+                best_bid: None,
+                best_ask: Some(Level::new(ask, dec!(1))),
+            })
+        };
+        for (book_time, why) in [
+            (at(20), "the book is newer than the candle"),
+            (
+                at(10),
+                "a book stamped at the close belongs to the next period",
+            ),
+        ] {
+            let mut data = DefaultInstrumentMarketData::default();
+            data.process(&event(at(1), trade(dec!(100))));
+            data.process(&event(
+                at(10),
+                candle_with_spread(at(10), dec!(100), dec!(2)),
+            ));
+            data.process(&event(book_time, ask_only(book_time, dec!(100.5))));
+
+            assert_eq!(
+                data.market_snapshot(),
+                MarketSnapshot::new(None, Some(dec!(100.5)), Some(dec!(100))),
+                "{why}"
+            );
+            assert!(data.shows_book_sides(), "{why}");
+        }
+
+        // A newer book with neither side quotes nothing, so no side stands.
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(
+            at(10),
+            candle_with_spread(at(10), dec!(100), dec!(2)),
+        ));
+        data.process(&event(
+            at(20),
+            DataKind::OrderBookL1(OrderBookL1 {
+                last_update_time: at(20),
+                best_bid: None,
+                best_ask: None,
+            }),
+        ));
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::new(None, None, Some(dec!(100))),
+        );
+
+        // Older than the candle, the book gives way to the candle's quote.
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(5), ask_only(at(5), dec!(100.5))));
+        data.process(&event(
+            at(10),
+            candle_with_spread(at(10), dec!(100), dec!(2)),
+        ));
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), Some(dec!(100))),
+        );
+        assert!(!data.shows_book_sides());
     }
 
     /// A one-sided book has no mid, so the candle is ranked against the last trade instead. Its

@@ -180,6 +180,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   book can stay right, and on a connector that stamps its book from the host clock, a candle can
   close after a book that is still current. A drop is logged as a warning, rate-limited, when the
   candle or the book that causes it arrives.
+- **A newer one-sided L1 book keeps its side beside an older candle's spread** (`rustrade`, #1293).
+  `DefaultInstrumentMarketData::market_snapshot` took both sides from a candle's `spread` whenever
+  the candle was the newest price input, and ranked a book against the candle only through the
+  book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
+  only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
+  lacked filled in from it. A book stamped at or after the close now gives the sides even with one
+  side or neither: a side it has stands, and a side it lacks stays missing. `BidAskFillModel` still falls back to
+  the last price for a missing side (#1294).
 
 ## [0.25.0] - 2026-12-15
 
