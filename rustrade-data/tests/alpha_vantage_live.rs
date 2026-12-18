@@ -6,6 +6,12 @@
 //! Five requests in all, of a free key's 25 a day. The checks assert shapes only: Alpha Vantage's
 //! data is for personal, non-commercial use (<https://www.alphavantage.co/terms_of_service/>), so
 //! nothing here prints or keeps it.
+//!
+//! When `ALPHA_VANTAGE_ALLOWANCE_FILE` names a file, the requests are counted through a
+//! [`RequestAllowance`] on it, with a 24-hour window and a limit of 25, so other programs counting
+//! the same key's requests in that file see them. The test then checks that the five requests fit
+//! the allowance before it sends the first, and fails without sending any if they do not. Unset or
+//! empty, nothing is counted.
 
 #![cfg(feature = "alpha-vantage")]
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
@@ -18,15 +24,47 @@ use rust_decimal::Decimal;
 use rustrade_data::{
     dividends::DividendProvider,
     earnings::{EarningsProvider, ReleaseStatus, ReleaseTiming, nearest_month_end},
-    exchange::alpha_vantage::{AlphaVantageClient, CalendarHorizon},
+    exchange::{
+        allowance::RequestAllowance,
+        alpha_vantage::{AlphaVantageClient, CalendarHorizon},
+    },
 };
 use rustrade_instrument::corporate_action::SplitAdjustmentKind;
 use rustrade_integration::corporate_action::{CorporateActionFilter, StockSplitSource};
+use std::{num::NonZeroU32, time::Duration};
 
-fn client() -> AlphaVantageClient {
+/// The requests [`every_endpoint_reads_live`] sends.
+const REQUESTS: u32 = 5;
+
+/// A client on the key in `ALPHA_VANTAGE_API_KEY`, counting its requests through the allowance
+/// file `ALPHA_VANTAGE_ALLOWANCE_FILE` names, if it names one; see the module documentation.
+async fn client() -> AlphaVantageClient {
     let key = std::env::var("ALPHA_VANTAGE_API_KEY")
         .expect("ALPHA_VANTAGE_API_KEY must hold an Alpha Vantage API key");
-    AlphaVantageClient::new(&key).unwrap()
+    let client = AlphaVantageClient::new(&key).unwrap();
+    let Some(path) =
+        std::env::var_os("ALPHA_VANTAGE_ALLOWANCE_FILE").filter(|path| !path.is_empty())
+    else {
+        return client;
+    };
+
+    let day = Duration::from_secs(24 * 60 * 60);
+    let free_key = NonZeroU32::new(25).unwrap();
+    // Opening reads the file under its lock: blocking I/O, kept off the runtime's threads.
+    let allowance =
+        tokio::task::spawn_blocking(move || RequestAllowance::open(path, free_key, day))
+            .await
+            .unwrap()
+            .expect(
+                "ALPHA_VANTAGE_ALLOWANCE_FILE must name an allowance file with a 24-hour window",
+            );
+    let remaining = allowance.remaining().await.unwrap();
+    assert!(
+        remaining >= REQUESTS,
+        "the allowance has {remaining} of {free_key} requests left in its 24-hour window, and this \
+         test sends {REQUESTS}"
+    );
+    client.with_allowance(allowance)
 }
 
 fn is_month_end(date: Date) -> bool {
@@ -38,7 +76,7 @@ fn is_month_end(date: Date) -> bool {
 #[tokio::test]
 #[ignore = "reaches alphavantage.co; needs ALPHA_VANTAGE_API_KEY"]
 async fn every_endpoint_reads_live() {
-    let client = client();
+    let client = client().await;
 
     // Apple's history: reported after the close for years, with month-end periods.
     let releases = client.earnings_history("AAPL").await.unwrap();
