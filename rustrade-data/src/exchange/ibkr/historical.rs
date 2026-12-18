@@ -1638,6 +1638,7 @@ pub(super) fn bar_to_candle(
         close,
         volume,
         trade_count,
+        spread: None,
     })
 }
 

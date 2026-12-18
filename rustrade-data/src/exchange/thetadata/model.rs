@@ -614,6 +614,7 @@ impl<'a> Row<'a> {
                 close: self.decimal("close")?,
                 volume: Some(Decimal::from(self.u64("volume")?)),
                 trade_count: Some(self.u64("count")?),
+                spread: None,
             },
             closing_nbbo: self.nbbo()?,
         })
@@ -634,6 +635,7 @@ impl<'a> Row<'a> {
                 close: self.decimal("close")?,
                 volume: Some(Decimal::from(self.u64("volume")?)),
                 trade_count: Some(self.u64("count")?),
+                spread: None,
             },
             vwap: self.decimal_opt("vwap")?,
         })
@@ -902,6 +904,7 @@ mod tests {
                 close: dec!(1.2),
                 volume: Some(dec!(300)),
                 trade_count: Some(25),
+                spread: None,
             }
         );
         assert_eq!(eod.closing_nbbo.bid, dec!(4.55));

@@ -202,6 +202,7 @@ fn bar(close_time: Timestamp, close: Decimal) -> EngineEvent<DataKind> {
             close,
             volume: Some(dec!(1)),
             trade_count: Some(1),
+            spread: None,
         }),
     }))
 }

@@ -174,6 +174,7 @@ fn bar(secs: i64) -> EngineEvent<DataKind> {
             close,
             volume: Some(dec!(100)),
             trade_count: Some(0),
+            spread: None,
         }),
     }))
 }

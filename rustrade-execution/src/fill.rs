@@ -134,6 +134,13 @@ impl FillModel for LastPriceFillModel {
 ///
 /// Falls back to `last_price` when the relevant side of the book is absent. More realistic than
 /// [`LastPriceFillModel`] for strategies that frequently cross the spread.
+///
+/// On a bar feed with no book, the sides can come from the bar: a driver that is given a bar's
+/// bid/ask spread at its close builds the market as the close less and plus half of it (see
+/// [`MarketSnapshot::from_price_and_spread`]), so a taker crosses half the spread. No quote need
+/// be sent beside the bar, and the bar keeps its own freshness under [`StaleMarketPolicy::Wait`].
+///
+/// [`MarketSnapshot::from_price_and_spread`]: crate::market::MarketSnapshot::from_price_and_spread
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize, Serialize,
 )]
@@ -321,7 +328,11 @@ pub enum StaleMarketPolicy {
     /// # What is fresh
     /// An observation the driver marks [`fresh`](crate::market::MarketObservation::fresh): a
     /// trade, a quote, or a bar something traded in. A bar reported with zero volume still moves
-    /// the price the venue holds, but not the instant the market's age is measured from. An
+    /// the price the venue holds, but not the instant the market's age is measured from. A bar's
+    /// spread is part of the bar, not a quote: a driver that builds the market's bid and ask from
+    /// it leaves the bar's freshness as it is, so a spread on a bar where nothing traded does not
+    /// make the market fresh. A quote sent beside such a bar, by contrast, is an observation of
+    /// its own and fresh, which is why a spread on a bar feed belongs on the bar. An
     /// observation exactly `max_age` old is still fresh, so a `max_age` of zero accepts an order
     /// only at the instant of a fresh observation.
     ///

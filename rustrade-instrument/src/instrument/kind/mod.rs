@@ -165,12 +165,13 @@ impl<AssetKey> InstrumentKind<AssetKey> {
     /// market-data subscription, so an arm that answered `false` where it should answer `true`
     /// would leave the subscription unmatchable against any registered instrument.
     ///
-    /// That failure is currently *loud* — the sole caller (`rustrade-data`'s indexed dynamic
-    /// stream builder) turns an unmatched subscription into `IndexError::InstrumentIndex`, which
-    /// propagates as a `DataError` rather than dropping the subscription silently. The exhaustive
-    /// match is kept regardless: the caller's loudness is that caller's property, not this
-    /// function's, and a future caller that resolves subscriptions by filtering would have no way
-    /// to tell "no such instrument" from "this predicate forgot a variant".
+    /// It answers `true` exactly when `MarketDataInstrumentKind::from(self) == *other`: the
+    /// conversion keeps the same fields this compares, and matches exhaustively for the same
+    /// reason. `rustrade-data`'s indexed dynamic stream builder keys its lookup on that conversion,
+    /// and turns an unmatched subscription into `IndexError::InstrumentIndex` rather than dropping
+    /// it. The exhaustive match is kept regardless: a caller that resolves subscriptions by
+    /// filtering would have no way to tell "no such instrument" from "this predicate forgot a
+    /// variant".
     pub fn eq_market_data_instrument_kind(&self, other: &MarketDataInstrumentKind) -> bool {
         match self {
             Self::Spot => matches!(other, MarketDataInstrumentKind::Spot),
@@ -347,6 +348,49 @@ mod tests {
         assert!(!option(1, Decimal::ONE).eq_market_data_instrument_kind(
             &MarketDataInstrumentKind::from(&option(1, Decimal::TWO))
         ));
+    }
+
+    // A subscription lookup keyed on the converted kind matches exactly where this comparison
+    // does, and equal keys hash equal (a strike of 1.0 against 1.00 included).
+    #[test]
+    fn test_eq_market_data_instrument_kind_agrees_with_the_converted_key() {
+        use std::hash::BuildHasher;
+
+        let put = match option(1, Decimal::ONE) {
+            InstrumentKind::Option(contract) => InstrumentKind::Option(OptionContract {
+                kind: OptionKind::Put,
+                ..contract
+            }),
+            _ => unreachable!(),
+        };
+        let kinds = [
+            spot(),
+            cfd(),
+            perpetual(),
+            future(1),
+            future(2),
+            option(1, Decimal::ONE),
+            option(1, Decimal::new(100, 2)),
+            option(2, Decimal::ONE),
+            option(1, Decimal::TWO),
+            put,
+        ];
+        let hasher = std::collections::hash_map::RandomState::new();
+
+        for kind in &kinds {
+            let key = MarketDataInstrumentKind::from(kind);
+            for other in &kinds {
+                let other = MarketDataInstrumentKind::from(other);
+                assert_eq!(
+                    kind.eq_market_data_instrument_kind(&other),
+                    key == other,
+                    "{kind:?} against {other:?}"
+                );
+                if key == other {
+                    assert_eq!(hasher.hash_one(&key), hasher.hash_one(&other), "{key:?}");
+                }
+            }
+        }
     }
 
     #[test]

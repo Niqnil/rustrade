@@ -260,6 +260,7 @@ pub fn dbn_ohlcv_to_candle(
             // OhlcvMsg has no trade-count field; report `None` (unknown) rather
             // than fabricate a zero indistinguishable from a real zero-trade bar.
             trade_count: None,
+            spread: None,
         },
     ))
 }
