@@ -294,6 +294,11 @@ impl<'a> AmendReader<'a> {
                     notice.code, notice.message
                 )))
             }
+            // ibapi has shut down or given up reconnecting: the answer will not come, and the
+            // same client cannot retry, as a send failing so reports.
+            ibapi::Error::Shutdown | ibapi::Error::ConnectionFailed => {
+                AmendAnswer::Unknown(ConnectivityError::Closed(error.to_string()))
+            }
             error if is_transport_loss(error) => {
                 AmendAnswer::Unknown(ConnectivityError::Socket(error.to_string()))
             }
@@ -658,6 +663,13 @@ mod tests {
             answer(patch, vec![Err(ibapi::Error::ConnectionReset)]),
             AmendAnswer::Unknown(ConnectivityError::Socket(_))
         ));
+        // A client that has closed for good: not transient, as for a send failing so.
+        for closed in [ibapi::Error::Shutdown, ibapi::Error::ConnectionFailed] {
+            assert!(matches!(
+                answer(patch, vec![Err(closed)]),
+                AmendAnswer::Unknown(ConnectivityError::Closed(_))
+            ));
+        }
         assert!(matches!(
             answer(patch, vec![status(OrderStatusKind::Submitted)]),
             AmendAnswer::Unknown(ConnectivityError::Timeout)

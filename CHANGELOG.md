@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
   but `is_transient()` is `false`, since the same client cannot retry it. `ConnectivityError`'s
-  other variants stay transient.
+  other variants stay transient. The enum is `#[non_exhaustive]`, so matches need no change, but a
+  serialized `Closed` cannot be read by an older build.
 - **A bid/ask spread carried on bars, for a simulated venue on a bar feed** (`rustrade-data`,
   `rustrade-execution`, `rustrade`, #1272). `Candle::spread` holds the full bid/ask spread at the
   candle's close, in price units, from the feed or from the caller's own estimate. When a candle is
@@ -211,11 +212,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mapping, though ibapi says a closed socket fails a pending write with `Shutdown`: the order may be
   live, and its status and fills could no longer be matched to it. Sends are now classified by
   whether ibapi wrote them. One refused unwritten while ibapi restores the connection
-  (`Reconnecting`, and now `TwsLinkLost`) is a transient `Connectivity` error, or for an open
-  `NotPlaced(NotSent)`; one refused unwritten for another reason stays `Rejected`. One that may
-  have been written is `Connectivity` with its outcome unknown: `Closed` (not transient) for
-  `Shutdown` and `ConnectionFailed`, `Timeout` for a timeout (was `Rejected`), and `Socket`
-  otherwise. Code that matched `Rejected` for these should read `is_outcome_unknown()`.
+  (`Reconnecting`) is a transient `Connectivity` error, or for an open `NotPlaced(NotSent)`; one
+  refused unwritten for another reason stays `Rejected`. One that may have been written is
+  `Connectivity` with its outcome unknown: `Closed` (not transient) for `Shutdown` and
+  `ConnectionFailed`, `Timeout` for a timeout (was `Rejected`), and `Socket` otherwise. A send
+  refused after the client shut down reports `Closed` too, since ibapi answers it with the same
+  error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
+  `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
 
 ## [0.25.0] - 2026-12-15
 

@@ -4,7 +4,8 @@
 //!
 //! Use [`ClientError::is_transient`] to determine if an operation should be retried.
 //! Transient errors (connectivity issues, rate limits) may succeed on retry with
-//! appropriate backoff. Non-transient errors (invalid instrument, insufficient
+//! appropriate backoff, except a connection closed for good
+//! ([`ConnectivityError::Closed`]), which no retry on the same client can mend. Non-transient errors (invalid instrument, insufficient
 //! balance) will fail identically on retry — the caller must change the request.
 //!
 //! The `is_transient()` method is the stable contract for retry decisions. Prefer
@@ -116,10 +117,13 @@ impl<AssetKey, InstrumentKey> ClientError<AssetKey, InstrumentKey> {
     /// This method classifies the error only — it does not implement policy.
     ///
     /// # Transient errors
-    /// - [`Connectivity`](Self::Connectivity) errors (timeout, socket, offline)
+    /// - [`Connectivity`](Self::Connectivity) errors (timeout, socket, offline), except
+    ///   [`ConnectivityError::Closed`]
     /// - [`Api::RateLimit`](ApiError::RateLimit), though not before its `retry_after`
     ///
     /// # Non-transient errors
+    /// - [`Connectivity`](Self::Connectivity) with [`ConnectivityError::Closed`]: the connection
+    ///   will not come back
     /// - Other [`Api`](Self::Api) errors (invalid instrument, insufficient balance, etc.)
     /// - [`TaskFailed`](Self::TaskFailed) (indicates a bug)
     /// - [`Internal`](Self::Internal) (unknown — conservatively non-transient)
@@ -179,12 +183,17 @@ pub enum ConnectivityError {
     Socket(String),
 
     /// The client's connection is closed for good, and it will not reconnect: it was shut down,
-    /// or gave up reconnecting. The request may have been written before it closed, so its
-    /// outcome is unknown.
+    /// or gave up reconnecting.
+    ///
+    /// As [`OrderError::Connectivity`], the request may have been written before the connection
+    /// closed, so its outcome is unknown. A client reports it there too when it cannot tell a
+    /// request written before the close from one refused after it. As
+    /// [`NotPlacedReason::NotSent`], the client knows the request was never written.
     ///
     /// Not transient: retrying on the same client cannot succeed. For an open or a cancel, settle
-    /// what the request did by looking the order up once a connection is back, through a new
-    /// client if need be.
+    /// what the request did by finding the order at the venue once a connection is back, through
+    /// a new client if need be: a new client does not know the old one's order ids, so look the
+    /// order up by what the venue keeps (its client order id, for one).
     #[error("connection closed: {0}")]
     Closed(String),
 }
@@ -1212,11 +1221,14 @@ impl<AssetKey, InstrumentKey> OrderError<AssetKey, InstrumentKey> {
     /// may succeed if retried after a suitable backoff.
     ///
     /// # Transient errors
-    /// - [`Connectivity`](Self::Connectivity) errors (timeout, socket, offline)
+    /// - [`Connectivity`](Self::Connectivity) errors (timeout, socket, offline), except
+    ///   [`ConnectivityError::Closed`]
     /// - [`Rejected(ApiError::RateLimit)`](ApiError::RateLimit), though not before its
     ///   `retry_after`
     ///
     /// # Non-transient errors
+    /// - [`Connectivity`](Self::Connectivity) with [`ConnectivityError::Closed`]: the connection
+    ///   will not come back
     /// - Other [`Rejected`](Self::Rejected) errors (invalid instrument, insufficient balance,
     ///   refused borrow, etc.)
     /// - [`UnsupportedOrderType`](Self::UnsupportedOrderType),

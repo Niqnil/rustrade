@@ -132,7 +132,9 @@
 //! fails, `ibapi` shuts the client down. A send failing then, or after the client was shut down
 //! (`ConnectionFailed`, `Shutdown`), may still have reached TWS, since a closed socket fails a
 //! pending write with `Shutdown`: it fails with [`OrderError::Connectivity`] carrying
-//! [`ConnectivityError::Closed`], whose outcome is unknown and which is not transient.
+//! [`ConnectivityError::Closed`], whose outcome is unknown and which is not transient. So does
+//! an amend whose answer is cut off so. A send refused unwritten after the shutdown reports the
+//! same, because ibapi answers both with the same error.
 //!
 //! [`ExecutionClient::account_stream`] stays open across a successful reconnect. It
 //! detects the gap and, once delivery is restored, recovers the fills TWS sent while
@@ -672,6 +674,8 @@ fn is_transport_loss(e: &ibapi::Error) -> bool {
 ///   its own, such as the one for the login's accounts.
 /// - [`UnindexedClientError::Internal`] for any other error, among them a client that has given
 ///   up reconnecting (`ConnectionFailed`) or has shut down (`Shutdown`): retrying cannot help.
+///   Not [`ConnectivityError::Closed`], which a send reports for these: it says the request's
+///   outcome is unknown, which means nothing for a read.
 fn read_error(what: &str, e: ibapi::Error) -> UnindexedClientError {
     match e {
         e if is_transient_transport_loss(&e) => {
@@ -1631,6 +1635,9 @@ fn send_error<AssetKey, InstrumentKey>(
     message: String,
 ) -> OrderError<AssetKey, InstrumentKey> {
     let connectivity = match e {
+        // ibapi 6.2 refuses only the open-order reads with `TwsLinkLost`; it is matched here so
+        // that a send refused with it would read as one refused while reconnecting, which is what
+        // it would mean.
         ibapi::Error::Reconnecting | ibapi::Error::TwsLinkLost => {
             ConnectivityError::Socket(message)
         }
