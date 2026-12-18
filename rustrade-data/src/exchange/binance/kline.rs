@@ -134,6 +134,7 @@ impl BinanceKlineData {
                     // Binance klines carry real consolidated volume and trade count.
                     volume: Some(self.volume),
                     trade_count: Some(self.trade_count),
+                    spread: None,
                 },
             })]),
             None => MarketIter(vec![Err(DataError::Socket(format!(

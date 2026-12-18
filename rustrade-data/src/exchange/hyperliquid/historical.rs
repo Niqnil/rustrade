@@ -313,6 +313,7 @@ fn sdk_candle_to_candle(
         // Hyperliquid candles carry real consolidated volume and trade count.
         volume: Some(volume),
         trade_count: Some(sdk.num_trades),
+        spread: None,
     })
 }
 

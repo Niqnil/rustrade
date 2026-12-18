@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A bid/ask spread carried on bars, for a simulated venue on a bar feed** (`rustrade-data`,
+  `rustrade-execution`, `rustrade`, #1272). `Candle::spread` holds the full bid/ask spread at the
+  candle's close, in price units, from the feed or from the caller's own estimate. When a candle is
+  an instrument's newest price input, `DefaultInstrumentMarketData::market_snapshot` gives the market
+  as bid `close − spread/2` and ask `close + spread/2`, so under `SimFillConfig::BidAsk` a taker
+  crosses half the spread, and a limit order between the close and the ask rests rather than
+  fills. No quote needs to be sent beside a bar any more. The spread is part of the bar, so
+  `StaleMarketPolicy::Wait` still finds a bar where nothing traded stale: an immediate order on it
+  is refused and any other waits for the next bar something traded in, and crosses that bar's
+  spread. A quote sent beside each bar, the previous way to charge a spread, made every bar fresh
+  and silently defeated `Wait`. A candle's spread describes that candle alone. `MarketBar::spread`
+  (`with_spread`) carries it to the venue, and a market order held for the next bar
+  (`MarketOrderTiming::NextBar`) crosses half of that bar's spread around its reference price.
+  `MarketSnapshot::from_price_and_spread` and `MarketSnapshot::quoted_around` build such a market.
+  `aggregate_candles` gives a bucket its last candle's spread. Where a candle's spread gives the
+  sides, a simulated venue on a feed with a book too sees no size at them, since the book's sizes
+  describe other sides. A spread below zero, or one too wide to quote, is read as unknown, with a
+  warning; a spread wider than twice the close quotes a bid below zero.
 - **`rustrade_instrument::index::list_for_miss` and `MISS_LISTED`** (`rustrade-instrument`,
   #1282): the capped list (at most 20 entries, then a count) that `IndexedInstruments`' lookup
   misses put in their `IndexError`, for other lookups' miss messages to share.
@@ -88,6 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
+  builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
+  candle serialised before the field existed still deserialises, with no spread.
 - **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
   `find_instrument`, `find_asset` and `find_exchange` read the index's position, in O(1).
   `find_instrument_index` and `find_asset_index` binary-search, in O(log n), so resolving every

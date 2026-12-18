@@ -332,6 +332,7 @@ impl MassiveKind for Candles {
             close: aggregate.close,
             volume: provenance.volume(aggregate.volume),
             trade_count: None,
+            spread: None,
         }
     }
 }

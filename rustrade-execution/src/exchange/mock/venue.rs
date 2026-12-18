@@ -4428,12 +4428,13 @@ impl SimulatedVenue {
         // Each with the market it is priced from, which the price band is checked against.
         let (reference, priced_from) = match release {
             Release::Bar(bar, price) => {
-                // The bar's price is handed to the model as the only price there is, so a model
-                // reading the last price prices from it, and the configured slippage moves it, as
-                // for any taker. A model that needs a book cannot price from it and is given the
-                // reference itself.
+                // The bar's price is handed to the model as the last price, with the bar's spread
+                // around it where the bar gives one, so a model reading the last price prices from
+                // it, one reading the book crosses that spread, and the configured slippage moves
+                // either, as for any taker. A model that needs a book, from a bar with no spread,
+                // cannot price from it and is given the reference itself.
                 let reference = price.reference(side, bar);
-                let at_reference = MarketSnapshot::from_last_price(Some(reference));
+                let at_reference = MarketSnapshot::from_price_and_spread(reference, bar.spread);
                 let priced = self
                     .fill_model
                     .fill_price(&FillContext::new(side, quantity, &at_reference))
@@ -4733,7 +4734,7 @@ impl SimulatedVenue {
             Release::Bar(bar, price) => {
                 let reference = price.reference(side, bar);
                 (
-                    MarketSnapshot::from_last_price(Some(reference)),
+                    MarketSnapshot::from_price_and_spread(reference, bar.spread),
                     Some(reference),
                 )
             }
@@ -18534,6 +18535,39 @@ mod tests {
         }
     }
 
+    /// A bar carrying a spread prices a held order from a market that wide around its reference
+    /// price, so a model reading the book crosses half of it. A zero spread is a book at the
+    /// reference; with no spread, or one below zero, there is no book, and the order fills at the
+    /// reference itself.
+    #[test]
+    fn a_bid_ask_model_fills_a_held_order_half_the_next_bars_spread_from_its_reference() {
+        for (spread, side, expected) in [
+            (Some("2"), Side::Buy, "103"),
+            (Some("2"), Side::Sell, "101"),
+            (Some("0"), Side::Buy, "102"),
+            (Some("-2"), Side::Buy, "102"),
+            (None, Side::Buy, "102"),
+        ] {
+            let mut venue = venue_holding(NextBarPrice::Open, "10000");
+            venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+            let _ = venue.open_order(market_order(
+                "held",
+                side,
+                "1",
+                TimeInForce::ImmediateOrCancel,
+            ));
+
+            let bar = ohlc("102", "110", "98", "108").with_spread(spread.map(d));
+            let events = feed_bar(&mut venue, 2, bar);
+
+            assert_eq!(
+                trade_of(&events[2]).price,
+                d(expected),
+                "a {side:?} with spread {spread:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_tick_between_bars_does_not_release_a_held_order() {
         let mut venue = venue_holding(NextBarPrice::Open, "10000");
@@ -19414,6 +19448,40 @@ mod tests {
         advance(&mut venue, time(1));
         assert!(feed_bar(&mut venue, 1, ohlc("95", "105", "90", "100")).is_empty());
         venue
+    }
+
+    /// A limit order held on a stale market is decided against the bar that releases it as one
+    /// arriving to that bar's market would be: with the bar's spread around its reference price, a
+    /// buy limit below the ask rests, and one above it takes the ask.
+    #[test]
+    fn a_held_limit_order_released_by_a_bar_with_a_spread_crosses_only_its_ask() {
+        for (limit, spread, traded) in [
+            ("103", Some("4"), None),
+            ("105", Some("4"), Some("104")),
+            ("103", None, Some("102")),
+        ] {
+            let mut venue = venue_holding_fresh_bars();
+            venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+            advance(&mut venue, time(12));
+            let _ = venue.open_order(gtc_limit("waiting", Side::Buy, "1", limit));
+            assert!(
+                venue.account.orders().holds(&instrument_name()),
+                "held on the stale market"
+            );
+
+            let bar = ohlc("102", "110", "98", "108").with_spread(spread.map(d));
+            let events = feed_bar(&mut venue, 20, bar);
+
+            assert_eq!(
+                trades_in(&events)
+                    .iter()
+                    .map(|trade| trade.price)
+                    .collect::<Vec<_>>(),
+                traded.map(d).into_iter().collect::<Vec<_>>(),
+                "a buy limited at {limit} with spread {spread:?}: {events:?}"
+            );
+            assert!(!venue.account.orders().holds(&instrument_name()));
+        }
     }
 
     #[test]

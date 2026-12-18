@@ -275,6 +275,7 @@ impl AggregateBar {
             // count at all: its `z` is an average trade *size* — see `message::MassiveAggregate`.)
             volume: provenance.volume(self.volume),
             trade_count: provenance.trade_count(self.trade_count),
+            spread: None,
         })
     }
 }
