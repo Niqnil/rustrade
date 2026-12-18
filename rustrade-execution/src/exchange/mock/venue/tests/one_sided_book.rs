@@ -49,7 +49,7 @@ fn refusal(outcome: &OpenOutcome) -> &str {
 fn a_market_sell_on_a_book_with_no_bid_is_refused_under_every_model() {
     for model in models() {
         let mut venue = make_venue("10", "10000");
-        venue.fill_model = Arc::new(model);
+        venue.fill_model = taker_pricing::TakerPricing::new(Arc::new(model));
 
         let outcome = venue.open_order(sell_request("1", Some(ask_only())));
 
@@ -70,7 +70,8 @@ fn a_market_buy_on_a_book_with_no_offer_is_refused_naming_the_missing_side() {
         last_price: Some(d("100")),
     };
     let mut venue = make_venue("0", "10000");
-    venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+    venue.fill_model =
+        taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::BidAsk(BidAskFillModel)));
 
     let outcome = venue.open_order(buy_request("1", Some(bid_only)));
 
@@ -93,7 +94,7 @@ fn a_custom_fill_model_is_not_asked_to_price_a_side_the_book_lacks() {
         }
     }
     let mut venue = make_venue("10", "10000");
-    venue.fill_model = Arc::new(Anything);
+    venue.fill_model = taker_pricing::TakerPricing::new(Arc::new(Anything));
 
     let outcome = venue.open_order(sell_request("1", Some(ask_only())));
     assert!(refusal(&outcome).contains("no bid"));
@@ -113,7 +114,7 @@ fn the_side_a_one_sided_book_quotes_trades_as_ever() {
         (SimFillConfig::Midpoint(MidpointFillModel), "101"),
     ] {
         let mut venue = make_venue("0", "10000");
-        venue.fill_model = Arc::new(model);
+        venue.fill_model = taker_pricing::TakerPricing::new(Arc::new(model));
 
         let outcome = venue.open_order(buy_request("1", Some(ask_only())));
 
@@ -197,7 +198,8 @@ fn a_market_with_no_book_still_trades_at_its_last_price() {
     assert_eq!(filled_trade(&outcome).price, d("100"));
 
     let mut venue = make_venue("10", "10000");
-    venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+    venue.fill_model =
+        taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::BidAsk(BidAskFillModel)));
     let outcome = venue.open_order(sell_request("1", Some(traded("100"))));
     assert_eq!(filled_trade(&outcome).price, d("100"));
 }

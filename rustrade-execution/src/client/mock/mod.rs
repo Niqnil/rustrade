@@ -96,7 +96,10 @@ pub struct MockExecutionConfig {
     /// Fill model used by the mock exchange to compute execution prices.
     ///
     /// Defaults to [`SimFillConfig::LastPrice`], which fills at the snapshot's `last_price`,
-    /// falling back to the side of the book a taker would cross to. Switch to
+    /// falling back to the side of the book a taker would cross to. Whatever the model, a taker
+    /// on the side a book with one side lacks gets no price (see
+    /// [`MarketSnapshot::lacks_counterparty`](crate::market::MarketSnapshot::lacks_counterparty)).
+    /// Switch to
     /// [`SimFillConfig::BidAsk`] or [`SimFillConfig::Midpoint`] for more realistic spread-cost
     /// simulation when market prices are injected alongside orders.
     #[serde(default)]

@@ -160,7 +160,8 @@ impl SimulatedVenue {
         };
         let Some(reference) = self.taker_price(Side::Sell, quantity, &snapshot) else {
             return not_sold(
-                "nothing prices a sale: the book has no bid, or the fill model gives no price",
+                super::missing_side(Side::Sell, &snapshot)
+                    .unwrap_or("the fill model gives no price"),
             );
         };
         let price = self.slippage.apply(Side::Sell, reference) * (Decimal::ONE - config.haircut());

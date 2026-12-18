@@ -144,10 +144,11 @@ impl FillModel for LastPriceFillModel {
 
 /// Fills at the current best ask (buys) or best bid (sells), crossing the spread as a taker does.
 ///
-/// Falls back to `last_price` on a market with no book at all, such as trades alone or bars
-/// without a spread. A book quoting only the other side gives no price: a sell on a book with
-/// offers and no bids has no one to sell to (see [`MarketSnapshot::lacks_counterparty`]). More
-/// realistic than [`LastPriceFillModel`] for strategies that frequently cross the spread.
+/// Falls back to `last_price` when the relevant side of the book is absent. The venue asks it for
+/// such a side only where the market has no book at all, such as trades alone or bars without a
+/// spread: a sell on a book with offers and no bids has no one to sell to, and the venue gives it
+/// no price without asking (see [`FillModel`]). More realistic than [`LastPriceFillModel`] for
+/// strategies that frequently cross the spread.
 ///
 /// On a bar feed with no book, the sides can come from the bar: a driver that is given a bar's
 /// bid/ask spread at its close builds the market as the close less and plus half of it (see
@@ -162,15 +163,16 @@ pub struct BidAskFillModel;
 
 impl FillModel for BidAskFillModel {
     fn fill_price(&self, fill: &FillContext<'_>) -> Option<Decimal> {
-        touch(fill).or_else(|| unbooked_last_price(fill.market))
+        touch(fill).or(fill.market.last_price)
     }
 }
 
 /// Fills at the midpoint of best bid and best ask.
 ///
 /// A book with one side has no midpoint. A taker on the side the book quotes fills at its touch,
-/// the only price anyone offers there; one on the side it lacks has no price (see
-/// [`MarketSnapshot::lacks_counterparty`]). A market with no book at all fills at `last_price`.
+/// the only price anyone offers there. Otherwise it falls back to `last_price`, which the venue
+/// asks for only where the market has no book at all: a taker on the side a one-sided book lacks
+/// gets no price without the model being asked (see [`FillModel`]).
 ///
 /// Useful when modelling execution quality between taker (crossing the spread) and maker (resting
 /// at the quote), or when both sides of the book are always present in the backtest feed.
@@ -190,7 +192,7 @@ impl FillModel for MidpointFillModel {
         fill.market
             .mid_price()
             .or_else(|| touch(fill))
-            .or_else(|| unbooked_last_price(fill.market))
+            .or(fill.market.last_price)
     }
 }
 
@@ -201,12 +203,6 @@ fn touch(fill: &FillContext<'_>) -> Option<Decimal> {
         Side::Buy => fill.market.best_ask,
         Side::Sell => fill.market.best_bid,
     }
-}
-
-/// `market`'s last price where it quotes no book, which is then all there is to trade at. A
-/// book with a side leaves the last price to describe what traded, not where anyone trades now.
-fn unbooked_last_price(market: &MarketSnapshot) -> Option<Decimal> {
-    market.last_price.filter(|_| !market.has_book())
 }
 
 /// Selects one of the built-in fill models from a serialisable configuration, as
@@ -1347,24 +1343,20 @@ mod tests {
         );
     }
 
-    /// A book with one side gives a taker on the side it lacks no price, under both models that
-    /// read the book: no one stands there, and the last price says only what traded before.
+    /// The models are not the gate: asked directly for the side a one-sided book lacks, each
+    /// falls back to the last price as it always has. The venue never asks them there (see
+    /// [`FillModel`]); its tests pin that.
     #[test]
-    fn a_one_sided_book_gives_the_side_it_lacks_no_price() {
-        let bid_only = snapshot(Some(d("99.5")), None, Some(d("100.0")));
+    fn the_models_leave_a_one_sided_book_to_the_venue() {
         let ask_only = snapshot(None, Some(d("100.5")), Some(d("100.0")));
         for model in [
+            SimFillConfig::LastPrice(LastPriceFillModel),
             SimFillConfig::BidAsk(BidAskFillModel),
             SimFillConfig::Midpoint(MidpointFillModel),
         ] {
             assert_eq!(
-                model.fill_price(&FillContext::new(Side::Buy, Decimal::ONE, &bid_only)),
-                None,
-                "{model:?}"
-            );
-            assert_eq!(
                 model.fill_price(&FillContext::new(Side::Sell, Decimal::ONE, &ask_only)),
-                None,
+                Some(d("100.0")),
                 "{model:?}"
             );
         }

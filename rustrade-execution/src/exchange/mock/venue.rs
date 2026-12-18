@@ -25,9 +25,8 @@ use crate::{
         SpotFeeAsset,
     },
     fill::{
-        BandPolicy, FillContext, FillModel, HaltPolicy, ImmediateRemainder, MarketOrderTiming,
-        NextBarPrice, PostOnlyCrossing, QueueModel, RestingFill, RestingLiquidity,
-        StaleMarketPolicy,
+        BandPolicy, FillModel, HaltPolicy, ImmediateRemainder, MarketOrderTiming, NextBarPrice,
+        PostOnlyCrossing, QueueModel, RestingFill, RestingLiquidity, StaleMarketPolicy,
     },
     holding_cost::{HeldPosition, HoldingCostModel},
     margin::{InterestDue, MarginEffect, MarginInterestModel, SpotMarginConfig},
@@ -97,6 +96,7 @@ mod sell_out;
 mod session;
 mod snapshot;
 mod spot_pairs;
+mod taker_pricing;
 
 use queue::{Meets, Standing};
 
@@ -1108,7 +1108,7 @@ pub struct SimulatedVenue {
     /// Prices each taker fill. Built from the configuration's
     /// [`fill_model`](MockExecutionConfig::fill_model) unless replaced by
     /// [`with_fill_model`](Self::with_fill_model).
-    fill_model: Arc<dyn FillModel>,
+    fill_model: taker_pricing::TakerPricing,
     /// Moves each taker fill against the order, from its own seeded stream. Private: the stream's
     /// position is what makes a run reproducible from its seed, so nothing else may draw from it.
     slippage: Slippage,
@@ -1547,7 +1547,7 @@ impl SimulatedVenue {
             fee_model: config.fee_model.clone(),
             fee_model_overrides: config.fee_model_overrides.clone(),
             spot_fee_asset: config.spot_fee_asset,
-            fill_model: Arc::new(config.fill_model),
+            fill_model: taker_pricing::TakerPricing::new(Arc::new(config.fill_model)),
             slippage: Slippage::new(config.slippage),
             spot_pairs: SpotPairs::new(&instruments),
             instruments,
@@ -1659,7 +1659,7 @@ impl SimulatedVenue {
     /// [`fill_model`](MockExecutionConfig::fill_model).
     ///
     /// The way to plug in a model of your own, such as a size-aware impact model reading
-    /// [`FillContext::quantity`]. The configured
+    /// [`FillContext::quantity`](crate::fill::FillContext::quantity). The configured
     /// [`slippage`](MockExecutionConfig::slippage) still applies to whatever price it returns. See
     /// [`FillModel`] for what an implementation must uphold.
     ///
@@ -1669,7 +1669,7 @@ impl SimulatedVenue {
     /// alone, so it takes no custom model.
     #[must_use]
     pub fn with_fill_model(mut self, model: Arc<dyn FillModel>) -> Self {
-        self.fill_model = model;
+        self.fill_model = taker_pricing::TakerPricing::new(model);
         self
     }
 
@@ -7866,7 +7866,11 @@ impl SimulatedVenue {
         let Some(estimate) = estimate else {
             let cause = self
                 .split_unobserved(&request.key.instrument)
-                .or_else(|| market.and_then(|market| missing_side(side, &market)))
+                .or_else(|| {
+                    market
+                        .and_then(|market| missing_side(side, &market))
+                        .map(str::to_owned)
+                })
                 .unwrap_or_else(|| "no market price available yet".to_owned());
             let reason = format!(
                 "cannot price {} for {}: {cause} and OrderKind::{:?} carries no limit price",
@@ -8191,11 +8195,11 @@ impl SimulatedVenue {
             ));
         }
 
-        // A limit is judged against what a sell trades against, the bid, else the last price, as
-        // `crosses` judges it. Every other kind this venue accepts takes whatever the book offers,
-        // at the price the fill model gives it. When there is nothing to judge against, an order
-        // that would take from the book is refused as unpriceable instead, which names the real
-        // cause.
+        // A limit is judged against what a sell trades against, the bid, else the last price where
+        // there is no book at all, as `crosses` judges it. Every other kind this venue accepts
+        // takes whatever the book offers, at the price the fill model gives it. When there is
+        // nothing to judge against, an order that would take from the book is refused as
+        // unpriceable instead, which names the real cause.
         let marketable = || {
             market.is_some_and(|market| match sale.kind {
                 OrderKind::Limit => sale
@@ -8431,7 +8435,8 @@ impl SimulatedVenue {
             let cause = match self.split_unobserved(&request.key.instrument) {
                 Some(cause) => cause,
                 None if market_supplied => missing_side(request.state.side, &market)
-                    .unwrap_or_else(|| "no market price available yet".to_owned()),
+                    .unwrap_or("no market price available yet")
+                    .to_owned(),
                 None => "the request carried no market snapshot (RequestOpen::market was None)"
                     .to_owned(),
             };
@@ -8777,11 +8782,7 @@ impl SimulatedVenue {
         quantity: Decimal,
         market: &MarketSnapshot,
     ) -> Option<Decimal> {
-        if market.lacks_counterparty(side) {
-            return None;
-        }
-        self.fill_model
-            .fill_price(&FillContext::new(side, quantity, market))
+        self.fill_model.price(side, quantity, market)
     }
 
     /// What is left to take at the best price on the far side of `side`, where a feed says.
@@ -9987,13 +9988,10 @@ fn mid_or_last(snapshot: &MarketSnapshot) -> Option<Decimal> {
 
 /// Why `market` gives a taker on `side` no price where its book quotes only the other side, or
 /// `None` where that is not the reason.
-fn missing_side(side: Side, market: &MarketSnapshot) -> Option<String> {
-    market.lacks_counterparty(side).then(|| {
-        match side {
-            Side::Buy => "the book quotes no ask to buy from",
-            Side::Sell => "the book quotes no bid to sell to",
-        }
-        .to_owned()
+fn missing_side(side: Side, market: &MarketSnapshot) -> Option<&'static str> {
+    market.lacks_counterparty(side).then_some(match side {
+        Side::Buy => "the book quotes no ask to buy from",
+        Side::Sell => "the book quotes no bid to sell to",
     })
 }
 
@@ -10007,19 +10005,18 @@ fn missing_side(side: Side, market: &MarketSnapshot) -> Option<String> {
 /// neither. Nor is a book that quotes only the near side: with no one on the far side, the order
 /// has nothing to cross (see [`MarketSnapshot::lacks_counterparty`]).
 fn crosses(side: Side, limit: Decimal, market: &MarketSnapshot) -> bool {
+    if market.lacks_counterparty(side) {
+        return false;
+    }
     let far = match side {
         Side::Buy => market.best_ask,
         Side::Sell => market.best_bid,
     };
-    let reference = match far {
-        Some(far) => Some(far),
-        None if market.has_book() => None,
-        None => market.last_price,
-    };
-    reference.is_some_and(|reference| match side {
-        Side::Buy => reference <= limit,
-        Side::Sell => reference >= limit,
-    })
+    far.or(market.last_price)
+        .is_some_and(|reference| match side {
+            Side::Buy => reference <= limit,
+            Side::Sell => reference >= limit,
+        })
 }
 
 /// A bar as the resting orders on its instrument see it. See [`resting_reach`].
@@ -11451,6 +11448,7 @@ mod tests {
             CompositeFeeModel, DatedFeeModel, FeeBasis, FeeChange, FeeComponent,
             PerContractFeeModel, PercentageFeeModel,
         },
+        fill::FillContext,
         fill::{BidAskFillModel, NextBarPrice, SimFillConfig},
         holding_cost::{
             AccrualDays, BorrowFeeModel, DailyAccrual, DayCount, FinancingModel, FinancingRates,
@@ -13236,7 +13234,8 @@ mod tests {
     #[test]
     fn bid_ask_fill_model_fills_at_ask_price_and_deducts_correct_balance() {
         let mut venue = make_venue("0", "10000"); // 0 BTC, 10 000 USDT
-        venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+        venue.fill_model =
+            taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::BidAsk(BidAskFillModel)));
 
         let market = Some(MarketSnapshot {
             best_bid: Some(d("99.5")),
@@ -14756,7 +14755,9 @@ mod tests {
     #[test]
     fn a_limit_order_is_rejected_before_a_fill_model_is_consulted() {
         let mut venue = make_venue("100", "10000000");
-        venue.fill_model = Arc::new(SimFillConfig::Midpoint(crate::fill::MidpointFillModel));
+        venue.fill_model = taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::Midpoint(
+            crate::fill::MidpointFillModel,
+        )));
 
         let mut request = buy_request("1", market_prices("50000"));
         request.state.kind = OrderKind::Limit;
@@ -18235,7 +18236,9 @@ mod tests {
                 time(0),
                 time(10),
             ));
-        venue.fill_model = Arc::new(SimFillConfig::Midpoint(crate::fill::MidpointFillModel));
+        venue.fill_model = taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::Midpoint(
+            crate::fill::MidpointFillModel,
+        )));
 
         let outcome = open_cfd(&mut venue, Side::Sell, "1");
 
@@ -18304,7 +18307,7 @@ mod tests {
                         time(10),
                     ),
                 ));
-            venue.fill_model = Arc::new(fill_model);
+            venue.fill_model = taker_pricing::TakerPricing::new(Arc::new(fill_model));
             advance(&mut venue, time(1));
             match venue
                 .open_order(cfd_request(Side::Sell, "1", market))
@@ -18572,7 +18575,8 @@ mod tests {
             (None, Side::Buy, "102"),
         ] {
             let mut venue = venue_holding(NextBarPrice::Open, "10000");
-            venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+            venue.fill_model =
+                taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::BidAsk(BidAskFillModel)));
             let _ = venue.open_order(market_order(
                 "held",
                 side,
@@ -19484,7 +19488,8 @@ mod tests {
             ("103", None, Some("102")),
         ] {
             let mut venue = venue_holding_fresh_bars();
-            venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+            venue.fill_model =
+                taker_pricing::TakerPricing::new(Arc::new(SimFillConfig::BidAsk(BidAskFillModel)));
             advance(&mut venue, time(12));
             let _ = venue.open_order(gtc_limit("waiting", Side::Buy, "1", limit));
             assert!(

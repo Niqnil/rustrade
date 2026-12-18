@@ -19,7 +19,9 @@ use std::time::Duration;
 /// like. Each [`FillModel`](crate::fill::FillModel) implementation documents which fields it reads
 /// and what it falls back to, and returns `None` when it cannot price the order at all — see
 /// [`MockExchange`](crate::exchange::mock::MockExchange), which turns that `None` into a rejection
-/// naming the instrument rather than a panic.
+/// naming the instrument rather than a panic. Before any model is asked, the venue gives a taker on
+/// the side a book with one side lacks no price (see
+/// [`lacks_counterparty`](Self::lacks_counterparty)).
 ///
 /// # This is a snapshot, not a book
 ///
@@ -135,8 +137,10 @@ impl MarketSnapshot {
     /// A one-sided book is information: a book with offers and no bids has no one to sell to, and
     /// the last price says what traded before, not what anyone will pay now. So the simulated venue
     /// gives such an order no price, whatever its fill model: a market order is refused, a limit
-    /// order does not cross, and a resting order is not reached by the last price. A snapshot
-    /// with no book at all lacks nothing here, since its last price is all there is to trade at.
+    /// order does not cross, and a resting order is not reached by the last price (a print can
+    /// still reach it where the queue is modelled). A snapshot with no book at all lacks nothing
+    /// here, since its last price is all there is to trade at; one whose sides come from a bar's
+    /// spread has both.
     pub fn lacks_counterparty(&self, taker: Side) -> bool {
         match taker {
             Side::Buy => self.best_ask.is_none() && self.best_bid.is_some(),
