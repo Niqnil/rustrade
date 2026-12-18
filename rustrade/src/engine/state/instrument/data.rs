@@ -15,11 +15,13 @@ use rustrade_execution::{
     order::request::{OrderRequestAmend, OrderRequestCancel, OrderRequestOpen},
 };
 use rustrade_instrument::{
-    asset::AssetIndex, exchange::ExchangeIndex, instrument::InstrumentIndex,
+    asset::AssetIndex,
+    exchange::{ExchangeId, ExchangeIndex},
+    instrument::InstrumentIndex,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 /// Defines a state object for tracking and managing custom instrument level data.
 ///
@@ -262,19 +264,35 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     ///
     /// A candle's spread is its own: a newer candle with no spread, or one that quotes no market
     /// (below zero, or too wide for `Decimal`), gives no sides, and an earlier candle's spread
-    /// does not carry over to its close. What stands then is
-    /// the L1 book's sides, if one was ever received, or none, and a taker fills at the close.
+    /// does not carry over to its close. What stands then is the L1 book's sides, if one was ever
+    /// received and they still describe the market (below), or none, and a taker fills at the
+    /// close.
+    ///
+    /// # An older book beside a newer candle with no usable spread
+    /// When the newest input is a candle with no usable spread and the book was last updated before
+    /// it closed, the book's sides stand only while they still bracket the candle's close: bid at
+    /// or below it, ask at or above it. A close outside them means the market has moved past the
+    /// book, so the snapshot drops both sides rather than price a taker, a marketability check or a
+    /// post-only order against a book that no longer describes it. A taker then fills at the close,
+    /// and the venue reads the book's depth as unknown. The `Processor` logs the drop,
+    /// rate-limited, when the candle or the book that causes it arrives.
+    ///
+    /// Age alone does not drop a book: a quiet book can stay right for a long time, and on a
+    /// connector that stamps its book from the host clock, a candle can close after a book that
+    /// is still current, by clock skew alone. A book that still brackets the close keeps its
+    /// sides, however old. So a book that is old but still brackets the close prices a taker at
+    /// its touch, which may be wider or narrower than the market's spread at the close.
     fn market_snapshot(&self) -> MarketSnapshot {
         let newest = self.newest();
-        if let Some(Newest::Candle(candle)) = newest
-            && let Some(quoted) = candle_quote(candle)
-        {
-            return quoted;
-        }
-        MarketSnapshot {
-            best_bid: self.l1.best_bid.map(|level| level.price),
-            best_ask: self.l1.best_ask.map(|level| level.price),
-            last_price: newest.map(Newest::price),
+        let last_price = newest.map(Newest::price);
+        match self.sides(newest) {
+            Sides::Candle(quoted) => quoted,
+            Sides::Book => MarketSnapshot {
+                best_bid: self.l1.best_bid.map(|level| level.price),
+                best_ask: self.l1.best_ask.map(|level| level.price),
+                last_price,
+            },
+            Sides::Dropped => MarketSnapshot::from_last_price(last_price),
         }
     }
 }
@@ -297,6 +315,11 @@ static LOOKAHEAD_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// [`LOOKAHEAD_CANDLES_DROPPED`] does.
 static INVALID_CANDLE_SPREADS_IGNORED: AtomicU64 = AtomicU64::new(0);
 
+/// Candles or books after which [`DefaultInstrumentMarketData`] dropped an older L1 book's sides
+/// from its market snapshot, because the candle gave no usable spread and its close fell outside
+/// them, in this process. Rate-limits their warning, as [`LOOKAHEAD_CANDLES_DROPPED`] does.
+static BOOK_SIDES_DROPPED: AtomicU64 = AtomicU64::new(0);
+
 /// How many market events of a [`DataKind`] the crate does not handle yet have been ignored,
 /// process-wide; see [`warn_unhandled_kind`].
 static UNHANDLED_KINDS_IGNORED: AtomicU64 = AtomicU64::new(0);
@@ -308,8 +331,7 @@ static UNHANDLED_KINDS_IGNORED: AtomicU64 = AtomicU64::new(0);
 /// that observable instead: it names the kind, on the 1st, 2nd, 4th, 8th … such event, with the
 /// running total.
 pub(crate) fn warn_unhandled_kind(site: &str, kind: &DataKind) {
-    let ignored = UNHANDLED_KINDS_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
-    if ignored.is_power_of_two() {
+    if let Some(ignored) = crate::logging::rate_limited(&UNHANDLED_KINDS_IGNORED) {
         tracing::warn!(
             site,
             kind = kind.kind_name(),
@@ -346,15 +368,81 @@ impl DefaultInstrumentMarketData {
         }
     }
 
-    /// Whether [`market_snapshot`](InstrumentDataState::market_snapshot) takes its sides from a
-    /// candle's [`spread`](Candle::spread) rather than from the L1 book, so the book's sizes do
-    /// not describe them.
-    pub(crate) fn quotes_from_candle(&self) -> bool {
-        // The candle's own spread first, so a feed without spreads never evaluates the tick input.
-        self.candle
-            .as_ref()
-            .is_some_and(|candle| candle_quote(candle).is_some())
-            && matches!(self.newest(), Some(Newest::Candle(_)))
+    /// Whether [`market_snapshot`](InstrumentDataState::market_snapshot) shows the L1 book's
+    /// sides, so the book's sizes describe them. Not where a candle's
+    /// [`spread`](Candle::spread) gives the sides, or where the book's sides were dropped beside a
+    /// newer candle whose close they no longer bracket.
+    pub(crate) fn shows_book_sides(&self) -> bool {
+        let Some(candle) = self.candle.as_ref() else {
+            return true;
+        };
+        // A candle with no spread beside a book that still describes the market at its close
+        // leaves the book's sides whichever input is newest, so the common case of a bar feed
+        // with a book that keeps up decides without evaluating the tick input.
+        (candle.spread.is_none() && self.book_describes_market_at(candle))
+            || matches!(self.sides(self.newest()), Sides::Book)
+    }
+
+    /// Log, rate-limited, that [`market_snapshot`](InstrumentDataState::market_snapshot) now
+    /// drops the L1 book's sides beside the held candle. Called once either input changes.
+    fn warn_if_book_sides_dropped(&self, exchange: &ExchangeId) {
+        let Some(candle) = self.candle.as_ref() else {
+            return;
+        };
+        // The bracket test first: two comparisons, where `sides` builds the candle's quote and
+        // the book's mid. It is false whenever `sides` can answer `Dropped`.
+        if self.book_describes_market_at(candle)
+            || !matches!(self.sides(self.newest()), Sides::Dropped)
+        {
+            return;
+        }
+        // A bar feed that follows a book which stopped updating drops it on every candle that
+        // closes outside it.
+        if let Some(dropped) = crate::logging::rate_limited(&BOOK_SIDES_DROPPED) {
+            tracing::warn!(
+                %exchange,
+                close_time = %candle.close_time,
+                close = %candle.close,
+                book_time = %self.l1.last_update_time,
+                best_bid = ?self.l1.best_bid.map(|level| level.price),
+                best_ask = ?self.l1.best_ask.map(|level| level.price),
+                dropped,
+                "candle with no usable spread closes outside the bid and ask of an L1 book older \
+                 than it: the market snapshot drops the book's sides, so a taker fills at the \
+                 close and the book's depth is unknown, until a book stamped at or after the \
+                 candle's close, or one that brackets it, arrives, a later candle closes inside \
+                 the book, or one gives a spread. This warning is rate-limited; `dropped` is the \
+                 running total for the process"
+            );
+        }
+    }
+
+    /// Where [`market_snapshot`](InstrumentDataState::market_snapshot)'s sides come from, given
+    /// the [`newest`](Self::newest) price input.
+    fn sides(&self, newest: Option<Newest<'_>>) -> Sides {
+        let Some(Newest::Candle(candle)) = newest else {
+            return Sides::Book;
+        };
+        if let Some(quoted) = candle_quote(candle) {
+            return Sides::Candle(quoted);
+        }
+        if self.book_describes_market_at(candle) {
+            Sides::Book
+        } else {
+            Sides::Dropped
+        }
+    }
+
+    /// Whether the L1 book still describes the market at `candle`'s close: it was updated at the
+    /// close or later, or each side it has brackets the close (bid at or below, ask at or above).
+    /// A book with no sides has nothing to drop, so it describes it too.
+    fn book_describes_market_at(&self, candle: &Candle) -> bool {
+        // A book stamped at the close belongs to the next period, as in `newest`. Checked
+        // explicitly because a one-sided book has no mid, so `newest` ranked the candle against
+        // the last trade instead, and the book itself may be the newer input.
+        self.l1.last_update_time >= candle.close_time
+            || (self.l1.best_bid.is_none_or(|bid| bid.price <= candle.close)
+                && self.l1.best_ask.is_none_or(|ask| candle.close <= ask.price))
     }
 
     /// The [`OrderBookL1`]'s price contribution, or `None` if it has none to make.
@@ -388,6 +476,19 @@ impl Newest<'_> {
             Self::Tick(price) => price,
         }
     }
+}
+
+/// Where a [`DefaultInstrumentMarketData`]'s market snapshot takes its bid and ask from; see
+/// [`sides`](DefaultInstrumentMarketData::sides).
+#[derive(Debug, Clone, Copy)]
+enum Sides {
+    /// The L1 book's, which may have none.
+    Book,
+    /// The newest candle's [`spread`](Candle::spread), quoted around its close.
+    Candle(MarketSnapshot),
+    /// None: the newest input is a candle with no usable spread, closing after the book and outside
+    /// its sides, so the book no longer describes the market.
+    Dropped,
 }
 
 /// The market `candle`'s [`spread`](Candle::spread) quotes around its close, or `None` where it
@@ -439,7 +540,10 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
             // here, which is sound — one connector's books all carry the same clock.
             DataKind::OrderBookL1(l1) => {
                 if self.takes_l1(l1) {
-                    self.l1 = l1.clone()
+                    self.l1 = l1.clone();
+                    // A book older than the held candle can arrive after it (a host clock behind
+                    // the venue's, or delivery out of order), and drop its own sides.
+                    self.warn_if_book_sides_dropped(&event.exchange);
                 }
             }
             // Ordered on `close_time`, not `event.time_exchange`, so the staleness guard and
@@ -477,8 +581,8 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                 if candle.close_time > event.time_exchange {
                     // Rate-limited: see `LOOKAHEAD_CANDLES_DROPPED`. The drop itself is
                     // unconditional; only the line about it is thinned out.
-                    let dropped = LOOKAHEAD_CANDLES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if dropped.is_power_of_two() {
+                    if let Some(dropped) = crate::logging::rate_limited(&LOOKAHEAD_CANDLES_DROPPED)
+                    {
                         // No instrument field: `InstrumentKey` is unbounded here, and narrowing
                         // this impl to `Debug` keys to name it in a log would be a breaking change
                         // for a downstream key type. The exchange and the two instants identify the
@@ -500,9 +604,9 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                     }) {
                         // Rate-limited like the lookahead drop above. The candle is kept: its
                         // prices stand, and only its spread is read as unknown.
-                        let ignored =
-                            INVALID_CANDLE_SPREADS_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
-                        if ignored.is_power_of_two() {
+                        if let Some(ignored) =
+                            crate::logging::rate_limited(&INVALID_CANDLE_SPREADS_IGNORED)
+                        {
                             tracing::warn!(
                                 exchange = %event.exchange,
                                 close_time = %candle.close_time,
@@ -516,6 +620,7 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                         }
                     }
                     self.candle = Some(*candle);
+                    self.warn_if_book_sides_dropped(&event.exchange);
                 }
             }
             // L2 depth is excluded, not overlooked. Deriving a mid-price from a full book is a real
@@ -699,6 +804,7 @@ mod tests {
         subscription::{liquidation::Liquidation, trade::PublicTrade},
     };
     use rustrade_instrument::{Side, instrument::InstrumentIndex};
+    use std::sync::atomic::Ordering;
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_second(secs).unwrap()
@@ -813,18 +919,181 @@ mod tests {
         );
     }
 
-    /// A candle with no spread says nothing about the book, whose own sides stand beside the
-    /// candle's close, as they did before candles could carry one.
+    /// A candle whose spread gives the sides drops nothing, however far outside an older book it
+    /// closes, so it logs no drop.
     #[test]
-    fn a_candle_without_a_spread_leaves_the_book_s_sides() {
+    fn a_candle_with_a_spread_closing_outside_an_older_book_logs_no_drop() {
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(1), l1_without_sizes(at(1), dec!(97), dec!(99))));
+        // Many candles, since a drop counted here would log only on the shared counter's powers
+        // of two: the same 4096 cap as the warning tests below.
+        for second in 2..=4096 {
+            let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+                data.process(&event(
+                    at(second),
+                    candle_with_spread(at(second), dec!(100), dec!(2)),
+                ));
+            });
+            assert!(logs.is_empty(), "{second}: {logs:?}");
+        }
+        assert!(!data.shows_book_sides());
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), Some(dec!(100)))
+        );
+    }
+
+    /// A candle with no spread says nothing about the book's sides, which stand beside the
+    /// candle's close while they bracket it, bounds included, however old the book is.
+    #[test]
+    fn a_candle_without_a_spread_closing_inside_the_book_leaves_its_sides() {
+        for close in [dec!(97), dec!(98), dec!(99)] {
+            let mut data = DefaultInstrumentMarketData::default();
+            data.process(&event(at(5), l1_without_sizes(at(5), dec!(97), dec!(99))));
+            let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+                data.process(&event(at(86_400), candle(at(86_400), close)));
+            });
+
+            assert_eq!(
+                data.market_snapshot(),
+                MarketSnapshot::new(Some(dec!(97)), Some(dec!(99)), Some(close)),
+                "{close}"
+            );
+            assert!(data.shows_book_sides(), "{close}");
+            assert!(logs.is_empty(), "{close}: {logs:?}");
+        }
+    }
+
+    /// A newer candle with no spread closing outside the older book's sides says the market has
+    /// moved past the book: the snapshot drops both sides, and the process is told.
+    #[test]
+    fn a_candle_without_a_spread_closing_outside_an_older_book_drops_its_sides_and_says_so() {
+        for close in [dec!(96.99), dec!(99.01)] {
+            let mut data = DefaultInstrumentMarketData::default();
+            data.process(&event(at(5), l1_without_sizes(at(5), dec!(97), dec!(99))));
+            data.process(&event(at(10), candle(at(10), close)));
+
+            assert_eq!(
+                data.market_snapshot(),
+                MarketSnapshot::from_last_price(Some(close)),
+                "{close}"
+            );
+            assert!(!data.shows_book_sides(), "{close}");
+        }
+
+        // The warning is rate-limited by a counter every test in this binary shares, logging on
+        // its 1st, 2nd, 4th … drop, so any one drop here may fall between two lines. Drop until
+        // one is logged: from a count c, the next power of two is at most c drops away, and other
+        // tests drop only a handful of times, so the cap is never reached.
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(5), l1_without_sizes(at(5), dec!(97), dec!(99))));
+        let logged = (1..=4096).any(|second| {
+            let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+                data.process(&event(at(5 + second), candle(at(5 + second), dec!(100))));
+            });
+            logs.iter().any(|logged| {
+                logged
+                    .message()
+                    .contains("closes outside the bid and ask of an L1 book older")
+            })
+        });
+        assert!(logged, "4096 drops logged no warning");
+    }
+
+    /// A book older than the held candle can arrive after it, as from a host clock behind the
+    /// venue's: if it does not bracket the close, it drops its own sides, and says so.
+    #[test]
+    fn a_book_older_than_the_candle_arriving_after_it_drops_its_sides_and_says_so() {
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(at(9_000), candle(at(9_000), dec!(100))));
+        data.process(&event(at(1), l1_without_sizes(at(1), dec!(97), dec!(99))));
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::from_last_price(Some(dec!(100)))
+        );
+        assert!(!data.shows_book_sides());
+
+        // Rate-limited on the shared counter, as in the candle case above: books keep arriving
+        // until one drop is logged. Each is newer than the last and still older than the candle.
+        let logged = (2..=4096).any(|second| {
+            let ((), logs) = rustrade_instrument::test_utils::logs::capture(|| {
+                data.process(&event(
+                    at(second),
+                    l1_without_sizes(at(second), dec!(97), dec!(99)),
+                ));
+            });
+            logs.iter().any(|logged| {
+                logged
+                    .message()
+                    .contains("closes outside the bid and ask of an L1 book older")
+            })
+        });
+        assert!(logged, "4095 books logged no warning");
+    }
+
+    /// The drop lasts only while that candle is the newest input: a newer book brings its sides
+    /// back, and so does a later candle closing inside the old book.
+    #[test]
+    fn dropped_book_sides_return_with_a_newer_book_or_a_close_inside_the_book() {
         let mut data = DefaultInstrumentMarketData::default();
         data.process(&event(at(5), l1_without_sizes(at(5), dec!(97), dec!(99))));
         data.process(&event(at(10), candle(at(10), dec!(100))));
-
+        data.process(&event(at(20), candle(at(20), dec!(98))));
         assert_eq!(
             data.market_snapshot(),
-            MarketSnapshot::new(Some(dec!(97)), Some(dec!(99)), Some(dec!(100)))
+            MarketSnapshot::new(Some(dec!(97)), Some(dec!(99)), Some(dec!(98))),
+            "a later candle closes inside the old book"
         );
+
+        data.process(&event(at(30), candle(at(30), dec!(100))));
+        data.process(&event(
+            at(30),
+            l1_without_sizes(at(30), dec!(99.5), dec!(100.5)),
+        ));
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::new(Some(dec!(99.5)), Some(dec!(100.5)), Some(dec!(100))),
+            "a book as new as the candle"
+        );
+    }
+
+    /// A one-sided book has no mid, so the candle is ranked against the last trade instead. Its
+    /// side is dropped only if the book is older than the candle as well, and the close is past
+    /// that side.
+    #[test]
+    fn a_one_sided_book_s_side_is_dropped_only_when_older_than_the_candle_and_passed() {
+        let one_sided = |time, bid| {
+            DataKind::OrderBookL1(OrderBookL1 {
+                last_update_time: time,
+                best_bid: Some(Level::new(bid, dec!(1))),
+                best_ask: None,
+            })
+        };
+        for (book_time, bid, kept, why) in [
+            (at(20), dec!(101), true, "the book is newer than the candle"),
+            (
+                at(10),
+                dec!(101),
+                true,
+                "a book stamped at the close belongs to the next period",
+            ),
+            (at(5), dec!(99), true, "the close is above the bid"),
+            (
+                at(5),
+                dec!(101),
+                false,
+                "an older book, and the close is below its bid",
+            ),
+        ] {
+            let mut data = DefaultInstrumentMarketData::default();
+            data.process(&event(at(1), trade(dec!(100))));
+            data.process(&event(book_time, one_sided(book_time, bid)));
+            data.process(&event(at(10), candle(at(10), dec!(100))));
+
+            let expected = if kept { Some(bid) } else { None };
+            assert_eq!(data.market_snapshot().best_bid, expected, "{why}");
+            assert_eq!(data.market_snapshot().last_price, Some(dec!(100)), "{why}");
+        }
     }
 
     /// A candle's spread is its own: the next candle without one leaves no spread standing at its
