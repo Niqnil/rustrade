@@ -58,7 +58,10 @@ async fn client() -> AlphaVantageClient {
             .expect(
                 "ALPHA_VANTAGE_ALLOWANCE_FILE must name an allowance file with a 24-hour window",
             );
-    let remaining = allowance.remaining().await.unwrap();
+    let remaining = allowance
+        .remaining()
+        .await
+        .expect("ALPHA_VANTAGE_ALLOWANCE_FILE must stay readable");
     assert!(
         remaining >= REQUESTS,
         "the allowance has {remaining} of {free_key} requests left in its 24-hour window, and this \
