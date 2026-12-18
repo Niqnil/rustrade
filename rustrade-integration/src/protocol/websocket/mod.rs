@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt::Debug, time::Duration};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    MaybeTlsStream, connect_async,
+    MaybeTlsStream, connect_async_with_config,
     tungstenite::{
         Utf8Bytes,
         client::IntoClientRequest,
@@ -222,6 +222,10 @@ where
 /// would otherwise hold the attempt open indefinitely. On expiry the attempt is dropped, which
 /// closes whatever part of the connection was open.
 ///
+/// The socket is opened with `TCP_NODELAY` set, so a small frame (a subscription, a pong, an
+/// authentication message) goes out at once instead of waiting on Nagle's algorithm for the
+/// peer's acknowledgement of an earlier one.
+///
 /// # Errors
 /// - [`SocketError::ConnectTimeout`] if the connection is not established within `timeout`.
 /// - [`SocketError::WebSocket`] if establishing it fails.
@@ -237,7 +241,8 @@ where
         ?timeout,
         "attempting to establish WebSocket connection"
     );
-    match tokio::time::timeout(timeout, connect_async(request)).await {
+    // No `WebSocketConfig` (tungstenite's defaults); `true` disables Nagle's algorithm.
+    match tokio::time::timeout(timeout, connect_async_with_config(request, None, true)).await {
         Ok(Ok((websocket, _))) => Ok(websocket),
         Ok(Err(error)) => Err(SocketError::WebSocket(Box::new(error))),
         Err(_elapsed) => Err(SocketError::ConnectTimeout { timeout }),
@@ -384,6 +389,24 @@ mod tests {
             let result = connect_with_timeout(url, Duration::from_secs(10)).await;
 
             assert!(result.is_ok(), "{result:?}");
+        }
+
+        #[tokio::test]
+        async fn the_connection_sends_small_frames_without_delay() {
+            let url = endpoint(|stream| async move {
+                let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = futures::StreamExt::next(&mut websocket).await;
+            })
+            .await;
+
+            let websocket = connect_with_timeout(url, Duration::from_secs(10))
+                .await
+                .unwrap();
+
+            let MaybeTlsStream::Plain(socket) = websocket.get_ref() else {
+                panic!("a ws:// connection is plain TCP");
+            };
+            assert!(socket.nodelay().unwrap(), "TCP_NODELAY is not set");
         }
 
         #[tokio::test]

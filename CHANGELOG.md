@@ -106,6 +106,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **WebSocket connections send small frames without delay** (`rustrade-integration`). Every
+  WebSocket opened through `protocol::websocket::connect` or `connect_with_timeout` now sets
+  `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca trade-updates
+  and Binance margin user-data streams. Before, Nagle's
+  algorithm could hold a small frame (a subscription, a pong, an authentication message) until the
+  peer acknowledged the previous one.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
