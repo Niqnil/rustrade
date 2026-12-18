@@ -14,10 +14,7 @@ use rustrade_execution::market::{
     VenueReferencePrice, VenueTradingState,
 };
 use rustrade_instrument::instrument::InstrumentIndex;
-use std::{
-    fmt::Debug,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fmt::Debug, sync::atomic::AtomicU64};
 use tracing::warn;
 
 /// How many trading-status events reported a state [`DataKind::trading`](VenueMarketUpdate::trading)
@@ -362,8 +359,9 @@ impl VenueMarketUpdate for DataKind {
             TradingState::Unknown => None,
             // `TradingState` is `#[non_exhaustive]`.
             state => {
-                let ignored = UNMAPPED_TRADING_STATES_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
-                if ignored.is_power_of_two() {
+                if let Some(ignored) =
+                    crate::logging::rate_limited(&UNMAPPED_TRADING_STATES_IGNORED)
+                {
                     warn!(
                         ?state,
                         ignored,

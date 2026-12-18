@@ -19,7 +19,7 @@ use rustrade_instrument::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 /// Defines a state object for tracking and managing custom instrument level data.
 ///
@@ -329,8 +329,7 @@ static UNHANDLED_KINDS_IGNORED: AtomicU64 = AtomicU64::new(0);
 /// that observable instead: it names the kind, on the 1st, 2nd, 4th, 8th … such event, with the
 /// running total.
 pub(crate) fn warn_unhandled_kind(site: &str, kind: &DataKind) {
-    let ignored = UNHANDLED_KINDS_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
-    if ignored.is_power_of_two() {
+    if let Some(ignored) = crate::logging::rate_limited(&UNHANDLED_KINDS_IGNORED) {
         tracing::warn!(
             site,
             kind = kind.kind_name(),
@@ -537,8 +536,8 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                 if candle.close_time > event.time_exchange {
                     // Rate-limited: see `LOOKAHEAD_CANDLES_DROPPED`. The drop itself is
                     // unconditional; only the line about it is thinned out.
-                    let dropped = LOOKAHEAD_CANDLES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if dropped.is_power_of_two() {
+                    if let Some(dropped) = crate::logging::rate_limited(&LOOKAHEAD_CANDLES_DROPPED)
+                    {
                         // No instrument field: `InstrumentKey` is unbounded here, and narrowing
                         // this impl to `Debug` keys to name it in a log would be a breaking change
                         // for a downstream key type. The exchange and the two instants identify the
@@ -560,9 +559,9 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                     }) {
                         // Rate-limited like the lookahead drop above. The candle is kept: its
                         // prices stand, and only its spread is read as unknown.
-                        let ignored =
-                            INVALID_CANDLE_SPREADS_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
-                        if ignored.is_power_of_two() {
+                        if let Some(ignored) =
+                            crate::logging::rate_limited(&INVALID_CANDLE_SPREADS_IGNORED)
+                        {
                             tracing::warn!(
                                 exchange = %event.exchange,
                                 close_time = %candle.close_time,
@@ -579,8 +578,7 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                     if matches!(self.sides(self.newest()), Sides::Dropped) {
                         // Rate-limited like the drops above. A bar feed that follows a book which
                         // stopped updating drops it on every candle that closes outside it.
-                        let dropped = BOOK_SIDES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
-                        if dropped.is_power_of_two() {
+                        if let Some(dropped) = crate::logging::rate_limited(&BOOK_SIDES_DROPPED) {
                             tracing::warn!(
                                 exchange = %event.exchange,
                                 close_time = %candle.close_time,
@@ -781,6 +779,7 @@ mod tests {
         subscription::{liquidation::Liquidation, trade::PublicTrade},
     };
     use rustrade_instrument::{Side, instrument::InstrumentIndex};
+    use std::sync::atomic::Ordering;
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_second(secs).unwrap()
