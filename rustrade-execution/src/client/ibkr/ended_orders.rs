@@ -581,7 +581,9 @@ mod tests {
                 action: ibapi::orders::Action::Buy,
                 order_type: Some(ibapi::orders::OrderType::Limit),
                 limit_price: Some(150.0),
-                total_quantity: 10.0,
+                // IB reports a completed order's unfilled part as its total: a 10-share order,
+                // 4 filled, as `tracked` describes it.
+                total_quantity: 6.0,
                 filled_quantity: 4.0,
                 tif: ibapi::orders::TimeInForce::GoodTillCanceled,
                 ..ibapi::orders::Order::default()
@@ -747,7 +749,7 @@ mod tests {
     /// order's size is that plus what filled: a filled order, one cancelled part filled, and one
     /// cancelled unfilled.
     #[test]
-    fn an_untracked_completed_order_s_size_is_its_unfilled_and_filled_parts() {
+    fn an_untracked_completed_orders_size_is_its_unfilled_and_filled_parts() {
         for (status, completed_status, total, filled, size) in [
             (OrderStatusKind::Filled, "Filled Size: 1", 0.0, 1.0, dec!(1)),
             (
