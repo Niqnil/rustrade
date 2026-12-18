@@ -47,7 +47,8 @@
 //! while the weight is near the limit or a short cooldown runs, and records each refusal so
 //! other clients sharing the pool hold back too.
 //!
-//! On HTTP `429` the stream yields [`BinanceDataError::RateLimited`], and on `418` (an IP ban)
+//! On HTTP `429`, or a `403` (Binance's web application firewall limit, or a CDN blocking the
+//! client), the stream yields [`BinanceDataError::RateLimited`], and on `418` (an IP ban)
 //! [`BinanceDataError::IpBanned`], and **ends**: it never retries. The stream is
 //! **resumable**: on either error, wait `retry_after`, then re-invoke
 //! `fetch_candles` with `start` advanced to **1ms past the last `close_time`
@@ -76,7 +77,7 @@ use rust_decimal::Decimal;
 use rustrade_integration::rate_limit::{RequestClass, RequestWeightPool};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Spot REST base URL (`/api/v3/klines`).
 const SPOT_BASE_URL: &str = "https://api.binance.com";
@@ -120,10 +121,13 @@ const WEIGHT_WINDOW: Duration = Duration::from_secs(60);
 /// The header in which Binance reports the IP's request weight used in the current minute, on
 /// both surfaces.
 const USED_WEIGHT_HEADER: &str = "x-mbx-used-weight-1m";
-/// How long a `429` with no `Retry-After` holds the pool's requests back.
+/// How long a `429` or `403` with no `Retry-After` holds the pool's requests back.
 const DEFAULT_THROTTLE_HOLD: Duration = Duration::from_secs(10);
 /// How long a `418` with no `Retry-After` holds the pool's requests back: Binance's shortest ban.
 const DEFAULT_BAN_HOLD: Duration = Duration::from_secs(120);
+/// How much of a `403`'s body is read and logged: enough to tell Binance's WAF answer from a
+/// CDN's block page.
+const FORBIDDEN_LOG_EXCERPT_BYTES: usize = 256;
 
 /// Which Binance REST surface a [`BinanceHistoricalClient`] targets.
 ///
@@ -182,8 +186,10 @@ impl Surface {
 /// - through a cooldown after a refusal, when it has at most 10 s left. With more left, the page
 ///   is not sent, and the stream yields [`BinanceDataError::RateLimited`] and ends.
 ///
-/// After each response it records the weight Binance reports in `x-mbx-used-weight-1m`. A `429`
-/// starts a cooldown for Binance's `Retry-After` (10 s without one) and yields
+/// After each response it records the weight Binance reports in `x-mbx-used-weight-1m`. A `429`,
+/// or a `403` (Binance's web application firewall limit, or a CDN blocking the client: the klines
+/// endpoints need no auth, so a `403` is never an auth failure), starts a cooldown for the
+/// `Retry-After` sent (10 s without one) and yields
 /// [`RateLimited`](BinanceDataError::RateLimited); a `418` (an IP ban) one for its `Retry-After`
 /// (2 minutes without one) and yields [`IpBanned`](BinanceDataError::IpBanned). Either ends the
 /// stream: resume it as the [module docs](self#rate-limits--resumable-backfill) describe.
@@ -346,9 +352,10 @@ impl BinanceHistoricalClient {
     ///
     /// # Errors
     ///
-    /// Each yielded item is a `Result`. On HTTP `429`, or a cooldown too long to wait for (see
-    /// [Rate limits](#rate-limits)), the stream yields [`BinanceDataError::RateLimited`], and on
-    /// `418` [`BinanceDataError::IpBanned`], and ends (resume by re-calling with
+    /// Each yielded item is a `Result`. On HTTP `429` or `403`, or a cooldown too long to wait
+    /// for (see [Rate limits](#rate-limits)), the stream yields
+    /// [`BinanceDataError::RateLimited`], and on `418` [`BinanceDataError::IpBanned`], and
+    /// ends (resume by re-calling with
     /// `start` = last received `close_time` **+ 1ms**, the next candle's open —
     /// resuming exactly at the last `close_time` re-yields that candle, as the
     /// range is `close_time`-inclusive). Other failures surface as
@@ -552,6 +559,25 @@ impl BinanceHistoricalClient {
         if status == StatusCode::IM_A_TEAPOT {
             let retry_after = self.hold(retry_after.unwrap_or(DEFAULT_BAN_HOLD));
             return Err(BinanceDataError::IpBanned { retry_after });
+        }
+        // Binance answers `403` when a request breaks its web application firewall (WAF) limit,
+        // and a CDN in front of it answers `403` when it blocks a client. The klines endpoints
+        // are public, so a `403` here is never an auth failure: it is a limit to back off from.
+        if status == StatusCode::FORBIDDEN {
+            let retry_after = self.hold(retry_after.unwrap_or(DEFAULT_THROTTLE_HOLD));
+            // `RateLimited` carries no message, so log the body it replaces. A CDN's `403` body
+            // can be a whole HTML page: read and log only its start.
+            match read_body_capped(response, FORBIDDEN_LOG_EXCERPT_BYTES).await {
+                Ok(body) => warn!(
+                    %body,
+                    "Binance answered 403 (WAF limit or CDN block); reporting RateLimited"
+                ),
+                Err(error) => warn!(
+                    %error,
+                    "Binance answered 403 (WAF limit or CDN block), body unreadable; reporting RateLimited"
+                ),
+            }
+            return Err(BinanceDataError::RateLimited { retry_after });
         }
 
         // A non-success body is only a diagnostic that `truncate_str` caps for the error message, so
@@ -1197,13 +1223,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_firewall_or_cdn_block_yields_rate_limited_and_holds_the_pool_back() {
+        // Binance's WAF limit and a CDN block both answer 403; a CDN's body is an HTML page,
+        // longer than the excerpt the client reads, and not JSON.
+        let page = format!(
+            "<!DOCTYPE html><html><head><title>403 Forbidden</title></head><body>{}</body></html>",
+            "<p>Request blocked.</p>".repeat(64)
+        );
+        assert!(page.len() > FORBIDDEN_LOG_EXCERPT_BYTES);
+        let (url, server) = spawn_mock(vec![MockResponse {
+            status: 403,
+            retry_after_secs: Some(30),
+            used_weight: None,
+            body: page,
+        }]);
+        let client = BinanceHistoricalClient::spot()
+            .with_base_url(url)
+            .with_pace(Duration::ZERO);
+        let first = first_item(&client).await;
+        assert!(
+            matches!(&first, Some(Err(BinanceDataError::RateLimited { retry_after })) if just_under(*retry_after, 30)),
+            "403 must yield RateLimited with the cooldown's time left, got {first:?}"
+        );
+        assert!(just_under(client.weight_pool().cooldown_remaining(), 30));
+        server.join().expect("mock server panicked");
+    }
+
+    #[tokio::test]
     async fn a_refusal_naming_no_wait_holds_for_the_default() {
         // A zero wait names none.
         for (status, sent, default_secs) in [
             (429, None, 10),
             (418, None, 120),
+            (403, None, 10),
             (429, Some(0), 10),
             (418, Some(0), 120),
+            (403, Some(0), 10),
         ] {
             let (url, server) = spawn_mock(vec![refusal(status, sent)]);
             let client = BinanceHistoricalClient::futures()

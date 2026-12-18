@@ -22,9 +22,11 @@ use std::time::Duration;
 /// `Connector`, not here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinanceDataError {
-    /// Rate limited: Binance refused a page with HTTP `429`, or the client's request-weight pool
-    /// holds a cooldown longer than it sleeps through, so the page was not sent. `retry_after`
-    /// is the time left on the pool's cooldown, which covers the wait Binance sent.
+    /// Rate limited: Binance refused a page with HTTP `429`, or with `403` (its web application
+    /// firewall limit, or a CDN blocking the client), or the client's request-weight pool holds a
+    /// cooldown longer than it sleeps through, so the page was not sent. `retry_after` is the time
+    /// left on the pool's cooldown, which covers the wait Binance sent (10 s when a `429` or
+    /// `403` sent none).
     ///
     /// # Contract
     ///
