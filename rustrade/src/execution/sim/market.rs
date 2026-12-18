@@ -266,6 +266,13 @@ impl VenueMarketUpdate for DataKind {
     /// [`OrderBookL1`], whose levels are absent, and so reports [`MarketDepth::UNKNOWN`] by the
     /// same route.
     ///
+    /// # A candle that quotes the market
+    ///
+    /// Where the snapshot's sides come from a newer candle's
+    /// [`spread`](rustrade_data::subscription::candle::Candle::spread) rather than from the book,
+    /// the book's sizes describe sides the snapshot no longer shows, and a candle says nothing
+    /// about size at its close. The depth is then [`MarketDepth::UNKNOWN`].
+    ///
     /// [`OrderBookL1`]: rustrade_data::subscription::book::OrderBookL1
     fn depth(state: &Self::State) -> MarketDepth {
         fn sized(level: Option<rustrade_data::books::Level>) -> Option<Decimal> {
@@ -274,6 +281,9 @@ impl VenueMarketUpdate for DataKind {
                 .filter(|amount| !amount.is_zero())
         }
 
+        if state.quotes_from_candle() {
+            return MarketDepth::UNKNOWN;
+        }
         MarketDepth::new(sized(state.l1.best_bid), sized(state.l1.best_ask))
     }
 
@@ -466,6 +476,67 @@ mod tests {
             <DataKind as VenueMarketUpdate>::depth(&state),
             MarketDepth::new(None, Some(dec!(7)))
         );
+    }
+
+    /// A book quoted at `Timestamp::MIN` with sizes 4 and 7, then a candle closing at `close_time`
+    /// with `spread`.
+    fn book_then_candle(
+        close_time: Timestamp,
+        spread: Option<Decimal>,
+    ) -> DefaultInstrumentMarketData {
+        DefaultInstrumentMarketData {
+            candle: Some(rustrade_data::subscription::candle::Candle {
+                close_time,
+                open: dec!(100),
+                high: dec!(100),
+                low: dec!(100),
+                close: dec!(100),
+                volume: None,
+                trade_count: None,
+                spread,
+            }),
+            ..book(
+                Some(Level::new(dec!(99), dec!(4))),
+                Some(Level::new(dec!(101), dec!(7))),
+            )
+        }
+    }
+
+    #[test]
+    fn a_newer_candle_that_quotes_the_market_reports_no_size() {
+        let state = book_then_candle(Timestamp::UNIX_EPOCH, Some(dec!(4)));
+
+        assert_eq!(
+            <DataKind as VenueMarketUpdate>::snapshot(&state).best_ask,
+            Some(dec!(102)),
+            "the candle's ask, close 100 plus half its spread of 4, not the book's 101"
+        );
+        assert_eq!(
+            <DataKind as VenueMarketUpdate>::depth(&state),
+            MarketDepth::UNKNOWN,
+            "the book's sizes describe sides the snapshot no longer shows"
+        );
+    }
+
+    #[test]
+    fn a_candle_that_does_not_quote_the_market_leaves_the_book_s_sizes() {
+        let sizes = MarketDepth::new(Some(dec!(4)), Some(dec!(7)));
+        for (state, why) in [
+            (
+                book_then_candle(Timestamp::UNIX_EPOCH, None),
+                "a newer candle with no spread",
+            ),
+            (
+                book_then_candle(Timestamp::MIN, Some(dec!(2))),
+                "a candle with a spread, no newer than the book",
+            ),
+        ] {
+            assert_eq!(
+                <DataKind as VenueMarketUpdate>::depth(&state),
+                sizes,
+                "{why}"
+            );
+        }
     }
 
     #[test]

@@ -232,9 +232,7 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// `process`, and — on a feed carrying candles too — the skew-sized window after each bar close
     /// described above.
     fn price(&self) -> Option<Decimal> {
-        self.leading_candle()
-            .map(|candle| candle.close)
-            .or_else(|| self.tick().map(|(_, price)| price))
+        self.newest().map(Newest::price)
     }
 
     /// Both sides of the L1 book, plus [`price`](Self::price) as the last traded price.
@@ -266,17 +264,16 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// sides, and an earlier candle's spread does not carry over to its close. What stands then is
     /// the L1 book's sides, if one was ever received, or none, and a taker fills at the close.
     fn market_snapshot(&self) -> MarketSnapshot {
-        if let Some(quoted) = self.leading_candle().and_then(|candle| {
-            candle
-                .spread
-                .and_then(|spread| MarketSnapshot::quoted_around(candle.close, spread))
-        }) {
+        let newest = self.newest();
+        if let Some(Newest::Candle(candle)) = newest
+            && let Some(quoted) = candle_quote(candle)
+        {
             return quoted;
         }
         MarketSnapshot {
             best_bid: self.l1.best_bid.map(|level| level.price),
             best_ask: self.l1.best_ask.map(|level| level.price),
-            last_price: self.price(),
+            last_price: newest.map(Newest::price),
         }
     }
 }
@@ -295,8 +292,8 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
 static LOOKAHEAD_CANDLES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Candles whose spread [`DefaultInstrumentMarketData`] read as unknown because it was below zero,
-/// in this process. Rate-limits their warning, as [`LOOKAHEAD_CANDLES_DROPPED`] does.
-static NEGATIVE_CANDLE_SPREADS_IGNORED: AtomicU64 = AtomicU64::new(0);
+/// or too wide to quote around the close, in this process. Rate-limits their warning, as [`LOOKAHEAD_CANDLES_DROPPED`] does.
+static INVALID_CANDLE_SPREADS_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// How many market events of a [`DataKind`] the crate does not handle yet have been ignored,
 /// process-wide; see [`warn_unhandled_kind`].
@@ -323,6 +320,41 @@ pub(crate) fn warn_unhandled_kind(site: &str, kind: &DataKind) {
 }
 
 impl DefaultInstrumentMarketData {
+    /// The newest price input, which [`price`](InstrumentDataState::price) comes from: the candle
+    /// where it is the only input or closes strictly after the tick input's instant, else the
+    /// tick input. An exact tie goes to the tick, since `close_time` is the exclusive period end
+    /// and an observation stamped at that instant belongs to the next period.
+    ///
+    /// The tick input is the L1 book where it has a mid, else the last trade: fixed precedence,
+    /// not recency. It is evaluated once here, so its callers share one reading of it.
+    fn newest(&self) -> Option<Newest<'_>> {
+        // A book that has a mid wins outright, and a book with nothing to say (one-sided, or never
+        // received) falls through to the last trade.
+        let tick = self
+            .l1_price()
+            .map(|price| (self.l1.last_update_time, price))
+            .or_else(|| self.last_traded_price.map(|last| (last.time, last.value)));
+        match (self.candle.as_ref(), tick) {
+            (Some(candle), Some((tick_time, _))) if candle.close_time > tick_time => {
+                Some(Newest::Candle(candle))
+            }
+            (Some(candle), None) => Some(Newest::Candle(candle)),
+            (_, Some((_, price))) => Some(Newest::Tick(price)),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether [`market_snapshot`](InstrumentDataState::market_snapshot) takes its sides from a
+    /// candle's [`spread`](Candle::spread) rather than from the L1 book, so the book's sizes do
+    /// not describe them.
+    pub(crate) fn quotes_from_candle(&self) -> bool {
+        // The candle's own spread first, so a feed without spreads never evaluates the tick input.
+        self.candle
+            .as_ref()
+            .is_some_and(|candle| candle_quote(candle).is_some())
+            && matches!(self.newest(), Some(Newest::Candle(_)))
+    }
+
     /// The [`OrderBookL1`]'s price contribution, or `None` if it has none to make.
     ///
     /// The volume-weighted mid-price, falling back to the plain mid when **both** best levels carry
@@ -330,33 +362,38 @@ impl DefaultInstrumentMarketData {
     /// bulk export, an FX quote tape — produces it on every row, and the weighting is undefined
     /// there while the mid is perfectly well defined. Without the fallback such a feed would mark no
     /// position at all.
-    /// The tick-regime price input and its instant: the L1 book where it has a mid, else the last
-    /// trade. Fixed precedence, not recency: see [`price`](InstrumentDataState::price).
-    fn tick(&self) -> Option<(Timestamp, Decimal)> {
-        // A book that has a mid wins outright, and a book with nothing to say (one-sided, or never
-        // received) falls through to the last trade.
-        self.l1_price()
-            .map(|price| (self.l1.last_update_time, price))
-            .or_else(|| self.last_traded_price.map(|last| (last.time, last.value)))
-    }
-
-    /// The candle [`price`](InstrumentDataState::price) comes from, if it is the newest price
-    /// input: the only one, or closing strictly after the tick input's instant. An exact tie goes
-    /// to the tick, since `close_time` is the exclusive period end and an observation stamped at
-    /// that instant belongs to the next period.
-    fn leading_candle(&self) -> Option<&Candle> {
-        let candle = self.candle.as_ref()?;
-        match self.tick() {
-            Some((tick_time, _)) if candle.close_time <= tick_time => None,
-            _ => Some(candle),
-        }
-    }
-
     fn l1_price(&self) -> Option<Decimal> {
         self.l1
             .volume_weighed_mid_price()
             .or_else(|| self.l1.mid_price())
     }
+}
+
+/// The newest price input of a [`DefaultInstrumentMarketData`]; see
+/// [`newest`](DefaultInstrumentMarketData::newest).
+#[derive(Debug, Clone, Copy)]
+enum Newest<'a> {
+    /// A candle, newer than any tick input.
+    Candle(&'a Candle),
+    /// The tick input's price: the L1 book's mid, else the last trade.
+    Tick(Decimal),
+}
+
+impl Newest<'_> {
+    fn price(self) -> Decimal {
+        match self {
+            Self::Candle(candle) => candle.close,
+            Self::Tick(price) => price,
+        }
+    }
+}
+
+/// The market `candle`'s [`spread`](Candle::spread) quotes around its close, or `None` where it
+/// gives no spread or one that describes no market.
+fn candle_quote(candle: &Candle) -> Option<MarketSnapshot> {
+    candle
+        .spread
+        .and_then(|spread| MarketSnapshot::quoted_around(candle.close, spread))
 }
 
 impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
@@ -462,7 +499,7 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                         // Rate-limited like the lookahead drop above. The candle is kept: its
                         // prices stand, and only its spread is read as unknown.
                         let ignored =
-                            NEGATIVE_CANDLE_SPREADS_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
+                            INVALID_CANDLE_SPREADS_IGNORED.fetch_add(1, Ordering::Relaxed) + 1;
                         if ignored.is_power_of_two() {
                             tracing::warn!(
                                 exchange = %event.exchange,
@@ -470,8 +507,9 @@ impl<InstrumentKey> Processor<&MarketEvent<InstrumentKey, DataKind>>
                                 spread = %candle.spread.unwrap_or_default(),
                                 ignored,
                                 "candle carries a bid/ask spread below zero, which describes no \
-                                 market: its spread is read as unknown. This warning is \
-                                 rate-limited; `ignored` is the running total for the process"
+                                 market, or too wide to quote around its close: its spread is \
+                                 read as unknown. This warning is rate-limited; `ignored` is the \
+                                 running total for the process"
                             );
                         }
                     }
