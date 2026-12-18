@@ -185,8 +185,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the candle was the newest price input, and ranked a book against the candle only through the
   book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
   only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
-  lacked filled in from it. A book stamped at or after the close now gives the sides even when
-  one-sided: its side stands and the other stays missing. `BidAskFillModel` still falls back to
+  lacked filled in from it. A book stamped at or after the close now gives the sides even with one
+  side or neither: a side it has stands, and a side it lacks stays missing. `BidAskFillModel` still falls back to
   the last price for a missing side (#1294).
 
 ## [0.25.0] - 2026-12-15

@@ -263,8 +263,8 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     /// judges it by the candle's own freshness, and a bar reported with zero volume stays stale.
     ///
     /// A book stamped at the candle's close or later gives the sides instead, even with one side
-    /// only, though a one-sided book has no mid to give `price`: the newer book says what the
-    /// market quotes, so its side stands and the side it lacks stays missing. What a fill model
+    /// or neither, though such a book has no mid to give `price`: the newer book says what the
+    /// market quotes, so a side it has stands and a side it lacks stays missing. What a fill model
     /// does with the missing side is its own rule:
     /// [`BidAskFillModel`](rustrade_execution::fill::BidAskFillModel) falls back to `last_price`.
     ///
@@ -449,9 +449,7 @@ impl DefaultInstrumentMarketData {
     /// close or later, or each side it has brackets the close (bid at or below, ask at or above).
     /// A book with no sides has nothing to drop, so it describes it too.
     fn book_describes_market_at(&self, candle: &Candle) -> bool {
-        // A book stamped at the close belongs to the next period, as in `newest`. Checked
-        // explicitly because a one-sided book has no mid, so `newest` ranked the candle against
-        // the last trade instead, and the book itself may be the newer input.
+        // The same boundary as in `sides` and `newest`: a book stamped at the close is newer.
         self.l1.last_update_time >= candle.close_time
             || (self.l1.best_bid.is_none_or(|bid| bid.price <= candle.close)
                 && self.l1.best_ask.is_none_or(|ask| candle.close <= ask.price))
@@ -1102,6 +1100,25 @@ mod tests {
             );
             assert!(data.shows_book_sides(), "{why}");
         }
+
+        // A newer book with neither side quotes nothing, so no side stands.
+        let mut data = DefaultInstrumentMarketData::default();
+        data.process(&event(
+            at(10),
+            candle_with_spread(at(10), dec!(100), dec!(2)),
+        ));
+        data.process(&event(
+            at(20),
+            DataKind::OrderBookL1(OrderBookL1 {
+                last_update_time: at(20),
+                best_bid: None,
+                best_ask: None,
+            }),
+        ));
+        assert_eq!(
+            data.market_snapshot(),
+            MarketSnapshot::new(None, None, Some(dec!(100))),
+        );
 
         // Older than the candle, the book gives way to the candle's quote.
         let mut data = DefaultInstrumentMarketData::default();
