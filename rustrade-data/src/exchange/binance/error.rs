@@ -28,6 +28,10 @@ pub enum BinanceDataError {
     /// left on the pool's cooldown, which covers the wait Binance sent (10 s when a `429` or
     /// `403` sent none).
     ///
+    /// A `403` that comes back on every resume, after waiting `retry_after` in full, is most
+    /// likely a block (a CDN refusing the client's network or region) rather than a limit: the
+    /// caller should stop resuming then, and read the response body the client logs at `warn`.
+    ///
     /// # Contract
     ///
     /// The historical `Stream` **yields this error and ends**; it does not retry. Wait

@@ -568,8 +568,9 @@ impl BinanceHistoricalClient {
             // `RateLimited` carries no message, so log the body it replaces. A CDN's `403` body
             // can be a whole HTML page: read and log only its start.
             match read_body_capped(response, FORBIDDEN_LOG_EXCERPT_BYTES).await {
+                // `Debug` escapes any newline or control character the page carries.
                 Ok(body) => warn!(
-                    %body,
+                    ?body,
                     "Binance answered 403 (WAF limit or CDN block); reporting RateLimited"
                 ),
                 Err(error) => warn!(
@@ -1225,7 +1226,8 @@ mod tests {
     #[tokio::test]
     async fn a_firewall_or_cdn_block_yields_rate_limited_and_holds_the_pool_back() {
         // Binance's WAF limit and a CDN block both answer 403; a CDN's body is an HTML page,
-        // longer than the excerpt the client reads, and not JSON.
+        // longer than the excerpt the client reads. The 403 branch never parses it, so the
+        // mock's JSON content type does not matter.
         let page = format!(
             "<!DOCTYPE html><html><head><title>403 Forbidden</title></head><body>{}</body></html>",
             "<p>Request blocked.</p>".repeat(64)
@@ -1244,6 +1246,33 @@ mod tests {
         assert!(
             matches!(&first, Some(Err(BinanceDataError::RateLimited { retry_after })) if just_under(*retry_after, 30)),
             "403 must yield RateLimited with the cooldown's time left, got {first:?}"
+        );
+        assert!(just_under(client.weight_pool().cooldown_remaining(), 30));
+        server.join().expect("mock server panicked");
+    }
+
+    #[tokio::test]
+    async fn a_block_whose_body_cannot_be_read_still_holds_the_pool_back() {
+        // The 403 promises a longer body than it sends, then closes, so reading the body fails.
+        // The pool is held before the body is read, so the refusal stands regardless.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            stream
+                .write_all(
+                    b"HTTP/1.1 403 X\r\nRetry-After: 30\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<html>",
+                )
+                .unwrap();
+        });
+        let client = BinanceHistoricalClient::spot()
+            .with_base_url(url)
+            .with_pace(Duration::ZERO);
+        let first = first_item(&client).await;
+        assert!(
+            matches!(&first, Some(Err(BinanceDataError::RateLimited { retry_after })) if just_under(*retry_after, 30)),
+            "a 403 must yield RateLimited even when its body cannot be read, got {first:?}"
         );
         assert!(just_under(client.weight_pool().cooldown_remaining(), 30));
         server.join().expect("mock server panicked");
