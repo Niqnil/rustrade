@@ -159,6 +159,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
 
+### Fixed
+
+- **Binance's historical klines client backs off from a `403`** (`rustrade-data`, #1264). Binance
+  answers `403` when a request breaks its web application firewall limit, and a CDN in front of it
+  answers `403` when it blocks a client. `BinanceHistoricalClient` reported either as
+  `BinanceDataError::Api { status: 403, .. }` and started no cooldown, so other clients sharing its
+  weight pool kept sending. It now treats a `403` as it treats a `429`: it holds the pool for the
+  `Retry-After` sent (10 s without one), yields `RateLimited`, and ends the stream, and it logs the
+  start of the response body as a warning. The klines endpoints need no auth, so a `403` there is
+  never an auth failure. Code that matched `Api { status: 403, .. }` should match `RateLimited`.
+
 ## [0.25.0] - 2026-12-15
 
 ### Added
