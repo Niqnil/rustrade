@@ -198,6 +198,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
 
+### Fixed
+
+- **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
+  (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
+  IBKR client took the size from the completed record's `totalQuantity`, but in completed-order
+  reports IB sends the quantity left unfilled there, not the size ordered. A 1000-share order
+  cancelled after 600 filled was reported with quantity 400. The size is now `totalQuantity +
+  filledQuantity`. A filled order, and one cancelled unfilled, came out right before and still do.
+
 ## [0.25.0] - 2026-12-15
 
 ### Added
