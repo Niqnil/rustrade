@@ -306,18 +306,28 @@ fn a_sale_pays_the_sell_side_fee() {
     assert_eq!(balance(&venue, usd()).total, d("11848.70"));
 }
 
-/// Under a bid-ask fill model, a book with no bid gives a sale no price, so nothing is sold and
-/// the position goes on to expiry, where it is exercised whatever it costs.
+/// A book with no bid gives a sale no price, whatever the fill model and however recent the last
+/// trade, so nothing is sold and the position goes on to expiry, where it is exercised whatever it
+/// costs.
 #[test]
 fn a_long_with_no_price_to_sell_at_goes_on_to_expiry() {
+    for model in [
+        SimFillConfig::BidAsk(Default::default()),
+        SimFillConfig::LastPrice(Default::default()),
+    ] {
+        a_long_with_no_bid_goes_on_to_expiry_under(model);
+    }
+}
+
+fn a_long_with_no_bid_goes_on_to_expiry_under(model: SimFillConfig) {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
         selling_out("10000", "0", sell_out())(config);
-        config.fill_model = SimFillConfig::BidAsk(Default::default());
+        config.fill_model = model;
     });
     let ask_only = MarketSnapshot {
         best_bid: None,
         best_ask: Some(d("1.5")),
-        last_price: None,
+        last_price: Some(d("1.4")),
     };
     let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
     let _ = venue.apply_market(&option_name(), MarketObservation::new(ask_only), time(2));

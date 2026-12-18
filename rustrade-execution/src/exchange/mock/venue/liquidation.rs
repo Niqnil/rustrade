@@ -10,7 +10,6 @@ use crate::{
     cash_flow::{CashFlow, CashFlowId, CashFlowKind},
     exchange::mock::account::{Credit, Delivery},
     fee::Liquidity,
-    fill::FillContext,
     margin::{MarginEffect, SpotMarginLiquidation},
     notice::{AccountNotice, NoticeKind},
     order::{id::StrategyId, state::EndReason},
@@ -379,9 +378,7 @@ impl SimulatedVenue {
             (Side::Buy, _) | (Side::Sell, None) => want,
             (Side::Sell, Some(mid)) => want / mid,
         };
-        let reference = self
-            .fill_model
-            .fill_price(&FillContext::new(side, estimate, &snapshot))?;
+        let reference = self.taker_price(side, estimate, &snapshot)?;
         let price = self.slippage.apply(side, reference);
         if price <= Decimal::ZERO {
             return None;

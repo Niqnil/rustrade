@@ -106,6 +106,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A simulated venue gives no price to a taker on the side a one-sided book lacks**
+  (`rustrade-execution`, #1294). A book that quotes offers and no bids has no one to sell to, and the last price says
+  only what traded before. Until now a market sell against it filled at the last price under
+  `SimFillConfig::BidAsk`, and under `Midpoint` and `LastPrice`, and a sell limit at or below the
+  last price counted as marketable and filled. The venue now decides that before asking any fill
+  model, custom ones included:
+  - a market order is refused, naming the missing side ("the book quotes no bid to sell to");
+  - a market order held for the next observation, released into such a book, is cancelled as
+    `EndReason::Unpriceable`;
+  - a limit order does not cross and rests; an immediate-or-cancel one ends unfilled, and a
+    post-only one rests rather than being refused as taking;
+  - a resting order is no longer filled by the last price the venue holds beside a one-sided
+    book, whether or not the queue is modelled. Under `QueueModel::Displayed`, a print at or
+    through its limit still fills it;
+  - an expiring long option with no bid is not sold out and goes on to expiry, and a spot margin
+    liquidation does not trade through a pair whose book lacks the side it would take.
+
+  The side the book does quote trades as before. A market with no book at all, trades alone or bars
+  without a spread, still trades at its last price. `MidpointFillModel` on a one-sided book now
+  fills the quoted side at its touch instead of the last price. New `MarketSnapshot::has_book` and
+  `MarketSnapshot::lacks_counterparty` state the rule.
+
 - **WebSocket connections send small frames without delay** (`rustrade-integration`). Every
   WebSocket opened through `protocol::websocket::connect` or `connect_with_timeout` now sets
   `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca trade-updates

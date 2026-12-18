@@ -640,24 +640,35 @@ fn a_book_that_reaches_the_order_fills_it_whole_whatever_stands_ahead() {
 }
 
 #[test]
-fn a_last_price_no_print_traded_at_fills_no_order_whose_queue_is_known() {
+fn a_held_last_price_beside_a_one_sided_book_fills_no_order_but_a_print_beside_it_does() {
     let mut venue = displayed();
     rest(&mut venue, "known", Side::Buy, "1", "99");
     rest(&mut venue, "unknown", Side::Buy, "1", "98.5");
     assert_eq!(ahead(&venue, "unknown"), None);
 
-    // The offer is gone from the snapshot, and its last price is below both limits: nothing
-    // traded there, so the order with a queue waits, and the one without is judged as ever.
-    let last_only = MarketObservation::new(MarketSnapshot {
+    // The offer is gone from the snapshot, and the last price, below both limits, is one the
+    // venue holds from before. A book with bids and no offers has no one selling: neither order
+    // fills, whether its queue is known or not.
+    let one_sided = |last: &str| MarketSnapshot {
         best_bid: Some(d("99")),
         best_ask: None,
-        last_price: Some(d("98")),
-    })
-    .with_depth(MarketDepth::new(Some(d("10")), None));
-    let events = observe(&mut venue, last_only, time(1));
-
-    assert_eq!(fills(&events), [fill("unknown", "1", "98.5")]);
+        last_price: Some(d(last)),
+    };
+    let held =
+        MarketObservation::new(one_sided("98")).with_depth(MarketDepth::new(Some(d("10")), None));
+    assert!(fills(&observe(&mut venue, held, time(1))).is_empty());
     assert_eq!(ahead(&venue, "known"), some("10"));
+
+    // A print through both limits is a trade, and the queue model takes it as one beside the same
+    // one-sided book.
+    let traded = MarketObservation::new(one_sided("98"))
+        .with_depth(MarketDepth::new(Some(d("10")), None))
+        .with_trade(Some(MarketTrade::new(d("98")).with_size(Some(d("20")))));
+    let events = observe(&mut venue, traded, time(2));
+    assert_eq!(
+        fills(&events),
+        [fill("known", "1", "99"), fill("unknown", "1", "98.5")]
+    );
 }
 
 // --- The book ----------------------------------------------------------------------------------
@@ -1172,23 +1183,40 @@ fn an_order_with_no_known_queue_that_a_print_fills_does_not_hide_a_later_one_eit
 }
 
 #[test]
-fn a_last_price_beside_a_one_sided_book_fills_an_order_with_no_queue_and_not_one_with_a_known_queue()
- {
-    for (queue, fills_whole) in [(QueueModel::Ignored, true), (QueueModel::Displayed, false)] {
-        let mut venue = venue_under(queue, RestingFill::Touch, RestingLiquidity::Unlimited);
-        rest(&mut venue, "buy", Side::Buy, "1", "99");
+fn a_held_last_price_beside_a_one_sided_book_fills_no_order_whatever_the_queue_model() {
+    for queue in [QueueModel::Ignored, QueueModel::Displayed] {
+        for rule in [RestingFill::Touch, RestingFill::TradeThrough] {
+            let mut venue = venue_under(queue, rule, RestingLiquidity::Unlimited);
+            rest(&mut venue, "buy", Side::Buy, "1", "99");
 
-        // No offer is shown, and the last price is the limit: a price held, and no print.
-        let held = MarketObservation::new(MarketSnapshot {
-            best_bid: Some(d("99")),
-            best_ask: None,
-            last_price: Some(d("99")),
-        })
-        .with_depth(MarketDepth::new(Some(d("10")), None));
-        let events = observe(&mut venue, held, time(1));
+            // No offer is shown, and the last price is through the limit: a price held from
+            // before, and no print. The book says no one is selling.
+            let held = MarketObservation::new(MarketSnapshot {
+                best_bid: Some(d("99")),
+                best_ask: None,
+                last_price: Some(d("98")),
+            })
+            .with_depth(MarketDepth::new(Some(d("10")), None));
+            let events = observe(&mut venue, held, time(1));
 
-        assert_eq!(fills(&events).len(), usize::from(fills_whole), "{queue:?}");
+            assert!(fills(&events).is_empty(), "{queue:?} {rule:?}");
+        }
     }
+}
+
+#[test]
+fn a_held_last_price_on_a_feed_with_no_book_still_fills_an_order_with_no_queue() {
+    let mut venue = venue_under(
+        QueueModel::Ignored,
+        RestingFill::Touch,
+        RestingLiquidity::Unlimited,
+    );
+    rest(&mut venue, "buy", Side::Buy, "1", "99");
+
+    // No book at all: the last price is all the venue knows of the market, as on trades alone.
+    let events = observe(&mut venue, MarketObservation::new(traded("99")), time(1));
+
+    assert_eq!(fills(&events), [fill("buy", "1", "99")]);
 }
 
 // --- Corporate actions ---------------------------------------------------------------------------
