@@ -174,11 +174,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passed the last book's bid and ask through, however old, beside a newer candle's close. Under
   `SimFillConfig::BidAsk`, and in marketability and post-only checks, a simulated venue then priced
   against a book that might be days older than the price it marked positions at. Now, when the
-  newest input is a candle with no spread and its close falls outside the older book's bid and ask,
-  the snapshot drops both sides: a taker fills at the close, and the venue reads the book's depth as
-  unknown. A book that still brackets the close keeps its sides, however old, since a quiet book can
-  stay right, and on a connector that stamps its book from the host clock, a candle can close after
-  a book that is still current. Each drop is logged as a warning, rate-limited.
+  newest input is a candle with no usable spread and its close falls outside the older book's bid
+  and ask, the snapshot drops both sides: a taker fills at the close, and the venue reads the book's
+  depth as unknown. A book that still brackets the close keeps its sides, however old, since a quiet
+  book can stay right, and on a connector that stamps its book from the host clock, a candle can
+  close after a book that is still current. A drop is logged as a warning, rate-limited, when the
+  candle or the book that causes it arrives.
 
 ## [0.25.0] - 2026-12-15
 
