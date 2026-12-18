@@ -120,6 +120,29 @@ impl MarketSnapshot {
             _ => None,
         }
     }
+
+    /// Whether this snapshot quotes a book: either side of it, or both.
+    ///
+    /// A snapshot with neither side is a feed with no book, such as trades alone or bars without
+    /// a spread, whose last price is all it knows of the market.
+    pub fn has_book(&self) -> bool {
+        self.best_bid.is_some() || self.best_ask.is_some()
+    }
+
+    /// Whether the book quotes nothing for a taker on `taker` to trade against: the book shows a
+    /// side, but not the one that order takes from (the ask for a buy, the bid for a sell).
+    ///
+    /// A one-sided book is information: a book with offers and no bids has no one to sell to, and
+    /// the last price says what traded before, not what anyone will pay now. So the simulated venue
+    /// gives such an order no price, whatever its fill model: a market order is refused, a limit
+    /// order does not cross, and a resting order is not reached by the last price. A snapshot
+    /// with no book at all lacks nothing here, since its last price is all there is to trade at.
+    pub fn lacks_counterparty(&self, taker: Side) -> bool {
+        match taker {
+            Side::Buy => self.best_ask.is_none() && self.best_bid.is_some(),
+            Side::Sell => self.best_bid.is_none() && self.best_ask.is_some(),
+        }
+    }
 }
 
 /// The prices of one completed bar (candle): what traded first, highest, lowest and last over its
@@ -760,5 +783,33 @@ mod tests {
             MarketSnapshot::new(None, Some(dec!(101)), None).mid_price(),
             None
         );
+    }
+
+    #[test]
+    fn a_book_is_either_side_and_a_last_price_alone_is_none() {
+        assert!(MarketSnapshot::new(Some(dec!(99)), None, None).has_book());
+        assert!(MarketSnapshot::new(None, Some(dec!(101)), None).has_book());
+        assert!(MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), None).has_book());
+        assert!(!MarketSnapshot::new(None, None, Some(dec!(100))).has_book());
+    }
+
+    /// Only a book that quotes the other side lacks a counterparty: one with the side the taker
+    /// needs has it, and a market with no book has only its last price, which it lacks nothing for.
+    #[test]
+    fn a_taker_lacks_a_counterparty_only_where_the_book_quotes_the_other_side_alone() {
+        let last = Some(dec!(100));
+        let bid_only = MarketSnapshot::new(Some(dec!(99)), None, last);
+        let ask_only = MarketSnapshot::new(None, Some(dec!(101)), last);
+        let both = MarketSnapshot::new(Some(dec!(99)), Some(dec!(101)), last);
+        let unbooked = MarketSnapshot::new(None, None, last);
+
+        assert!(bid_only.lacks_counterparty(Side::Buy));
+        assert!(!bid_only.lacks_counterparty(Side::Sell));
+        assert!(ask_only.lacks_counterparty(Side::Sell));
+        assert!(!ask_only.lacks_counterparty(Side::Buy));
+        for side in [Side::Buy, Side::Sell] {
+            assert!(!both.lacks_counterparty(side), "{side:?}");
+            assert!(!unbooked.lacks_counterparty(side), "{side:?}");
+        }
     }
 }

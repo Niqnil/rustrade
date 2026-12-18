@@ -754,11 +754,12 @@ fn a_held_market_order_the_release_cannot_price_is_cancelled_under_either_settin
         let held = venue.open_order(market_order("held", Side::Buy, "1", gtc()));
         assert!(matches!(held.response.state, OrderState::Active(_)));
 
-        // The fresh observation shows a bid and no offer: a buy cannot be priced from it.
+        // The fresh observation shows a bid and no offer: no one is selling, so a buy has no
+        // price, however near the last trade.
         let one_sided = MarketSnapshot {
             best_bid: Some(d("47800")),
             best_ask: None,
-            last_price: None,
+            last_price: Some(d("47850")),
         };
         let events = venue.apply_market(
             &instrument_name(),
