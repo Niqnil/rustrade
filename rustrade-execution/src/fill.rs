@@ -95,6 +95,14 @@ impl<'a> FillContext<'a> {
 /// close is known when deciding, but it is optimistic: it assumes trading at an observed price with
 /// no latency and, unless a model or slippage says otherwise, no cost of crossing.
 ///
+/// # A book that quotes only the other side is not asked
+///
+/// The venue decides whether a fill can happen, and a book with offers and no bids has no one to
+/// sell to: the last price says what traded before, not what anyone will pay now. So the venue
+/// gives a taker whose side of the book is empty, beside a side that is not, no price without
+/// asking the model, whichever model it is (see [`MarketSnapshot::lacks_counterparty`]). A market
+/// with no book at all, trades alone or bars without a spread, is still the model's to price.
+///
 /// # Returns
 ///
 /// `None` when the context carries nothing this model can price from — no prices at all on the
@@ -116,6 +124,10 @@ pub trait FillModel: Debug + Send + Sync {
 ///
 /// Note that with both sides of an L1 book present, `last_price` is the *microprice* rather than
 /// the most recent print; see [`MarketSnapshot`].
+///
+/// It reads the last price ahead of the book, but the venue asks it only where the book has a
+/// side for the order to trade with, or no book at all: a sell on a book with offers and no bids
+/// has no price, whatever this model would give it (see [`FillModel`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize, Serialize,
 )]
@@ -132,8 +144,11 @@ impl FillModel for LastPriceFillModel {
 
 /// Fills at the current best ask (buys) or best bid (sells), crossing the spread as a taker does.
 ///
-/// Falls back to `last_price` when the relevant side of the book is absent. More realistic than
-/// [`LastPriceFillModel`] for strategies that frequently cross the spread.
+/// Falls back to `last_price` when the relevant side of the book is absent. The venue asks it for
+/// such a side only where the market has no book at all, such as trades alone or bars without a
+/// spread: a sell on a book with offers and no bids has no one to sell to, and the venue gives it
+/// no price without asking (see [`FillModel`]). More realistic than [`LastPriceFillModel`] for
+/// strategies that frequently cross the spread.
 ///
 /// On a bar feed with no book, the sides can come from the bar: a driver that is given a bar's
 /// bid/ask spread at its close builds the market as the close less and plus half of it (see
@@ -148,14 +163,16 @@ pub struct BidAskFillModel;
 
 impl FillModel for BidAskFillModel {
     fn fill_price(&self, fill: &FillContext<'_>) -> Option<Decimal> {
-        match fill.side {
-            Side::Buy => fill.market.best_ask.or(fill.market.last_price),
-            Side::Sell => fill.market.best_bid.or(fill.market.last_price),
-        }
+        touch(fill).or(fill.market.last_price)
     }
 }
 
-/// Fills at the midpoint of best bid and best ask, falling back to `last_price`.
+/// Fills at the midpoint of best bid and best ask.
+///
+/// A book with one side has no midpoint. A taker on the side the book quotes fills at its touch,
+/// the only price anyone offers there. Otherwise it falls back to `last_price`, which the venue
+/// asks for only where the market has no book at all: a taker on the side a one-sided book lacks
+/// gets no price without the model being asked (see [`FillModel`]).
 ///
 /// Useful when modelling execution quality between taker (crossing the spread) and maker (resting
 /// at the quote), or when both sides of the book are always present in the backtest feed.
@@ -172,7 +189,19 @@ pub struct MidpointFillModel;
 
 impl FillModel for MidpointFillModel {
     fn fill_price(&self, fill: &FillContext<'_>) -> Option<Decimal> {
-        fill.market.mid_price().or(fill.market.last_price)
+        fill.market
+            .mid_price()
+            .or_else(|| touch(fill))
+            .or(fill.market.last_price)
+    }
+}
+
+/// The price a taker on `fill`'s side trades against at the touch: the best ask for a buy, the
+/// best bid for a sell.
+fn touch(fill: &FillContext<'_>) -> Option<Decimal> {
+    match fill.side {
+        Side::Buy => fill.market.best_ask,
+        Side::Sell => fill.market.best_bid,
     }
 }
 
@@ -953,12 +982,11 @@ pub enum RestingLiquidity {
 /// - a split restated its terms, which leaves the size it recorded in other units.
 ///
 /// # What changes, and what does not
-/// - **On a feed with only a book, it changes no fills,** provided the snapshots carry no last
-///   price. A book reaches an order when the far side is at or through its limit, which is when
-///   the level it queued at is gone, and a shrinking queue fills nothing without a print. A
-///   snapshot with a last price beside a one-sided book, one side missing, is a price held, not
-///   a print: without the queue it can fill an order under [`RestingFill`], and an order with a
-///   known queue is not filled by it.
+/// - **On a feed with only a book, it changes no fills.** A book reaches an order when the far
+///   side is at or through its limit, which is when the level it queued at is gone, and a
+///   shrinking queue fills nothing without a print. A last price beside a book is a price held,
+///   not a print, and fills no resting order with the queue on or off, even where the book
+///   quotes only the order's own side: no one stands on the far side to trade with.
 /// - **On a feed with a book and trades, it adds fills.** Without the queue a print is evidence
 ///   only on a feed that has no book, so a feed whose observations carry both fills a resting
 ///   order only on a book cross. With the queue on, a print at or through an order's limit is
@@ -1299,34 +1327,52 @@ mod tests {
         );
     }
 
-    /// A partial book falls back to the last price, whichever side is missing.
-    ///
-    /// These replace a pair that asserted the *limit* beat a stale `last_price` on a partial book.
-    /// That special case existed only to stop a limit buy filling above its own limit, which is now
-    /// the venue's job — and doing it here was what let the complete-book arm keep filling above a
-    /// limit unnoticed.
+    /// A book with one side has no midpoint: a taker on that side fills at its touch, the only
+    /// price anyone offers there, not at a last price that may sit inside it.
     #[test]
-    fn midpoint_with_only_bid_falls_back_to_last() {
+    fn midpoint_on_a_one_sided_book_fills_the_side_it_quotes_at_the_touch() {
+        let bid_only = snapshot(Some(d("99.5")), None, Some(d("100.0")));
         assert_eq!(
-            MidpointFillModel.fill_price(&FillContext::new(
-                Side::Buy,
-                Decimal::ONE,
-                &snapshot(Some(d("99.5")), None, Some(d("100.0")))
-            )),
-            Some(d("100.0"))
+            MidpointFillModel.fill_price(&FillContext::new(Side::Sell, Decimal::ONE, &bid_only)),
+            Some(d("99.5"))
+        );
+        let ask_only = snapshot(None, Some(d("100.5")), Some(d("100.0")));
+        assert_eq!(
+            MidpointFillModel.fill_price(&FillContext::new(Side::Buy, Decimal::ONE, &ask_only)),
+            Some(d("100.5"))
         );
     }
 
+    /// The models are not the gate: asked directly for the side a one-sided book lacks, each
+    /// falls back to the last price as it always has. The venue never asks them there (see
+    /// [`FillModel`]); its tests pin that.
     #[test]
-    fn midpoint_with_only_ask_falls_back_to_last() {
-        assert_eq!(
-            MidpointFillModel.fill_price(&FillContext::new(
-                Side::Sell,
-                Decimal::ONE,
-                &snapshot(None, Some(d("100.5")), Some(d("100.0")))
-            )),
-            Some(d("100.0"))
-        );
+    fn the_models_leave_a_one_sided_book_to_the_venue() {
+        let ask_only = snapshot(None, Some(d("100.5")), Some(d("100.0")));
+        for model in [
+            SimFillConfig::LastPrice(LastPriceFillModel),
+            SimFillConfig::BidAsk(BidAskFillModel),
+            SimFillConfig::Midpoint(MidpointFillModel),
+        ] {
+            assert_eq!(
+                model.fill_price(&FillContext::new(Side::Sell, Decimal::ONE, &ask_only)),
+                Some(d("100.0")),
+                "{model:?}"
+            );
+        }
+    }
+
+    /// With no book at all, the last price is all there is, and the bid/ask model fills at it.
+    #[test]
+    fn bid_ask_with_no_book_fills_at_the_last_price() {
+        let unbooked = snapshot(None, None, Some(d("100.0")));
+        for side in [Side::Buy, Side::Sell] {
+            assert_eq!(
+                BidAskFillModel.fill_price(&FillContext::new(side, Decimal::ONE, &unbooked)),
+                Some(d("100.0")),
+                "{side:?}"
+            );
+        }
     }
 
     /// A complete book prices at the midpoint even where that sits far from the last print.

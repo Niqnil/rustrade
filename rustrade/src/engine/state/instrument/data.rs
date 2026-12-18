@@ -264,9 +264,10 @@ impl InstrumentDataState for DefaultInstrumentMarketData {
     ///
     /// A book stamped at the candle's close or later gives the sides instead, even with one side
     /// or neither, though such a book has no mid to give `price`: the newer book says what the
-    /// market quotes, so a side it has stands and a side it lacks stays missing. What a fill model
-    /// does with the missing side is its own rule:
-    /// [`BidAskFillModel`](rustrade_execution::fill::BidAskFillModel) falls back to `last_price`.
+    /// market quotes, so a side it has stands and a side it lacks stays missing. A simulated venue
+    /// gives a taker on the missing side no price, whatever its fill model: no one stands there to
+    /// trade with (see
+    /// [`MarketSnapshot::lacks_counterparty`](rustrade_execution::market::MarketSnapshot::lacks_counterparty)).
     ///
     /// A candle's spread is its own: a newer candle with no spread, or one that quotes no market
     /// (below zero, or too wide for `Decimal`), gives no sides, and an earlier candle's spread
