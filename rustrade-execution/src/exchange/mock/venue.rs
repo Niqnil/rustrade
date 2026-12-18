@@ -18535,6 +18535,36 @@ mod tests {
         }
     }
 
+    /// A bar carrying a spread prices a held order from a market that wide around its reference
+    /// price, so a model reading the book crosses half of it; with no spread there is no book,
+    /// and the order fills at the reference itself.
+    #[test]
+    fn a_bid_ask_model_fills_a_held_order_half_the_next_bars_spread_from_its_reference() {
+        for (spread, side, expected) in [
+            (Some("2"), Side::Buy, "103"),
+            (Some("2"), Side::Sell, "101"),
+            (None, Side::Buy, "102"),
+        ] {
+            let mut venue = venue_holding(NextBarPrice::Open, "10000");
+            venue.fill_model = Arc::new(SimFillConfig::BidAsk(BidAskFillModel));
+            let _ = venue.open_order(market_order(
+                "held",
+                side,
+                "1",
+                TimeInForce::ImmediateOrCancel,
+            ));
+
+            let bar = ohlc("102", "110", "98", "108").with_spread(spread.map(d));
+            let events = feed_bar(&mut venue, 2, bar);
+
+            assert_eq!(
+                trade_of(&events[2]).price,
+                d(expected),
+                "a {side:?} with spread {spread:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_tick_between_bars_does_not_release_a_held_order() {
         let mut venue = venue_holding(NextBarPrice::Open, "10000");
