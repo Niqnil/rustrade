@@ -59,6 +59,10 @@ jobs:
         github.event_name == 'push' ||
         github.event.pull_request.head.repo.full_name == github.repository
       )
+    env:
+      # Must match `ci.yml`'s `test` job `env`: rust-cache hashes every `CARGO*` and `RUST*`
+      # variable set when it runs into its key, so any difference misses CI's cache.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -71,9 +75,12 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
+      # Reads CI's test cache, never saves to it: this job builds two packages with one feature,
+      # and saving that under CI's key would leave CI a smaller cache.
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           shared-key: "rustrade-ci-test"
+          save-if: false
 
       # A push or PR runs at any hour, so tests that need the US regular session are skipped here;
       # `alpaca-weekly.yml` runs them in session.
