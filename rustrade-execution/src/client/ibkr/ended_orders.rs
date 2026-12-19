@@ -306,17 +306,19 @@ pub(super) fn ended_order<E>(
         Some(tracked) => tracked.context.clone(),
         None => match order::order_shape_from_ib(&data.order, completed.session_zone.as_ref()) {
             Ok(shape) => {
-                // IB lists a filled order with a total quantity of zero.
-                let quantity = if data.order.total_quantity > 0.0 {
-                    data.order.total_quantity
-                } else {
-                    data.order.filled_quantity
-                };
+                // On a completed order IB's total quantity is the part left unfilled, zero for a
+                // filled order, so the size ordered is that plus the quantity filled.
+                let quantity =
+                    execution::parse_decimal_or_warn(data.order.total_quantity, "total_quantity")
+                        + execution::parse_decimal_or_warn(
+                            data.order.filled_quantity,
+                            "filled_quantity",
+                        );
                 OrderContext {
                     instrument: key.instrument.clone(),
                     side: order::action_to_side(&data.order.action),
                     price: shape.price,
-                    quantity: execution::parse_decimal_or_warn(quantity, "total_quantity"),
+                    quantity,
                     kind: shape.kind,
                     time_in_force: shape.time_in_force,
                     algo: IbAlgoFields::of_ib_order(&data.order),
@@ -579,7 +581,9 @@ mod tests {
                 action: ibapi::orders::Action::Buy,
                 order_type: Some(ibapi::orders::OrderType::Limit),
                 limit_price: Some(150.0),
-                total_quantity: 10.0,
+                // IB reports a completed order's unfilled part as its total: a 10-share order,
+                // 4 filled, as `tracked` describes it.
+                total_quantity: 6.0,
                 filled_quantity: 4.0,
                 tif: ibapi::orders::TimeInForce::GoodTillCanceled,
                 ..ibapi::orders::Order::default()
@@ -739,6 +743,55 @@ mod tests {
             filled.time_exchange,
             "2026-10-07T07:57:32Z".parse::<Timestamp>().unwrap()
         );
+    }
+
+    /// IB lists a completed order's total quantity as the part left unfilled, so an untracked
+    /// order's size is that plus what filled: a filled order, one cancelled part filled, and one
+    /// cancelled unfilled.
+    #[test]
+    fn an_untracked_completed_orders_size_is_its_unfilled_and_filled_parts() {
+        for (status, completed_status, total, filled, size) in [
+            (OrderStatusKind::Filled, "Filled Size: 1", 0.0, 1.0, dec!(1)),
+            (
+                OrderStatusKind::Cancelled,
+                "Cancelled by Trader",
+                400.0,
+                600.0,
+                dec!(1000),
+            ),
+            (
+                OrderStatusKind::Cancelled,
+                "Cancelled by Trader",
+                1000.0,
+                0.0,
+                dec!(1000),
+            ),
+        ] {
+            let mut data = completed(
+                0,
+                "a",
+                status,
+                "20261007 03:57:32 US/Eastern",
+                completed_status,
+            );
+            data.order.total_quantity = total;
+            data.order.filled_quantity = filled;
+            let order = one(data);
+
+            let found = ended(
+                ended_order(
+                    &key("a"),
+                    &order,
+                    None,
+                    &EarlierCompletions::new(),
+                    &OrderClock::default(),
+                    || -> Result<_, ()> { Ok(None) },
+                )
+                .unwrap(),
+            );
+
+            assert_eq!(found.quantity, size, "total {total}, filled {filled}");
+        }
     }
 
     /// IB lists a placement it accepted and then rejected as cancelled, saying so in its
