@@ -116,6 +116,11 @@ derive_more = { workspace = true, optional = true, features = ["display", "const
 prost = { workspace = true, optional = true }
 
 # Each example builds only with the features it uses, so a test build with fewer features skips it.
+# A test binary of its own: it installs a process-default rustls provider.
+[[test]]
+name = "websocket_default_tls_provider"
+required-features = ["protocol"]
+
 [[example]]
 name = "signed_get_request"
 required-features = ["protocol"]

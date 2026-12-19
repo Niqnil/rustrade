@@ -2,13 +2,16 @@
 
 use super::{WebSocket, WsError};
 use crate::error::SocketError;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{
+    HttpConnector,
+    dns::{GaiResolver, Name},
+};
 use rustls::{ClientConfig, crypto::CryptoProvider};
 use std::{
     error::Error as StdError,
     fmt::{self, Debug},
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -200,6 +203,23 @@ async fn establish<R>(request: R, options: &ConnectOptions) -> Result<WebSocket,
 where
     R: IntoClientRequest,
 {
+    establish_via(request, options, GaiResolver::new()).await
+}
+
+/// [`establish`] resolving the host with `resolver`, which tests replace to give a host several
+/// addresses.
+async fn establish_via<R, D>(
+    request: R,
+    options: &ConnectOptions,
+    resolver: D,
+) -> Result<WebSocket, SocketError>
+where
+    R: IntoClientRequest,
+    D: Service<Name> + Clone + Send + Sync + 'static,
+    D::Response: Iterator<Item = SocketAddr>,
+    D::Error: Into<Box<dyn StdError + Send + Sync>>,
+    D::Future: Send,
+{
     let request = request.into_client_request().map_err(websocket_error)?;
     let target = dial_target(request.uri()).map_err(websocket_error)?;
     // Before the dial, so a TLS that cannot be built opens no connection.
@@ -210,7 +230,7 @@ where
         (None, _) => None,
     };
 
-    let mut dialer = HttpConnector::new();
+    let mut dialer = HttpConnector::new_with_resolver(resolver);
     dialer.set_nodelay(true);
     // Also what narrows the destinations to the local address's family: hyper-util filters them
     // only while happy eyeballs is on.
@@ -280,11 +300,13 @@ fn websocket_error(error: WsError) -> SocketError {
     SocketError::WebSocket(Box::new(error))
 }
 
+/// The process's default TLS for `wss://`, once built (see [`default_tls`]).
+static DEFAULT_TLS: OnceCell<Arc<ClientConfig>> = OnceCell::const_new();
+
 /// The default TLS for `wss://`, built on first use (see [`connect_with`] § TLS). A failure is not
 /// kept, so the next connect tries again.
 async fn default_tls() -> Result<Connector, SocketError> {
-    static TLS: OnceCell<Arc<ClientConfig>> = OnceCell::const_new();
-    let config = TLS
+    let config = DEFAULT_TLS
         .get_or_try_init(|| async {
             // On Linux the platform verifier reads the CA certificates from disk.
             tokio::task::spawn_blocking(build_default_tls)
@@ -315,7 +337,7 @@ fn build_default_tls() -> Result<Arc<ClientConfig>, rustls::Error> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
+#[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: a panic is the failure report
 mod tests {
     use super::*;
     use tokio::net::{TcpListener, TcpStream};
@@ -654,6 +676,121 @@ mod tests {
         );
     }
 
+    /// Resolves every name to `addresses`, in order, so a test can give a host several.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct Addresses(Vec<SocketAddr>);
+
+    #[cfg(target_os = "linux")]
+    impl Service<Name> for Addresses {
+        type Response = std::vec::IntoIter<SocketAddr>;
+        type Error = io::Error;
+        type Future = std::future::Ready<Result<Self::Response, io::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: Name) -> Self::Future {
+            std::future::ready(Ok(self.0.clone().into_iter()))
+        }
+    }
+
+    /// An address that drops the SYN of a new connection: a listener whose accept queue the
+    /// returned connections fill. Linux drops a SYN to a full queue rather than refusing it.
+    #[cfg(target_os = "linux")]
+    async fn black_hole(address: SocketAddr) -> (tokio::net::TcpListener, Vec<TcpStream>) {
+        let socket = if address.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }
+        .unwrap();
+        socket.bind(address).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let mut queued = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(address))
+                .await
+            {
+                Ok(connected) => queued.push(connected.unwrap()),
+                // This SYN was dropped: the queue is full.
+                Err(_elapsed) => return (listener, queued),
+            }
+            assert!(queued.len() < 64, "the accept queue never filled");
+        }
+    }
+
+    /// A WebSocket server on `address` that completes one upgrade.
+    #[cfg(target_os = "linux")]
+    async fn upgrade_server(address: SocketAddr) {
+        let listener = TcpListener::bind(address).await.unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = futures::StreamExt::next(&mut websocket).await;
+        });
+    }
+
+    /// Linux only, for [`black_hole`] and the second loopback address `127.0.0.2`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unresponsive_address_leaves_time_for_the_next_one_of_its_family() {
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = live.local_addr().unwrap().port();
+        drop(live);
+        let silent = SocketAddr::from(([127, 0, 0, 2], port));
+        let _black_hole = black_hole(silent).await;
+        upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
+        let options = ConnectOptions::default().with_timeout(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+
+        let result = establish_via(
+            format!("ws://venue.test:{port}"),
+            &options,
+            Addresses(vec![silent, SocketAddr::from(([127, 0, 0, 1], port))]),
+        )
+        .await;
+
+        // The first address has its half of the timeout, then the second connects.
+        assert!(result.is_ok(), "{result:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1800), "{elapsed:?}");
+    }
+
+    /// Linux only, for [`black_hole`]. Needs the IPv6 loopback address.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unresponsive_ipv6_address_lets_ipv4_connect_after_the_happy_eyeballs_delay() {
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = live.local_addr().unwrap().port();
+        drop(live);
+        let silent = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+        let _black_hole = black_hole(silent).await;
+        upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
+        let options = ConnectOptions::default().with_timeout(Duration::from_secs(5));
+        let started = std::time::Instant::now();
+
+        let result = establish_via(
+            format!("ws://venue.test:{port}"),
+            &options,
+            Addresses(vec![silent, SocketAddr::from(([127, 0, 0, 1], port))]),
+        )
+        .await;
+
+        // IPv6, listed first, is tried alone for the delay; then IPv4 joins and connects, long
+        // before IPv6's own bound (the whole timeout, its only address) runs out.
+        assert!(result.is_ok(), "{result:?}");
+        let elapsed = started.elapsed();
+        // The delay the REST clients use too (hyper-util's default).
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
     /// A local endpoint that records the first bytes a client sends (a TLS ClientHello for
     /// `wss://`), then closes the connection.
     async fn hello_recorder() -> (
@@ -672,6 +809,14 @@ mod tests {
             let _ = hello_tx.send(hello);
         });
         (address, hello_rx)
+    }
+
+    /// What [`hello_recorder`] received, failing the test if nothing connected to it.
+    async fn received(hello: tokio::sync::oneshot::Receiver<Vec<u8>>) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(5), hello)
+            .await
+            .expect("nothing connected to the endpoint")
+            .unwrap()
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -700,7 +845,7 @@ mod tests {
             matches!(result, Err(SocketError::WebSocket(_))),
             "{result:?}"
         );
-        let hello = hello.await.unwrap();
+        let hello = received(hello).await;
         assert_eq!(hello.first(), Some(&0x16), "not a TLS handshake record");
         assert!(
             contains(&hello, b"rustrade-test"),
@@ -722,10 +867,12 @@ mod tests {
             matches!(result, Err(SocketError::WebSocket(_))),
             "{result:?}"
         );
-        let hello = hello.await.unwrap();
+        let hello = received(hello).await;
         assert_eq!(hello.first(), Some(&0x16), "not a TLS handshake record");
         assert!(contains(&hello, b"localhost"), "no server name sent");
         assert!(!contains(&hello, b"rustrade-test"));
+        // tokio-tungstenite's own TLS (with no connector) would send the same ClientHello.
+        assert!(DEFAULT_TLS.initialized(), "the default TLS was not used");
     }
 
     #[test]
