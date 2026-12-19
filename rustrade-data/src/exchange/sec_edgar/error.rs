@@ -55,24 +55,24 @@ pub enum SecEdgarError {
     #[error("CIK {cik} files foreign private issuer reports (20-F, 40-F, 6-K), not 10-Q/10-K/8-K")]
     ForeignPrivateIssuer { cik: Cik },
 
-    /// The range starts before `cik` succeeded another registrant, and no CIK passed holds the
-    /// earlier history. A company that reorganises under a new holding company usually moves to
-    /// a new CIK, whose filing history starts at the succession, and the releases before it stay
-    /// under the predecessor's CIK. The result would miss them, so none is returned.
+    /// The range starts before `cik` filed a succession notice (form 8-K12B or 8-K12G3), and no
+    /// CIK passed has a quarterly or annual report filed before it. A company that reorganises
+    /// under a new holding company usually moves to a new CIK, whose filing history starts at the
+    /// succession, and the releases before it stay under the predecessor's CIK. The result would
+    /// miss them, so none is returned.
     ///
-    /// `succeeded_on` is the filing date of the succession notice (form 8-K12B or 8-K12G3)
-    /// `notice`, its accession number. Retry with the predecessor's CIK added, or with the
-    /// range starting on `succeeded_on` to accept the history from the notice on. The notice can
-    /// be filed days after the succession, so a release the successor filed in between is left
-    /// out of that shorter range. The predecessor is named only in the notice's text; EDGAR's
-    /// index does not link the two.
+    /// `notice` is the notice's accession number and `notice_filed_on` its filing date. Retry
+    /// with the predecessor's CIK added, or with the range starting on `notice_filed_on` to accept
+    /// the history from the notice on. The notice can be filed days after the succession, so a
+    /// release the successor filed in between is left out of that shorter range. The predecessor
+    /// is named only in the notice's text; EDGAR's index does not link the two.
     #[error(
-        "CIK {cik} succeeded another registrant on {succeeded_on} (notice {notice}): releases \
-         before that are filed under the predecessor's CIK, which was not passed"
+        "CIK {cik} filed a succession notice ({notice}) on {notice_filed_on}: releases before it \
+         are under its predecessor's CIK, which was not passed"
     )]
     SuccessionGap {
         cik: Cik,
-        succeeded_on: Date,
+        notice_filed_on: Date,
         notice: String,
     },
 }
@@ -209,7 +209,7 @@ mod tests {
         assert!(
             !SecEdgarError::SuccessionGap {
                 cik: Cik::new(1),
-                succeeded_on: jiff::civil::date(2026, 7, 1),
+                notice_filed_on: jiff::civil::date(2026, 7, 1),
                 notice: "0000000001-26-000001".to_owned(),
             }
             .is_transient()

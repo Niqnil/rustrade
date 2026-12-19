@@ -250,7 +250,7 @@ impl SecEdgarClient {
         if let Some((cik, notice)) = Self::uncovered_succession(&indices, from) {
             return Err(SecEdgarError::SuccessionGap {
                 cik,
-                succeeded_on: notice.filed,
+                notice_filed_on: notice.filed,
                 notice: notice.accession_number.clone(),
             });
         }

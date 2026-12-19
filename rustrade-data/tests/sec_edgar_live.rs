@@ -158,15 +158,17 @@ async fn a_reorganised_issuer_reads_across_its_two_ciks_and_reports_the_gap_with
         .await
         .unwrap_err();
     let SecEdgarError::SuccessionGap {
-        cik, succeeded_on, ..
+        cik,
+        notice_filed_on,
+        ..
     } = error
     else {
         panic!("expected a succession gap, got {error:?}");
     };
-    assert_eq!((cik, succeeded_on), (new, date(2026, 7, 1)));
+    assert_eq!((cik, notice_filed_on), (new, date(2026, 7, 1)));
 
     let since = client
-        .earnings_releases(&[new], "XOM", succeeded_on, date(2026, 9, 30))
+        .earnings_releases(&[new], "XOM", notice_filed_on, date(2026, 9, 30))
         .await
         .unwrap();
     let both = client

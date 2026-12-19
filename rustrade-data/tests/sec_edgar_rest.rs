@@ -513,7 +513,7 @@ async fn a_range_before_the_succession_is_refused_with_the_new_cik_alone() {
         error,
         SecEdgarError::SuccessionGap {
             cik: NEW,
-            succeeded_on: date(2026, 4, 23),
+            notice_filed_on: date(2026, 4, 23),
             notice: NOTICE.to_owned(),
         }
     );
@@ -615,27 +615,31 @@ async fn a_notice_after_earlier_reports_on_an_unread_page_is_no_gap() {
 
 #[tokio::test]
 async fn older_pages_are_read_newest_first_across_ciks_until_a_report_covers_the_notice() {
-    // The new CIK's notice is covered by a report on one of the old CIK's pages older than the
-    // range: the newer page holds it, so the older one is never read.
+    // The new CIK, passed first, has an older page from before the succession; the old CIK's
+    // older page is newer and holds the report that covers the notice, so the new CIK's page is
+    // never read.
     let old_recent: [Row<'_>; 2] = [OLD_ROWS[0], OLD_ROWS[1]];
-    let newer = format!("CIK{CIK}-submissions-001.json");
-    let oldest = format!("CIK{CIK}-submissions-002.json");
-    let pages = json!([
-        { "name": oldest, "filingCount": 1, "filingFrom": "2025-10-24", "filingTo": "2025-10-24" },
-        { "name": newer, "filingCount": 2, "filingFrom": "2026-01-28", "filingTo": "2026-02-10" },
+    let new_page = format!("CIK{NEW}-submissions-001.json");
+    let old_page = format!("CIK{CIK}-submissions-001.json");
+    let new_pages = json!([
+        { "name": new_page, "filingCount": 1, "filingFrom": "2025-10-24", "filingTo": "2025-10-24" },
     ]);
+    let old_pages = json!([
+        { "name": old_page, "filingCount": 2, "filingFrom": "2026-01-28", "filingTo": "2026-02-10" },
+    ]);
+    let new_page_rows: [Row<'_>; 1] = [("0000005678-25-000001", "S-4", "2025-10-24", "", "")];
     let server = MockServer::start().await;
-    mount_submissions_of(&server, NEW, submissions(&NEW_ROWS, json!([]), &[])).await;
-    mount_submissions_of(&server, CIK, submissions(&old_recent, pages, &[])).await;
+    mount_submissions_of(&server, NEW, submissions(&NEW_ROWS, new_pages, &[])).await;
+    mount_submissions_of(&server, CIK, submissions(&old_recent, old_pages, &[])).await;
     Mock::given(method("GET"))
-        .and(path(format!("/submissions/{newer}")))
+        .and(path(format!("/submissions/{old_page}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(columns(&OLD_ROWS[2..4], &[])))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/submissions/{oldest}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&OLD_ROWS[4..], &[])))
+        .and(path(format!("/submissions/{new_page}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&new_page_rows, &[])))
         .expect(0)
         .mount(&server)
         .await;
@@ -679,7 +683,7 @@ async fn the_earliest_uncovered_notice_is_named_whatever_the_cik_order() {
             error,
             SecEdgarError::SuccessionGap {
                 cik: EARLIER,
-                succeeded_on: date(2026, 2, 2),
+                notice_filed_on: date(2026, 2, 2),
                 notice: "0000009012-26-000001".to_owned(),
             },
             "{ciks:?}"

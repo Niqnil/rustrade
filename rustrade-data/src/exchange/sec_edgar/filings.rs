@@ -20,8 +20,7 @@ const FOREIGN_FORMS: [&str; 3] = ["20-F", "40-F", "6-K"];
 /// Item 2.02 of Form 8-K, "Results of Operations and Financial Condition".
 const RESULTS_ITEM: &str = "2.02";
 
-/// Quarterly and annual reports of forms SEC retired: small-business filers' (to 2009) and the
-/// annual report that marked a late insider filing (to 2003).
+/// Quarterly and annual reports on forms SEC has retired, such as small-business filers' (to 2009).
 const LEGACY_PERIODIC_FORMS: [&str; 5] = ["10-KSB", "10-QSB", "10-KSB40", "10-K405", "10-KT405"];
 
 /// The notices a successor registrant files when it takes over its predecessor's registration,
