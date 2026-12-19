@@ -622,10 +622,20 @@ async fn older_pages_are_read_newest_first_across_ciks_until_a_report_covers_the
     let new_page = format!("CIK{NEW}-submissions-001.json");
     let old_page = format!("CIK{CIK}-submissions-001.json");
     let new_pages = json!([
-        { "name": new_page, "filingCount": 1, "filingFrom": "2025-10-24", "filingTo": "2025-10-24" },
+        {
+            "name": new_page,
+            "filingCount": 1,
+            "filingFrom": "2025-10-24",
+            "filingTo": "2025-10-24",
+        },
     ]);
     let old_pages = json!([
-        { "name": old_page, "filingCount": 2, "filingFrom": "2026-01-28", "filingTo": "2026-02-10" },
+        {
+            "name": old_page,
+            "filingCount": 2,
+            "filingFrom": "2026-01-28",
+            "filingTo": "2026-02-10",
+        },
     ]);
     let new_page_rows: [Row<'_>; 1] = [("0000005678-25-000001", "S-4", "2025-10-24", "", "")];
     let server = MockServer::start().await;
