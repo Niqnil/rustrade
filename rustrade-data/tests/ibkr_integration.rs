@@ -789,10 +789,12 @@ async fn test_market_stream_option_quotes_delayed() {
     let subscriptions: Vec<_> = calls
         .into_iter()
         .map(|call| {
-            let name = format!(
-                "AAPL {} {}C",
-                call.last_trade_date_or_contract_month, call.strike
-            );
+            let expiry = call
+                .last_trade_date_or_contract_month
+                .as_ref()
+                .expect("a resolved call has an expiry");
+            let strike = call.strike.expect("a resolved call has a strike");
+            let name = format!("AAPL {expiry} {strike}C");
             registry.insert(name.as_str().into(), call);
             IbkrSubscription::quotes(name.clone(), name.as_str().into())
         })
@@ -1154,7 +1156,7 @@ async fn test_contract_resolution() {
     println!("Resolving AAPL contract details...");
 
     // M-5 fix: Wrap blocking call in spawn_blocking for consistency
-    let details = tokio::task::spawn_blocking(move || client.contract_details(&contract))
+    let details = tokio::task::spawn_blocking(move || client.contract_details(&contract).fetch())
         .await
         .expect("task join failed");
 
@@ -1281,6 +1283,7 @@ async fn resolve_aapl_calls_near_the_money(
                     expiration.day() as u8,
                 )
                 .build()
+                .expect("a call built from the live chain is valid")
         })
         .collect()
 }
@@ -1326,10 +1329,11 @@ async fn test_calculate_theoretical_greeks() {
     let option = aapl_call_option().await;
     // Price the option at-the-money (underlying == strike) so the inputs are
     // internally consistent regardless of where AAPL is trading at run time.
-    let underlying_price = option.strike;
+    let strike = option.strike.expect("the call has a strike");
+    let underlying_price = strike;
 
     println!("Calculating theoretical Greeks for AAPL call option...");
-    println!("  Strike: {}", option.strike);
+    println!("  Strike: {strike}");
     println!("  Using volatility: 25% (0.25)");
     println!("  Using underlying price: ${underlying_price:.2}");
 
@@ -1381,11 +1385,12 @@ async fn test_calculate_implied_volatility() {
     // At-the-money (underlying == strike): intrinsic value is zero, so any
     // positive option price yields a well-defined implied volatility. ~5% of
     // the strike is a realistic ATM premium for a near-term option.
-    let underlying_price = option.strike;
-    let option_price = option.strike * 0.05;
+    let strike = option.strike.expect("the call has a strike");
+    let underlying_price = strike;
+    let option_price = strike * 0.05;
 
     println!("Calculating implied volatility for AAPL call option...");
-    println!("  Strike: {}", option.strike);
+    println!("  Strike: {strike}");
     println!("  Using option price: ${option_price:.2}");
     println!("  Using underlying price: ${underlying_price:.2}");
 

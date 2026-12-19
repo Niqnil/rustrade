@@ -17,12 +17,12 @@ use crate::{
     shortability::Shortability,
 };
 use ibapi::{
-    Notice,
     contracts::{SecurityType, tick_types::TickType},
     market_data::{
         MarketDataType,
-        realtime::{TickTypes, generic_tick},
+        realtime::{GenericTick, TickTypes},
     },
+    notices::Notice,
     subscriptions::SubscriptionItem,
 };
 use rust_decimal::Decimal;
@@ -100,11 +100,11 @@ impl ShortabilityClient for IbkrClient {
         let Some(contract) = self.contracts.get_contract(instrument) else {
             return Err(instrument_invalid(instrument, "contract not registered"));
         };
-        if contract.security_type != SecurityType::Stock {
+        if contract.security_type != Some(SecurityType::Stock) {
             return Err(instrument_invalid(
                 instrument,
                 &format!(
-                    "shortability does not apply to security type {}: only a stock is sold \
+                    "shortability does not apply to security type {:?}: only a stock is sold \
                      short by borrowing it",
                     contract.security_type
                 ),
@@ -123,7 +123,7 @@ impl ShortabilityClient for IbkrClient {
                 .map_err(|e| request_error(&instrument, e))?;
             let subscription = client
                 .market_data(&contract)
-                .generic_ticks(&[generic_tick::SHORTABLE])
+                .generic_ticks([GenericTick::SHORTABLE])
                 .subscribe()
                 .map_err(|e| request_error(&instrument, e))?;
             // Dropping the subscription at the end of this closure cancels the request.
@@ -281,6 +281,8 @@ fn read_shortability_ticks(
                 debug!(%notice, "Notice on an IBKR shortability request");
                 ticks.notices.push(notice);
             }
+            // The answer lost ticks: fail it rather than read a level or count from what is left.
+            Some(Ok(SubscriptionItem::Gap(gap))) => return Err(ibapi::Error::Gap(gap)),
             Some(Err(e)) => return Err(e),
             None => break,
         }
@@ -341,7 +343,7 @@ mod tests {
             code,
             message: message.to_owned(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }
     }
 

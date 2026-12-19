@@ -95,9 +95,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Integration tests: panics are the correct failure mode
 
 use ibapi::{
-    accounts::{AccountSummaryResult, AccountSummaryTags, AccountUpdate, types::AccountId},
+    accounts::{AccountId, AccountSummaryResult, AccountSummaryTags, AccountUpdate},
     contracts::{Contract, Currency, Exchange, SecurityType, Symbol},
-    market_data::{MarketDataType, realtime::generic_tick},
+    market_data::{MarketDataType, realtime::GenericTick},
     subscriptions::SubscriptionItem,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -311,7 +311,7 @@ async fn test_contract_registration() {
     // A future with no expiry matches every listed contract month.
     let every_es_month = Contract {
         symbol: Symbol::from("ES"),
-        security_type: SecurityType::Future,
+        security_type: Some(SecurityType::Future),
         exchange: Exchange::from("CME"),
         currency: Currency::from("USD"),
         ..Contract::default()
@@ -498,7 +498,7 @@ async fn test_account_snapshot_positions_match_ib() {
         for update in subscription.timeout_iter_data(Duration::from_secs(10)) {
             match update.expect("positions subscription failed") {
                 ibapi::accounts::PositionUpdate::Position(position) => {
-                    if position.contract.security_type == SecurityType::Stock
+                    if position.contract.security_type == Some(SecurityType::Stock)
                         && position.contract.currency == "USD"
                     {
                         let quantity = rust_decimal::Decimal::try_from(position.position)
@@ -508,7 +508,7 @@ async fn test_account_snapshot_positions_match_ib() {
                             .or_default() += quantity;
                     }
                 }
-                ibapi::accounts::PositionUpdate::PositionEnd => return held,
+                ibapi::accounts::PositionUpdate::End => return held,
             }
         }
         panic!("IB's position listing did not end");
@@ -1957,15 +1957,18 @@ async fn test_a_modify_made_away_is_reported_after_a_restart() {
             .expect("open_orders failed")
             .timeout_iter_data(Duration::from_secs(10))
             .find_map(|item| match item {
-                Ok(Orders::OrderData(data)) if data.order.order_ref == order_ref => Some(data),
+                Ok(Orders::OpenOrder(data)) if data.order.order_ref == order_ref => Some(data),
                 _ => None,
             })
             .expect("the order is listed");
         let mut order = data.order.clone();
         order.limit_price = Some(1.01);
         order.total_quantity = 2.0;
-        println!("Modifying IB order {} to BUY 2 @ $1.01", data.order_id);
-        raw.place_order(data.order_id, &data.contract, &order)
+        println!(
+            "Modifying IB order {} to BUY 2 @ $1.01",
+            data.order.order_id
+        );
+        raw.place_order(data.order.order_id, &data.contract, &order)
             .expect("modify failed")
             .timeout_iter_data(Duration::from_secs(10))
             .any(|item| {
@@ -2708,7 +2711,7 @@ fn test_account_values_raw() {
     let account = AccountId(config.account);
 
     let summary = client
-        .account_summary(&"All".into(), AccountSummaryTags::ALL)
+        .account_summary("All", AccountSummaryTags::ALL)
         .expect("account_summary failed");
     print_until_end(
         "summary",
@@ -2784,12 +2787,12 @@ fn test_event_time_formats_raw() {
     executions.cancel();
 
     let completed = client
-        .completed_orders(false)
+        .completed_orders(ibapi::orders::ApiOnly::No)
         .expect("completed_orders failed");
     let mut count = 0;
     while let Some(item) = completed.next_timeout(Duration::from_secs(10)) {
         match item {
-            Ok(SubscriptionItem::Data(ibapi::orders::Orders::OrderData(data))) => {
+            Ok(SubscriptionItem::Data(data)) => {
                 count += 1;
                 println!(
                     "completed: {:?} {} status {:?} completed_time {:?}",
@@ -2799,7 +2802,6 @@ fn test_event_time_formats_raw() {
                     data.order_state.completed_time
                 );
             }
-            Ok(SubscriptionItem::Data(_)) => {}
             Ok(item) => {
                 println!("completed: {item:?}");
                 break;
@@ -3015,7 +3017,7 @@ fn test_shortability_raw_ticks() {
         let contract = Contract::stock(symbol.as_str()).build();
         let subscription = match client
             .market_data(&contract)
-            .generic_ticks(&[generic_tick::SHORTABLE])
+            .generic_ticks([GenericTick::SHORTABLE])
             .subscribe()
         {
             Ok(subscription) => subscription,
@@ -3076,7 +3078,7 @@ fn listed_algo(order_ref: String) -> Result<(String, Vec<(String, String)>), Str
         .map_err(|error| format!("all_open_orders failed: {error}"))?
         .timeout_iter_data(Duration::from_secs(10))
         .find_map(|item| match item {
-            Ok(ibapi::orders::Orders::OrderData(data)) if data.order.order_ref == order_ref => {
+            Ok(ibapi::orders::Orders::OpenOrder(data)) if data.order.order_ref == order_ref => {
                 Some((
                     data.order.algo_strategy,
                     data.order

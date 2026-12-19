@@ -1,6 +1,6 @@
 //! Trade tick transformation for IB tick-by-tick data.
 //!
-//! Transforms IB's `realtime::Trade` into rustrade's [`PublicTrade`].
+//! Transforms IB's tick-by-tick `TickLast` into rustrade's [`PublicTrade`].
 //!
 //! # Side Field
 //!
@@ -9,7 +9,7 @@
 //! the trade price to concurrent bid/ask quotes.
 
 use crate::{exchange::offset_date_time::utc_from_offset, subscription::trade::PublicTrade};
-use ibapi::market_data::realtime::Trade;
+use ibapi::market_data::TickLast;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use smol_str::{SmolStr, format_smolstr};
@@ -36,10 +36,10 @@ static BAD_SIZE_COUNT: AtomicU64 = AtomicU64::new(0);
 ///
 /// Returns `None` if price or size is NaN/Inf (invalid trade data from IB), or both are zero:
 /// IB marks halts in tick-by-tick data with such a tick, which is not a trade.
-pub fn from_ib_trade(trade: &Trade) -> Option<PublicTrade> {
+pub fn from_ib_trade(trade: &TickLast) -> Option<PublicTrade> {
     if trade.price == 0.0 && trade.size == 0.0 {
         debug!(
-            past_limit = trade.trade_attribute.past_limit,
+            past_limit = trade.attributes.past_limit,
             "IB tick-by-tick tick with zero price and size (a halt marker), skipping"
         );
         return None;
@@ -93,7 +93,7 @@ pub fn from_ib_trade(trade: &Trade) -> Option<PublicTrade> {
 /// `time::OffsetDateTime` (IB's type) and [`Timestamp`] both span years -9999 to 9999, and differ
 /// only in the last day and a bit at each end, which no IB timestamp reaches. The fallback, with a
 /// warning, covers those instants.
-pub fn parse_trade_time(trade: &Trade, now: Timestamp) -> Timestamp {
+pub fn parse_trade_time(trade: &TickLast, now: Timestamp) -> Timestamp {
     utc_from_offset(trade.time).unwrap_or_else(|| {
         warn!(
             unix_timestamp = trade.time.unix_timestamp(),
@@ -116,7 +116,7 @@ pub fn parse_trade_time(trade: &Trade, now: Timestamp) -> Timestamp {
 /// IB populates only seconds, the nanosecond component is effectively zero.
 /// Trades in the same second with identical price and size will produce the
 /// same ID.
-fn generate_trade_id(trade: &Trade) -> SmolStr {
+fn generate_trade_id(trade: &TickLast) -> SmolStr {
     let mut hasher = fnv::FnvHasher::default();
     trade.time.unix_timestamp_nanos().hash(&mut hasher);
     trade.price.to_bits().hash(&mut hasher);
@@ -129,19 +129,19 @@ fn generate_trade_id(trade: &Trade) -> SmolStr {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use ibapi::market_data::realtime::TradeAttribute;
+    use ibapi::market_data::TickAttributeLast;
 
     fn make_offset_datetime(unix_time: i64) -> ::time::OffsetDateTime {
         ::time::OffsetDateTime::from_unix_timestamp(unix_time)
             .unwrap_or(::time::OffsetDateTime::UNIX_EPOCH)
     }
 
-    fn make_trade(unix_time: i64, price: f64, size: f64) -> Trade {
-        Trade {
+    fn make_trade(unix_time: i64, price: f64, size: f64) -> TickLast {
+        TickLast {
             time: make_offset_datetime(unix_time),
             price,
             size,
-            trade_attribute: TradeAttribute {
+            attributes: TickAttributeLast {
                 past_limit: false,
                 unreported: false,
             },
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn skips_a_halt_marker_with_zero_price_and_size() {
         let mut marker = make_trade(1700000000, 0.0, 0.0);
-        marker.trade_attribute.past_limit = true;
+        marker.attributes.past_limit = true;
         assert!(from_ib_trade(&marker).is_none());
 
         // Whatever its flags.

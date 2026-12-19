@@ -11,7 +11,8 @@ use fnv::{FnvHashMap, FnvHashSet};
 use ibapi::{
     contracts::{Contract, TagValue},
     orders::{
-        Action, OcaType, Order, TimeInForce as IbTimeInForce, builder::BracketPrices, order_builder,
+        Action, OcaType, Order, OrderType as IbOrderType, TimeInForce as IbTimeInForce,
+        builder::BracketPrices, order_builder,
     },
 };
 use jiff::{
@@ -598,7 +599,7 @@ impl OrderIdMap {
     /// # Why This Is Needed
     ///
     /// IB does not guarantee event ordering between `OrderStatus("Filled")` and
-    /// `ExecutionData`/`CommissionReport`. For fast-filling orders (especially
+    /// `ExecutionData`/`CommissionAndFeesReport`. For fast-filling orders (especially
     /// market orders), execution data may arrive AFTER the filled status — or
     /// the filled status may not arrive at all. So a `Filled` status frees the
     /// order's client id but keeps its IB-id entry, and an order whose terminal
@@ -755,7 +756,10 @@ pub(crate) fn order_shape_from_ib(
     order: &Order,
     session_zone: Option<&TimeZone>,
 ) -> Result<OrderShape, String> {
-    let order_type = order.order_type.as_str();
+    let order_type = order
+        .order_type
+        .as_ref()
+        .map_or("unreported", IbOrderType::as_str);
     let decimal = |value: Option<f64>, field: &str| -> Result<Decimal, String> {
         let value = value.ok_or_else(|| format!("{order_type} order without {field}"))?;
         Decimal::try_from(value).map_err(|e| format!("{order_type} order's {field} {value}: {e}"))
@@ -1237,7 +1241,7 @@ pub fn build_ib_order(
             // replacement adds nothing our checks above have not done. Same fields as before.
             Order {
                 action,
-                order_type: "STP LMT".to_owned(),
+                order_type: Some(IbOrderType::StopLimit),
                 total_quantity: quantity,
                 limit_price: Some(limit_f64),
                 aux_price: Some(trigger_f64),
@@ -1257,7 +1261,7 @@ pub fn build_ib_order(
                     // trail_stop_price is None, letting IB derive it from market price.
                     Order {
                         action,
-                        order_type: "TRAIL".to_owned(),
+                        order_type: Some(IbOrderType::TrailingStop),
                         total_quantity: quantity,
                         trailing_percent: Some(offset_f64),
                         trail_stop_price: None,
@@ -1269,7 +1273,7 @@ pub fn build_ib_order(
                     // aux_price holds the trailing amount.
                     Order {
                         action,
-                        order_type: "TRAIL".to_owned(),
+                        order_type: Some(IbOrderType::TrailingStop),
                         total_quantity: quantity,
                         aux_price: Some(offset_f64),
                         trail_stop_price: None,
@@ -1315,7 +1319,7 @@ pub fn build_ib_order(
             };
             Order {
                 action,
-                order_type: "TRAIL LIMIT".to_owned(),
+                order_type: Some(IbOrderType::TrailingStopLimit),
                 total_quantity: quantity,
                 aux_price,
                 trailing_percent,
@@ -1892,7 +1896,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Buy);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "MKT");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Market));
     }
 
     #[test]
@@ -1908,7 +1912,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 50.0);
-        assert_eq!(order.order_type, "LMT");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Limit));
     }
 
     #[test]
@@ -2282,7 +2286,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "STP");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Stop));
         assert_eq!(order.aux_price, Some(45.0));
         assert_eq!(order.limit_price, None);
     }
@@ -2302,7 +2306,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "STP LMT");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::StopLimit));
         assert_eq!(order.aux_price, Some(44.0)); // trigger/stop price
         assert_eq!(order.limit_price, Some(45.0)); // limit price
     }
@@ -2324,7 +2328,10 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "TRAIL");
+        assert_eq!(
+            order.order_type,
+            Some(ibapi::orders::OrderType::TrailingStop)
+        );
         assert_eq!(order.trailing_percent, Some(5.0));
         assert_eq!(order.aux_price, None); // percentage uses trailing_percent, not aux_price
         assert_eq!(order.trail_stop_price, None); // let IB derive from market
@@ -2347,7 +2354,10 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "TRAIL");
+        assert_eq!(
+            order.order_type,
+            Some(ibapi::orders::OrderType::TrailingStop)
+        );
         assert_eq!(order.aux_price, Some(2.0)); // absolute uses aux_price
         assert_eq!(order.trailing_percent, None);
         assert_eq!(order.trail_stop_price, None);
@@ -2371,7 +2381,10 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "TRAIL LIMIT");
+        assert_eq!(
+            order.order_type,
+            Some(ibapi::orders::OrderType::TrailingStopLimit)
+        );
         assert_eq!(order.aux_price, Some(2.0)); // trailing amount
         assert_eq!(order.limit_price_offset, Some(0.5)); // limit offset from stop
         assert_eq!(order.trailing_percent, None);
@@ -2397,7 +2410,10 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "TRAIL LIMIT");
+        assert_eq!(
+            order.order_type,
+            Some(ibapi::orders::OrderType::TrailingStopLimit)
+        );
         assert_eq!(order.trailing_percent, Some(5.0));
         assert_eq!(order.limit_price_offset, Some(0.5));
         assert_eq!(order.aux_price, None); // percentage doesn't use aux_price
@@ -2605,7 +2621,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Buy);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "MKT");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Market));
         assert_eq!(order.tif, IbTimeInForce::OnOpen);
     }
 
@@ -2622,7 +2638,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 50.0);
-        assert_eq!(order.order_type, "LMT");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Limit));
         assert_eq!(order.limit_price, Some(150.0));
         assert_eq!(order.tif, IbTimeInForce::OnOpen);
     }
@@ -2641,7 +2657,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(order.order_type, "STP");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Stop));
         assert_eq!(order.aux_price, Some(45.0));
         assert_eq!(order.tif, IbTimeInForce::OnOpen);
     }
@@ -2659,7 +2675,10 @@ mod tests {
 
         assert_eq!(order.action, Action::Buy);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "MOC");
+        assert_eq!(
+            order.order_type,
+            Some(ibapi::orders::OrderType::MarketOnClose)
+        );
     }
 
     #[test]
@@ -2675,7 +2694,10 @@ mod tests {
 
         assert_eq!(order.action, Action::Sell);
         assert_eq!(order.total_quantity, 50.0);
-        assert_eq!(order.order_type, "LOC");
+        assert_eq!(
+            order.order_type,
+            Some(ibapi::orders::OrderType::LimitOnClose)
+        );
         assert_eq!(order.limit_price, Some(150.0));
     }
 
@@ -2778,7 +2800,7 @@ mod tests {
 
         assert_eq!(order.action, Action::Buy);
         assert_eq!(order.total_quantity, 100.0);
-        assert_eq!(order.order_type, "LMT");
+        assert_eq!(order.order_type, Some(ibapi::orders::OrderType::Limit));
         assert_eq!(order.tif, IbTimeInForce::GoodTillDate);
         assert_eq!(order.good_till_date, "20250630-23:59:59");
     }
@@ -2985,15 +3007,15 @@ mod tests {
         .unwrap();
 
         // Parent is limit order
-        assert_eq!(orders[0].order_type, "LMT");
+        assert_eq!(orders[0].order_type, Some(ibapi::orders::OrderType::Limit));
         assert_eq!(orders[0].limit_price, Some(150.0));
 
         // Take profit is limit order
-        assert_eq!(orders[1].order_type, "LMT");
+        assert_eq!(orders[1].order_type, Some(ibapi::orders::OrderType::Limit));
         assert_eq!(orders[1].limit_price, Some(160.0));
 
         // Stop loss is stop order
-        assert_eq!(orders[2].order_type, "STP");
+        assert_eq!(orders[2].order_type, Some(ibapi::orders::OrderType::Stop));
         assert_eq!(orders[2].aux_price, Some(140.0));
     }
 
@@ -3168,7 +3190,7 @@ mod tests {
     #[test]
     fn order_shape_from_ib_reads_ibs_own_good_till_date_form() {
         let order = Order {
-            order_type: "MKT".to_owned(),
+            order_type: Some(ibapi::orders::OrderType::Market),
             tif: IbTimeInForce::GoodTillDate,
             good_till_date: "20261009 16:00:00 US/Eastern".to_owned(),
             ..Order::default()
@@ -3198,7 +3220,7 @@ mod tests {
     #[test]
     fn order_shape_from_ib_refuses_what_this_client_never_sends() {
         let order = |order_type: &str, tif: IbTimeInForce| Order {
-            order_type: order_type.to_owned(),
+            order_type: Some(order_type.parse().unwrap()),
             tif,
             limit_price: Some(1.0),
             ..Order::default()
@@ -3250,7 +3272,7 @@ mod tests {
     #[test]
     fn order_shape_from_ib_reads_a_time_in_force_it_cannot_map_as_unreported() {
         let order = |tif: IbTimeInForce| Order {
-            order_type: "LMT".to_owned(),
+            order_type: Some(ibapi::orders::OrderType::Limit),
             tif,
             limit_price: Some(1.0),
             ..Order::default()
@@ -3289,7 +3311,7 @@ mod tests {
         };
         let listed = |strategy: &str, params: Vec<TagValue>| Order {
             action: Action::Buy,
-            order_type: "LMT".to_owned(),
+            order_type: Some(ibapi::orders::OrderType::Limit),
             total_quantity: 1.0,
             limit_price: Some(101.0),
             tif: IbTimeInForce::Day,
@@ -3361,11 +3383,11 @@ mod tests {
             priority: AdaptivePriority::Normal,
         });
         let combo = Contract {
-            security_type: SecurityType::Spread,
+            security_type: Some(SecurityType::Spread),
             ..Contract::default()
         };
         let stock = Contract {
-            security_type: SecurityType::Stock,
+            security_type: Some(SecurityType::Stock),
             ..Contract::default()
         };
         let ibkr = |options: &IbkrOrderOptions| VenueOrderOptions::Ibkr(options.clone());
@@ -3414,7 +3436,7 @@ mod tests {
         let held = limit_context(Decimal::from(100), Decimal::from(10));
         let modified = Order {
             action: Action::Sell,
-            order_type: "LMT".to_owned(),
+            order_type: Some(ibapi::orders::OrderType::Limit),
             total_quantity: 12.5,
             limit_price: Some(101.25),
             tif: IbTimeInForce::Day,
@@ -3431,7 +3453,7 @@ mod tests {
         assert_eq!(stated.algo, IbAlgoFields::default());
 
         let unreadable = Order {
-            order_type: "REL".to_owned(),
+            order_type: Some(ibapi::orders::OrderType::Relative),
             ..modified.clone()
         };
         assert!(held.with_terms_of(&unreadable, None).is_err());
@@ -3483,7 +3505,7 @@ mod tests {
         };
         let listed = |aux: f64, trail_stop: f64, limit_offset: f64| Order {
             action: Action::Sell,
-            order_type: "TRAIL LIMIT".to_owned(),
+            order_type: Some(IbOrderType::TrailingStopLimit),
             total_quantity: 20_000.0,
             aux_price: Some(aux),
             trail_stop_price: Some(trail_stop),

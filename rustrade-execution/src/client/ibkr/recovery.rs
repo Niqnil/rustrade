@@ -13,9 +13,9 @@
 //!    clock, as a [`VenueClock`] estimates it from the times IB stamped on the executions the
 //!    stream delivered, so a host clock ahead of IB's does not start it after the fills IB
 //!    stamped during the outage.
-//! 2. When the gap closes, meaning `ibapi`'s [`TRANSPORT_RECONNECT_CODE`] notice or TWS's
-//!    1101/1102, it asks TWS for the last seven days of executions and keeps those from the start of the
-//!    gap on ([`RecoveredFills`]).
+//! 2. When the gap closes, meaning a gap `ibapi` reports on the notice stream (its socket
+//!    reconnect) or TWS's 1101/1102, it asks TWS for the last seven days of executions and keeps
+//!    those from the start of the gap on ([`RecoveredFills`]).
 //! 3. It emits them through the stream's [`EventSink`], which drops every trade already delivered
 //!    and reports a correction as one.
 //!
@@ -62,8 +62,8 @@ use crate::{
 };
 use fnv::FnvHashSet;
 use ibapi::{
-    TRANSPORT_RECONNECT_CODE,
     client::blocking::{Client, NoticeStream, Subscription},
+    notices::NoticeEvent,
     orders::{ExecutionData, ExecutionFilter, Executions},
     subscriptions::SubscriptionItem,
 };
@@ -132,21 +132,33 @@ pub(super) enum ConnectivityNotice {
 pub(super) fn classify_notice(code: i32) -> Option<ConnectivityNotice> {
     match code {
         LINK_LOST => Some(ConnectivityNotice::Lost),
-        LINK_RESTORED_DATA_LOST | LINK_RESTORED_DATA_KEPT | TRANSPORT_RECONNECT_CODE => {
-            Some(ConnectivityNotice::Restored)
-        }
+        LINK_RESTORED_DATA_LOST | LINK_RESTORED_DATA_KEPT => Some(ConnectivityNotice::Restored),
         _ => None,
+    }
+}
+
+/// Classify a notice stream event, or `None` for one that says nothing about event delivery.
+///
+/// A notice is classified by its code ([`classify_notice`]). A gap in the notice stream is a
+/// restoration: `ibapi` reports its socket reconnect as one, and any other gap means notices were
+/// lost, so a gap in delivery may have gone unseen. A frame `ibapi` could not deliver says nothing.
+pub(super) fn classify_event(event: &NoticeEvent) -> Option<ConnectivityNotice> {
+    match event {
+        NoticeEvent::Notice(notice) => classify_notice(notice.code),
+        NoticeEvent::Gap(_) => Some(ConnectivityNotice::Restored),
+        NoticeEvent::DroppedFrame(_) => None,
     }
 }
 
 /// Whether `execution` answers an executions request, rather than reporting a fill as it happens.
 ///
 /// TWS tags a live execution with request id `-1`. `ibapi` numbers its own requests upward from
-/// 1,500,000,000. `ibapi` also copies every execution of this client's orders it receives to the
-/// order update stream, including those answering
+/// 1,500,000,000. Before 6.0, `ibapi` also copied every execution of this client's orders it
+/// received to the order update stream, including those answering
 /// [`ExecutionClient::fetch_trades`](crate::client::ExecutionClient::fetch_trades) and fill
-/// recovery, so the stream worker uses this to skip them. Otherwise each such call would replay
-/// every execution of this client's orders in its span onto the stream.
+/// recovery, so each such call replayed every execution in its span onto the stream. `ibapi` 6
+/// delivers those answers only to their request; the stream worker still skips any execution
+/// this matches, so one never reaches the stream twice.
 pub(super) fn is_replayed_execution(execution: &ExecutionData) -> bool {
     execution.request_id > 0
 }
@@ -548,7 +560,7 @@ impl<'a> RecoveredFills<'a> {
                     self.awaiting_commission.add_execution(execution, resolved);
                 }
             }
-            Executions::CommissionReport(report) => {
+            Executions::CommissionAndFeesReport(report) => {
                 if let Some(trade) = self.awaiting_commission.complete_with_commission(&report) {
                     self.trades.push(trade);
                 }
@@ -688,6 +700,10 @@ fn recover_fills(
             Some(Ok(SubscriptionItem::Data(item))) => fills.push(item),
             Some(Ok(SubscriptionItem::Notice(notice))) => {
                 debug!(%notice, "Notice during IBKR fill recovery");
+            }
+            // The answer lost items, so it is incomplete: fail the attempt, to be tried again.
+            Some(Ok(SubscriptionItem::Gap(gap))) => {
+                return Err(RecoveryError::Ibapi(ibapi::Error::Gap(gap)));
             }
             Some(Err(e)) => return Err(RecoveryError::Ibapi(e)),
             // `next_timeout` answers `None` both at the end marker and when the slice runs out.
@@ -919,10 +935,16 @@ fn order_check_due(unchecked: &UncheckedOrders) -> bool {
         .is_some_and(|due| due <= tokio::time::Instant::now())
 }
 
-fn observe_notice(tracker: &mut GapTracker, notice: &ibapi::Notice) {
-    if let Some(kind) = classify_notice(notice.code) {
-        info!(code = notice.code, message = %notice.message, "IBKR connectivity notice");
-        tracker.observe_notice(kind, HostMoment::now());
+fn observe_notice(tracker: &mut GapTracker, event: &NoticeEvent) {
+    match event {
+        // ibapi logs each one at `warn!` itself.
+        NoticeEvent::DroppedFrame(frame) => debug!(%frame, "IB frame ibapi could not deliver"),
+        _ => {
+            if let Some(kind) = classify_event(event) {
+                info!(?event, "IBKR connectivity notice");
+                tracker.observe_notice(kind, HostMoment::now());
+            }
+        }
     }
 }
 
@@ -935,7 +957,7 @@ mod tests {
     use crate::order::report::OrderReport;
     use ibapi::{
         contracts::Contract,
-        orders::{CommissionReport, Execution},
+        orders::{CommissionAndFeesReport, Execution},
     };
     use rust_decimal::Decimal;
     use rustrade_instrument::Side;
@@ -960,14 +982,46 @@ mod tests {
         assert_eq!(classify_notice(1100), Some(ConnectivityNotice::Lost));
         assert_eq!(classify_notice(1101), Some(ConnectivityNotice::Restored));
         assert_eq!(classify_notice(1102), Some(ConnectivityNotice::Restored));
-        assert_eq!(
-            classify_notice(TRANSPORT_RECONNECT_CODE),
-            Some(ConnectivityNotice::Restored)
-        );
         // Farm-status and other unrouted notices say nothing about order-event delivery.
         for code in [2104, 2106, 2158, 1300, 0] {
             assert_eq!(classify_notice(code), None, "code {code}");
         }
+    }
+
+    #[test]
+    fn classify_event_reads_a_notice_by_its_code_and_any_gap_as_a_restoration() {
+        let notice = |code| {
+            NoticeEvent::Notice(ibapi::notices::Notice {
+                request_id: None,
+                code,
+                message: String::new(),
+                error_time: None,
+                advanced_order_reject_json: None,
+            })
+        };
+        assert_eq!(
+            classify_event(&notice(1100)),
+            Some(ConnectivityNotice::Lost)
+        );
+        assert_eq!(
+            classify_event(&notice(1101)),
+            Some(ConnectivityNotice::Restored)
+        );
+        assert_eq!(classify_event(&notice(2104)), None);
+        for gap in [
+            ibapi::subscriptions::Gap::Reconnected,
+            ibapi::subscriptions::Gap::Lagged { skipped: 1 },
+        ] {
+            assert_eq!(
+                classify_event(&NoticeEvent::Gap(gap)),
+                Some(ConnectivityNotice::Restored),
+                "{gap}"
+            );
+        }
+        let frame = ibapi::notices::DroppedFrame::UnknownType {
+            message_id: Some(999),
+        };
+        assert_eq!(classify_event(&NoticeEvent::DroppedFrame(frame)), None);
     }
 
     #[test]
@@ -1073,18 +1127,21 @@ mod tests {
     /// that says nothing about delivery does not.
     #[test]
     fn a_connectivity_notice_reaches_the_tracker() {
-        let notice = |code| ibapi::Notice {
+        let notice = |code| ibapi::notices::Notice {
             request_id: None,
             code,
             message: String::new(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         };
         let mut tracker = GapTracker::new(HostMoment::now());
-        observe_notice(&mut tracker, &notice(2104));
+        observe_notice(&mut tracker, &NoticeEvent::Notice(notice(2104)));
         assert_eq!(tracker.recovery_floor(true, VenueClock::new), None);
 
-        observe_notice(&mut tracker, &notice(LINK_RESTORED_DATA_KEPT));
+        observe_notice(
+            &mut tracker,
+            &NoticeEvent::Notice(notice(LINK_RESTORED_DATA_KEPT)),
+        );
         assert!(tracker.recovery_floor(true, VenueClock::new).is_some());
     }
 
@@ -1379,7 +1436,7 @@ mod tests {
             "executions request did not complete within 7s"
         );
         assert!(matches!(
-            RecoveryError::Ibapi(ibapi::Error::Simple("refused".into())).failure(),
+            RecoveryError::Ibapi(ibapi::Error::InvalidArgument("refused".into())).failure(),
             FillRecoveryFailure::Request(reason) if reason.contains("refused")
         ));
     }
@@ -1632,11 +1689,11 @@ mod tests {
     }
 
     fn commission(exec_id: &str) -> Executions {
-        Executions::CommissionReport(CommissionReport {
+        Executions::CommissionAndFeesReport(CommissionAndFeesReport {
             execution_id: exec_id.to_string(),
-            commission: 1.0,
+            commission_and_fees: 1.0,
             currency: "USD".to_string(),
-            ..CommissionReport::default()
+            ..CommissionAndFeesReport::default()
         })
     }
 
@@ -1689,7 +1746,7 @@ mod tests {
     /// liquidation is reported whatever the scope.
     #[test]
     fn recovered_fills_report_other_clients_by_scope_and_liquidations_always() {
-        let other = |exec_id: &str, perm_id: i64, liquidation: i32| {
+        let other = |exec_id: &str, perm_id: i64, liquidation: bool| {
             let Executions::ExecutionData(mut data) = from_api_client(
                 905,
                 execution(exec_id, IB_ORDER_ID, "20260929 14:00:00 UTC"),
@@ -1697,7 +1754,7 @@ mod tests {
                 unreachable!("an execution")
             };
             data.execution.perm_id = perm_id;
-            data.execution.liquidation = liquidation;
+            data.execution.is_liquidation = liquidation;
             Executions::ExecutionData(data)
         };
         let read = |scope: ExecutionScope| {
@@ -1706,11 +1763,11 @@ mod tests {
             let mut fills =
                 RecoveredFills::new(at("2026-09-29T14:00:00Z"), scope, &contracts, None);
             for item in [
-                other("external", 4242, 0),
+                other("external", 4242, false),
                 commission("external"),
-                other("outside-ib", 0, 0),
+                other("outside-ib", 0, false),
                 commission("outside-ib"),
-                other("liquidated", 4343, 1),
+                other("liquidated", 4343, true),
                 commission("liquidated"),
             ] {
                 fills.push(item);
@@ -1816,7 +1873,7 @@ mod tests {
         assert_eq!(pending.pending_count(), 1);
 
         // The report arriving on the stream afterwards completes it there.
-        let Executions::CommissionReport(report) = commission("late") else {
+        let Executions::CommissionAndFeesReport(report) = commission("late") else {
             unreachable!()
         };
         let trade = pending.complete_with_commission(&report).unwrap();
@@ -1900,12 +1957,12 @@ mod tests {
         let (sink, _rx) = sink();
         let script = Script::new(
             [
-                Ok(SubscriptionItem::Notice(ibapi::Notice {
+                Ok(SubscriptionItem::Notice(ibapi::notices::Notice {
                     request_id: Some(9001),
                     code: 2176,
                     message: "a warning bound to the request".to_string(),
                     error_time: None,
-                    advanced_order_reject_json: String::new(),
+                    advanced_order_reject_json: None,
                 })),
                 // Times that name no zone, read in the session's: one second before the floor,
                 // and at it.

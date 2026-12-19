@@ -106,6 +106,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
+  `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are
+  6.x's, among them the `Contract` that `rustrade-instrument`'s IBKR registry holds:
+  `exchange::ibkr::trades::from_ib_trade` and `parse_trade_time` take an `ibapi` `TickLast` in
+  place of a `Trade`. Removed: `HistoricalTicks::truncation_error`, since a tick request now
+  fails whole rather than returning part of its ticks, and `IbkrBarSource::AggTrades`, which IB
+  has never streamed (it refused it with error 321); crypto candles stream through
+  `IbkrBarSource::Trades`. Behaviour:
+  - **Order sends.** `ibapi` 6 refuses a send while it reconnects with its new `Reconnecting`
+    error, before writing anything, and reports `ConnectionReset` only for a write the drop may
+    have cut off. So an open refused with `Reconnecting` is `NotPlaced::NotSent`, and an open
+    that fails with `ConnectionReset` is now `OrderError::Connectivity`, whose outcome is
+    unknown: the client keeps tracking the order, which TWS may hold. Reads refused with
+    `Reconnecting`, or an open-orders listing refused with the new `TwsLinkLost` while TWS's own
+    link to IB is down, are transient `ConnectivityError`s. A bracket leg whose send failed in a
+    way that may have reached TWS is cancelled with the legs sent before it, and stays tracked
+    (`Open`) if that cancel cannot be sent, as it usually cannot while the connection is down. A
+    bracket whose parent was refused with `Reconnecting` is `NotPlaced::NotSent`, as a single
+    open is.
+  - **Held for a locate.** `ibapi` 6.2 treats IB's notice 404 (a short sale held while shares are
+    located) as a warning and goes on reading the order, so such an open now reports the order's
+    `Submitted` status rather than ending held pending on the notice.
+  - **Lost items.** A market data subscription that reports lost items now ends with
+    `DataError::ConnectionLost`, so the stream reconnects and resubscribes; the account stream's
+    order updates log a gap and read on, with fill recovery covering it; and a listing, amend,
+    shortability or recovery read that reports one fails (an amend's outcome is then unknown).
+  - **CFDs.** A market data or depth subscription that IB ends by naming a CFD's underlying
+    contract fails with `DataError::Socket` naming that contract.
+  - **Timeouts.** `IbkrHistoricalDataConfig::request_timeout: None` still means no timeout, though
+    `ibapi` 6 now bounds its one-shot requests by default. On an `IbkrHistoricalData::from_client`
+    connection, the historical tick fetches are now bounded by the client's own one-shot
+    timeout, as its candle requests were, rather than by 120 s: a client built without one gives
+    them `ibapi`'s 30-minute default.
+  - **Historical ticks.** A tick request's answer comes whole, so an error fails the request. A
+    size TWS did not send now reads as 0.0, where 5.x dropped the tick. Historical trade ids
+    change, so ids stored from 5.x no longer match.
+  - **Option chains.** `fetch_option_chain` with an exchange set is now answered for a futures
+    underlying only; for any other it fails with `DataError::Socket` and sends nothing, where
+    `ibapi` 5 returned an empty chain.
 - **A simulated venue gives no price to a taker on the side a one-sided book lacks**
   (`rustrade-execution`, #1294). A book that quotes offers and no bids has no one to sell to, and the last price says
   only what traded before. Until now a market sell against it filled at the last price under

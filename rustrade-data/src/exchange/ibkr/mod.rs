@@ -136,15 +136,16 @@ use futures::{
 use greeks::GreeksAggregator;
 use ib_clock::IbClock;
 use ibapi::{
-    Notice, RateLimiter, TRANSPORT_RECONNECT_CODE,
+    RateLimiter,
     client::blocking::Client,
     contracts::SecurityType,
     market_data::{
         MarketDataType, TradingHours,
-        historical::{BarSize, HistoricalBarUpdate},
-        realtime::{MarketDepths, TickTypes},
+        historical::{BarSize, HistoricalDataFrame},
+        realtime::{MarketDepths, Reroute, TickTypes},
     },
-    subscriptions::SubscriptionItem,
+    notices::{Notice, NoticeEvent},
+    subscriptions::{Gap, SubscriptionItem},
 };
 use jiff::Timestamp;
 use quotes::QuoteAggregator;
@@ -748,9 +749,11 @@ struct QuoteTicks {
 }
 
 impl QuoteTicks {
-    fn new(security_type: &SecurityType) -> Self {
+    /// A contract with no security type is read as one of a type this crate does not know.
+    fn new(security_type: Option<&SecurityType>) -> Self {
+        let unknown = SecurityType::Unknown(String::new());
         Self {
-            aggregator: QuoteAggregator::new(security_type),
+            aggregator: QuoteAggregator::new(security_type.unwrap_or(&unknown)),
             statuses: status::StatusChanges::default(),
         }
     }
@@ -1111,15 +1114,23 @@ where
                 Err(e) => return worker.fail(e),
             };
 
-            let mut ticks = QuoteTicks::new(&contract.security_type);
+            let mut ticks = QuoteTicks::new(contract.security_type.as_ref());
 
             for item in sub.iter() {
                 let tick = match item {
+                    Ok(SubscriptionItem::Data(TickTypes::Reroute(reroute))) => {
+                        worker.rerouted(&reroute);
+                        break;
+                    }
                     Ok(SubscriptionItem::Data(tick)) => tick,
                     Ok(SubscriptionItem::Notice(notice)) => match worker.notice(&notice) {
                         ControlFlow::Continue(()) => continue,
                         ControlFlow::Break(()) => break,
                     },
+                    Ok(SubscriptionItem::Gap(gap)) => {
+                        worker.gap(gap);
+                        break;
+                    }
                     Err(e) => {
                         worker.fail(e);
                         break;
@@ -1141,6 +1152,14 @@ where
         rows: i32,
         worker: Worker<K>,
     ) -> Result<(), DataError> {
+        // The subscription's 1-20 row range is checked when it is built; this only narrows the
+        // type to the `u16` ibapi takes.
+        let rows = u16::try_from(rows).map_err(|_| {
+            DataError::Socket(format!(
+                "depth subscription {}: {rows} rows is not a row count",
+                worker.instrument
+            ))
+        })?;
         worker.spawn(move |worker| {
             // Default SmartDepth::No: we aggregate into a simple anonymous book
             // without tracking market maker attribution from MarketDepthL2 events.
@@ -1155,6 +1174,10 @@ where
             // data.
             for item in sub.iter() {
                 let depth = match item {
+                    Ok(SubscriptionItem::Data(MarketDepths::Reroute(reroute))) => {
+                        worker.rerouted(&reroute);
+                        break;
+                    }
                     Ok(SubscriptionItem::Data(depth)) => {
                         if matches!(depth, MarketDepths::Reset) {
                             // `aggregator.update` drops the local book and returns
@@ -1170,6 +1193,10 @@ where
                         ControlFlow::Continue(()) => continue,
                         ControlFlow::Break(()) => break,
                     },
+                    Ok(SubscriptionItem::Gap(gap)) => {
+                        worker.gap(gap);
+                        break;
+                    }
                     Err(e) => {
                         worker.fail(e);
                         break;
@@ -1198,7 +1225,7 @@ where
         worker: Worker<K>,
     ) -> Result<(), DataError> {
         worker.spawn(move |worker| {
-            let sub = match client.tick_by_tick(&contract, 0).all_last() {
+            let sub = match client.tick_by_tick(&contract).all_last() {
                 Ok(s) => s,
                 Err(e) => return worker.fail(e),
             };
@@ -1210,6 +1237,10 @@ where
                         ControlFlow::Continue(()) => continue,
                         ControlFlow::Break(()) => break,
                     },
+                    Ok(SubscriptionItem::Gap(gap)) => {
+                        worker.gap(gap);
+                        break;
+                    }
                     Err(e) => {
                         worker.fail(e);
                         break;
@@ -1237,7 +1268,7 @@ where
         contract: ibapi::contracts::Contract,
         worker: Worker<K>,
     ) -> Result<(), DataError> {
-        if contract.security_type != SecurityType::Option {
+        if contract.security_type != Some(SecurityType::Option) {
             return Err(DataError::Socket(format!(
                 "option Greeks subscription requires SecurityType::Option, got {:?} for {}",
                 contract.security_type, worker.instrument
@@ -1254,11 +1285,19 @@ where
 
             for item in sub.iter() {
                 let tick = match item {
+                    Ok(SubscriptionItem::Data(TickTypes::Reroute(reroute))) => {
+                        worker.rerouted(&reroute);
+                        break;
+                    }
                     Ok(SubscriptionItem::Data(tick)) => tick,
                     Ok(SubscriptionItem::Notice(notice)) => match worker.notice(&notice) {
                         ControlFlow::Continue(()) => continue,
                         ControlFlow::Break(()) => break,
                     },
+                    Ok(SubscriptionItem::Gap(gap)) => {
+                        worker.gap(gap);
+                        break;
+                    }
                     Err(e) => {
                         worker.fail(e);
                         break;
@@ -1316,7 +1355,7 @@ where
                 .what_to_show(request.source.into())
                 .duration(duration)
                 .trading_hours(trading_hours)
-                .stream()
+                .subscribe_with_updates()
             {
                 Ok(s) => s,
                 Err(e) => return worker.fail(e),
@@ -1341,7 +1380,7 @@ const CANDLE_IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(60)
 /// What a candle worker reads from its subscription in one look.
 enum Next {
     /// An item IB sent.
-    Item(Result<SubscriptionItem<HistoricalBarUpdate>, ibapi::Error>),
+    Item(Result<SubscriptionItem<HistoricalDataFrame>, ibapi::Error>),
     /// Nothing yet: nothing was queued, or the wait passed without an item.
     Nothing,
     /// The subscription ended: it delivered its end or a terminal error.
@@ -1363,7 +1402,7 @@ trait BarFeed {
     fn next_within(&self, wait: std::time::Duration) -> Next;
 }
 
-impl BarFeed for ibapi::subscriptions::sync::Subscription<HistoricalBarUpdate> {
+impl BarFeed for ibapi::client::blocking::Subscription<HistoricalDataFrame> {
     fn next_now(&self) -> Next {
         next_from(self.try_next(), self.is_terminated(), true)
     }
@@ -1378,9 +1417,9 @@ impl BarFeed for ibapi::subscriptions::sync::Subscription<HistoricalBarUpdate> {
 /// What a look at a subscription returned, as a [`Next`]: `item`, else whether the subscription
 /// is `terminated`, else whether the look `waited_out` its wait. `ibapi` returns nothing before
 /// the wait is out, from a subscription it has not ended, only when the channel has closed (as
-/// read in `ibapi` 5.7's source: recheck on an upgrade).
+/// read in `ibapi` 6.2's source: recheck on an upgrade).
 fn next_from(
-    item: Option<Result<SubscriptionItem<HistoricalBarUpdate>, ibapi::Error>>,
+    item: Option<Result<SubscriptionItem<HistoricalDataFrame>, ibapi::Error>>,
     terminated: bool,
     waited_out: bool,
 ) -> Next {
@@ -1449,16 +1488,20 @@ where
             };
             let now = ib_now();
             match next {
-                Next::Item(Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(data)))) => {
-                    let bars = data.bars.into_iter().filter_map(|bar| self.dated(bar));
+                Next::Item(Ok(SubscriptionItem::Data(HistoricalDataFrame::Bars(bars)))) => {
+                    let bars = bars.into_iter().filter_map(|bar| self.dated(bar));
                     assembler.on_history(bars, now, &mut out);
                 }
-                Next::Item(Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(bar)))) => {
+                Next::Item(Ok(SubscriptionItem::Data(HistoricalDataFrame::Update(bar)))) => {
                     if let Some((open, bar)) = self.dated(bar) {
                         assembler.on_update(open, bar, now, &mut out);
                     }
                 }
-                Next::Item(Ok(SubscriptionItem::Data(HistoricalBarUpdate::End { .. }))) => {}
+                Next::Item(Ok(SubscriptionItem::Data(HistoricalDataFrame::End { .. }))) => {}
+                Next::Item(Ok(SubscriptionItem::Gap(gap))) => {
+                    self.gap(gap);
+                    break;
+                }
                 Next::Item(Ok(SubscriptionItem::Notice(notice))) => {
                     if self.candle_notice(&notice).is_break() {
                         break;
@@ -1519,16 +1562,15 @@ struct NoticeWatcher<K> {
 }
 
 impl<K> NoticeWatcher<K> {
-    /// Read `notices` until one ends the connection ([`link_notice`]) or they end, and report the
+    /// Read `events` until one ends the connection ([`link_event`]) or they end, and report the
     /// loss either way, unless the connection's own close ended them.
-    fn watch(self, notices: impl IntoIterator<Item = Notice>) {
-        for notice in notices {
+    fn watch(self, events: impl IntoIterator<Item = NoticeEvent>) {
+        for event in events {
             // A closing connection's notices change nothing: the next connection may be open.
             if self.closing.load(Ordering::Acquire) {
                 return;
             }
-            info!(code = notice.code, message = %notice.message, "IB notice");
-            if let Some(reason) = link_notice(&notice, &self.link_down, self.down_at_open) {
+            if let Some(reason) = link_event(&event, &self.link_down, self.down_at_open) {
                 self.report_lost(reason);
                 return;
             }
@@ -1552,6 +1594,34 @@ impl<K> NoticeWatcher<K> {
     }
 }
 
+/// Why a global notice stream `event` ends the connection, if it does, logging it and updating
+/// `link_down` as [`link_notice`] does.
+///
+/// - A notice ends it as [`link_notice`] says.
+/// - A gap ends it: on `ibapi`'s own socket reconnect every subscription on the socket ended, and
+///   any other gap means notices were lost, so the link state can't be trusted.
+/// - A frame `ibapi` could not deliver is logged and ends nothing.
+fn link_event(event: &NoticeEvent, link_down: &AtomicBool, down_at_open: bool) -> Option<String> {
+    match event {
+        NoticeEvent::Notice(notice) => {
+            info!(code = notice.code, message = %notice.message, "IB notice");
+            link_notice(notice, link_down, down_at_open)
+        }
+        NoticeEvent::Gap(Gap::Reconnected) => Some(
+            "ibapi reconnected the socket to TWS/Gateway, which ended every subscription"
+                .to_owned(),
+        ),
+        NoticeEvent::Gap(gap) => Some(format!(
+            "the IB notice stream has a gap ({gap}), so the link state is unknown"
+        )),
+        // ibapi logs each one at `warn!` itself.
+        NoticeEvent::DroppedFrame(frame) => {
+            debug!(%frame, "IB frame ibapi could not deliver");
+            None
+        }
+    }
+}
+
 /// Why global `notice` ends the connection, if it does, updating `link_down`, the stream's view
 /// of whether TWS/Gateway's link to IB's servers is down. `down_at_open` says whether it was down
 /// when this connection made its subscriptions.
@@ -1561,7 +1631,6 @@ impl<K> NoticeWatcher<K> {
 /// - 1101 (restored, subscriptions lost) ends it.
 /// - 1102 (restored, subscriptions kept) ends it only if its subscriptions were made while the
 ///   link was down, so that they are made again with the link up.
-/// - `ibapi`'s own socket reconnect ends it: every subscription on the socket ended.
 fn link_notice(notice: &Notice, link_down: &AtomicBool, down_at_open: bool) -> Option<String> {
     let what = match notice.code {
         codes::LINK_LOST => {
@@ -1579,9 +1648,6 @@ fn link_notice(notice: &Notice, link_down: &AtomicBool, down_at_open: bool) -> O
             }
             "TWS/Gateway regained its link to IB's servers, and this connection's subscriptions \
              were made while it was down"
-        }
-        TRANSPORT_RECONNECT_CODE => {
-            "ibapi reconnected the socket to TWS/Gateway, which ended every subscription"
         }
         _ => return None,
     };
@@ -1751,6 +1817,39 @@ where
     /// connection, unless the connection's own close has begun, as for [`fail`](Self::fail).
     fn channel_closed(&self) {
         let reason = "the subscription's channel closed without an end or an error";
+        if !self.closed_by_connection(&reason) {
+            self.report_lost(&reason);
+        }
+    }
+
+    /// End the worker because IB ended its subscription, to a CFD, with `reroute`: the underlying
+    /// contract to request instead. Send it as a [`DataError::Socket`] naming that contract, unless
+    /// the connection's own close has begun, as for [`fail`](Self::fail).
+    fn rerouted(&self, reroute: &Reroute) {
+        let stage = self.stage;
+        let message = format!(
+            "{stage} subscription {}: IB ended it and named the CFD's underlying to request \
+             instead, contract {} on {}",
+            self.instrument, reroute.contract_id, reroute.exchange
+        );
+        if !self.closed_by_connection(&message) {
+            error!(
+                instrument = %self.instrument,
+                contract_id = reroute.contract_id,
+                exchange = %reroute.exchange,
+                "{stage} subscription rerouted"
+            );
+            let _ = self.tx.send(Err(DataError::Socket(message)).into());
+        }
+    }
+
+    /// End the worker because its subscription reports a `gap`, items it lost: send
+    /// [`DataError::ConnectionLost`], so that the stream makes a new connection and its
+    /// subscriptions start afresh, unless the connection's own close has begun, as for
+    /// [`fail`](Self::fail). A plain subscription on `ibapi`'s blocking client reports none today:
+    /// its queues are unbounded, and a reconnect ends it with an error.
+    fn gap(&self, gap: Gap) {
+        let reason = format!("the subscription lost items ({gap})");
         if !self.closed_by_connection(&reason) {
             self.report_lost(&reason);
         }
@@ -1937,7 +2036,7 @@ mod tests {
 
         #[test]
         fn a_halted_tick_is_a_status_stamped_when_received() {
-            let mut ticks = QuoteTicks::new(&SecurityType::Stock);
+            let mut ticks = QuoteTicks::new(Some(&SecurityType::Stock));
 
             let event = ticks.update(&halted(1.0), at(5));
 
@@ -1951,7 +2050,7 @@ mod tests {
 
         #[test]
         fn a_repeated_halted_tick_makes_no_event() {
-            let mut ticks = QuoteTicks::new(&SecurityType::Stock);
+            let mut ticks = QuoteTicks::new(Some(&SecurityType::Stock));
             ticks.update(&halted(1.0), at(5));
 
             assert_eq!(ticks.update(&halted(1.0), at(6)), None);
@@ -1959,7 +2058,7 @@ mod tests {
 
         #[test]
         fn a_price_tick_is_a_quote_and_a_halted_tick_leaves_it_alone() {
-            let mut ticks = QuoteTicks::new(&SecurityType::Stock);
+            let mut ticks = QuoteTicks::new(Some(&SecurityType::Stock));
             ticks.update(&halted(0.0), at(5));
 
             let (_, kind) = ticks.update(&bid(100.5), at(6)).unwrap();
@@ -2025,8 +2124,48 @@ mod tests {
             code,
             message: message.to_owned(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }
+    }
+
+    /// A subscription that lost items ends with the connection lost, so the stream starts its
+    /// subscriptions afresh, unless the connection's own close explains it.
+    #[test]
+    fn a_subscription_gap_reports_the_connection_lost() {
+        let lost = |closing| {
+            let (worker, mut rx) = worker("AAPL", closing);
+            worker.gap(Gap::Lagged { skipped: 3 });
+            rx.try_recv().ok()
+        };
+        assert!(matches!(
+            lost(false),
+            Some(Err(DataError::ConnectionLost { exchange: ExchangeId::Ibkr, reason }))
+                if reason.starts_with("quotes subscription AAPL: ")
+                    && reason.contains("lost items")
+        ));
+        assert!(lost(true).is_none());
+    }
+
+    /// A subscription IB reroutes to a CFD's underlying fails naming that contract, unless the
+    /// connection's own close explains its end.
+    #[test]
+    fn a_rerouted_subscription_names_the_underlying_to_request() {
+        let reroute = Reroute {
+            contract_id: 265598,
+            exchange: "SMART".to_owned(),
+        };
+        let sent = |closing| {
+            let (worker, mut rx) = worker("AAPL", closing);
+            worker.rerouted(&reroute);
+            rx.try_recv().ok()
+        };
+        assert!(matches!(
+            sent(false),
+            Some(Err(DataError::Socket(reason)))
+                if reason.starts_with("quotes subscription AAPL: ")
+                    && reason.contains("contract 265598 on SMART")
+        ));
+        assert!(sent(true).is_none());
     }
 
     #[test]
@@ -2091,7 +2230,7 @@ mod tests {
             link_down: link_down.clone(),
             down_at_open: link_down.load(Ordering::Acquire),
         }
-        .watch(notices);
+        .watch(notices.into_iter().map(NoticeEvent::Notice));
         std::iter::from_fn(|| rx.try_recv().ok())
             .map(|item| item.expect_err("a watcher sends only errors"))
             .collect()
@@ -2144,11 +2283,47 @@ mod tests {
         assert!(!down);
     }
 
+    /// Why `event` ends a connection, given the link state before it, and the link state after it.
+    fn link_after_event(event: NoticeEvent, down_before: bool) -> (Option<String>, bool) {
+        let link_down = AtomicBool::new(down_before);
+        let ends = link_event(&event, &link_down, false);
+        (ends, link_down.load(Ordering::Acquire))
+    }
+
     #[test]
     fn ibapis_own_socket_reconnect_ends_the_connection() {
-        let (ends, down) = link_after(TRANSPORT_RECONNECT_CODE, false, false);
+        let (ends, down) = link_after_event(NoticeEvent::Gap(Gap::Reconnected), false);
         assert!(ends.expect("ends").contains("ended every subscription"));
         assert!(!down);
+    }
+
+    #[test]
+    fn any_other_gap_in_the_notices_ends_the_connection() {
+        let (ends, down) = link_after_event(NoticeEvent::Gap(Gap::Lagged { skipped: 3 }), true);
+        assert!(ends.expect("ends").contains("link state is unknown"));
+        assert!(
+            down,
+            "the link state is left for the next connection's notices"
+        );
+    }
+
+    #[test]
+    fn a_notice_event_is_read_as_its_notice() {
+        let (ends, down) =
+            link_after_event(NoticeEvent::Notice(global_notice(1100, "lost")), false);
+        assert!(ends.expect("ends").contains("(1100 lost)"));
+        assert!(down);
+    }
+
+    #[test]
+    fn a_dropped_frame_ends_nothing() {
+        let frame = ibapi::notices::DroppedFrame::UnknownType {
+            message_id: Some(999),
+        };
+        assert_eq!(
+            link_after_event(NoticeEvent::DroppedFrame(frame), true),
+            (None, true)
+        );
     }
 
     #[test]
@@ -2616,7 +2791,7 @@ mod tests {
 
     #[test]
     fn another_connect_failure_is_a_socket_error_naming_the_connect() {
-        let error = ibapi::Error::Simple("connection refused".to_owned());
+        let error = ibapi::Error::InvalidArgument("connection refused".to_owned());
         let expected = format!("IB connect: {error}");
 
         assert_eq!(connect_error(error), DataError::Socket(expected));
@@ -2813,9 +2988,9 @@ mod tests {
             high: 101.0,
             low: 99.0,
             close,
-            volume: 1_000.0,
-            wap: 100.25,
-            count: 12,
+            volume: Some(1_000.0),
+            wap: Some(100.25),
+            count: Some(12),
         }
     }
 
@@ -3117,17 +3292,11 @@ mod tests {
     }
 
     fn history(bars: Vec<ibapi::market_data::historical::Bar>) -> Next {
-        Next::Item(Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(
-            ibapi::market_data::historical::HistoricalData {
-                start: time::OffsetDateTime::UNIX_EPOCH,
-                end: time::OffsetDateTime::UNIX_EPOCH,
-                bars,
-            },
-        ))))
+        Next::Item(Ok(SubscriptionItem::Data(HistoricalDataFrame::Bars(bars))))
     }
 
     fn update(bar: ibapi::market_data::historical::Bar) -> Next {
-        Next::Item(Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(bar))))
+        Next::Item(Ok(SubscriptionItem::Data(HistoricalDataFrame::Update(bar))))
     }
 
     fn candle_notice_item(code: i32, message: &str) -> Next {
@@ -3334,7 +3503,7 @@ mod tests {
                 ),
                 queued(
                     t(2),
-                    Next::Item(Ok(SubscriptionItem::Data(HistoricalBarUpdate::End {
+                    Next::Item(Ok(SubscriptionItem::Data(HistoricalDataFrame::End {
                         start: time::OffsetDateTime::UNIX_EPOCH,
                         end: time::OffsetDateTime::UNIX_EPOCH,
                     }))),
