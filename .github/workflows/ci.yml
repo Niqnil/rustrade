@@ -233,6 +233,9 @@ jobs:
     # that compile under 2 GB at full debug (measured locally), so they should now be a saving
     # rather than what keeps the job alive. This is a profile setting, not a rustflag, so
     # `.cargo/config.toml`'s mold and `split-debuginfo` flags still apply.
+    #
+    # Every job that restores this job's cache (`shared-key: "rustrade-ci-test"`) copies this `env`,
+    # because rust-cache hashes `CARGO*` and `RUST*` variables into its key: change them together.
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
