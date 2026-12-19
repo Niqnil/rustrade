@@ -20,6 +20,10 @@ const FOREIGN_FORMS: [&str; 3] = ["20-F", "40-F", "6-K"];
 /// Item 2.02 of Form 8-K, "Results of Operations and Financial Condition".
 const RESULTS_ITEM: &str = "2.02";
 
+/// The notices a successor registrant files when it takes over its predecessor's registration,
+/// as a new holding company does: under Exchange Act Rule 12b-2 (8-K12B) or 12g-3 (8-K12G3).
+const SUCCESSION_FORMS: [&str; 2] = ["8-K12B", "8-K12G3"];
+
 /// The regular session of the US equity exchanges, New York time.
 const SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
 const SESSION_CLOSE: Time = jiff::civil::time(16, 0, 0, 0);
@@ -173,10 +177,7 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
         }
     }
     if periods.is_empty() {
-        let foreign = filings
-            .iter()
-            .any(|f| FOREIGN_FORMS.contains(&f.form.trim_end_matches("/A")));
-        return if foreign {
+        return if files_foreign_reports(filings) {
             Releases::ForeignPrivateIssuer
         } else {
             Releases::Paired(Vec::new())
@@ -210,6 +211,43 @@ pub(crate) fn releases(filings: &[Filing]) -> Releases<'_> {
         })
         .collect();
     Releases::Paired(paired)
+}
+
+/// Whether `filings` hold a foreign private issuer's reports (20-F, 40-F, 6-K, or an amendment).
+pub(crate) fn files_foreign_reports(filings: &[Filing]) -> bool {
+    filings
+        .iter()
+        .any(|f| FOREIGN_FORMS.contains(&f.form.trim_end_matches("/A")))
+}
+
+/// The filing date of the earliest quarterly or annual report among `filings`: where a company's
+/// reporting history in them starts.
+pub(crate) fn first_report_filed<'a>(
+    filings: impl IntoIterator<Item = &'a Filing>,
+) -> Option<Date> {
+    filings
+        .into_iter()
+        .filter(|f| PERIODIC_FORMS.contains(&f.form.as_str()))
+        .map(|f| f.filed)
+        .min()
+}
+
+/// The earliest succession notice in `own`, one company's filings, that is filed after `from`
+/// with no quarterly or annual report filed before it: `first_report_filed` is the first report
+/// among every company read for the same entity.
+///
+/// Such a notice starts a successor's reporting history, which a range starting before it does
+/// not cover. A company that keeps its registration through a reorganisation can file a notice
+/// too, but its earlier reports precede it.
+pub(crate) fn uncovered_succession(
+    own: &[Filing],
+    first_report_filed: Option<Date>,
+    from: Date,
+) -> Option<&Filing> {
+    own.iter()
+        .filter(|f| SUCCESSION_FORMS.contains(&f.form.as_str()) && f.filed > from)
+        .filter(|f| first_report_filed.is_none_or(|first| first >= f.filed))
+        .min_by(|a, b| (a.filed, &a.acceptance).cmp(&(b.filed, &b.acceptance)))
 }
 
 /// The instant `filing` was accepted, from the index's `acceptanceDateTime`
@@ -601,5 +639,39 @@ mod tests {
         assert_eq!(timing(at(15, 59, 59)), ReleaseTiming::DuringSession);
         assert_eq!(timing(at(16, 0, 0)), ReleaseTiming::AfterClose);
         assert_eq!(timing(at(23, 59, 59)), ReleaseTiming::AfterClose);
+    }
+
+    #[test]
+    fn the_first_report_is_the_earliest_quarterly_or_annual_one() {
+        let filings = [
+            filing("q", "10-Q", "2026-04-24", "2026-03-31", ""),
+            filing("k", "10-K", "2026-02-10", "2025-12-31", ""),
+            filing("results", "8-K", "2026-01-28", "2026-01-28", "2.02"),
+        ];
+        assert_eq!(first_report_filed(&filings), Some(date("2026-02-10")));
+        assert_eq!(first_report_filed(&filings[2..]), None);
+    }
+
+    #[test]
+    fn a_succession_notice_is_uncovered_only_after_the_range_start_and_before_any_report() {
+        let notices = [
+            filing("later", "8-K12G3", "2026-06-01", "2026-06-01", "3.03"),
+            filing("first", "8-K12B", "2026-04-23", "2026-04-23", "3.03"),
+            filing("other", "8-K", "2026-03-01", "2026-03-01", "3.03"),
+        ];
+        let notice = |first_report: Option<&str>, from: &str| {
+            uncovered_succession(&notices, first_report.map(date), date(from))
+                .map(|f| f.accession_number.as_str())
+        };
+        // The earliest notice after the range start, with no report or one filed on its day.
+        assert_eq!(notice(None, "2026-01-01"), Some("first"));
+        assert_eq!(notice(Some("2026-04-23"), "2026-01-01"), Some("first"));
+        // A report filed before a notice covers it: the first one stays uncovered while the
+        // report falls between the two, and none once the report precedes both.
+        assert_eq!(notice(Some("2026-05-01"), "2026-01-01"), Some("first"));
+        assert_eq!(notice(Some("2026-04-22"), "2026-01-01"), None);
+        // A range starting on the notice's day misses nothing before it.
+        assert_eq!(notice(None, "2026-04-23"), Some("later"));
+        assert_eq!(notice(None, "2026-06-01"), None);
     }
 }

@@ -1,6 +1,7 @@
 //! Errors from the SEC EDGAR integration.
 
 use super::Cik;
+use jiff::civil::Date;
 
 /// Byte cap on a response body or a decode snippet carried in an error. SEC answers an error with
 /// an HTML page; the cap keeps it from flooding a log line.
@@ -53,6 +54,25 @@ pub enum SecEdgarError {
     /// reports to pair a release with, so its earnings releases cannot be read from EDGAR.
     #[error("CIK {cik} files foreign private issuer reports (20-F, 40-F, 6-K), not 10-Q/10-K/8-K")]
     ForeignPrivateIssuer { cik: Cik },
+
+    /// The range starts before `cik` succeeded another registrant, and no CIK passed holds the
+    /// earlier history. A company that reorganises under a new holding company usually moves to
+    /// a new CIK, whose filing history starts at the succession, and the releases before it stay
+    /// under the predecessor's CIK. The result would miss them, so none is returned.
+    ///
+    /// `succeeded_on` is the filing date of the succession notice (form 8-K12B or 8-K12G3)
+    /// `notice`, its accession number. Retry with the predecessor's CIK added, or with the
+    /// range starting on `succeeded_on` to accept the shorter history. The predecessor is named
+    /// only in the notice's text; EDGAR's index does not link the two.
+    #[error(
+        "CIK {cik} succeeded another registrant on {succeeded_on} (notice {notice}): releases \
+         before that are filed under the predecessor's CIK, which was not passed"
+    )]
+    SuccessionGap {
+        cik: Cik,
+        succeeded_on: Date,
+        notice: String,
+    },
 }
 
 impl SecEdgarError {
@@ -70,7 +90,8 @@ impl SecEdgarError {
             | Self::NotFound { .. }
             | Self::Decode { .. }
             | Self::InvalidInput { .. }
-            | Self::ForeignPrivateIssuer { .. } => false,
+            | Self::ForeignPrivateIssuer { .. }
+            | Self::SuccessionGap { .. } => false,
         }
     }
 
@@ -183,5 +204,13 @@ mod tests {
         assert!(!SecEdgarError::decode("bad").is_transient());
         assert!(!SecEdgarError::invalid_input("bad").is_transient());
         assert!(!SecEdgarError::ForeignPrivateIssuer { cik: Cik::new(1) }.is_transient());
+        assert!(
+            !SecEdgarError::SuccessionGap {
+                cik: Cik::new(1),
+                succeeded_on: jiff::civil::date(2026, 7, 1),
+                notice: "0000000001-26-000001".to_owned(),
+            }
+            .is_transient()
+        );
     }
 }

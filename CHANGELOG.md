@@ -112,6 +112,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
+  (`rustrade-data`, feature `sec-edgar`, #1297). A company that reorganised under a new holding
+  company files under a new CIK from the succession on, with its earlier releases under the old
+  one. Pass both to read across the succession: the client merges their filing indices before
+  pairing each release with its 10-Q or 10-K, so a release filed under one CIK pairs with a report
+  filed under the other, which separate calls would miss. A caller with one CIK passes `&[cik]`.
+
 - **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
   `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are
   6.x's, among them the `Contract` that `rustrade-instrument`'s IBKR registry holds:
@@ -233,6 +240,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pausing queries until the next minute".
 
 ### Fixed
+
+- **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
+  feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
+  8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
+  the new `SecEdgarError::SuccessionGap`, naming the CIK, the succession date and the notice. It
+  used to return only the releases since the succession, which looked complete. Retry with the
+  predecessor's CIK added, or with the range starting on the succession date.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
