@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
   leave an open order or a position. The log is public, so it shows only test names, results and
   where a test panicked: no account figures or market data.
+- **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
+  client was shut down or gave up reconnecting, after a request may have been written: its outcome
+  is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
+  but `is_transient()` is `false`, since the same client cannot retry it. `ConnectivityError`'s
+  other variants stay transient. The enum is `#[non_exhaustive]`, so matches need no change, but a
+  serialized `Closed` cannot be read by an older build.
 - **A bid/ask spread carried on bars, for a simulated venue on a bar feed** (`rustrade-data`,
   `rustrade-execution`, `rustrade`, #1272). `Candle::spread` holds the full bid/ask spread at the
   candle's close, in price units, from the feed or from the caller's own estimate. When a candle is
@@ -236,6 +242,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
+  #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
+  `ConnectionFailed` was reported as `OrderError::Rejected`, and an open then dropped its order-id
+  mapping, though ibapi says a closed socket fails a pending write with `Shutdown`: the order may be
+  live, and its status and fills could no longer be matched to it. Sends are now classified by
+  whether ibapi wrote them. One refused unwritten while ibapi restores the connection
+  (`Reconnecting`) is a transient `Connectivity` error, or for an open `NotPlaced(NotSent)`; one
+  refused unwritten for another reason stays `Rejected`. One that may have been written is
+  `Connectivity` with its outcome unknown: `Closed` (not transient) for `Shutdown` and
+  `ConnectionFailed`, `Timeout` for a timeout (was `Rejected`), and `Socket` otherwise. A send
+  refused after the client shut down reports `Closed` too, since ibapi answers it with the same
+  error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
+  `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
 - **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
   (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
   IBKR client took the size from the completed record's `totalQuantity`, but in completed-order
