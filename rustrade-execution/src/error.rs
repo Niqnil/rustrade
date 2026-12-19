@@ -2,11 +2,11 @@
 //!
 //! # Retry Semantics
 //!
-//! Use [`ClientError::is_transient`] to determine if an operation should be retried.
-//! Transient errors (connectivity issues, rate limits) may succeed on retry with
-//! appropriate backoff, except a connection closed for good
-//! ([`ConnectivityError::Closed`]), which no retry on the same client can mend. Non-transient errors (invalid instrument, insufficient
-//! balance) will fail identically on retry — the caller must change the request.
+//! Use [`ClientError::is_transient`] to determine if an operation should be retried. Transient
+//! errors (connectivity issues, rate limits) may succeed on retry with appropriate backoff, except
+//! a connection closed for good ([`ConnectivityError::Closed`]), which no retry on the same client
+//! can mend. Non-transient errors (invalid instrument, insufficient balance) will fail identically
+//! on retry — the caller must change the request.
 //!
 //! The `is_transient()` method is the stable contract for retry decisions. Prefer
 //! it over pattern matching on specific variants, as the internal taxonomy may
