@@ -49,11 +49,10 @@ impl NetworkOptions {
     /// Use `config` for TLS, in place of the operating system's trust store (another root store,
     /// a client certificate).
     ///
-    /// REST connections use it as it is, ALPN included. This crate builds reqwest without its
-    /// `http2` feature, so leave `alpn_protocols` empty or `http/1.1`: when a server chooses
-    /// `h2`, reqwest panics on the request, unless another crate in the build enables its `http2`
-    /// feature. WebSocket connections upgrade HTTP/1.1, so they offer only `http/1.1` over ALPN
-    /// when the configuration lists any protocol, and none when it lists none.
+    /// Every connection speaks HTTP/1.1 (a WebSocket upgrades it, and this crate builds reqwest
+    /// without its `http2` feature, with which a server that chose `h2` would fail the request),
+    /// so a connection offers only `http/1.1` over ALPN when the configuration lists any
+    /// protocol, and none when it lists none. The configuration itself is not changed.
     #[must_use]
     pub fn with_tls(mut self, config: Arc<ClientConfig>) -> Self {
         self.tls = Some(config);
@@ -121,8 +120,9 @@ impl NetworkOptions {
         }
     }
 
-    /// Apply the set options to a reqwest `builder`: the local address, the TLS configuration (as
-    /// it is, ALPN included) and the connect timeout. An option that is not set leaves the
+    /// Apply the set options to a reqwest `builder`: the local address, the TLS configuration
+    /// (offering only `http/1.1` over ALPN, see [`with_tls`](Self::with_tls)) and the connect
+    /// timeout. An option that is not set leaves the
     /// builder's own setting.
     ///
     /// A TLS configuration replaces the builder's TLS backend, so reqwest's own TLS settings
@@ -136,13 +136,27 @@ impl NetworkOptions {
             builder = builder.local_address(address);
         }
         if let Some(config) = &self.tls {
-            builder = builder.tls_backend_preconfigured(ClientConfig::clone(config));
+            builder = builder.tls_backend_preconfigured(ClientConfig::clone(&http1_tls(config)));
         }
         if let Some(timeout) = self.connect_timeout {
             builder = builder.connect_timeout(timeout);
         }
         builder
     }
+}
+
+/// HTTP/1.1's ALPN protocol name.
+const HTTP_1_1: &[u8] = b"http/1.1";
+
+/// `config` as a connection that speaks only HTTP/1.1 uses it: offering only `http/1.1` over ALPN
+/// when it lists any protocol (the same `Arc` when it already does, or lists none).
+pub(crate) fn http1_tls(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
+    if config.alpn_protocols.is_empty() || config.alpn_protocols == [HTTP_1_1] {
+        return Arc::clone(config);
+    }
+    let mut config = ClientConfig::clone(config);
+    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    Arc::new(config)
 }
 
 impl Debug for NetworkOptions {
@@ -333,6 +347,19 @@ mod tests {
         assert!(!untouched.contains("local_address"), "{untouched}");
     }
 
+    #[test]
+    fn a_connection_offers_only_http_1_1_over_alpn() {
+        for kept in [test_tls(&[]), test_tls(&[b"http/1.1"])] {
+            assert!(Arc::ptr_eq(&http1_tls(&kept), &kept));
+        }
+
+        let both = test_tls(&[b"h2", b"http/1.1"]);
+        let narrowed = http1_tls(&both);
+
+        assert_eq!(narrowed.alpn_protocols, [b"http/1.1".to_vec()]);
+        assert_eq!(both.alpn_protocols.len(), 2, "the caller's config changed");
+    }
+
     #[tokio::test]
     async fn a_reqwest_client_makes_the_callers_tls_handshake() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -345,7 +372,7 @@ mod tests {
             hello
         });
         let client = NetworkOptions::default()
-            .with_tls(test_tls(&[b"rustrade-test"]))
+            .with_tls(test_tls(&[b"h2", b"http/1.1"]))
             .apply_to_reqwest(reqwest::Client::builder().no_proxy())
             .build()
             .unwrap();
@@ -362,12 +389,14 @@ mod tests {
             .expect("nothing connected")
             .unwrap();
         assert_eq!(hello.first(), Some(&0x16), "not a TLS handshake record");
-        assert!(
-            hello
-                .windows(b"rustrade-test".len())
-                .any(|window| window == b"rustrade-test"),
-            "the caller's ALPN is missing"
-        );
+        // ALPN protocol names are length-prefixed in the ClientHello.
+        let offers = |name: &[u8]| {
+            let mut entry = vec![u8::try_from(name.len()).unwrap()];
+            entry.extend_from_slice(name);
+            hello.windows(entry.len()).any(|window| window == entry)
+        };
+        assert!(offers(b"http/1.1"), "http/1.1 is missing from the ALPN");
+        assert!(!offers(b"h2"), "h2 was offered to a client without HTTP/2");
     }
 
     /// Linux routes all of 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2.

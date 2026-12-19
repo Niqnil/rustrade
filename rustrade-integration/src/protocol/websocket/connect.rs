@@ -1,7 +1,10 @@
 //! Opening a [`WebSocket`] connection: [`connect`], [`connect_with_timeout`] and [`connect_with`].
 
 use super::{WebSocket, WsError};
-use crate::{error::SocketError, protocol::network::NetworkOptions};
+use crate::{
+    error::SocketError,
+    protocol::network::{NetworkOptions, http1_tls},
+};
 use hyper_util::client::legacy::connect::{
     HttpConnector,
     dns::{GaiResolver, Name},
@@ -144,7 +147,7 @@ where
     let target = dial_target(request.uri()).map_err(websocket_error)?;
     // Before the dial, so a TLS that cannot be built opens no connection.
     let tls = match (options.tls(), request.uri().scheme_str()) {
-        (Some(config), _) => Some(Connector::Rustls(websocket_tls(config))),
+        (Some(config), _) => Some(Connector::Rustls(http1_tls(config))),
         (None, Some("wss")) => Some(default_tls().await?),
         // `ws://`: tokio-tungstenite makes no TLS for a plain connection.
         (None, _) => None,
@@ -230,20 +233,6 @@ fn dial_error(error: &(dyn StdError + 'static), options: &NetworkOptions) -> Soc
 /// The options' connect timeout, else [`DEFAULT_CONNECT_TIMEOUT`].
 fn connect_timeout(options: &NetworkOptions) -> Duration {
     options.connect_timeout().unwrap_or(DEFAULT_CONNECT_TIMEOUT)
-}
-
-/// HTTP/1.1's ALPN protocol name.
-const HTTP_1_1: &[u8] = b"http/1.1";
-
-/// The caller's TLS `config` for a WebSocket: offering only `http/1.1` over ALPN when it lists any
-/// protocol, since the connection upgrades HTTP/1.1 (a server that chose `h2` would refuse it).
-fn websocket_tls(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
-    if config.alpn_protocols.is_empty() || config.alpn_protocols == [HTTP_1_1] {
-        return Arc::clone(config);
-    }
-    let mut config = ClientConfig::clone(config);
-    config.alpn_protocols = vec![HTTP_1_1.to_vec()];
-    Arc::new(config)
 }
 
 fn websocket_error(error: WsError) -> SocketError {
@@ -427,19 +416,6 @@ mod tests {
         .with_no_client_auth();
         config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
         Arc::new(config)
-    }
-
-    #[test]
-    fn a_websocket_offers_only_http_1_1_over_alpn() {
-        for kept in [tls_offering(&[]), tls_offering(&[b"http/1.1"])] {
-            assert!(Arc::ptr_eq(&websocket_tls(&kept), &kept));
-        }
-
-        let both = tls_offering(&[b"h2", b"http/1.1"]);
-        let websocket = websocket_tls(&both);
-
-        assert_eq!(websocket.alpn_protocols, [b"http/1.1".to_vec()]);
-        assert_eq!(both.alpn_protocols.len(), 2, "the caller's config changed");
     }
 
     mod dial_target {
