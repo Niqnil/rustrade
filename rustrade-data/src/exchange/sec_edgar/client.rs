@@ -6,7 +6,7 @@ use super::{
     filings::{self, Columns, Filing, PageRef, Releases, Submissions},
 };
 use crate::{
-    earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus},
+    earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus, ReleaseTiming},
     exchange::{
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
@@ -291,7 +291,7 @@ impl SecEdgarClient {
                 symbol.clone(),
                 period_end,
                 date,
-                filings::timing(local.time()),
+                ReleaseTiming::from_new_york_time(local.time()),
                 ReleaseStatus::Reported,
                 known_at,
                 ReleaseSource::new(EarningsProvider::SecEdgar, observed_at)

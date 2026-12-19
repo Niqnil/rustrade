@@ -2,11 +2,7 @@
 //! releases in it.
 
 use super::error::SecEdgarError;
-use crate::earnings::ReleaseTiming;
-use jiff::{
-    Timestamp,
-    civil::{Date, Time},
-};
+use jiff::{Timestamp, civil::Date};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -26,10 +22,6 @@ const LEGACY_PERIODIC_FORMS: [&str; 5] = ["10-KSB", "10-QSB", "10-KSB40", "10-K4
 /// The notices a successor registrant files when it takes over its predecessor's registration,
 /// as a new holding company does: under Exchange Act Rule 12b-2 (8-K12B) or 12g-3 (8-K12G3).
 const SUCCESSION_FORMS: [&str; 2] = ["8-K12B", "8-K12G3"];
-
-/// The regular session of the US equity exchanges, New York time.
-const SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
-const SESSION_CLOSE: Time = jiff::civil::time(16, 0, 0, 0);
 
 /// The submissions document of one company (`/submissions/CIK##########.json`), reduced to what
 /// this integration reads.
@@ -266,19 +258,6 @@ pub(crate) fn acceptance(filing: &Filing) -> Result<Timestamp, SecEdgarError> {
             filing.acceptance, filing.accession_number
         ))
     })
-}
-
-/// Where a New York time of day falls against the regular session, 09:30 to 16:00. Early closes
-/// are not known here: a release after an early close but before 16:00 reads as during the
-/// session.
-pub(crate) fn timing(local: Time) -> ReleaseTiming {
-    if local < SESSION_OPEN {
-        ReleaseTiming::BeforeOpen
-    } else if local < SESSION_CLOSE {
-        ReleaseTiming::DuringSession
-    } else {
-        ReleaseTiming::AfterClose
-    }
 }
 
 #[cfg(test)]
@@ -635,17 +614,6 @@ mod tests {
                 "{bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_session_bounds_split_the_day() {
-        let at = |h, m, s| jiff::civil::time(h, m, s, 0);
-        assert_eq!(timing(at(0, 0, 0)), ReleaseTiming::BeforeOpen);
-        assert_eq!(timing(at(9, 29, 59)), ReleaseTiming::BeforeOpen);
-        assert_eq!(timing(at(9, 30, 0)), ReleaseTiming::DuringSession);
-        assert_eq!(timing(at(15, 59, 59)), ReleaseTiming::DuringSession);
-        assert_eq!(timing(at(16, 0, 0)), ReleaseTiming::AfterClose);
-        assert_eq!(timing(at(23, 59, 59)), ReleaseTiming::AfterClose);
     }
 
     #[test]
