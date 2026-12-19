@@ -1,4 +1,5 @@
 use crate::engine::audit::state_replica::updating_replica;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Initialise default non-JSON logging.
@@ -91,6 +92,18 @@ impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for ReplicaLogF
     }
 }
 
+/// Count one occurrence of a condition whose warning is rate-limited on `counter`, and return the
+/// running total when this occurrence is one to log: the 1st, 2nd, 4th, 8th … So a condition
+/// that recurs on every event stays observable at a logarithmic number of lines, and the total on
+/// each line gives its true scale.
+///
+/// `counter` is usually a process-wide `static`, shared by every instance that reports the
+/// condition, so the cadence and the total count them all together.
+pub(crate) fn rate_limited(counter: &AtomicU64) -> Option<u64> {
+    let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    total.is_power_of_two().then_some(total)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
@@ -98,10 +111,7 @@ mod tests {
     use crate::engine::audit::state_replica::{
         AUDIT_REPLICA_STATE_UPDATE_SPAN_NAME, UpdatingReplica,
     };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::{Arc, atomic::AtomicUsize};
     use tracing::info_span;
     use tracing_subscriber::Layer;
 
@@ -185,5 +195,27 @@ mod tests {
         let elsewhere = std::thread::spawn(updating_replica).join().unwrap();
         assert!(updating_replica());
         assert!(!elsewhere);
+    }
+
+    #[test]
+    fn a_rate_limited_condition_is_logged_on_its_first_and_each_doubling_with_the_total() {
+        let counter = AtomicU64::new(0);
+        let logged: Vec<Option<u64>> = (0..9).map(|_| rate_limited(&counter)).collect();
+
+        assert_eq!(
+            logged,
+            [
+                Some(1),
+                Some(2),
+                None,
+                Some(4),
+                None,
+                None,
+                None,
+                Some(8),
+                None
+            ]
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 9);
     }
 }
