@@ -129,7 +129,12 @@
 //! TWS, so it fails with a transient [`OrderError::Connectivity`], whose outcome is unknown, as
 //! does a cancel or amend either way. The account reads fail with a transient
 //! [`ConnectivityError`] (see [Account read errors](#account-read-errors)). If the reconnect
-//! fails, `ibapi` shuts the client down.
+//! fails, `ibapi` shuts the client down. A send failing then, or after the client was shut down
+//! (`ConnectionFailed`, `Shutdown`), may still have reached TWS, since a closed socket fails a
+//! pending write with `Shutdown`: it fails with [`OrderError::Connectivity`] carrying
+//! [`ConnectivityError::Closed`], whose outcome is unknown and which is not transient. So does
+//! an amend whose answer is cut off so. A send refused unwritten after the shutdown reports the
+//! same, because ibapi answers both with the same error.
 //!
 //! [`ExecutionClient::account_stream`] stays open across a successful reconnect. It
 //! detects the gap and, once delivery is restored, recovers the fills TWS sent while
@@ -669,6 +674,8 @@ fn is_transport_loss(e: &ibapi::Error) -> bool {
 ///   its own, such as the one for the login's accounts.
 /// - [`UnindexedClientError::Internal`] for any other error, among them a client that has given
 ///   up reconnecting (`ConnectionFailed`) or has shut down (`Shutdown`): retrying cannot help.
+///   Not [`ConnectivityError::Closed`], which a send reports for these: it says the request's
+///   outcome is unknown, which means nothing for a read.
 fn read_error(what: &str, e: ibapi::Error) -> UnindexedClientError {
     match e {
         e if is_transient_transport_loss(&e) => {
@@ -1609,35 +1616,51 @@ fn panic_message(panic_info: &(dyn std::any::Any + Send)) -> String {
 /// Classify the error from a send (`place_order` / `cancel_order`) that failed
 /// before TWS acknowledged anything, carrying `message` as the reason.
 ///
-/// A dropped or reconnecting transport (`ConnectionReset`, `Reconnecting`, `Io`) is a
-/// transient [`OrderError::Connectivity`], which may be retried once the connection is
-/// back. ibapi refuses a send with `Reconnecting` before writing anything, so that
-/// request did not reach TWS; `ConnectionReset` and `Io` come from a write the drop cut
-/// off, which may have reached TWS in part or whole. An open refused with `Reconnecting`
-/// is reported by [`open_send_error`] instead. `Shutdown` and `ConnectionFailed` mean
-/// ibapi has given up reconnecting, so they are non-transient, like any other refusal
-/// ([`ApiError::OrderRejected`]).
+/// By whether ibapi wrote the request ([`ibapi::Error::is_unsent`]):
+/// - **Refused unwritten while ibapi restores the connection** (`Reconnecting`, `TwsLinkLost`):
+///   a transient [`OrderError::Connectivity`], which may be retried once the connection is back.
+///   An open refused so is reported by [`open_send_error`] instead, as not placed.
+/// - **Refused unwritten for any other reason** (`Validation`, `InvalidArgument`,
+///   `OrderIdInRequestRange`, ...): a refusal, [`ApiError::OrderRejected`]. The same request fails
+///   the same way.
+/// - **Possibly written**, so its outcome is unknown, an [`OrderError::Connectivity`]:
+///   - `Shutdown` or `ConnectionFailed`: [`ConnectivityError::Closed`], not transient. ibapi
+///     has shut down or given up reconnecting, so the same client cannot retry it; a closed socket
+///     fails a pending write with `Shutdown`.
+///   - `Timeout`: [`ConnectivityError::Timeout`].
+///   - Anything else, such as a `ConnectionReset` or `Io` that cut the write off:
+///     [`ConnectivityError::Socket`].
 fn send_error<AssetKey, InstrumentKey>(
     e: &ibapi::Error,
     message: String,
 ) -> OrderError<AssetKey, InstrumentKey> {
-    if is_transient_transport_loss(e) {
-        OrderError::Connectivity(ConnectivityError::Socket(message))
-    } else {
-        OrderError::Rejected(ApiError::OrderRejected(message))
-    }
+    let connectivity = match e {
+        // ibapi 6.2 refuses only the open-order reads with `TwsLinkLost`; it is matched here so
+        // that a send refused with it would read as one refused while reconnecting, which is what
+        // it would mean.
+        ibapi::Error::Reconnecting | ibapi::Error::TwsLinkLost => {
+            ConnectivityError::Socket(message)
+        }
+        e if e.is_unsent() => return OrderError::Rejected(ApiError::OrderRejected(message)),
+        ibapi::Error::Shutdown | ibapi::Error::ConnectionFailed => {
+            ConnectivityError::Closed(message)
+        }
+        ibapi::Error::Timeout => ConnectivityError::Timeout,
+        _ => ConnectivityError::Socket(message),
+    };
+    OrderError::Connectivity(connectivity)
 }
 
 /// Classify the error from a `place_order` that failed before TWS acknowledged
-/// anything, as [`send_error`] does, except that `Reconnecting` says the order was
-/// not placed: ibapi refuses the send with it before writing anything. A
-/// `ConnectionReset` stays an [`OrderError::Connectivity`], whose outcome is unknown:
-/// the drop may have cut off a write that reached TWS.
+/// anything, as [`send_error`] does, except that a send ibapi refused unwritten while it restores
+/// the connection (`Reconnecting`, `TwsLinkLost`) says the order was not placed:
+/// [`NotPlacedReason::NotSent`], transient. A `ConnectionReset` or `Shutdown` stays an
+/// [`OrderError::Connectivity`], whose outcome is unknown: the write may have reached TWS.
 fn open_send_error<AssetKey, InstrumentKey>(
     e: &ibapi::Error,
     message: String,
 ) -> OrderError<AssetKey, InstrumentKey> {
-    if matches!(e, ibapi::Error::Reconnecting) {
+    if matches!(e, ibapi::Error::Reconnecting | ibapi::Error::TwsLinkLost) {
         OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(message)))
     } else {
         send_error(e, message)
@@ -5605,64 +5628,91 @@ mod order_status_tests {
         ));
     }
 
-    /// A send that failed because the transport is down or reconnecting is a
-    /// transient connectivity error, not a venue rejection.
+    /// How a failed send is classified, by whether ibapi wrote it and whether the same client can
+    /// retry it.
     #[test]
-    fn send_error_separates_transport_loss_from_refusal() {
-        for e in [ibapi::Error::ConnectionReset, ibapi::Error::Reconnecting] {
+    fn send_error_classifies_by_whether_the_request_was_written() {
+        type Error = OrderError<AssetNameExchange, InstrumentNameExchange>;
+        let io = || ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+
+        // Refused unwritten while ibapi restores the connection: transient.
+        for e in [ibapi::Error::Reconnecting, ibapi::Error::TwsLinkLost] {
             let label = e.to_string();
-            let refused: OrderError<AssetNameExchange, InstrumentNameExchange> =
-                send_error(&e, "down".into());
+            let error: Error = send_error(&e, "down".into());
             assert!(
-                matches!(&refused, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "down"),
-                "{label}"
+                matches!(&error, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "down"),
+                "{label}: {error:?}"
             );
-            assert!(refused.is_transient(), "{label}");
+            assert!(error.is_transient(), "{label}");
         }
 
-        let io: OrderError<AssetNameExchange, InstrumentNameExchange> = send_error(
-            &ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-            "io".into(),
-        );
-        assert!(io.is_transient());
-        assert!(
-            io.is_outcome_unknown(),
-            "a failed write may have sent part of it"
-        );
-
-        // ibapi has given up reconnecting: retrying cannot succeed.
+        // Refused unwritten for any other reason: a refusal, which a retry repeats.
         for e in [
-            ibapi::Error::Shutdown,
-            ibapi::Error::ConnectionFailed,
             ibapi::Error::InvalidArgument("no".into()),
+            ibapi::Error::AlreadySubscribed,
         ] {
             let label = e.to_string();
-            let rejected: OrderError<AssetNameExchange, InstrumentNameExchange> =
-                send_error(&e, "no".into());
+            let error: Error = send_error(&e, "no".into());
             assert!(
-                matches!(&rejected, OrderError::Rejected(ApiError::OrderRejected(m)) if m == "no"),
-                "{label} must be a non-transient refusal"
+                matches!(&error, OrderError::Rejected(ApiError::OrderRejected(m)) if m == "no"),
+                "{label}: {error:?}"
             );
-            assert!(!rejected.is_transient(), "{label}");
+            assert!(!error.is_transient(), "{label}");
+        }
+
+        // Possibly written, on a connection ibapi is restoring: outcome unknown, transient.
+        for e in [ibapi::Error::ConnectionReset, io()] {
+            let label = e.to_string();
+            let error: Error = send_error(&e, "cut".into());
+            assert!(
+                matches!(&error, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "cut"),
+                "{label}: {error:?}"
+            );
+            assert!(error.is_transient(), "{label}");
+            assert!(error.is_outcome_unknown(), "{label}");
+        }
+        let timeout: Error = send_error(&ibapi::Error::Timeout, "slow".into());
+        assert_eq!(
+            timeout,
+            OrderError::Connectivity(ConnectivityError::Timeout)
+        );
+
+        // Possibly written, on a connection that will not come back: outcome unknown, and the
+        // same client cannot retry it.
+        for e in [ibapi::Error::Shutdown, ibapi::Error::ConnectionFailed] {
+            let label = e.to_string();
+            let error: Error = send_error(&e, "closed".into());
+            assert!(
+                matches!(&error, OrderError::Connectivity(ConnectivityError::Closed(m)) if m == "closed"),
+                "{label}: {error:?}"
+            );
+            assert!(!error.is_transient(), "{label}");
+            assert!(error.is_outcome_unknown(), "{label}");
+            assert!(error.is_cancel_outcome_unknown(), "{label}");
         }
     }
 
-    /// An open ibapi refused with `Reconnecting` was never written, so the order was not
-    /// placed. Every other send error is classified as for a cancel: a `ConnectionReset` or
-    /// `Io` one leaves the outcome unknown, as the drop may have cut off a write that reached
-    /// TWS.
+    /// An open ibapi refused unwritten while it restores the connection was not placed. Every
+    /// other send error is classified as for a cancel: one that may have been written, a
+    /// `Shutdown` included, leaves the outcome unknown.
     #[test]
     fn open_send_error_reports_a_refused_send_as_not_placed() {
-        let refused: OrderError<AssetNameExchange, InstrumentNameExchange> =
-            open_send_error(&ibapi::Error::Reconnecting, "down".into());
-        assert!(matches!(
-            &refused,
-            OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(m))) if m == "down"
-        ));
-        assert!(!refused.is_outcome_unknown());
+        type Error = OrderError<AssetNameExchange, InstrumentNameExchange>;
+        for e in [ibapi::Error::Reconnecting, ibapi::Error::TwsLinkLost] {
+            let label = e.to_string();
+            let refused: Error = open_send_error(&e, "down".into());
+            assert!(
+                matches!(
+                    &refused,
+                    OrderError::NotPlaced(NotPlacedReason::NotSent(ConnectivityError::Socket(m))) if m == "down"
+                ),
+                "{label}: {refused:?}"
+            );
+            assert!(!refused.is_outcome_unknown(), "{label}");
+            assert!(refused.is_transient(), "{label}");
+        }
 
-        let reset: OrderError<AssetNameExchange, InstrumentNameExchange> =
-            open_send_error(&ibapi::Error::ConnectionReset, "reset".into());
+        let reset: Error = open_send_error(&ibapi::Error::ConnectionReset, "reset".into());
         assert!(
             matches!(&reset, OrderError::Connectivity(ConnectivityError::Socket(m)) if m == "reset")
         );
@@ -5671,11 +5721,18 @@ mod order_status_tests {
             "a write the drop cut off may have reached TWS"
         );
 
-        let io: OrderError<AssetNameExchange, InstrumentNameExchange> = open_send_error(
-            &ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-            "io".into(),
+        let shutdown: Error = open_send_error(&ibapi::Error::Shutdown, "closed".into());
+        assert!(
+            matches!(&shutdown, OrderError::Connectivity(ConnectivityError::Closed(m)) if m == "closed")
         );
-        assert!(io.is_outcome_unknown());
+        assert!(
+            shutdown.is_outcome_unknown(),
+            "a closed socket fails a pending write with Shutdown"
+        );
+
+        let invalid: Error =
+            open_send_error(&ibapi::Error::InvalidArgument("no".into()), "no".into());
+        assert!(matches!(invalid, OrderError::Rejected(_)), "{invalid:?}");
     }
 
     /// A failed open forgets its IB order id, unless its outcome is unknown: TWS may hold the
