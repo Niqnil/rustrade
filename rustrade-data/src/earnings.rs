@@ -215,7 +215,7 @@ pub enum ReleaseTiming {
 }
 
 /// The regular session of the US equity exchanges, New York time.
-const US_SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
+pub(crate) const US_SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
 const US_SESSION_CLOSE: Time = jiff::civil::time(16, 0, 0, 0);
 
 impl ReleaseTiming {
@@ -223,23 +223,31 @@ impl ReleaseTiming {
     /// 09:30 is [`BeforeOpen`](Self::BeforeOpen), from 09:30 and before 16:00
     /// [`DuringSession`](Self::DuringSession), from 16:00 [`AfterClose`](Self::AfterClose).
     ///
+    /// For issuers listed on a US exchange only: other exchanges' sessions are not known here.
+    ///
     /// The rule the SEC EDGAR reader dates its releases by. Use it for releases from other sources
     /// that are merged with those, so both sources give a release the same first session.
     ///
-    /// Convert the release's instant to New York's wall clock first, for example with
-    /// `rustrade_instrument::zone::new_york().to_datetime(at).time()`.
+    /// Convert the release's instant to New York's wall clock first, as below with
+    /// `rustrade_instrument::zone::new_york()`.
     ///
     /// Early closes are not known here: on a day the session closes early, a release after the
     /// early close but before 16:00 reads as [`DuringSession`](Self::DuringSession).
     ///
     /// ```
-    /// use jiff::civil::time;
+    /// use jiff::{Timestamp, civil::time};
     /// use rustrade_data::earnings::ReleaseTiming;
+    /// use rustrade_instrument::zone;
     ///
     /// let timing = |h, m| ReleaseTiming::from_new_york_time(time(h, m, 0, 0));
     /// assert_eq!(timing(8, 0), ReleaseTiming::BeforeOpen);
     /// assert_eq!(timing(9, 30), ReleaseTiming::DuringSession);
     /// assert_eq!(timing(16, 5), ReleaseTiming::AfterClose);
+    ///
+    /// // 21:05 UTC on 2026-01-28 is 16:05 in New York (EST, UTC-5).
+    /// let released: Timestamp = "2026-01-28T21:05:00Z".parse().unwrap();
+    /// let local = zone::new_york().to_datetime(released).time();
+    /// assert_eq!(ReleaseTiming::from_new_york_time(local), ReleaseTiming::AfterClose);
     /// ```
     pub fn from_new_york_time(time: Time) -> Self {
         if time < US_SESSION_OPEN {
