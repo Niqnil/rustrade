@@ -45,6 +45,13 @@
 //!   known here, so a release after an early close but before 16:00 reads as
 //!   [`DuringSession`](crate::earnings::ReleaseTiming::DuringSession).
 //!
+//! **A company that reorganised under a new holding company** usually files under a new CIK from
+//! the succession on, and its earlier releases stay under the old CIK, while
+//! [`company_tickers`](SecEdgarClient::company_tickers) maps its ticker to the new one. Pass both
+//! CIKs to read across the succession. A range that starts before a succession notice (form
+//! 8-K12B or 8-K12G3) of a CIK passed, with no quarterly or annual report filed before it under
+//! any CIK passed, is refused with [`SecEdgarError::SuccessionGap`] rather than returned short.
+//!
 //! What it misses:
 //! - **Foreign private issuers** file 20-F, 40-F and 6-K reports, which carry no item numbers:
 //!   [`SecEdgarError::ForeignPrivateIssuer`].
@@ -55,6 +62,11 @@
 //! - **Older filings**: EDGAR's item lists are complete from 2012; some earlier 8-Ks lack them, so
 //!   their releases can be missing.
 //! - **Coming releases**: EDGAR records filings only after the fact.
+//! - **A successor that filed no succession notice**: its history starts at its first filing, as
+//!   a new company's does, with nothing to say that earlier releases are under another CIK.
+//! - **A missing link in a chain of reorganisations**: with the first and the last CIK passed but
+//!   not one in between, the first's reports precede every notice, so the middle one's releases
+//!   are missing with no error. Pass every CIK in the chain.
 //!
 //! # Example
 //! ```no_run
@@ -70,7 +82,7 @@
 //! };
 //! let releases = client
 //!     .earnings_releases(
-//!         apple.cik,
+//!         &[apple.cik],
 //!         "AAPL",
 //!         jiff::civil::date(2024, 1, 1),
 //!         jiff::civil::date(2025, 12, 31),

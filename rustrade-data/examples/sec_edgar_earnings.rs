@@ -47,7 +47,7 @@ async fn main() {
         .checked_sub(SignedDuration::from_hours(24 * 3 * 365))
         .unwrap();
     let releases = client
-        .earnings_releases(company.cik, symbol.as_str(), from, to)
+        .earnings_releases(&[company.cik], symbol.as_str(), from, to)
         .await
         .expect("earnings releases");
     println!("{} releases from {from} to {to}:", releases.len());

@@ -3,7 +3,7 @@
 use super::{
     Cik,
     error::SecEdgarError,
-    filings::{self, Columns, Releases, Submissions},
+    filings::{self, Columns, Filing, PageRef, Releases, Submissions},
 };
 use crate::{
     earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus},
@@ -166,8 +166,16 @@ impl SecEdgarClient {
         Ok(indexed.into_iter().map(|(_, ticker)| ticker).collect())
     }
 
-    /// The earnings releases of the company `cik` dated from `from` to `to` (both inclusive, New
-    /// York dates), oldest first, each as an [`EarningsRelease`] keyed by `symbol`.
+    /// The earnings releases of one company dated from `from` to `to` (both inclusive, New York
+    /// dates), oldest first, each as an [`EarningsRelease`] keyed by `symbol`.
+    ///
+    /// `ciks` are the registrants the company has filed under: usually one, from
+    /// [`company_tickers`](Self::company_tickers). A company that reorganised under a new holding
+    /// company has its history since the succession under the new CIK and its earlier history
+    /// under the old one; pass both to read across it. Their filing indices are merged before
+    /// releases are paired with their reports, so a release filed under one CIK pairs with a
+    /// report filed under the other, and a report both registrants filed jointly is paired once.
+    /// A CIK passed twice is read once.
     ///
     /// See the [module documentation](super#earnings-releases) for how a release is found and
     /// dated, and what is missed. Every record has status [`ReleaseStatus::Reported`], and
@@ -178,24 +186,33 @@ impl SecEdgarClient {
     /// filed.
     ///
     /// # Requests
-    /// One for the company's filing index, and one for each page of older filings the range
-    /// reaches (a company that files often can have dozens).
+    /// For each CIK, one for its filing index, and one for each page of older filings the range
+    /// reaches (a company that files often can have dozens). When the range starts before a
+    /// succession notice that no report read precedes, older pages are read too, newest first
+    /// across the CIKs, until a report before the notice turns up or none is left.
     ///
     /// # Errors
-    /// - [`SecEdgarError::InvalidInput`] if `from` is after `to`.
-    /// - [`SecEdgarError::NotFound`] if SEC knows no company `cik`, or an index page the
-    ///   company's index lists is missing.
-    /// - [`SecEdgarError::Decode`] if the index is malformed, or the acceptance time of a release
+    /// - [`SecEdgarError::InvalidInput`] if `ciks` is empty or `from` is after `to`.
+    /// - [`SecEdgarError::NotFound`] if SEC knows no company with one of `ciks`, or an index page
+    ///   a company's index lists is missing.
+    /// - [`SecEdgarError::Decode`] if an index is malformed, or the acceptance time of a release
     ///   filed in the range or days after it cannot be read (an empty one included).
-    /// - [`SecEdgarError::ForeignPrivateIssuer`] if the company files 20-F, 40-F and 6-K reports.
+    /// - [`SecEdgarError::SuccessionGap`] if the range starts before one of `ciks` filed a
+    ///   succession notice, and none of `ciks` has a quarterly or annual report filed before it:
+    ///   the releases before it are under a CIK not passed. With several, it names the earliest.
+    /// - [`SecEdgarError::ForeignPrivateIssuer`] if the companies file 20-F, 40-F and 6-K
+    ///   reports, naming the first of `ciks` that does.
     /// - Any request's error.
     pub async fn earnings_releases(
         &self,
-        cik: Cik,
+        ciks: &[Cik],
         symbol: impl Into<SmolStr>,
         from: Date,
         to: Date,
     ) -> Result<Vec<EarningsRelease>, SecEdgarError> {
+        if ciks.is_empty() {
+            return Err(SecEdgarError::invalid_input("no CIK"));
+        }
         if from > to {
             return Err(SecEdgarError::invalid_input(format!(
                 "range starts {from}, after it ends {to}"
@@ -203,33 +220,57 @@ impl SecEdgarClient {
         }
         let symbol = symbol.into();
 
-        let url = format!("{}/submissions/CIK{cik}.json", self.data_url);
-        let submissions: Submissions = self.get_json(&url).await?;
-        let observed_at = Timestamp::now();
-        let mut index = submissions.filings.recent.into_filings()?;
-        // A page whose newest filing predates the range holds neither a release in it nor the
-        // reports that pair one: both are filed on or after the release.
-        for page in submissions
-            .filings
-            .files
-            .iter()
-            .filter(|page| page.filing_to >= from)
-        {
-            if page.name.contains('/') {
-                return Err(SecEdgarError::decode(format!(
-                    "filing index page name {:?}",
-                    page.name
-                )));
+        let mut indices: Vec<CompanyIndex> = Vec::with_capacity(ciks.len());
+        for &cik in ciks {
+            if indices.iter().all(|index| index.cik != cik) {
+                indices.push(self.company_index(cik, from).await?);
             }
-            let url = format!("{}/submissions/{}", self.data_url, page.name);
-            let columns: Columns = self.get_json(&url).await?;
-            index.extend(columns.into_filings()?);
+        }
+        let observed_at = Timestamp::now();
+
+        // An earlier report may be on a page older than the range: read those newest first,
+        // across the companies, until every notice is covered or none is left.
+        let mut older: Vec<(usize, PageRef)> = indices
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(at, index)| {
+                std::mem::take(&mut index.older)
+                    .into_iter()
+                    .map(move |page| (at, page))
+            })
+            .collect();
+        older.sort_by_key(|(_, page)| std::cmp::Reverse(page.filing_to));
+        for (at, page) in older {
+            if Self::uncovered_succession(&indices, from).is_none() {
+                break;
+            }
+            let filings = self.index_page(&page).await?;
+            indices[at].filings.extend(filings);
+        }
+        if let Some((cik, notice)) = Self::uncovered_succession(&indices, from) {
+            return Err(SecEdgarError::SuccessionGap {
+                cik,
+                notice_filed_on: notice.filed,
+                notice: notice.accession_number.clone(),
+            });
         }
 
-        let pairs = match filings::releases(&index) {
+        // Pairing finds foreign reports only if one of the indices holds them, so the first
+        // CIK's is a fallback never taken.
+        let foreign = indices
+            .iter()
+            .find(|index| filings::files_foreign_reports(&index.filings))
+            .map_or(indices[0].cik, |index| index.cik);
+        // A joint filing is in each filer's index; pairing takes one filing per period, so it
+        // still gives one release.
+        let merged: Vec<Filing> = indices
+            .into_iter()
+            .flat_map(|index| index.filings)
+            .collect();
+        let pairs = match filings::releases(&merged) {
             Releases::Paired(pairs) => pairs,
             Releases::ForeignPrivateIssuer => {
-                return Err(SecEdgarError::ForeignPrivateIssuer { cik });
+                return Err(SecEdgarError::ForeignPrivateIssuer { cik: foreign });
             }
         };
 
@@ -259,6 +300,54 @@ impl SecEdgarClient {
         }
         releases.sort_by_key(|release| (release.date, release.known_at));
         Ok(releases)
+    }
+
+    /// The filings of company `cik` on the index pages a range starting `from` reaches, with the
+    /// older pages left unread.
+    async fn company_index(&self, cik: Cik, from: Date) -> Result<CompanyIndex, SecEdgarError> {
+        let url = format!("{}/submissions/CIK{cik}.json", self.data_url);
+        let submissions: Submissions = self.get_json(&url).await?;
+        let mut filings = submissions.filings.recent.into_filings()?;
+        // A page whose newest filing predates the range holds neither a release in it nor the
+        // reports that pair one: both are filed on or after the release.
+        let (reached, older): (Vec<PageRef>, Vec<PageRef>) = submissions
+            .filings
+            .files
+            .into_iter()
+            .partition(|page| page.filing_to >= from);
+        for page in &reached {
+            filings.extend(self.index_page(page).await?);
+        }
+        Ok(CompanyIndex {
+            cik,
+            filings,
+            older,
+        })
+    }
+
+    async fn index_page(&self, page: &PageRef) -> Result<Vec<Filing>, SecEdgarError> {
+        if page.name.contains('/') {
+            return Err(SecEdgarError::decode(format!(
+                "filing index page name {:?}",
+                page.name
+            )));
+        }
+        let url = format!("{}/submissions/{}", self.data_url, page.name);
+        let columns: Columns = self.get_json(&url).await?;
+        columns.into_filings()
+    }
+
+    /// The earliest succession notice among `indices` that a range starting `from` reaches
+    /// before any report read: see [`filings::uncovered_succession`].
+    fn uncovered_succession(indices: &[CompanyIndex], from: Date) -> Option<(Cik, &Filing)> {
+        let first_report = filings::first_report_filed(indices.iter().flat_map(|i| &i.filings));
+        indices
+            .iter()
+            .filter_map(|index| {
+                filings::uncovered_succession(&index.filings, first_report, from)
+                    .map(|notice| (index.cik, notice))
+            })
+            .min_by(|(_, a), (_, b)| (a.filed, &a.acceptance).cmp(&(b.filed, &b.acceptance)))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, SecEdgarError> {
@@ -302,6 +391,13 @@ pub struct CompanyTicker {
     pub ticker: SmolStr,
     /// The company's name as EDGAR records it.
     pub title: String,
+}
+
+/// One company's filings read from its index, and the older index pages not read.
+struct CompanyIndex {
+    cik: Cik,
+    filings: Vec<Filing>,
+    older: Vec<PageRef>,
 }
 
 /// Whether `word` looks like an email address: something on each side of one `@`, and a dot in

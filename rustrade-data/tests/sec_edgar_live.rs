@@ -4,7 +4,7 @@
 //! `SEC_EDGAR_USER_AGENT` (a name and a contact email). Run with
 //! `cargo test -p rustrade-data --features sec-edgar --test sec_edgar_live -- --ignored`.
 //!
-//! About 10 requests in all, paced under SEC's limit.
+//! About 20 requests in all, paced under SEC's limit.
 
 #![cfg(feature = "sec-edgar")]
 // Tests use unwrap/expect for concise failure messages; panics are the intended failure mode.
@@ -43,7 +43,7 @@ async fn two_years_of_a_large_issuer_are_eight_releases_one_per_quarter() {
     // Apple: fiscal year ends late September, 52/53-week quarters, releases after the close.
     let releases = client()
         .earnings_releases(
-            Cik::new(320_193),
+            &[Cik::new(320_193)],
             "AAPL",
             date(2024, 1, 1),
             date(2025, 12, 31),
@@ -85,7 +85,7 @@ async fn releases_whose_header_page_is_gone_are_dated_from_the_index() {
     // as UTC instants.
     let releases = client()
         .earnings_releases(
-            Cik::new(320_193),
+            &[Cik::new(320_193)],
             "AAPL",
             date(2013, 1, 1),
             date(2013, 12, 31),
@@ -118,7 +118,7 @@ async fn an_issuer_furnishing_quarterly_figures_under_item_2_02_gets_its_results
     // each quarter, before its results: only the results, after the close, may come back.
     let releases = client()
         .earnings_releases(
-            Cik::new(1_318_605),
+            &[Cik::new(1_318_605)],
             "TSLA",
             date(2025, 1, 1),
             date(2025, 12, 31),
@@ -139,8 +139,52 @@ async fn a_foreign_private_issuer_is_refused() {
     let tickers = client().company_tickers().await.unwrap();
     let tsm = tickers.iter().find(|t| t.ticker == "TSM").unwrap().cik;
     let error = client()
-        .earnings_releases(tsm, "TSM", date(2025, 1, 1), date(2025, 12, 31))
+        .earnings_releases(&[tsm], "TSM", date(2025, 1, 1), date(2025, 12, 31))
         .await
         .unwrap_err();
     assert_eq!(error, SecEdgarError::ForeignPrivateIssuer { cik: tsm });
+}
+
+#[tokio::test]
+#[ignore = "reaches sec.gov; needs SEC_EDGAR_USER_AGENT"]
+async fn a_reorganised_issuer_reads_across_its_two_ciks_and_reports_the_gap_with_one() {
+    // ExxonMobil reorganised under a new holding company on 2026-07-01: SEC maps XOM to the
+    // holding company's new CIK, and every earlier release is under the old one.
+    let (old, new) = (Cik::new(34_088), Cik::new(2_115_436));
+    let client = client();
+
+    let error = client
+        .earnings_releases(&[new], "XOM", date(2026, 1, 1), date(2026, 9, 30))
+        .await
+        .unwrap_err();
+    let SecEdgarError::SuccessionGap {
+        cik,
+        notice_filed_on,
+        ..
+    } = error
+    else {
+        panic!("expected a succession gap, got {error:?}");
+    };
+    assert_eq!((cik, notice_filed_on), (new, date(2026, 7, 1)));
+
+    let since = client
+        .earnings_releases(&[new], "XOM", notice_filed_on, date(2026, 9, 30))
+        .await
+        .unwrap();
+    let both = client
+        .earnings_releases(&[new, old], "XOM", date(2026, 1, 1), date(2026, 9, 30))
+        .await
+        .unwrap();
+    let periods = |releases: &[rustrade_data::earnings::EarningsRelease]| {
+        releases
+            .iter()
+            .map(|r| r.fiscal_period_end)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(periods(&since), [date(2026, 6, 30)], "{since:#?}");
+    assert_eq!(
+        periods(&both),
+        [date(2025, 12, 31), date(2026, 3, 31), date(2026, 6, 30)],
+        "{both:#?}"
+    );
 }
