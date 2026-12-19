@@ -152,7 +152,9 @@ jobs:
       !cancelled() && needs.plan.result == 'success' &&
       (needs.wait-4.result == 'success' || needs.plan.outputs.wait != 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # A cold build (the job reads the cache but never saves it), the login, both test steps at
+    # their caps and the flat check still fit.
+    timeout-minutes: 150
     # The paper credentials live in this environment, which only chosen branches may use.
     environment: ibkr-paper
     concurrency:
@@ -281,7 +283,7 @@ jobs:
         id: exec-tests
         if: env.SUITE != 'data'
         # A hang must not hold the account until the job's timeout, which would skip the flat check.
-        timeout-minutes: 45
+        timeout-minutes: 30
         continue-on-error: true
         env:
           IBKR_PAPER_ACCOUNT: ${{ secrets.IBKR_PAPER_ACCOUNT }}
@@ -299,7 +301,6 @@ jobs:
           cargo test --locked -p rustrade-execution --features ibkr --test ibkr_execution \
             -- --ignored "${args[@]}" 2>&1 \
             | python3 -I .github/scripts/cargo_test_public_log.py | tee "$log" || status=$?
-          echo "ran=$(grep -cE '^test \S+ \.\.\. (ok|FAILED)$' "$log" || true)" >> "$GITHUB_OUTPUT"
           exit "$status"
 
       # The default set skips:
@@ -310,7 +311,7 @@ jobs:
       - name: Market data tests
         id: data-tests
         if: env.SUITE != 'execution'
-        timeout-minutes: 45
+        timeout-minutes: 30
         continue-on-error: true
         run: |
           set -o pipefail
@@ -327,7 +328,6 @@ jobs:
           cargo test --locked -p rustrade-data --features ibkr --test ibkr_integration \
             -- --ignored "${args[@]}" 2>&1 \
             | python3 -I .github/scripts/cargo_test_public_log.py | tee "$log" || status=$?
-          echo "ran=$(grep -cE '^test \S+ \.\.\. (ok|FAILED)$' "$log" || true)" >> "$GITHUB_OUTPUT"
           exit "$status"
 
       # The tests clean up after themselves; this checks they did, so a leftover order or position
@@ -356,23 +356,30 @@ jobs:
           docker stop -t 30 ib-gateway > /dev/null 2>&1 || true
           docker rm -f ib-gateway > /dev/null 2>&1 || true
 
+      # Anything but a pass or a skip fails the run: a step cut off by its timeout included.
       - name: Check test results
-        if: always() && (steps.exec-tests.outcome == 'failure' || steps.data-tests.outcome == 'failure' || steps.flat-check.outcome == 'failure')
+        if: >-
+          always() && (
+            (steps.exec-tests.outcome != 'success' && steps.exec-tests.outcome != 'skipped') ||
+            (steps.data-tests.outcome != 'success' && steps.data-tests.outcome != 'skipped') ||
+            (steps.flat-check.outcome != 'success' && steps.flat-check.outcome != 'skipped'))
         run: exit 1
 
       # libtest passes an `--exact` name that matches nothing, so a mistyped name would run nothing
-      # and pass. With suite `all`, each name goes to both binaries, so only the total counts.
+      # and pass. With suite `all`, each name goes to both binaries, so a name counts as run when
+      # either log shows its result.
       - name: Check the named tests ran
         if: always() && env.TESTS != '' && steps.login.outcome == 'success'
-        env:
-          EXEC_RAN: ${{ steps.exec-tests.outputs.ran }}
-          DATA_RAN: ${{ steps.data-tests.outputs.ran }}
         run: |
-          ran=$(( ${EXEC_RAN:-0} + ${DATA_RAN:-0} ))
-          echo "tests run: $ran"
-          if [ "$ran" -eq 0 ]; then
-            echo "::error::No test matched the names given: $TESTS"; exit 1
-          fi
+          read -ra names <<<"$TESTS"
+          missing=0
+          for name in "${names[@]}"; do
+            if ! grep -qsE "^test ${name} \.\.\. (ok|FAILED)$" \
+                 "$RUNNER_TEMP/execution-tests.log" "$RUNNER_TEMP/data-tests.log"; then
+              echo "::error::No test named ${name} ran"; missing=1
+            fi
+          done
+          exit "$missing"
 
   # Fails the run unless the tests ran and passed, so a test job that was cancelled in the
   # concurrency group, or skipped after a wait failed, shows as a failure, not a skipped run.

@@ -21,8 +21,9 @@
 use ibapi::{accounts::PositionUpdate, client::blocking::Client, orders::Orders};
 use std::{collections::BTreeSet, time::Duration};
 
-/// How long to wait for each listing's next message. A listing is complete only when IB sends its end
-/// marker; one that stalls past this fails the check, since a cut-off listing could hide a leftover.
+/// How long to wait for each listing's next message. A listing is complete only when IB sends its
+/// end marker; one that stalls past this fails the check, since a cut-off listing could hide a
+/// leftover.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Away from the execution tests' client ids (200 upwards by default).
