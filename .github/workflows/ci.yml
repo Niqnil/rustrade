@@ -112,6 +112,20 @@ jobs:
       - name: Check tier-2 pins match the record
         run: ./.github/scripts/check-tier2-pins.sh
 
+  ci-scripts:
+    name: CI script tests
+    needs: changes
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.code == 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # The filter stands between the IBKR paper tests' output and a public log.
+      - name: Test the public-log filter
+        run: python3 -I .github/scripts/test_cargo_test_public_log.py
+
   check:
     name: cargo check
     needs: changes

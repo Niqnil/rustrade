@@ -73,6 +73,9 @@ jobs:
           if ! [[ "$TESTS" =~ ^[A-Za-z0-9_\ ]*$ ]]; then
             echo "::error::tests must be test names separated by spaces"; exit 1
           fi
+          # Blanks only mean the default set.
+          read -ra names <<<"$TESTS"
+          TESTS="${names[*]}"
           echo "suite: $SUITE; tests: ${TESTS:-the default set}; wait for the session: $WAIT"
           {
             echo "suite=$SUITE"
@@ -159,7 +162,6 @@ jobs:
       cancel-in-progress: false
     env:
       IBKR_PORT: "4002"
-      IBKR_PAPER_ACCOUNT: ${{ secrets.IBKR_PAPER_ACCOUNT }}
       # The tests log at DEBUG to stdout, outside libtest's capture; the log filter would withhold
       # it, but off keeps it from splitting a result line.
       RUST_LOG: "off"
@@ -177,9 +179,12 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
+      # Reads CI's test cache, never saves to it: this job builds two packages with one feature,
+      # and saving that under CI's key would leave CI a smaller cache.
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           shared-key: "rustrade-ci-test"
+          save-if: false
 
       # Build before logging in, so the session is not held open through a compile.
       - name: Build the tests
@@ -205,6 +210,7 @@ jobs:
         env:
           TWS_USERID: ${{ secrets.IBKR_PAPER_USERNAME }}
           TWS_PASSWORD: ${{ secrets.IBKR_PAPER_PASSWORD }}
+          IBKR_PAPER_ACCOUNT: ${{ secrets.IBKR_PAPER_ACCOUNT }}
         run: |
           if [ -z "$TWS_USERID" ] || [ -z "$TWS_PASSWORD" ] || [ -z "$IBKR_PAPER_ACCOUNT" ]; then
             echo "::error::IBKR_PAPER_USERNAME, IBKR_PAPER_PASSWORD or IBKR_PAPER_ACCOUNT is not set in the ibkr-paper environment"
@@ -253,6 +259,7 @@ jobs:
       # Readiness is an API handshake. Retrying the connection (not the login) covers the few
       # seconds between the login line and the API accepting clients.
       - name: API handshake
+        timeout-minutes: 5
         run: |
           set -o pipefail
           start=$SECONDS
@@ -273,7 +280,11 @@ jobs:
       - name: Execution tests
         id: exec-tests
         if: env.SUITE != 'data'
+        # A hang must not hold the account until the job's timeout, which would skip the flat check.
+        timeout-minutes: 45
         continue-on-error: true
+        env:
+          IBKR_PAPER_ACCOUNT: ${{ secrets.IBKR_PAPER_ACCOUNT }}
         run: |
           set -o pipefail
           if [ -n "$TESTS" ]; then
@@ -283,9 +294,13 @@ jobs:
           else
             args=(--skip premarket --skip paper_short --skip _raw)
           fi
+          log="$RUNNER_TEMP/execution-tests.log"
+          status=0
           cargo test --locked -p rustrade-execution --features ibkr --test ibkr_execution \
             -- --ignored "${args[@]}" 2>&1 \
-            | python3 -I .github/scripts/cargo_test_public_log.py
+            | python3 -I .github/scripts/cargo_test_public_log.py | tee "$log" || status=$?
+          echo "ran=$(grep -cE '^test \S+ \.\.\. (ok|FAILED)$' "$log" || true)" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       # The default set skips:
       # - `test_market_stream_depth` and `test_option_greeks_stream`: they need paid depth and
@@ -295,6 +310,7 @@ jobs:
       - name: Market data tests
         id: data-tests
         if: env.SUITE != 'execution'
+        timeout-minutes: 45
         continue-on-error: true
         run: |
           set -o pipefail
@@ -306,9 +322,13 @@ jobs:
             args=(--skip test_market_stream_depth --skip test_option_greeks_stream
                   --skip test_calculate_theoretical_greeks --skip test_calculate_implied_volatility)
           fi
+          log="$RUNNER_TEMP/data-tests.log"
+          status=0
           cargo test --locked -p rustrade-data --features ibkr --test ibkr_integration \
             -- --ignored "${args[@]}" 2>&1 \
-            | python3 -I .github/scripts/cargo_test_public_log.py
+            | python3 -I .github/scripts/cargo_test_public_log.py | tee "$log" || status=$?
+          echo "ran=$(grep -cE '^test \S+ \.\.\. (ok|FAILED)$' "$log" || true)" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       # The tests clean up after themselves; this checks they did, so a leftover order or position
       # fails this run instead of poisoning the next one. Its output names symbols only, so it is
@@ -316,6 +336,7 @@ jobs:
       - name: Flat check
         id: flat-check
         if: always() && steps.login.outcome == 'success'
+        timeout-minutes: 5
         continue-on-error: true
         run: |
           cargo test --locked -p rustrade-execution --features ibkr --test ibkr_paper_flat \
@@ -330,11 +351,28 @@ jobs:
             | grep -vi 'password' \
             | sed -E 's/\b(DU|DF|U)[0-9]{5,}\b/\1*****/g' \
             | tail -60 || true
+          # Stop first, so the gateway can log out: a session killed outright may linger at IB and
+          # make a run started soon after give way to it.
+          docker stop -t 30 ib-gateway > /dev/null 2>&1 || true
           docker rm -f ib-gateway > /dev/null 2>&1 || true
 
       - name: Check test results
         if: always() && (steps.exec-tests.outcome == 'failure' || steps.data-tests.outcome == 'failure' || steps.flat-check.outcome == 'failure')
         run: exit 1
+
+      # libtest passes an `--exact` name that matches nothing, so a mistyped name would run nothing
+      # and pass. With suite `all`, each name goes to both binaries, so only the total counts.
+      - name: Check the named tests ran
+        if: always() && env.TESTS != '' && steps.login.outcome == 'success'
+        env:
+          EXEC_RAN: ${{ steps.exec-tests.outputs.ran }}
+          DATA_RAN: ${{ steps.data-tests.outputs.ran }}
+        run: |
+          ran=$(( ${EXEC_RAN:-0} + ${DATA_RAN:-0} ))
+          echo "tests run: $ran"
+          if [ "$ran" -eq 0 ]; then
+            echo "::error::No test matched the names given: $TESTS"; exit 1
+          fi
 
   # Fails the run unless the tests ran and passed, so a test job that was cancelled in the
   # concurrency group, or skipped after a wait failed, shows as a failure, not a skipped run.

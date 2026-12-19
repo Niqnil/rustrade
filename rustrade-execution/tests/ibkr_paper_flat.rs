@@ -21,7 +21,8 @@
 use ibapi::{accounts::PositionUpdate, client::blocking::Client, orders::Orders};
 use std::{collections::BTreeSet, time::Duration};
 
-/// How long to wait for each listing's next message before taking it as complete.
+/// How long to wait for each listing's next message. A listing is complete only when IB sends its end
+/// marker; one that stalls past this fails the check, since a cut-off listing could hide a leftover.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Away from the execution tests' client ids (200 upwards by default).
@@ -36,12 +37,16 @@ fn address() -> String {
 }
 
 /// The paper account holds no position and has no open order.
+///
+/// It checks the whole account, not only what the tests placed: a position or order left by any
+/// other session on the same paper username fails it too, until someone closes it.
 #[test]
 #[ignore = "needs IB Gateway logged in to a paper account"]
 fn paper_account_is_flat() {
     let client = Client::connect(&address(), CLIENT_ID).expect("connect to IB Gateway");
 
     let mut positions = BTreeSet::new();
+    let mut positions_ended = false;
     for update in client
         .positions()
         .expect("request positions")
@@ -52,16 +57,20 @@ fn paper_account_is_flat() {
                 positions.insert(p.contract.symbol.to_string());
             }
             PositionUpdate::Position(_) => {}
-            PositionUpdate::End => break,
+            PositionUpdate::End => {
+                positions_ended = true;
+                break;
+            }
         }
     }
+    assert!(
+        positions_ended,
+        "the positions listing stalled before its end"
+    );
 
     let mut open_orders = BTreeSet::new();
-    for item in client
-        .all_open_orders()
-        .expect("request open orders")
-        .timeout_iter_data(LISTING_TIMEOUT)
-    {
+    let listing = client.all_open_orders().expect("request open orders");
+    for item in listing.timeout_iter_data(LISTING_TIMEOUT) {
         match item.expect("read open orders") {
             // An order IB lists in a final state no longer rests; any other state is open,
             // `ApiPending` and unknown states included.
@@ -71,6 +80,11 @@ fn paper_account_is_flat() {
             Orders::OpenOrder(_) | Orders::OrderStatus(_) => {}
         }
     }
+    // IB's end marker ends the subscription; a timeout leaves it open.
+    assert!(
+        listing.is_terminated(),
+        "the open orders listing stalled before its end"
+    );
 
     println!(
         "positions in {} symbol(s), open orders in {} symbol(s)",
