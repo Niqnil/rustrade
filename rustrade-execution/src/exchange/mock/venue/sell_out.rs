@@ -8,7 +8,6 @@ use super::{
 use crate::{
     UnindexedAccountEvent,
     fee::Liquidity,
-    fill::FillContext,
     order::{id::StrategyId, state::EndReason},
     trade::{TimeSource, Trade, TradeOrigin},
 };
@@ -159,11 +158,11 @@ impl SimulatedVenue {
         let Some(snapshot) = self.market.get(instrument).map(|market| market.snapshot) else {
             return not_sold("the option has no market");
         };
-        let Some(reference) =
-            self.fill_model
-                .fill_price(&FillContext::new(Side::Sell, quantity, &snapshot))
-        else {
-            return not_sold("the fill model gives no price to sell at");
+        let Some(reference) = self.taker_price(Side::Sell, quantity, &snapshot) else {
+            return not_sold(
+                super::missing_side(Side::Sell, &snapshot)
+                    .unwrap_or("the fill model gives no price"),
+            );
         };
         let price = self.slippage.apply(Side::Sell, reference) * (Decimal::ONE - config.haircut());
         // As no order fills an option at nothing.
