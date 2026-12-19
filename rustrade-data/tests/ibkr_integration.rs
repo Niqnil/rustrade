@@ -1201,14 +1201,14 @@ async fn test_contract_resolution() {
 /// `0` is rejected by IBKR with `[321] Invalid contract id`.
 const AAPL_UNDERLYING_CONID: i32 = 265598;
 
-/// Resolve a currently-listed, near-the-money AAPL call option from the live
-/// option chain.
+/// Resolve a currently-listed, near-the-money AAPL call option.
 ///
-/// The previous helper hardcoded an expiration date that had to be hand-edited
-/// before every run; once it lapsed, IBKR rejected the contract with
-/// `[200] No security definition has been found`. Deriving the expiration and
-/// strike from the live chain keeps the option-calculator tests valid over time
-/// with no manual upkeep, and only uses values IBKR itself reports as listed.
+/// The expiration comes from the live option chain (`reqSecDefOptParams`), and the strike and the
+/// contract from that expiration's own contract listing, so the option-calculator tests need no
+/// manual upkeep and only use contracts IBKR reports as listed. A hardcoded expiration lapsed, and
+/// a strike from the chain's strikes (the union over all its expirations) could be one the chosen
+/// expiration does not list; IBKR refused either with `[200] No security definition has been
+/// found`.
 async fn resolve_aapl_call_option(url: &str, client_id: i32) -> Contract {
     resolve_aapl_calls_near_the_money(url, client_id, 1)
         .await
@@ -1531,8 +1531,7 @@ async fn test_option_greeks_stream() {
     // before opening the streaming connection.
     let option = aapl_call_option().await;
 
-    // The chain's contract carries no contract ID, so it goes in a `ContractsByName`, not a
-    // `ContractRegistry`.
+    // Keyed by the test's own name for it.
     let registry = ContractsByName::new();
     registry.insert("AAPL_CALL".into(), option);
 
