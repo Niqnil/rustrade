@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
   leave an open order or a position. The log is public, so it shows only test names, results and
   where a test panicked: no account figures or market data.
+- **WebSocket connect options: a caller's TLS and a local address** (`rustrade-integration`,
+  #1291, #1292). `protocol::websocket::connect_with(request, &ConnectOptions)` takes the connect
+  timeout, a `tokio_tungstenite::Connector` to use for `wss://` in place of the system's trust
+  store (another root store, a client certificate), and a local address to connect from, for a
+  venue that accepts an API key only from listed addresses. A local address also restricts the
+  connection to its address family: `0.0.0.0` connects over IPv4 only without choosing the
+  address. `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
+  market-data streams, REST clients and SDK-based clients do not take these options yet.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
@@ -120,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
+  (`rustrade-data`, feature `sec-edgar`, #1297). A company that reorganised under a new holding
+  company files under a new CIK from the succession on, with its earlier releases under the old
+  one. Pass both to read across the succession: the client merges their filing indices before
+  pairing each release with its 10-Q or 10-K, so a release filed under one CIK pairs with a report
+  filed under the other, which separate calls would miss. A caller with one CIK passes `&[cik]`.
+
 - **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
   `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are
   6.x's, among them the `Contract` that `rustrade-instrument`'s IBKR registry holds:
@@ -187,6 +202,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Binance margin user-data streams. Before, Nagle's
   algorithm could hold a small frame (a subscription, a pong, an authentication message) until the
   peer acknowledged the previous one.
+- **WebSocket connections race IPv6 and IPv4** (`rustrade-integration`, #1291). Every WebSocket
+  opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with` now
+  dials as the REST clients do: when the host has addresses of both families, the other family
+  joins after 300 ms, so a broken IPv6 route no longer holds a connect or reconnect for the whole
+  connect timeout before IPv4 is tried. Each TCP connect is bounded by its share of the timeout,
+  and one that runs out reports `SocketError::ConnectTimeout`, as the overall timeout does; any
+  other failure to connect is still `SocketError::WebSocket` with an I/O error of the same kind
+  and message, but no longer the operating system's error code.
+- **BREAKING: `wss://` connections trust the system's certificate store** (`rustrade-integration`,
+  #1292).
+  WebSocket connections verified servers against a root bundle compiled into the binary, while
+  the REST clients used the operating system's store, so a certificate authority an organisation
+  installs (a TLS-inspecting proxy, a private mirror) let REST through and failed every market-data
+  WebSocket. Both now use the system's store, through the platform verifier, with a TLS
+  configuration built once per process on the process-default rustls `CryptoProvider`, or
+  aws-lc-rs when none is installed before the first `wss://` connect. **A host with no readable
+  CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
+  as its REST requests already did: install the system's CA bundle, or pass a connector with
+  `ConnectOptions::with_tls`.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
@@ -241,6 +275,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pausing queries until the next minute".
 
 ### Fixed
+
+- **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
+  feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
+  8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
+  the new `SecEdgarError::SuccessionGap`, naming the CIK, the notice and its filing date. It used
+  to return only the releases since the succession, which looked complete. Retry with the
+  predecessor's CIK added, or with the range starting on the notice's filing date.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
