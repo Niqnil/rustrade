@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
+  #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
+  SEC EDGAR reader does for its releases, so releases from another source can be timed the same
+  way before they are merged with those. Early closes are not known to it.
 - **WebSocket connect options: a caller's TLS and a local address** (`rustrade-integration`,
   #1291, #1292). `protocol::websocket::connect_with(request, &ConnectOptions)` takes the connect
   timeout, a `tokio_tungstenite::Connector` to use for `wss://` in place of the system's trust

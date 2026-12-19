@@ -36,8 +36,10 @@
 //! - **Dated by the 8-K's acceptance.** The release's
 //!   [`date`](crate::earnings::EarningsRelease::date),
 //!   [`timing`](crate::earnings::EarningsRelease::timing) (against the regular session, 09:30 to
-//!   16:00 New York time) and [`known_at`](crate::earnings::EarningsRelease::known_at) come from
-//!   the 8-K's acceptance time in the company's filing index, so they describe the filing.
+//!   16:00 New York time, by
+//!   [`ReleaseTiming::from_new_york_time`](crate::earnings::ReleaseTiming::from_new_york_time))
+//!   and [`known_at`](crate::earnings::EarningsRelease::known_at) come from the 8-K's acceptance
+//!   time in the company's filing index, so they describe the filing.
 //!   Companies usually furnish the 8-K with the release, minutes after it, but Item 2.02 allows up
 //!   to four business days: a late filing dates its release late, and even a filing on the same
 //!   day can move its timing (a release before the open whose 8-K is accepted after the close
