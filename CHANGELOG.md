@@ -228,6 +228,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
+  (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
+  IBKR client took the size from the completed record's `totalQuantity`, but in completed-order
+  reports IB sends the quantity left unfilled there, not the size ordered. A 1000-share order
+  cancelled after 600 filled was reported with quantity 400. The size is now `totalQuantity +
+  filledQuantity`. A filled order, and one cancelled unfilled, came out right before and still do.
 - **Binance's historical klines client backs off from a `403`** (`rustrade-data`, #1264). Binance
   answers `403` when a request breaks its web application firewall limit, and a CDN in front of it
   answers `403` when it blocks a client. `BinanceHistoricalClient` reported either as
