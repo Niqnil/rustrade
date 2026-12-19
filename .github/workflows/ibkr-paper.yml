@@ -1,0 +1,353 @@
+name: "IBKR Paper"
+
+# The IBKR live tests against the paper account, through an IB Gateway container that logs in
+# fresh for each run. Weekly in the US regular session, and on demand.
+#
+# Rules the jobs below keep:
+# - One session per username: a run never ends one already logged in (the user's own Gateway,
+#   say). It gives way and fails, saying so.
+# - A failed login is never retried: repeated failures lock the account.
+# - The log is public. Test output is filtered to test names, results and panic sites
+#   (`cargo_test_public_log.py`), so paper account figures and IBKR market data stay out of it; a
+#   failure is diagnosed by running that test locally. The flat check prints symbols only.
+# - Paper only: the gateway runs with `TRADING_MODE=paper`, and the credentials are a paper
+#   username's, in the `ibkr-paper` environment.
+on:
+  schedule:
+    # Tuesday 06:43 UTC, hours before the US regular session opens (13:30 or 14:30 UTC). GitHub
+    # starts scheduled runs late, sometimes after the close, so the wait jobs hold the tests until
+    # the next open (see `alpaca-weekly.yml`). Off the hour, when fewer schedules are queued.
+    - cron: "43 6 * * 2"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Which tests: all, execution (ibkr_execution) or data (ibkr_integration)"
+        type: choice
+        options: [all, execution, data]
+        default: all
+      tests:
+        description: "Exact test names, space-separated (empty: the suite's default set)"
+        type: string
+        default: ""
+      wait_for_session:
+        description: "Wait for the US regular session first (the amend refusal tests need it)"
+        type: boolean
+        default: true
+  # A dispatch runs only once this file is on the default branch. Until then, and to run a branch's
+  # own tests, push it to `ci/ibkr-paper-run`: that runs the default set, waiting for the session.
+  push:
+    branches: ["ci/ibkr-paper-run"]
+
+permissions:
+  contents: read
+
+env:
+  MOLD_VERSION: "2.35.1"
+  # gnzsnz/ib-gateway v10.50.1l-stable (published 2026-12-17): IB Gateway 10.50.1l with IBC
+  # 3.24.2. The image index digest that release names, and the workflow identity that signed it.
+  IB_GATEWAY_IMAGE: ghcr.io/gnzsnz/ib-gateway@sha256:4fd5f2c8e79139dbb48fa8ea16592efb33fec6d803ab1e6232d765e9877f7425
+  IB_GATEWAY_SIGNER: https://github.com/gnzsnz/ib-gateway-docker/.github/workflows/publish.yml@refs/tags/v10.50.1l-stable
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.plan.outputs.suite }}
+      tests: ${{ steps.plan.outputs.tests }}
+      wait: ${{ steps.plan.outputs.wait }}
+    steps:
+      # Inputs reach the shell as variables, never spliced into the script.
+      - name: Read the inputs
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SUITE: ${{ inputs.suite }}
+          TESTS: ${{ inputs.tests }}
+          WAIT: ${{ inputs.wait_for_session }}
+        run: |
+          if [ "$EVENT" != workflow_dispatch ]; then
+            SUITE=all; TESTS=""; WAIT=true
+          fi
+          if ! [[ "$TESTS" =~ ^[A-Za-z0-9_\ ]*$ ]]; then
+            echo "::error::tests must be test names separated by spaces"; exit 1
+          fi
+          echo "suite: $SUITE; tests: ${TESTS:-the default set}; wait for the session: $WAIT"
+          {
+            echo "suite=$SUITE"
+            echo "tests=$TESTS"
+            echo "wait=$WAIT"
+          } >> "$GITHUB_OUTPUT"
+
+  # Four chained jobs wait for the open by Alpaca's paper clock, as in `alpaca-weekly.yml` (which
+  # says why four, and what each covers). Outside the account's concurrency group, so waiting does
+  # not hold the account.
+  wait-1:
+    name: Wait for the US regular session (1 of 4)
+    needs: plan
+    if: needs.plan.outputs.wait == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Wait
+        run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 1360
+
+  wait-2:
+    name: Wait for the US regular session (2 of 4)
+    needs: wait-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Wait
+        run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 1020
+
+  wait-3:
+    name: Wait for the US regular session (3 of 4)
+    needs: wait-2
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Wait
+        run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 680
+
+  wait-4:
+    name: Wait for the US regular session (4 of 4)
+    needs: wait-3
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Wait
+        run: python3 -I .github/scripts/alpaca_wait_for_session.py 340 --horizon 340 --final
+
+  ibkr-tests:
+    name: IBKR paper tests
+    needs: [plan, wait-4]
+    # After the waits when they ran, at once when they were not asked for; never after a failed
+    # wait.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.wait-4.result == 'success' || needs.plan.outputs.wait != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # The paper credentials live in this environment, which only chosen branches may use.
+    environment: ibkr-paper
+    concurrency:
+      # Keyed on the account: one session per username, so runs must never overlap. Not cancelled
+      # in progress: a test cut off mid-way can leave an order resting.
+      group: ibkr-paper-account
+      cancel-in-progress: false
+    env:
+      IBKR_PORT: "4002"
+      IBKR_PAPER_ACCOUNT: ${{ secrets.IBKR_PAPER_ACCOUNT }}
+      # The tests log at DEBUG to stdout, outside libtest's capture; the log filter would withhold
+      # it, but off keeps it from splitting a result line.
+      RUST_LOG: "off"
+      SUITE: ${{ needs.plan.outputs.suite }}
+      TESTS: ${{ needs.plan.outputs.tests }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install mold linker
+        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36  # v1
+        with:
+          mold-version: ${{ env.MOLD_VERSION }}
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+        with:
+          shared-key: "rustrade-ci-test"
+
+      # Build before logging in, so the session is not held open through a compile.
+      - name: Build the tests
+        run: |
+          cargo test --locked -p rustrade-execution --features ibkr \
+            --test ibkr_execution --test ibkr_paper_flat --no-run
+          cargo test --locked -p rustrade-data --features ibkr --test ibkr_integration --no-run
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Verify the image's signature
+        run: |
+          cosign verify "$IB_GATEWAY_IMAGE" \
+            --certificate-identity "$IB_GATEWAY_SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "Signature verified for $IB_GATEWAY_IMAGE"
+
+      # The credentials reach the container by variable name only, never on the command line.
+      # `secondary`: if this username is already logged in elsewhere, this login gives way and
+      # exits instead of ending the other session.
+      - name: Start IB Gateway (paper)
+        env:
+          TWS_USERID: ${{ secrets.IBKR_PAPER_USERNAME }}
+          TWS_PASSWORD: ${{ secrets.IBKR_PAPER_PASSWORD }}
+        run: |
+          if [ -z "$TWS_USERID" ] || [ -z "$TWS_PASSWORD" ] || [ -z "$IBKR_PAPER_ACCOUNT" ]; then
+            echo "::error::IBKR_PAPER_USERNAME, IBKR_PAPER_PASSWORD or IBKR_PAPER_ACCOUNT is not set in the ibkr-paper environment"
+            exit 1
+          fi
+          docker run -d --name ib-gateway \
+            -p 127.0.0.1:4002:4004 \
+            -e TWS_USERID -e TWS_PASSWORD \
+            -e TRADING_MODE=paper \
+            -e READ_ONLY_API=no \
+            -e EXISTING_SESSION_DETECTED_ACTION=secondary \
+            -e TWOFA_TIMEOUT_ACTION=exit \
+            -e TIME_ZONE=America/New_York \
+            "$IB_GATEWAY_IMAGE" > /dev/null
+          echo "Container started"
+
+      # The image's port relay listens before the login, so an open port proves nothing: wait for
+      # the login line. A failed login is never retried.
+      - name: Wait for the login
+        id: login
+        run: |
+          start=$SECONDS
+          while :; do
+            logs=$(docker logs ib-gateway 2>&1)
+            if grep -q 'Login has completed' <<<"$logs"; then
+              echo "Logged in after $((SECONDS - start)) s"; break
+            fi
+            if grep -q 'Second Factor Authentication' <<<"$logs"; then
+              echo "::error::The paper login asked for a second factor"; exit 1
+            fi
+            if grep -q 'Existing session detected' <<<"$logs"; then
+              echo "::error::This username is logged in elsewhere; the CI login gave way"; exit 1
+            fi
+            if grep -q 'Login failed' <<<"$logs"; then
+              echo "::error::Login failed; not retrying"; exit 1
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' ib-gateway)" != true ]; then
+              echo "::error::The gateway exited before logging in"; exit 1
+            fi
+            if [ $((SECONDS - start)) -ge 300 ]; then
+              echo "::error::No login after 300 s"; exit 1
+            fi
+            sleep 2
+          done
+
+      # Readiness is an API handshake. Retrying the connection (not the login) covers the few
+      # seconds between the login line and the API accepting clients.
+      - name: API handshake
+        run: |
+          set -o pipefail
+          start=$SECONDS
+          for attempt in 1 2 3 4 5 6; do
+            if cargo test --locked -p rustrade-data --features ibkr --test ibkr_integration \
+                 -- --ignored --exact test_historical_connection 2>&1 \
+                 | python3 -I .github/scripts/cargo_test_public_log.py; then
+              echo "API answered on attempt $attempt, $((SECONDS - start)) s after the login"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The API did not answer"; exit 1
+
+      # The default set skips tests that cannot pass here or that only print:
+      # - `premarket`: Market-on-Open and Limit-on-Open need the pre-market;
+      # - `paper_short`: opens and closes a short position by hand;
+      # - `_raw`: print raw account or market data and assert nothing.
+      - name: Execution tests
+        id: exec-tests
+        if: env.SUITE != 'data'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if [ -n "$TESTS" ]; then
+            # One argument per test name (names checked in the plan job).
+            read -ra names <<<"$TESTS"
+            args=(--exact "${names[@]}")
+          else
+            args=(--skip premarket --skip paper_short --skip _raw)
+          fi
+          cargo test --locked -p rustrade-execution --features ibkr --test ibkr_execution \
+            -- --ignored "${args[@]}" 2>&1 \
+            | python3 -I .github/scripts/cargo_test_public_log.py
+
+      # The default set skips:
+      # - `test_market_stream_depth` and `test_option_greeks_stream`: they need paid depth and
+      #   OPRA subscriptions;
+      # - `test_calculate_theoretical_greeks` and `test_calculate_implied_volatility`: their
+      #   option helper can pick a strike the chosen expiration does not list.
+      - name: Market data tests
+        id: data-tests
+        if: env.SUITE != 'execution'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if [ -n "$TESTS" ]; then
+            # One argument per test name (names checked in the plan job).
+            read -ra names <<<"$TESTS"
+            args=(--exact "${names[@]}")
+          else
+            args=(--skip test_market_stream_depth --skip test_option_greeks_stream
+                  --skip test_calculate_theoretical_greeks --skip test_calculate_implied_volatility)
+          fi
+          cargo test --locked -p rustrade-data --features ibkr --test ibkr_integration \
+            -- --ignored "${args[@]}" 2>&1 \
+            | python3 -I .github/scripts/cargo_test_public_log.py
+
+      # The tests clean up after themselves; this checks they did, so a leftover order or position
+      # fails this run instead of poisoning the next one. Its output names symbols only, so it is
+      # not filtered.
+      - name: Flat check
+        id: flat-check
+        if: always() && steps.login.outcome == 'success'
+        continue-on-error: true
+        run: |
+          cargo test --locked -p rustrade-execution --features ibkr --test ibkr_paper_flat \
+            -- --ignored --nocapture
+
+      # The login markers only, with paper account numbers masked. Secrets are masked by GitHub.
+      - name: Gateway login markers
+        if: always()
+        run: |
+          docker logs ib-gateway 2>&1 \
+            | grep -E 'IBC: |Login has completed|Second Factor|Existing session|Login failed' \
+            | grep -vi 'password' \
+            | sed -E 's/\b(DU|DF|U)[0-9]{5,}\b/\1*****/g' \
+            | tail -60 || true
+          docker rm -f ib-gateway > /dev/null 2>&1 || true
+
+      - name: Check test results
+        if: always() && (steps.exec-tests.outcome == 'failure' || steps.data-tests.outcome == 'failure' || steps.flat-check.outcome == 'failure')
+        run: exit 1
+
+  # Fails the run unless the tests ran and passed, so a test job that was cancelled in the
+  # concurrency group, or skipped after a wait failed, shows as a failure, not a skipped run.
+  verdict:
+    name: IBKR paper verdict
+    needs: ibkr-tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the test job's result
+        env:
+          RESULT: ${{ needs.ibkr-tests.result }}
+        run: |
+          echo "ibkr-tests: $RESULT"
+          test "$RESULT" = success
