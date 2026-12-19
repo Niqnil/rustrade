@@ -22,7 +22,10 @@ use std::{
 /// # Proxies
 /// There is no proxy option. REST clients follow the `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
 /// `NO_PROXY` environment variables, as reqwest does by default; WebSocket connections do not, and
-/// connect directly.
+/// connect directly. A proxy sits between a REST client and the venue, so the venue then sees the
+/// proxy's address, and a local address applies to the connection to the proxy; a caller who needs
+/// the venue to see the local address unsets the proxy variables (or lists the venue in
+/// `NO_PROXY`), for a WebSocket connects from it either way.
 #[derive(Clone, Default)]
 pub struct NetworkOptions {
     local_address: Option<IpAddr>,
@@ -46,9 +49,11 @@ impl NetworkOptions {
     /// Use `config` for TLS, in place of the operating system's trust store (another root store,
     /// a client certificate).
     ///
-    /// REST connections use it as it is, ALPN included: offer `h2` in its `alpn_protocols` for
-    /// HTTP/2. WebSocket connections upgrade HTTP/1.1, so they offer only `http/1.1` over ALPN
-    /// when the configuration lists any protocol, and none when it lists none.
+    /// REST connections use it as it is, ALPN included. This crate builds reqwest without its
+    /// `http2` feature, so leave `alpn_protocols` empty or `http/1.1`: a server that chose `h2`
+    /// would be spoken to in HTTP/1.1, and the requests would fail. WebSocket connections upgrade
+    /// HTTP/1.1, so they offer only `http/1.1` over ALPN when the configuration lists any
+    /// protocol, and none when it lists none.
     #[must_use]
     pub fn with_tls(mut self, config: Arc<ClientConfig>) -> Self {
         self.tls = Some(config);
@@ -119,6 +124,12 @@ impl NetworkOptions {
     /// Apply the set options to a reqwest `builder`: the local address, the TLS configuration (as
     /// it is, ALPN included) and the connect timeout. An option that is not set leaves the
     /// builder's own setting.
+    ///
+    /// A TLS configuration replaces the builder's TLS backend, so reqwest's own TLS settings
+    /// (`add_root_certificate`, `danger_accept_invalid_certs`, `tls_sni`, `min_tls_version`, ...)
+    /// have no effect on the client: set them in the `ClientConfig`. A `rustls` version that
+    /// reqwest does not share with this crate is reported by `ClientBuilder::build`, not by this
+    /// method.
     pub fn apply_to_reqwest(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         let mut builder = builder;
         if let Some(address) = self.local_address {
@@ -274,6 +285,21 @@ mod tests {
                 }
             );
         }
+        // The first set option the connection cannot apply is the one named.
+        assert_eq!(
+            options
+                .ensure_supported(&[], "test connection")
+                .unwrap_err()
+                .option,
+            NetworkOption::LocalAddress
+        );
+        assert_eq!(
+            options
+                .ensure_supported(&[NetworkOption::LocalAddress], "test connection")
+                .unwrap_err()
+                .option,
+            NetworkOption::Tls
+        );
         // An option that is not set is never refused.
         assert_eq!(
             NetworkOptions::default()
@@ -320,7 +346,7 @@ mod tests {
         });
         let client = NetworkOptions::default()
             .with_tls(test_tls(&[b"rustrade-test"]))
-            .apply_to_reqwest(reqwest::Client::builder())
+            .apply_to_reqwest(reqwest::Client::builder().no_proxy())
             .build()
             .unwrap();
 
@@ -354,7 +380,7 @@ mod tests {
         let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
         let client = NetworkOptions::default()
             .with_local_address(local)
-            .apply_to_reqwest(reqwest::Client::builder())
+            .apply_to_reqwest(reqwest::Client::builder().no_proxy())
             .build()
             .unwrap();
 

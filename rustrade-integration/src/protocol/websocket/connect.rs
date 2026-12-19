@@ -232,6 +232,9 @@ fn connect_timeout(options: &NetworkOptions) -> Duration {
     options.connect_timeout().unwrap_or(DEFAULT_CONNECT_TIMEOUT)
 }
 
+/// HTTP/1.1's ALPN protocol name.
+const HTTP_1_1: &[u8] = b"http/1.1";
+
 /// The caller's TLS `config` for a WebSocket: offering only `http/1.1` over ALPN when it lists any
 /// protocol, since the connection upgrades HTTP/1.1 (a server that chose `h2` would refuse it).
 fn websocket_tls(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
@@ -242,9 +245,6 @@ fn websocket_tls(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
     config.alpn_protocols = vec![HTTP_1_1.to_vec()];
     Arc::new(config)
 }
-
-/// HTTP/1.1's ALPN protocol name.
-const HTTP_1_1: &[u8] = b"http/1.1";
 
 fn websocket_error(error: WsError) -> SocketError {
     SocketError::WebSocket(Box::new(error))
