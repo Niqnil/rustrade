@@ -152,8 +152,8 @@ jobs:
       !cancelled() && needs.plan.result == 'success' &&
       (needs.wait-4.result == 'success' || needs.plan.outputs.wait != 'true')
     runs-on: ubuntu-latest
-    # A cold build (the job reads the cache but never saves it), the login, both test steps at
-    # their caps and the flat check still fit.
+    # A cold build (on a miss of CI's cache, which this job never saves), the login, both test
+    # steps at their caps and the flat check still fit.
     timeout-minutes: 150
     # The paper credentials live in this environment, which only chosen branches may use.
     environment: ibkr-paper
@@ -163,10 +163,11 @@ jobs:
       group: ibkr-paper-account
       cancel-in-progress: false
     env:
+      # Must match `ci.yml`'s `test` job `env`: rust-cache hashes every `CARGO*` and `RUST*`
+      # variable set when it runs into its key, so any difference misses CI's cache. `RUST_LOG`
+      # is therefore set after the cache step, below.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       IBKR_PORT: "4002"
-      # The tests log at DEBUG to stdout, outside libtest's capture; the log filter would withhold
-      # it, but off keeps it from splitting a result line.
-      RUST_LOG: "off"
       SUITE: ${{ needs.plan.outputs.suite }}
       TESTS: ${{ needs.plan.outputs.tests }}
     steps:
@@ -187,6 +188,12 @@ jobs:
         with:
           shared-key: "rustrade-ci-test"
           save-if: false
+
+      # The tests log at DEBUG to stdout, outside libtest's capture; the log filter would withhold
+      # it, but off keeps it from splitting a result line. Set here, after the cache step, whose
+      # key it would otherwise change (see the job's `env`).
+      - name: Silence the tests' log
+        run: echo "RUST_LOG=off" >> "$GITHUB_ENV"
 
       # Build before logging in, so the session is not held open through a compile.
       - name: Build the tests
