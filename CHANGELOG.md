@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
   leave an open order or a position. The log is public, so it shows only test names, results and
   where a test panicked: no account figures or market data.
+- **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
+  #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
+  SEC EDGAR reader does for its releases, so releases from another source can be timed the same
+  way before they are merged with those. Early closes are not known to it.
 - **WebSocket connect options: a caller's TLS and a local address** (`rustrade-integration`,
   #1291, #1292). `protocol::websocket::connect_with(request, &ConnectOptions)` takes the connect
   timeout, a `tokio_tungstenite::Connector` to use for `wss://` in place of the system's trust
