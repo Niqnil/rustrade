@@ -13,14 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
   SEC EDGAR reader does for its releases, so releases from another source can be timed the same
   way before they are merged with those. Early closes are not known to it.
-- **WebSocket connect options: a caller's TLS and a local address** (`rustrade-integration`,
-  #1291, #1292). `protocol::websocket::connect_with(request, &ConnectOptions)` takes the connect
-  timeout, a `tokio_tungstenite::Connector` to use for `wss://` in place of the system's trust
-  store (another root store, a client certificate), and a local address to connect from, for a
-  venue that accepts an API key only from listed addresses. A local address also restricts the
-  connection to its address family: `0.0.0.0` connects over IPv4 only without choosing the
-  address. `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
-  market-data streams, REST clients and SDK-based clients do not take these options yet.
+- **Network options: a local address, a caller's TLS and a connect timeout**
+  (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local address to connect from,
+  for a venue that accepts an API key only from listed addresses; a rustls `ClientConfig` to use
+  in place of the system's trust store (another root store, a client certificate); and a connect
+  timeout. A local address also restricts connections to its address family: `0.0.0.0` connects
+  over IPv4 only without choosing the address. `protocol::websocket::connect_with(request,
+  &NetworkOptions)` applies all three to a WebSocket, offering only `http/1.1` over ALPN, and
+  `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. A client that
+  cannot apply a set option is to refuse it when built, with `UnsupportedNetworkOption`, rather
+  than connect without it (`NetworkOptions::ensure_supported`). `connect` and
+  `connect_with_timeout` stay, as shortcuts with the default options. The market-data streams,
+  REST clients and SDK-based clients do not take these options yet. There is no proxy option: REST
+  clients follow the environment's proxy variables, as reqwest does by default, and WebSockets
+  connect directly.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
@@ -215,8 +221,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration built once per process on the process-default rustls `CryptoProvider`, or
   aws-lc-rs when none is installed before the first `wss://` connect. **A host with no readable
   CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
-  as its REST requests already did: install the system's CA bundle, or pass a connector with
-  `ConnectOptions::with_tls`.
+  as its REST requests already did: install the system's CA bundle, or pass a TLS configuration
+  with `NetworkOptions::with_tls`.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
