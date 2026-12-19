@@ -25,7 +25,7 @@ use std::{
 /// connect directly. A proxy sits between a REST client and the venue, so the venue then sees the
 /// proxy's address, and a local address applies to the connection to the proxy; a caller who needs
 /// the venue to see the local address unsets the proxy variables (or lists the venue in
-/// `NO_PROXY`), for a WebSocket connects from it either way.
+/// `NO_PROXY`). A WebSocket connects from the local address either way.
 #[derive(Clone, Default)]
 pub struct NetworkOptions {
     local_address: Option<IpAddr>,
@@ -50,10 +50,10 @@ impl NetworkOptions {
     /// a client certificate).
     ///
     /// REST connections use it as it is, ALPN included. This crate builds reqwest without its
-    /// `http2` feature, so leave `alpn_protocols` empty or `http/1.1`: a server that chose `h2`
-    /// would be spoken to in HTTP/1.1, and the requests would fail. WebSocket connections upgrade
-    /// HTTP/1.1, so they offer only `http/1.1` over ALPN when the configuration lists any
-    /// protocol, and none when it lists none.
+    /// `http2` feature, so leave `alpn_protocols` empty or `http/1.1`: when a server chooses
+    /// `h2`, reqwest panics on the request, unless another crate in the build enables its `http2`
+    /// feature. WebSocket connections upgrade HTTP/1.1, so they offer only `http/1.1` over ALPN
+    /// when the configuration lists any protocol, and none when it lists none.
     #[must_use]
     pub fn with_tls(mut self, config: Arc<ClientConfig>) -> Self {
         self.tls = Some(config);
