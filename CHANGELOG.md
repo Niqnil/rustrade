@@ -200,16 +200,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joins after 300 ms, so a broken IPv6 route no longer holds a connect or reconnect for the whole
   connect timeout before IPv4 is tried. Each TCP connect is bounded by its share of the timeout,
   and one that runs out reports `SocketError::ConnectTimeout`, as the overall timeout does; any
-  other failure to connect is still `SocketError::WebSocket` with an I/O error of the same kind.
-- **`wss://` connections trust the system's certificate store** (`rustrade-integration`, #1292).
+  other failure to connect is still `SocketError::WebSocket` with an I/O error of the same kind
+  and message, but no longer the operating system's error code.
+- **BREAKING: `wss://` connections trust the system's certificate store** (`rustrade-integration`,
+  #1292).
   WebSocket connections verified servers against a root bundle compiled into the binary, while
   the REST clients used the operating system's store, so a certificate authority an organisation
   installs (a TLS-inspecting proxy, a private mirror) let REST through and failed every market-data
   WebSocket. Both now use the system's store, through the platform verifier, with a TLS
   configuration built once per process on the process-default rustls `CryptoProvider`, or
-  aws-lc-rs when none is installed. **A host with no readable CA certificate** (a minimal
-  container image) now fails every `wss://` connect with a TLS error, as its REST requests
-  already did: install the system's CA bundle, or pass a connector with
+  aws-lc-rs when none is installed before the first `wss://` connect. **A host with no readable
+  CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
+  as its REST requests already did: install the system's CA bundle, or pass a connector with
   `ConnectOptions::with_tls`.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A

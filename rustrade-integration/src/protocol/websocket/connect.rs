@@ -166,8 +166,9 @@ where
 /// installs on its hosts (a TLS-inspecting proxy, a private mirror) is trusted by both. The
 /// configuration is built on the first `wss://` connect and reused for the process's life; it uses
 /// the process-default rustls `CryptoProvider` if the application installed one by then, else
-/// aws-lc-rs. [`ConnectOptions::with_tls`] replaces it with the caller's own (another root store,
-/// a client certificate).
+/// aws-lc-rs: an application that wants its own provider installs it before the first `wss://`
+/// connect, since one installed later is not used. [`ConnectOptions::with_tls`] replaces the
+/// configuration with the caller's own (another root store, a client certificate).
 ///
 /// On Linux the platform verifier reads the system's CA certificates when the configuration is
 /// built, so a certificate installed later is trusted only after a restart; on macOS and Windows
@@ -177,11 +178,16 @@ where
 ///
 /// # Errors
 /// - [`SocketError::ConnectTimeout`] if the connection is not established within the options'
-///   timeout, or every TCP connect tried ran out of its share of it.
-/// - [`SocketError::WebSocket`] if establishing it fails: the request is invalid, the host does
-///   not resolve, no address accepts the TCP connection (an I/O error with the first address's
-///   [`io::ErrorKind`]), the default TLS configuration cannot be built (a TLS error; see § TLS),
-///   or the TLS handshake or the HTTP upgrade fails.
+///   timeout, or the TCP connect whose failure is reported (below) ran out of its share of it.
+/// - [`SocketError::WebSocket`] if establishing it fails: the request is invalid (a scheme other
+///   than `ws` or `wss`), the host does not resolve, no address accepts the TCP connection, the
+///   default TLS configuration cannot be built (a TLS error; see § TLS), or the TLS handshake or
+///   the HTTP upgrade fails.
+///
+/// When no address accepts the TCP connection, the failure reported is the first of the family
+/// that failed last: with both families tried, an IPv4 refusal can be reported as the IPv6
+/// attempt's timeout, or the other way round. It is an I/O error with that failure's
+/// [`io::ErrorKind`] and its message; the operating system's error code is not kept.
 pub async fn connect_with<R>(request: R, options: &ConnectOptions) -> Result<WebSocket, SocketError>
 where
     R: IntoClientRequest + Unpin + Debug,
@@ -242,6 +248,7 @@ where
         .await
         .map_err(|error| dial_error(&error, options))?
         .into_inner();
+    debug!(peer = ?socket.peer_addr().ok(), "WebSocket TCP connection established");
 
     let (websocket, _response) = client_async_tls_with_config(request, socket, None, tls)
         .await
@@ -252,16 +259,16 @@ where
 /// The `http://host:port` the dialler takes for a `ws://` or `wss://` URI, with the port explicit:
 /// hyper-util defaults a missing port by the `http`/`https` scheme, which a WebSocket URI does
 /// not have.
+///
+/// A scheme other than `ws` or `wss` is refused here, before anything is dialled.
 fn dial_target(uri: &Uri) -> Result<Uri, WsError> {
+    let default_port = match uri.scheme_str() {
+        Some("wss") => 443,
+        Some("ws") => 80,
+        _ => return Err(WsError::Url(UrlError::UnsupportedUrlScheme)),
+    };
     let host = uri.host().ok_or(WsError::Url(UrlError::NoHostName))?;
-    let port = uri
-        .port_u16()
-        .or(match uri.scheme_str() {
-            Some("wss") => Some(443),
-            Some("ws") => Some(80),
-            _ => None,
-        })
-        .ok_or(WsError::Url(UrlError::UnsupportedUrlScheme))?;
+    let port = uri.port_u16().unwrap_or(default_port);
     // `host()` keeps an IPv6 literal's brackets, as an authority needs them.
     Uri::builder()
         .scheme("http")
@@ -271,27 +278,37 @@ fn dial_target(uri: &Uri) -> Result<Uri, WsError> {
         .map_err(WsError::HttpFormat)
 }
 
-/// A failed dial as a [`SocketError`]: a TCP connect that timed out is a
+/// A failed dial as a [`SocketError`]: a TCP connect that ran out of its share of the timeout is a
 /// [`SocketError::ConnectTimeout`], anything else an I/O error keeping the cause's kind.
 fn dial_error(error: &(dyn StdError + 'static), options: &ConnectOptions) -> SocketError {
     let cause = error.source();
-    let kind = cause
-        .and_then(|cause| cause.downcast_ref::<io::Error>())
-        .map_or(io::ErrorKind::Other, io::Error::kind);
-    if kind == io::ErrorKind::TimedOut {
+    let io_cause = cause.and_then(|cause| cause.downcast_ref::<io::Error>());
+    // hyper-util's own per-address bound: a `TimedOut` wrapping tokio's `Elapsed`. The operating
+    // system's own `TimedOut` (it gave up on the SYN) stays an I/O error: the options' timeout has
+    // not necessarily run out.
+    if io_cause
+        .and_then(io::Error::get_ref)
+        .is_some_and(|inner| inner.is::<tokio::time::error::Elapsed>())
+    {
         return SocketError::ConnectTimeout {
             timeout: options.timeout,
         };
     }
+    let kind = io_cause.map_or(io::ErrorKind::Other, io::Error::kind);
     let mut message = match cause {
         Some(cause) => format!("{error}: {cause}"),
         None => error.to_string(),
     };
     if let Some(local) = options.local_address {
-        let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
-        message.push_str(&format!(
-            " (connecting from {local}, which tries only the host's {family} addresses)"
-        ));
+        // hyper-util reports `NotConnected` when the family filter left no address to try.
+        if kind == io::ErrorKind::NotConnected {
+            let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
+            message.push_str(&format!(
+                " (connecting from {local}, which tries only the host's {family} addresses)"
+            ));
+        } else {
+            message.push_str(&format!(" (connecting from {local})"));
+        }
     }
     websocket_error(WsError::Io(io::Error::new(kind, message)))
 }
@@ -512,11 +529,16 @@ mod tests {
         }
 
         #[test]
-        fn another_scheme_without_a_port_is_refused() {
-            assert!(matches!(
-                target("https://example.com"),
-                Err(WsError::Url(UrlError::UnsupportedUrlScheme))
-            ));
+        fn another_scheme_is_refused_even_with_a_port() {
+            for uri in ["https://example.com", "https://example.com:443/ws"] {
+                assert!(
+                    matches!(
+                        target(uri),
+                        Err(WsError::Url(UrlError::UnsupportedUrlScheme))
+                    ),
+                    "{uri}"
+                );
+            }
         }
     }
 
@@ -549,16 +571,43 @@ mod tests {
             }
         }
 
-        #[test]
-        fn a_timed_out_tcp_connect_is_a_connect_timeout() {
+        #[tokio::test]
+        async fn a_tcp_connect_out_of_its_share_is_a_connect_timeout() {
             let options = ConnectOptions::default().with_timeout(Duration::from_secs(4));
-            let error = Dial(io::Error::new(io::ErrorKind::TimedOut, "deadline"));
+            // As hyper-util reports its own per-address bound running out.
+            let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+                .await
+                .unwrap_err();
+            let error = Dial(io::Error::new(io::ErrorKind::TimedOut, elapsed));
 
             let result = dial_error(&error, &options);
 
             assert!(
                 matches!(result, SocketError::ConnectTimeout { timeout } if timeout == Duration::from_secs(4)),
                 "{result:?}"
+            );
+        }
+
+        #[test]
+        fn the_operating_systems_timeout_stays_an_io_error() {
+            let error = Dial(io::Error::from(io::ErrorKind::TimedOut));
+
+            let error = io_error(dial_error(&error, &ConnectOptions::default()));
+
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+
+        #[test]
+        fn another_failure_from_a_local_address_names_only_the_address() {
+            let error = Dial(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
+            let options = ConnectOptions::default().with_local_address(IpAddr::from([10, 0, 0, 7]));
+
+            let error = io_error(dial_error(&error, &options));
+
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            assert_eq!(
+                error.to_string(),
+                "tcp connect error: refused (connecting from 10.0.0.7)"
             );
         }
 
@@ -606,7 +655,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::Other);
             assert_eq!(
                 error.to_string(),
-                "invalid URL, missing host (connecting from ::, which tries only the host's IPv6 addresses)"
+                "invalid URL, missing host (connecting from ::)"
             );
         }
     }
@@ -745,7 +794,7 @@ mod tests {
         let silent = SocketAddr::from(([127, 0, 0, 2], port));
         let _black_hole = black_hole(silent).await;
         upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
-        let options = ConnectOptions::default().with_timeout(Duration::from_secs(2));
+        let options = ConnectOptions::default().with_timeout(Duration::from_secs(4));
         let started = std::time::Instant::now();
 
         let result = establish_via(
@@ -755,24 +804,29 @@ mod tests {
         )
         .await;
 
-        // The first address has its half of the timeout, then the second connects.
+        // The first address has its half of the timeout (2 s), then the second connects, well
+        // before the whole timeout.
         assert!(result.is_ok(), "{result:?}");
         let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1800), "{elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(3500), "{elapsed:?}");
     }
 
-    /// Linux only, for [`black_hole`]. Needs the IPv6 loopback address.
+    /// Linux only, for [`black_hole`]. Skipped on a host without the IPv6 loopback address.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_unresponsive_ipv6_address_lets_ipv4_connect_after_the_happy_eyeballs_delay() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("skipped: no IPv6 loopback address on this host");
+            return;
+        }
         let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = live.local_addr().unwrap().port();
         drop(live);
         let silent = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
         let _black_hole = black_hole(silent).await;
         upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
-        let options = ConnectOptions::default().with_timeout(Duration::from_secs(5));
+        let options = ConnectOptions::default().with_timeout(Duration::from_secs(10));
         let started = std::time::Instant::now();
 
         let result = establish_via(
@@ -788,7 +842,7 @@ mod tests {
         let elapsed = started.elapsed();
         // The delay the REST clients use too (hyper-util's default).
         assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
     }
 
     /// A local endpoint that records the first bytes a client sends (a TLS ClientHello for

@@ -100,7 +100,7 @@ hyper-util = { version = "0.1.20", default-features = false, features = ["client
 tower-service = { version = "0.3", optional = true }
 # The WebSocket's default TLS: the system's trust store through the platform verifier, on the
 # process-default `CryptoProvider` or aws-lc-rs (as reqwest's own default).
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 # Cryptographic Signatures
@@ -115,12 +115,12 @@ bytes = { workspace = true, optional = true }
 derive_more = { workspace = true, optional = true, features = ["display", "constructor"] }
 prost = { workspace = true, optional = true }
 
-# Each example builds only with the features it uses, so a test build with fewer features skips it.
 # A test binary of its own: it installs a process-default rustls provider.
 [[test]]
 name = "websocket_default_tls_provider"
 required-features = ["protocol"]
 
+# Each example builds only with the features it uses, so a test build with fewer features skips it.
 [[example]]
 name = "signed_get_request"
 required-features = ["protocol"]
