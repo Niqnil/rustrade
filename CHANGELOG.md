@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **WebSocket connect options: a caller's TLS and a local address** (`rustrade-integration`,
+  #1291, #1292). `protocol::websocket::connect_with(request, &ConnectOptions)` takes the connect
+  timeout, a `tokio_tungstenite::Connector` to use for `wss://` in place of the system's trust
+  store (another root store, a client certificate), and a local address to connect from, for a
+  venue that accepts an API key only from listed addresses. A local address also restricts the
+  connection to its address family: `0.0.0.0` connects over IPv4 only without choosing the
+  address. `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
+  market-data streams, REST clients and SDK-based clients do not take these options yet.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
@@ -186,6 +194,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Binance margin user-data streams. Before, Nagle's
   algorithm could hold a small frame (a subscription, a pong, an authentication message) until the
   peer acknowledged the previous one.
+- **WebSocket connections race IPv6 and IPv4** (`rustrade-integration`, #1291). Every WebSocket
+  opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with` now
+  dials as the REST clients do: when the host has addresses of both families, the other family
+  joins after 300 ms, so a broken IPv6 route no longer holds a connect or reconnect for the whole
+  connect timeout before IPv4 is tried. Each TCP connect is bounded by its share of the timeout,
+  and one that runs out reports `SocketError::ConnectTimeout`, as the overall timeout does; any
+  other failure to connect is still `SocketError::WebSocket` with an I/O error of the same kind
+  and message, but no longer the operating system's error code.
+- **BREAKING: `wss://` connections trust the system's certificate store** (`rustrade-integration`,
+  #1292).
+  WebSocket connections verified servers against a root bundle compiled into the binary, while
+  the REST clients used the operating system's store, so a certificate authority an organisation
+  installs (a TLS-inspecting proxy, a private mirror) let REST through and failed every market-data
+  WebSocket. Both now use the system's store, through the platform verifier, with a TLS
+  configuration built once per process on the process-default rustls `CryptoProvider`, or
+  aws-lc-rs when none is installed before the first `wss://` connect. **A host with no readable
+  CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
+  as its REST requests already did: install the system's CA bundle, or pass a connector with
+  `ConnectOptions::with_tls`.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.

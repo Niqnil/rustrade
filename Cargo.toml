@@ -58,6 +58,9 @@ reqwest = { version = "0.13.3", default-features = false, features = ["rustls", 
 # HTTP type definitions. Used in tests to build synthetic `reqwest::Response`s via reqwest's
 # `From<http::Response<_>>`; already in the tree as a reqwest dependency.
 http = { version = "1" }
+# `rustls-tls-webpki-roots` for `Connector::Rustls`, which `rustrade-integration` hands every `wss://`
+# connect (its own TLS, on the system's trust store). The compiled-in roots it adds serve only a
+# caller of tokio-tungstenite's own connect functions, such as the integration example.
 tokio-tungstenite = { version = "0.30.0", features = ["url","rustls-tls-webpki-roots"] }
 
 # Data Structures
