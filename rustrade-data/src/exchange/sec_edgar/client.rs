@@ -188,8 +188,8 @@ impl SecEdgarClient {
     /// # Requests
     /// For each CIK, one for its filing index, and one for each page of older filings the range
     /// reaches (a company that files often can have dozens). When the range starts before a
-    /// succession notice that no report read precedes, every older page of every CIK is read too,
-    /// to look for an earlier report before deciding.
+    /// succession notice that no report read precedes, older pages are read too, newest first
+    /// across the CIKs, until a report before the notice turns up or none is left.
     ///
     /// # Errors
     /// - [`SecEdgarError::InvalidInput`] if `ciks` is empty or `from` is after `to`.
@@ -197,9 +197,9 @@ impl SecEdgarClient {
     ///   a company's index lists is missing.
     /// - [`SecEdgarError::Decode`] if an index is malformed, or the acceptance time of a release
     ///   filed in the range or days after it cannot be read (an empty one included).
-    /// - [`SecEdgarError::SuccessionGap`] if the range starts before one of `ciks` succeeded
-    ///   another registrant, and none of `ciks` has a quarterly or annual report filed before
-    ///   the succession: the releases before it are under a CIK not passed.
+    /// - [`SecEdgarError::SuccessionGap`] if the range starts before one of `ciks` filed a
+    ///   succession notice, and none of `ciks` has a quarterly or annual report filed before it:
+    ///   the releases before it are under a CIK not passed. With several, it names the earliest.
     /// - [`SecEdgarError::ForeignPrivateIssuer`] if the companies file 20-F, 40-F and 6-K
     ///   reports, naming the first of `ciks` that does.
     /// - Any request's error.
@@ -228,15 +228,24 @@ impl SecEdgarClient {
         }
         let observed_at = Timestamp::now();
 
-        if Self::uncovered_succession(&indices, from).is_some()
-            && indices.iter().any(|index| !index.older.is_empty())
-        {
-            for index in &mut indices {
-                let older = std::mem::take(&mut index.older);
-                for page in &older {
-                    index.filings.extend(self.index_page(page).await?);
-                }
+        // An earlier report may be on a page older than the range: read those newest first,
+        // across the companies, until every notice is covered or none is left.
+        let mut older: Vec<(usize, PageRef)> = indices
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(at, index)| {
+                std::mem::take(&mut index.older)
+                    .into_iter()
+                    .map(move |page| (at, page))
+            })
+            .collect();
+        older.sort_by_key(|(_, page)| std::cmp::Reverse(page.filing_to));
+        for (at, page) in older {
+            if Self::uncovered_succession(&indices, from).is_none() {
+                break;
             }
+            let filings = self.index_page(&page).await?;
+            indices[at].filings.extend(filings);
         }
         if let Some((cik, notice)) = Self::uncovered_succession(&indices, from) {
             return Err(SecEdgarError::SuccessionGap {
@@ -328,14 +337,17 @@ impl SecEdgarClient {
         columns.into_filings()
     }
 
-    /// The first succession notice, in `indices` order, that a range starting `from` reaches
+    /// The earliest succession notice among `indices` that a range starting `from` reaches
     /// before any report read: see [`filings::uncovered_succession`].
     fn uncovered_succession(indices: &[CompanyIndex], from: Date) -> Option<(Cik, &Filing)> {
         let first_report = filings::first_report_filed(indices.iter().flat_map(|i| &i.filings));
-        indices.iter().find_map(|index| {
-            filings::uncovered_succession(&index.filings, first_report, from)
-                .map(|notice| (index.cik, notice))
-        })
+        indices
+            .iter()
+            .filter_map(|index| {
+                filings::uncovered_succession(&index.filings, first_report, from)
+                    .map(|notice| (index.cik, notice))
+            })
+            .min_by(|(_, a), (_, b)| (a.filed, &a.acceptance).cmp(&(b.filed, &b.acceptance)))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, SecEdgarError> {

@@ -64,6 +64,9 @@
 //! - **Coming releases**: EDGAR records filings only after the fact.
 //! - **A successor that filed no succession notice**: its history starts at its first filing, as
 //!   a new company's does, with nothing to say that earlier releases are under another CIK.
+//! - **A missing link in a chain of reorganisations**: with the first and the last CIK passed but
+//!   not one in between, the first's reports precede every notice, so the middle one's releases
+//!   are missing with no error. Pass every CIK in the chain.
 //!
 //! # Example
 //! ```no_run

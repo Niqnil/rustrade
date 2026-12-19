@@ -520,7 +520,7 @@ async fn a_range_before_the_succession_is_refused_with_the_new_cik_alone() {
     assert!(!error.is_transient());
     drop(server);
 
-    // From the succession on, the history under the new CIK is complete.
+    // From the notice's filing date on, the new CIK holds the history.
     let server = MockServer::start().await;
     mount_submissions_of(&server, NEW, submissions(&NEW_ROWS, json!([]), &[])).await;
     let releases = client(&server)
@@ -610,6 +610,80 @@ async fn a_notice_after_earlier_reports_on_an_unread_page_is_no_gap() {
                 vec![(date(2026, 6, 30), "0000001234-26-000008")]
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn older_pages_are_read_newest_first_across_ciks_until_a_report_covers_the_notice() {
+    // The new CIK's notice is covered by a report on one of the old CIK's pages older than the
+    // range: the newer page holds it, so the older one is never read.
+    let old_recent: [Row<'_>; 2] = [OLD_ROWS[0], OLD_ROWS[1]];
+    let newer = format!("CIK{CIK}-submissions-001.json");
+    let oldest = format!("CIK{CIK}-submissions-002.json");
+    let pages = json!([
+        { "name": oldest, "filingCount": 1, "filingFrom": "2025-10-24", "filingTo": "2025-10-24" },
+        { "name": newer, "filingCount": 2, "filingFrom": "2026-01-28", "filingTo": "2026-02-10" },
+    ]);
+    let server = MockServer::start().await;
+    mount_submissions_of(&server, NEW, submissions(&NEW_ROWS, json!([]), &[])).await;
+    mount_submissions_of(&server, CIK, submissions(&old_recent, pages, &[])).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/submissions/{newer}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&OLD_ROWS[2..4], &[])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/submissions/{oldest}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(columns(&OLD_ROWS[4..], &[])))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let releases = client(&server)
+        .await
+        .earnings_releases(&[NEW, CIK], "XYZ", date(2026, 3, 1), date(2026, 12, 31))
+        .await
+        .unwrap();
+    assert_eq!(
+        record_ids(&releases),
+        vec![
+            (date(2026, 3, 31), "0000001234-26-000004"),
+            (date(2026, 6, 30), "0000005678-26-000003"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_earliest_uncovered_notice_is_named_whatever_the_cik_order() {
+    // `NEW`'s notice is filed 2026-04-23; `EARLIER`, another successor passed with it, filed its
+    // own on 2026-02-02, and no report precedes either.
+    const EARLIER: Cik = Cik::new(9012);
+    let earlier: [Row<'_>; 1] = [(
+        "0000009012-26-000001",
+        "8-K12G3",
+        "2026-02-02",
+        "2026-02-02",
+        "3.03",
+    )];
+    for ciks in [[NEW, EARLIER], [EARLIER, NEW]] {
+        let server = MockServer::start().await;
+        mount_submissions_of(&server, NEW, submissions(&NEW_ROWS, json!([]), &[])).await;
+        mount_submissions_of(&server, EARLIER, submissions(&earlier, json!([]), &[])).await;
+        let error = client(&server)
+            .await
+            .earnings_releases(&ciks, "XYZ", date(2026, 1, 1), date(2026, 12, 31))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SecEdgarError::SuccessionGap {
+                cik: EARLIER,
+                succeeded_on: date(2026, 2, 2),
+                notice: "0000009012-26-000001".to_owned(),
+            },
+            "{ciks:?}"
+        );
     }
 }
 

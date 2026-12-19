@@ -20,6 +20,10 @@ const FOREIGN_FORMS: [&str; 3] = ["20-F", "40-F", "6-K"];
 /// Item 2.02 of Form 8-K, "Results of Operations and Financial Condition".
 const RESULTS_ITEM: &str = "2.02";
 
+/// Quarterly and annual reports of forms SEC retired: small-business filers' (to 2009) and the
+/// annual report that marked a late insider filing (to 2003).
+const LEGACY_PERIODIC_FORMS: [&str; 5] = ["10-KSB", "10-QSB", "10-KSB40", "10-K405", "10-KT405"];
+
 /// The notices a successor registrant files when it takes over its predecessor's registration,
 /// as a new holding company does: under Exchange Act Rule 12b-2 (8-K12B) or 12g-3 (8-K12G3).
 const SUCCESSION_FORMS: [&str; 2] = ["8-K12B", "8-K12G3"];
@@ -221,13 +225,17 @@ pub(crate) fn files_foreign_reports(filings: &[Filing]) -> bool {
 }
 
 /// The filing date of the earliest quarterly or annual report among `filings`: where a company's
-/// reporting history in them starts.
+/// reporting history in them starts. The small-business and pre-2003 forms count here, though no
+/// release is paired with them.
 pub(crate) fn first_report_filed<'a>(
     filings: impl IntoIterator<Item = &'a Filing>,
 ) -> Option<Date> {
     filings
         .into_iter()
-        .filter(|f| PERIODIC_FORMS.contains(&f.form.as_str()))
+        .filter(|f| {
+            let form = f.form.as_str();
+            PERIODIC_FORMS.contains(&form) || LEGACY_PERIODIC_FORMS.contains(&form)
+        })
         .map(|f| f.filed)
         .min()
 }
@@ -650,6 +658,11 @@ mod tests {
         ];
         assert_eq!(first_report_filed(&filings), Some(date("2026-02-10")));
         assert_eq!(first_report_filed(&filings[2..]), None);
+        let small_business = [filing("ksb", "10-KSB", "2008-03-01", "2007-12-31", "")];
+        assert_eq!(
+            first_report_filed(&small_business),
+            Some(date("2008-03-01"))
+        );
     }
 
     #[test]

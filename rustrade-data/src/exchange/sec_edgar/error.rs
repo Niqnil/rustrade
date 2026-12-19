@@ -62,8 +62,10 @@ pub enum SecEdgarError {
     ///
     /// `succeeded_on` is the filing date of the succession notice (form 8-K12B or 8-K12G3)
     /// `notice`, its accession number. Retry with the predecessor's CIK added, or with the
-    /// range starting on `succeeded_on` to accept the shorter history. The predecessor is named
-    /// only in the notice's text; EDGAR's index does not link the two.
+    /// range starting on `succeeded_on` to accept the history from the notice on. The notice can
+    /// be filed days after the succession, so a release the successor filed in between is left
+    /// out of that shorter range. The predecessor is named only in the notice's text; EDGAR's
+    /// index does not link the two.
     #[error(
         "CIK {cik} succeeded another registrant on {succeeded_on} (notice {notice}): releases \
          before that are filed under the predecessor's CIK, which was not passed"

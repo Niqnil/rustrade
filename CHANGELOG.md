@@ -244,9 +244,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
   feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
   8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
-  the new `SecEdgarError::SuccessionGap`, naming the CIK, the succession date and the notice. It
-  used to return only the releases since the succession, which looked complete. Retry with the
-  predecessor's CIK added, or with the range starting on the succession date.
+  the new `SecEdgarError::SuccessionGap`, naming the CIK, the notice and its filing date. It used
+  to return only the releases since the succession, which looked complete. Retry with the
+  predecessor's CIK added, or with the range starting on the notice's filing date.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
