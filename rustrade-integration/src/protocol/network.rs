@@ -49,9 +49,9 @@ impl NetworkOptions {
     /// Use `config` for TLS, in place of the operating system's trust store (another root store,
     /// a client certificate).
     ///
-    /// Every connection speaks HTTP/1.1 (a WebSocket upgrades it, and this crate builds reqwest
-    /// without its `http2` feature, with which a server that chose `h2` would fail the request),
-    /// so a connection offers only `http/1.1` over ALPN when the configuration lists any
+    /// Every connection speaks HTTP/1.1: a WebSocket upgrades it, and this crate builds reqwest
+    /// without its `http2` feature, so a REST server that chose `h2` would fail the request. A
+    /// connection therefore offers only `http/1.1` over ALPN when the configuration lists any
     /// protocol, and none when it lists none. The configuration itself is not changed.
     #[must_use]
     pub fn with_tls(mut self, config: Arc<ClientConfig>) -> Self {
@@ -389,14 +389,13 @@ mod tests {
             .expect("nothing connected")
             .unwrap();
         assert_eq!(hello.first(), Some(&0x16), "not a TLS handshake record");
-        // ALPN protocol names are length-prefixed in the ClientHello.
-        let offers = |name: &[u8]| {
-            let mut entry = vec![u8::try_from(name.len()).unwrap()];
-            entry.extend_from_slice(name);
-            hello.windows(entry.len()).any(|window| window == entry)
-        };
-        assert!(offers(b"http/1.1"), "http/1.1 is missing from the ALPN");
-        assert!(!offers(b"h2"), "h2 was offered to a client without HTTP/2");
+        // The ALPN extension (type 0x0010) holding exactly one name, `http/1.1`: no `h2`.
+        let mut alpn = vec![0x00, 0x10, 0x00, 0x0b, 0x00, 0x09, 0x08];
+        alpn.extend_from_slice(b"http/1.1");
+        assert!(
+            hello.windows(alpn.len()).any(|window| window == alpn),
+            "the ALPN extension is not exactly [http/1.1]: {hello:02x?}"
+        );
     }
 
     /// Linux routes all of 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2.

@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over IPv4 only without choosing the address. `protocol::websocket::connect_with(request,
   &NetworkOptions)` applies all three to a WebSocket, and
   `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. Both offer only
-  `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks HTTP/2. A client that
+  `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks
+  HTTP/2. A client that
   cannot apply a set option is to refuse it when built, with `UnsupportedNetworkOption`, rather
   than connect without it (`NetworkOptions::ensure_supported`). `connect` and
   `connect_with_timeout` stay, as shortcuts with the default options. The market-data streams,
