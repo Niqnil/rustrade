@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The IBKR live tests run on CI against the paper account** (CI, #1299). A new `IBKR Paper`
+  workflow logs an IB Gateway container in to the paper account for each run, weekly in the US
+  regular session and on demand, then runs the execution and market data live tests. The image is
+  pinned by digest and its signature verified before it starts. A run gives way to a session
+  already logged in on the same username instead of ending it, and never retries a failed login.
+  A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
+  leave an open order or a position. The log is public, so it shows only test names, results and
+  where a test panicked: no account figures or market data.
 - **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
   SEC EDGAR reader does for its releases, so releases from another source can be timed the same

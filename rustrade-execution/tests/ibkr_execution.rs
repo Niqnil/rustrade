@@ -4,8 +4,11 @@
 //!
 //! # Status
 //!
-//! **NOT TESTED in CI.** IBKR has not confirmed permission to use credentials
-//! for CI, and requires IB Gateway/TWS running locally.
+//! **Run on CI by the `IBKR Paper` workflow** (`.github/workflows/ibkr-paper.yml`): weekly in the
+//! US regular session and on demand, against an IB Gateway container logged in to the paper
+//! account. Its default set skips the short-sale, pre-market and `_raw` tests; see the workflow for
+//! why. Its log shows test names, results and panic sites only, so run a failing test locally to
+//! see its output.
 //!
 //! **Tested locally:** All execution tests (Tier 0) run on paper trading accounts
 //! — no market data subscriptions needed. The shortability tests (Tier 1) need market data.
