@@ -25,7 +25,9 @@ use std::{
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 use tokio_tungstenite026::{
     Connector, client_async_tls_with_config,
-    tungstenite::{Error as WsError, handshake::client::Request, protocol::WebSocketConfig},
+    tungstenite::{
+        Error as WsError, handshake::client::Request, http::Uri, protocol::WebSocketConfig,
+    },
 };
 
 /// The options a client that uses binance-sdk's WebSocket API applies: its handshake time is the
@@ -112,10 +114,7 @@ async fn dial_from(local: IpAddr, request: &Request) -> io::Result<TcpStream> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("no host in {uri}")))?;
     // A URI keeps an IPv6 literal's brackets, which the resolver does not take.
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-        Some("ws") => 80,
-        _ => 443,
-    });
+    let port = port_of(uri);
     let mut last = None;
     for address in lookup_host((host, port))
         .await?
@@ -132,6 +131,14 @@ async fn dial_from(local: IpAddr, request: &Request) -> io::Result<TcpStream> {
             format!("{host} has no address of the family of the local address {local}"),
         )
     }))
+}
+
+/// The port `uri` names, or its scheme's default: 80 for `ws`, 443 otherwise.
+fn port_of(uri: &Uri) -> u16 {
+    uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some("ws") => 80,
+        _ => 443,
+    })
 }
 
 /// A TCP connection to `address`, from `local`.
@@ -324,6 +331,15 @@ mod tests {
             panic!("expected an I/O error: {:?}", result.err());
         };
         assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+    }
+
+    #[test]
+    fn a_uri_without_a_port_takes_its_schemes_default() {
+        let port = |uri: &str| port_of(&uri.parse().unwrap());
+
+        assert_eq!(port("ws://example.com/feed"), 80);
+        assert_eq!(port("wss://example.com/feed"), 443);
+        assert_eq!(port("wss://example.com:9443/feed"), 9443);
     }
 
     #[test]
