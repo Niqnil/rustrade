@@ -443,8 +443,8 @@ impl IbkrConfig {
     ///   included. The host's addresses are tried one after another, not raced.
     /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
     ///   limit; it is divided between the host's addresses of the local address's family. It does
-    ///   not bound the IB API handshake that follows, or resolving the host. Set it with a local
-    ///   address: without one, each connect, a reconnect's too, waits as long as the operating
+    ///   not bound the IB API handshake that follows, or resolving the host. Set a connect
+    ///   timeout: without one, each connect, a reconnect's too, waits as long as the operating
     ///   system allows, and a reconnect stuck connecting holds up `ibapi`'s
     ///   [`disconnect`](ibapi::client::blocking::Client::disconnect).
     ///

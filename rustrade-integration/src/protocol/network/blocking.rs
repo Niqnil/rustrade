@@ -37,7 +37,9 @@ impl NetworkOptions {
     /// timeout ran out ([`io::ErrorKind::TimedOut`]); or when no address accepts the connection,
     /// the last attempt's error. A failure with a local address set names it.
     pub fn connect_tcp_blocking(&self, host: &str, port: u16) -> io::Result<TcpStream> {
-        let resolved = (host, port).to_socket_addrs()?;
+        let resolved = (host, port).to_socket_addrs().map_err(|error| {
+            io::Error::new(error.kind(), format!("resolving {host}:{port}: {error}"))
+        })?;
         let local = self.local_address();
         let addresses: Vec<SocketAddr> = resolved
             .filter(|address| local.is_none_or(|local| local.is_ipv4() == address.is_ipv4()))
@@ -178,6 +180,15 @@ mod tests {
             error.to_string().contains("connecting from 127.0.0.1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_host_that_does_not_resolve_is_named_in_the_error() {
+        let error = NetworkOptions::default()
+            .connect_tcp_blocking("[::1", 9)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("resolving [::1:9"), "{error}");
     }
 
     #[test]
