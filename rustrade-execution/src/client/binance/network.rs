@@ -218,6 +218,8 @@ pub(in crate::client::binance) mod tests {
 
     /// A configuration's REST client, built with `network`, makes its connection from `local`:
     /// the address a listener on 127.0.0.1 sees. For the clients' own tests of their wiring.
+    /// The REST client follows the proxy environment variables, so a host that routes loopback
+    /// through a proxy sees the proxy's address instead.
     #[cfg(target_os = "linux")]
     pub(in crate::client::binance) async fn rest_peer_ip(
         builder: binance_sdk::common::config::ConfigurationRestApiBuilder,
@@ -365,6 +367,19 @@ pub(in crate::client::binance) mod tests {
             error.to_string().contains("connecting from 127.0.0.2"),
             "{error}"
         );
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected, "{error}");
+    }
+
+    #[test]
+    fn a_connect_timeout_fails_the_handshake_as_a_timed_out_io_error() {
+        let failure = dial_failure(SocketError::ConnectTimeout {
+            timeout: Duration::from_secs(1),
+        });
+
+        let WsError::Io(error) = failure else {
+            panic!("expected an I/O error: {failure:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

@@ -3105,7 +3105,8 @@ mod tests {
 
     /// A peer that completes the upgrade and never acknowledges the subscribe is given up on after
     /// the network options' connect timeout, and the error names it.
-    #[tokio::test(start_paused = true)]
+    // Real time: the peer is a socket, and a paused clock would fire the timeout before its IO.
+    #[tokio::test]
     async fn a_missing_subscribe_ack_is_reported_with_the_connect_timeout_in_force() {
         let (listener, url) = listen().await;
         let held = tokio::spawn(async move {
@@ -3113,7 +3114,7 @@ mod tests {
             let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             std::future::pending::<()>().await;
         });
-        let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(3));
+        let options = NetworkOptions::default().with_connect_timeout(Duration::from_millis(500));
 
         let Err(error) = connect_and_subscribe(&url, "key-1", &options).await else {
             panic!("a subscribe nobody acknowledged succeeded")
@@ -3121,7 +3122,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "BinanceMargin stream: no subscribe ack within 3s"
+            "BinanceMargin stream: no subscribe ack within 500ms"
         );
         held.abort();
     }
