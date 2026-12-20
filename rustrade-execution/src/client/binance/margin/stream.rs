@@ -879,7 +879,7 @@ async fn connect_and_subscribe(
         }),
         Ok(Err(e)) => anyhow::bail!("BinanceMargin stream {e}"),
         Err(_) => {
-            anyhow::bail!("BinanceMargin stream: no subscribe ack within {CONNECT_TIMEOUT_SECS}s")
+            anyhow::bail!("BinanceMargin stream: no subscribe ack within {timeout:?}")
         }
     }
 }
@@ -3081,7 +3081,9 @@ mod tests {
         held.abort();
     }
 
-    /// The stream's WebSocket connects from the network options' local address.
+    /// The stream's WebSocket connects from the network options' local address. Linux routes all of
+    /// 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_stream_connects_from_the_network_options_local_address() {
         let (listener, url) = listen().await;
@@ -3099,6 +3101,29 @@ mod tests {
             .expect("nothing connected")
             .unwrap();
         assert_eq!(peer.ip(), local);
+    }
+
+    /// A peer that completes the upgrade and never acknowledges the subscribe is given up on after
+    /// the network options' connect timeout, and the error names it.
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_subscribe_ack_is_reported_with_the_connect_timeout_in_force() {
+        let (listener, url) = listen().await;
+        let held = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(3));
+
+        let Err(error) = connect_and_subscribe(&url, "key-1", &options).await else {
+            panic!("a subscribe nobody acknowledged succeeded")
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "BinanceMargin stream: no subscribe ack within 3s"
+        );
+        held.abort();
     }
 
     /// How a stand-in connection behaves once it has sent its frames.

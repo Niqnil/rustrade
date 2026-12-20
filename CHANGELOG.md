@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rustls `ClientConfig` to use in place of the system's trust store (another root store, a client
   certificate); and a connect timeout. A local address also restricts connections to its address
   family: `0.0.0.0` connects over IPv4 only without choosing the address.
-  `protocol::websocket::connect_with(request, &NetworkOptions)` applies all three to a WebSocket,
+  `protocol::websocket::connect_with(request, &NetworkOptions)` applies all three to a WebSocket
+  (`protocol::websocket::dial` is its TCP dial, for a client that finishes the handshake itself),
   and `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. Both offer only
   `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks HTTP/2
   (`NetworkOptions::http1_tls` gives a client that takes the configuration itself the same one). A
@@ -35,9 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spot WebSocket API, the margin account stream), a TLS configuration in place of the client's own
   post-quantum one, and, on margin, a connect timeout. An option a client cannot apply is
   refused, with `UnsupportedNetworkOption`, when it is set: the spot client refuses the connect
-  timeout, since binance-sdk ends every WebSocket handshake at a fixed 10 s. The spot WebSocket
-  API, when a local address is set, tries the host's addresses of that family one after another
-  rather than racing them.
+  timeout, since binance-sdk ends every WebSocket handshake at a fixed 10 s.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,

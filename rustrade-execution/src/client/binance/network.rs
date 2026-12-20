@@ -10,24 +10,24 @@
 //! - **WebSocket API**: the TLS configuration through the SDK's
 //!   [`AgentConnector`] ([`ws_agent`]), and the local
 //!   address through its [handshake hook](WebsocketHandshakeFn)
-//!   ([`ws_handshake`]), which dials from that address. The connect timeout is not applied: the SDK
-//!   ends every handshake at a fixed 10 s, which a caller's value could only shorten, so a client
-//!   that uses the SDK's WebSocket refuses the option ([`SDK_WEBSOCKET_OPTIONS`]).
+//!   ([`ws_handshake`]), which dials as `rustrade_integration`'s WebSocket connect does. The connect
+//!   timeout is refused ([`SDK_WEBSOCKET_OPTIONS`]), as a choice: the SDK ends every handshake at a
+//!   fixed 10 s, so a value above that could not be honoured, and one option that holds on every
+//!   connection of a client is simpler to state than one that holds on some.
 
 use binance_sdk::common::config::{AgentConnector, WebsocketHandshakeFn, WebsocketHandshakeResult};
 use rustls::ClientConfig;
-use rustrade_integration::protocol::network::{NetworkOption, NetworkOptions};
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+use rustrade_integration::{
+    error::SocketError,
+    protocol::{
+        network::{NetworkOption, NetworkOptions},
+        websocket::dial,
+    },
 };
-use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use std::{io, net::IpAddr, sync::Arc};
 use tokio_tungstenite026::{
     Connector, client_async_tls_with_config,
-    tungstenite::{
-        Error as WsError, handshake::client::Request, http::Uri, protocol::WebSocketConfig,
-    },
+    tungstenite::{Error as WsError, handshake::client::Request, protocol::WebSocketConfig},
 };
 
 /// The options a client that uses binance-sdk's WebSocket API applies: its handshake time is the
@@ -35,8 +35,9 @@ use tokio_tungstenite026::{
 pub(super) const SDK_WEBSOCKET_OPTIONS: [NetworkOption; 2] =
     [NetworkOption::LocalAddress, NetworkOption::Tls];
 
-/// The options a client whose connections are all REST, or its own WebSocket, applies.
-pub(super) const ALL_OPTIONS: [NetworkOption; 3] = [
+/// The options the margin client applies: its connections are REST and a WebSocket it dials
+/// itself, which take every option.
+pub(super) const MARGIN_OPTIONS: [NetworkOption; 3] = [
     NetworkOption::LocalAddress,
     NetworkOption::Tls,
     NetworkOption::ConnectTimeout,
@@ -77,84 +78,44 @@ pub(super) fn ws_agent(options: &NetworkOptions) -> Option<AgentConnector> {
 /// local address, or `None` when none is set.
 pub(super) fn ws_handshake(options: &NetworkOptions) -> Option<WebsocketHandshakeFn> {
     let local = options.local_address()?;
+    // The SDK's `disable_nagle` is always `false`; the dial turns `TCP_NODELAY` on.
     Some(Arc::new(
-        move |request, config, disable_nagle, connector| {
-            Box::pin(handshake_from(
-                local,
-                request,
-                config,
-                disable_nagle,
-                connector,
-            ))
+        move |request, config, _disable_nagle, connector| {
+            Box::pin(handshake_from(local, request, config, connector))
         },
     ))
 }
 
-/// The WebSocket handshake of `request`, over a TCP connection made from `local`: only to the
-/// host's addresses of `local`'s family, in the resolver's order, each tried in turn.
+/// The WebSocket handshake of `request`, over a TCP connection made as
+/// [`dial`] makes it, from `local`.
 async fn handshake_from(
     local: IpAddr,
     request: Request,
     config: Option<WebSocketConfig>,
-    disable_nagle: bool,
     connector: Option<Connector>,
 ) -> WebsocketHandshakeResult {
-    let stream = dial_from(local, &request).await.map_err(WsError::Io)?;
-    if disable_nagle {
-        stream.set_nodelay(true).map_err(WsError::Io)?;
-    }
+    let options = NetworkOptions::default().with_local_address(local);
+    let stream = dial(request.uri(), &options).await.map_err(dial_failure)?;
     client_async_tls_with_config(request, stream, config, connector).await
 }
 
-/// A TCP connection to `request`'s host, made from `local`.
-async fn dial_from(local: IpAddr, request: &Request) -> io::Result<TcpStream> {
-    let uri = request.uri();
-    let host = uri
-        .host()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("no host in {uri}")))?;
-    // A URI keeps an IPv6 literal's brackets, which the resolver does not take.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port = port_of(uri);
-    let mut last = None;
-    for address in lookup_host((host, port))
-        .await?
-        .filter(|address| address.is_ipv4() == local.is_ipv4())
-    {
-        match connect_from(local, address).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            format!("{host} has no address of the family of the local address {local}"),
-        )
-    }))
-}
-
-/// The port `uri` names, or its scheme's default: 80 for `ws`, 443 otherwise.
-fn port_of(uri: &Uri) -> u16 {
-    uri.port_u16().unwrap_or(match uri.scheme_str() {
-        Some("ws") => 80,
-        _ => 443,
+/// A failed dial as the I/O error binance-sdk's handshake reports (the dial's own error is of
+/// another tokio-tungstenite major, so it is carried by its kind and text).
+fn dial_failure(error: SocketError) -> WsError {
+    use rustrade_integration::protocol::websocket::WsError as DialError;
+    WsError::Io(match error {
+        SocketError::WebSocket(error) => match *error {
+            DialError::Io(error) => error,
+            other => io::Error::other(other.to_string()),
+        },
+        // A connect that ran out of its share of the timeout.
+        other => io::Error::new(io::ErrorKind::TimedOut, other.to_string()),
     })
-}
-
-/// A TCP connection to `address`, from `local`.
-async fn connect_from(local: IpAddr, address: SocketAddr) -> io::Result<TcpStream> {
-    let socket = if local.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    socket.bind(SocketAddr::new(local, 0))?;
-    socket.connect(address).await
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)] // Test code: panics on bad input are acceptable
-mod tests {
+pub(in crate::client::binance) mod tests {
     use super::*;
     use crate::client::binance::{BinanceMarginConfig, BinanceSpotConfig};
     use crate::margin::MarginEffect;
@@ -165,7 +126,7 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
     }
 
-    fn tls_offering(alpn: &[&[u8]]) -> Arc<ClientConfig> {
+    pub(in crate::client::binance) fn tls_offering(alpn: &[&[u8]]) -> Arc<ClientConfig> {
         let mut config = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -229,6 +190,8 @@ mod tests {
         assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
     }
 
+    /// Linux routes all of 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_rest_client_connects_from_the_local_address() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -251,6 +214,72 @@ mod tests {
             .expect("nothing connected")
             .unwrap();
         assert_eq!(peer.ip(), loopback_2());
+    }
+
+    /// A configuration's REST client, built with `network`, makes its connection from `local`:
+    /// the address a listener on 127.0.0.1 sees. For the clients' own tests of their wiring.
+    #[cfg(target_os = "linux")]
+    pub(in crate::client::binance) async fn rest_peer_ip(
+        builder: binance_sdk::common::config::ConfigurationRestApiBuilder,
+    ) -> IpAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+        let config = builder
+            .base_path(format!("http://127.0.0.1:{port}"))
+            .timeout(500)
+            .retries(0)
+            .build()
+            .unwrap();
+
+        // The listener never answers: only the connection matters.
+        let _ = binance_sdk::common::utils::send_request::<serde_json::Value>(
+            &config,
+            "/api/v3/time",
+            reqwest::Method::GET,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), peer)
+            .await
+            .expect("nothing connected")
+            .unwrap()
+            .ip()
+    }
+
+    /// The connect timeout bounds a REST connection that never completes its TLS handshake.
+    #[tokio::test]
+    async fn the_connect_timeout_bounds_a_rest_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts and says nothing, so the TLS handshake never completes.
+        let held = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _stream = stream;
+            std::future::pending::<()>().await;
+        });
+        let options = NetworkOptions::default()
+            .with_tls(tls_offering(&[]))
+            .with_connect_timeout(Duration::from_millis(200));
+        let client = apply_rest(&options, reqwest012::Client::builder().no_proxy())
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+
+        let error = client
+            .get(format!("https://localhost:{port}/"))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(error.is_connect() && error.is_timeout(), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        held.abort();
     }
 
     #[tokio::test]
@@ -295,6 +324,8 @@ mod tests {
         Some(handshake(url.into_client_request().unwrap(), None, true, None).await)
     }
 
+    /// As for `a_rest_client_connects_from_the_local_address`.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_websocket_handshake_connects_from_the_local_address() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -330,16 +361,10 @@ mod tests {
         let Err(WsError::Io(error)) = result else {
             panic!("expected an I/O error: {:?}", result.err());
         };
-        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
-    }
-
-    #[test]
-    fn a_uri_without_a_port_takes_its_schemes_default() {
-        let port = |uri: &str| port_of(&uri.parse().unwrap());
-
-        assert_eq!(port("ws://example.com/feed"), 80);
-        assert_eq!(port("wss://example.com/feed"), 443);
-        assert_eq!(port("wss://example.com:9443/feed"), 9443);
+        assert!(
+            error.to_string().contains("connecting from 127.0.0.2"),
+            "{error}"
+        );
     }
 
     #[test]

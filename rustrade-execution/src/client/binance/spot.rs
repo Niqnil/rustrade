@@ -314,15 +314,16 @@ impl BinanceSpotConfig {
     /// API, which carries orders and the account stream.
     ///
     /// - **Local address**: every connection is made from it, for an API key that Binance accepts
-    ///   only from listed addresses. The WebSocket API connects to the first of the host's
-    ///   addresses of its family that answers, each tried in turn; see
-    ///   [`NetworkOptions::with_local_address`] for the rest.
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. REST follows the environment's proxy variables, so with one set the venue
+    ///   sees the proxy's address, not the local one (see [`NetworkOptions`] § Proxies); the
+    ///   WebSocket API connects directly.
     /// - **TLS**: the configuration in place of this crate's own (which prefers a post-quantum key
     ///   exchange and verifies against the system's trust store), offering only `http/1.1` over
     ///   ALPN.
-    /// - **Connect timeout**: refused. binance-sdk ends every WebSocket handshake at a fixed 10 s,
-    ///   so the option could not be applied to the whole client. The REST requests are bounded by
-    ///   [`rest_timeout`](Self::rest_timeout).
+    /// - **Connect timeout**: refused, as a choice. binance-sdk ends every WebSocket handshake at a
+    ///   fixed 10 s, so the option could not hold on every connection of the client. The REST
+    ///   requests are bounded by [`rest_timeout`](Self::rest_timeout).
     ///
     /// # Errors
     /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply
@@ -965,7 +966,8 @@ impl BinanceSpot {
     }
 
     /// The WS-API configuration [`build_ws_handle`](Self::build_ws_handle) connects with: signed
-    /// with `config`'s credentials, on `signing`'s clock when set, over this crate's TLS.
+    /// with `config`'s credentials, on `signing`'s clock when set, over the caller's TLS or this
+    /// crate's, and from the caller's local address when set.
     ///
     /// # Panics
     /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
@@ -983,7 +985,8 @@ impl BinanceSpot {
         if let Some(signing) = signing {
             builder = builder.timestamp_provider(signing.provider());
         }
-        // This crate's TLS (see `tls`), or the SDK's own where it cannot be built.
+        // The caller's TLS, or this crate's (see `tls`), or the SDK's own where that cannot be
+        // built; and the handshake from the caller's local address, when set.
         if let Some(connector) = super::network::ws_agent(&config.network) {
             builder = builder.agent(connector);
         }
@@ -9419,6 +9422,53 @@ mod tests {
                 built.agent.is_some(),
                 "the WS-API session keeps the SDK's default TLS (does the test host have system CA \
                  certificates?)"
+            );
+        }
+    }
+
+    /// The configuration's network options reach its WebSocket API session: the caller's TLS (with
+    /// only `http/1.1` over ALPN) and, when a local address is set, the handshake that dials from it.
+    #[test]
+    fn the_ws_api_session_takes_the_configs_network_options() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let plain = BinanceSpotConfig::new("key".into(), "secret".into());
+        assert!(BinanceSpot::ws_config(&plain, None).handshake.is_none());
+
+        let tls = super::super::network::tests::tls_offering(&[b"h2", b"http/1.1"]);
+        let options = NetworkOptions::default()
+            .with_tls(tls)
+            .with_local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let config = plain.with_network(options).unwrap();
+
+        let built = BinanceSpot::ws_config(&config, None);
+
+        assert!(built.handshake.is_some(), "the local address is dropped");
+        let Some(binance_sdk::common::config::AgentConnector(
+            tokio_tungstenite026::Connector::Rustls(tls),
+        )) = built.agent
+        else {
+            panic!("the caller's TLS is dropped");
+        };
+        assert_eq!(tls.alpn_protocols, [b"http/1.1".to_vec()]);
+    }
+
+    /// The configuration's network options reach both of its REST clients.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_rest_clients_connect_from_the_configs_local_address() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let config = BinanceSpotConfig::new("key".into(), "secret".into())
+            .with_network(NetworkOptions::default().with_local_address(local))
+            .unwrap();
+
+        for builder in [
+            BinanceSpot::rest_config_builder(&config, None),
+            BinanceSpot::order_rest_config_builder(&config, None),
+        ] {
+            assert_eq!(
+                super::super::network::tests::rest_peer_ip(builder).await,
+                local
             );
         }
     }

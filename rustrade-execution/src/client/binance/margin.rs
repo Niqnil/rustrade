@@ -441,13 +441,15 @@ impl BinanceMarginConfig {
     /// stream's WebSocket.
     ///
     /// - **Local address**: every connection is made from it, for an API key that Binance accepts
-    ///   only from listed addresses. See [`NetworkOptions::with_local_address`] for the family
-    ///   rule.
-    /// - **TLS**: the configuration in place of this crate's own (which prefers a post-quantum key
-    ///   exchange and verifies against the system's trust store), offering only `http/1.1` over
-    ///   ALPN.
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. REST follows the environment's proxy variables, so with one set the venue
+    ///   sees the proxy's address, not the local one (see [`NetworkOptions`] § Proxies); the
+    ///   account stream connects directly.
+    /// - **TLS**: the configuration in place of the client's own (the system's trust store; REST
+    ///   also prefers a post-quantum key exchange), offering only `http/1.1` over ALPN.
     /// - **Connect timeout**: bounds each REST connection's TCP connect and TLS handshake, and the
-    ///   account stream's whole connection, in place of its default.
+    ///   account stream's TCP connect, TLS handshake and HTTP upgrade, in place of its default; the
+    ///   stream's wait for its subscribe acknowledgement takes the same bound.
     ///
     /// # Errors
     /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply;
@@ -456,7 +458,7 @@ impl BinanceMarginConfig {
         mut self,
         network: NetworkOptions,
     ) -> Result<Self, UnsupportedNetworkOption> {
-        network.ensure_supported(&super::network::ALL_OPTIONS, "BinanceMargin")?;
+        network.ensure_supported(&super::network::MARGIN_OPTIONS, "BinanceMargin")?;
         self.network = network;
         Ok(self)
     }
@@ -4031,6 +4033,35 @@ fn convert_order_kind_tif_margin(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The configuration's network options reach its REST clients.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_rest_clients_connect_from_the_configs_local_address() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let config = BinanceMarginConfig::new(
+            "key".into(),
+            "secret".into(),
+            false,
+            false,
+            Vec::new(),
+            MarginEffect::default(),
+            true,
+        )
+        .with_network(NetworkOptions::default().with_local_address(local))
+        .unwrap();
+
+        for builder in [
+            BinanceMargin::rest_config_builder(&config, None),
+            BinanceMargin::order_rest_config_builder(&config, None),
+        ] {
+            assert_eq!(
+                super::super::network::tests::rest_peer_ip(builder).await,
+                local
+            );
+        }
+    }
     use crate::client::binance::sdk_errors;
     use crate::client::binance::shared::convert_open_order;
     use crate::order::state::ActiveOrderState;
