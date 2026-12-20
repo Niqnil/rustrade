@@ -299,7 +299,10 @@ mod tests {
     /// a post-quantum first key share, the crate's groups and `http/1.1`.
     #[tokio::test]
     async fn the_sdk_rest_client_offers_a_post_quantum_key_share_first() {
-        let offered = sdk_rest_client_hello(crate::client::binance::shared::rest_agent()).await;
+        let offered = sdk_rest_client_hello(crate::client::binance::shared::rest_agent(
+            &Default::default(),
+        ))
+        .await;
 
         assert_eq!(
             offered,
@@ -334,7 +337,9 @@ mod tests {
         binance_sdk::common::config::ConfigurationRestApi::builder()
             .api_key("key")
             .api_secret("secret")
-            .agent(crate::client::binance::shared::rest_agent())
+            .agent(crate::client::binance::shared::rest_agent(
+                &Default::default(),
+            ))
             .build()
             .unwrap();
 

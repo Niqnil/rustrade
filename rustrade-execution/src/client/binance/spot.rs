@@ -134,6 +134,7 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
@@ -215,6 +216,11 @@ pub struct BinanceSpotConfig {
     /// on the same IP. `None`, the default, gives the client a pool of its own. Not deserialised.
     #[serde(skip)]
     spot_weight_pool: Option<Arc<RequestWeightPool>>,
+
+    /// The network options of this client's connections, set with
+    /// [`with_network`](Self::with_network). None set by default. Not deserialised.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 /// Serde default for [`BinanceSpotConfig::testnet`]: an absent `testnet` field deserializes to the
@@ -240,6 +246,7 @@ impl std::fmt::Debug for BinanceSpotConfig {
                 "spot_weight_pool",
                 &self.spot_weight_pool.as_ref().map(|pool| pool.name()),
             )
+            .field("network", &self.network)
             .finish()
     }
 }
@@ -261,6 +268,7 @@ impl BinanceSpotConfig {
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
             spot_weight_pool: None,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -300,6 +308,37 @@ impl BinanceSpotConfig {
     pub fn with_spot_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
         self.spot_weight_pool = Some(super::shared::per_minute(pool));
         self
+    }
+
+    /// Set the network options of this client's connections: its REST requests and its WebSocket
+    /// API, which carries orders and the account stream.
+    ///
+    /// - **Local address**: every connection is made from it, for an API key that Binance accepts
+    ///   only from listed addresses. The WebSocket API connects to the first of the host's
+    ///   addresses of its family that answers, each tried in turn; see
+    ///   [`NetworkOptions::with_local_address`] for the rest.
+    /// - **TLS**: the configuration in place of this crate's own (which prefers a post-quantum key
+    ///   exchange and verifies against the system's trust store), offering only `http/1.1` over
+    ///   ALPN.
+    /// - **Connect timeout**: refused. binance-sdk ends every WebSocket handshake at a fixed 10 s,
+    ///   so the option could not be applied to the whole client. The REST requests are bounded by
+    ///   [`rest_timeout`](Self::rest_timeout).
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply
+    /// (the connect timeout), so a setting is never dropped silently.
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&super::network::SDK_WEBSOCKET_OPTIONS, "BinanceSpot")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of this client's connections ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 
     /// Set how long one attempt at a REST request other than a cancel-replace may take
@@ -355,6 +394,7 @@ impl BinanceSpotConfig {
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
             spot_weight_pool: None,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -766,7 +806,7 @@ impl BinanceSpot {
             .timeout(sdk_timeout_ms(config.rest_timeout))
             .retries(REST_RETRIES)
             .backoff(REST_BACKOFF_MS)
-            .agent(rest_agent());
+            .agent(rest_agent(&config.network));
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
             None => builder,
@@ -944,8 +984,11 @@ impl BinanceSpot {
             builder = builder.timestamp_provider(signing.provider());
         }
         // This crate's TLS (see `tls`), or the SDK's own where it cannot be built.
-        if let Some(connector) = super::tls::BinanceTls::ws_connector() {
+        if let Some(connector) = super::network::ws_agent(&config.network) {
             builder = builder.agent(connector);
+        }
+        if let Some(handshake) = super::network::ws_handshake(&config.network) {
+            builder = builder.handshake(handshake);
         }
         builder
             .build()

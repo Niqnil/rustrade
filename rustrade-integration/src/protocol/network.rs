@@ -85,6 +85,15 @@ impl NetworkOptions {
         self.connect_timeout
     }
 
+    /// The TLS configuration for a connection that speaks only HTTP/1.1, if one is set: the
+    /// caller's, offering only `http/1.1` over ALPN when it lists any protocol (see
+    /// [`with_tls`](Self::with_tls)). For a client whose HTTP stack takes the configuration
+    /// itself, rather than through [`apply_to_reqwest`](Self::apply_to_reqwest) or
+    /// [`connect_with`](crate::protocol::websocket::connect_with).
+    pub fn http1_tls(&self) -> Option<Arc<ClientConfig>> {
+        self.tls.as_ref().map(http1_tls)
+    }
+
     /// The options that are set.
     pub fn set_options(&self) -> impl Iterator<Item = NetworkOption> + '_ {
         [
@@ -345,6 +354,20 @@ mod tests {
         );
         assert!(!untouched.contains("connect_timeout"), "{untouched}");
         assert!(!untouched.contains("local_address"), "{untouched}");
+    }
+
+    #[test]
+    fn the_http1_tls_of_the_options_is_the_callers_narrowed() {
+        assert!(NetworkOptions::default().http1_tls().is_none());
+
+        let both = test_tls(&[b"h2", b"http/1.1"]);
+        let options = NetworkOptions::default().with_tls(both.clone());
+
+        assert_eq!(
+            options.http1_tls().unwrap().alpn_protocols,
+            [b"http/1.1".to_vec()]
+        );
+        assert_eq!(both.alpn_protocols.len(), 2, "the caller's config changed");
     }
 
     #[test]
