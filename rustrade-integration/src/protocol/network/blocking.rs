@@ -27,6 +27,10 @@ impl NetworkOptions {
     /// The host's addresses are tried one after another, in the resolver's order, until one
     /// connects: unlike the async dial, the two address families are not raced.
     ///
+    /// # Blocking
+    /// This blocks the calling thread for the DNS lookup and each connect. From async code, call it
+    /// inside `tokio::task::spawn_blocking`, or dial with the async functions named above.
+    ///
     /// # Errors
     /// An [`io::Error`] when the host does not resolve; when it has no address of the local
     /// address's family ([`io::ErrorKind::NotConnected`]); when an address's share of the connect
@@ -38,19 +42,19 @@ impl NetworkOptions {
         let addresses: Vec<SocketAddr> = resolved
             .filter(|address| local.is_none_or(|local| local.is_ipv4() == address.is_ipv4()))
             .collect();
+        // What is reported when no address was tried; each failed attempt replaces it.
+        let mut last = no_address_of_family(host, local);
         let Some(share) = attempt_timeout(self.connect_timeout(), addresses.len()) else {
-            return Err(no_address_of_family(host, local));
+            return Err(last);
         };
 
-        let mut last = None;
         for address in addresses {
             match connect_from(address, local, share) {
                 Ok(stream) => return Ok(stream),
-                Err(error) => last = Some(describe(error, address, local)),
+                Err(error) => last = describe(error, address, local),
             }
         }
-        // `addresses` was not empty, or `attempt_timeout` would have returned `None`.
-        Err(last.unwrap_or_else(|| no_address_of_family(host, local)))
+        Err(last)
     }
 }
 
@@ -67,18 +71,19 @@ fn connect_from(
     local: Option<IpAddr>,
     timeout: Option<Duration>,
 ) -> io::Result<TcpStream> {
+    // `Socket::connect_timeout` refuses a zero timeout as an invalid argument, and a zero bound
+    // leaves no time to connect: fail before opening a socket.
+    if timeout.is_some_and(|timeout| timeout.is_zero()) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the connect timeout leaves no time to connect",
+        ));
+    }
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
     if let Some(local) = local {
         socket.bind(&SocketAddr::new(local, 0).into())?;
     }
     match timeout {
-        // `Socket::connect_timeout` refuses a zero timeout as an invalid argument.
-        Some(timeout) if timeout.is_zero() => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the connect timeout leaves no time to connect",
-            ));
-        }
         Some(timeout) => socket.connect_timeout(&address.into(), timeout)?,
         None => socket.connect(&address.into())?,
     }
@@ -196,6 +201,9 @@ mod tests {
         assert!(message.contains("(connecting from 127.0.0.1)"), "{message}");
     }
 
+    // No test lets a connect time out: that needs an address that never answers, which depends on
+    // the host's network. The split of the timeout and the zero bound are tested; the expiry itself
+    // is `socket2`'s.
     #[test]
     fn a_zero_connect_timeout_fails_without_connecting() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -36,7 +36,15 @@ pub(super) fn open(
             .address(format!("{}:{}", config.host, config.port))
             .connect();
     }
-    let (network, host, port) = (network.clone(), config.host.clone(), config.port);
+    // `host:port` takes an IPv6 literal in brackets, which the resolver behind the options'
+    // dial does not.
+    let host = config.host.as_str();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_owned();
+    let (network, port) = (network.clone(), config.port);
     builder
         .connector(move || network.connect_tcp_blocking(&host, port))
         .connect()
@@ -225,8 +233,22 @@ mod tests {
     /// without speaking the IB protocol, so the connect that made it fails at the handshake.
     fn hang_up_on_one_connection() -> (u16, thread::JoinHandle<IpAddr>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let peer = thread::spawn(move || listener.accept().unwrap().1.ip());
+        // Gives up after a deadline, so a connect that never arrives fails the test.
+        let peer = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match listener.accept() {
+                    Ok((_, peer)) => return peer.ip(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "nothing connected");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        });
         (port, peer)
     }
 
@@ -306,10 +328,10 @@ mod tests {
         assert_eq!(peer.join().unwrap(), local);
     }
 
-    /// With no option set, `ibapi` dials the address itself, so the connection comes from the
-    /// operating system's choice of address.
+    /// With no option set the connection reaches the host and comes from the operating system's
+    /// choice of address, whether `ibapi` or the options' dial makes it.
     #[test]
-    fn with_no_network_option_ibapi_dials_the_address_itself() {
+    fn with_no_network_option_the_connection_comes_from_the_default_address() {
         let (port, peer) = hang_up_on_one_connection();
         let config = IbkrConfig::new("127.0.0.1", port, 1, "");
 
@@ -317,6 +339,20 @@ mod tests {
 
         assert!(result.is_err(), "a stand-in that hangs up connected");
         assert_eq!(peer.join().unwrap(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    /// A bracketed IPv6 host is what `host:port` needs, and the options' dial must take it too.
+    #[test]
+    fn a_bracketed_ipv6_host_is_dialled_with_the_options_set() {
+        // Whether the host has an IPv6 loopback or not, the dial must reach an address attempt:
+        // the failure is a refused or unreachable connection, not a failed lookup of "[::1]".
+        let config = IbkrConfig::new("[::1]", 9, 1, "")
+            .with_network(NetworkOptions::default().with_connect_timeout(Duration::from_secs(5)))
+            .unwrap();
+
+        let error = open(&config).unwrap_err().to_string();
+
+        assert!(error.contains("connecting to [::1]:9"), "{error}");
     }
 
     #[test]

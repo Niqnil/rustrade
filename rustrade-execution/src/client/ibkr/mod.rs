@@ -440,13 +440,19 @@ impl IbkrConfig {
     /// - **Local address**: the connection is made from it, for a Gateway that accepts API clients
     ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
     ///   family rule. It applies to every connection the client makes, a reconnect after a drop
-    ///   included. The host is dialled at its addresses one after another, not raced.
-    /// - **Connect timeout**: bounds each address's TCP connect, in place of the operating
-    ///   system's own limit. It does not bound the IB API handshake that follows, or resolving
-    ///   the host.
+    ///   included. The host's addresses are tried one after another, not raced.
+    /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
+    ///   limit; it is divided between the host's addresses of the local address's family. It does
+    ///   not bound the IB API handshake that follows, or resolving the host. Set it with a local
+    ///   address: without one, each connect, a reconnect's too, waits as long as the operating
+    ///   system allows, and a reconnect stuck connecting holds up `ibapi`'s
+    ///   [`disconnect`](ibapi::client::blocking::Client::disconnect).
     ///
     /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
     /// `ibapi` opens the connection itself, as it always has.
+    ///
+    /// The options are not serialised: a deserialised config sets none, so call this after
+    /// deserialising.
     ///
     /// # Errors
     /// [`UnsupportedNetworkOption`] naming the first option set that this connection cannot
