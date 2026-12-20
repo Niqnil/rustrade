@@ -13,9 +13,7 @@ use tokio_tungstenite::{
 use tracing::debug;
 
 mod connect;
-pub use connect::{
-    ConnectOptions, DEFAULT_CONNECT_TIMEOUT, connect, connect_with, connect_with_timeout,
-};
+pub use connect::{DEFAULT_CONNECT_TIMEOUT, connect, connect_with, connect_with_timeout};
 
 /// Convenient type alias for a tungstenite `WebSocketStream`.
 pub type WebSocket = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
