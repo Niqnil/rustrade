@@ -11,7 +11,7 @@ use hyper_util::client::legacy::connect::{
 };
 use rustls::{ClientConfig, crypto::CryptoProvider};
 use std::{error::Error as StdError, fmt::Debug, io, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::OnceCell;
+use tokio::{net::TcpStream, sync::OnceCell};
 use tokio_tungstenite::{
     Connector, client_async_tls_with_config,
     tungstenite::{
@@ -144,7 +144,6 @@ where
     D::Future: Send,
 {
     let request = request.into_client_request().map_err(websocket_error)?;
-    let target = dial_target(request.uri()).map_err(websocket_error)?;
     // Before the dial, so a TLS that cannot be built opens no connection.
     let tls = match (options.tls(), request.uri().scheme_str()) {
         (Some(config), _) => Some(Connector::Rustls(http1_tls(config))),
@@ -153,6 +152,41 @@ where
         (None, _) => None,
     };
 
+    let socket = dial_via(request.uri(), options, resolver).await?;
+
+    let (websocket, _response) = client_async_tls_with_config(request, socket, None, tls)
+        .await
+        .map_err(websocket_error)?;
+    Ok(websocket)
+}
+
+/// A TCP connection to the host of the `ws://` or `wss://` `uri`, made as [`connect_with`] makes
+/// it: from the options' local address, to the host's addresses of that address's family only,
+/// the two families raced when no local address is set, each address bounded by its share of the
+/// options' connect timeout, with `TCP_NODELAY` on. For a client that finishes the WebSocket
+/// handshake itself, over TLS of its own.
+///
+/// # Errors
+/// [`SocketError::ConnectTimeout`] when an address's share of the timeout ran out, otherwise a
+/// [`SocketError::WebSocket`] holding an I/O error (naming the local address when one is set), or
+/// a URL error for a scheme other than `ws` or `wss` or a `uri` with no host.
+pub async fn dial(uri: &Uri, options: &NetworkOptions) -> Result<TcpStream, SocketError> {
+    dial_via(uri, options, GaiResolver::new()).await
+}
+
+/// [`dial`] resolving the host with `resolver`.
+async fn dial_via<D>(
+    uri: &Uri,
+    options: &NetworkOptions,
+    resolver: D,
+) -> Result<TcpStream, SocketError>
+where
+    D: Service<Name> + Clone + Send + Sync + 'static,
+    D::Response: Iterator<Item = SocketAddr>,
+    D::Error: Into<Box<dyn StdError + Send + Sync>>,
+    D::Future: Send,
+{
+    let target = dial_target(uri).map_err(websocket_error)?;
     let mut dialer = HttpConnector::new_with_resolver(resolver);
     dialer.set_nodelay(true);
     // Also what narrows the destinations to the local address's family: hyper-util filters them
@@ -166,11 +200,7 @@ where
         .map_err(|error| dial_error(&error, options))?
         .into_inner();
     debug!(peer = ?socket.peer_addr().ok(), "WebSocket TCP connection established");
-
-    let (websocket, _response) = client_async_tls_with_config(request, socket, None, tls)
-        .await
-        .map_err(websocket_error)?;
-    Ok(websocket)
+    Ok(socket)
 }
 
 /// The `http://host:port` the dialler takes for a `ws://` or `wss://` URI, with the port explicit:
@@ -859,5 +889,36 @@ mod tests {
             config.alpn_protocols.is_empty(),
             "a WebSocket upgrades HTTP/1.1"
         );
+    }
+
+    mod dial {
+        use super::*;
+
+        #[tokio::test]
+        async fn a_websocket_uri_is_dialled_with_nodelay_on() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri: Uri = format!("ws://{}/feed", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let accepted = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+            let stream = dial(&uri, &NetworkOptions::default()).await.unwrap();
+
+            assert!(stream.nodelay().unwrap(), "TCP_NODELAY is off");
+            let (_, peer) = accepted.await.unwrap();
+            assert_eq!(peer, stream.local_addr().unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_scheme_other_than_ws_or_wss_is_refused_before_dialling() {
+            let uri: Uri = "http://127.0.0.1:9/".parse().unwrap();
+
+            let error = dial(&uri, &NetworkOptions::default()).await.unwrap_err();
+
+            assert!(
+                matches!(&error, SocketError::WebSocket(e) if matches!(**e, WsError::Url(_))),
+                "{error:?}"
+            );
+        }
     }
 }

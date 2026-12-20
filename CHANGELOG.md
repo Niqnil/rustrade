@@ -14,21 +14,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SEC EDGAR reader does for its releases, so releases from another source can be timed the same
   way before they are merged with those. Early closes are not known to it.
 - **Network options: a local address, a caller's TLS and a connect timeout**
-  (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local address to connect from,
-  for a venue that accepts an API key only from listed addresses; a rustls `ClientConfig` to use
-  in place of the system's trust store (another root store, a client certificate); and a connect
-  timeout. A local address also restricts connections to its address family: `0.0.0.0` connects
-  over IPv4 only without choosing the address. `protocol::websocket::connect_with(request,
-  &NetworkOptions)` applies all three to a WebSocket, and
-  `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. Both offer only
-  `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks
-  HTTP/2. A client that
-  cannot apply a set option is to refuse it when built, with `UnsupportedNetworkOption`, rather
-  than connect without it (`NetworkOptions::ensure_supported`). `connect` and
-  `connect_with_timeout` stay, as shortcuts with the default options. The market-data streams,
-  REST clients and SDK-based clients do not take these options yet. There is no proxy option: REST
-  clients follow the environment's proxy variables, as reqwest does by default, and WebSockets
-  connect directly.
+  (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local
+  address to connect from, for a venue that accepts an API key only from listed addresses; a
+  rustls `ClientConfig` to use in place of the system's trust store (another root store, a client
+  certificate); and a connect timeout. A local address also restricts connections to its address
+  family: `0.0.0.0` connects over IPv4 only without choosing the address.
+  `protocol::websocket::connect_with(request, &NetworkOptions)` applies all three to a WebSocket
+  (`protocol::websocket::dial` is its TCP dial, for a client that finishes the handshake itself),
+  and `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. Both offer only
+  `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks HTTP/2
+  (`NetworkOptions::http1_tls` gives a client that takes the configuration itself the same one). A
+  client that cannot apply a set option is to refuse it when built, with
+  `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
+  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
+  market-data streams and the other venues' clients do not take these options yet; the Binance
+  clients do (below). There is no proxy option: REST clients follow the environment's proxy
+  variables, as reqwest does by default, and WebSockets connect directly.
+- **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
+  `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
+  `NetworkOptions`: a local address that every connection of the client is made from (REST, the
+  spot WebSocket API, the margin account stream), a TLS configuration in place of the client's own
+  post-quantum one, and, on margin, a connect timeout. An option a client cannot apply is
+  refused, with `UnsupportedNetworkOption`, when it is set: the spot client refuses the connect
+  timeout, since binance-sdk ends every WebSocket handshake at a fixed 10 s.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,

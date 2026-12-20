@@ -754,7 +754,9 @@ mod tests {
             .timeout(400)
             .retries(3)
             .backoff(100)
-            .agent(crate::client::binance::shared::rest_agent())
+            .agent(crate::client::binance::shared::rest_agent(
+                &Default::default(),
+            ))
             .build()
             .unwrap();
         let bound = read_timeout(&config).saturating_sub(READ_TIMEOUT_MARGIN);
@@ -776,7 +778,9 @@ mod tests {
         let rest = Arc::new(SpotRestApi::from_config(
             ConfigurationRestApi::builder()
                 .base_path(server.uri())
-                .agent(crate::client::binance::shared::rest_agent())
+                .agent(crate::client::binance::shared::rest_agent(
+                    &Default::default(),
+                ))
                 .build()
                 .unwrap(),
         ));
