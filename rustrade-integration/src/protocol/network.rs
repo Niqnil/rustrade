@@ -1,3 +1,5 @@
+mod blocking;
+
 use rustls::ClientConfig;
 use std::{
     fmt::{self, Debug, Display},

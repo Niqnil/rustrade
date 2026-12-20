@@ -13,8 +13,34 @@ use rustrade_instrument::{
     ibkr::{ContractRegistry, ContractRegistryError},
     instrument::name::InstrumentNameExchange,
 };
+use rustrade_integration::protocol::network::NetworkOption;
 use thiserror::Error;
 use tracing::{debug, warn};
+
+/// The network options the connection to TWS/Gateway applies: it is plain TCP, so everything
+/// but TLS.
+pub(super) const NETWORK_OPTIONS: [NetworkOption; 2] =
+    [NetworkOption::LocalAddress, NetworkOption::ConnectTimeout];
+
+/// Open the connection to TWS/Gateway as `config` describes it.
+///
+/// With no network option set, `ibapi` dials the address itself. Otherwise it is given a connector
+/// that dials through the options, which it runs again at every reconnect.
+pub(super) fn open(
+    config: &super::IbkrConfig,
+) -> Result<ibapi::client::blocking::Client, ibapi::Error> {
+    let builder = ibapi::client::blocking::Client::builder().client_id(config.client_id);
+    let network = config.network();
+    if network.set_options().next().is_none() {
+        return builder
+            .address(format!("{}:{}", config.host, config.port))
+            .connect();
+    }
+    let (network, host, port) = (network.clone(), config.host.clone(), config.port);
+    builder
+        .connector(move || network.connect_tcp_blocking(&host, port))
+        .connect()
+}
 
 /// Why [`IbkrClient::connect_sync`](super::IbkrClient::connect_sync) or
 /// [`IbkrClient::connect_sync_lenient`](super::IbkrClient::connect_sync_lenient) failed.
@@ -186,7 +212,135 @@ pub(super) fn register_configured(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics are the correct failure mode
 mod tests {
     use super::*;
+    use crate::client::ibkr::IbkrConfig;
     use ibapi::contracts::Contract;
+    use rustrade_integration::protocol::network::NetworkOptions;
+    use std::{
+        net::{IpAddr, Ipv4Addr, TcpListener},
+        thread,
+        time::Duration,
+    };
+
+    /// A stand-in gateway that accepts one connection, notes where it came from, and hangs up
+    /// without speaking the IB protocol, so the connect that made it fails at the handshake.
+    fn hang_up_on_one_connection() -> (u16, thread::JoinHandle<IpAddr>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = thread::spawn(move || listener.accept().unwrap().1.ip());
+        (port, peer)
+    }
+
+    #[test]
+    fn a_config_sets_no_network_option_until_given_one() {
+        let config = IbkrConfig::new("127.0.0.1", 4002, 1, "");
+
+        assert_eq!(config.network().set_options().count(), 0);
+    }
+
+    #[test]
+    fn the_network_options_are_not_part_of_the_serialised_config() {
+        let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let config = IbkrConfig::new("127.0.0.1", 4002, 1, "")
+            .with_network(NetworkOptions::default().with_local_address(local))
+            .unwrap();
+
+        let json = serde_json::to_string(&config).unwrap();
+        let back: IbkrConfig = serde_json::from_str(&json).unwrap();
+
+        assert!(!json.contains("127.0.0.2"), "{json}");
+        assert_eq!(back.network().set_options().count(), 0);
+    }
+
+    #[test]
+    fn tls_is_refused_for_a_plain_tcp_connection() {
+        let tls = std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+
+        let error = IbkrConfig::new("127.0.0.1", 4002, 1, "")
+            .with_network(NetworkOptions::default().with_tls(tls))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "IBKR TWS/Gateway connection cannot apply the TLS configuration network option"
+        );
+    }
+
+    #[test]
+    fn the_local_address_and_connect_timeout_are_accepted() {
+        let options = NetworkOptions::default()
+            .with_local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_connect_timeout(Duration::from_secs(3));
+
+        let config = IbkrConfig::new("127.0.0.1", 4002, 1, "")
+            .with_network(options)
+            .unwrap();
+
+        assert_eq!(
+            config.network().connect_timeout(),
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    /// The connection is made from the configured local address: the address a gateway on
+    /// 127.0.0.1 sees.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_connection_is_made_from_the_configured_local_address() {
+        let (port, peer) = hang_up_on_one_connection();
+        let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let config = IbkrConfig::new("127.0.0.1", port, 1, "")
+            .with_network(NetworkOptions::default().with_local_address(local))
+            .unwrap();
+
+        let result = open(&config);
+
+        assert!(result.is_err(), "a stand-in that hangs up connected");
+        assert_eq!(peer.join().unwrap(), local);
+    }
+
+    /// With no option set, `ibapi` dials the address itself, so the connection comes from the
+    /// operating system's choice of address.
+    #[test]
+    fn with_no_network_option_ibapi_dials_the_address_itself() {
+        let (port, peer) = hang_up_on_one_connection();
+        let config = IbkrConfig::new("127.0.0.1", port, 1, "");
+
+        let result = open(&config);
+
+        assert!(result.is_err(), "a stand-in that hangs up connected");
+        assert_eq!(peer.join().unwrap(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn a_dial_that_fails_is_a_connect_error_naming_the_address() {
+        // A port nothing listens on: bind one, note it, and close it.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = IbkrConfig::new("127.0.0.1", port, 1, "")
+            .with_network(
+                NetworkOptions::default().with_local_address(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            )
+            .unwrap();
+
+        let error = connect_error(open(&config).unwrap_err()).to_string();
+
+        assert!(error.contains("IB connect:"), "{error}");
+        assert!(
+            error.contains(&format!("connecting to 127.0.0.1:{port}")),
+            "{error}"
+        );
+    }
 
     /// TWS/Gateway's client ID refusal is its own error, so a caller can tell it from an
     /// unreachable host without reading the text.

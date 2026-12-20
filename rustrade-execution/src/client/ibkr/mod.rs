@@ -299,6 +299,7 @@ use rustrade_instrument::{
     ibkr::{ContractRegistry, ContractRegistryError},
     instrument::{kind::InstrumentKindDiscriminant, name::InstrumentNameExchange},
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use serde::{Deserialize, Serialize};
 pub use shortability::DEFAULT_SHORTABILITY_TIMEOUT;
 use smol_str::format_smolstr;
@@ -377,6 +378,10 @@ pub struct IbkrConfig {
         with = "crate::client::duration_millis"
     )]
     pub shortability_timeout: std::time::Duration,
+    /// How the connection to TWS/Gateway is made ([`with_network`](Self::with_network)). Not
+    /// serialised: a deserialised config sets no network option.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 /// `#[serde(default = "…")]` takes a function, not a constant.
@@ -402,6 +407,7 @@ impl IbkrConfig {
             contracts: Vec::new(),
             other_clients_fills: false,
             shortability_timeout: DEFAULT_SHORTABILITY_TIMEOUT,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -427,6 +433,36 @@ impl IbkrConfig {
             shortability_timeout,
             ..self
         }
+    }
+
+    /// This config with the network options of the connection to TWS/Gateway set.
+    ///
+    /// - **Local address**: the connection is made from it, for a Gateway that accepts API clients
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. It applies to every connection the client makes, a reconnect after a drop
+    ///   included. The host is dialled at its addresses one after another, not raced.
+    /// - **Connect timeout**: bounds each address's TCP connect, in place of the operating
+    ///   system's own limit. It does not bound the IB API handshake that follows, or resolving
+    ///   the host.
+    ///
+    /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
+    /// `ibapi` opens the connection itself, as it always has.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this connection cannot
+    /// apply: [`Tls`](rustrade_integration::protocol::network::NetworkOption::Tls).
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&connect::NETWORK_OPTIONS, "IBKR TWS/Gateway connection")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of the connection to TWS/Gateway ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 }
 
@@ -1972,7 +2008,7 @@ impl IbkrClient {
         let url = format!("{}:{}", config.host, config.port);
         info!(url = %url, client_id = config.client_id, "Connecting to IB");
 
-        let client = Client::connect(&url, config.client_id).map_err(connect::connect_error)?;
+        let client = connect::open(&config).map_err(connect::connect_error)?;
 
         let next_id = client.next_order_id();
         let session_zone = execution::session_zone(&client);
