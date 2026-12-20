@@ -37,6 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   post-quantum one, and, on margin, a connect timeout. An option a client cannot apply is
   refused, with `UnsupportedNetworkOption`, when it is set: the spot client refuses the connect
   timeout, since binance-sdk ends every WebSocket handshake at a fixed 10 s.
+- **Network options on the IBKR execution client** (`rustrade-execution`, `rustrade-integration`,
+  #1309). `IbkrConfig::with_network` takes a `NetworkOptions`: a local address that the connection to
+  TWS/Gateway is made from, for a Gateway that accepts API clients only from listed addresses (a
+  reconnect keeps it), and a connect timeout on the TCP connect. TLS is refused with
+  `UnsupportedNetworkOption`, since the connection is plain TCP. `IbkrConfig::network` reads them
+  back; they are not serialised. With neither set, `ibapi` opens the connection as before.
+  `NetworkOptions::connect_tcp_blocking` is the blocking dial they use, for a client whose
+  transport is a `std` socket.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
