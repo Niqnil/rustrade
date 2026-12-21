@@ -68,7 +68,7 @@ impl UsTreasuryClient {
     /// # Errors
     /// [`UsTreasuryError::InvalidInput`] if the HTTP client cannot be built.
     pub fn new() -> Result<Self, UsTreasuryError> {
-        let http = Self::http(&NetworkOptions::default())?;
+        let http = Self::build_http(&NetworkOptions::default())?;
         Ok(Self {
             http,
             base_url: DEFAULT_BASE_URL.to_owned(),
@@ -81,19 +81,20 @@ impl UsTreasuryClient {
     /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
     /// goes through the one HTTP client this replaces, so the options hold on all of them. It
     /// follows the environment's proxy variables, so with one set the server sees the proxy's
-    /// address (see [`NetworkOptions`] § Proxies). Clones keep sharing the pace.
+    /// address (see [`NetworkOptions`] § Proxies). The options replace any set before. Clones
+    /// made before this call keep their own connections, and every clone keeps sharing the pace.
     ///
     /// # Errors
     /// [`UsTreasuryError::InvalidInput`] if the HTTP client cannot be built with them.
     pub fn with_network(self, network: NetworkOptions) -> Result<Self, UsTreasuryError> {
         Ok(Self {
-            http: Self::http(&network)?,
+            http: Self::build_http(&network)?,
             ..self
         })
     }
 
     /// The HTTP client every request goes through, making its connections as `network` says.
-    fn http(network: &NetworkOptions) -> Result<reqwest::Client, UsTreasuryError> {
+    fn build_http(network: &NetworkOptions) -> Result<reqwest::Client, UsTreasuryError> {
         client_builder(network)
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)

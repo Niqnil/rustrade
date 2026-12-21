@@ -104,7 +104,7 @@ impl AlphaVantageClient {
                 "the API key is empty or holds whitespace or control characters",
             ));
         }
-        let http = Self::http(&NetworkOptions::default())?;
+        let http = Self::build_http(&NetworkOptions::default())?;
         Ok(Self {
             http,
             base_url: DEFAULT_BASE_URL.to_owned(),
@@ -119,19 +119,20 @@ impl AlphaVantageClient {
     /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
     /// goes through the one HTTP client this replaces, so the options hold on all of them. It
     /// follows the environment's proxy variables, so with one set the server sees the proxy's
-    /// address (see [`NetworkOptions`] § Proxies). Clones keep sharing the pace.
+    /// address (see [`NetworkOptions`] § Proxies). The options replace any set before. Clones
+    /// made before this call keep their own connections, and every clone keeps sharing the pace.
     ///
     /// # Errors
     /// [`AlphaVantageError::InvalidInput`] if the HTTP client cannot be built with them.
     pub fn with_network(self, network: NetworkOptions) -> Result<Self, AlphaVantageError> {
         Ok(Self {
-            http: Self::http(&network)?,
+            http: Self::build_http(&network)?,
             ..self
         })
     }
 
     /// The HTTP client every request goes through, making its connections as `network` says.
-    fn http(network: &NetworkOptions) -> Result<reqwest::Client, AlphaVantageError> {
+    fn build_http(network: &NetworkOptions) -> Result<reqwest::Client, AlphaVantageError> {
         client_builder(network)
             // On a followed redirect reqwest sends a `Referer` holding the previous URL, query
             // included, so the `apikey` parameter would reach whatever host the answer named.

@@ -70,8 +70,8 @@ pub struct SecEdgarClient {
     /// Holds the User-Agent as a default header. `Debug` leaves it out: `reqwest::Client` prints
     /// its default headers, which would put the contact email in logs.
     http: reqwest::Client,
-    /// The checked User-Agent, kept to build [`http`](Self::http) again with other network
-    /// options. `Debug` leaves it out, as it holds the contact email.
+    /// The checked User-Agent, kept to build the HTTP client again with other network options
+    /// ([`build_http`](Self::build_http)). `Debug` leaves it out, as it holds the contact email.
     user_agent: String,
     www_url: String,
     data_url: String,
@@ -93,7 +93,7 @@ impl SecEdgarClient {
                  e.g. \"Sample Company Name admin@example.com\"",
             ));
         }
-        let http = Self::http(user_agent, &NetworkOptions::default())?;
+        let http = Self::build_http(user_agent, &NetworkOptions::default())?;
         Ok(Self {
             http,
             user_agent: user_agent.to_owned(),
@@ -108,20 +108,24 @@ impl SecEdgarClient {
     /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
     /// goes through the one HTTP client this replaces, so the options hold on all of them. It
     /// follows the environment's proxy variables, so with one set the server sees the proxy's
-    /// address (see [`NetworkOptions`] § Proxies). Clones keep sharing the pace.
+    /// address (see [`NetworkOptions`] § Proxies). The options replace any set before. Clones
+    /// made before this call keep their own connections, and every clone keeps sharing the pace.
     ///
     /// # Errors
     /// [`SecEdgarError::InvalidInput`] if the HTTP client cannot be built with them.
     pub fn with_network(self, network: NetworkOptions) -> Result<Self, SecEdgarError> {
         Ok(Self {
-            http: Self::http(&self.user_agent, &network)?,
+            http: Self::build_http(&self.user_agent, &network)?,
             ..self
         })
     }
 
     /// The HTTP client every request goes through, sending `user_agent` and making its
     /// connections as `network` says.
-    fn http(user_agent: &str, network: &NetworkOptions) -> Result<reqwest::Client, SecEdgarError> {
+    fn build_http(
+        user_agent: &str,
+        network: &NetworkOptions,
+    ) -> Result<reqwest::Client, SecEdgarError> {
         client_builder(network)
             .user_agent(user_agent)
             .build()
@@ -450,6 +454,31 @@ fn base_url(text: &str) -> Result<String, SecEdgarError> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The HTTP client `with_network` builds sends the User-Agent the client was made with.
+    #[tokio::test]
+    async fn the_client_built_for_network_options_keeps_the_user_agent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = SecEdgarClient::new("Sample Company admin@example.com")
+            .unwrap()
+            .with_base_urls(&server.uri(), &server.uri())
+            .unwrap()
+            .with_network(NetworkOptions::default().with_connect_timeout(Duration::from_secs(5)))
+            .unwrap();
+
+        let _ = client.company_tickers().await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("user-agent").unwrap(),
+            "Sample Company admin@example.com"
+        );
+    }
 
     /// The options reach the client every request goes through, and setting them keeps the base
     /// URL set before.
