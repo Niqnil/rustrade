@@ -41,7 +41,8 @@ pub(super) fn client(
 /// Why an info request failed.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum InfoError {
-    /// The request failed or timed out, or the response could not be read.
+    /// The request failed or timed out, or the response could not be read. The message is
+    /// reqwest's, which leaves out the cause: read it from the error's sources.
     #[error(transparent)]
     Http(#[from] reqwest::Error),
 
@@ -50,8 +51,8 @@ pub(super) enum InfoError {
     #[error("HTTP {status}: {body}")]
     Refused { status: u16, body: String },
 
-    /// The response is not the expected one.
-    #[error("unexpected response: {0}")]
+    /// The response is not the expected one. The message leaves out why, which is the source.
+    #[error("unexpected response")]
     Decode(#[from] serde_json::Error),
 }
 

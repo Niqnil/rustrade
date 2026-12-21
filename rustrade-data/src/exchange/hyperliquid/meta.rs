@@ -402,6 +402,28 @@ mod tests {
         );
     }
 
+    /// A refusal keeps only the start of a long body, enough to say why.
+    #[tokio::test]
+    async fn fetch_keeps_the_first_512_bytes_of_a_long_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("x".repeat(2048)))
+            .mount(&server)
+            .await;
+
+        let error = HyperliquidMeta::fetch_from(&server.uri(), &[], &NetworkOptions::default())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                HyperliquidMetaError::Refused { status: 503, body } if *body == "x".repeat(512)
+            ),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     #[ignore] // Requires network
     async fn fetch_reads_mainnet() {

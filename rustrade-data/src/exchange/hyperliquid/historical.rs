@@ -28,6 +28,7 @@
 use super::{Network, info};
 use crate::{
     error::DataError,
+    exchange::http::message_with_causes,
     subscription::candle::{Candle, CandleInterval, close_time_from_open, open_time_from_close},
 };
 use jiff::{SignedDuration, Timestamp};
@@ -89,8 +90,12 @@ impl HyperliquidHistoricalData {
 
     /// The HTTP client every request goes through, making its connections as `options` says.
     fn build_http(options: &NetworkOptions) -> Result<reqwest::Client, DataError> {
-        info::client(REQUEST_TIMEOUT, options)
-            .map_err(|e| DataError::Socket(format!("Hyperliquid HTTP client: {e}")))
+        info::client(REQUEST_TIMEOUT, options).map_err(|e| {
+            DataError::Socket(format!(
+                "Hyperliquid HTTP client: {}",
+                message_with_causes(&e)
+            ))
+        })
     }
 
     /// Fetch historical candles for the given request.
@@ -124,8 +129,9 @@ impl HyperliquidHistoricalData {
     /// supported by Hyperliquid (any sub-minute interval, and `Hour6` — the shared [`CandleInterval`] is
     /// a venue-agnostic union, so this guard is required: the typed-path validator
     /// checks instrument kind only, not interval). Returns `DataError::Socket` if
-    /// the request fails or takes over 30 seconds, Hyperliquid refuses it (the message carries
-    /// the status and what it sent), the response is not candles, or a candle's `close_time`
+    /// the request fails or takes over 30 seconds (the message carries the cause, such as a
+    /// timeout or a refused connection), Hyperliquid refuses it (the message carries the status
+    /// and what it sent), the response is not candles, or a candle's `close_time`
     /// cannot be computed (overflow).
     pub async fn fetch_candles(
         &self,
@@ -174,7 +180,9 @@ impl HyperliquidHistoricalData {
         });
         let response: Vec<CandleSnapshot> = info::post(&self.client, &self.url, &snapshot)
             .await
-            .map_err(|e| DataError::Socket(format!("Hyperliquid candles: {e}")))?;
+            .map_err(|e| {
+                DataError::Socket(format!("Hyperliquid candles: {}", message_with_causes(&e)))
+            })?;
 
         let mut candles = Vec::with_capacity(response.len());
         for snapshot_candle in response {
@@ -486,6 +494,32 @@ mod tests {
         assert!(
             matches!(&error, DataError::Socket(message)
                 if message.starts_with("Hyperliquid candles: unexpected response: ")),
+            "{error:?}"
+        );
+    }
+
+    /// A request that cannot reach Hyperliquid is an error saying why, which reqwest's own
+    /// message leaves out.
+    #[tokio::test]
+    async fn a_failed_request_is_a_socket_error_naming_the_cause() {
+        // A port nothing listens on: the connection is refused.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = HyperliquidHistoricalData {
+            url,
+            ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+        };
+
+        let error = client
+            .fetch_candles(HistoricalRequest::hourly("BTC", 1))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, DataError::Socket(message)
+                if message.starts_with("Hyperliquid candles: error sending request")
+                    && message.to_lowercase().contains("connection refused")),
             "{error:?}"
         );
     }

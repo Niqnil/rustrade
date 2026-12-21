@@ -188,7 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer depends on `hyperliquid_rust_sdk` (nor, through it, on `ethers` and a second `reqwest`).
   Each request is now abandoned after 30 seconds. `HyperliquidHistoricalData::new` is no longer
   `async` (drop the `.await`), and `from_client` is removed (use `new` and `with_network`). A
-  refused candle request's error carries the status and the start of what Hyperliquid sent.
+  refused candle request's error carries the status and the start of what Hyperliquid sent, and a
+  failed one its cause, such as a timeout or a refused connection.
   `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
   and `Decode` (a response that is not the metadata), which were `Http` before.
 - **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
