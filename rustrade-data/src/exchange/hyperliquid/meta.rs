@@ -353,6 +353,20 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// `fetch` reads through the same checks as `fetch_from`: a malformed deployer is refused
+    /// before it reaches the network.
+    #[tokio::test]
+    async fn fetch_refuses_a_malformed_deployer_before_any_request() {
+        let error = HyperliquidMeta::fetch(Network::Mainnet, &[""])
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HyperliquidMetaError::UnknownDeployer(name) if name.is_empty()),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn fetch_fails_on_a_response_that_is_not_the_metadata() {
         for body in ["null", "{}"] {
