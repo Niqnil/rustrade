@@ -8333,9 +8333,9 @@ mod tests {
     /// [`AlpacaConfig::with_network`] and the two connections it reaches: the REST client and the
     /// account stream's WebSocket.
     ///
-    /// The REST client follows the proxy environment variables, so on a host that sets one for
-    /// loopback (`HTTP_PROXY`/`HTTPS_PROXY` without `127.0.0.1` and `localhost` in `NO_PROXY`)
-    /// the REST tests reach the proxy, not their listener, and fail.
+    /// The REST client follows the proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`), so on a host that sets one without listing `127.0.0.1` and `localhost` in
+    /// `NO_PROXY`, the REST tests reach the proxy, not their listener, and fail.
     mod network_options {
         use super::*;
         use std::net::{IpAddr, Ipv4Addr};
