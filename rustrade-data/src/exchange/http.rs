@@ -144,7 +144,18 @@ mod truncate_str_tests {
 
 /// Test support for the clients' network options: where a client's request comes from. Linux
 /// only, as its callers: other systems do not route all of 127.0.0.0/8 to the loopback.
-#[cfg(all(test, target_os = "linux", feature = "_paced-rest"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(
+        feature = "_paced-rest",
+        feature = "alpaca",
+        feature = "databento",
+        feature = "ibkr",
+        feature = "massive",
+        feature = "thetadata"
+    )
+))]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test support: a panic is the failure report
 pub(crate) mod network_test {
     use rustrade_integration::protocol::network::NetworkOptions;
