@@ -8332,6 +8332,10 @@ mod tests {
 
     /// [`AlpacaConfig::with_network`] and the two connections it reaches: the REST client and the
     /// account stream's WebSocket.
+    ///
+    /// The REST client follows the proxy environment variables, so on a host that sets one for
+    /// loopback (`HTTP_PROXY`/`HTTPS_PROXY` without `127.0.0.1` and `localhost` in `NO_PROXY`)
+    /// the REST tests reach the proxy, not their listener, and fail.
     mod network_options {
         use super::*;
         use std::net::{IpAddr, Ipv4Addr};
@@ -8401,16 +8405,18 @@ mod tests {
                 .unwrap()
         }
 
-        /// A listener on 127.0.0.1 that accepts one connection and holds it, saying nothing: the
-        /// URL's port, and the peer address the connection came from.
-        async fn silent_listener() -> (u16, tokio::task::JoinHandle<std::net::SocketAddr>) {
+        /// A listener on 127.0.0.1 that accepts one connection and says nothing on it: the URL's
+        /// port, and the task that ends with the peer address and the accepted stream. The stream
+        /// stays open, so the client's handshake never completes, until the handle is dropped.
+        async fn silent_listener() -> (
+            u16,
+            tokio::task::JoinHandle<(std::net::SocketAddr, tokio::net::TcpStream)>,
+        ) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let held = tokio::spawn(async move {
                 let (stream, peer) = listener.accept().await.unwrap();
-                // Held until the test ends, so the client's handshake never completes.
-                std::mem::forget(stream);
-                peer
+                (peer, stream)
             });
             (port, held)
         }
@@ -8465,9 +8471,7 @@ mod tests {
             );
         }
 
-        /// Linux routes all of 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2. The
-        /// REST client follows the proxy environment variables, so a host that routes loopback
-        /// through a proxy sees the proxy's address instead.
+        /// Linux routes all of 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2.
         #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn rest_requests_connect_from_the_local_address() {
@@ -8480,7 +8484,7 @@ mod tests {
             // The listener never answers: only the connection matters.
             let _ = http.get(format!("http://127.0.0.1:{port}/")).send().await;
 
-            let peer = tokio::time::timeout(Duration::from_secs(5), peer)
+            let (peer, _stream) = tokio::time::timeout(Duration::from_secs(5), peer)
                 .await
                 .expect("nothing connected")
                 .unwrap();
@@ -8500,7 +8504,8 @@ mod tests {
         }
 
         /// The option replaces the client's own 5 s connect bound, here on a connection whose
-        /// TLS handshake never completes.
+        /// TLS handshake never completes. The host is an IPv4 address, not `localhost`, so the
+        /// TCP connect is accepted at once and the bound runs out in the handshake.
         #[tokio::test]
         async fn the_connect_timeout_bounds_a_rest_connection() {
             let (port, _held) = silent_listener().await;
@@ -8512,7 +8517,7 @@ mod tests {
             let started = std::time::Instant::now();
 
             let error = http
-                .get(format!("https://localhost:{port}/"))
+                .get(format!("https://127.0.0.1:{port}/"))
                 .send()
                 .await
                 .unwrap_err();
@@ -8541,7 +8546,7 @@ mod tests {
             let result = connect_and_subscribe(&config).await;
 
             assert!(result.is_err());
-            let peer = tokio::time::timeout(Duration::from_secs(5), peer)
+            let (peer, _stream) = tokio::time::timeout(Duration::from_secs(5), peer)
                 .await
                 .expect("nothing connected")
                 .unwrap();
