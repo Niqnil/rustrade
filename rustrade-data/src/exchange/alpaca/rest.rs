@@ -222,7 +222,7 @@ impl AlpacaRestClient {
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             // reqwest's default follows up to 10 redirects, and on one to another host strips
             // only the standard credential headers (`Authorization`, `Cookie`, ...): the key and
-            // secret above are custom headers and would survive the hop. A 3xx is therefore
+            // secret in `headers` are custom headers and would survive the hop. A 3xx is therefore
             // returned unfollowed, and the request helper reports it as `Api`.
             .redirect(reqwest::redirect::Policy::none());
         Ok(network.apply_to_reqwest(builder).build()?)
