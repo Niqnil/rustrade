@@ -906,7 +906,10 @@ mod tests {
     fn debug_leaves_the_key_out() {
         let client = DatabentoHistorical::new(&test_key()).unwrap();
 
-        assert!(!format!("{client:?}").contains(&test_key()));
+        let debug = format!("{client:?}");
+
+        assert!(debug.starts_with("DatabentoHistorical"), "{debug}");
+        assert!(!debug.contains(&test_key()), "{debug}");
     }
 
     #[test]
