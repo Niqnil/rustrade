@@ -512,6 +512,8 @@ impl LseError {
             Self::InvalidInput { .. }
             | Self::UnsupportedInterval { .. }
             | Self::UnknownMarket(_)
+            // Network options the client was set up with and cannot honour: the caller's
+            // configuration, refused before any request, unlike the transient `Network` kind.
             | Self::Network(_)
             | Self::UnknownQuoteAsset { .. }
             | Self::UnknownInstrument { .. }

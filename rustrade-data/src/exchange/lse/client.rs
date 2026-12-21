@@ -327,10 +327,11 @@ mod tests {
     }
 
     /// A supplied client and an option set do not combine, in either order, and the refusal is
-    /// the caller's input.
+    /// the caller's input naming the option; with nothing set, either order is accepted.
     #[test]
     fn a_supplied_client_and_an_option_set_are_refused_together() {
         use crate::exchange::lse::error::LseErrorKind;
+        use rustrade_integration::protocol::network::NetworkOption;
         let timeout = || NetworkOptions::default().with_connect_timeout(Duration::from_secs(1));
 
         let set_then_supplied = LseClient::new("k")
@@ -347,9 +348,24 @@ mod tests {
             .unwrap_err();
 
         for error in [set_then_supplied, supplied_then_set] {
-            assert!(matches!(error, LseError::Network(_)), "{error:?}");
             assert_eq!(error.kind(), LseErrorKind::InvalidInput);
+            match error {
+                LseError::Network(refused) => {
+                    assert_eq!(refused.option, NetworkOption::ConnectTimeout);
+                }
+                other => panic!("expected Network, got {other:?}"),
+            }
         }
+        assert!(
+            LseClient::new("k")
+                .unwrap()
+                .with_network(NetworkOptions::default())
+                .unwrap()
+                .with_client(reqwest::Client::new())
+                .unwrap()
+                .with_network(NetworkOptions::default())
+                .is_ok()
+        );
     }
 
     #[test]
