@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
   `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
   market-data streams and the other venues' clients do not take these options yet; the Binance,
-  IBKR and Alpaca execution clients do (below). There is no proxy option: REST clients follow the
-  environment's proxy variables, as reqwest does by default, and WebSockets connect directly.
+  IBKR and Alpaca execution clients do, and the Hyperliquid one refuses them (below). There is no
+  proxy option: REST clients follow the environment's proxy variables, as reqwest does by default,
+  and WebSockets connect directly.
 - **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
   `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
   `NetworkOptions`: a local address that every connection of the client is made from (REST, the
@@ -52,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeout. On REST, the connect timeout replaces the client's own 5 s bound on connecting, within
   `request_timeout`; on the WebSocket, it bounds the whole connection. `AlpacaConfig::network`
   reads them back; they are not deserialised.
+- **`HyperliquidConfig::with_network` refuses every network option** (`rustrade-execution`,
+  #1309). `hyperliquid_rust_sdk` opens the Hyperliquid client's connections itself, with no way to
+  set the local address, TLS configuration or connect timeout on its WebSocket, so any option set
+  is refused with `UnsupportedNetworkOption`, as the other clients refuse one they cannot apply.
+  With none set, the config is returned unchanged.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,

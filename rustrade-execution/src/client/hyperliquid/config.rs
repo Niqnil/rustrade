@@ -3,6 +3,7 @@
 use ethers::signers::{LocalWallet, Signer};
 use hyperliquid_rust_sdk::BaseUrl;
 pub use rustrade_instrument::hyperliquid::Network;
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -54,6 +55,27 @@ impl HyperliquidConfig {
     pub fn with_dexes<Dex: Into<SmolStr>>(mut self, dexes: impl IntoIterator<Item = Dex>) -> Self {
         self.dexes = dexes.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Refuse every network option that is set, since this client cannot apply any of them to
+    /// all its connections.
+    ///
+    /// `hyperliquid_rust_sdk` opens the client's connections itself. Its WebSocket, which carries
+    /// the order and account streams, connects (and reconnects) with no way to choose the local
+    /// address, the TLS configuration or the connect timeout, and its TLS is the operating
+    /// system's (`native-tls`), not rustls. Its exchange client also opens a REST client of its
+    /// own. A [`NetworkOptions`] value holds on every connection of a client or is refused, so
+    /// each option is refused here rather than applied to some connections and not others.
+    ///
+    /// The method exists so code that sets network options on each venue's config gets this
+    /// refusal, as from the other clients, rather than no way to ask. With nothing set it returns
+    /// the config unchanged.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set: any of them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&[], "Hyperliquid")?;
+        Ok(self)
     }
 
     /// Build a config from environment variables.
@@ -228,6 +250,48 @@ mod tests {
     fn test_invalid_private_key() {
         let result = HyperliquidConfig::from_private_key("invalid", Network::Mainnet);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_client_refuses_every_network_option_and_takes_none_set() {
+        use rustrade_integration::protocol::network::NetworkOption;
+        use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+        let config = || {
+            HyperliquidConfig::from_private_key(TEST_KEY, Network::Testnet)
+                .unwrap()
+                .with_dexes(["xyz"])
+        };
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let refused = [
+            (
+                NetworkOptions::default().with_local_address(Ipv4Addr::LOCALHOST.into()),
+                NetworkOption::LocalAddress,
+            ),
+            (
+                NetworkOptions::default().with_tls(Arc::new(tls)),
+                NetworkOption::Tls,
+            ),
+            (
+                NetworkOptions::default().with_connect_timeout(Duration::from_secs(3)),
+                NetworkOption::ConnectTimeout,
+            ),
+        ];
+
+        for (options, option) in refused {
+            let error = config().with_network(options).unwrap_err();
+            assert_eq!(error.option, option);
+            assert_eq!(error.connection, "Hyperliquid");
+        }
+        let kept = config().with_network(NetworkOptions::default()).unwrap();
+        assert_eq!(kept.dexes, ["xyz"]);
+        assert_eq!(kept.network, Network::Testnet);
     }
 
     // A valid secp256k1 key (Anvil/Hardhat account #0) for `from_env` tests.
