@@ -27,10 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client that cannot apply a set option is to refuse it when built, with
   `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
   `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
-  market-data streams and the other venues' clients do not take these options yet; the Binance,
-  IBKR and Alpaca execution clients do, and the Hyperliquid one refuses them (below). There is no
+  market-data streams and most data REST clients do not take these options yet; the Binance,
+  IBKR and Alpaca execution clients and the Cboe, US Treasury, Federal Reserve, Alpha Vantage and
+  SEC EDGAR clients do, and the Hyperliquid execution client refuses them (below). There is no
   proxy option: REST clients follow the environment's proxy variables, as reqwest does by default,
-  and WebSockets connect directly.
+  and WebSockets connect directly. `RestClient`'s `http_client` field can be set to a client built
+  with `apply_to_reqwest`.
 - **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
   `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
   `NetworkOptions`: a local address that every connection of the client is made from (REST, the
@@ -58,6 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set the local address, TLS configuration or connect timeout on its WebSocket, so any option set
   is refused with `UnsupportedNetworkOption`, as the other clients refuse one they cannot apply.
   With none set, the config is returned unchanged.
+- **Network options on the Cboe, US Treasury, Federal Reserve, Alpha Vantage and SEC EDGAR
+  clients** (`rustrade-data`, #1309). Each client's `with_network` takes a `NetworkOptions` and
+  rebuilds its HTTP client with them, keeping its User-Agent, timeouts and redirect policy: a local
+  address that every request connects from, a TLS configuration in place of the default, and a
+  connect timeout in place of 10 s. The base URL and the request pace are kept.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,

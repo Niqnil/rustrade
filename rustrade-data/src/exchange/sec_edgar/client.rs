@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
+use rustrade_integration::protocol::network::NetworkOptions;
 use serde::{Deserialize, de::DeserializeOwned};
 use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
@@ -69,6 +70,9 @@ pub struct SecEdgarClient {
     /// Holds the User-Agent as a default header. `Debug` leaves it out: `reqwest::Client` prints
     /// its default headers, which would put the contact email in logs.
     http: reqwest::Client,
+    /// The checked User-Agent, kept to build [`http`](Self::http) again with other network
+    /// options. `Debug` leaves it out, as it holds the contact email.
+    user_agent: String,
     www_url: String,
     data_url: String,
     pacer: Arc<Pacer>,
@@ -89,19 +93,42 @@ impl SecEdgarClient {
                  e.g. \"Sample Company Name admin@example.com\"",
             ));
         }
-        let http = client_builder()
+        let http = Self::http(user_agent, &NetworkOptions::default())?;
+        Ok(Self {
+            http,
+            user_agent: user_agent.to_owned(),
+            www_url: DEFAULT_WWW_URL.to_owned(),
+            data_url: DEFAULT_DATA_URL.to_owned(),
+            pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
+        })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default (which verifies against the operating
+    /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
+    /// goes through the one HTTP client this replaces, so the options hold on all of them. It
+    /// follows the environment's proxy variables, so with one set the server sees the proxy's
+    /// address (see [`NetworkOptions`] § Proxies). Clones keep sharing the pace.
+    ///
+    /// # Errors
+    /// [`SecEdgarError::InvalidInput`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, SecEdgarError> {
+        Ok(Self {
+            http: Self::http(&self.user_agent, &network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, sending `user_agent` and making its
+    /// connections as `network` says.
+    fn http(user_agent: &str, network: &NetworkOptions) -> Result<reqwest::Client, SecEdgarError> {
+        client_builder(network)
             .user_agent(user_agent)
             .build()
             .map_err(|e| {
                 // A User-Agent with characters a header cannot carry fails here.
                 SecEdgarError::invalid_input(format!("building the HTTP client: {e}"))
-            })?;
-        Ok(Self {
-            http,
-            www_url: DEFAULT_WWW_URL.to_owned(),
-            data_url: DEFAULT_DATA_URL.to_owned(),
-            pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
-        })
+            })
     }
 
     /// The same client sending its requests to other servers in place of
@@ -423,6 +450,27 @@ fn base_url(text: &str) -> Result<String, SecEdgarError> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = SecEdgarClient::new("Sample Company admin@example.com")
+                .unwrap()
+                .with_base_urls(&url, &url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            let _ = client.company_tickers().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
 
     #[test]
     fn a_user_agent_needs_a_name_and_an_email() {

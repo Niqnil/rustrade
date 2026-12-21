@@ -15,6 +15,7 @@ use crate::exchange::{
 };
 use jiff::{Timestamp, civil::Date};
 use reqwest::StatusCode;
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroU32, ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Where Treasury serves its website and rate files.
@@ -67,19 +68,38 @@ impl UsTreasuryClient {
     /// # Errors
     /// [`UsTreasuryError::InvalidInput`] if the HTTP client cannot be built.
     pub fn new() -> Result<Self, UsTreasuryError> {
-        let http = client_builder()
-            .user_agent(USER_AGENT)
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                UsTreasuryError::invalid_input(format!("building the HTTP client: {e}"))
-            })?;
+        let http = Self::http(&NetworkOptions::default())?;
         Ok(Self {
             http,
             base_url: DEFAULT_BASE_URL.to_owned(),
             pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
         })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default (which verifies against the operating
+    /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
+    /// goes through the one HTTP client this replaces, so the options hold on all of them. It
+    /// follows the environment's proxy variables, so with one set the server sees the proxy's
+    /// address (see [`NetworkOptions`] § Proxies). Clones keep sharing the pace.
+    ///
+    /// # Errors
+    /// [`UsTreasuryError::InvalidInput`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, UsTreasuryError> {
+        Ok(Self {
+            http: Self::http(&network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, making its connections as `network` says.
+    fn http(network: &NetworkOptions) -> Result<reqwest::Client, UsTreasuryError> {
+        client_builder(network)
+            .user_agent(USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| UsTreasuryError::invalid_input(format!("building the HTTP client: {e}")))
     }
 
     /// The same client sending its requests to `base_url` in place of [`DEFAULT_BASE_URL`], such
@@ -223,6 +243,28 @@ enum Fetch {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = UsTreasuryClient::new()
+                .unwrap()
+                .with_base_url(&url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            let day = jiff::civil::date(2024, 1, 2);
+            let _ = client.par_yield_curve(day..=day).await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
 
     #[test]
     fn the_pace_is_one_request_a_second_unless_set() {
