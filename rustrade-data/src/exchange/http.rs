@@ -151,6 +151,7 @@ mod truncate_str_tests {
         feature = "_paced-rest",
         feature = "alpaca",
         feature = "databento",
+        feature = "hyperliquid",
         feature = "ibkr",
         feature = "massive",
         feature = "thetadata"

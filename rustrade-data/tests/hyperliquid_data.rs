@@ -57,7 +57,7 @@ fn init_logging() {
 async fn test_historical_client_creation() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet).await;
+    let client = HyperliquidHistoricalData::new(Network::Mainnet);
     assert!(
         client.is_ok(),
         "Failed to create historical client: {:?}",
@@ -70,9 +70,7 @@ async fn test_historical_client_creation() {
 async fn test_historical_candles_hourly() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let request = HistoricalRequest::hourly("BTC", 1);
     let candles = client.fetch_candles(request).await;
@@ -105,9 +103,7 @@ async fn test_historical_candles_hourly() {
 async fn test_historical_candles_daily() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let request = HistoricalRequest::daily("ETH", 7);
     let candles = client.fetch_candles(request).await;
@@ -129,9 +125,7 @@ async fn test_historical_candles_daily() {
 async fn test_historical_candles_all_intervals() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let intervals = [
         CandleInterval::Min15,
@@ -372,9 +366,7 @@ async fn test_multiple_symbols_stream() {
 async fn test_historical_invalid_coin() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     let request = HistoricalRequest::hourly("INVALID_COIN_XYZ", 1);
     let result = client.fetch_candles(request).await;
@@ -391,7 +383,7 @@ async fn test_historical_invalid_coin() {
 async fn test_historical_testnet() {
     init_logging();
 
-    let client = HyperliquidHistoricalData::new(Network::Testnet).await;
+    let client = HyperliquidHistoricalData::new(Network::Testnet);
     assert!(
         client.is_ok(),
         "Failed to create testnet client: {:?}",

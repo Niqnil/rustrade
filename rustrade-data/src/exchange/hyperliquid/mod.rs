@@ -1,7 +1,6 @@
 //! Hyperliquid market data connectors for perpetual futures and spot trading.
 //!
 //! Uses raw WebSocket connection to `wss://api.hyperliquid.xyz/ws` for market data streams.
-//! Reuses `hyperliquid_rust_sdk` types for deserialization.
 //!
 //! # Connectors
 //!
@@ -88,6 +87,7 @@ pub mod book;
 pub mod channel;
 mod decode;
 pub mod historical;
+mod info;
 pub mod market;
 pub mod meta;
 pub mod subscription;

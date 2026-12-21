@@ -40,18 +40,14 @@
 //! A [`HyperliquidMeta`] is what the info endpoint listed when it was read. A market listed
 //! since is missing from it, so read it again to find one.
 
+use super::info;
 use rustrade_instrument::hyperliquid::{Network, PerpCoin, Perps, SpotPair, SpotPairs};
+use rustrade_integration::protocol::network::NetworkOptions;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use smol_str::SmolStr;
 use std::time::Duration;
 use tracing::debug;
-
-/// Hyperliquid's mainnet info endpoint.
-const INFO_URL_MAINNET: &str = "https://api.hyperliquid.xyz/info";
-
-/// Hyperliquid's testnet info endpoint.
-const INFO_URL_TESTNET: &str = "https://api.hyperliquid-testnet.xyz/info";
 
 /// How long one info request may take before [`HyperliquidMeta::fetch`] gives up on it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,15 +90,33 @@ impl HyperliquidMeta {
     /// [`HyperliquidMetaError::UnknownDeployer`] if Hyperliquid lists no deployer of one of
     /// those names, and [`HyperliquidMetaError::Http`] if a request fails.
     pub async fn fetch(network: Network, deployers: &[&str]) -> Result<Self, HyperliquidMetaError> {
-        let url = match network {
-            Network::Mainnet => INFO_URL_MAINNET,
-            Network::Testnet => INFO_URL_TESTNET,
-        };
-        Self::fetch_from(url, deployers).await
+        Self::fetch_with(network, deployers, &NetworkOptions::default()).await
     }
 
-    /// [`Self::fetch`] from the info endpoint at `url`.
-    async fn fetch_from(url: &str, deployers: &[&str]) -> Result<Self, HyperliquidMetaError> {
+    /// [`Self::fetch`], making the connections as `network_options` says: from its local
+    /// address, with its TLS configuration in place of the default, and bounded by its connect
+    /// timeout. Every request of the read goes through one HTTP client built with them. It
+    /// follows the environment's proxy variables, so with one set Hyperliquid sees the proxy's
+    /// address (see [`NetworkOptions`] § Proxies).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fetch`], and [`HyperliquidMetaError::Http`] if the HTTP client cannot be built
+    /// with the options.
+    pub async fn fetch_with(
+        network: Network,
+        deployers: &[&str],
+        network_options: &NetworkOptions,
+    ) -> Result<Self, HyperliquidMetaError> {
+        Self::fetch_from(info::url(network), deployers, network_options).await
+    }
+
+    /// [`Self::fetch_with`] from the info endpoint at `url`.
+    async fn fetch_from(
+        url: &str,
+        deployers: &[&str],
+        network_options: &NetworkOptions,
+    ) -> Result<Self, HyperliquidMetaError> {
         // Checked before any request: an empty or malformed name would read some other `meta`,
         // as an empty `dex` reads the default perpetuals'.
         if let Some(&malformed) = deployers.iter().find(|deployer| {
@@ -111,22 +125,20 @@ impl HyperliquidMeta {
             return Err(HyperliquidMetaError::UnknownDeployer(malformed.into()));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
+        let client = info::client(REQUEST_TIMEOUT, network_options)?;
 
         let deployer_perps = futures::future::try_join_all(deployers.iter().map(|&deployer| {
             let client = &client;
             async move {
                 // Hyperliquid answers `null` for a deployer it does not list.
-                info::<Option<Perps>>(client, url, json!({"type": "meta", "dex": deployer}))
+                read::<Option<Perps>>(client, url, json!({"type": "meta", "dex": deployer}))
                     .await?
                     .ok_or_else(|| HyperliquidMetaError::UnknownDeployer(deployer.into()))
             }
         }));
         let (perps, spot_pairs, deployer_perps) = futures::try_join!(
-            info::<Perps>(&client, url, json!({"type": "meta"})),
-            info::<SpotPairs>(&client, url, json!({"type": "spotMeta"})),
+            read::<Perps>(&client, url, json!({"type": "meta"})),
+            read::<SpotPairs>(&client, url, json!({"type": "spotMeta"})),
             deployer_perps,
         )?;
 
@@ -174,19 +186,12 @@ impl HyperliquidMeta {
 }
 
 /// Post `request` to the info endpoint at `url` and parse the response.
-async fn info<T: DeserializeOwned>(
+async fn read<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     request: serde_json::Value,
 ) -> Result<T, HyperliquidMetaError> {
-    Ok(client
-        .post(url)
-        .json(&request)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+    Ok(info::post(client, url, &request).await?)
 }
 
 #[cfg(test)]
@@ -198,6 +203,38 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, method},
     };
+
+    /// The options reach the client every request of a read goes through.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let _ =
+                HyperliquidMeta::fetch_from(&format!("{url}/info"), &[], &from_loopback_2()).await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// `fetch_with` hands its options on: from 192.0.2.1, a documentation address no host
+    /// holds, the connection fails here, before reaching Hyperliquid.
+    #[tokio::test]
+    async fn fetch_with_connects_as_the_options_say() {
+        let unassigned = std::net::IpAddr::from([192, 0, 2, 1]);
+        let options = NetworkOptions::default().with_local_address(unassigned);
+
+        let error = HyperliquidMeta::fetch_with(Network::Mainnet, &[], &options)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, HyperliquidMetaError::Http(e) if e.is_connect()),
+            "{error:?}"
+        );
+    }
 
     /// Info responses in Hyperliquid's shape, with synthetic values.
     const META: &str =
@@ -236,7 +273,7 @@ mod tests {
     async fn fetch_reads_the_default_perps_the_named_deployers_and_spot() {
         let server = info_server().await;
 
-        let meta = HyperliquidMeta::fetch_from(&server.uri(), &["xyz"])
+        let meta = HyperliquidMeta::fetch_from(&server.uri(), &["xyz"], &NetworkOptions::default())
             .await
             .unwrap();
 
@@ -254,7 +291,7 @@ mod tests {
     async fn fetch_reads_no_deployer_unless_named() {
         let server = info_server().await;
 
-        let meta = HyperliquidMeta::fetch_from(&server.uri(), &[])
+        let meta = HyperliquidMeta::fetch_from(&server.uri(), &[], &NetworkOptions::default())
             .await
             .unwrap();
 
@@ -267,9 +304,13 @@ mod tests {
         let server = info_server().await;
 
         for deployer in ["nope", "", "xyz:"] {
-            let error = HyperliquidMeta::fetch_from(&server.uri(), &["xyz", deployer])
-                .await
-                .unwrap_err();
+            let error = HyperliquidMeta::fetch_from(
+                &server.uri(),
+                &["xyz", deployer],
+                &NetworkOptions::default(),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&error, HyperliquidMetaError::UnknownDeployer(name) if name == deployer),
                 "{deployer:?}: {error:?}"
@@ -281,9 +322,10 @@ mod tests {
     async fn fetch_sends_no_request_for_a_malformed_deployer() {
         let server = MockServer::start().await;
 
-        let error = HyperliquidMeta::fetch_from(&server.uri(), &["xyz", "a-b"])
-            .await
-            .unwrap_err();
+        let error =
+            HyperliquidMeta::fetch_from(&server.uri(), &["xyz", "a-b"], &NetworkOptions::default())
+                .await
+                .unwrap_err();
 
         assert!(
             matches!(&error, HyperliquidMetaError::UnknownDeployer(name) if name == "a-b"),
@@ -309,7 +351,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let error = HyperliquidMeta::fetch_from(&server.uri(), &[])
+            let error = HyperliquidMeta::fetch_from(&server.uri(), &[], &NetworkOptions::default())
                 .await
                 .unwrap_err();
 
@@ -328,7 +370,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = HyperliquidMeta::fetch_from(&server.uri(), &[])
+        let error = HyperliquidMeta::fetch_from(&server.uri(), &[], &NetworkOptions::default())
             .await
             .unwrap_err();
 

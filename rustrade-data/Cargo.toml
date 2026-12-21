@@ -19,7 +19,7 @@ all-features = true
 [features]
 default = []
 ibkr = ["dep:ibapi", "dep:time", "dep:quick-xml", "rustrade-instrument/ibkr"]
-hyperliquid = ["dep:hyperliquid_rust_sdk", "rustrade-instrument/hyperliquid"]
+hyperliquid = ["rustrade-instrument/hyperliquid"]
 alpaca = []
 databento = ["dep:databento", "dep:time"]
 # London Strategic Edge. No extra dependencies today; the feature exists so the integration is
@@ -191,9 +191,6 @@ time = { version = "0.3", optional = true, features = ["macros"] }
 # XML parser for IBKR Flex Web Service statements (corporate-action reconciliation). New normal dep
 # (serde-xml-rs/xml-rs are only a build-dep of time-tz via ibapi, not reusable). Note for tier-2 review.
 quick-xml = { workspace = true, optional = true }
-
-# Hyperliquid (optional, behind "hyperliquid" feature)
-hyperliquid_rust_sdk = { version = "0.6", optional = true }
 
 # Databento (optional, behind "databento" feature)
 # Note: databento re-exports dbn, so we don't need a separate dbn dependency.

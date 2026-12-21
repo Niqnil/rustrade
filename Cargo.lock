@@ -4530,7 +4530,6 @@ dependencies = [
  "futures-util",
  "hex",
  "http 1.6.0",
- "hyperliquid_rust_sdk",
  "ibapi",
  "itertools 0.15.0",
  "jiff",

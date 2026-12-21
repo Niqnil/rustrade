@@ -177,6 +177,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: Hyperliquid's historical candles no longer go through `hyperliquid_rust_sdk`, and
+  take network options** (`rustrade-data`, feature `hyperliquid`, #1309).
+  `HyperliquidHistoricalData` reads Hyperliquid's `candleSnapshot` from its info endpoint with the
+  crate's own HTTP client, so `rustrade-data` no longer depends on `hyperliquid_rust_sdk` (nor,
+  through it, on `ethers` and a second `reqwest`). Each request is now abandoned after 30 seconds.
+  `HyperliquidHistoricalData::new` is no longer `async` (drop the `.await`), `from_client` is
+  removed, and `with_network` takes a `NetworkOptions`: a local address that every request
+  connects from, a TLS configuration in place of the default, and a connect timeout.
+  `HyperliquidMeta::fetch_with` reads the market metadata as `fetch` does, with the same options.
 - **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
   (`rustrade-data`, feature `sec-edgar`, #1297). A company that reorganised under a new holding
   company files under a new CIK from the succession on, with its earlier releases under the old
