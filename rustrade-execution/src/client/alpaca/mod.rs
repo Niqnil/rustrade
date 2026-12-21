@@ -119,7 +119,10 @@ use rustrade_instrument::{
         name::InstrumentNameExchange,
     },
 };
-use rustrade_integration::protocol::websocket::{WebSocket, WsMessage};
+use rustrade_integration::protocol::{
+    network::{NetworkOption, NetworkOptions, UnsupportedNetworkOption},
+    websocket::{WebSocket, WsMessage},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smol_str::{SmolStr, format_smolstr};
 use std::{borrow::Cow, num::NonZeroUsize, pin::Pin, str::FromStr, sync::Arc, time::Duration};
@@ -460,6 +463,10 @@ pub struct AlpacaConfig {
         deserialize_with = "crate::client::duration_millis::deserialize"
     )]
     pub request_timeout: Duration,
+    /// How the client's connections are made ([`with_network`](Self::with_network)). Not
+    /// deserialised: a deserialised config sets no network option.
+    #[serde(skip)]
+    network: NetworkOptions,
     /// Test-only: override the REST base URL (e.g., to point at a wiremock server).
     #[cfg(test)]
     #[serde(skip)]
@@ -491,8 +498,18 @@ fn default_request_timeout() -> Duration {
 }
 
 /// How long a REST request may take to connect, within [`AlpacaConfig::request_timeout`], so a
-/// host that never accepts the connection fails before the whole request's time runs out.
+/// host that never accepts the connection fails before the whole request's time runs out. A
+/// connect timeout in [`AlpacaConfig::with_network`] replaces it.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The network options the Alpaca client applies: all of them, since its REST requests go through
+/// [`NetworkOptions::apply_to_reqwest`] and its account stream through
+/// [`connect_with`](rustrade_integration::protocol::websocket::connect_with).
+const NETWORK_OPTIONS: [NetworkOption; 3] = [
+    NetworkOption::LocalAddress,
+    NetworkOption::Tls,
+    NetworkOption::ConnectTimeout,
+];
 
 // Custom Debug to avoid leaking credentials in logs.
 impl std::fmt::Debug for AlpacaConfig {
@@ -502,6 +519,7 @@ impl std::fmt::Debug for AlpacaConfig {
             .field("secret_key", &"***")
             .field("paper", &self.paper)
             .field("request_timeout", &self.request_timeout)
+            .field("network", &self.network)
             .finish()
     }
 }
@@ -520,6 +538,7 @@ impl AlpacaConfig {
             secret_key,
             paper: true,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            network: NetworkOptions::default(),
             #[cfg(test)]
             base_url_override: None,
             #[cfg(test)]
@@ -537,6 +556,7 @@ impl AlpacaConfig {
             secret_key,
             paper: false,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            network: NetworkOptions::default(),
             #[cfg(test)]
             base_url_override: None,
             #[cfg(test)]
@@ -606,6 +626,46 @@ impl AlpacaConfig {
         }
     }
 
+    /// This config with the network options of the client's connections set: its REST requests
+    /// and the WebSocket that carries the account stream (`trade_updates`), a reconnect's
+    /// included.
+    ///
+    /// - **Local address**: every connection is made from it, for a host whose connections to
+    ///   Alpaca must leave from one of its addresses; see [`NetworkOptions::with_local_address`]
+    ///   for the address family rule. REST follows the environment's proxy variables, so with one
+    ///   set Alpaca sees the proxy's address, not the local one (see [`NetworkOptions`] §
+    ///   Proxies); the WebSocket connects directly.
+    /// - **TLS**: the configuration in place of the default, which verifies against the operating
+    ///   system's trust store, offering only `http/1.1` over ALPN (the client speaks only
+    ///   HTTP/1.1 either way).
+    /// - **Connect timeout**: on REST, it bounds connecting (TCP and TLS) in place of the client's
+    ///   own 5 s, within [`request_timeout`](Self::request_timeout), which still bounds the whole
+    ///   request, so the shorter of the two applies. On the WebSocket, it bounds the whole
+    ///   connection (TCP, TLS and the HTTP upgrade) in place of
+    ///   [`DEFAULT_CONNECT_TIMEOUT`](rustrade_integration::protocol::websocket::DEFAULT_CONNECT_TIMEOUT);
+    ///   the authentication and subscription that follow keep their own bound.
+    ///
+    /// The options are not deserialised: a deserialised config sets none, so call this after
+    /// deserialising.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply.
+    /// It applies every option there is today, so this fails only for one added later that it
+    /// does not take.
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&NETWORK_OPTIONS, "Alpaca")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of the client's connections ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
+    }
+
     /// Test-only: create config with a custom base URL for wiremock testing.
     #[cfg(test)]
     pub fn with_base_url(api_key: String, secret_key: String, base_url: String) -> Self {
@@ -614,6 +674,7 @@ impl AlpacaConfig {
             secret_key,
             paper: true,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            network: NetworkOptions::default(),
             base_url_override: Some(base_url),
             ws_url_override: None,
         }
@@ -1368,7 +1429,7 @@ impl AlpacaClient {
             HeaderValue::from_str(&config.secret_key)
                 .expect("Alpaca secret key contains invalid header characters"),
         );
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .default_headers(headers)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(config.request_timeout)
@@ -1377,7 +1438,11 @@ impl AlpacaClient {
             // secret above are custom headers, so they would go to whatever host Alpaca's answer
             // named. A 301 or 302 would also turn an order `POST` into a `GET`. A 3xx is
             // therefore returned unfollowed, and `send_rate_limited` refuses it.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        // After the defaults above, so a connect timeout in the options replaces `CONNECT_TIMEOUT`.
+        config
+            .network
+            .apply_to_reqwest(builder)
             .build()
             .expect("failed to build reqwest client for Alpaca")
     }
@@ -4498,7 +4563,7 @@ async fn connect_and_subscribe(config: &AlpacaConfig) -> Result<WebSocket, Unind
     let url = config.stream_url();
     debug!(%url, "Alpaca: connecting to WebSocket");
 
-    let mut ws = rustrade_integration::protocol::websocket::connect(url)
+    let mut ws = rustrade_integration::protocol::websocket::connect_with(url, &config.network)
         .await
         .map_err(|e| {
             UnindexedClientError::Connectivity(ConnectivityError::Socket(format!(
@@ -8263,6 +8328,269 @@ mod tests {
             "2026-10-05T14:30:00.000Z",
             "always three digits"
         );
+    }
+
+    /// [`AlpacaConfig::with_network`] and the two connections it reaches: the REST client and the
+    /// account stream's WebSocket.
+    mod network_options {
+        use super::*;
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        fn loopback_2() -> IpAddr {
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+        }
+
+        fn tls_offering(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+            config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+            Arc::new(config)
+        }
+
+        /// A caller's TLS configuration that a ClientHello shows: it sends no server name
+        /// (SNI), which the defaults always send, and offers `h2` as well as `http/1.1`.
+        fn marked_tls() -> Arc<rustls::ClientConfig> {
+            let mut config = Arc::unwrap_or_clone(tls_offering(&[b"h2", b"http/1.1"]));
+            config.enable_sni = false;
+            Arc::new(config)
+        }
+
+        /// The first bytes a client sends to a listener on 127.0.0.1, its TLS ClientHello: the
+        /// URL's port, and those bytes once read.
+        async fn hello_recorder() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let recorder = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut hello = vec![0_u8; 4096];
+                let read = stream.read(&mut hello).await.unwrap();
+                hello.truncate(read);
+                hello
+            });
+            (port, recorder)
+        }
+
+        /// `hello` is a handshake by [`marked_tls`]: no server name, and the ALPN extension (type
+        /// 0x0010) holding exactly one name, `http/1.1`, with no `h2`.
+        async fn assert_marked_handshake(recorder: tokio::task::JoinHandle<Vec<u8>>) {
+            let hello = tokio::time::timeout(Duration::from_secs(5), recorder)
+                .await
+                .expect("nothing connected")
+                .unwrap();
+            assert!(
+                !hello.windows(9).any(|window| window == b"localhost"),
+                "the default TLS made the handshake: it sent the server name"
+            );
+            let mut alpn = vec![0x00, 0x10, 0x00, 0x0b, 0x00, 0x09, 0x08];
+            alpn.extend_from_slice(b"http/1.1");
+            assert!(
+                hello.windows(alpn.len()).any(|window| window == alpn),
+                "the ALPN extension is not exactly [http/1.1]: {hello:02x?}"
+            );
+        }
+
+        fn config_with(options: NetworkOptions) -> AlpacaConfig {
+            AlpacaConfig::paper("key".into(), "secret".into())
+                .with_network(options)
+                .unwrap()
+        }
+
+        /// A listener on 127.0.0.1 that accepts one connection and holds it, saying nothing: the
+        /// URL's port, and the peer address the connection came from.
+        async fn silent_listener() -> (u16, tokio::task::JoinHandle<std::net::SocketAddr>) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let held = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                // Held until the test ends, so the client's handshake never completes.
+                std::mem::forget(stream);
+                peer
+            });
+            (port, held)
+        }
+
+        #[test]
+        fn the_client_takes_every_option_and_keeps_the_rest_of_the_config() {
+            let options = NetworkOptions::default()
+                .with_local_address(loopback_2())
+                .with_tls(tls_offering(&[]))
+                .with_connect_timeout(Duration::from_secs(3));
+
+            let config = AlpacaConfig::production("key".into(), "secret".into())
+                .with_request_timeout(Duration::from_millis(700))
+                .with_network(options)
+                .unwrap();
+
+            assert_eq!(config.network().local_address(), Some(loopback_2()));
+            assert!(config.network().tls().is_some());
+            assert_eq!(
+                config.network().connect_timeout(),
+                Some(Duration::from_secs(3))
+            );
+            assert!(!config.paper);
+            assert_eq!(config.request_timeout, Duration::from_millis(700));
+            assert!(
+                format!("{config:?}").contains("local_address: Some(127.0.0.2)"),
+                "{config:?}"
+            );
+        }
+
+        #[test]
+        fn a_config_sets_no_option_by_default_and_never_deserialises_one() {
+            assert_eq!(
+                AlpacaConfig::new("key".into(), "secret".into())
+                    .network()
+                    .set_options()
+                    .count(),
+                0
+            );
+            let parsed: AlpacaConfig =
+                serde_json::from_str(r#"{"api_key": "key", "secret_key": "secret"}"#).unwrap();
+            assert_eq!(parsed.network().set_options().count(), 0);
+
+            let Err(error) = serde_json::from_str::<AlpacaConfig>(
+                r#"{"api_key": "key", "secret_key": "secret", "network": {}}"#,
+            ) else {
+                panic!("a config with `network` must not deserialise");
+            };
+            assert!(
+                error.to_string().contains("unknown field `network`"),
+                "{error}"
+            );
+        }
+
+        /// Linux routes all of 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2. The
+        /// REST client follows the proxy environment variables, so a host that routes loopback
+        /// through a proxy sees the proxy's address instead.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn rest_requests_connect_from_the_local_address() {
+            let (port, peer) = silent_listener().await;
+            let mut config =
+                config_with(NetworkOptions::default().with_local_address(loopback_2()));
+            config.request_timeout = Duration::from_millis(500);
+            let http = AlpacaClient::build_http(&config);
+
+            // The listener never answers: only the connection matters.
+            let _ = http.get(format!("http://127.0.0.1:{port}/")).send().await;
+
+            let peer = tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("nothing connected")
+                .unwrap();
+            assert_eq!(peer.ip(), loopback_2());
+        }
+
+        #[tokio::test]
+        async fn rest_requests_make_the_callers_tls_handshake_offering_only_http_1_1() {
+            let (port, recorder) = hello_recorder().await;
+            let config = config_with(NetworkOptions::default().with_tls(marked_tls()));
+            let http = AlpacaClient::build_http(&config);
+
+            let result = http.get(format!("https://localhost:{port}/")).send().await;
+
+            assert!(result.is_err(), "{result:?}");
+            assert_marked_handshake(recorder).await;
+        }
+
+        /// The option replaces the client's own 5 s connect bound, here on a connection whose
+        /// TLS handshake never completes.
+        #[tokio::test]
+        async fn the_connect_timeout_bounds_a_rest_connection() {
+            let (port, _held) = silent_listener().await;
+            let mut config = config_with(
+                NetworkOptions::default().with_connect_timeout(Duration::from_millis(200)),
+            );
+            config.request_timeout = Duration::from_secs(30);
+            let http = AlpacaClient::build_http(&config);
+            let started = std::time::Instant::now();
+
+            let error = http
+                .get(format!("https://localhost:{port}/"))
+                .send()
+                .await
+                .unwrap_err();
+
+            assert!(error.is_connect() && error.is_timeout(), "{error:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// As for `rest_requests_connect_from_the_local_address`.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn the_account_stream_connects_from_the_local_address() {
+            let (port, peer) = silent_listener().await;
+            let mut config = config_with(
+                NetworkOptions::default()
+                    .with_local_address(loopback_2())
+                    .with_connect_timeout(Duration::from_millis(500)),
+            );
+            config.ws_url_override = Some(format!("ws://127.0.0.1:{port}"));
+
+            // The listener never upgrades the connection: only where it came from matters.
+            let result = connect_and_subscribe(&config).await;
+
+            assert!(result.is_err());
+            let peer = tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("nothing connected")
+                .unwrap();
+            assert_eq!(peer.ip(), loopback_2());
+        }
+
+        /// The option replaces the WebSocket's default 10 s bound, here on a connection that is
+        /// never upgraded.
+        #[tokio::test]
+        async fn the_connect_timeout_bounds_the_account_streams_connection() {
+            let (port, _held) = silent_listener().await;
+            let mut config = config_with(
+                NetworkOptions::default().with_connect_timeout(Duration::from_millis(200)),
+            );
+            config.ws_url_override = Some(format!("ws://127.0.0.1:{port}"));
+            let started = std::time::Instant::now();
+
+            let result = connect_and_subscribe(&config).await;
+
+            let Err(UnindexedClientError::Connectivity(ConnectivityError::Socket(message))) =
+                result
+            else {
+                panic!("expected a socket error: {:?}", result.err());
+            };
+            assert!(message.contains("WS connect"), "{message}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// The caller's TLS reaches the account stream's `wss://` connection, offering only
+        /// `http/1.1`.
+        #[tokio::test]
+        async fn the_account_stream_makes_the_callers_tls_handshake() {
+            let (port, recorder) = hello_recorder().await;
+            let mut config = config_with(
+                NetworkOptions::default()
+                    .with_tls(marked_tls())
+                    .with_connect_timeout(Duration::from_secs(5)),
+            );
+            config.ws_url_override = Some(format!("wss://localhost:{port}"));
+
+            let result = connect_and_subscribe(&config).await;
+
+            assert!(result.is_err());
+            assert_marked_handshake(recorder).await;
+        }
     }
 
     #[test]
