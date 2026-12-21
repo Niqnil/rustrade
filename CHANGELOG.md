@@ -177,6 +177,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
+  both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
+  `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP
+  client with them (a local address that every request connects from, a TLS configuration in place
+  of the default, and a connect timeout), keeping the base URL, pace and, for LSE, the key,
+  timeouts and redirect policy. A client supplied with `with_client` and an option set do not
+  combine, in either order: the options cannot reach the supplied client, and a client built for
+  them would drop it. Both refuse that with the new `BinanceDataError::Network` and
+  `LseError::Network` variants, which carry the `UnsupportedNetworkOption`; options that set
+  nothing keep a supplied client. A caller of `with_client` adds `?` (or `.expect(..)` where no
+  options are set). `BinanceDataError` is not `#[non_exhaustive]`, so an exhaustive match on it
+  needs the new arm.
 - **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
   (`rustrade-data`, feature `sec-edgar`, #1297). A company that reorganised under a new holding
   company files under a new CIK from the succession on, with its earlier releases under the old
