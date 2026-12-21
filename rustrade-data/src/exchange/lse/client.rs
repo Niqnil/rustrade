@@ -19,6 +19,7 @@
 use crate::exchange::lse::error::LseError;
 use crate::exchange::lse::transport::{FileHead, LseHttpCore};
 use crate::exchange::lse::usage::LseUsage;
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroU32, time::Duration};
 
 /// Base URL of LSE Data 3.0.
@@ -128,10 +129,33 @@ impl LseClient {
     /// [`new`](Self::new) sets [`Policy::none`](reqwest::redirect::Policy::none) so the key cannot
     /// ride a server-issued redirect to another host; reqwest's default would forward a custom
     /// `x-api-key` intact. A client supplied here that carries the key **must** set `Policy::none`.
-    #[must_use]
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
-        self.core.set_client(client);
-        self
+    ///
+    /// # Errors
+    /// [`LseError::Network`] if [`with_network`](Self::with_network) set an option before: the
+    /// supplied client would drop it. Set the client's connections up on `client` itself instead.
+    pub fn with_client(mut self, client: reqwest::Client) -> Result<Self, LseError> {
+        self.core.set_client(client)?;
+        Ok(self)
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request goes through the one HTTP client this replaces, so the options hold on all of
+    /// them; the key, timeouts and redirect policy stay. It follows the environment's proxy
+    /// variables, so with one set the provider sees the proxy's address (see [`NetworkOptions`]
+    /// § Proxies). The options replace any set before; the base URL, pace and request gate are
+    /// kept. Clones made before this call keep their own connections.
+    ///
+    /// With a client supplied by [`with_client`](Self::with_client), options that set nothing
+    /// leave it in place.
+    ///
+    /// # Errors
+    /// - [`LseError::Network`] if a client was supplied with [`with_client`](Self::with_client)
+    ///   and `network` sets an option, which could not reach it.
+    /// - [`LseError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(mut self, network: NetworkOptions) -> Result<Self, LseError> {
+        self.core.set_network(network)?;
+        Ok(self)
     }
 
     /// Override the minimum delay between the starts of two requests (default one second, the
@@ -253,6 +277,80 @@ fn no_stored_data_is_none<T>(answer: Result<T, LseError>) -> Result<Option<T>, L
 mod tests {
     use super::*;
     use crate::exchange::lse::transport::API_KEY_ENV;
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = LseClient::new("super-secret-key")
+                .unwrap()
+                .with_base_url(url)
+                .with_network(from_loopback_2())
+                .unwrap();
+            let _ = client.usage().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// The client built again for the options still sends the key.
+    #[tokio::test]
+    async fn setting_network_options_keeps_the_api_key() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+        let server = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let client = LseClient::new("super-secret-key")
+            .unwrap()
+            .with_base_url(server.uri())
+            .with_network(NetworkOptions::default())
+            .unwrap();
+
+        let _ = client.usage().await;
+
+        let requests = server.received_requests().await.unwrap();
+        let key = requests
+            .first()
+            .and_then(|request| request.headers.get("x-api-key"));
+        assert_eq!(
+            key.map(|value| value.as_bytes()),
+            Some(&b"super-secret-key"[..])
+        );
+    }
+
+    /// A supplied client and an option set do not combine, in either order, and the refusal is
+    /// the caller's input.
+    #[test]
+    fn a_supplied_client_and_an_option_set_are_refused_together() {
+        use crate::exchange::lse::error::LseErrorKind;
+        let timeout = || NetworkOptions::default().with_connect_timeout(Duration::from_secs(1));
+
+        let set_then_supplied = LseClient::new("k")
+            .unwrap()
+            .with_network(timeout())
+            .unwrap()
+            .with_client(reqwest::Client::new())
+            .unwrap_err();
+        let supplied_then_set = LseClient::new("k")
+            .unwrap()
+            .with_client(reqwest::Client::new())
+            .unwrap()
+            .with_network(timeout())
+            .unwrap_err();
+
+        for error in [set_then_supplied, supplied_then_set] {
+            assert!(matches!(error, LseError::Network(_)), "{error:?}");
+            assert_eq!(error.kind(), LseErrorKind::InvalidInput);
+        }
+    }
 
     #[test]
     fn debug_does_not_leak_the_api_key() {

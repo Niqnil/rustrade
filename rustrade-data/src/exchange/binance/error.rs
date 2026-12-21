@@ -12,6 +12,7 @@
 //! and a `retry_after: Duration` payload would not fit cleanly. Keeping the
 //! Binance REST error local mirrors the Massive client exactly.
 
+use rustrade_integration::protocol::network::UnsupportedNetworkOption;
 use std::time::Duration;
 
 /// Errors returned by the Binance historical klines REST client.
@@ -66,6 +67,12 @@ pub enum BinanceDataError {
     /// (e.g. empty symbol, or a candle whose `close_time` overflows the
     /// representable `Timestamp` range).
     InvalidInput { message: String },
+
+    /// The network options and an HTTP client supplied with
+    /// [`with_client`](crate::exchange::binance::historical::BinanceHistoricalClient::with_client)
+    /// were both set: the options cannot reach the supplied client, and a client built for them
+    /// would drop it. Refused when the client is set up, before any request.
+    Network(UnsupportedNetworkOption),
 }
 
 impl std::fmt::Display for BinanceDataError {
@@ -96,11 +103,18 @@ impl std::fmt::Display for BinanceDataError {
             BinanceDataError::InvalidInput { message } => {
                 write!(f, "Binance invalid input: {}", message)
             }
+            BinanceDataError::Network(refused) => write!(f, "Binance network options: {refused}"),
         }
     }
 }
 
 impl std::error::Error for BinanceDataError {}
+
+impl From<UnsupportedNetworkOption> for BinanceDataError {
+    fn from(refused: UnsupportedNetworkOption) -> Self {
+        BinanceDataError::Network(refused)
+    }
+}
 
 impl From<reqwest::Error> for BinanceDataError {
     fn from(err: reqwest::Error) -> Self {
