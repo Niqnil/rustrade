@@ -876,8 +876,11 @@ mod tests {
         );
     }
 
-    /// An API key of the length the SDK accepts.
-    const TEST_KEY: &str = "db-0123456789abcdefghijklmnopqrs";
+    /// A dummy API key of the length the SDK accepts, built at run time so the source holds
+    /// nothing a secret scanner reads as a key.
+    fn test_key() -> String {
+        format!("db-{}", "x".repeat(29))
+    }
 
     /// The options reach the client every request goes through, and setting them keeps the key
     /// and the base URL.
@@ -888,12 +891,9 @@ mod tests {
 
         let peer = peer_of(|url| async move {
             let base_url = Some(url.parse().unwrap());
-            let client = DatabentoHistorical::build(
-                TEST_KEY.to_owned(),
-                base_url,
-                &NetworkOptions::default(),
-            )
-            .unwrap();
+            let client =
+                DatabentoHistorical::build(test_key(), base_url, &NetworkOptions::default())
+                    .unwrap();
             let mut client = client.with_network(from_loopback_2()).unwrap();
             let _ = client.client.metadata().list_publishers().await;
         })
@@ -904,9 +904,9 @@ mod tests {
 
     #[test]
     fn debug_leaves_the_key_out() {
-        let client = DatabentoHistorical::new(TEST_KEY).unwrap();
+        let client = DatabentoHistorical::new(&test_key()).unwrap();
 
-        assert!(!format!("{client:?}").contains(TEST_KEY));
+        assert!(!format!("{client:?}").contains(&test_key()));
     }
 
     #[test]
