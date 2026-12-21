@@ -39,7 +39,7 @@ use serde_json::json;
 use std::time::Duration;
 use tracing::debug;
 
-/// How long one candle request may take before it is abandoned. A request returns at most 5,000
+/// How long one candle request may take before it is abandoned. A response holds at most 5,000
 /// candles, a few hundred kilobytes.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -70,7 +70,7 @@ impl HyperliquidHistoricalData {
         })
     }
 
-    /// The same client making its connections as `network` says: from its local address, with
+    /// The same client making its connections as `options` says: from its local address, with
     /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
     /// request goes through the one HTTP client this replaces, so the options hold on all of
     /// them. It follows the environment's proxy variables, so with one set Hyperliquid sees the
@@ -80,16 +80,16 @@ impl HyperliquidHistoricalData {
     /// # Errors
     ///
     /// [`DataError::Socket`] if the HTTP client cannot be built with them.
-    pub fn with_network(self, network: NetworkOptions) -> Result<Self, DataError> {
+    pub fn with_network(self, options: NetworkOptions) -> Result<Self, DataError> {
         Ok(Self {
-            client: Self::build_http(&network)?,
+            client: Self::build_http(&options)?,
             ..self
         })
     }
 
-    /// The HTTP client every request goes through, making its connections as `network` says.
-    fn build_http(network: &NetworkOptions) -> Result<reqwest::Client, DataError> {
-        info::client(REQUEST_TIMEOUT, network)
+    /// The HTTP client every request goes through, making its connections as `options` says.
+    fn build_http(options: &NetworkOptions) -> Result<reqwest::Client, DataError> {
+        info::client(REQUEST_TIMEOUT, options)
             .map_err(|e| DataError::Socket(format!("Hyperliquid HTTP client: {e}")))
     }
 
@@ -113,14 +113,20 @@ impl HyperliquidHistoricalData {
     ///
     /// Vector of candles in chronological order (oldest first).
     ///
+    /// # Known limitation: the latest 5,000 candles
+    ///
+    /// Hyperliquid serves only the most recent 5,000 candles of an interval, so a range reaching
+    /// further back returns the newest 5,000 of it, without an error: the oldest are missing.
+    ///
     /// # Errors
     ///
     /// Returns [`DataError::UnsupportedInterval`] if the requested interval is not
     /// supported by Hyperliquid (any sub-minute interval, and `Hour6` — the shared [`CandleInterval`] is
     /// a venue-agnostic union, so this guard is required: the typed-path validator
     /// checks instrument kind only, not interval). Returns `DataError::Socket` if
-    /// the API request fails or a candle's `close_time` cannot be computed
-    /// (overflow).
+    /// the request fails or takes over 30 seconds, Hyperliquid refuses it (the message carries
+    /// the status and what it sent), the response is not candles, or a candle's `close_time`
+    /// cannot be computed (overflow).
     pub async fn fetch_candles(
         &self,
         request: HistoricalRequest,
@@ -279,23 +285,23 @@ fn ensure_hyperliquid_supports(interval: CandleInterval) -> Result<(), DataError
     }
 }
 
-/// One candle of a `candleSnapshot` response, with the fields used. Prices and volume are
-/// decimal strings.
+/// One candle of a `candleSnapshot` response, with the fields used. Hyperliquid sends prices and
+/// volume as decimal strings.
 #[derive(Debug, Deserialize)]
 struct CandleSnapshot {
     /// Open time, in milliseconds since the epoch.
     #[serde(rename = "t")]
-    time_open: u64,
-    #[serde(rename = "o")]
-    open: String,
-    #[serde(rename = "h")]
-    high: String,
-    #[serde(rename = "l")]
-    low: String,
-    #[serde(rename = "c")]
-    close: String,
-    #[serde(rename = "v")]
-    volume: String,
+    time_open: i64,
+    #[serde(rename = "o", with = "rust_decimal::serde::str")]
+    open: Decimal,
+    #[serde(rename = "h", with = "rust_decimal::serde::str")]
+    high: Decimal,
+    #[serde(rename = "l", with = "rust_decimal::serde::str")]
+    low: Decimal,
+    #[serde(rename = "c", with = "rust_decimal::serde::str")]
+    close: Decimal,
+    #[serde(rename = "v", with = "rust_decimal::serde::str")]
+    volume: Decimal,
     #[serde(rename = "n")]
     num_trades: u64,
 }
@@ -311,7 +317,7 @@ fn snapshot_candle_to_candle(
     raw: &CandleSnapshot,
     interval: CandleInterval,
 ) -> Result<Candle, DataError> {
-    let open_time = Timestamp::from_millisecond(raw.time_open as i64).map_err(|_| {
+    let open_time = Timestamp::from_millisecond(raw.time_open).map_err(|_| {
         DataError::Socket(format!(
             "Hyperliquid open timestamp {} out of range",
             raw.time_open
@@ -325,35 +331,14 @@ fn snapshot_candle_to_candle(
         ))
     })?;
 
-    let open = raw
-        .open
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse open: {e}")))?;
-    let high = raw
-        .high
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse high: {e}")))?;
-    let low = raw
-        .low
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse low: {e}")))?;
-    let close = raw
-        .close
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse close: {e}")))?;
-    let volume = raw
-        .volume
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse volume: {e}")))?;
-
     Ok(Candle {
         close_time,
-        open,
-        high,
-        low,
-        close,
+        open: raw.open,
+        high: raw.high,
+        low: raw.low,
+        close: raw.close,
         // Hyperliquid candles carry real consolidated volume and trade count.
-        volume: Some(volume),
+        volume: Some(raw.volume),
         trade_count: Some(raw.num_trades),
         spread: None,
     })
@@ -448,8 +433,8 @@ mod tests {
         );
     }
 
-    /// A refused request is a `Socket` error naming the candles, even when its body would read as
-    /// a response.
+    /// A refused request is a `Socket` error carrying the status and what Hyperliquid sent, even
+    /// when its body would read as a response.
     #[tokio::test]
     async fn a_refused_request_is_a_socket_error() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -470,7 +455,37 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(&error, DataError::Socket(message) if message.starts_with("Hyperliquid candles")),
+            matches!(&error, DataError::Socket(message) if message == "Hyperliquid candles: HTTP 500: []"),
+            "{error:?}"
+        );
+    }
+
+    /// A candle whose price is not a decimal is an error naming the cause, not a candle.
+    #[tokio::test]
+    async fn a_malformed_candle_is_a_socket_error_naming_the_cause() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "t": 1_704_067_200_000_u64, "o": "not a price", "c": "1", "h": "1", "l": "1",
+                "v": "1", "n": 1,
+            }])))
+            .mount(&server)
+            .await;
+        let client = HyperliquidHistoricalData {
+            url: server.uri(),
+            ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+        };
+
+        let error = client
+            .fetch_candles(HistoricalRequest::hourly("BTC", 1))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, DataError::Socket(message)
+                if message.starts_with("Hyperliquid candles: unexpected response: ")),
             "{error:?}"
         );
     }
@@ -572,11 +587,11 @@ mod tests {
         // Here time_open = 2024-01-01 00:00:00 UTC.
         let snapshot = CandleSnapshot {
             time_open: 1_704_067_200_000, // 2024-01-01 00:00:00.000 UTC
-            open: "45000.5".to_string(),
-            high: "45500.0".to_string(),
-            low: "44800.0".to_string(),
-            close: "45250.0".to_string(),
-            volume: "1234.56".to_string(),
+            open: dec!(45000.5),
+            high: dec!(45500.0),
+            low: dec!(44800.0),
+            close: dec!(45250.0),
+            volume: dec!(1234.56),
             num_trades: 5000,
         };
 
@@ -594,15 +609,17 @@ mod tests {
 
     #[test]
     fn snapshot_candle_monthly_close_is_a_calendar_boundary() {
+        use rust_decimal_macros::dec;
+
         // A January monthly bar must close at Feb 1 00:00 UTC via calendar
         // arithmetic (Months(1)), not open + 30 days.
         let snapshot = CandleSnapshot {
             time_open: 1_704_067_200_000, // 2024-01-01 00:00:00 UTC
-            open: "45000.0".to_string(),
-            high: "45000.0".to_string(),
-            low: "45000.0".to_string(),
-            close: "45000.0".to_string(),
-            volume: "1.0".to_string(),
+            open: dec!(45000.0),
+            high: dec!(45000.0),
+            low: dec!(45000.0),
+            close: dec!(45000.0),
+            volume: dec!(1.0),
             num_trades: 1,
         };
 

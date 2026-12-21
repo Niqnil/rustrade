@@ -56,9 +56,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HyperliquidMetaError {
-    /// An info request failed, timed out, or returned a body that is not the expected response.
+    /// An info request failed or timed out, or its response could not be read.
     #[error("Hyperliquid info request failed: {0}")]
     Http(#[from] reqwest::Error),
+
+    /// Hyperliquid answered an info request with a status other than success. `body` is the
+    /// start of what it sent, which says why.
+    #[error("Hyperliquid refused an info request (HTTP {status}): {body}")]
+    Refused { status: u16, body: String },
+
+    /// An info response is not the one expected.
+    #[error("Hyperliquid sent an unexpected info response: {0}")]
+    Decode(#[from] serde_json::Error),
 
     /// Hyperliquid lists no builder deployer by this name. A name that is not one or more ASCII
     /// letters and digits, as every deployer's is, is rejected before any request is sent.
@@ -88,7 +97,9 @@ impl HyperliquidMeta {
     /// # Errors
     ///
     /// [`HyperliquidMetaError::UnknownDeployer`] if Hyperliquid lists no deployer of one of
-    /// those names, and [`HyperliquidMetaError::Http`] if a request fails.
+    /// those names, [`HyperliquidMetaError::Refused`] if Hyperliquid refuses a request,
+    /// [`HyperliquidMetaError::Decode`] if a response is not the expected one, and
+    /// [`HyperliquidMetaError::Http`] if a request fails otherwise.
     pub async fn fetch(network: Network, deployers: &[&str]) -> Result<Self, HyperliquidMetaError> {
         Self::fetch_with(network, deployers, &NetworkOptions::default()).await
     }
@@ -191,7 +202,15 @@ async fn read<T: DeserializeOwned>(
     url: &str,
     request: serde_json::Value,
 ) -> Result<T, HyperliquidMetaError> {
-    Ok(info::post(client, url, &request).await?)
+    info::post(client, url, &request)
+        .await
+        .map_err(|error| match error {
+            info::InfoError::Http(error) => HyperliquidMetaError::Http(error),
+            info::InfoError::Refused { status, body } => {
+                HyperliquidMetaError::Refused { status, body }
+            }
+            info::InfoError::Decode(error) => HyperliquidMetaError::Decode(error),
+        })
 }
 
 #[cfg(test)]
@@ -356,17 +375,17 @@ mod tests {
                 .unwrap_err();
 
             assert!(
-                matches!(error, HyperliquidMetaError::Http(_)),
+                matches!(error, HyperliquidMetaError::Decode(_)),
                 "{body}: {error:?}"
             );
         }
     }
 
     #[tokio::test]
-    async fn fetch_fails_on_an_error_status() {
+    async fn fetch_fails_on_an_error_status_with_what_hyperliquid_said() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(429))
+            .respond_with(ResponseTemplate::new(429).set_body_string("too many requests"))
             .mount(&server)
             .await;
 
@@ -374,7 +393,13 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, HyperliquidMetaError::Http(_)), "{error:?}");
+        assert!(
+            matches!(
+                &error,
+                HyperliquidMetaError::Refused { status: 429, body } if body == "too many requests"
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
