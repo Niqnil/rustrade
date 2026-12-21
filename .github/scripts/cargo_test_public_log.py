@@ -7,8 +7,8 @@ publish them on any failure. This keeps only:
 - cargo's `Running <target>` lines, libtest's `running N tests` lines and `test result:` summaries;
 - each test's name and result (`test <name> ... ok`, `FAILED`, `ignored`);
 - the `failures:` list of test names (a name no result line gave is dropped);
-- where each panic happened (`thread '<test>' panicked at <file>:<line>:<column>`), without its
-  message;
+- where each panic happened (`thread '<test>' (<id>) panicked at <file>:<line>:<column>`), without
+  its message;
 - cargo's own `error: test failed` lines.
 
 Everything else is dropped, and a last line says how many lines were. A failure is diagnosed by
@@ -38,8 +38,9 @@ KEEP = [
 LISTED = re.compile(r"^    ([A-Za-z0-9_:]+)$")
 
 # The panic's site, cut before the message (which follows the last colon, or the next line). The
-# thread is the test's own, or a spawned one (`<unnamed>`, `tokio-runtime-worker`).
-PANIC = re.compile(r"^(thread '[A-Za-z0-9_:<>-]+' panicked at [^\s:]+:\d+:\d+)")
+# thread is the test's own, or a spawned one (`<unnamed>`, `tokio-runtime-worker`). Newer Rust
+# prints the thread's ID after its name.
+PANIC = re.compile(r"^(thread '[A-Za-z0-9_:<>-]+'(?: \(\d+\))? panicked at [^\s:]+:\d+:\d+)")
 
 
 def public_lines(lines):
