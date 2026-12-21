@@ -65,6 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rebuilds its HTTP client with them, keeping its User-Agent, timeouts and redirect policy: a local
   address that every request connects from, a TLS configuration in place of the default, and a
   connect timeout in place of 10 s. The base URL and the request pace are kept.
+- **Network options on Hyperliquid's REST reads** (`rustrade-data`, feature `hyperliquid`, #1309).
+  `HyperliquidHistoricalData::with_network` takes a `NetworkOptions`, and
+  `HyperliquidMeta::fetch_with` reads the market metadata as `fetch` does with one: a local address
+  that every request connects from, a TLS configuration in place of the default, and a connect
+  timeout.
 - **Network options on the Alpaca data, Massive, IBKR Flex, Databento and ThetaData clients**
   (`rustrade-data`, #1309). `AlpacaRestClient`, `AlpacaOptionsClient`, `MassiveRestClient`,
   `IbkrFlexClient`, `DatabentoHistorical` and `ThetaDataClient` each gain `with_network`, which takes
@@ -177,6 +182,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: Hyperliquid's historical candles no longer go through `hyperliquid_rust_sdk`**
+  (`rustrade-data`, feature `hyperliquid`, #1309). `HyperliquidHistoricalData` reads Hyperliquid's
+  `candleSnapshot` from its info endpoint with the crate's own HTTP client, so `rustrade-data` no
+  longer depends on `hyperliquid_rust_sdk` (nor, through it, on `ethers` and a second `reqwest`).
+  Each request is now abandoned after 30 seconds. `HyperliquidHistoricalData::new` is no longer
+  `async` (drop the `.await`), and `from_client` is removed (use `new` and `with_network`). A
+  refused candle request's error carries the status and the start of what Hyperliquid sent, and a
+  failed one its cause, such as a timeout or a refused connection.
+  `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
+  and `Decode` (a response that is not the metadata), which were `Http` before.
 - **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
   both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
   `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP
