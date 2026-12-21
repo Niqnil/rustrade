@@ -12,6 +12,7 @@ use jiff::{
     SignedDuration,
     civil::{Date, Time},
 };
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -82,6 +83,8 @@ pub struct ThetaDataClient {
     permits: Arc<Semaphore>,
     max_concurrent_requests: NonZeroUsize,
     read_timeout: Duration,
+    /// Kept so the setters that build the HTTP client again keep the options.
+    network: NetworkOptions,
 }
 
 impl ThetaDataClient {
@@ -93,6 +96,7 @@ impl ThetaDataClient {
             Arc::new(Semaphore::new(limit.get())),
             limit,
             DEFAULT_READ_TIMEOUT,
+            NetworkOptions::default(),
         )
     }
 
@@ -103,13 +107,16 @@ impl ThetaDataClient {
         permits: Arc<Semaphore>,
         max_concurrent_requests: NonZeroUsize,
         read_timeout: Duration,
+        network: NetworkOptions,
     ) -> Result<Self, ThetaDataError> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .read_timeout(read_timeout)
             // The Terminal serves every response directly; a redirect would mean something else is
             // answering at the base URL.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let http = network
+            .apply_to_reqwest(builder)
             .build()
             .map_err(|e| ThetaDataError::Http {
                 message: format!("building the HTTP client: {e}"),
@@ -120,7 +127,29 @@ impl ThetaDataClient {
             permits,
             max_concurrent_requests,
             read_timeout,
+            network,
         })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, bounded
+    /// by its connect timeout in place of 5 s, and with its TLS configuration when the base URL is
+    /// `https` (a Terminal on this host serves `http`, which uses no TLS). Every request goes
+    /// through the one HTTP client this replaces, so the options hold on all of them, and the
+    /// setters that build it again keep them, in whichever order they are called. It follows the
+    /// environment's proxy variables, so with one set the Terminal sees the proxy's address (see
+    /// [`NetworkOptions`] § Proxies). The options replace any set before. Clones keep sharing the
+    /// request limit; those made before this call keep their own connections.
+    ///
+    /// # Errors
+    /// [`ThetaDataError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, ThetaDataError> {
+        Self::build(
+            self.base_url,
+            self.permits,
+            self.max_concurrent_requests,
+            self.read_timeout,
+            network,
+        )
     }
 
     /// The same client for a Terminal at `base_url`, e.g. `http://theta-terminal:25503/v3`.
@@ -144,6 +173,7 @@ impl ThetaDataClient {
             self.permits,
             self.max_concurrent_requests,
             self.read_timeout,
+            self.network,
         )
     }
 
@@ -167,6 +197,7 @@ impl ThetaDataClient {
             self.permits,
             self.max_concurrent_requests,
             timeout,
+            self.network,
         )
     }
 
@@ -386,6 +417,44 @@ mod tests {
 
     fn date(y: i16, m: i8, d: i8) -> Date {
         jiff::civil::date(y, m, d)
+    }
+
+    /// The options reach the client every request goes through, and the setters that build it
+    /// again keep them, whether called before or after.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        async fn send(client: ThetaDataClient) {
+            let rows = client.rows("/stock/list/symbols".to_owned(), Vec::new(), |_| Ok(()));
+            let _ = std::pin::pin!(rows).next().await;
+        }
+
+        let before = peer_of(|url| async move {
+            let client = ThetaDataClient::new()
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap()
+                .with_base_url(url)
+                .unwrap()
+                .with_read_timeout(Duration::from_secs(5))
+                .unwrap();
+            send(client).await;
+        })
+        .await;
+        let after = peer_of(|url| async move {
+            let client = ThetaDataClient::new()
+                .unwrap()
+                .with_base_url(url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            send(client).await;
+        })
+        .await;
+
+        assert_eq!((before, after), (LOOPBACK_2, LOOPBACK_2));
     }
 
     /// Feed `body` in chunks of `size` bytes and collect the lines, as the response loop does.

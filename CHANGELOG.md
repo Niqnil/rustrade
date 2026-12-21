@@ -65,6 +65,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rebuilds its HTTP client with them, keeping its User-Agent, timeouts and redirect policy: a local
   address that every request connects from, a TLS configuration in place of the default, and a
   connect timeout in place of 10 s. The base URL and the request pace are kept.
+- **Network options on the Alpaca data, Massive, IBKR Flex, Databento and ThetaData clients**
+  (`rustrade-data`, #1309). `AlpacaRestClient`, `AlpacaOptionsClient`, `MassiveRestClient`,
+  `IbkrFlexClient`, `DatabentoHistorical` and `ThetaDataClient` each gain `with_network`, which takes
+  a `NetworkOptions` and rebuilds the client's HTTP client with them: a local address that every
+  request connects from, a TLS configuration in place of the default, and a connect timeout. Each
+  keeps its credentials, timeouts, redirect policy and base URL. `ThetaDataClient` keeps the
+  options through `with_base_url` and `with_read_timeout`, called in either order; its TLS
+  configuration applies only to an `https` base URL. The Alpaca credential headers are now marked
+  sensitive.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
