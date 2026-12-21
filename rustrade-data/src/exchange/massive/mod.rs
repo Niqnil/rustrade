@@ -151,7 +151,11 @@ use crate::{
 };
 use fnv::FnvHashSet;
 use rustrade_instrument::exchange::ExchangeId;
-use rustrade_integration::{Validator, error::SocketError, protocol::websocket::WsMessage};
+use rustrade_integration::{
+    Validator,
+    error::SocketError,
+    protocol::{network::NetworkOptions, websocket::WsMessage},
+};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::{env, fmt, fmt::Debug, marker::PhantomData, sync::Arc};
@@ -527,7 +531,27 @@ impl MassiveSubscriber {
     /// The subscriber opens no connection until a stream subscribes.
     pub fn new(credentials: MassiveCredentials) -> Self {
         Self {
-            connections: Arc::new(MassiveConnections::new(credentials)),
+            connections: Arc::new(MassiveConnections::new(
+                credentials,
+                NetworkOptions::default(),
+            )),
+        }
+    }
+
+    /// The same subscriber making its connections as `network` says: from its local address,
+    /// with its TLS configuration in place of the default, and bounded by its connect timeout in
+    /// place of the connector's. They hold on every connection it opens, its reconnects
+    /// included. The options replace any set before.
+    ///
+    /// Call it before cloning the subscriber: the result opens connections of its own, so a clone
+    /// made *before* this call keeps its own connections, and the options it had.
+    #[must_use]
+    pub fn with_network(self, network: NetworkOptions) -> Self {
+        Self {
+            connections: Arc::new(MassiveConnections::new(
+                self.connections.credentials().clone(),
+                network,
+            )),
         }
     }
 
@@ -548,6 +572,10 @@ impl MassiveSubscriber {
 impl Subscriber for MassiveSubscriber {
     type SubMapper = crate::subscriber::mapper::WebSocketSubMapper;
     type Transport = MassiveAttachment;
+
+    fn network(&self) -> &NetworkOptions {
+        self.connections.network()
+    }
 
     /// Attach the batch to its cluster's shared connection, subscribing whatever the connection
     /// does not already hold.
@@ -898,5 +926,46 @@ mod connect_timeout_tests {
             "{result:?}"
         );
         assert_eq!(started.elapsed(), timeout);
+    }
+
+    const THREE_SECONDS: std::time::Duration = std::time::Duration::from_secs(3);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_that_never_completes_fails_after_the_network_options_connect_timeout() {
+        let subscription: Subscription<
+            Massive<StallingStocks>,
+            MarketDataInstrument,
+            PublicTrades,
+        > = Subscription::new(
+            Massive::default(),
+            MarketDataInstrument::new("aapl", "usd", MarketDataInstrumentKind::Spot),
+            PublicTrades,
+        );
+        let started = tokio::time::Instant::now();
+
+        let result = MassiveSubscriber::new(MassiveCredentials::new("key"))
+            .with_network(NetworkOptions::default().with_connect_timeout(THREE_SECONDS))
+            .subscribe(&[subscription])
+            .await;
+
+        let timeout = THREE_SECONDS;
+        assert!(
+            matches!(result, Err(SocketError::ConnectTimeout { timeout: t }) if t == timeout),
+            "{result:?}"
+        );
+        assert_eq!(started.elapsed(), timeout);
+    }
+
+    #[test]
+    fn with_network_leaves_a_clone_made_before_it_on_its_own_connections() {
+        let subscriber = MassiveSubscriber::new(MassiveCredentials::new("key"));
+        let before = subscriber.clone();
+
+        let networked =
+            subscriber.with_network(NetworkOptions::default().with_connect_timeout(THREE_SECONDS));
+
+        assert_eq!(networked.network().connect_timeout(), Some(THREE_SECONDS));
+        assert_eq!(networked.connection_handles(), 1);
+        assert_eq!(before.network().connect_timeout(), None);
     }
 }

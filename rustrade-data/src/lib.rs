@@ -90,23 +90,23 @@
 //!     // '--> each call to StreamBuilder::subscribe() initialises a separate WebSocket connection
 //!
 //!     let streams = Streams::<PublicTrades>::builder()
-//!         .subscribe(WebSocketSubscriber, [
+//!         .subscribe(WebSocketSubscriber::default(), [
 //!             (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
 //!             (BinanceSpot::default(), "eth", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
 //!         ])
-//!         .subscribe(WebSocketSubscriber, [
+//!         .subscribe(WebSocketSubscriber::default(), [
 //!             (BinanceFuturesUsd::default(), "btc", "usdt", MarketDataInstrumentKind::Perpetual, PublicTrades),
 //!             (BinanceFuturesUsd::default(), "eth", "usdt", MarketDataInstrumentKind::Perpetual, PublicTrades),
 //!         ])
-//!         .subscribe(WebSocketSubscriber, [
+//!         .subscribe(WebSocketSubscriber::default(), [
 //!             (Coinbase, "btc", "usd", MarketDataInstrumentKind::Spot, PublicTrades),
 //!             (Coinbase, "eth", "usd", MarketDataInstrumentKind::Spot, PublicTrades),
 //!         ])
-//!         .subscribe(WebSocketSubscriber, [
+//!         .subscribe(WebSocketSubscriber::default(), [
 //!             (GateioSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
 //!             (GateioSpot::default(), "eth", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
 //!         ])
-//!         .subscribe(WebSocketSubscriber, [
+//!         .subscribe(WebSocketSubscriber::default(), [
 //!             (Okx, "btc", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
 //!             (Okx, "eth", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
 //!             (Okx, "btc", "usdt", MarketDataInstrumentKind::Perpetual, PublicTrades),
@@ -190,6 +190,7 @@ use rustrade_integration::{
     error::SocketError,
     protocol::{
         StreamParser,
+        network::NetworkOptions,
         websocket::{WebSocket, WsError, WsMessage, WsSink, WsStream},
     },
 };
@@ -321,8 +322,14 @@ where
 /// [`init_timeout`](streams::consumer::MarketStreamOptions::init_timeout) abandons it. Bound each
 /// request (as the Binance fetchers do) so that a slow venue reports its own error first. The
 /// returned future may be dropped at any `.await`.
+///
+/// # Network options
+/// `network` is the stream's subscriber's ([`Subscriber::network`]): make every request with
+/// them, so a stream's snapshots come from the same local address, over the same TLS
+/// configuration, as its socket.
 pub trait SnapshotFetcher<Exchange, Kind> {
     fn fetch_snapshots<Instrument>(
+        network: &NetworkOptions,
         subscriptions: &[Subscription<Exchange, Instrument, Kind>],
     ) -> impl Future<Output = Result<Vec<MarketEvent<Instrument::Key, Kind::Event>>, SocketError>> + Send
     where
@@ -363,7 +370,8 @@ where
         } = subscriber.subscribe(subscriptions).await?;
 
         // Fetch any required initial MarketEvent snapshots
-        let initial_snapshots = SnapFetcher::fetch_snapshots(subscriptions).await?;
+        let initial_snapshots =
+            SnapFetcher::fetch_snapshots(subscriber.network(), subscriptions).await?;
 
         // Messages the Transformer sends to the exchange (eg/ custom pongs). Queued until the task
         // distributing them is spawned below.
@@ -414,6 +422,7 @@ pub struct NoInitialSnapshots;
 
 impl<Exchange, Kind> SnapshotFetcher<Exchange, Kind> for NoInitialSnapshots {
     fn fetch_snapshots<Instrument>(
+        _: &NetworkOptions,
         _: &[Subscription<Exchange, Instrument, Kind>],
     ) -> impl Future<Output = Result<Vec<MarketEvent<Instrument::Key, Kind::Event>>, SocketError>> + Send
     where
@@ -500,5 +509,107 @@ pub async fn schedule_pings_to_exchange(
         if ws_sink_tx.send(payload).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use crate::{
+        exchange::{
+            ExchangeServer,
+            bybit::{Bybit, trade::BybitTrade},
+        },
+        subscriber::WebSocketSubscriber,
+        subscription::trade::PublicTrades,
+        transformer::stateless::StatelessTransformer,
+    };
+    use rustrade_instrument::instrument::market_data::{
+        MarketDataInstrument, kind::MarketDataInstrumentKind,
+    };
+    use rustrade_integration::protocol::websocket::WebSocketSerdeParser;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Where [`AcknowledgingServer`] listens, set by its one test.
+    static ACKNOWLEDGING_URL: OnceLock<String> = OnceLock::new();
+
+    /// A venue that acknowledges a subscription and then sends nothing.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct AcknowledgingServer;
+
+    impl ExchangeServer for AcknowledgingServer {
+        const ID: ExchangeId = ExchangeId::BybitSpot;
+
+        fn websocket_url() -> &'static str {
+            ACKNOWLEDGING_URL.get().expect("set by the test")
+        }
+    }
+
+    /// The options [`RecordingFetcher`] was last given.
+    static FETCHED_WITH: Mutex<Option<NetworkOptions>> = Mutex::new(None);
+
+    /// Records the network options it is given, and fetches nothing.
+    struct RecordingFetcher;
+
+    impl<Exchange, Kind> SnapshotFetcher<Exchange, Kind> for RecordingFetcher {
+        fn fetch_snapshots<Instrument>(
+            network: &NetworkOptions,
+            _: &[Subscription<Exchange, Instrument, Kind>],
+        ) -> impl Future<
+            Output = Result<Vec<MarketEvent<Instrument::Key, Kind::Event>>, SocketError>,
+        > + Send
+        where
+            Exchange: Connector,
+            Instrument: InstrumentData,
+            Kind: SubscriptionKind,
+            Kind::Event: Send,
+            Subscription<Exchange, Instrument, Kind>: Identifier<Exchange::Market>,
+        {
+            *FETCHED_WITH.lock().unwrap() = Some(network.clone());
+            std::future::ready(Ok(vec![]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streams_snapshots_are_fetched_with_its_subscribers_network_options() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        ACKNOWLEDGING_URL.set(url).expect("set once");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // The subscription, acknowledged; then held open until the client goes.
+            websocket.next().await.unwrap().unwrap();
+            let acknowledgement = r#"{"success":true,"ret_msg":"subscribe","op":"subscribe"}"#;
+            let message = tokio_tungstenite::tungstenite::Message::text(acknowledgement);
+            websocket.send(message).await.unwrap();
+            while let Some(Ok(_)) = websocket.next().await {}
+        });
+        let address = std::net::IpAddr::from([127, 0, 0, 1]);
+        let subscriber = WebSocketSubscriber::new()
+            .with_network(NetworkOptions::default().with_local_address(address));
+        let subscription: Subscription<_, MarketDataInstrument, _> = Subscription::from((
+            Bybit::<AcknowledgingServer>::default(),
+            "btc",
+            "usdt",
+            MarketDataInstrumentKind::Spot,
+            PublicTrades,
+        ));
+
+        type Trades<Key> =
+            StatelessTransformer<Bybit<AcknowledgingServer>, Key, PublicTrades, BybitTrade>;
+        ExchangeWsStream::<
+            WebSocketSerdeParser,
+            Trades<<MarketDataInstrument as InstrumentData>::Key>,
+        >::init::<RecordingFetcher>(&subscriber, &[subscription])
+        .await
+        .expect("the venue acknowledges the subscription");
+
+        let fetched_with = FETCHED_WITH.lock().unwrap().take();
+        assert_eq!(
+            fetched_with.expect("a fetch").local_address(),
+            Some(address)
+        );
     }
 }

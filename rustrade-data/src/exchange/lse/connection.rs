@@ -77,7 +77,10 @@ use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Validator,
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsError, WsMessage, connect_with},
+    },
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -128,8 +131,16 @@ pub(super) struct Lse;
 pub(super) struct LseConnection(Connections<Lse>);
 
 impl LseConnection {
-    pub(super) fn new(credentials: LseCredentials) -> Self {
-        Self(Connections::new(credentials))
+    pub(super) fn new(credentials: LseCredentials, network: NetworkOptions) -> Self {
+        Self(Connections::new(credentials, network))
+    }
+
+    pub(super) fn credentials(&self) -> &LseCredentials {
+        self.0.credentials()
+    }
+
+    pub(super) fn network(&self) -> &NetworkOptions {
+        self.0.network()
     }
 
     /// Attach one stream's batch to its socket's connection, connecting first if nothing is
@@ -273,9 +284,9 @@ impl Protocol for Lse {
     async fn connect(
         credentials: &LseCredentials,
         url: &Url,
-        connect_timeout: Duration,
+        network: &NetworkOptions,
     ) -> Result<(WebSocket, Session), SocketError> {
-        let mut websocket = connect_with_timeout(url.clone(), connect_timeout).await?;
+        let mut websocket = connect_with(url.clone(), network).await?;
         let authenticated = authenticate(&mut websocket, credentials).await?;
         debug!(
             %url,

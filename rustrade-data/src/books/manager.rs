@@ -67,10 +67,13 @@ where
 }
 
 /// Initialise a [`OrderBookL2Manager`] using the provided batches of [`OrderBooksL2`]
-/// [`Subscription`]s.
+/// [`Subscription`]s, each batch subscribed through a clone of `subscriber`, whose
+/// [`NetworkOptions`](rustrade_integration::protocol::network::NetworkOptions) every connection
+/// and snapshot request is made with (see [`WebSocketSubscriber::with_network`]).
 ///
 /// See `examples/order_books_l2_manager` for how to use this initialisation paradigm.
 pub async fn init_multi_order_book_l2_manager<SubBatchIter, SubIter, Sub, Exchange, Instrument>(
+    subscriber: WebSocketSubscriber,
     subscription_batches: SubBatchIter,
 ) -> Result<
     OrderBookL2Manager<
@@ -108,7 +111,7 @@ where
                 subscription
             });
 
-            let builder = builder.subscribe(WebSocketSubscriber, batch);
+            let builder = builder.subscribe(subscriber.clone(), batch);
             (builder, books)
         },
     );
@@ -129,4 +132,42 @@ where
         stream,
         books: OrderBookMapMulti::new(books),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // Test code: panics on bad input are acceptable
+mod tests {
+    use super::*;
+    use crate::exchange::binance::spot::BinanceSpot;
+    use rustrade_instrument::instrument::market_data::{
+        MarketDataInstrument, kind::MarketDataInstrumentKind,
+    };
+    use rustrade_integration::protocol::network::NetworkOptions;
+
+    /// From 192.0.2.1, a documentation address no host holds, the connection fails here, before
+    /// reaching Binance.
+    #[tokio::test]
+    async fn the_books_are_streamed_as_the_subscribers_network_options_say() {
+        let unassigned = std::net::IpAddr::from([192, 0, 2, 1]);
+        let subscriber = WebSocketSubscriber::new()
+            .with_network(NetworkOptions::default().with_local_address(unassigned));
+        let subscription: Subscription<BinanceSpot, MarketDataInstrument, OrderBooksL2> =
+            Subscription::from((
+                BinanceSpot::default(),
+                "btc",
+                "usdt",
+                MarketDataInstrumentKind::Spot,
+                OrderBooksL2,
+            ));
+
+        let error = init_multi_order_book_l2_manager(subscriber, [[subscription]])
+            .await
+            .err()
+            .expect("no host holds the local address");
+
+        assert!(
+            matches!(&error, DataError::Socket(message) if message.contains("192.0.2.1")),
+            "{error:?}"
+        );
+    }
 }

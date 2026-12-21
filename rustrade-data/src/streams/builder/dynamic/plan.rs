@@ -46,7 +46,6 @@ use crate::{
         consumer::{MarketStreamOptions, MarketStreamResult, init_market_stream},
         reconnect::stream::ReconnectingStream,
     },
-    subscriber::WebSocketSubscriber,
     subscription::{
         SubKind, Subscription, SubscriptionKind,
         book::{OrderBookEvent, OrderBookL1, OrderBooksL1, OrderBooksL2},
@@ -183,12 +182,8 @@ where
     ) -> Result<GroupFuture, DataError> {
         use SubKind::{OrderBooksL1 as L1, OrderBooksL2 as L2, PublicTrades as Trades};
 
-        // Only the Alpaca, London Strategic Edge and Massive arms take a subscriber from the caller.
-        #[cfg(not(any(feature = "alpaca", feature = "lse", feature = "massive")))]
-        let _ = subscribers;
-
         let subs = subscriptions;
-        let ws = WebSocketSubscriber;
+        let ws = subscribers.websocket().clone();
 
         Ok(match (exchange, sub_kind) {
             (ExchangeId::BinanceSpot, Trades) => group(

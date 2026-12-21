@@ -7,7 +7,10 @@ use crate::{
     exchange::{
         Connector,
         binance::{
-            book::l2::{BinanceOrderBookL2Meta, HTTP_BOOK_L2_SNAPSHOT_TIMEOUT, fetch_l2_snapshot},
+            book::l2::{
+                BinanceOrderBookL2Meta, HTTP_BOOK_L2_SNAPSHOT_TIMEOUT, fetch_l2_snapshot,
+                snapshot_client,
+            },
             futures::BinanceFuturesUsd,
             market::BinanceMarket,
         },
@@ -23,7 +26,10 @@ use futures_util::future::try_join_all;
 use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
-    Transformer, error::SocketError, protocol::websocket::WsMessage, subscription::SubscriptionId,
+    Transformer,
+    error::SocketError,
+    protocol::{network::NetworkOptions, websocket::WsMessage},
+    subscription::SubscriptionId,
 };
 use serde::Deserialize;
 use std::future::Future;
@@ -42,6 +48,7 @@ impl SnapshotFetcher<BinanceFuturesUsd, OrderBooksL2>
     for BinanceFuturesUsdOrderBooksL2SnapshotFetcher
 {
     fn fetch_snapshots<Instrument>(
+        network: &NetworkOptions,
         subscriptions: &[Subscription<BinanceFuturesUsd, Instrument, OrderBooksL2>],
     ) -> impl Future<Output = Result<Vec<MarketEvent<Instrument::Key, OrderBookEvent>>, SocketError>>
     + Send
@@ -49,34 +56,37 @@ impl SnapshotFetcher<BinanceFuturesUsd, OrderBooksL2>
         Instrument: InstrumentData,
         Subscription<BinanceFuturesUsd, Instrument, OrderBooksL2>: Identifier<BinanceMarket>,
     {
-        // One client for every snapshot of this initialisation, so they share its connection pool
-        // and TLS setup; each future holds a clone, which shares them too.
-        let client = reqwest::Client::new();
-        let l2_snapshot_futures = subscriptions.iter().map(|sub| {
-            let client = client.clone();
-            // Construct initial OrderBook snapshot GET url
-            let market = sub.id();
-            let snapshot_url = format!(
-                "{}?symbol={}&limit=100",
-                HTTP_BOOK_L2_SNAPSHOT_URL_BINANCE_FUTURES_USD,
-                market.as_ref(),
-            );
+        // Built before the future, so it does not hold `network`; each request holds a clone,
+        // which shares its connection pool and TLS setup.
+        let client = snapshot_client(network);
+        async move {
+            let client = client?;
+            let l2_snapshot_futures = subscriptions.iter().map(|sub| {
+                let client = client.clone();
+                // Construct initial OrderBook snapshot GET url
+                let market = sub.id();
+                let snapshot_url = format!(
+                    "{}?symbol={}&limit=100",
+                    HTTP_BOOK_L2_SNAPSHOT_URL_BINANCE_FUTURES_USD,
+                    market.as_ref(),
+                );
 
-            async move {
-                // Fetch initial OrderBook snapshot via HTTP
-                let snapshot =
-                    fetch_l2_snapshot(&client, &snapshot_url, HTTP_BOOK_L2_SNAPSHOT_TIMEOUT)
-                        .await?;
+                async move {
+                    // Fetch initial OrderBook snapshot via HTTP
+                    let snapshot =
+                        fetch_l2_snapshot(&client, &snapshot_url, HTTP_BOOK_L2_SNAPSHOT_TIMEOUT)
+                            .await?;
 
-                Ok(MarketEvent::from((
-                    ExchangeId::BinanceFuturesUsd,
-                    sub.instrument.key().clone(),
-                    snapshot,
-                )))
-            }
-        });
+                    Ok(MarketEvent::from((
+                        ExchangeId::BinanceFuturesUsd,
+                        sub.instrument.key().clone(),
+                        snapshot,
+                    )))
+                }
+            });
 
-        try_join_all(l2_snapshot_futures)
+            try_join_all(l2_snapshot_futures).await
+        }
     }
 }
 
@@ -376,6 +386,38 @@ mod tests {
     use super::*;
     use crate::books::Level;
     use rust_decimal_macros::dec;
+
+    /// The snapshots are fetched with the subscriber's network options: from 192.0.2.1, a
+    /// documentation address no host holds, the request fails here, before reaching Binance.
+    #[tokio::test]
+    async fn snapshots_are_fetched_as_the_network_options_say() {
+        use rustrade_instrument::instrument::market_data::{
+            MarketDataInstrument, kind::MarketDataInstrumentKind,
+        };
+
+        let unassigned = std::net::IpAddr::from([192, 0, 2, 1]);
+        let options = NetworkOptions::default().with_local_address(unassigned);
+        let subscription: Subscription<BinanceFuturesUsd, MarketDataInstrument, OrderBooksL2> =
+            Subscription::from((
+                BinanceFuturesUsd::default(),
+                "btc",
+                "usdt",
+                MarketDataInstrumentKind::Perpetual,
+                OrderBooksL2,
+            ));
+
+        let error = BinanceFuturesUsdOrderBooksL2SnapshotFetcher::fetch_snapshots(
+            &options,
+            &[subscription],
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, SocketError::Http(e) if e.is_connect()),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn test_futures_order_book_times_distinct_not_transposed() {

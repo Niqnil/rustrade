@@ -71,7 +71,10 @@ use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     Validator,
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsError, WsMessage, connect_with},
+    },
 };
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -113,8 +116,16 @@ pub(super) struct Alpaca;
 pub(super) struct AlpacaConnections(Connections<Alpaca>);
 
 impl AlpacaConnections {
-    pub(super) fn new(credentials: AlpacaCredentials) -> Self {
-        Self(Connections::new(credentials))
+    pub(super) fn new(credentials: AlpacaCredentials, network: NetworkOptions) -> Self {
+        Self(Connections::new(credentials, network))
+    }
+
+    pub(super) fn credentials(&self) -> &AlpacaCredentials {
+        self.0.credentials()
+    }
+
+    pub(super) fn network(&self) -> &NetworkOptions {
+        self.0.network()
     }
 
     /// Attach one stream's batch to its feed's connection, connecting first if nothing is attached.
@@ -266,9 +277,9 @@ impl Protocol for Alpaca {
     async fn connect(
         credentials: &AlpacaCredentials,
         url: &Url,
-        connect_timeout: Duration,
+        network: &NetworkOptions,
     ) -> Result<(WebSocket, ()), SocketError> {
-        let mut websocket = connect_with_timeout(url.clone(), connect_timeout).await?;
+        let mut websocket = connect_with(url.clone(), network).await?;
         alpaca_authenticate(&mut websocket, credentials)
             .await
             .map_err(connection_limit_context)?;

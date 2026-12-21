@@ -122,7 +122,10 @@ use futures::{SinkExt, StreamExt};
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     error::SocketError,
-    protocol::websocket::{WebSocket, WsMessage},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsMessage},
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -474,7 +477,27 @@ impl AlpacaSubscriber {
     /// The subscriber opens no connection until a stream subscribes.
     pub fn new(credentials: AlpacaCredentials) -> Self {
         Self {
-            connections: Arc::new(AlpacaConnections::new(credentials)),
+            connections: Arc::new(AlpacaConnections::new(
+                credentials,
+                NetworkOptions::default(),
+            )),
+        }
+    }
+
+    /// The same subscriber making its connections as `network` says: from its local address,
+    /// with its TLS configuration in place of the default, and bounded by its connect timeout in
+    /// place of the connector's. They hold on every connection it opens, its reconnects
+    /// included. The options replace any set before.
+    ///
+    /// Call it before cloning the subscriber: the result opens connections of its own, so a clone
+    /// made *before* this call keeps its own connections, and the options it had.
+    #[must_use]
+    pub fn with_network(self, network: NetworkOptions) -> Self {
+        Self {
+            connections: Arc::new(AlpacaConnections::new(
+                self.connections.credentials().clone(),
+                network,
+            )),
         }
     }
 
@@ -496,6 +519,10 @@ impl AlpacaSubscriber {
 impl Subscriber for AlpacaSubscriber {
     type SubMapper = crate::subscriber::mapper::WebSocketSubMapper;
     type Transport = AlpacaAttachment;
+
+    fn network(&self) -> &NetworkOptions {
+        self.connections.network()
+    }
 
     /// Attach the batch to its feed's shared connection, subscribing whatever the connection does
     /// not already hold.
@@ -811,5 +838,45 @@ mod connect_timeout_tests {
             "{result:?}"
         );
         assert_eq!(started.elapsed(), timeout);
+    }
+
+    const THREE_SECONDS: std::time::Duration = std::time::Duration::from_secs(3);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_that_never_completes_fails_after_the_network_options_connect_timeout() {
+        let subscription: Subscription<Alpaca<StallingIex>, MarketDataInstrument, PublicTrades> =
+            Subscription::from((
+                Alpaca::<StallingIex>::default(),
+                "aapl",
+                "usd",
+                MarketDataInstrumentKind::Spot,
+                PublicTrades,
+            ));
+        let started = tokio::time::Instant::now();
+
+        let result = AlpacaSubscriber::new(AlpacaCredentials::new("key", "secret"))
+            .with_network(NetworkOptions::default().with_connect_timeout(THREE_SECONDS))
+            .subscribe(&[subscription])
+            .await;
+
+        let timeout = THREE_SECONDS;
+        assert!(
+            matches!(result, Err(SocketError::ConnectTimeout { timeout: t }) if t == timeout),
+            "{result:?}"
+        );
+        assert_eq!(started.elapsed(), timeout);
+    }
+
+    #[test]
+    fn with_network_leaves_a_clone_made_before_it_on_its_own_connections() {
+        let subscriber = AlpacaSubscriber::new(AlpacaCredentials::new("key", "secret"));
+        let before = subscriber.clone();
+
+        let networked =
+            subscriber.with_network(NetworkOptions::default().with_connect_timeout(THREE_SECONDS));
+
+        assert_eq!(networked.network().connect_timeout(), Some(THREE_SECONDS));
+        assert_eq!(networked.connection_handles(), 1);
+        assert_eq!(before.network().connect_timeout(), None);
     }
 }
