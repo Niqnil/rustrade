@@ -67,12 +67,14 @@ impl HyperliquidConfig {
     /// own. A [`NetworkOptions`] value holds on every connection of a client or is refused, so
     /// each option is refused here rather than applied to some connections and not others.
     ///
-    /// The method exists so code that sets network options on each venue's config gets this
-    /// refusal, as from the other clients, rather than no way to ask. With nothing set it returns
-    /// the config unchanged.
+    /// The method exists so that code that sets network options on every venue's config gets a
+    /// typed refusal here, as it does from the other clients, instead of having no way to ask.
+    /// With nothing set it returns the config unchanged. It takes connection options, not the
+    /// Mainnet or Testnet [`network`](Self::network) field.
     ///
     /// # Errors
-    /// [`UnsupportedNetworkOption`] naming the first option set: any of them.
+    /// [`UnsupportedNetworkOption`] naming the first option set (local address, then TLS, then
+    /// connect timeout). Every option is refused, so any option set fails.
     pub fn with_network(self, network: NetworkOptions) -> Result<Self, UnsupportedNetworkOption> {
         network.ensure_supported(&[], "Hyperliquid")?;
         Ok(self)
