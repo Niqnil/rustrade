@@ -66,6 +66,54 @@ pub(crate) fn client_builder(
     )
 }
 
+/// Where the HTTP client of a client that also takes one from the caller (`with_client`) came
+/// from: built by the client with these network options, or supplied by the caller, who set up its
+/// connections. The two do not combine, in either order: options cannot reach a supplied client,
+/// and building a client for them would drop the supplied one.
+#[derive(Debug, Clone)]
+pub(crate) enum HttpClientSource {
+    /// Built by the client, with these options.
+    Built(rustrade_integration::protocol::network::NetworkOptions),
+    /// Supplied by the caller.
+    Supplied,
+}
+
+/// How [`HttpClientSource`] names a supplied client in an `UnsupportedNetworkOption`.
+const SUPPLIED_CLIENT: &str = "an HTTP client supplied with `with_client`";
+
+impl HttpClientSource {
+    /// Record that the caller supplied the client.
+    ///
+    /// # Errors
+    /// The first option set on the client built before, which the supplied client would drop.
+    pub(crate) fn supply(
+        &mut self,
+    ) -> Result<(), rustrade_integration::protocol::network::UnsupportedNetworkOption> {
+        if let Self::Built(network) = self {
+            network.ensure_supported(&[], SUPPLIED_CLIENT)?;
+        }
+        *self = Self::Supplied;
+        Ok(())
+    }
+
+    /// Whether to build a client for `network`: not when the caller supplied the client and
+    /// `network` sets nothing, so the supplied client stays.
+    ///
+    /// # Errors
+    /// The first option `network` sets when the caller supplied the client: it cannot reach it.
+    pub(crate) fn builds_for(
+        &self,
+        network: &rustrade_integration::protocol::network::NetworkOptions,
+    ) -> Result<bool, rustrade_integration::protocol::network::UnsupportedNetworkOption> {
+        match self {
+            Self::Built(_) => Ok(true),
+            Self::Supplied => network
+                .ensure_supported(&[], SUPPLIED_CLIENT)
+                .map(|()| false),
+        }
+    }
+}
+
 /// The time between requests at `rate` requests per `period`, for a
 /// [`Pacer`](super::pacer::Pacer).
 #[cfg(feature = "_paced-rest")]
@@ -201,20 +249,9 @@ mod message_with_causes_tests {
 }
 
 /// Test support for the clients' network options: where a client's request comes from. Linux
-/// only, as its callers: other systems do not route all of 127.0.0.0/8 to the loopback.
-#[cfg(all(
-    test,
-    target_os = "linux",
-    any(
-        feature = "_paced-rest",
-        feature = "alpaca",
-        feature = "databento",
-        feature = "hyperliquid",
-        feature = "ibkr",
-        feature = "massive",
-        feature = "thetadata"
-    )
-))]
+/// only, as its callers: other systems do not route all of 127.0.0.0/8 to the loopback. The Binance
+/// historical client, always built, is one of them.
+#[cfg(all(test, target_os = "linux"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test support: a panic is the failure report
 pub(crate) mod network_test {
     use rustrade_integration::protocol::network::NetworkOptions;
