@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client that cannot apply a set option is to refuse it when built, with
   `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
   `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
-  market-data streams and the other venues' clients do not take these options yet; the Binance
-  clients do (below). There is no proxy option: REST clients follow the environment's proxy
-  variables, as reqwest does by default, and WebSockets connect directly.
+  market-data streams and the other venues' clients do not take these options yet; the Binance,
+  IBKR and Alpaca execution clients do (below). There is no proxy option: REST clients follow the
+  environment's proxy variables, as reqwest does by default, and WebSockets connect directly.
 - **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
   `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
   `NetworkOptions`: a local address that every connection of the client is made from (REST, the
@@ -45,6 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back; they are not serialised. With neither set, `ibapi` opens the connection as before.
   `NetworkOptions::connect_tcp_blocking` is the blocking dial they use, for a client whose
   transport is a `std` socket.
+- **Network options on the Alpaca execution client** (`rustrade-execution`, #1309).
+  `AlpacaConfig::with_network` takes a `NetworkOptions`, and the client applies all three options
+  to its REST requests and to the account stream's WebSocket, reconnects included: a local address
+  that every connection is made from, a TLS configuration in place of the default, and a connect
+  timeout. On REST, the connect timeout replaces the client's own 5 s bound on connecting, within
+  `request_timeout`; on the WebSocket, it bounds the whole connection. `AlpacaConfig::network`
+  reads them back; they are not deserialised.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
