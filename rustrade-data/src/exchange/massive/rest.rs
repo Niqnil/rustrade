@@ -17,6 +17,7 @@ use crate::subscription::{
 use async_stream::try_stream;
 use futures::Stream;
 use reqwest::{Client, StatusCode, header};
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::env;
 use std::time::Duration;
 use tracing::debug;
@@ -114,7 +115,34 @@ impl MassiveRestClient {
 
         let base_origin = Self::parse_base_origin(BASE_URL)?;
 
-        let client = Client::builder()
+        Ok(Self {
+            client: Self::build_http(&NetworkOptions::default())?,
+            api_key,
+            base_url: BASE_URL.to_string(),
+            base_origin,
+        })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request, `next_url` pages included, goes through the one HTTP client this replaces, so the
+    /// options hold on all of them. It follows the environment's proxy variables, so with one set
+    /// the server sees the proxy's address (see [`NetworkOptions`] § Proxies). The options replace
+    /// any set before; the API key and base URL are kept. Clones made before this call keep their
+    /// own connections.
+    ///
+    /// # Errors
+    /// [`MassiveError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, MassiveError> {
+        Ok(Self {
+            client: Self::build_http(&network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, making its connections as `network` says.
+    fn build_http(network: &NetworkOptions) -> Result<Client, MassiveError> {
+        let builder = Client::builder()
             .timeout(Duration::from_secs(30))
             // Transport-layer companion to the `validate_next_url` origin guard. The API key is
             // attached per-request (see `fetch_page_body`), so a server-issued 3xx must not be allowed
@@ -127,15 +155,8 @@ impl MassiveRestClient {
             // for local testing, while adding nothing against the leak — the origin check already
             // rejects any `http://` `next_url` under an `https` base, since scheme is part of the
             // compared origin.)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-
-        Ok(Self {
-            client,
-            api_key,
-            base_url: BASE_URL.to_string(),
-            base_origin,
-        })
+            .redirect(reqwest::redirect::Policy::none());
+        Ok(network.apply_to_reqwest(builder).build()?)
     }
 
     /// Create a new client from `MASSIVE_API_KEY` environment variable.
@@ -542,7 +563,7 @@ impl MassiveRestClient {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)] // Test code: panics on unexpected values are acceptable
+#[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on unexpected values are acceptable
 mod tests {
     use super::*;
 
@@ -674,6 +695,29 @@ mod tests {
         // it an opaque origin, so this test fails only if both the check and the floor are lost.
         let next_url = format!("{}https://api.massive.com/", "blob:".repeat(10_000));
         assert_untrusted(&next_url);
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = MassiveRestClient::new("test-key")
+                .unwrap()
+                .with_base_url(&url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            let _ = client
+                .fetch_page_body(&format!("{url}/v3/reference/tickers"))
+                .await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
     }
 
     #[test]
