@@ -983,7 +983,7 @@ mod tests {
         let subscribers = DynamicSubscribers::default()
             .with_network(NetworkOptions::default().with_local_address(unassigned));
 
-        let error = DynamicStreams::init_with(
+        let result = DynamicStreams::init_with(
             &subscribers,
             [[Subscription::<_, MarketDataInstrument, _>::from((
                 ExchangeId::BinanceSpot,
@@ -993,13 +993,11 @@ mod tests {
                 SubKind::PublicTrades,
             ))]],
         )
-        .await
-        .err()
-        .expect("no host holds the local address");
+        .await;
 
         assert!(
-            matches!(&error, DataError::Socket(message) if message.contains("192.0.2.1")),
-            "{error:?}"
+            matches!(&result, Err(DataError::Socket(message)) if message.contains("192.0.2.1")),
+            "{result:?}"
         );
     }
 
