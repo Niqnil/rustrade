@@ -203,6 +203,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `load_trades_from_dbn` and `load_quotes_from_dbn` no longer read DBZ**, the format that
+  came before DBN (`rustrade-data`, #1338). It was never documented, but such a file used to load. It
+  now gives a `Decode` error; convert it to DBN first.
 - **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
   `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
   rustls's default order puts first among the classical groups from 0.23.48. From rustls 0.23.49
@@ -400,6 +403,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Databento failures that were hidden now reach the caller** (`rustrade-data`, #1338):
+  - `load_trades_from_dbn` and `load_quotes_from_dbn` took the end of a file for the end of its data,
+    so a file cut short loaded as if it were complete. One that ends part way through a record or a
+    compressed frame now gives a `Decode` error as its last item. A file cut exactly between two
+    records, or between two compressed frames, still cannot be told from a complete one.
+  - An error the live gateway reports, such as a refused subscription, was only logged. It is now an
+    error item of `DatabentoLive`'s stream, with the kind that matches its code, and the stream goes
+    on.
+  - A live gateway that closes the connection ended the stream without an error. The stream's last
+    item is now a `Network` error, so a live stream no longer ends without one.
+  - The `fetch_*_stream` methods end after a decoder error, and the file iterators after one that
+    stops the decoder, such as a damaged record. Polled on, they repeated it without end. A record of
+    another type in a file is still an error item that the iterator goes on from.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message

@@ -46,7 +46,7 @@
 //! }
 //! ```
 
-use super::error::{DatabentoError, DatabentoResultExt};
+use super::error::{DatabentoError, DatabentoResultExt, connection_closed_error, gateway_error};
 use super::transformer::{
     dbn_mbp1_to_orderbook_l1, dbn_ohlcv_to_candle, dbn_trade_to_public_trade,
     ensure_databento_ohlcv_supports, rtype_to_candle_interval,
@@ -54,7 +54,7 @@ use super::transformer::{
 use crate::error::DataError;
 use crate::event::{DataKind, MarketEvent};
 use crate::subscription::candle::CandleInterval;
-use databento::dbn::{Mbp1Msg, OhlcvMsg, PitSymbolMap, RecordRef, Schema, TradeMsg};
+use databento::dbn::{ErrorMsg, Mbp1Msg, OhlcvMsg, PitSymbolMap, RecordRef, Schema, TradeMsg};
 use databento::live::{ClientBuilder, Subscription, TimeoutConf};
 use databento::{ApiKey, LiveClient};
 use futures::Stream;
@@ -345,10 +345,13 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
     ///   [`Network`](super::DatabentoErrorKind::Network) for a failed connection or missed
     ///   heartbeats, [`Decode`](super::DatabentoErrorKind::Decode) for a record that cannot be read,
     ///   which the decoder does not move past. To continue, connect a new client.
+    /// - So is a gateway that closes the connection, also
+    ///   [`Network`](super::DatabentoErrorKind::Network). A live stream has no other end, so it
+    ///   never ends without an error item.
+    /// - An error the gateway reports, such as a refused subscription, is an error item with the
+    ///   kind that matches its code, and the stream goes on. The gateway may then close the
+    ///   connection.
     /// - A candle that cannot be converted is an error item, and the stream goes on.
-    ///
-    /// A gateway that closes the connection ends the stream without an error item, so an end is not
-    /// by itself a sign that all is well.
     pub async fn start(
         mut self,
     ) -> Result<impl Stream<Item = Result<MarketEvent<K, DataKind>, DataError>>, DataError> {
@@ -372,10 +375,9 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
                 loop {
                     let record = match state.client.next_record().await {
                         Ok(Some(rec)) => rec,
-                        Ok(None) => {
-                            debug!("Databento live stream ended");
-                            return None;
-                        }
+                        // The client reports a closed connection as the end of the data, but
+                        // a live session has no end of its own.
+                        Ok(None) => return Some((Err(connection_closed_error()), None)),
                         Err(e) => {
                             let err = DatabentoError::new("receiving record", e);
                             return Some((Err(err.into()), None));
@@ -416,13 +418,17 @@ struct StreamState<K> {
 /// Process a DBN record into a MarketEvent if applicable.
 ///
 /// Returns `None` for record types we don't handle (e.g., InstrumentDefMsg, SymbolMappingMsg)
-/// or for symbols not in the instruments map.
+/// or for symbols not in the instruments map, and an error for one the gateway reports.
 fn process_record<K: Clone>(
     record: RecordRef<'_>,
     symbol_map: &PitSymbolMap,
     instruments: &HashMap<String, K>,
     exchange: ExchangeId,
 ) -> Option<Result<MarketEvent<K, DataKind>, DataError>> {
+    if let Some(error) = record.get::<ErrorMsg>() {
+        return Some(Err(gateway_error(error)));
+    }
+
     // Try TradeMsg first
     if let Some(trade) = record.get::<TradeMsg>() {
         // Resolve symbol from instrument_id via PitSymbolMap
@@ -552,7 +558,7 @@ fn ensure_databento_live_ohlcv_supports(
 mod tests {
     use super::super::DatabentoErrorKind;
     use super::*;
-    use databento::dbn::{Metadata, SType, encode::dbn::MetadataEncoder};
+    use databento::dbn::{ErrorCode, Metadata, SType, encode::dbn::MetadataEncoder};
     use futures::StreamExt;
     use std::{
         net::{IpAddr, Ipv4Addr},
@@ -712,8 +718,14 @@ mod tests {
         gateway.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_live_record_that_does_not_decode_is_a_decode_error_and_ends_the_stream() {
+    /// The items of a live stream whose gateway sends `records` after its header, then closes the
+    /// connection. At most 5: a stream that went on after an error could repeat it without end.
+    async fn live_session(
+        records: &[u8],
+    ) -> (
+        Vec<Result<MarketEvent<String, DataKind>, DataError>>,
+        JoinHandle<()>,
+    ) {
         let metadata = Metadata::builder()
             .dataset("GLBX.MDP3")
             .schema(None)
@@ -725,17 +737,63 @@ mod tests {
         MetadataEncoder::new(&mut session)
             .encode(&metadata)
             .unwrap();
-        // A record header whose length field, zero, is shorter than the header itself.
-        session.extend_from_slice(&[0; 64]);
+        session.extend_from_slice(records);
         let (live, gateway) = connect_to_gateway(vec![
             CHALLENGE.to_vec(),
             b"success=1|session_id=1\n".to_vec(),
             session,
         ])
         .await;
+        let stream = live.unwrap().start().await.unwrap();
+        (stream.take(5).collect().await, gateway)
+    }
 
-        // Bounded: a stream that went on would repeat the error without end.
-        let items: Vec<_> = live.unwrap().start().await.unwrap().take(3).collect().await;
+    #[tokio::test]
+    async fn a_connection_the_gateway_closes_is_a_network_error_and_ends_the_stream() {
+        let (items, gateway) = live_session(&[]).await;
+
+        let [Err(error)] = items.as_slice() else {
+            panic!("expected one error, got {items:?}");
+        };
+        assert_eq!(databento_kind(error), &DatabentoErrorKind::Network);
+        assert!(
+            error.to_string().contains("closed the connection"),
+            "{error}"
+        );
+        gateway.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_error_the_gateway_reports_is_an_item_and_the_stream_goes_on() {
+        let refused = ErrorMsg::new(
+            0,
+            Some(ErrorCode::InvalidSubscription),
+            "no such schema",
+            true,
+        );
+        let unresolved = ErrorMsg::new(
+            0,
+            Some(ErrorCode::SymbolResolutionFailed),
+            "unknown ESX",
+            true,
+        );
+        let records = [refused.as_ref(), unresolved.as_ref()].concat();
+        let (items, gateway) = live_session(&records).await;
+
+        let [Err(first), Err(second), Err(closed)] = items.as_slice() else {
+            panic!("expected three errors, got {items:?}");
+        };
+        assert_eq!(databento_kind(first), &DatabentoErrorKind::Api);
+        assert!(first.to_string().contains("no such schema"), "{first}");
+        assert!(second.to_string().contains("unknown ESX"), "{second}");
+        assert_eq!(databento_kind(closed), &DatabentoErrorKind::Network);
+        gateway.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_record_that_does_not_decode_is_a_decode_error_and_ends_the_stream() {
+        // A record header whose length field, zero, is shorter than the header itself.
+        let (items, gateway) = live_session(&[0; 64]).await;
 
         let [Err(error)] = items.as_slice() else {
             panic!("expected one error, got {items:?}");
