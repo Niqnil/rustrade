@@ -26,7 +26,7 @@ pub enum DatabentoErrorKind {
     /// a live gateway that did not finish authenticating in time or closed the connection without
     /// answering, which says nothing about the API key. Also a live gateway that closed the
     /// connection while streaming, or reported an internal error of its own, and a failure on the
-    /// historical API's side (a 5xx status), such as an overload or an outage.
+    /// historical API's side (a 408 or 5xx status), such as an overload or an outage.
     Network,
     /// Failed to decode DBN record or response, or a local DBN file whose contents are damaged or
     /// cut short.
@@ -120,17 +120,14 @@ fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
                 _ => DatabentoErrorKind::Api,
             };
         }
-        // An HTTP client that could not be built sent nothing. Any other is a request, or the
+        // A client or request that could not be built sent nothing. Any other is a request, or the
         // reading of its response, that failed.
         Some(databento::Error::Http(error)) if !error.is_builder() => {
             return DatabentoErrorKind::Network;
         }
         Some(databento::Error::Http(_)) => return DatabentoErrorKind::Api,
         Some(databento::Error::Api(error)) => return api_error_kind(error),
-        Some(
-            databento::Error::Dbn(_) | databento::Error::Json(_) | databento::Error::Utf8(_),
-        ) => return DatabentoErrorKind::Decode,
-        _ => {}
+        Some(databento::Error::Dbn(_)) => return DatabentoErrorKind::Decode,_ => {}
     }
     // The historical client's decoder reads straight from the HTTP response.
     match err.downcast_ref::<dbn::Error>() {
@@ -484,15 +481,6 @@ mod tests {
         assert_eq!(
             reported_kind(databento::Error::Http(error)),
             DatabentoErrorKind::Api
-        );
-    }
-
-    #[test]
-    fn a_response_that_is_not_the_json_expected_is_a_decode_error() {
-        let error = serde_json::from_str::<u8>("connection").unwrap_err();
-        assert_eq!(
-            reported_kind(databento::Error::Json(error)),
-            DatabentoErrorKind::Decode
         );
     }
 }
