@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Network options on the IBKR market data and historical clients and the Databento live client**
+  (`rustrade-data`, `rustrade-integration`, #1309). `IbkrStreamConfig::with_network` and
+  `IbkrHistoricalDataConfig::with_network` take a local address and a connect timeout, applied on
+  reconnects too, and refuse a TLS configuration, since the connection to TWS/Gateway is plain TCP.
+  `DatabentoLive::new_with` and `from_env_with` take a connect timeout, in place of the `databento`
+  client's 10 s and rounded up to whole seconds, which is all that client counts, and refuse the
+  other two, which it offers no way to set. A refused option is an `UnsupportedNetworkOption`, or
+  the new `DataError::UnsupportedNetworkOption` where the client connects as it is built;
+  `NetworkOption` is now ordered and serialisable. `NetworkOptions::connect_tcp_blocking` takes an
+  IPv6 address in brackets (`[::1]`).
 - **Network options on the market data streams** (`rustrade-data`, #1309).
   `WebSocketSubscriber::with_network`, `AlpacaSubscriber::with_network`,
   `MassiveSubscriber::with_network`, `LseSubscriber::with_network` and
@@ -35,10 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client that cannot apply a set option is to refuse it when built, with
   `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
   `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The entries
-  here say which clients and streams take the options; the IBKR and Databento live data streams do
-  not yet. There is no proxy option: REST clients follow the environment's proxy variables, as
-  reqwest does by default, and WebSockets connect directly. `RestClient`'s `http_client` field can
-  be set to a client built with `apply_to_reqwest`.
+  here say which clients and streams take the options. There is no proxy option: REST clients
+  follow the environment's proxy variables, as reqwest does by default, and WebSockets connect
+  directly. `RestClient`'s `http_client` field can be set to a client built with
+  `apply_to_reqwest`.
 - **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
   `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
   `NetworkOptions`: a local address that every connection of the client is made from (REST, the
@@ -188,6 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `IbkrHistoricalDataConfig` carries network options, so it is no longer `Copy`,
+  `PartialEq` or `Eq`** (`rustrade-data`, feature `ibkr`, #1309). Clone it where it was copied.
 - **BREAKING: `WebSocketSubscriber` carries network options, so it is no longer a unit struct**
   (`rustrade-data`, #1309). Write `WebSocketSubscriber::default()` (or `new()`) where
   `WebSocketSubscriber` was a value. It no longer derives `Copy`, `PartialEq`, `Eq`,

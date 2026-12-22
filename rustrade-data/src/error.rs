@@ -6,6 +6,7 @@ use rustrade_instrument::{
 };
 use rustrade_integration::{
     error::SocketError,
+    protocol::network::{NetworkOption, UnsupportedNetworkOption},
     subscription::{SubscriptionId, display_subscription_ids},
 };
 use serde::{Deserialize, Serialize};
@@ -219,6 +220,16 @@ pub enum DataError {
     #[error("IB refused the connection: client ID {client_id} is already in use")]
     IbkrClientIdInUse { client_id: i32 },
 
+    /// A network option was set for a connection that cannot apply it, so nothing was connected.
+    ///
+    /// `connection` names the connection and `option` the first such option. Permanent: it is
+    /// refused until the option is left unset.
+    #[error("{connection} cannot apply the {option} network option")]
+    UnsupportedNetworkOption {
+        connection: String,
+        option: NetworkOption,
+    },
+
     /// A one-shot request, named by `operation`, got no complete answer within the time set for
     /// it, so it was given up.
     ///
@@ -305,6 +316,15 @@ impl From<SocketError> for DataError {
     }
 }
 
+impl From<UnsupportedNetworkOption> for DataError {
+    fn from(refused: UnsupportedNetworkOption) -> Self {
+        Self::UnsupportedNetworkOption {
+            connection: refused.connection.to_owned(),
+            option: refused.option,
+        }
+    }
+}
+
 #[cfg(feature = "lse")]
 impl From<crate::exchange::lse::error::LseError> for DataError {
     fn from(value: crate::exchange::lse::error::LseError) -> Self {
@@ -316,8 +336,29 @@ impl From<crate::exchange::lse::error::LseError> for DataError {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: a panic is the failure report
 mod tests {
     use super::*;
+    use rustrade_integration::protocol::network::NetworkOptions;
+
+    #[test]
+    fn a_refused_network_option_keeps_its_wording_through_the_conversion() {
+        let refused = NetworkOptions::default()
+            .with_connect_timeout(Duration::from_secs(1))
+            .ensure_supported(&[], "Test connection")
+            .unwrap_err();
+
+        let error = DataError::from(refused.clone());
+
+        assert_eq!(
+            error,
+            DataError::UnsupportedNetworkOption {
+                connection: "Test connection".to_owned(),
+                option: NetworkOption::ConnectTimeout,
+            }
+        );
+        assert_eq!(error.to_string(), refused.to_string());
+    }
 
     #[test]
     fn a_connect_timeout_keeps_its_type_and_timeout_through_the_conversion() {

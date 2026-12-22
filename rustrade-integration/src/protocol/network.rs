@@ -189,7 +189,9 @@ impl Debug for NetworkOptions {
 /// One of the settings of [`NetworkOptions`].
 ///
 /// `#[non_exhaustive]`: options may be added without a major-version bump.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum NetworkOption {
     /// [`NetworkOptions::with_local_address`].

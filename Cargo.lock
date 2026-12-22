@@ -4540,6 +4540,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rust_decimal",
  "rust_decimal_macros",
+ "rustls 0.23.48",
  "rustrade-instrument",
  "rustrade-integration",
  "rustrade-macro",
