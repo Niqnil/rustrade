@@ -175,7 +175,7 @@ async fn futures_public_trades_delivers() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 BinanceFuturesUsd::default(),
                 "btc",
@@ -206,7 +206,7 @@ async fn futures_candles_delivers() {
 
     let streams = Streams::<Candles>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 BinanceFuturesUsdMarket::default(),
                 "btc",
@@ -239,7 +239,7 @@ async fn spot_candles_delivers() {
 
     let streams = Streams::<Candles>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 BinanceSpot::default(),
                 "btc",

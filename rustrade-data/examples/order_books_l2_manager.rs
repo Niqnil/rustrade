@@ -3,6 +3,7 @@
 use rustrade_data::{
     books::{manager::init_multi_order_book_l2_manager, map::OrderBookMap},
     exchange::binance::spot::BinanceSpot,
+    subscriber::WebSocketSubscriber,
     subscription::book::OrderBooksL2,
 };
 use rustrade_instrument::instrument::market_data::{
@@ -17,8 +18,9 @@ async fn main() {
     // Initialise INFO Tracing log subscriber
     init_logging();
 
-    // Initialise OrderBookL2Manager with desired Subscriptions
-    let book_manager = init_multi_order_book_l2_manager([
+    // Initialise OrderBookL2Manager with desired Subscriptions, each batch connecting with the
+    // subscriber's network options (the defaults here; see `WebSocketSubscriber::with_network`)
+    let book_manager = init_multi_order_book_l2_manager(WebSocketSubscriber::default(), [
         // Separate WebSocket connection for BTC_USDT stream since it's very high volume
         vec![
             (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL2)

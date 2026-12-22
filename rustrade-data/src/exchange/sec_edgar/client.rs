@@ -10,13 +10,14 @@ use crate::{
     exchange::{
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
-            read_body_capped,
+            message_with_causes, read_body_capped,
         },
         new_york,
         pacer::Pacer,
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
+use rustrade_integration::protocol::network::NetworkOptions;
 use serde::{Deserialize, de::DeserializeOwned};
 use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
@@ -69,6 +70,9 @@ pub struct SecEdgarClient {
     /// Holds the User-Agent as a default header. `Debug` leaves it out: `reqwest::Client` prints
     /// its default headers, which would put the contact email in logs.
     http: reqwest::Client,
+    /// The checked User-Agent, kept to build the HTTP client again with other network options
+    /// ([`build_http`](Self::build_http)). `Debug` leaves it out, as it holds the contact email.
+    user_agent: String,
     www_url: String,
     data_url: String,
     pacer: Arc<Pacer>,
@@ -89,19 +93,49 @@ impl SecEdgarClient {
                  e.g. \"Sample Company Name admin@example.com\"",
             ));
         }
-        let http = client_builder()
-            .user_agent(user_agent)
-            .build()
-            .map_err(|e| {
-                // A User-Agent with characters a header cannot carry fails here.
-                SecEdgarError::invalid_input(format!("building the HTTP client: {e}"))
-            })?;
+        let http = Self::build_http(user_agent, &NetworkOptions::default())?;
         Ok(Self {
             http,
+            user_agent: user_agent.to_owned(),
             www_url: DEFAULT_WWW_URL.to_owned(),
             data_url: DEFAULT_DATA_URL.to_owned(),
             pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
         })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default (which verifies against the operating
+    /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
+    /// goes through the one HTTP client this replaces, so the options hold on all of them. It
+    /// follows the environment's proxy variables, so with one set the server sees the proxy's
+    /// address (see [`NetworkOptions`] § Proxies). The options replace any set before. Clones
+    /// made before this call keep their own connections, and every clone keeps sharing the pace.
+    ///
+    /// # Errors
+    /// [`SecEdgarError::InvalidInput`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, SecEdgarError> {
+        Ok(Self {
+            http: Self::build_http(&self.user_agent, &network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, sending `user_agent` and making its
+    /// connections as `network` says.
+    fn build_http(
+        user_agent: &str,
+        network: &NetworkOptions,
+    ) -> Result<reqwest::Client, SecEdgarError> {
+        client_builder(network)
+            .user_agent(user_agent)
+            .build()
+            .map_err(|e| {
+                // A User-Agent with characters a header cannot carry fails here.
+                SecEdgarError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
+            })
     }
 
     /// The same client sending its requests to other servers in place of
@@ -358,7 +392,7 @@ impl SecEdgarClient {
     async fn get_text(&self, url: &str) -> Result<String, SecEdgarError> {
         self.pacer.wait().await;
         let transport = |e: reqwest::Error| SecEdgarError::Http {
-            message: e.to_string(),
+            message: message_with_causes(&e),
         };
         let response = self.http.get(url).send().await.map_err(transport)?;
         let status = response.status();
@@ -423,6 +457,69 @@ fn base_url(text: &str) -> Result<String, SecEdgarError> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The HTTP client `with_network` builds sends the User-Agent the client was made with.
+    #[tokio::test]
+    async fn the_client_built_for_network_options_keeps_the_user_agent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = SecEdgarClient::new("Sample Company admin@example.com")
+            .unwrap()
+            .with_base_urls(&server.uri(), &server.uri())
+            .unwrap()
+            .with_network(NetworkOptions::default().with_connect_timeout(Duration::from_secs(5)))
+            .unwrap();
+
+        let _ = client.company_tickers().await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("user-agent").unwrap(),
+            "Sample Company admin@example.com"
+        );
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = SecEdgarClient::new("Sample Company admin@example.com")
+                .unwrap()
+                .with_base_urls(&url, &url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            let _ = client.company_tickers().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = SecEdgarClient::new("Sample Company admin@example.com")
+            .unwrap()
+            .with_base_urls(&url, &url)
+            .unwrap();
+
+        let error = client.company_tickers().await.unwrap_err();
+
+        assert!(
+            matches!(&error, SecEdgarError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn a_user_agent_needs_a_name_and_an_email() {

@@ -27,7 +27,7 @@ failures:
 
 ---- test_fetch_balances stdout ----
 USD balance: 1003456.78
-thread 'test_fetch_balances' panicked at rustrade-execution/tests/ibkr_execution.rs:512:9:
+thread 'test_fetch_balances' (33633) panicked at rustrade-execution/tests/ibkr_execution.rs:512:9:
 assertion `left == right` failed: account DU1234567 balance 1003456.78
   left: 1003456.78
  right: 0
@@ -57,7 +57,7 @@ class PublicLines(unittest.TestCase):
                 "test test_fetch_balances ... FAILED",
                 "test test_place_moo_order_premarket ... ignored, needs the pre-market",
                 "failures:",
-                "thread 'test_fetch_balances' panicked at "
+                "thread 'test_fetch_balances' (33633) panicked at "
                 "rustrade-execution/tests/ibkr_execution.rs:512:9",
                 "failures:",
                 "    test_fetch_balances",
@@ -75,6 +75,10 @@ class PublicLines(unittest.TestCase):
 
     def test_a_panic_message_on_the_same_line_is_cut(self):
         out = list(public_lines(["thread 'test_x' panicked at a/b.rs:1:2: price 101.5\n"]))
+        self.assertEqual(out, ["thread 'test_x' panicked at a/b.rs:1:2"])
+
+    def test_a_panic_without_a_thread_id_keeps_its_site(self):
+        out = list(public_lines(["thread 'test_x' panicked at a/b.rs:1:2:\n"]))
         self.assertEqual(out, ["thread 'test_x' panicked at a/b.rs:1:2"])
 
     def test_a_spawned_threads_panic_keeps_its_site(self):

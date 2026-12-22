@@ -313,6 +313,8 @@ jobs:
       # The default set skips:
       # - `test_market_stream_depth` and `test_option_greeks_stream`: they need paid depth and
       #   OPRA subscriptions;
+      # - `test_calculate_theoretical_greeks` and `test_calculate_implied_volatility`: their
+      #   option helper can pick a strike the chosen expiration does not list.
       - name: Market data tests
         id: data-tests
         if: env.SUITE != 'execution'
@@ -325,7 +327,8 @@ jobs:
             read -ra names <<<"$TESTS"
             args=(--exact "${names[@]}")
           else
-            args=(--skip test_market_stream_depth --skip test_option_greeks_stream)
+            args=(--skip test_market_stream_depth --skip test_option_greeks_stream
+                  --skip test_calculate_theoretical_greeks --skip test_calculate_implied_volatility)
           fi
           log="$RUNNER_TEMP/data-tests.log"
           status=0

@@ -12,9 +12,10 @@
 //! aggregate rate is the sum of theirs. The provider's limits are per key, not per client: a
 //! consumer driving several clients with one key should clone one client instead.
 
-use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
+use crate::exchange::http::{HttpClientSource, MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
 use crate::exchange::lse::error::{LseError, extract_refusal};
 use reqwest::header::{HeaderMap, HeaderValue};
+use rustrade_integration::protocol::network::NetworkOptions;
 use sha2::{Digest, Sha256};
 use std::{env, sync::Arc, time::Duration};
 use tokio::{
@@ -195,6 +196,9 @@ impl RequestGate {
 #[derive(Clone)]
 pub(crate) struct LseHttpCore {
     http: reqwest::Client,
+    client_source: HttpClientSource,
+    /// The auth header, kept so [`set_network`](Self::set_network) can build the client again.
+    headers: HeaderMap,
     base_url: String,
     pace: Duration,
     gate: Arc<RequestGate>,
@@ -243,26 +247,36 @@ impl LseHttpCore {
         key.set_sensitive(true);
         headers.insert(API_KEY_HEADER, key);
 
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
+        let network = NetworkOptions::default();
+        Ok(Self {
+            http: Self::build_http(&headers, &network)?,
+            client_source: HttpClientSource::Built(network),
+            headers,
+            base_url: base_url.into(),
+            pace: DEFAULT_PACE,
+            gate: Arc::new(RequestGate::new(DEFAULT_CONCURRENCY)),
+        })
+    }
+
+    /// The HTTP client every request goes through, sending `headers` and making its connections
+    /// as `network` says.
+    fn build_http(
+        headers: &HeaderMap,
+        network: &NetworkOptions,
+    ) -> Result<reqwest::Client, LseError> {
+        let builder = reqwest::Client::builder()
+            .default_headers(headers.clone())
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
-            // The key above is a client-wide default header, and reqwest strips only
+            // The key in `headers` is a client-wide default header, and reqwest strips only
             // `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and `WWW-Authenticate`
             // when a redirect crosses hosts -- a custom `x-api-key` survives the hop.
             // `set_sensitive` redacts `Debug` output and does nothing here. Without this line the
             // default `Policy::limited(10)` would forward the live key to any host the provider
             // names, which is precisely the invariant a caller-supplied base URL claims to hold.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-
-        Ok(Self {
-            http,
-            base_url: base_url.into(),
-            pace: DEFAULT_PACE,
-            gate: Arc::new(RequestGate::new(DEFAULT_CONCURRENCY)),
-        })
+            .redirect(reqwest::redirect::Policy::none());
+        Ok(network.apply_to_reqwest(builder).build()?)
     }
 
     /// Build a core for `base_url` with the key from [`API_KEY_ENV`].
@@ -284,8 +298,27 @@ impl LseHttpCore {
     /// Replace the HTTP client, dropping the auth header, timeouts and redirect policy with it.
     ///
     /// Callers exposing this must repeat those three obligations in their own documentation.
-    pub(crate) fn set_client(&mut self, client: reqwest::Client) {
+    ///
+    /// # Errors
+    /// [`LseError::Network`] if [`set_network`](Self::set_network) set an option before.
+    pub(crate) fn set_client(&mut self, client: reqwest::Client) -> Result<(), LseError> {
+        self.client_source.supply()?;
         self.http = client;
+        Ok(())
+    }
+
+    /// Build the HTTP client again, making its connections as `network` says, unless a client
+    /// was supplied and `network` sets nothing.
+    ///
+    /// # Errors
+    /// [`LseError::Network`] if a client was supplied and `network` sets an option;
+    /// [`LseError::Http`] if the client cannot be built.
+    pub(crate) fn set_network(&mut self, network: NetworkOptions) -> Result<(), LseError> {
+        if self.client_source.builds_for(&network)? {
+            self.http = Self::build_http(&self.headers, &network)?;
+            self.client_source = HttpClientSource::Built(network);
+        }
+        Ok(())
     }
 
     /// Replace the minimum delay between the starts of two requests.

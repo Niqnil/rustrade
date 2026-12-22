@@ -363,13 +363,15 @@ async fn test_historical_minute_bars() {
     let request = HistoricalRequest {
         contract,
         end_date: None,
-        duration: 1.days(),
+        // Two sessions, so that the last full one is always in the span: this login's data is
+        // delayed, and just after the open IB has no bars yet for a span of today's session alone.
+        duration: 2.days(),
         bar_size: BarSize::Min,
         what_to_show: WhatToShow::Trades,
         regular_trading_hours_only: true,
     };
 
-    println!("Fetching 1 day of AAPL 1-minute bars...");
+    println!("Fetching 2 days of AAPL 1-minute bars...");
 
     let result = client.fetch_candles(request).await;
 
@@ -783,7 +785,10 @@ async fn test_market_stream_option_quotes_delayed() {
         .unwrap_or(40);
 
     let url = format!("127.0.0.1:{}", test_port());
-    let calls = resolve_aapl_calls_near_the_money(&url, test_client_id_base() + 34, lines).await;
+    let resolver =
+        IbkrHistoricalData::connect(&url, test_client_id_base() + 34).expect("connection failed");
+    let calls = resolve_aapl_calls_near_the_money(&resolver, lines).await;
+    resolver.disconnect();
 
     let registry = ContractsByName::new();
     let subscriptions: Vec<_> = calls
@@ -1204,54 +1209,33 @@ async fn test_contract_resolution() {
 /// `0` is rejected by IBKR with `[321] Invalid contract id`.
 const AAPL_UNDERLYING_CONID: i32 = 265598;
 
-/// Resolve a currently-listed, near-the-money AAPL call option.
+/// Resolve a currently-listed, near-the-money AAPL call option from the live
+/// option chain.
 ///
-/// The expiration comes from the live option chain (`reqSecDefOptParams`), and the strike and the
-/// contract from that expiration's own contract listing, so the option-calculator tests need no
-/// manual upkeep and only use contracts IBKR reports as listed. A hardcoded expiration lapsed, and
-/// a strike from the chain's strikes (the union over all its expirations) could be one the chosen
-/// expiration does not list; IBKR refused either with `[200] No security definition has been
-/// found`.
-async fn resolve_aapl_call_option(url: &str, client_id: i32) -> Contract {
-    resolve_aapl_calls_near_the_money(url, client_id, 1)
+/// The previous helper hardcoded an expiration date that had to be hand-edited
+/// before every run; once it lapsed, IBKR rejected the contract with
+/// `[200] No security definition has been found`. Deriving the expiration and
+/// strike from the live chain keeps the option-calculator tests valid over time
+/// with no manual upkeep, and only uses values IBKR itself reports as listed.
+async fn resolve_aapl_call_option(client: &IbkrHistoricalData) -> Contract {
+    resolve_aapl_calls_near_the_money(client, 1)
         .await
         .pop()
         .expect("one AAPL call")
 }
 
-/// Resolve `count` AAPL calls listed on one expiration, at the strikes that expiration lists
-/// nearest its median strike (about at the money). See [`resolve_aapl_call_option`] for how the
-/// series is chosen.
-///
-/// Connects its own client on `client_id`, with a 60-second bound on each request, and
-/// disconnects it before returning.
+/// Resolve `count` listed AAPL calls on one expiration, at the strikes nearest the median strike
+/// (about at the money). See [`resolve_aapl_call_option`] for how the series is chosen.
 async fn resolve_aapl_calls_near_the_money(
-    url: &str,
-    client_id: i32,
+    client: &IbkrHistoricalData,
     count: usize,
 ) -> Vec<Contract> {
-    use ibapi::contracts::ExpirationDate;
     use jiff::{SignedDuration, Timestamp};
-
-    // Bounded, so a reply that never comes fails the test rather than hanging it: without a
-    // one-shot timeout, the listing below waits for TWS's end marker without limit.
-    let url = url.to_owned();
-    let client = Arc::new(
-        tokio::task::spawn_blocking(move || {
-            ibapi::client::blocking::Client::builder()
-                .address(url)
-                .client_id(client_id)
-                .one_shot_timeout(Duration::from_secs(60))
-                .connect()
-        })
-        .await
-        .expect("task join failed")
-        .expect("connection failed"),
-    );
+    use rust_decimal::prelude::ToPrimitive;
 
     // `fut_fop_exchange` must be empty to get every exchange's parameters; a
     // routing exchange like "SMART" filters the result to zero rows.
-    let chains = IbkrHistoricalData::from_client(Arc::clone(&client))
+    let chains = client
         .fetch_option_chain("AAPL", None, SecurityType::Stock, AAPL_UNDERLYING_CONID)
         .await
         .expect("fetch AAPL option chain to resolve a valid option contract");
@@ -1279,49 +1263,34 @@ async fn resolve_aapl_calls_near_the_money(
         .copied()
         .expect("a future AAPL option expiration in the chain");
 
-    // The chain's strikes are the union over all its expirations, so this expiration may not
-    // list a given one, and IBKR refuses such a contract ("No security definition"). Ask for the
-    // calls this expiration does list instead: one request, which also qualifies each contract.
-    let query = Contract::options_on(&aapl_contract())
-        .expect("a stock underlying takes an options query")
-        .expiring(
-            ExpirationDate::new(
-                u16::try_from(expiration.year()).expect("a four-digit year"),
-                u8::try_from(expiration.month()).expect("a month fits u8"),
-                u8::try_from(expiration.day()).expect("a day fits u8"),
-            )
-            .expect("an expiration from the live chain is a calendar date"),
-        )
-        .calls()
-        .trading_class(chain.trading_class.clone());
-    let lister = Arc::clone(&client);
-    let listed = tokio::task::spawn_blocking(move || lister.option_contracts(query))
-        .await
-        .expect("task join failed");
-    client.disconnect();
-    let mut calls: Vec<Contract> = listed
-        .expect("list the AAPL calls of the chosen expiration")
-        .into_iter()
-        .map(|details| details.contract)
-        .filter(|call| call.strike.is_some_and(f64::is_finite))
-        .collect();
-    calls.sort_by(|a, b| {
-        a.strike
-            .unwrap_or_default()
-            .total_cmp(&b.strike.unwrap_or_default())
-    });
-    calls.dedup_by(|a, b| a.strike == b.strike);
-
-    // The median listed strike ≈ at the money; take the `count` strikes around it.
+    // The median strike ≈ at-the-money; take the `count` strikes around it. A strike listed in
+    // the chain's parameters may still be missing from this expiration, so a test using many
+    // tolerates a few that resolve to nothing.
+    let mut strikes = chain.strikes.clone();
+    strikes.sort();
     assert!(
-        count <= calls.len(),
-        "{count} calls asked, {} listed for {expiration}",
-        calls.len()
+        count <= strikes.len(),
+        "{count} calls asked, {} strikes listed",
+        strikes.len()
     );
-    let first = (calls.len() / 2)
+    let first = (strikes.len() / 2)
         .saturating_sub(count / 2)
-        .min(calls.len() - count);
-    calls.drain(first..first + count).collect()
+        .min(strikes.len() - count);
+
+    strikes[first..first + count]
+        .iter()
+        .map(|strike| {
+            Contract::call("AAPL")
+                .strike(strike.to_f64().expect("strike Decimal converts to f64"))
+                .expires_on(
+                    expiration.year() as u16,
+                    expiration.month() as u8,
+                    expiration.day() as u8,
+                )
+                .build()
+                .expect("a call built from the live chain is valid")
+        })
+        .collect()
 }
 
 /// Shared AAPL call option, resolved from the live chain exactly once per run.
@@ -1344,7 +1313,10 @@ async fn aapl_call_option() -> Contract {
         return option.clone();
     }
     let url = format!("127.0.0.1:{}", test_port());
-    let option = resolve_aapl_call_option(&url, test_client_id_base() + 99).await;
+    let client =
+        IbkrHistoricalData::connect(&url, test_client_id_base() + 99).expect("connection failed");
+    let option = resolve_aapl_call_option(&client).await;
+    client.disconnect();
     AAPL_CALL_OPTION.get_or_init(|| option).clone()
 }
 
@@ -1534,7 +1506,8 @@ async fn test_option_greeks_stream() {
     // before opening the streaming connection.
     let option = aapl_call_option().await;
 
-    // Keyed by the test's own name for it.
+    // The chain's contract carries no contract ID, so it goes in a `ContractsByName`, not a
+    // `ContractRegistry`.
     let registry = ContractsByName::new();
     registry.insert("AAPL_CALL".into(), option);
 

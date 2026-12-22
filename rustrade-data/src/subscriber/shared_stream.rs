@@ -128,7 +128,8 @@ where
 
         // Taken through the generic path, though no sharing provider fetches initial snapshots
         // today, so a future kind that needs one is not silently ignored.
-        let initial_snapshots = SnapFetcher::fetch_snapshots(subscriptions).await?;
+        let initial_snapshots =
+            SnapFetcher::fetch_snapshots(subscriber.network(), subscriptions).await?;
 
         let (ws_sink_tx, _unread) = mpsc::unbounded_channel();
 

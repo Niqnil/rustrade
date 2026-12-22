@@ -633,7 +633,8 @@ pub enum EndReason {
     /// [`OpenRefusal::WouldTakeLiquidity`](crate::error::OpenRefusal::WouldTakeLiquidity).
     PostOnlyWouldTake,
     /// The market could no longer price a held order that the venue had accepted, as when a
-    /// quote arrived with only the other side of the book.
+    /// quote arrived with only the other side of the book, or an option's bar with a spread that
+    /// leaves no bid above zero for a sell.
     ///
     /// Reported by a simulated venue, as a cancel, which has no live counterpart: a live venue
     /// does not hold an order for data.

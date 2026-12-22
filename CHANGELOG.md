@@ -17,18 +17,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
   leave an open order or a position. The log is public, so it shows only test names, results and
   where a test panicked: no account figures or market data.
+- **`EndOfDay::candle_with_closing_spread`: a ThetaData daily candle with its closing bid/ask
+  spread** (`rustrade-data`, #1286). It returns the end-of-day candle with `spread` set to the
+  closing NBBO's ask minus bid, so a simulated venue under `SimFillConfig::BidAsk` charges a taker
+  half of it. The spread is at most twice the close, so the bid at the close is never below zero,
+  and `None` when the NBBO has no ask or is crossed. `EndOfDay::candle` still carries no spread.
+- **Network options on the IBKR market data and historical clients and the Databento live client**
+  (`rustrade-data`, `rustrade-integration`, #1309). `IbkrStreamConfig::with_network` and
+  `IbkrHistoricalDataConfig::with_network` take a local address and a connect timeout, applied on
+  reconnects too, and refuse a TLS configuration, since the connection to TWS/Gateway is plain TCP.
+  `DatabentoLive::new_with` and `from_env_with` take a connect timeout, in place of the `databento`
+  client's 10 s and rounded up to whole seconds, which is all that client counts, and refuse the
+  other two, which it offers no way to set. A refused option is an `UnsupportedNetworkOption`, or
+  the new `DataError::UnsupportedNetworkOption` where the client connects as it is built;
+  `NetworkOption` is now ordered and serialisable. `NetworkOptions::connect_tcp_blocking` takes an
+  IPv6 address in brackets (`[::1]`).
+- **Network options on the market data streams** (`rustrade-data`, #1309).
+  `WebSocketSubscriber::with_network`, `AlpacaSubscriber::with_network`,
+  `MassiveSubscriber::with_network`, `LseSubscriber::with_network` and
+  `DynamicSubscribers::with_network` take a `NetworkOptions`: a local address that every connection
+  of a stream connects from, its reconnects included, a TLS configuration in place of the default,
+  and a connect timeout in place of the connector's. A stream's initial order book snapshots over
+  HTTP (Binance spot and USD-margined futures) are fetched with the same options as its socket,
+  except that they follow the environment's proxy variables and the socket does not.
 - **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
   SEC EDGAR reader does for its releases, so releases from another source can be timed the same
   way before they are merged with those. Early closes are not known to it.
-- **WebSocket connect options: a caller's TLS and a local address** (`rustrade-integration`,
-  #1291, #1292). `protocol::websocket::connect_with(request, &ConnectOptions)` takes the connect
-  timeout, a `tokio_tungstenite::Connector` to use for `wss://` in place of the system's trust
-  store (another root store, a client certificate), and a local address to connect from, for a
-  venue that accepts an API key only from listed addresses. A local address also restricts the
-  connection to its address family: `0.0.0.0` connects over IPv4 only without choosing the
-  address. `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
-  market-data streams, REST clients and SDK-based clients do not take these options yet.
+- **Network options: a local address, a caller's TLS and a connect timeout**
+  (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local
+  address to connect from, for a venue that accepts an API key only from listed addresses; a
+  rustls `ClientConfig` to use in place of the system's trust store (another root store, a client
+  certificate); and a connect timeout. A local address also restricts connections to its address
+  family: `0.0.0.0` connects over IPv4 only without choosing the address.
+  `protocol::websocket::connect_with(request, &NetworkOptions)` applies all three to a WebSocket
+  (`protocol::websocket::dial` is its TCP dial, for a client that finishes the handshake itself),
+  and `NetworkOptions::apply_to_reqwest` applies them to a reqwest client builder. Both offer only
+  `http/1.1` over ALPN when the TLS configuration lists any protocol, since neither speaks HTTP/2
+  (`NetworkOptions::http1_tls` gives a client that takes the configuration itself the same one). A
+  client that cannot apply a set option is to refuse it when built, with
+  `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
+  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The entries
+  here say which clients and streams take the options. There is no proxy option: REST clients
+  follow the environment's proxy variables, as reqwest does by default, and WebSockets connect
+  directly. `RestClient`'s `http_client` field can be set to a client built with
+  `apply_to_reqwest`.
+- **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
+  `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
+  `NetworkOptions`: a local address that every connection of the client is made from (REST, the
+  spot WebSocket API, the margin account stream), a TLS configuration in place of the client's own
+  post-quantum one, and, on margin, a connect timeout. An option a client cannot apply is
+  refused, with `UnsupportedNetworkOption`, when it is set: the spot client refuses the connect
+  timeout, since binance-sdk ends every WebSocket handshake at a fixed 10 s.
+- **Network options on the IBKR execution client** (`rustrade-execution`, `rustrade-integration`,
+  #1309). `IbkrConfig::with_network` takes a `NetworkOptions`: a local address that the connection to
+  TWS/Gateway is made from, for a Gateway that accepts API clients only from listed addresses (a
+  reconnect keeps it), and a connect timeout on the TCP connect. TLS is refused with
+  `UnsupportedNetworkOption`, since the connection is plain TCP. `IbkrConfig::network` reads them
+  back; they are not serialised. With neither set, `ibapi` opens the connection as before.
+  `NetworkOptions::connect_tcp_blocking` is the blocking dial they use, for a client whose
+  transport is a `std` socket.
+- **Network options on the Alpaca execution client** (`rustrade-execution`, #1309).
+  `AlpacaConfig::with_network` takes a `NetworkOptions`, and the client applies all three options
+  to its REST requests and to the account stream's WebSocket, reconnects included: a local address
+  that every connection is made from, a TLS configuration in place of the default, and a connect
+  timeout. On REST, the connect timeout replaces the client's own 5 s bound on connecting, within
+  `request_timeout`; on the WebSocket, it bounds the whole connection. `AlpacaConfig::network`
+  reads them back; they are not deserialised.
+- **`HyperliquidConfig::with_network` refuses every network option** (`rustrade-execution`,
+  #1309). `hyperliquid_rust_sdk` opens the Hyperliquid client's connections itself, with no way to
+  set the local address, TLS configuration or connect timeout on its WebSocket, so any option set
+  is refused with `UnsupportedNetworkOption`, as the other clients refuse one they cannot apply.
+  With none set, the config is returned unchanged.
+- **Network options on the Cboe, US Treasury, Federal Reserve, Alpha Vantage and SEC EDGAR
+  clients** (`rustrade-data`, #1309). Each client's `with_network` takes a `NetworkOptions` and
+  rebuilds its HTTP client with them, keeping its User-Agent, timeouts and redirect policy: a local
+  address that every request connects from, a TLS configuration in place of the default, and a
+  connect timeout in place of 10 s. The base URL and the request pace are kept.
+- **Network options on Hyperliquid's REST reads** (`rustrade-data`, feature `hyperliquid`, #1309).
+  `HyperliquidHistoricalData::with_network` takes a `NetworkOptions`, and
+  `HyperliquidMeta::fetch_with` reads the market metadata as `fetch` does with one: a local address
+  that every request connects from, a TLS configuration in place of the default, and a connect
+  timeout.
+- **Network options on the Alpaca data, Massive, IBKR Flex, Databento and ThetaData clients**
+  (`rustrade-data`, #1309). `AlpacaRestClient`, `AlpacaOptionsClient`, `MassiveRestClient`,
+  `IbkrFlexClient`, `DatabentoHistorical` and `ThetaDataClient` each gain `with_network`, which takes
+  a `NetworkOptions` and rebuilds the client's HTTP client with them: a local address that every
+  request connects from, a TLS configuration in place of the default, and a connect timeout. Each
+  keeps its credentials, timeouts, redirect policy and base URL. `ThetaDataClient` keeps the
+  options through `with_base_url` and `with_read_timeout`, called in either order; its TLS
+  configuration applies only to an `https` base URL. The Alpaca credential headers are now marked
+  sensitive.
 - **`ConnectivityError::Closed`, a connection closed for good** (`rustrade-execution`, #1271). The
   client was shut down or gave up reconnecting, after a request may have been written: its outcome
   is unknown, as for any `Connectivity` error, so an open stays tracked and is settled by a lookup,
@@ -132,12 +211,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `load_trades_from_dbn` and `load_quotes_from_dbn` no longer read DBZ**, the format that
+  came before DBN (`rustrade-data`, #1338). It was never documented, but such a file used to load. It
+  now gives a `Decode` error; convert it to DBN first.
+- **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
+  `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
+  rustls's default order puts first among the classical groups from 0.23.48. From rustls 0.23.49
+  the second key share a client sends to a server it has no record of is its first classical
+  group's, so the default order would generate a SECP384R1 key for it. X25519's share is already
+  part of the hybrid one. With rustls 0.23.48 the shares first sent to such a server are unchanged.
+  A server that picks a classical group by the client's order, over TLS 1.2 included, now picks
+  X25519 rather than SECP384R1.
+
+- **BREAKING: `IbkrHistoricalDataConfig` carries network options, so it is no longer `Copy`,
+  `PartialEq` or `Eq`** (`rustrade-data`, feature `ibkr`, #1309). Clone it where it was copied.
+- **BREAKING: `WebSocketSubscriber` carries network options, so it is no longer a unit struct**
+  (`rustrade-data`, #1309). Write `WebSocketSubscriber::default()` (or `new()`) where
+  `WebSocketSubscriber` was a value. It no longer derives `Copy`, `PartialEq`, `Eq`,
+  `PartialOrd`, `Ord`, `Hash`, `Serialize` or `Deserialize`, since a TLS configuration has none of
+  them. The `Subscriber` trait gains a required `network(&self) -> &NetworkOptions`,
+  `SnapshotFetcher::fetch_snapshots` takes the stream's subscriber's `&NetworkOptions` first, and
+  `init_multi_order_book_l2_manager` takes the `WebSocketSubscriber` its batches subscribe through
+  as its first argument.
+- **BREAKING: Hyperliquid's historical candles no longer go through `hyperliquid_rust_sdk`**
+  (`rustrade-data`, feature `hyperliquid`, #1309). `HyperliquidHistoricalData` reads Hyperliquid's
+  `candleSnapshot` from its info endpoint with the crate's own HTTP client, so `rustrade-data` no
+  longer depends on `hyperliquid_rust_sdk` (nor, through it, on `ethers` and a second `reqwest`).
+  Each request is now abandoned after 30 seconds. `HyperliquidHistoricalData::new` is no longer
+  `async` (drop the `.await`), and `from_client` is removed (use `new` and `with_network`). A
+  refused candle request's error carries the status and the start of what Hyperliquid sent, and a
+  failed one its cause, such as a timeout or a refused connection.
+  `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
+  and `Decode` (a response that is not the metadata), which were `Http` before.
+- **BREAKING: `HyperliquidHistoricalData::fetch_candles` refuses a range reaching past the newest
+  5,000 candles** (`rustrade-data`, #1323), all that Hyperliquid can be relied on to serve. It
+  returned the newest 5,000 as if they were the whole range, or nothing for a range wholly older.
+  The error is the new `DataError::HistoryNotAvailable`, whose `earliest` is a start that is served.
+  A coin listed so recently that it has fewer candles still succeeds. Telling the two apart costs a
+  second request when a range that starts more than 2,500 intervals ago comes back without its first
+  candle.
+- **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
+  both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
+  `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP
+  client with them (a local address that every request connects from, a TLS configuration in place
+  of the default, and a connect timeout), keeping the base URL, pace and, for LSE, the key,
+  timeouts and redirect policy. A client supplied with `with_client` and an option set do not
+  combine, in either order: the options cannot reach the supplied client, and a client built for
+  them would drop it. Both refuse that with the new `BinanceDataError::Network` and
+  `LseError::Network` variants, which carry the `UnsupportedNetworkOption`; options that set
+  nothing keep a supplied client. A caller of `with_client` adds `?` (or `.expect(..)` where no
+  options are set). `BinanceDataError` is not `#[non_exhaustive]`, so an exhaustive match on it
+  needs the new arm.
 - **BREAKING: `SecEdgarClient::earnings_releases` takes the company's CIKs as a slice**
   (`rustrade-data`, feature `sec-edgar`, #1297). A company that reorganised under a new holding
   company files under a new CIK from the succession on, with its earlier releases under the old
   one. Pass both to read across the succession: the client merges their filing indices before
   pairing each release with its 10-Q or 10-K, so a release filed under one CIK pairs with a report
   filed under the other, which separate calls would miss. A caller with one CIK passes `&[cik]`.
+  Pass only CIKs of one company on one fiscal calendar: with periods that end on different dates, a
+  release can be missing or paired with the other CIK's period, with no error.
 
 - **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
   `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are
@@ -223,8 +355,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration built once per process on the process-default rustls `CryptoProvider`, or
   aws-lc-rs when none is installed before the first `wss://` connect. **A host with no readable
   CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
-  as its REST requests already did: install the system's CA bundle, or pass a connector with
-  `ConnectOptions::with_tls`.
+  as its REST requests already did: install the system's CA bundle, or pass a TLS configuration
+  with `NetworkOptions::with_tls`.
 - **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
@@ -278,14 +410,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
 
+- **`binance-sdk` 81.2.0 → 83.0.0** (`rustrade-execution`, `binance` feature, #1330). The SDK
+  corrects the type of a margin order's borrowed amount, which the clients already read for
+  themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
+  are unchanged, so the requests the clients send are too. An application that depends on
+  `binance-sdk` directly must move to the same version.
+
 ### Fixed
 
+- **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
+  #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
+  bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
+  build with a failed assertion. Such a bid is now no bid, as it already was for an option's quotes,
+  and the order is cancelled with `EndReason::Unpriceable`, whichever fill model prices it. A held
+  option buy on such a bar meets a book with only an ask, so under `MidpointFillModel` it now pays
+  the ask rather than the bar's price, as an order arriving to a one-sided book does. Other
+  instruments keep the documented behaviour, since some do trade below zero.
+- **Databento failures that were hidden now reach the caller** (`rustrade-data`, #1338):
+  - `load_trades_from_dbn` and `load_quotes_from_dbn` took the end of a file for the end of its data,
+    so a file cut short loaded as if it were complete. One that ends part way through a record or a
+    compressed frame now gives a `Decode` error as its last item. A file cut exactly between two
+    records, or between two compressed frames, still cannot be told from a complete one.
+  - An error the live gateway reports, such as a refused subscription, was only logged. It is now an
+    error item of `DatabentoLive`'s stream, with the kind that matches its code, and the stream goes
+    on.
+  - A live gateway that closes the connection ended the stream without an error. The stream's last
+    item is now a `Network` error, so a live stream no longer ends without one.
+  - The `fetch_*_stream` methods end after a decoder error, and the file iterators after one that
+    stops the decoder, such as a damaged record. Polled on, they repeated it without end. A record of
+    another type in a file is still an error item that the iterator goes on from.
+- **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
+  (`rustrade-data`, #1333). An authentication that timed out was a
+  `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
+  contains "authentication". It is now `Network`, to be retried with backoff. A rejected key is
+  still `Authentication`.
+- **Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1335). The kind says
+  whether to retry, and these said the wrong thing:
+  - A live record that cannot be decoded was `Network`; it is `Decode`. An error receiving live
+    records now also ends the stream, as `DatabentoLive::start` documented: before, polling on
+    after such a record gave the same error without end.
+  - An I/O error on a live connection, such as a broken pipe or a failed DNS lookup, could be `Api`;
+    it is `Network`.
+  - A live gateway that closes the connection during the login was `Authentication`, or `Api` if it
+    closed before the login began; it is `Network`.
+  - A historical download cut off part way was `Decode` from the `fetch_*_stream` methods, and could
+    be `Api` from the others; it is `Network`.
+  - A local DBN file with a header cut short was `Network`; it is `Decode`. One that cannot be opened
+    or read is `Api`, whatever words its path contains.
+
+- **More Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1339), by their
+  type or HTTP status rather than by words in their message:
+  - `Network`: a historical request that fails on the way, such as a connection closed before the
+    response, and a 408 or 5xx status, which is a failure on Databento's side.
+  - `Authentication`: an API key that is missing or malformed, and a key the historical API rejects.
+    A 403 status is `Api`, since the key is valid but has no permission for the request.
+  - `RateLimit`: a 429 status.
 - **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
   feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
   8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
   the new `SecEdgarError::SuccessionGap`, naming the CIK, the notice and its filing date. It used
   to return only the releases since the succession, which looked complete. Retry with the
   predecessor's CIK added, or with the range starting on the notice's filing date.
+
+- **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
+  Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
+  messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
+  sending request for url (..)", or "HTTP request timed out" for a `SocketError`'s timeout. The cause
+  (a timeout, a refused connection, a failed TLS handshake) now follows.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
