@@ -139,8 +139,8 @@ impl HyperliquidHistoricalData {
     /// moves on by one interval with each new candle, so leave some room when asking again.
     ///
     /// Hyperliquid may still hold a few older candles, and sends them for a range that also ends
-    /// early enough. Such a range succeeds when it is complete, but do not count on it: `earliest` can be one of
-    /// those candles too, and a range that ends later then needs a later start.
+    /// early enough. Such a range succeeds when it is complete, but do not count on it: `earliest`
+    /// can be one of those candles too, and a range that ends later then needs a later start.
     ///
     /// A coin with fewer than 5,000 candles has lost none, so a range starting before its first one
     /// succeeds with the candles there are. Hyperliquid does not say which of the two it is, so a
@@ -242,8 +242,8 @@ impl HyperliquidHistoricalData {
             })
     }
 
-    /// Refuse a `response` that lacks the start of the range `request` asked for because Hyperliquid
-    /// does not serve those candles, rather than because the coin has none that old.
+    /// Refuse a `response` that lacks the start of the range `request` asked for because
+    /// Hyperliquid does not serve those candles, rather than because the coin has none that old.
     async fn ensure_not_cut(
         &self,
         request: &HistoricalRequest,
