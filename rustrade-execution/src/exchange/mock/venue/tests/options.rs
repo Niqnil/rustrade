@@ -6,7 +6,7 @@ use crate::{
     client::mock::TimeInForceRules,
     expiry::LongOptionExpiry,
     fee::PerContractFeeModel,
-    fill::{BarShare, RestingLiquidity},
+    fill::{BarShare, LastPriceFillModel, MidpointFillModel, RestingLiquidity},
     market::MarketTrade,
     order::{
         TimeInForceKind,
@@ -1202,6 +1202,127 @@ fn a_lapsing_option_expired_before_the_clock_first_moves_lapses_without_a_price(
 // Secured shorts: collateral held while a short is open, released on buyback, spent or released
 // at expiry.
 // -------------------------------------------------------------------------------------------
+
+/// A bar's spread is measured at its close, so around the open, which prices a held order, it can
+/// put the bid at or below zero. For an option that is no bid, so a held sell has no one to sell to
+/// and is cancelled, whichever model prices it, rather than filled below zero or at the bare open.
+#[test]
+fn a_held_option_sell_is_cancelled_where_the_bars_spread_leaves_no_positive_bid() {
+    let models = [
+        SimFillConfig::BidAsk(BidAskFillModel),
+        SimFillConfig::LastPrice(LastPriceFillModel),
+        SimFillConfig::Midpoint(MidpointFillModel),
+    ];
+    for model in models {
+        for spread in ["0.40", "0.10"] {
+            let (mut venue, bar) = venue_long_an_option(model, Some(spread));
+            let outcome = venue.open_order(option_request(Side::Sell, "1", None));
+            assert!(venue.account.orders().holds(&option_name()), "{outcome:?}");
+            let before = totals(&venue, usd());
+
+            let events = venue.apply_market(&option_name(), bar, time(4));
+
+            let case = format!("{model:?} with spread {spread}");
+            assert!(trades(&events).is_empty(), "{case}: {events:?}");
+            match &order_of(events.last().unwrap()).state {
+                OrderState::Inactive(InactiveOrderState::Cancelled(cancelled)) => {
+                    assert_eq!(cancelled.reason, Some(EndReason::Unpriceable), "{case}");
+                }
+                other => panic!("{case}: expected a cancel, got: {other:?}"),
+            }
+            assert_eq!(totals(&venue, usd()), before, "{case}");
+            assert_eq!(option_position(&venue), Some(d("1")), "{case}");
+        }
+    }
+}
+
+/// What a held option order still trades at beside the case above: a bid above zero, the open where
+/// the bar has no spread, and for a buy where there is no bid, the ask, or the open under the model
+/// that reads the last price.
+#[test]
+fn a_held_option_order_fills_where_the_bar_gives_its_side_a_price() {
+    let bid_ask = SimFillConfig::BidAsk(BidAskFillModel);
+    let midpoint = SimFillConfig::Midpoint(MidpointFillModel);
+    let last_price = SimFillConfig::LastPrice(LastPriceFillModel);
+    for (model, side, spread, expected) in [
+        (bid_ask, Side::Sell, Some("0.08"), "0.01"),
+        (bid_ask, Side::Sell, None, "0.05"),
+        (bid_ask, Side::Buy, Some("0.40"), "0.25"),
+        (midpoint, Side::Buy, Some("0.40"), "0.25"),
+        (midpoint, Side::Buy, Some("0.08"), "0.05"),
+        (last_price, Side::Buy, Some("0.40"), "0.05"),
+    ] {
+        let (mut venue, bar) = venue_long_an_option(model, spread);
+        let _ = venue.open_order(option_request(side, "1", None));
+
+        let events = venue.apply_market(&option_name(), bar, time(4));
+
+        let trades = trades(&events);
+        assert_eq!(
+            trades.len(),
+            1,
+            "a {side:?} under {model:?} with spread {spread:?}: {events:?}"
+        );
+        assert_eq!(
+            trades[0].price,
+            d(expected),
+            "a {side:?} under {model:?} with spread {spread:?}"
+        );
+    }
+}
+
+/// A limit order held on a stale market meets the same market: with no bid there is no midpoint, so
+/// a buy fills at the ask.
+#[test]
+fn a_held_option_limit_buy_fills_at_the_ask_where_the_bars_spread_leaves_no_positive_bid() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.fill_model = SimFillConfig::Midpoint(MidpointFillModel);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"));
+    let plain = MarketObservation::new(traded("0.20")).with_bar(Some(bar));
+    let _ = venue.apply_market(&option_name(), plain, time(2));
+    advance(&mut venue, time(13));
+    let _ = venue.open_order(limit(option_name(), Side::Buy, "0.30", "1", "waiting"));
+    assert!(venue.account.orders().holds(&option_name()));
+
+    let spread = Some(d("0.40"));
+    let fresh = MarketObservation::new(MarketSnapshot::from_price_and_spread(d("0.20"), spread))
+        .with_bar(Some(bar.with_spread(spread)));
+    let events = venue.apply_market(&option_name(), fresh, time(14));
+
+    let trades = trades(&events);
+    assert_eq!(trades.len(), 1, "{events:?}");
+    assert_eq!(trades[0].price, d("0.25"));
+}
+
+/// A venue that holds market orders for the next bar and is long one option at `time(3)`, and the
+/// next bar to feed it: open 0.05, close 0.20, with `spread` at its close.
+fn venue_long_an_option(
+    model: SimFillConfig,
+    spread: Option<&str>,
+) -> (SimulatedVenue, MarketObservation) {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.fill_model = model;
+    });
+    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"));
+    let plain = MarketObservation::new(traded("0.20")).with_bar(Some(bar));
+    let _ = venue.apply_market(&spy_name(), MarketObservation::new(traded("100")), time(2));
+    let _ = venue.apply_market(&option_name(), plain, time(2));
+    buy(&mut venue, "1");
+    let _ = venue.apply_market(&option_name(), plain, time(3));
+    assert_eq!(option_position(&venue), Some(d("1")));
+
+    // The snapshot a driver sends beside the bar: the close, with the spread around it.
+    let spread = spread.map(d);
+    let next = MarketObservation::new(MarketSnapshot::from_price_and_spread(d("0.20"), spread))
+        .with_bar(Some(bar.with_spread(spread)));
+    (venue, next)
+}
 
 /// Sets the account's opening balances to `usd` and `spy`.
 pub(super) fn funds(usd_balance: &str, spy_balance: &str) -> impl FnOnce(&mut MockExecutionConfig) {

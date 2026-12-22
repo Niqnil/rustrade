@@ -10,7 +10,7 @@ use crate::{
     exchange::{
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
-            read_body_capped,
+            message_with_causes, read_body_capped,
         },
         new_york,
         pacer::Pacer,
@@ -131,7 +131,10 @@ impl SecEdgarClient {
             .build()
             .map_err(|e| {
                 // A User-Agent with characters a header cannot carry fails here.
-                SecEdgarError::invalid_input(format!("building the HTTP client: {e}"))
+                SecEdgarError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
             })
     }
 
@@ -389,7 +392,7 @@ impl SecEdgarClient {
     async fn get_text(&self, url: &str) -> Result<String, SecEdgarError> {
         self.pacer.wait().await;
         let transport = |e: reqwest::Error| SecEdgarError::Http {
-            message: e.to_string(),
+            message: message_with_causes(&e),
         };
         let response = self.http.get(url).send().await.map_err(transport)?;
         let status = response.status();
@@ -499,6 +502,23 @@ mod tests {
         .await;
 
         assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = SecEdgarClient::new("Sample Company admin@example.com")
+            .unwrap()
+            .with_base_urls(&url, &url)
+            .unwrap();
+
+        let error = client.company_tickers().await.unwrap_err();
+
+        assert!(
+            matches!(&error, SecEdgarError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
     }
 
     #[test]

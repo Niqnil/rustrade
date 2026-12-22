@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A new flat check (`rustrade-execution`'s `ibkr_paper_flat` test) fails the run when the tests
   leave an open order or a position. The log is public, so it shows only test names, results and
   where a test panicked: no account figures or market data.
+- **`EndOfDay::candle_with_closing_spread`: a ThetaData daily candle with its closing bid/ask
+  spread** (`rustrade-data`, #1286). It returns the end-of-day candle with `spread` set to the
+  closing NBBO's ask minus bid, so a simulated venue under `SimFillConfig::BidAsk` charges a taker
+  half of it. The spread is at most twice the close, so the bid at the close is never below zero,
+  and `None` when the NBBO has no ask or is crossed. `EndOfDay::candle` still carries no spread.
 - **Network options on the IBKR market data and historical clients and the Databento live client**
   (`rustrade-data`, `rustrade-integration`, #1309). `IbkrStreamConfig::with_network` and
   `IbkrHistoricalDataConfig::with_network` take a local address and a connect timeout, applied on
@@ -206,6 +211,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `load_trades_from_dbn` and `load_quotes_from_dbn` no longer read DBZ**, the format that
+  came before DBN (`rustrade-data`, #1338). It was never documented, but such a file used to load. It
+  now gives a `Decode` error; convert it to DBN first.
+- **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
+  `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
+  rustls's default order puts first among the classical groups from 0.23.48. From rustls 0.23.49
+  the second key share a client sends to a server it has no record of is its first classical
+  group's, so the default order would generate a SECP384R1 key for it. X25519's share is already
+  part of the hybrid one. With rustls 0.23.48 the shares first sent to such a server are unchanged.
+  A server that picks a classical group by the client's order, over TLS 1.2 included, now picks
+  X25519 rather than SECP384R1.
+
 - **BREAKING: `IbkrHistoricalDataConfig` carries network options, so it is no longer `Copy`,
   `PartialEq` or `Eq`** (`rustrade-data`, feature `ibkr`, #1309). Clone it where it was copied.
 - **BREAKING: `WebSocketSubscriber` carries network options, so it is no longer a unit struct**
@@ -226,6 +243,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed one its cause, such as a timeout or a refused connection.
   `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
   and `Decode` (a response that is not the metadata), which were `Http` before.
+- **BREAKING: `HyperliquidHistoricalData::fetch_candles` refuses a range reaching past the newest
+  5,000 candles** (`rustrade-data`, #1323), all that Hyperliquid can be relied on to serve. It
+  returned the newest 5,000 as if they were the whole range, or nothing for a range wholly older.
+  The error is the new `DataError::HistoryNotAvailable`, whose `earliest` is a start that is served.
+  A coin listed so recently that it has fewer candles still succeeds. Telling the two apart costs a
+  second request when a range that starts more than 2,500 intervals ago comes back without its first
+  candle.
 - **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
   both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
   `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP
@@ -244,6 +268,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one. Pass both to read across the succession: the client merges their filing indices before
   pairing each release with its 10-Q or 10-K, so a release filed under one CIK pairs with a report
   filed under the other, which separate calls would miss. A caller with one CIK passes `&[cik]`.
+  Pass only CIKs of one company on one fiscal calendar: with periods that end on different dates, a
+  release can be missing or paired with the other CIK's period, with no error.
 
 - **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
   `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are
@@ -384,14 +410,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
 
+- **`binance-sdk` 81.2.0 → 83.0.0** (`rustrade-execution`, `binance` feature, #1330). The SDK
+  corrects the type of a margin order's borrowed amount, which the clients already read for
+  themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
+  are unchanged, so the requests the clients send are too. An application that depends on
+  `binance-sdk` directly must move to the same version.
+
 ### Fixed
 
+- **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
+  #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
+  bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
+  build with a failed assertion. Such a bid is now no bid, as it already was for an option's quotes,
+  and the order is cancelled with `EndReason::Unpriceable`, whichever fill model prices it. A held
+  option buy on such a bar meets a book with only an ask, so under `MidpointFillModel` it now pays
+  the ask rather than the bar's price, as an order arriving to a one-sided book does. Other
+  instruments keep the documented behaviour, since some do trade below zero.
+- **Databento failures that were hidden now reach the caller** (`rustrade-data`, #1338):
+  - `load_trades_from_dbn` and `load_quotes_from_dbn` took the end of a file for the end of its data,
+    so a file cut short loaded as if it were complete. One that ends part way through a record or a
+    compressed frame now gives a `Decode` error as its last item. A file cut exactly between two
+    records, or between two compressed frames, still cannot be told from a complete one.
+  - An error the live gateway reports, such as a refused subscription, was only logged. It is now an
+    error item of `DatabentoLive`'s stream, with the kind that matches its code, and the stream goes
+    on.
+  - A live gateway that closes the connection ended the stream without an error. The stream's last
+    item is now a `Network` error, so a live stream no longer ends without one.
+  - The `fetch_*_stream` methods end after a decoder error, and the file iterators after one that
+    stops the decoder, such as a damaged record. Polled on, they repeated it without end. A record of
+    another type in a file is still an error item that the iterator goes on from.
+- **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
+  (`rustrade-data`, #1333). An authentication that timed out was a
+  `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
+  contains "authentication". It is now `Network`, to be retried with backoff. A rejected key is
+  still `Authentication`.
+- **Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1335). The kind says
+  whether to retry, and these said the wrong thing:
+  - A live record that cannot be decoded was `Network`; it is `Decode`. An error receiving live
+    records now also ends the stream, as `DatabentoLive::start` documented: before, polling on
+    after such a record gave the same error without end.
+  - An I/O error on a live connection, such as a broken pipe or a failed DNS lookup, could be `Api`;
+    it is `Network`.
+  - A live gateway that closes the connection during the login was `Authentication`, or `Api` if it
+    closed before the login began; it is `Network`.
+  - A historical download cut off part way was `Decode` from the `fetch_*_stream` methods, and could
+    be `Api` from the others; it is `Network`.
+  - A local DBN file with a header cut short was `Network`; it is `Decode`. One that cannot be opened
+    or read is `Api`, whatever words its path contains.
+
+- **More Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1339), by their
+  type or HTTP status rather than by words in their message:
+  - `Network`: a historical request that fails on the way, such as a connection closed before the
+    response, and a 408 or 5xx status, which is a failure on Databento's side.
+  - `Authentication`: an API key that is missing or malformed, and a key the historical API rejects.
+    A 403 status is `Api`, since the key is valid but has no permission for the request.
+  - `RateLimit`: a 429 status.
 - **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
   feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
   8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
   the new `SecEdgarError::SuccessionGap`, naming the CIK, the notice and its filing date. It used
   to return only the releases since the succession, which looked complete. Retry with the
   predecessor's CIK added, or with the range starting on the notice's filing date.
+
+- **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
+  Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
+  messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
+  sending request for url (..)", or "HTTP request timed out" for a `SocketError`'s timeout. The cause
+  (a timeout, a refused connection, a failed TLS handshake) now follows.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or

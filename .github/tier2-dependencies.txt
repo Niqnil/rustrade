@@ -652,7 +652,7 @@ ibapi=6.2.0  # 2026-12-17 | Financial protocol, community-maintained, no officia
 # the caller's socket. The API changes (renamed order and execution types, `SubscriptionItem::Gap`, new
 # `Reconnecting` / `TwsLinkLost` errors, `ConnectionReset` now meaning a write that may have reached TWS,
 # notice 404 a warning, default one-shot timeouts) are handled in the IBKR clients; see CHANGELOG.
-binance-sdk=81.2.0  # 2026-12-15 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=83.0.0  # 2026-12-22 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1338,6 +1338,23 @@ binance-sdk=81.2.0  # 2026-12-15 | Exchange SDK, signing/IO. PINNED: the clients
 # `--all-features` lock through hyperliquid_rust_sdk/ethers (reqwest 0.11).
 # CONSUMER-SIDE API CHURN: the margin keepalive call (`margin/stream.rs`, `ListenKeys::keepalive` now takes
 # no key).
+# Re-verified against the =83.0.0 crates.io source on 2026-12-22 (81.2.0 -> 83.0.0, the whole delta read).
+# .crate sha256 31be9b21142ae0716b7531346370dab3686712370621c470d7e9c4640566853f matches the index; not
+# yanked; publisher unchanged (solutionsGH, 2026-12-11); published from git
+# 0dc40924b7e83e09a4b272c51e0cedeecf48bd2f.
+# Internals: `src/common/`, `src/spot/` and `build.rs` BYTE-IDENTICAL (`common/websocket.rs` md5
+# b66fb659138af42f6bbb37663189dc3c), so items 2 and 3, the REST error mapping, the disconnected-connection
+# property, `build_client` applying our `HttpAgent` last and both standing caveats hold by construction, at
+# the lines recorded for =81.2.0.
+# What changed, all in `margin_trading/rest_api`: `query_cross_isolated_margin_capital_flow_v2` returns
+# `{rows, nextFromId}` instead of a list (not called here), and
+# `MarginAccountNewOrderResponse::margin_buy_borrow_amount` is `Option<String>`, was `Option<i64>`, which
+# never matched the decimal string Binance sends. The clients still decode the new-order answer into their
+# own type (`margin.rs`, `NewOrderAnswer`), so one field's type cannot fail an accepted order.
+# Security: PASS. `unsafe` the same 10 test-only env sites (utils.rs:1672-1722); no new host, fs, env or
+# process access. No RUSTSEC advisory for binance-sdk (advisory-db 068bac9e).
+# Dependency surface: the normalized Cargo.toml differs only in `version`. Our Cargo.lock delta is
+# binance-sdk's version + checksum alone. CONSUMER-SIDE API CHURN: NONE.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:
@@ -1376,6 +1393,13 @@ jiff  # 2026-12-01 | Direct dep of every crate (instants, spans, civil dates, ti
 #   comma with `Spacing::None`. None reaches our call sites (no `Span::round`/`total`, `Zoned::since`, friendly
 #   printer; the POSIX rules we build are Mar/Nov), and serde formats are unchanged. Our Cargo.lock delta:
 #   version and checksum of jiff, jiff-core and jiff-static only.
+#   Re-reviewed @ jiff, jiff-core, jiff-static 1.1.1 (2026-12-22): trusted publishing from BurntSushi/jiff,
+#   git eaac039b8afb99d2a774661e63bc4ffac53f27a4; `.crate` sha256s match the index; not yanked; no RUSTSEC
+#   advisory (advisory-db 068bac9e). The manifests change version strings only; no build.rs; `unsafe` and I/O
+#   sites unchanged. `Span` is repacked from 64 to 48 bytes. Fixes change civil `since`/`until`, span rounding,
+#   the start of a day whose first instant falls in a gap, `Timestamp::round` before 1970, offsets with
+#   fractional seconds and POSIX time zone rules at the year boundary; none reaches our call sites (by grep).
+#   Serde formats unchanged; jiff-tzdb stays 1.0.0.
 jiff-tzdb  # 2026-12-01 | Direct dep of `rustrade-instrument` (reads `jiff_tzdb::VERSION` to report the bundled IANA release; 1.0.0 made it `&str`, not `Option<&str>`). Same owner and repo as jiff, Unlicense OR MIT. Reviewed @ 1.0.0: no code beyond embedding `concatenated-zoneinfo.dat` (202 KB, `TZif` magic, 690 zones, tzdata 2026f) and its index; no build.rs, no `unsafe`, no dependencies. A bump changes the time zone rules every instrument calendar uses, so a review must also read the tzdata release notes for the zones the calendars name. Not pinned: any version bump needs review.
 rustls  # 2026-12-06 | New direct dep of `rustrade-execution` (`binance` feature): builds the rustls + aws-lc-rs client config that binance-sdk's REST client and WebSocket use, with the post-quantum hybrid group X25519MLKEM768 first (the order is set in `client/binance/tls.rs`). Reviewed @ 0.23.46 (published 2026-10-14, rustls/rustls, Apache-2.0 OR ISC OR MIT). `.crate` sha256 matches the index; not yanked. `#![forbid(unsafe_code)]` crate-wide; build.rs is a no-op for our features; sans-IO, no network of its own. The only filesystem/env surface is the opt-in `SSLKEYLOGFILE` key log, which neither rustrade nor binance-sdk enables (no `KeyLogFile` is set anywhere). MUST stay `default-features = false, features = ["std", "tls12", "aws_lc_rs"]`: the defaults would turn on `logging` for every rustls user in a downstream graph, and `prefer-post-quantum` on a lock before 0.23.48 (a no-op from 0.23.48); `ring` stays off. Graph-wide rustls features are unchanged by this entry. NET-NEW SURFACE: none in Cargo.lock (already transitive via reqwest and tokio-tungstenite); the lock diff is edges only. No RUSTSEC advisories for rustls 0.23.46, rustls-webpki 0.103.16 or aws-lc-sys. Not pinned: any version bump needs review.
 #   Re-reviewed @ 0.23.48 (2026-12-10): published 2026-12-03 by ctz, from git
@@ -1391,6 +1415,15 @@ rustls  # 2026-12-06 | New direct dep of `rustrade-execution` (`binance` feature
 #   Also a direct dep of `rustrade-integration` (2026-12-19, `protocol` feature), same declaration (`>= 0.23.46`, no
 #   default features, std + tls12 + aws_lc_rs): builds the default TLS of every `wss://` connect, on the platform
 #   verifier. Same version in the lock (0.23.48); no new code.
+#   Re-reviewed @ 0.23.49 (2026-12-22, diff read from 0.23.46): published 2026-12-11 by ctz, from git
+#   b2228364e2f5165f81be82d9d1e8f871a22cf190; `.crate` sha256
+#   4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f matches the index; not yanked; no RUSTSEC
+#   advisory (advisory-db 068bac9e). Still `#![forbid(unsafe_code)]`, build.rs byte-identical, no network, the
+#   key log still the only env/file surface. Dependencies and features unchanged; certificate and signature
+#   verification unchanged. Behaviour: the new `ClientConfig::kx_selector` sends, to a server with no
+#   remembered group, the first post-quantum and the first classical group's shares, and to one with, that
+#   group's alone. `client::binance::tls` orders X25519 as that classical group; every other client takes the
+#   default, SECP384R1. The non-provider `builder()` is deprecated (not called here).
 rustls-platform-verifier  # 2026-12-06 | New direct dep of `rustrade-execution` (`binance` feature): verifies Binance's certificates against the platform's trust store for the rustls config above. Reviewed @ 0.7.0 (published 2026-04-12, rustls/rustls-platform-verifier, MIT OR Apache-2.0). `.crate` sha256 matches the index; not yanked. No build.rs, no network. On Linux it compiles no `unsafe` (all of it sits in the Windows and Apple backends) and reads the system CA certificates through rustls-native-certs 0.8.3, which honours `SSL_CERT_FILE`/`SSL_CERT_DIR`, read-only. NET-NEW SURFACE: none in Cargo.lock (already transitive); the lock diff is edges only. No RUSTSEC advisories. Not pinned: any version bump needs review, including the Linux backend's read of the system store.
 #   Re-reviewed @ 0.7.1 (2026-12-08): published 2026-09-24 by a rustls/rustls-platform-verifier owner, from git
 #   252e25161a91af476cbea620e29d277592d27ec7; `.crate` sha256 1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98
@@ -1403,8 +1436,24 @@ rustls-platform-verifier  # 2026-12-06 | New direct dep of `rustrade-execution` 
 #   against the system's trust store. Same version in the lock (0.7.1); no new code.
 tokio-tungstenite  # 2026-12-06 | New direct dep of `rustrade-execution` (`binance` feature) at 0.26, renamed `tokio-tungstenite026`: its `Connector::Rustls` hands binance-sdk's WebSocket the rustls config above. Reviewed @ 0.26.2 (published 2025-02-18, snapview/tokio-tungstenite, MIT). `.crate` sha256 matches the index; not yanked. No `unsafe`, no build.rs; connects only to the URI its caller passes. MUST stay on binance-sdk's tungstenite major, since the `Connector` type must be the SDK's own, so re-check it on every binance-sdk bump; and MUST stay `default-features = false, features = ["rustls-tls-webpki-roots"]`. binance-sdk's own TLS defaults are unchanged (tungstenite picks native-tls for a `None` connector). NET-NEW SURFACE: none in Cargo.lock (0.26.2 was already transitive via binance-sdk); the lock diff is edges only. No RUSTSEC advisories for tokio-tungstenite or tungstenite 0.26.2. The workspace's other direct use, 0.30 (`[workspace.dependencies]`, used by `rustrade-data`, `rustrade-execution` and `rustrade-integration`), predates this entry and was not reviewed here. Not pinned: a version bump of either needs review.
 hyper-util  # 2026-12-19 | New direct dep of `rustrade-integration` (`protocol` feature): its `client::legacy::connect::HttpConnector` dials every WebSocket (resolve on the blocking pool, IPv6/IPv4 racing, per-address connect bound, optional local bind address), then the socket goes to tokio-tungstenite. Already in the graph at the same version through reqwest 0.13 (which enables the same `client-legacy` + `tokio` features), so no new code is compiled. Checked @ 0.1.20 (hyperium/hyper-util, MIT): `.crate` sha256 96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0 matches the lock; no build.rs. `unsafe` in the code we reach: `libc::if_nametoindex` behind `set_interface` (not called) and the `ReadBuf` shims in `rt/tokio.rs`; the connector opens only sockets to the addresses its resolver returns, and reads no env vars or files.
+#   Re-reviewed @ 0.1.22 (2026-12-22, from 0.1.20): published 2026-12-09 by seanmonstar, from git
+#   7924e45446deb477537eefa8daabdfc2c54a7c6f; `.crate` sha256
+#   94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a matches the index; no RUSTSEC advisory
+#   (advisory-db 068bac9e). No build.rs; no new network, filesystem, env or process access, or `unsafe`, in the
+#   code we compile. `HttpConnector` behaves as before the way we call it; it now filters by the local address's
+#   family with happy eyeballs off too, and its new linger and mark options default to off. Reaches reqwest: a
+#   proxy's CONNECT answer is parsed with `httparse`, a tunnel's default port follows its scheme, and the idle
+#   reaper stops on an empty pool. No package added; `system-configuration` 0.7 -> 0.8 (macOS) not reviewed.
 tower-service  # 2026-12-19 | New direct dep of `rustrade-integration` (`protocol` feature): the `Service` trait `HttpConnector` implements, imported to call it. Already in the graph at the same version through reqwest and hyper-util. Checked @ 0.3.3 (tower-rs/tower, MIT): `.crate` sha256 8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3 matches the lock; `#![forbid(unsafe_code)]`, no dependencies, no build.rs; a trait definition only.
 socket2  # 2026-12-20 | New direct dep of `rustrade-integration` (`protocol` feature): `NetworkOptions::connect_tcp_blocking` binds a `Socket` to the caller's local address before it connects, which `std::net::TcpStream` cannot do. Already in the graph at the same version (0.6.3) through tokio, hyper-util, quinn and quinn-udp: the lock gains one edge and no package. Reviewed @ 0.6.3 (published 2026-03-06, rust-lang/socket2, MIT OR Apache-2.0, rust-version 1.70): `.crate` sha256 3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e matches the index and the lock; not yanked; built from git 642df44ae1eded922247300a83f8d60e159d9c9d. No build.rs (`build = false`), no proc macros, no env, fs or process access (the one `process::id()` is Windows-only, passed to `WSADuplicateSocketW`), no telemetry or obfuscation. The only networking beyond caller-opened sockets is a Windows-only loopback `UdpSocket::bind` in `init()` to start Winsock. `unsafe`: 213 blocks, 12 `unsafe fn`, 4 `unsafe impl Send/Sync`, all libc/windows-sys socket syscalls and `sockaddr` layout conversions; no transmute, asm or static mut. Read in full on the Linux paths we use (`Socket::new`, `bind`, `connect`, `connect_timeout`, `From<Socket> for TcpStream`): sound. Dependencies: `libc ^0.2.172` (unix) and `windows-sys >=0.60,<0.62` (Windows), no build or dev dependencies; one feature, `all`, empty, and we enable none. Diff 0.6.0->0.6.3: no new dependency, build script or unsafe outside `all`-gated options we do not compile; on our paths only cfg and attribute changes. Not pinned: a version bump needs review.
+#   Re-reviewed @ 0.6.7 (2026-12-22, from 0.6.3): trusted publishing from rust-lang/socket2, git
+#   4104b6ab46442f9de31bb8452b2d78143b0cb3ee; `.crate` sha256
+#   6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b matches the index; not yanked; no open
+#   RUSTSEC advisory (advisory-db 068bac9e). No build.rs; no new fs, env, process or network access. The new
+#   `GetsockoptOutput` helper is Windows-only; the Unix `getsockopt` is unchanged. `MsgHdr`/`MsgHdrMut` gain
+#   sound `Send` impls and a pointer-provenance fix. The paths `connect_tcp_blocking` uses are unchanged. libc
+#   floor ^0.2.190: the lock moves libc 0.2.184 -> 0.2.191 (not reviewed). `quinn` and `quinn-udp`
+#   (`>=0.5, <0.7`) are kept on 0.6 by hand: the update had moved them to 0.5.10.
 parquet  # 2026-07-28 | New direct dep (Parquet decode of provider bulk exports). Reviewed @ 59.1.0 and re-verified @ 59.3.0 (2026-09-13), Apache-2.0, apache/arrow-rs (ASF-governed, ~65M downloads). MUST stay `default-features = false, features = ["zstd"]` — that is what keeps `arrow` out, and re-enabling defaults pulls arrow-array/buffer/data/schema/select/ipc, base64, brotli, flate2, lz4, snap and simdutf8 in one line. Under the pinned feature set: no build.rs; no network, process-spawn or env access anywhere in the library (the only `env::var` is in `src/bin/parquet-fromcsv.rs`, a CLI binary we do not build); 19 `unsafe` sites in the compiled paths, all in columnar decode hot spots (bit packing, RLE, byte-stream-split, bloom filter) and idiomatic for the crate class. Tree is 12 direct deps. Net-new surface, measured by diffing Cargo.lock before/after rather than eyeballed: COMPILED ON ORDINARY TARGETS — seq-macro, twox-hash, libm, num-bigint 0.5 (see below), and a second major of ahash (0.8.12, now built alongside the pre-existing 0.7.8). libm is not a new dependency edge: it arrives because parquet's tree turns on the `libm` feature of the already-present num-traits. LOCKFILE-ONLY — const-random and const-random-macro enter Cargo.lock via ahash 0.8 but are target-gated and absent from `cargo tree` on every target we ship; parquet gates ahash's `compile-time-rng` feature (the only thing that pulls const-random) on `cfg(target_arch = "wasm32")`, so they build only for wasm32. Re-check them if this workspace ever targets it -- any downstream consumer targeting wasm32 will compile const-random-macro: const-random-macro is a build-time proc-macro pulling getrandom + tiny-keccak, i.e. a compile-time RNG. ALREADY PRESENT, not new — zstd/zstd-safe/zstd-sys, chrono, bytes, hashbrown, half, num-*, getrandom, once_cell, zerocopy, tiny-keccak. Verified the arrow-free column-reader API compiles and decodes real 4-column and 7-column artifacts (370,531 rows) — the feature reduction is real, not theoretical. 59.2.0 dropped the `paste` dependency outright, which retires the RUSTSEC-2024-0436 exception this entry used to carry: `paste` is no longer in Cargo.lock at all, so there is nothing left to accept. 59.2.0 also moved parquet from num-bigint 0.4 to 0.5 (deps: num-integer + num-traits only, no new surface); 0.4.6 remains in the tree for other consumers, which `bans.multiple-versions = "warn"` permits. 59.3.0 changes the dependency set no further — its list is byte-identical to 59.2.0, and no `arrow-*` crate appears anywhere in Cargo.lock. Not pinned — any version bump still needs review, and must re-check that `arrow` has not become non-optional.
 #   UPDATE 2026-09-16: the second ahash major recorded above is gone, and not through anything
 #   parquet did. rust_decimal 1.43.0 (#288) dropped its rkyv 0.7 support, which removed rkyv,
@@ -1630,6 +1679,13 @@ databento  # 2026-09-13 | Direct dep (historical + live market data). Meets the 
 #   `PitSymbolMap` and `DynDecoder`, none of which moved; `is_heartbeat()`'s new text check only
 #   picks databento's log level. The default upgrade policy is still `UpgradeToV3`, so the live and
 #   historical clients still decode version 3 records.
+
+proptest  # 2026-12-22 | New direct dev-dependency of `rustrade-data`: generates filing indices for the SEC EDGAR release-pairing properties. Tests only, never in a user's build. Reviewed @ 1.12.0 (proptest-rs/proptest, MIT OR Apache-2.0). MUST stay `default-features = false, features = ["std"]`: the defaults add process forking and timeouts. Tests set `failure_persistence: None`, since a failure otherwise writes a regression file into the source tree.
+#   Cargo.lock already listed proptest 1.11.0, uncompiled; it moves to 1.12.0. Newly compiled:
+#   proptest, core_detect 1.0.0 (CPU feature detection), rand_xorshift 0.5.0
+#   (`#![forbid(unsafe_code)]`) and unarray 0.1.4 (array initialisation). The `unsafe` in the
+#   other three is confined to those jobs, proptest's random generator and its panic hook.
+#   proptest reads its settings from the environment (`PROPTEST_*`).
 
 # Net-new lockfile entries NOT attributable to a tier-2 crate above, recorded so the
 # "measured by diffing Cargo.lock" claim in the parquet entry stays true of the whole file:
