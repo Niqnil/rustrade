@@ -1290,6 +1290,17 @@ mod tests {
         assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
     }
 
+    /// The warning for a load that panicked says that it stopped, and gives the panic.
+    #[tokio::test]
+    async fn a_stopped_load_is_described_with_its_panic() {
+        let error = tokio::spawn(async { panic!("the load failed") })
+            .await
+            .unwrap_err();
+        let described = load_stopped(&error);
+        assert!(described.starts_with("the load stopped: "), "{described}");
+        assert!(described.contains("the load failed"), "{described}");
+    }
+
     /// A refresh that panics is a failed one: the held rules stay, and it is backed off from.
     #[tokio::test(start_paused = true)]
     async fn a_refresh_that_panics_keeps_the_old_rules_and_backs_off() {
