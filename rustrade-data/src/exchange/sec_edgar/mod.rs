@@ -74,7 +74,7 @@
 //!   missing, or paired with the other's period, with no error. A predecessor and a successor that
 //!   keep the same fiscal calendar are not affected.
 //! - **Unrelated companies passed together**: a period that ends on the same date for both gets
-//!   one release between them. Read them one call each.
+//!   at most one release between them. Read them one call each.
 //!
 //! # Example
 //! ```no_run

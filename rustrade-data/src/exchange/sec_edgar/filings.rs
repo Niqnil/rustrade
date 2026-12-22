@@ -666,7 +666,7 @@ mod properties {
     use proptest::{collection::vec, option, prelude::*, sample::select};
     use std::collections::BTreeSet;
 
-    /// Days are counted from here, over a range short enough that the windows of its periods touch.
+    /// Days are counted from here.
     fn day(offset: i64) -> Date {
         Date::constant(2024, 1, 1)
             .checked_add(jiff::Span::new().days(offset))
@@ -674,7 +674,8 @@ mod properties {
     }
 
     /// Any filing the index can hold: each date unrelated to the others, so that late, early and
-    /// same-day filings all occur. Only a periodic report's date is one of a few, so that an index
+    /// same-day filings all occur, over a range short enough that the windows of its periods touch.
+    /// Only a periodic report's date is one of a few, so that an index
     /// often holds a period twice, and several filings in one window.
     fn any_filing() -> impl Strategy<Value = Filing> {
         let periodic = (
@@ -767,8 +768,8 @@ mod properties {
         }
 
         // The pairing is not told who filed what, so this also covers a registrant merged with its
-        // successor on the same calendar. On different calendars a release can be lost: see the
-        // test below.
+        // successor on the same calendar, each quarter filed by one of them. On different calendars
+        // a release can be lost: see the test below.
         #[test]
         fn every_quarter_on_one_fiscal_calendar_gets_its_own_release(
             calendar in 0_i64..90, quarters in quarters()
