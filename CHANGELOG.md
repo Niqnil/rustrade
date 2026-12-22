@@ -250,6 +250,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one. Pass both to read across the succession: the client merges their filing indices before
   pairing each release with its 10-Q or 10-K, so a release filed under one CIK pairs with a report
   filed under the other, which separate calls would miss. A caller with one CIK passes `&[cik]`.
+  Pass only CIKs of one company on one fiscal calendar: with periods that end on different dates, a
+  release can be missing or paired with the other CIK's period, with no error.
 
 - **BREAKING: The IBKR integrations move to `ibapi` 6.2** (`rustrade-data`, `rustrade-execution`,
   `rustrade-instrument`, #1241), from 5.8. Where `ibapi` types are part of our API, they are

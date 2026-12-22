@@ -1680,6 +1680,13 @@ databento  # 2026-09-13 | Direct dep (historical + live market data). Meets the 
 #   picks databento's log level. The default upgrade policy is still `UpgradeToV3`, so the live and
 #   historical clients still decode version 3 records.
 
+proptest  # 2026-12-22 | New direct dev-dependency of `rustrade-data`: generates filing indices for the SEC EDGAR release-pairing properties. Tests only, never in a user's build. Reviewed @ 1.12.0 (proptest-rs/proptest, MIT OR Apache-2.0). MUST stay `default-features = false, features = ["std"]`: the defaults add process forking and timeouts. Tests set `failure_persistence: None`, since a failure otherwise writes a regression file into the source tree.
+#   Cargo.lock already listed proptest 1.11.0, uncompiled; it moves to 1.12.0. Newly compiled:
+#   proptest, core_detect 1.0.0 (CPU feature detection), rand_xorshift 0.5.0
+#   (`#![forbid(unsafe_code)]`) and unarray 0.1.4 (array initialisation). The `unsafe` in the
+#   other three is confined to those jobs, proptest's random generator and its panic hook.
+#   proptest reads its settings from the environment (`PROPTEST_*`).
+
 # Net-new lockfile entries NOT attributable to a tier-2 crate above, recorded so the
 # "measured by diffing Cargo.lock" claim in the parquet entry stays true of the whole file:
 #

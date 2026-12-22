@@ -69,6 +69,12 @@
 //! - **A missing link in a chain of reorganisations**: with the first and the last CIK passed but
 //!   not one in between, the first's reports precede every notice, so the middle one's releases
 //!   are missing with no error. Pass every CIK in the chain.
+//! - **Registrants whose fiscal periods end on different dates**, passed together: a release filed
+//!   after another registrant's next period has ended is not paired with its own period. It is
+//!   missing, or paired with the other's period, with no error. A predecessor and a successor that
+//!   keep the same fiscal calendar are not affected.
+//! - **Unrelated companies passed together**: a period that ends on the same date for both gets
+//!   at most one release between them. Read them one call each.
 //!
 //! # Example
 //! ```no_run
