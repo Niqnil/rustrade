@@ -110,6 +110,8 @@ hex = { workspace = true }  # Encodes that digest as the provider does
 tokio-tungstenite = { workspace = true }
 # Times timestamp decoding (benches/decode) and shared-socket routing (benches/shared_routing).
 criterion = { workspace = true }
+# Generates filing indices for the SEC EDGAR release pairing (`sec_edgar::filings`).
+proptest = { workspace = true }
 # The JSON-array splitter's tests compare its output with serde_json's `RawValue` split, which an
 # `alpaca`-only build does not otherwise enable.
 serde_json = { workspace = true, features = ["raw_value"] }

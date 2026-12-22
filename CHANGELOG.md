@@ -398,6 +398,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The SEC EDGAR docs now state a limit of reading several registrants together**
+  (`rustrade-data`, #1304). When the CIKs passed to `SecEdgarClient::earnings_releases` have fiscal
+  periods that end on different dates, a release can be missing or paired with the other
+  registrant's period, with no error. Behaviour is unchanged.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
