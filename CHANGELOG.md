@@ -235,6 +235,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed one its cause, such as a timeout or a refused connection.
   `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
   and `Decode` (a response that is not the metadata), which were `Http` before.
+- **BREAKING: `HyperliquidHistoricalData::fetch_candles` refuses a range reaching past the newest
+  5,000 candles** (`rustrade-data`, #1323), all that Hyperliquid can be relied on to serve. It
+  returned the newest 5,000 as if they were the whole range, or nothing for a range wholly older.
+  The error is the new `DataError::HistoryNotAvailable`, whose `earliest` is a start that is served.
+  A coin listed so recently that it has fewer candles still succeeds. Telling the two apart costs a
+  second request when a range that starts more than 2,500 intervals ago comes back without its first
+  candle.
 - **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
   both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
   `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP

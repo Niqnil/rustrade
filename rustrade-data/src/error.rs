@@ -1,6 +1,7 @@
 #[cfg(feature = "databento")]
 use crate::exchange::databento::DatabentoErrorKind;
 use crate::subscription::{SubKind, candle::CandleInterval};
+use jiff::Timestamp;
 use rustrade_instrument::{
     exchange::ExchangeId, index::error::IndexError, instrument::name::InstrumentNameExchange,
 };
@@ -102,6 +103,20 @@ pub enum DataError {
     UnsupportedInterval {
         exchange: ExchangeId,
         interval: CandleInterval,
+    },
+
+    /// A historical request reaches back past the data the venue serves, so nothing was returned
+    /// rather than the part it sent.
+    ///
+    /// `earliest` is a start the venue served for a range with the same end. On a venue that serves
+    /// a fixed number of the newest records it moves forward as new ones arrive, so ask again from
+    /// a little later than it. A range that ends later may need a later start too.
+    #[error(
+        "{exchange} does not serve the start of the requested range: ask from {earliest} or later"
+    )]
+    HistoryNotAvailable {
+        exchange: ExchangeId,
+        earliest: Timestamp,
     },
 
     #[error(
