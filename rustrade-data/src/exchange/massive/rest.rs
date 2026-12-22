@@ -720,6 +720,26 @@ mod tests {
         assert_eq!(peer, LOOPBACK_2);
     }
 
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = MassiveRestClient::new("test-key")
+            .unwrap()
+            .with_base_url(&url)
+            .unwrap();
+
+        let error = client
+            .fetch_page_body(&format!("{url}/v3/reference/tickers"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, MassiveError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn with_base_url_rejects_unparseable_base_as_invalid_input() {
         // A broken client-configured base URL is a misconfiguration, not a

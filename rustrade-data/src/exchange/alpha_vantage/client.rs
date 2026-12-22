@@ -8,7 +8,7 @@ use crate::{
         allowance::RequestAllowance,
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
-            read_body_capped,
+            message_with_causes, read_body_capped,
         },
         pacer::Pacer,
     },
@@ -138,7 +138,12 @@ impl AlphaVantageClient {
             // included, so the `apikey` parameter would reach whatever host the answer named.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| AlphaVantageError::invalid_input(format!("building the HTTP client: {e}")))
+            .map_err(|e| {
+                AlphaVantageError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
+            })
     }
 
     /// The same client sending its requests to `base_url` in place of [`DEFAULT_BASE_URL`],
@@ -313,7 +318,7 @@ impl AlphaVantageClient {
         }
         // `without_url`: the URL carries the API key in its query.
         let transport = |e: reqwest::Error| AlphaVantageError::Http {
-            message: self.scrubbed(e.without_url().to_string()),
+            message: self.scrubbed(message_with_causes(&e.without_url())),
         };
         let response = self
             .http
@@ -389,6 +394,24 @@ mod tests {
         .await;
 
         assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = AlphaVantageClient::new("SECRETKEY1234567")
+            .unwrap()
+            .with_base_url(&url)
+            .unwrap();
+
+        let error = client.dividends("IBM").await.unwrap_err();
+
+        assert!(
+            matches!(&error, AlphaVantageError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("SECRETKEY1234567"), "{error}");
     }
 
     #[test]

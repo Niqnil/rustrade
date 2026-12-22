@@ -9,7 +9,7 @@ use crate::exchange::{
     http::{
         client_builder,
         file::{FileError, get_page},
-        http_base_url, interval, truncate_str,
+        http_base_url, interval, message_with_causes, truncate_str,
     },
     pacer::Pacer,
 };
@@ -100,7 +100,10 @@ impl FederalReserveClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
-                FederalReserveError::invalid_input(format!("building the HTTP client: {e}"))
+                FederalReserveError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
             })
     }
 
@@ -210,7 +213,7 @@ impl FederalReserveClient {
             .await
             .map_err(|e| match e {
                 FileError::Transport(e) => FederalReserveError::Http {
-                    message: e.to_string(),
+                    message: message_with_causes(&e),
                 },
                 FileError::Redirect { status, location } => FederalReserveError::Api {
                     status,
@@ -275,6 +278,23 @@ mod tests {
         .await;
 
         assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = FederalReserveClient::new()
+            .unwrap()
+            .with_base_url(&url)
+            .unwrap();
+
+        let error = client.fomc_meetings(2024..=2024).await.unwrap_err();
+
+        assert!(
+            matches!(&error, FederalReserveError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
     }
 
     #[test]

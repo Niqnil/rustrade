@@ -5,7 +5,7 @@ use super::{
     model::{Interval, Row},
     time,
 };
-use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
+use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, message_with_causes, read_body_capped};
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
 use jiff::{
@@ -119,7 +119,7 @@ impl ThetaDataClient {
             .apply_to_reqwest(builder)
             .build()
             .map_err(|e| ThetaDataError::Http {
-                message: format!("building the HTTP client: {e}"),
+                message: format!("building the HTTP client: {}", message_with_causes(&e)),
             })?;
         Ok(Self {
             http,
@@ -259,7 +259,7 @@ impl ThetaDataClient {
             let mut buffer: Vec<u8> = Vec::new();
             while let Some(chunk) = body.next().await {
                 let chunk = chunk.map_err(|e| ThetaDataError::Http {
-                    message: format!("reading the response: {e}"),
+                    message: format!("reading the response: {}", message_with_causes(&e)),
                 })?;
                 // The bytes already in the buffer hold no newline: only the new chunk is scanned.
                 let scanned = buffer.len();
@@ -318,11 +318,11 @@ impl ThetaDataClient {
         if error.is_connect() {
             ThetaDataError::TerminalUnreachable {
                 base_url: self.base_url.clone(),
-                message: error.to_string(),
+                message: message_with_causes(&error),
             }
         } else {
             ThetaDataError::Http {
-                message: error.to_string(),
+                message: message_with_causes(&error),
             }
         }
     }
@@ -455,6 +455,24 @@ mod tests {
         .await;
 
         assert_eq!((before, after), (LOOPBACK_2, LOOPBACK_2));
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = ThetaDataClient::new().unwrap().with_base_url(url).unwrap();
+
+        let error = {
+            let rows = client.rows("/stock/list/symbols".to_owned(), Vec::new(), |_| Ok(()));
+            std::pin::pin!(rows).next().await.unwrap().unwrap_err()
+        };
+
+        assert!(
+            matches!(&error, ThetaDataError::TerminalUnreachable { message, .. }
+                if message.contains(&refusal)),
+            "{error:?}"
+        );
     }
 
     /// Feed `body` in chunks of `size` bytes and collect the lines, as the response loop does.
