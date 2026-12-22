@@ -29,12 +29,12 @@ async fn main() {
 
     let streams = Streams::<Candles>::builder()
         // Spot 1s candles on BinanceSpot's `/ws` tier.
-        .subscribe(WebSocketSubscriber, [
+        .subscribe(WebSocketSubscriber::default(), [
             (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, Candles { interval: CandleInterval::Sec1 }),
             (BinanceSpot::default(), "eth", "usdt", MarketDataInstrumentKind::Spot, Candles { interval: CandleInterval::Min1 }),
         ])
         // Futures continuous (perpetual) 1s candles on the `/market` tier.
-        .subscribe(WebSocketSubscriber, [
+        .subscribe(WebSocketSubscriber::default(), [
             (BinanceFuturesUsdMarket::default(), "btc", "usdt", MarketDataInstrumentKind::Perpetual, Candles { interval: CandleInterval::Sec1 }),
         ])
         .init()

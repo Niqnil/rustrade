@@ -37,7 +37,7 @@
 //!
 //! let streams = Streams::<PublicTrades>::builder()
 //!     .subscribe(
-//!         WebSocketSubscriber,
+//!         WebSocketSubscriber::default(),
 //!         [Subscription {
 //!             exchange: HyperliquidSpot,
 //!             instrument: MarketInstrumentData::hyperliquid_spot("hype_usdc", hype),

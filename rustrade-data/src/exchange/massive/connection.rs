@@ -69,7 +69,10 @@ use futures::{SinkExt, Stream, StreamExt};
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsError, WsMessage, connect_with},
+    },
     subscription::SubscriptionId,
 };
 use serde::{
@@ -160,8 +163,16 @@ pub(super) struct Massive;
 pub(super) struct MassiveConnections(Connections<Massive>);
 
 impl MassiveConnections {
-    pub(super) fn new(credentials: MassiveCredentials) -> Self {
-        Self(Connections::new(credentials))
+    pub(super) fn new(credentials: MassiveCredentials, network: NetworkOptions) -> Self {
+        Self(Connections::new(credentials, network))
+    }
+
+    pub(super) fn credentials(&self) -> &MassiveCredentials {
+        self.0.credentials()
+    }
+
+    pub(super) fn network(&self) -> &NetworkOptions {
+        self.0.network()
     }
 
     /// Attach one stream's batch to its cluster's connection, connecting first if nothing is
@@ -296,9 +307,9 @@ impl Protocol for Massive {
     async fn connect(
         credentials: &MassiveCredentials,
         url: &Url,
-        connect_timeout: Duration,
+        network: &NetworkOptions,
     ) -> Result<(WebSocket, ()), SocketError> {
-        let mut websocket = connect_with_timeout(url.clone(), connect_timeout).await?;
+        let mut websocket = connect_with(url.clone(), network).await?;
         authenticate(&mut websocket, credentials).await?;
         debug!(%url, "authenticated to Massive WebSocket");
 

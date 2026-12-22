@@ -19,7 +19,8 @@ pub enum DatabentoErrorKind {
     Authentication,
     /// Request throttled due to rate limits.
     RateLimit,
-    /// Connection or network-level failure.
+    /// Connection or network-level failure, including a live gateway that did not finish
+    /// authenticating in time, which says nothing about the API key.
     Network,
     /// Failed to decode DBN record or response.
     Decode,
@@ -85,8 +86,16 @@ impl From<DatabentoError> for DataError {
     }
 }
 
-/// Classify an error into a [`DatabentoErrorKind`] based on error message heuristics.
-fn classify_error(err: &(impl StdError + ?Sized)) -> DatabentoErrorKind {
+/// Classify an error into a [`DatabentoErrorKind`]: by its type where that settles the kind, else by
+/// words in its message.
+fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
+    // The authentication timeout's message says "authentication", which below means a rejected key.
+    if let Some(databento::Error::ConnectTimeout(_) | databento::Error::AuthTimeout(_)) =
+        err.downcast_ref::<databento::Error>()
+    {
+        return DatabentoErrorKind::Network;
+    }
+
     let mut msg = err.to_string();
     msg.make_ascii_lowercase();
 
@@ -139,5 +148,39 @@ pub(crate) fn decode_error(message: impl Into<String>) -> DataError {
         kind: DatabentoErrorKind::Decode,
         context: "decoding DBN record".to_string(),
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+mod tests {
+    use super::*;
+    use time::Duration;
+
+    /// The kind a caller sees, through the conversions the clients use.
+    fn reported_kind(err: databento::Error) -> DatabentoErrorKind {
+        let err = Err::<(), _>(err).with_context("building live client");
+        match DataError::from(err.unwrap_err()) {
+            DataError::Databento { kind, .. } => kind,
+            other => panic!("expected DataError::Databento, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_timed_out_authentication_is_a_network_error() {
+        let err = databento::Error::AuthTimeout(Duration::seconds(30));
+        assert_eq!(reported_kind(err), DatabentoErrorKind::Network);
+    }
+
+    #[test]
+    fn a_timed_out_connect_is_a_network_error() {
+        let err = databento::Error::ConnectTimeout(Duration::seconds(10));
+        assert_eq!(reported_kind(err), DatabentoErrorKind::Network);
+    }
+
+    #[test]
+    fn a_rejected_key_stays_an_authentication_error() {
+        let err = databento::Error::Auth("User authentication failed".to_owned());
+        assert_eq!(reported_kind(err), DatabentoErrorKind::Authentication);
     }
 }

@@ -189,8 +189,8 @@ where
     let target = dial_target(uri).map_err(websocket_error)?;
     let mut dialer = HttpConnector::new_with_resolver(resolver);
     dialer.set_nodelay(true);
-    // Also what narrows the destinations to the local address's family: hyper-util filters them
-    // only while happy eyeballs is on.
+    // Up to hyper-util 0.1.20 this is also what narrows the destinations to the local address's
+    // family: it filters them only while happy eyeballs is on.
     dialer.set_happy_eyeballs_timeout(Some(HAPPY_EYEBALLS_DELAY));
     dialer.set_connect_timeout(Some(connect_timeout(options)));
     dialer.set_local_address(options.local_address());
