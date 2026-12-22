@@ -36,15 +36,7 @@ pub(super) fn open(
             .address(format!("{}:{}", config.host, config.port))
             .connect();
     }
-    // `host:port` takes an IPv6 literal in brackets, which the resolver behind the options'
-    // dial does not.
-    let host = config.host.as_str();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-        .to_owned();
-    let (network, port) = (network.clone(), config.port);
+    let (network, host, port) = (network.clone(), config.host.clone(), config.port);
     builder
         .connector(move || network.connect_tcp_blocking(&host, port))
         .connect()
