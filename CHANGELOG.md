@@ -378,6 +378,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
+  (`rustrade-data`, #1333). An authentication that timed out was a
+  `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
+  contains "authentication". It is now `Network`, to be retried with backoff. A rejected key is
+  still `Authentication`.
+
 - **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
   feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
   8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
