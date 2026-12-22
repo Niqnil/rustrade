@@ -413,9 +413,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     on.
   - A live gateway that closes the connection ended the stream without an error. The stream's last
     item is now a `Network` error, so a live stream no longer ends without one.
-  - The `fetch_*_stream` methods and the file iterators end after an error their decoder does not
-    move past, such as a damaged record. Polled on, they repeated it without end. A record of another
-    type in a file is still an error item that the iterator goes on from.
+  - The `fetch_*_stream` methods end after a decoder error, and the file iterators after one that
+    stops the decoder, such as a damaged record. Polled on, they repeated it without end. A record of
+    another type in a file is still an error item that the iterator goes on from.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message

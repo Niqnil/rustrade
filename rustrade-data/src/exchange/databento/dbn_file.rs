@@ -90,14 +90,14 @@ impl DbnFile {
                 ProcessResult::Err(e) => return Err(file_error(CONTEXT, e)),
             }
         }
-        self.ended = false;
         let Some(record) = self.fsm.next_buffered_record() else {
             unreachable!("the loop above ends only with a record buffered")
         };
-        record
-            .try_get()
-            .map(Some)
-            .map_err(|e| file_error(CONTEXT, e))
+        let decoded = record.try_get();
+        // One of the right type is too short to hold a `T`: its length is damaged, so where the next
+        // record starts is unknown.
+        self.ended = decoded.is_err() && record.has::<T>();
+        decoded.map(Some).map_err(|e| file_error(CONTEXT, e))
     }
 
     /// Reads more of the file into the state machine. Returns whether there was any more.
@@ -294,6 +294,27 @@ mod tests {
         );
         assert!(matches!(file.next_record::<TradeMsg>(), Ok(Some(_))));
         assert!(matches!(file.next_record::<TradeMsg>(), Ok(None)));
+    }
+
+    #[test]
+    fn a_record_too_short_for_its_type_ends_the_file() {
+        let mut bytes = plain(RECORDS);
+        // The second record's length, in 4-byte words: a header and nothing else.
+        let second = bytes.len() - 2 * size_of::<TradeMsg>();
+        bytes[second] = 4;
+        // `read` checks that nothing follows the error.
+        let (count, error) = read::<TradeMsg>(&bytes);
+        assert_eq!(count, 1);
+        assert!(
+            matches!(
+                error,
+                Some(DataError::Databento {
+                    kind: DatabentoErrorKind::Decode,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
