@@ -102,20 +102,26 @@ impl DbnFile {
 
     /// Reads more of the file into the state machine. Returns whether there was any more.
     fn read_more(&mut self, context: &'static str) -> Result<bool, DataError> {
-        loop {
-            match self.reader.read(self.fsm.space()) {
-                Ok(0) => return Ok(false),
-                Ok(read) => {
-                    self.fsm.fill(read);
-                    return Ok(true);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // Only the decompressor gives this: a plain file ends with `Ok(0)`.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Err(cut_short_error(context, "a compressed frame"));
-                }
-                Err(e) => return Err(file_error(context, dbn::Error::io(e, "reading"))),
+        match read_uninterrupted(&mut self.reader, self.fsm.space()) {
+            Ok(read) => {
+                self.fsm.fill(read);
+                Ok(read > 0)
             }
+            // Only the decompressor gives this: a plain file ends with `Ok(0)`.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(cut_short_error(context, "a compressed frame"))
+            }
+            Err(e) => Err(file_error(context, dbn::Error::io(e, "reading"))),
+        }
+    }
+}
+
+/// [`Read::read`], again if a signal interrupts it.
+fn read_uninterrupted(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
         }
     }
 }
@@ -294,6 +300,46 @@ mod tests {
         );
         assert!(matches!(file.next_record::<TradeMsg>(), Ok(Some(_))));
         assert!(matches!(file.next_record::<TradeMsg>(), Ok(None)));
+    }
+
+    #[test]
+    fn only_an_interrupted_read_is_tried_again() {
+        /// Gives its errors, last first, then one byte a read.
+        struct Failing(Vec<io::ErrorKind>);
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.pop().map_or(Ok(1), |kind| Err(kind.into()))
+            }
+        }
+
+        let mut reader = Failing(vec![
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::Interrupted,
+        ]);
+        let error = read_uninterrupted(&mut reader, &mut [0]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(read_uninterrupted(&mut reader, &mut [0]).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_damaged_compressed_frame_is_not_reported_as_cut_short() {
+        // The second frame starts whole, so the file opens, with a block of the reserved type.
+        let whole = plain(RECORDS);
+        let mut bytes = frame(&whole);
+        let magic_descriptor_window = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58];
+        bytes.extend(magic_descriptor_window);
+        bytes.extend([0x07, 0x00, 0x00, 0x00]);
+        let (count, error) = read::<TradeMsg>(&bytes);
+        assert_eq!(count, RECORDS);
+        assert!(
+            matches!(
+                &error,
+                Some(DataError::Databento { kind: DatabentoErrorKind::Decode, message, .. })
+                    if !message.contains("cut short")
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
