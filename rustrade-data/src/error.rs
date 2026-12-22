@@ -312,10 +312,14 @@ impl From<SocketError> for DataError {
             },
             SocketError::ConnectTimeout { timeout } => Self::ConnectTimeout { timeout },
             SocketError::ConnectionLimit(message) => Self::ConnectionLimitReached { message },
-            // Its message, with the causes a `reqwest::Error`'s own message leaves out.
+            // Their messages, with the causes a `reqwest::Error`'s own message leaves out.
             SocketError::Http(error) => {
                 Self::Socket(format!("HTTP error: {}", message_with_causes(&error)))
             }
+            SocketError::HttpTimeout(error) => Self::Socket(format!(
+                "HTTP request timed out: {}",
+                message_with_causes(&error)
+            )),
             other => Self::Socket(other.to_string()),
         }
     }
@@ -388,6 +392,30 @@ mod tests {
         assert!(
             matches!(&error, DataError::Socket(message)
                 if message.starts_with("HTTP error: ") && message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_request_says_which_and_why_through_the_conversion() {
+        // Connections are made, by the listener's backlog, and never answered.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let error = reqwest::Client::new()
+            .get(&url)
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+
+        let error = DataError::from(SocketError::from(error));
+
+        assert!(
+            matches!(&error, DataError::Socket(message)
+                if message.starts_with("HTTP request timed out: ")
+                    && message.contains(&url)
+                    && message.ends_with(&cause)),
             "{error:?}"
         );
     }
