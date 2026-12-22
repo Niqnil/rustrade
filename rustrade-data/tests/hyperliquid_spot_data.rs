@@ -62,7 +62,7 @@ async fn test_spot_trade_stream_connection() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "@107",
@@ -89,7 +89,7 @@ async fn test_spot_trade_stream_receives_data() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "@107",
@@ -147,7 +147,7 @@ async fn test_spot_l2_book_stream_connection() {
 
     let streams = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "@107",
@@ -174,7 +174,7 @@ async fn test_spot_l2_book_stream_receives_data() {
 
     let streams = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "@107",
@@ -210,7 +210,7 @@ async fn test_spot_combined_streams() {
     // Subscribe to both trades and books for BTC/USDC spot
     let trades = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "@107",
@@ -225,7 +225,7 @@ async fn test_spot_combined_streams() {
 
     let books = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "@107",
@@ -285,7 +285,7 @@ async fn test_spot_invalid_pair_handling() {
     // Try to subscribe to a non-existent spot pair
     let result = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 HyperliquidSpot,
                 "invalidcoin",

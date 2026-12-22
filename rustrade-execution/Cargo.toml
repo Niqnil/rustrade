@@ -174,6 +174,10 @@ serde_json = { workspace = true }
 temp-env = { workspace = true }
 # Serial test execution for integration tests that share exchange state
 serial_test = { workspace = true }
+# A TLS configuration to hand a client that refuses one (the IBKR and Hyperliquid network options
+# tests), without the `binance` feature that makes `rustls` a normal dependency. Same version and
+# features.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 
 # Integration tests whose contents are entirely feature-gated. Without `required-features`, the
 # target still builds with the feature off and libtest reports "0 passed" -- a green run that

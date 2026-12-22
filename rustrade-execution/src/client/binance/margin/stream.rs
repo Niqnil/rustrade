@@ -52,7 +52,10 @@ use rustrade_instrument::{
 };
 use rustrade_integration::{
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage, connect_with_timeout},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsError, WsMessage, connect_with},
+    },
 };
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -807,14 +810,20 @@ pub(super) struct Session {
 /// to handle first, so an event the venue sends that early is not lost. An error keeps a refused
 /// handshake's tungstenite error beneath it, so a rate-limit refusal can be told apart
 /// ([`RateLimitTracker::on_stream_refused`]); its text has the key masked.
-async fn connect_and_subscribe(url: &str, listen_key: &str) -> anyhow::Result<Session> {
+async fn connect_and_subscribe(
+    url: &str,
+    listen_key: &str,
+    network: &NetworkOptions,
+) -> anyhow::Result<Session> {
     const SUBSCRIBE_ID: u64 = 1;
-    let timeout = Duration::from_secs(CONNECT_TIMEOUT_SECS);
+    let timeout = network
+        .connect_timeout()
+        .unwrap_or(Duration::from_secs(CONNECT_TIMEOUT_SECS));
     let masked = |text: String| redact_listen_key(&text, listen_key).into_owned();
 
-    let mut ws = match connect_with_timeout(url, timeout).await {
+    let mut ws = match connect_with(url, &network.clone().with_connect_timeout(timeout)).await {
         Err(SocketError::ConnectTimeout { .. }) => {
-            anyhow::bail!("BinanceMargin stream connect timed out after {CONNECT_TIMEOUT_SECS}s")
+            anyhow::bail!("BinanceMargin stream connect timed out after {timeout:?}")
         }
         Err(SocketError::WebSocket(e)) => {
             let message = format!("BinanceMargin stream connect failed: {e}");
@@ -870,7 +879,7 @@ async fn connect_and_subscribe(url: &str, listen_key: &str) -> anyhow::Result<Se
         }),
         Ok(Err(e)) => anyhow::bail!("BinanceMargin stream {e}"),
         Err(_) => {
-            anyhow::bail!("BinanceMargin stream: no subscribe ack within {CONNECT_TIMEOUT_SECS}s")
+            anyhow::bail!("BinanceMargin stream: no subscribe ack within {timeout:?}")
         }
     }
 }
@@ -939,6 +948,8 @@ impl SessionEnd {
 pub(super) struct MarginStream<K> {
     pub(super) keys: K,
     pub(super) url: String,
+    /// The options the stream's WebSocket connects with.
+    pub(super) network: NetworkOptions,
     pub(super) rest: Arc<RestApi>,
     pub(super) rate_limiter: Arc<RateLimitTracker>,
     pub(super) known: SharedKnownLiveOrders,
@@ -970,7 +981,7 @@ impl<K: ListenKeys> MarginStream<K> {
         // The key request waited out a cooldown; one a concurrent refusal started since must not
         // be connected into.
         self.rate_limiter.before_stream_open().await?;
-        connect_and_subscribe(&self.url, &listen_key)
+        connect_and_subscribe(&self.url, &listen_key, &self.network)
             .await
             .map_err(|e| {
                 self.rate_limiter.stream_open_error(&e, |e| {
@@ -999,7 +1010,7 @@ impl<K: ListenKeys> MarginStream<K> {
                 );
                 format!("{reason:?}")
             })?;
-        connect_and_subscribe(&self.url, &listen_key)
+        connect_and_subscribe(&self.url, &listen_key, &self.network)
             .await
             .map_err(|e| {
                 error!(error = %format_args!("{e:#}"), "BinanceMargin stream connect failed");
@@ -2999,6 +3010,7 @@ mod tests {
         let stream = MarginStream {
             keys: Arc::clone(keys),
             url,
+            network: NetworkOptions::default(),
             rest: Arc::new(MarginTradingRestApi::from_config(rest)),
             rate_limiter: Arc::new(RateLimitTracker::new(
                 crate::client::binance::shared::WeightPool::Sapi,
@@ -3032,7 +3044,8 @@ mod tests {
         });
         let started = tokio::time::Instant::now();
 
-        let Err(error) = connect_and_subscribe(&url, "key-1").await else {
+        let Err(error) = connect_and_subscribe(&url, "key-1", &NetworkOptions::default()).await
+        else {
             panic!("a connection that never completes was established")
         };
 
@@ -3041,6 +3054,76 @@ mod tests {
             format!("BinanceMargin stream connect timed out after {CONNECT_TIMEOUT_SECS}s")
         );
         assert_eq!(started.elapsed(), Duration::from_secs(CONNECT_TIMEOUT_SECS));
+        held.abort();
+    }
+
+    /// The network options' connect timeout replaces the stream's own, and the error names it.
+    #[tokio::test(start_paused = true)]
+    async fn the_network_options_connect_timeout_bounds_the_connect() {
+        let (listener, url) = listen().await;
+        let held = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _tcp = tcp;
+            std::future::pending::<()>().await;
+        });
+        let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(3));
+        let started = tokio::time::Instant::now();
+
+        let Err(error) = connect_and_subscribe(&url, "key-1", &options).await else {
+            panic!("a connection that never completes was established")
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "BinanceMargin stream connect timed out after 3s"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        held.abort();
+    }
+
+    /// The stream's WebSocket connects from the network options' local address. Linux routes all of
+    /// 127.0.0.0/8 to the loopback, so a client can bind 127.0.0.2.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_stream_connects_from_the_network_options_local_address() {
+        let (listener, url) = listen().await;
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let peer = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+        let options = NetworkOptions::default()
+            .with_local_address(local)
+            .with_connect_timeout(Duration::from_millis(500));
+
+        // The peer never upgrades: only the connection matters.
+        let _ = connect_and_subscribe(&url, "key-1", &options).await;
+
+        let peer = tokio::time::timeout(Duration::from_secs(5), peer)
+            .await
+            .expect("nothing connected")
+            .unwrap();
+        assert_eq!(peer.ip(), local);
+    }
+
+    /// A peer that completes the upgrade and never acknowledges the subscribe is given up on after
+    /// the network options' connect timeout, and the error names it.
+    // Real time: the peer is a socket, and a paused clock would fire the timeout before its IO.
+    #[tokio::test]
+    async fn a_missing_subscribe_ack_is_reported_with_the_connect_timeout_in_force() {
+        let (listener, url) = listen().await;
+        let held = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let options = NetworkOptions::default().with_connect_timeout(Duration::from_millis(500));
+
+        let Err(error) = connect_and_subscribe(&url, "key-1", &options).await else {
+            panic!("a subscribe nobody acknowledged succeeded")
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "BinanceMargin stream: no subscribe ack within 500ms"
+        );
         held.abort();
     }
 

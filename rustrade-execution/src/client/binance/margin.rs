@@ -159,6 +159,7 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
@@ -304,6 +305,11 @@ pub struct BinanceMarginConfig {
     /// client a pool of its own. Not deserialised.
     #[serde(skip)]
     sapi_weight_pool: Option<Arc<RequestWeightPool>>,
+
+    /// The network options of this client's connections, set with
+    /// [`with_network`](Self::with_network). None set by default. Not deserialised.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 // custom Debug to avoid leaking credentials in logs
@@ -328,6 +334,7 @@ impl std::fmt::Debug for BinanceMarginConfig {
                 "sapi_weight_pool",
                 &self.sapi_weight_pool.as_ref().map(|pool| pool.name()),
             )
+            .field("network", &self.network)
             .finish()
     }
 }
@@ -365,6 +372,7 @@ impl BinanceMarginConfig {
             rest_timeout: DEFAULT_REST_TIMEOUT,
             spot_weight_pool: None,
             sapi_weight_pool: None,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -427,6 +435,37 @@ impl BinanceMarginConfig {
     pub fn with_sapi_weight_pool(mut self, pool: Arc<RequestWeightPool>) -> Self {
         self.sapi_weight_pool = Some(super::shared::per_minute(pool));
         self
+    }
+
+    /// Set the network options of this client's connections: its REST requests and its account
+    /// stream's WebSocket.
+    ///
+    /// - **Local address**: every connection is made from it, for an API key that Binance accepts
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. REST follows the environment's proxy variables, so with one set the venue
+    ///   sees the proxy's address, not the local one (see [`NetworkOptions`] § Proxies); the
+    ///   account stream connects directly.
+    /// - **TLS**: the configuration in place of the client's own (the system's trust store; REST
+    ///   also prefers a post-quantum key exchange), offering only `http/1.1` over ALPN.
+    /// - **Connect timeout**: bounds each REST connection's TCP connect and TLS handshake, and the
+    ///   account stream's TCP connect, TLS handshake and HTTP upgrade, in place of its default; the
+    ///   stream's wait for its subscribe acknowledgement takes the same bound.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply;
+    /// none, at present.
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&super::network::MARGIN_OPTIONS, "BinanceMargin")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of this client's connections ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 
     /// Set how long one attempt at a REST request other than a new order or a cancel may take
@@ -1254,7 +1293,7 @@ impl BinanceMargin {
             .timeout(sdk_timeout_ms(config.rest_timeout))
             .retries(REST_RETRIES)
             .backoff(REST_BACKOFF_MS)
-            .agent(rest_agent());
+            .agent(rest_agent(&config.network));
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
             None => builder,
@@ -2182,6 +2221,7 @@ impl ExecutionClient for BinanceMargin {
                 rate_limiter: self.rate_limiter.clone(),
             },
             url: STREAM_URL.to_owned(),
+            network: self.config.network.clone(),
             rest: self.rest.clone(),
             rate_limiter: self.rate_limiter.clone(),
             known: self.known_live.clone(),
@@ -3993,6 +4033,35 @@ fn convert_order_kind_tif_margin(
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The configuration's network options reach its REST clients.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_rest_clients_connect_from_the_configs_local_address() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let config = BinanceMarginConfig::new(
+            "key".into(),
+            "secret".into(),
+            false,
+            false,
+            Vec::new(),
+            MarginEffect::default(),
+            true,
+        )
+        .with_network(NetworkOptions::default().with_local_address(local))
+        .unwrap();
+
+        for builder in [
+            BinanceMargin::rest_config_builder(&config, None),
+            BinanceMargin::order_rest_config_builder(&config, None),
+        ] {
+            assert_eq!(
+                super::super::network::tests::rest_peer_ip(builder).await,
+                local
+            );
+        }
+    }
     use crate::client::binance::sdk_errors;
     use crate::client::binance::shared::convert_open_order;
     use crate::order::state::ActiveOrderState;
@@ -6312,7 +6381,7 @@ mod tests {
             .api_key("key")
             .api_secret("secret")
             .base_path(server.uri())
-            .agent(rest_agent())
+            .agent(rest_agent(&NetworkOptions::default()))
             .build()
             .unwrap()
     }

@@ -32,7 +32,7 @@ async fn main() {
     // Subscribe to BTC and ETH trades on separate connections (high volume)
     let trades = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -42,7 +42,7 @@ async fn main() {
             )],
         )
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "eth",
@@ -71,7 +71,7 @@ async fn main() {
     // Subscribe to L2 order book snapshots
     let books = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             book_instruments.map(|instrument| Subscription {
                 exchange: Hyperliquid,
                 instrument,

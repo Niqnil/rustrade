@@ -1,21 +1,17 @@
 //! Opening a [`WebSocket`] connection: [`connect`], [`connect_with_timeout`] and [`connect_with`].
 
 use super::{WebSocket, WsError};
-use crate::error::SocketError;
+use crate::{
+    error::SocketError,
+    protocol::network::{NetworkOptions, http1_tls},
+};
 use hyper_util::client::legacy::connect::{
     HttpConnector,
     dns::{GaiResolver, Name},
 };
 use rustls::{ClientConfig, crypto::CryptoProvider};
-use std::{
-    error::Error as StdError,
-    fmt::{self, Debug},
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
-use tokio::sync::OnceCell;
+use std::{error::Error as StdError, fmt::Debug, io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpStream, sync::OnceCell};
 use tokio_tungstenite::{
     Connector, client_async_tls_with_config,
     tungstenite::{
@@ -35,95 +31,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// RFC 8305 recommends 250 ms; this is hyper-util's default, the delay the REST clients use.
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(300);
 
-/// How [`connect_with`] establishes a [`WebSocket`] connection.
-///
-/// [`ConnectOptions::default`] is what [`connect`] uses: a [`DEFAULT_CONNECT_TIMEOUT`], the
-/// operating system's trust store for `wss://`, and no local address.
-#[derive(Clone)]
-pub struct ConnectOptions {
-    timeout: Duration,
-    tls: Option<Connector>,
-    local_address: Option<IpAddr>,
-}
-
-impl Default for ConnectOptions {
-    fn default() -> Self {
-        Self {
-            timeout: DEFAULT_CONNECT_TIMEOUT,
-            tls: None,
-            local_address: None,
-        }
-    }
-}
-
-impl ConnectOptions {
-    /// Bound establishing the connection as a whole (resolving the host, the TCP connect, the TLS
-    /// handshake and the HTTP upgrade) by `timeout`.
-    ///
-    /// A peer that accepts the TCP connection but never completes the handshake would otherwise
-    /// hold the attempt open indefinitely. On expiry the attempt is dropped, which closes whatever
-    /// part of the connection was open. Each TCP connect is also bounded by its share of
-    /// `timeout` (split evenly between the addresses of its family), so one unresponsive address
-    /// does not use it all.
-    #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Use `connector` for the TLS of a `wss://` connection, in place of the operating system's
-    /// trust store (see [`connect_with`] § TLS).
-    ///
-    /// A `ws://` connection ignores it, and a [`Connector::Plain`] makes a `wss://` connect fail
-    /// with [`SocketError::WebSocket`].
-    #[must_use]
-    pub fn with_tls(mut self, connector: Connector) -> Self {
-        self.tls = Some(connector);
-        self
-    }
-
-    /// Connect from `address`, for a venue that accepts an API key only from listed addresses.
-    ///
-    /// Only destinations of `address`'s family are tried: an IPv4 address connects only to the
-    /// host's IPv4 addresses, an IPv6 one only to its IPv6 addresses. The unspecified address
-    /// (`0.0.0.0` or `::`) picks the family and leaves the operating system to choose the local
-    /// address. When the host has no address of that family, the connect fails with
-    /// [`SocketError::WebSocket`] (an I/O error).
-    #[must_use]
-    pub fn with_local_address(mut self, address: IpAddr) -> Self {
-        self.local_address = Some(address);
-        self
-    }
-
-    /// The bound on establishing the connection (see [`with_timeout`](Self::with_timeout)).
-    pub fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    /// The local address connections are made from, if set (see
-    /// [`with_local_address`](Self::with_local_address)).
-    pub fn local_address(&self) -> Option<IpAddr> {
-        self.local_address
-    }
-}
-
-impl Debug for ConnectOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Connector` is not `Debug`: say only whether the caller supplied one.
-        let tls = if self.tls.is_some() {
-            "caller's connector"
-        } else {
-            "system trust store"
-        };
-        f.debug_struct("ConnectOptions")
-            .field("timeout", &self.timeout)
-            .field("tls", &tls)
-            .field("local_address", &self.local_address)
-            .finish()
-    }
-}
-
-/// Connect asynchronously to a [`WebSocket`] server with [`ConnectOptions::default`].
+/// Connect asynchronously to a [`WebSocket`] server with [`NetworkOptions::default`].
 ///
 /// # Errors
 /// As [`connect_with`].
@@ -131,11 +39,11 @@ pub async fn connect<R>(request: R) -> Result<WebSocket, SocketError>
 where
     R: IntoClientRequest + Unpin + Debug,
 {
-    connect_with(request, &ConnectOptions::default()).await
+    connect_with(request, &NetworkOptions::default()).await
 }
 
 /// Connect asynchronously to a [`WebSocket`] server, giving up after `timeout`, with the other
-/// [`ConnectOptions`] at their defaults.
+/// [`NetworkOptions`] at their defaults.
 ///
 /// # Errors
 /// As [`connect_with`].
@@ -146,10 +54,19 @@ pub async fn connect_with_timeout<R>(
 where
     R: IntoClientRequest + Unpin + Debug,
 {
-    connect_with(request, &ConnectOptions::default().with_timeout(timeout)).await
+    connect_with(
+        request,
+        &NetworkOptions::default().with_connect_timeout(timeout),
+    )
+    .await
 }
 
 /// Connect asynchronously to a [`WebSocket`] server as `options` say.
+///
+/// All three [`NetworkOptions`] apply: the local address, the TLS configuration (offering only
+/// `http/1.1` over ALPN, see [`NetworkOptions::with_tls`]) and the connect timeout, which bounds
+/// the whole connection and defaults to [`DEFAULT_CONNECT_TIMEOUT`]. A `ws://` connection makes no
+/// TLS, so it ignores the TLS configuration. Environment proxy variables are not followed.
 ///
 /// # Dialling
 /// The host is resolved and the TCP connection opened by hyper-util's `HttpConnector`, as the
@@ -167,7 +84,7 @@ where
 /// configuration is built on the first `wss://` connect and reused for the process's life; it uses
 /// the process-default rustls `CryptoProvider` if the application installed one by then, else
 /// aws-lc-rs: an application that wants its own provider installs it before the first `wss://`
-/// connect, since one installed later is not used. [`ConnectOptions::with_tls`] replaces the
+/// connect, since one installed later is not used. [`NetworkOptions::with_tls`] replaces the
 /// configuration with the caller's own (another root store, a client certificate).
 ///
 /// On Linux the platform verifier reads the system's CA certificates when the configuration is
@@ -188,7 +105,7 @@ where
 /// that failed last: with both families tried, an IPv4 refusal can be reported as the IPv6
 /// attempt's timeout, or the other way round. It is an I/O error with that failure's
 /// [`io::ErrorKind`] and its message; the operating system's error code is not kept.
-pub async fn connect_with<R>(request: R, options: &ConnectOptions) -> Result<WebSocket, SocketError>
+pub async fn connect_with<R>(request: R, options: &NetworkOptions) -> Result<WebSocket, SocketError>
 where
     R: IntoClientRequest + Unpin + Debug,
 {
@@ -197,7 +114,7 @@ where
         ?options,
         "attempting to establish WebSocket connection"
     );
-    let timeout = options.timeout;
+    let timeout = connect_timeout(options);
     match tokio::time::timeout(timeout, establish(request, options)).await {
         Ok(result) => result,
         Err(_elapsed) => Err(SocketError::ConnectTimeout { timeout }),
@@ -205,7 +122,7 @@ where
 }
 
 /// Everything [`connect_with`] bounds by its timeout.
-async fn establish<R>(request: R, options: &ConnectOptions) -> Result<WebSocket, SocketError>
+async fn establish<R>(request: R, options: &NetworkOptions) -> Result<WebSocket, SocketError>
 where
     R: IntoClientRequest,
 {
@@ -216,7 +133,7 @@ where
 /// addresses.
 async fn establish_via<R, D>(
     request: R,
-    options: &ConnectOptions,
+    options: &NetworkOptions,
     resolver: D,
 ) -> Result<WebSocket, SocketError>
 where
@@ -227,33 +144,63 @@ where
     D::Future: Send,
 {
     let request = request.into_client_request().map_err(websocket_error)?;
-    let target = dial_target(request.uri()).map_err(websocket_error)?;
     // Before the dial, so a TLS that cannot be built opens no connection.
-    let tls = match (&options.tls, request.uri().scheme_str()) {
-        (Some(connector), _) => Some(connector.clone()),
+    let tls = match (options.tls(), request.uri().scheme_str()) {
+        (Some(config), _) => Some(Connector::Rustls(http1_tls(config))),
         (None, Some("wss")) => Some(default_tls().await?),
         // `ws://`: tokio-tungstenite makes no TLS for a plain connection.
         (None, _) => None,
     };
 
+    let socket = dial_via(request.uri(), options, resolver).await?;
+
+    let (websocket, _response) = client_async_tls_with_config(request, socket, None, tls)
+        .await
+        .map_err(websocket_error)?;
+    Ok(websocket)
+}
+
+/// A TCP connection to the host of the `ws://` or `wss://` `uri`, made as [`connect_with`] makes
+/// it: from the options' local address, to the host's addresses of that address's family only,
+/// the two families raced when no local address is set, each address bounded by its share of the
+/// options' connect timeout, with `TCP_NODELAY` on. For a client that finishes the WebSocket
+/// handshake itself, over TLS of its own.
+///
+/// # Errors
+/// [`SocketError::ConnectTimeout`] when an address's share of the timeout ran out, otherwise a
+/// [`SocketError::WebSocket`] holding an I/O error (naming the local address when one is set), or
+/// a URL error for a scheme other than `ws` or `wss` or a `uri` with no host.
+pub async fn dial(uri: &Uri, options: &NetworkOptions) -> Result<TcpStream, SocketError> {
+    dial_via(uri, options, GaiResolver::new()).await
+}
+
+/// [`dial`] resolving the host with `resolver`.
+async fn dial_via<D>(
+    uri: &Uri,
+    options: &NetworkOptions,
+    resolver: D,
+) -> Result<TcpStream, SocketError>
+where
+    D: Service<Name> + Clone + Send + Sync + 'static,
+    D::Response: Iterator<Item = SocketAddr>,
+    D::Error: Into<Box<dyn StdError + Send + Sync>>,
+    D::Future: Send,
+{
+    let target = dial_target(uri).map_err(websocket_error)?;
     let mut dialer = HttpConnector::new_with_resolver(resolver);
     dialer.set_nodelay(true);
     // Also what narrows the destinations to the local address's family: hyper-util filters them
     // only while happy eyeballs is on.
     dialer.set_happy_eyeballs_timeout(Some(HAPPY_EYEBALLS_DELAY));
-    dialer.set_connect_timeout(Some(options.timeout));
-    dialer.set_local_address(options.local_address);
+    dialer.set_connect_timeout(Some(connect_timeout(options)));
+    dialer.set_local_address(options.local_address());
     let socket = dialer
         .call(target)
         .await
         .map_err(|error| dial_error(&error, options))?
         .into_inner();
     debug!(peer = ?socket.peer_addr().ok(), "WebSocket TCP connection established");
-
-    let (websocket, _response) = client_async_tls_with_config(request, socket, None, tls)
-        .await
-        .map_err(websocket_error)?;
-    Ok(websocket)
+    Ok(socket)
 }
 
 /// The `http://host:port` the dialler takes for a `ws://` or `wss://` URI, with the port explicit:
@@ -280,7 +227,7 @@ fn dial_target(uri: &Uri) -> Result<Uri, WsError> {
 
 /// A failed dial as a [`SocketError`]: a TCP connect that ran out of its share of the timeout is a
 /// [`SocketError::ConnectTimeout`], anything else an I/O error keeping the cause's kind.
-fn dial_error(error: &(dyn StdError + 'static), options: &ConnectOptions) -> SocketError {
+fn dial_error(error: &(dyn StdError + 'static), options: &NetworkOptions) -> SocketError {
     let cause = error.source();
     let io_cause = cause.and_then(|cause| cause.downcast_ref::<io::Error>());
     // hyper-util's own per-address bound: a `TimedOut` wrapping tokio's `Elapsed`. The operating
@@ -291,7 +238,7 @@ fn dial_error(error: &(dyn StdError + 'static), options: &ConnectOptions) -> Soc
         .is_some_and(|inner| inner.is::<tokio::time::error::Elapsed>())
     {
         return SocketError::ConnectTimeout {
-            timeout: options.timeout,
+            timeout: connect_timeout(options),
         };
     }
     let kind = io_cause.map_or(io::ErrorKind::Other, io::Error::kind);
@@ -299,7 +246,7 @@ fn dial_error(error: &(dyn StdError + 'static), options: &ConnectOptions) -> Soc
         Some(cause) => format!("{error}: {cause}"),
         None => error.to_string(),
     };
-    if let Some(local) = options.local_address {
+    if let Some(local) = options.local_address() {
         // hyper-util reports `NotConnected` when the family filter left no address to try.
         if kind == io::ErrorKind::NotConnected {
             let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
@@ -311,6 +258,11 @@ fn dial_error(error: &(dyn StdError + 'static), options: &ConnectOptions) -> Soc
         }
     }
     websocket_error(WsError::Io(io::Error::new(kind, message)))
+}
+
+/// The options' connect timeout, else [`DEFAULT_CONNECT_TIMEOUT`].
+fn connect_timeout(options: &NetworkOptions) -> Duration {
+    options.connect_timeout().unwrap_or(DEFAULT_CONNECT_TIMEOUT)
 }
 
 fn websocket_error(error: WsError) -> SocketError {
@@ -357,6 +309,7 @@ fn build_default_tls() -> Result<Arc<ClientConfig>, rustls::Error> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Test code: a panic is the failure report
 mod tests {
     use super::*;
+    use std::{fmt, net::IpAddr};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::MaybeTlsStream;
 
@@ -469,31 +422,30 @@ mod tests {
     }
 
     #[test]
-    fn the_default_options_are_what_connect_uses() {
-        let options = ConnectOptions::default();
-
+    fn the_connect_timeout_is_the_options_else_the_default() {
         assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(options.timeout(), DEFAULT_CONNECT_TIMEOUT);
-        assert_eq!(options.local_address(), None);
-        assert!(options.tls.is_none());
         assert_eq!(
-            format!("{options:?}"),
-            "ConnectOptions { timeout: 10s, tls: \"system trust store\", local_address: None }"
+            connect_timeout(&NetworkOptions::default()),
+            DEFAULT_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            connect_timeout(
+                &NetworkOptions::default().with_connect_timeout(Duration::from_secs(3))
+            ),
+            Duration::from_secs(3)
         );
     }
 
-    #[test]
-    fn the_builders_set_their_option() {
-        let local = IpAddr::from([127, 0, 0, 2]);
-        let options = ConnectOptions::default()
-            .with_timeout(Duration::from_secs(3))
-            .with_local_address(local)
-            .with_tls(Connector::Plain);
-
-        assert_eq!(options.timeout(), Duration::from_secs(3));
-        assert_eq!(options.local_address(), Some(local));
-        assert!(matches!(options.tls, Some(Connector::Plain)));
-        assert!(format!("{options:?}").contains("caller's connector"));
+    fn tls_offering(alpn: &[&[u8]]) -> Arc<ClientConfig> {
+        let mut config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+        Arc::new(config)
     }
 
     mod dial_target {
@@ -573,7 +525,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_tcp_connect_out_of_its_share_is_a_connect_timeout() {
-            let options = ConnectOptions::default().with_timeout(Duration::from_secs(4));
+            let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(4));
             // As hyper-util reports its own per-address bound running out.
             let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
                 .await
@@ -592,7 +544,7 @@ mod tests {
         fn the_operating_systems_timeout_stays_an_io_error() {
             let error = Dial(io::Error::from(io::ErrorKind::TimedOut));
 
-            let error = io_error(dial_error(&error, &ConnectOptions::default()));
+            let error = io_error(dial_error(&error, &NetworkOptions::default()));
 
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         }
@@ -600,7 +552,7 @@ mod tests {
         #[test]
         fn another_failure_from_a_local_address_names_only_the_address() {
             let error = Dial(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
-            let options = ConnectOptions::default().with_local_address(IpAddr::from([10, 0, 0, 7]));
+            let options = NetworkOptions::default().with_local_address(IpAddr::from([10, 0, 0, 7]));
 
             let error = io_error(dial_error(&error, &options));
 
@@ -615,7 +567,7 @@ mod tests {
         fn another_failure_keeps_its_kind_and_cause() {
             let error = Dial(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
 
-            let error = io_error(dial_error(&error, &ConnectOptions::default()));
+            let error = io_error(dial_error(&error, &NetworkOptions::default()));
 
             assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
             assert_eq!(error.to_string(), "tcp connect error: refused");
@@ -627,7 +579,7 @@ mod tests {
                 io::ErrorKind::NotConnected,
                 "Network unreachable",
             ));
-            let options = ConnectOptions::default().with_local_address(IpAddr::from([0, 0, 0, 0]));
+            let options = NetworkOptions::default().with_local_address(IpAddr::from([0, 0, 0, 0]));
 
             let error = io_error(dial_error(&error, &options));
 
@@ -648,7 +600,7 @@ mod tests {
                 }
             }
             impl StdError for Bare {}
-            let options = ConnectOptions::default().with_local_address("::".parse().unwrap());
+            let options = NetworkOptions::default().with_local_address("::".parse().unwrap());
 
             let error = io_error(dial_error(&Bare, &options));
 
@@ -694,7 +646,7 @@ mod tests {
             let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let _ = futures::StreamExt::next(&mut websocket).await;
         });
-        let options = ConnectOptions::default().with_local_address(IpAddr::from([127, 0, 0, 2]));
+        let options = NetworkOptions::default().with_local_address(IpAddr::from([127, 0, 0, 2]));
 
         let result = connect_with(format!("ws://{address}"), &options).await;
 
@@ -706,7 +658,7 @@ mod tests {
     async fn a_local_address_of_the_other_family_leaves_nothing_to_dial() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let options = ConnectOptions::default().with_local_address("::".parse().unwrap());
+        let options = NetworkOptions::default().with_local_address("::".parse().unwrap());
 
         let result = connect_with(format!("ws://{address}"), &options).await;
 
@@ -794,7 +746,7 @@ mod tests {
         let silent = SocketAddr::from(([127, 0, 0, 2], port));
         let _black_hole = black_hole(silent).await;
         upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
-        let options = ConnectOptions::default().with_timeout(Duration::from_secs(4));
+        let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(4));
         let started = std::time::Instant::now();
 
         let result = establish_via(
@@ -826,7 +778,7 @@ mod tests {
         let silent = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
         let _black_hole = black_hole(silent).await;
         upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
-        let options = ConnectOptions::default().with_timeout(Duration::from_secs(10));
+        let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(10));
         let started = std::time::Instant::now();
 
         let result = establish_via(
@@ -880,18 +832,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_callers_tls_connector_makes_the_handshake() {
+    async fn a_callers_tls_config_makes_the_handshake() {
         let (address, hello) = hello_recorder().await;
-        // A protocol name only this configuration offers, to find in the ClientHello.
-        let mut config = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-        config.alpn_protocols = vec![b"rustrade-test".to_vec()];
-        let options = ConnectOptions::default().with_tls(Connector::Rustls(Arc::new(config)));
+        // No server name: what tells this configuration's ClientHello from the default's.
+        let mut config = ClientConfig::clone(&tls_offering(&[b"h2", b"rustrade-test"]));
+        config.enable_sni = false;
+        let options = NetworkOptions::default().with_tls(Arc::new(config));
 
         let result = connect_with(format!("wss://localhost:{}", address.port()), &options).await;
 
@@ -902,8 +848,13 @@ mod tests {
         let hello = received(hello).await;
         assert_eq!(hello.first(), Some(&0x16), "not a TLS handshake record");
         assert!(
-            contains(&hello, b"rustrade-test"),
-            "the caller's ALPN is missing"
+            !contains(&hello, b"localhost"),
+            "the caller's config was not used"
+        );
+        assert!(contains(&hello, b"http/1.1"), "no HTTP/1.1 ALPN offered");
+        assert!(
+            !contains(&hello, b"rustrade-test"),
+            "the caller's ALPN was sent"
         );
     }
 
@@ -938,5 +889,36 @@ mod tests {
             config.alpn_protocols.is_empty(),
             "a WebSocket upgrades HTTP/1.1"
         );
+    }
+
+    mod dial {
+        use super::*;
+
+        #[tokio::test]
+        async fn a_websocket_uri_is_dialled_with_nodelay_on() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri: Uri = format!("ws://{}/feed", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let accepted = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+            let stream = dial(&uri, &NetworkOptions::default()).await.unwrap();
+
+            assert!(stream.nodelay().unwrap(), "TCP_NODELAY is off");
+            let (_, peer) = accepted.await.unwrap();
+            assert_eq!(peer, stream.local_addr().unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_scheme_other_than_ws_or_wss_is_refused_before_dialling() {
+            let uri: Uri = "http://127.0.0.1:9/".parse().unwrap();
+
+            let error = dial(&uri, &NetworkOptions::default()).await.unwrap_err();
+
+            assert!(
+                matches!(&error, SocketError::WebSocket(e) if matches!(**e, WsError::Url(_))),
+                "{error:?}"
+            );
+        }
     }
 }

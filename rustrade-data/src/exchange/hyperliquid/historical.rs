@@ -13,7 +13,7 @@
 //! use rustrade_data::subscription::candle::CandleInterval;
 //! use jiff::{SignedDuration, Timestamp};
 //!
-//! let client = HyperliquidHistoricalData::new(Network::Mainnet).await?;
+//! let client = HyperliquidHistoricalData::new(Network::Mainnet)?;
 //!
 //! let request = HistoricalRequest {
 //!     coin: "BTC".to_string(),
@@ -25,53 +25,77 @@
 //! let candles = client.fetch_candles(request).await?;
 //! ```
 
-use super::Network;
+use super::{Network, info};
 use crate::{
     error::DataError,
+    exchange::http::message_with_causes,
     subscription::candle::{Candle, CandleInterval, close_time_from_open, open_time_from_close},
 };
-use hyperliquid_rust_sdk::{BaseUrl, InfoClient};
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
+use rustrade_integration::protocol::network::NetworkOptions;
+use serde::Deserialize;
+use serde_json::json;
+use std::time::Duration;
 use tracing::debug;
 
-/// Historical data fetcher for Hyperliquid.
-///
-/// Wraps the SDK's `InfoClient` for fetching historical OHLCV candles.
+/// How long one candle request may take before it is abandoned. A response holds at most 5,000
+/// candles, a few hundred kilobytes.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Historical data fetcher for Hyperliquid, reading OHLCV candles from its info endpoint.
 ///
 /// Not every [`CandleInterval`] variant is supported — Hyperliquid's
 /// `candleSnapshot` API rejects some resolutions; see [`fetch_candles`] for the
 /// per-interval availability contract.
 ///
 /// [`fetch_candles`]: Self::fetch_candles
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HyperliquidHistoricalData {
-    client: InfoClient,
+    client: reqwest::Client,
+    url: String,
 }
 
 impl HyperliquidHistoricalData {
-    /// Create a new historical data client for `network`.
+    /// Create a new historical data client for `network`. Each request is abandoned after
+    /// 30 seconds.
     ///
     /// # Errors
     ///
-    /// Returns error if client creation fails.
-    pub async fn new(network: Network) -> Result<Self, DataError> {
-        let base_url = match network {
-            Network::Mainnet => BaseUrl::Mainnet,
-            Network::Testnet => BaseUrl::Testnet,
-        };
-        let client = InfoClient::new(None, Some(base_url))
-            .await
-            .map_err(|e| DataError::Socket(format!("InfoClient creation: {e}")))?;
-        Ok(Self { client })
+    /// [`DataError::Socket`] if the HTTP client cannot be built.
+    pub fn new(network: Network) -> Result<Self, DataError> {
+        Ok(Self {
+            client: Self::build_http(&NetworkOptions::default())?,
+            url: info::url(network).to_owned(),
+        })
     }
 
-    /// Create from an existing `InfoClient`.
+    /// The same client making its connections as `options` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request goes through the one HTTP client this replaces, so the options hold on all of
+    /// them. It follows the environment's proxy variables, so with one set Hyperliquid sees the
+    /// proxy's address (see [`NetworkOptions`] § Proxies). The options replace any set before.
+    /// Clones made before this call keep their own connections.
     ///
-    /// Useful for sharing a client with other code or custom configuration.
-    pub fn from_client(client: InfoClient) -> Self {
-        Self { client }
+    /// # Errors
+    ///
+    /// [`DataError::Socket`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, options: NetworkOptions) -> Result<Self, DataError> {
+        Ok(Self {
+            client: Self::build_http(&options)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, making its connections as `options` says.
+    fn build_http(options: &NetworkOptions) -> Result<reqwest::Client, DataError> {
+        info::client(REQUEST_TIMEOUT, options).map_err(|e| {
+            DataError::Socket(format!(
+                "Hyperliquid HTTP client: {}",
+                message_with_causes(&e)
+            ))
+        })
     }
 
     /// Fetch historical candles for the given request.
@@ -94,14 +118,21 @@ impl HyperliquidHistoricalData {
     ///
     /// Vector of candles in chronological order (oldest first).
     ///
+    /// # Known limitation: the latest 5,000 candles
+    ///
+    /// Hyperliquid serves only the most recent 5,000 candles of an interval, so a range reaching
+    /// further back returns the newest 5,000 of it, without an error: the oldest are missing.
+    ///
     /// # Errors
     ///
     /// Returns [`DataError::UnsupportedInterval`] if the requested interval is not
     /// supported by Hyperliquid (any sub-minute interval, and `Hour6` — the shared [`CandleInterval`] is
     /// a venue-agnostic union, so this guard is required: the typed-path validator
     /// checks instrument kind only, not interval). Returns `DataError::Socket` if
-    /// the API request fails or a candle's `close_time` cannot be computed
-    /// (overflow).
+    /// the request fails or takes over 30 seconds (the message carries the cause, such as a
+    /// timeout or a refused connection), Hyperliquid refuses it (the message carries the status
+    /// and what it sent), the response is not candles, or a candle's `close_time`
+    /// cannot be computed (overflow).
     pub async fn fetch_candles(
         &self,
         request: HistoricalRequest,
@@ -138,20 +169,24 @@ impl HyperliquidHistoricalData {
         #[allow(clippy::cast_sign_loss)] // Timestamps after 1970 are always positive
         let end_ms = request.end_time.as_millisecond() as u64;
 
-        let response = self
-            .client
-            .candles_snapshot(
-                request.coin.clone(),
-                request.interval.as_str().to_string(),
-                start_ms,
-                end_ms,
-            )
+        let snapshot = json!({
+            "type": "candleSnapshot",
+            "req": {
+                "coin": request.coin,
+                "interval": request.interval.as_str(),
+                "startTime": start_ms,
+                "endTime": end_ms,
+            },
+        });
+        let response: Vec<CandleSnapshot> = info::post(&self.client, &self.url, &snapshot)
             .await
-            .map_err(|e| DataError::Socket(format!("Hyperliquid candles: {e}")))?;
+            .map_err(|e| {
+                DataError::Socket(format!("Hyperliquid candles: {}", message_with_causes(&e)))
+            })?;
 
         let mut candles = Vec::with_capacity(response.len());
-        for sdk_candle in response {
-            let candle = sdk_candle_to_candle(&sdk_candle, request.interval)?;
+        for snapshot_candle in response {
+            let candle = snapshot_candle_to_candle(&snapshot_candle, request.interval)?;
             // Trim to the close_time range contract (the venue may return one
             // extra candle past either boundary due to open-bucket filtering).
             if candle.close_time >= request.start_time && candle.close_time <= request.end_time {
@@ -258,21 +293,42 @@ fn ensure_hyperliquid_supports(interval: CandleInterval) -> Result<(), DataError
     }
 }
 
-/// Convert SDK's `CandlesSnapshotResponse` to rustrade's `Candle`.
+/// One candle of a `candleSnapshot` response, with the fields used. Hyperliquid sends prices and
+/// volume as decimal strings.
+#[derive(Debug, Deserialize)]
+struct CandleSnapshot {
+    /// Open time, in milliseconds since the epoch.
+    #[serde(rename = "t")]
+    time_open: i64,
+    #[serde(rename = "o", with = "rust_decimal::serde::str")]
+    open: Decimal,
+    #[serde(rename = "h", with = "rust_decimal::serde::str")]
+    high: Decimal,
+    #[serde(rename = "l", with = "rust_decimal::serde::str")]
+    low: Decimal,
+    #[serde(rename = "c", with = "rust_decimal::serde::str")]
+    close: Decimal,
+    #[serde(rename = "v", with = "rust_decimal::serde::str")]
+    volume: Decimal,
+    #[serde(rename = "n")]
+    num_trades: u64,
+}
+
+/// Convert one `candleSnapshot` candle to rustrade's `Candle`.
 ///
 /// `close_time` is computed library-side as the exclusive end-of-period boundary
 /// (`time_open + interval`) via the shared [`close_time_from_open`] helper — the
 /// venue's raw `time_close` is **discarded** because Hyperliquid reports it as
 /// `period-end − 1ms` (the inclusive-last-ms convention, verified against the live
 /// `candleSnapshot` API), which does not satisfy the [`Candle`] contract.
-fn sdk_candle_to_candle(
-    sdk: &hyperliquid_rust_sdk::CandlesSnapshotResponse,
+fn snapshot_candle_to_candle(
+    raw: &CandleSnapshot,
     interval: CandleInterval,
 ) -> Result<Candle, DataError> {
-    let open_time = Timestamp::from_millisecond(sdk.time_open as i64).map_err(|_| {
+    let open_time = Timestamp::from_millisecond(raw.time_open).map_err(|_| {
         DataError::Socket(format!(
             "Hyperliquid open timestamp {} out of range",
-            sdk.time_open
+            raw.time_open
         ))
     })?;
 
@@ -283,36 +339,15 @@ fn sdk_candle_to_candle(
         ))
     })?;
 
-    let open = sdk
-        .open
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse open: {e}")))?;
-    let high = sdk
-        .high
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse high: {e}")))?;
-    let low = sdk
-        .low
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse low: {e}")))?;
-    let close = sdk
-        .close
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse close: {e}")))?;
-    let volume = sdk
-        .vlm
-        .parse::<Decimal>()
-        .map_err(|e| DataError::Socket(format!("parse volume: {e}")))?;
-
     Ok(Candle {
         close_time,
-        open,
-        high,
-        low,
-        close,
+        open: raw.open,
+        high: raw.high,
+        low: raw.low,
+        close: raw.close,
         // Hyperliquid candles carry real consolidated volume and trade count.
-        volume: Some(volume),
-        trade_count: Some(sdk.num_trades),
+        volume: Some(raw.volume),
+        trade_count: Some(raw.num_trades),
         spread: None,
     })
 }
@@ -321,6 +356,206 @@ fn sdk_candle_to_candle(
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The client sends Hyperliquid's `candleSnapshot` request, with the start widened by one
+    /// interval, reads the response in its wire shape, and keeps the candles closing in range.
+    #[tokio::test]
+    async fn fetch_candles_sends_a_candle_snapshot_and_trims_by_close_time() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method},
+        };
+
+        // 2024-01-01 01:00 to 03:00 UTC: candles closing at 01:00, 02:00 and 03:00.
+        let start = Timestamp::from_millisecond(1_704_070_800_000).unwrap();
+        let end = Timestamp::from_millisecond(1_704_078_000_000).unwrap();
+        let candle = |open_ms: u64, close: &str| {
+            json!({
+                "t": open_ms, "T": open_ms + 3_599_999, "s": "BTC", "i": "1h",
+                "o": "1.5", "c": close, "h": "2", "l": "1", "v": "10.25", "n": 7,
+            })
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_json(json!({
+                "type": "candleSnapshot",
+                "req": {
+                    "coin": "BTC",
+                    "interval": "1h",
+                    "startTime": 1_704_067_200_000_u64,
+                    "endTime": 1_704_078_000_000_u64,
+                },
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                candle(1_704_063_600_000, "1.1"),
+                candle(1_704_067_200_000, "1.2"),
+                candle(1_704_070_800_000, "1.3"),
+                candle(1_704_074_400_000, "1.4"),
+                candle(1_704_078_000_000, "1.5"),
+            ])))
+            .mount(&server)
+            .await;
+        let client = HyperliquidHistoricalData {
+            url: server.uri(),
+            ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+        };
+
+        let candles = client
+            .fetch_candles(HistoricalRequest {
+                coin: "BTC".to_owned(),
+                interval: CandleInterval::Hour1,
+                start_time: start,
+                end_time: end,
+            })
+            .await
+            .unwrap();
+
+        let closes: Vec<_> = candles
+            .iter()
+            .map(|candle| (candle.close_time.as_millisecond(), candle.close.to_string()))
+            .collect();
+        assert_eq!(
+            closes,
+            [
+                (1_704_070_800_000, "1.2".to_owned()),
+                (1_704_074_400_000, "1.3".to_owned()),
+                (1_704_078_000_000, "1.4".to_owned()),
+            ]
+        );
+        let first = &candles[0];
+        assert_eq!(
+            (
+                first.open,
+                first.high,
+                first.low,
+                first.volume,
+                first.trade_count
+            ),
+            (
+                Decimal::new(15, 1),
+                Decimal::from(2),
+                Decimal::from(1),
+                Some(Decimal::new(1025, 2)),
+                Some(7)
+            )
+        );
+    }
+
+    /// A refused request is a `Socket` error carrying the status and what Hyperliquid sent, even
+    /// when its body would read as a response.
+    #[tokio::test]
+    async fn a_refused_request_is_a_socket_error() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let client = HyperliquidHistoricalData {
+            url: server.uri(),
+            ..HyperliquidHistoricalData::new(Network::Testnet).unwrap()
+        };
+
+        let error = client
+            .fetch_candles(HistoricalRequest::hourly("BTC", 1))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, DataError::Socket(message) if message == "Hyperliquid candles: HTTP 500: []"),
+            "{error:?}"
+        );
+    }
+
+    /// A candle whose price is not a decimal is an error naming the cause, not a candle.
+    #[tokio::test]
+    async fn a_malformed_candle_is_a_socket_error_naming_the_cause() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "t": 1_704_067_200_000_u64, "o": "not a price", "c": "1", "h": "1", "l": "1",
+                "v": "1", "n": 1,
+            }])))
+            .mount(&server)
+            .await;
+        let client = HyperliquidHistoricalData {
+            url: server.uri(),
+            ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+        };
+
+        let error = client
+            .fetch_candles(HistoricalRequest::hourly("BTC", 1))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, DataError::Socket(message)
+                if message.starts_with("Hyperliquid candles: unexpected response: ")),
+            "{error:?}"
+        );
+    }
+
+    /// A request that cannot reach Hyperliquid is an error saying why, which reqwest's own
+    /// message leaves out.
+    #[tokio::test]
+    async fn a_failed_request_is_a_socket_error_naming_the_cause() {
+        // A port nothing listens on: the connection is refused.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = HyperliquidHistoricalData {
+            url,
+            ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+        };
+
+        let error = client
+            .fetch_candles(HistoricalRequest::hourly("BTC", 1))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, DataError::Socket(message)
+                if message.starts_with("Hyperliquid candles: error sending request")
+                    && message.to_lowercase().contains("connection refused")),
+            "{error:?}"
+        );
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the URL.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = HyperliquidHistoricalData {
+                url,
+                ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+            }
+            .with_network(from_loopback_2())
+            .unwrap();
+            let _ = client
+                .fetch_candles(HistoricalRequest::hourly("BTC", 1))
+                .await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    #[test]
+    fn each_network_reads_its_own_info_endpoint() {
+        let url = |network| HyperliquidHistoricalData::new(network).unwrap().url;
+
+        assert_eq!(url(Network::Mainnet), "https://api.hyperliquid.xyz/info");
+        assert_eq!(
+            url(Network::Testnet),
+            "https://api.hyperliquid-testnet.xyz/info"
+        );
+    }
 
     #[test]
     fn ensure_hyperliquid_supports_rejects_sub_minute_and_hour6() {
@@ -377,28 +612,24 @@ mod tests {
     }
 
     #[test]
-    fn test_sdk_candle_to_candle_normalises_close_time_from_open() {
+    fn snapshot_candle_close_time_is_open_plus_the_interval() {
         use rust_decimal_macros::dec;
 
-        // Hyperliquid reports `time_close` as `time_open + interval − 1ms` (the
-        // inclusive-last-ms convention, verified against the live API). The
-        // library must IGNORE that raw value and compute the exclusive boundary
-        // `time_open + interval`. Here time_open = 2024-01-01 00:00:00 UTC and the
-        // raw venue time_close is the `−1ms` value, which must NOT be used.
-        let sdk_candle = hyperliquid_rust_sdk::CandlesSnapshotResponse {
-            time_open: 1_704_067_200_000,  // 2024-01-01 00:00:00.000 UTC
-            time_close: 1_704_070_799_999, // 2024-01-01 00:59:59.999 UTC (1h − 1ms; ignored)
-            coin: "BTC".to_string(),
-            candle_interval: "1h".to_string(),
-            open: "45000.5".to_string(),
-            high: "45500.0".to_string(),
-            low: "44800.0".to_string(),
-            close: "45250.0".to_string(),
-            vlm: "1234.56".to_string(),
+        // Hyperliquid reports the close (`T`) as `time_open + interval − 1ms` (the
+        // inclusive-last-ms convention, verified against the live API). The library
+        // does not read it and computes the exclusive boundary `time_open + interval`.
+        // Here time_open = 2024-01-01 00:00:00 UTC.
+        let snapshot = CandleSnapshot {
+            time_open: 1_704_067_200_000, // 2024-01-01 00:00:00.000 UTC
+            open: dec!(45000.5),
+            high: dec!(45500.0),
+            low: dec!(44800.0),
+            close: dec!(45250.0),
+            volume: dec!(1234.56),
             num_trades: 5000,
         };
 
-        let candle = sdk_candle_to_candle(&sdk_candle, CandleInterval::Hour1).unwrap();
+        let candle = snapshot_candle_to_candle(&snapshot, CandleInterval::Hour1).unwrap();
 
         // Normalised boundary: exactly time_open + 1h, NOT the raw −1ms value.
         assert_eq!(candle.close_time.as_millisecond(), 1_704_070_800_000);
@@ -411,23 +642,22 @@ mod tests {
     }
 
     #[test]
-    fn test_sdk_candle_to_candle_monthly_calendar_boundary() {
+    fn snapshot_candle_monthly_close_is_a_calendar_boundary() {
+        use rust_decimal_macros::dec;
+
         // A January monthly bar must close at Feb 1 00:00 UTC via calendar
         // arithmetic (Months(1)), not open + 30 days.
-        let sdk_candle = hyperliquid_rust_sdk::CandlesSnapshotResponse {
-            time_open: 1_704_067_200_000,  // 2024-01-01 00:00:00 UTC
-            time_close: 1_706_745_599_999, // raw venue value (ignored)
-            coin: "BTC".to_string(),
-            candle_interval: "1M".to_string(),
-            open: "45000.0".to_string(),
-            high: "45000.0".to_string(),
-            low: "45000.0".to_string(),
-            close: "45000.0".to_string(),
-            vlm: "1.0".to_string(),
+        let snapshot = CandleSnapshot {
+            time_open: 1_704_067_200_000, // 2024-01-01 00:00:00 UTC
+            open: dec!(45000.0),
+            high: dec!(45000.0),
+            low: dec!(45000.0),
+            close: dec!(45000.0),
+            volume: dec!(1.0),
             num_trades: 1,
         };
 
-        let candle = sdk_candle_to_candle(&sdk_candle, CandleInterval::Month1).unwrap();
+        let candle = snapshot_candle_to_candle(&snapshot, CandleInterval::Month1).unwrap();
 
         // 2024-02-01 00:00:00 UTC.
         assert_eq!(candle.close_time.as_millisecond(), 1_706_745_600_000);

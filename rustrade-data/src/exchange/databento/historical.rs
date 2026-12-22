@@ -21,7 +21,7 @@
 //! let trades = client.fetch_trades(&params, ExchangeId::DatabentoGlbx, "ES").await?;
 //! ```
 
-use super::error::{DatabentoResultExt, decode_error};
+use super::error::{DatabentoErrorKind, DatabentoResultExt, decode_error};
 use super::transformer::{
     dbn_mbp1_to_quote, dbn_ohlcv_to_candle, dbn_trade_to_public_trade,
     ensure_databento_ohlcv_supports,
@@ -39,15 +39,32 @@ use databento::historical::timeseries::GetRangeParams;
 use futures::Stream;
 use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::path::Path;
 use tracing::{debug, info};
+
+/// The environment variable [`DatabentoHistorical::from_env`] reads the API key from.
+const API_KEY_ENV: &str = "DATABENTO_API_KEY";
 
 /// Historical data fetcher for Databento.
 ///
 /// Wraps [`HistoricalClient`] for fetching historical market data older than 24 hours.
-#[derive(Debug)]
 pub struct DatabentoHistorical {
     client: HistoricalClient,
+    /// Kept so [`with_network`](Self::with_network) can build the client again: the SDK client
+    /// does not hand its key back. Left out of `Debug`.
+    key: String,
+    /// The Historical API base URL in place of the SDK's gateway, set only by tests.
+    base_url: Option<reqwest::Url>,
+}
+
+impl std::fmt::Debug for DatabentoHistorical {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The SDK client's own `Debug` shows only the key's last characters.
+        f.debug_struct("DatabentoHistorical")
+            .field("client", &self.client)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DatabentoHistorical {
@@ -60,13 +77,12 @@ impl DatabentoHistorical {
     /// Returns error if `DATABENTO_API_KEY` is not set or client construction fails.
     pub fn from_env() -> Result<Self, DataError> {
         debug!("Creating Databento historical client from env");
-        let client = HistoricalClient::builder()
-            .key_from_env()
-            .with_context("reading API key from env")?
-            .build()
-            .with_context("building historical client")?;
-
-        Ok(Self { client })
+        let key = std::env::var(API_KEY_ENV).map_err(|e| DataError::Databento {
+            kind: DatabentoErrorKind::Authentication,
+            context: "reading API key from env".to_owned(),
+            message: format!("{API_KEY_ENV}: {e}"),
+        })?;
+        Self::build(key, None, &NetworkOptions::default())
     }
 
     /// Create a new historical client with an explicit API key.
@@ -76,13 +92,43 @@ impl DatabentoHistorical {
     /// Returns error if client construction fails.
     pub fn new(api_key: &str) -> Result<Self, DataError> {
         debug!("Creating Databento historical client");
-        let client = HistoricalClient::builder()
-            .key(api_key)
-            .with_context("setting API key")?
-            .build()
-            .with_context("building historical client")?;
+        Self::build(api_key.to_owned(), None, &NetworkOptions::default())
+    }
 
-        Ok(Self { client })
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request goes through the one HTTP client this replaces, so the options hold on all of
+    /// them. It follows the environment's proxy variables, so with one set the server sees the
+    /// proxy's address (see [`NetworkOptions`] § Proxies). The options replace any set before;
+    /// the API key is kept.
+    ///
+    /// # Errors
+    /// [`DataError::Databento`] if the client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, DataError> {
+        Self::build(self.key, self.base_url, &network)
+    }
+
+    /// The client for `key`, sending every request through an HTTP client that makes its
+    /// connections as `network` says.
+    fn build(
+        key: String,
+        base_url: Option<reqwest::Url>,
+        network: &NetworkOptions,
+    ) -> Result<Self, DataError> {
+        let builder = HistoricalClient::builder()
+            .key(&key)
+            .with_context("setting API key")?
+            .http_client_builder(network.apply_to_reqwest(reqwest::Client::builder()));
+        let builder = match &base_url {
+            Some(url) => builder.base_url(url.clone()),
+            None => builder,
+        };
+        let client = builder.build().with_context("building historical client")?;
+        Ok(Self {
+            client,
+            key,
+            base_url,
+        })
     }
 
     /// Fetch historical trades for the given parameters.
@@ -828,6 +874,42 @@ mod tests {
             get_range.date_time_range.end,
             time::macros::datetime!(2300-01-01 00:00 UTC)
         );
+    }
+
+    /// A dummy API key of the length the SDK accepts, built at run time so the source holds
+    /// nothing a secret scanner reads as a key.
+    fn test_key() -> String {
+        format!("db-{}", "x".repeat(29))
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the key
+    /// and the base URL.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let base_url = Some(url.parse().unwrap());
+            let client =
+                DatabentoHistorical::build(test_key(), base_url, &NetworkOptions::default())
+                    .unwrap();
+            let mut client = client.with_network(from_loopback_2()).unwrap();
+            let _ = client.client.metadata().list_publishers().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    #[test]
+    fn debug_leaves_the_key_out() {
+        let client = DatabentoHistorical::new(&test_key()).unwrap();
+
+        let debug = format!("{client:?}");
+
+        assert!(debug.starts_with("DatabentoHistorical"), "{debug}");
+        assert!(!debug.contains(&test_key()), "{debug}");
     }
 
     #[test]

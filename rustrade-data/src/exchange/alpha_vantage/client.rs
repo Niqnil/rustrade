@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use jiff::Timestamp;
+use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 /// Where Alpha Vantage serves its API.
@@ -103,14 +104,7 @@ impl AlphaVantageClient {
                 "the API key is empty or holds whitespace or control characters",
             ));
         }
-        let http = client_builder()
-            // On a followed redirect reqwest sends a `Referer` holding the previous URL, query
-            // included, so the `apikey` parameter would reach whatever host the answer named.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                AlphaVantageError::invalid_input(format!("building the HTTP client: {e}"))
-            })?;
+        let http = Self::build_http(&NetworkOptions::default())?;
         Ok(Self {
             http,
             base_url: DEFAULT_BASE_URL.to_owned(),
@@ -118,6 +112,33 @@ impl AlphaVantageClient {
             pacer: Arc::new(Pacer::new(interval(MINUTE, DEFAULT_REQUESTS_PER_MINUTE))),
             allowance: None,
         })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default (which verifies against the operating
+    /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
+    /// goes through the one HTTP client this replaces, so the options hold on all of them. It
+    /// follows the environment's proxy variables, so with one set the server sees the proxy's
+    /// address (see [`NetworkOptions`] § Proxies). The options replace any set before. Clones
+    /// made before this call keep their own connections, and every clone keeps sharing the pace.
+    ///
+    /// # Errors
+    /// [`AlphaVantageError::InvalidInput`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, AlphaVantageError> {
+        Ok(Self {
+            http: Self::build_http(&network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, making its connections as `network` says.
+    fn build_http(network: &NetworkOptions) -> Result<reqwest::Client, AlphaVantageError> {
+        client_builder(network)
+            // On a followed redirect reqwest sends a `Referer` holding the previous URL, query
+            // included, so the `apikey` parameter would reach whatever host the answer named.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| AlphaVantageError::invalid_input(format!("building the HTTP client: {e}")))
     }
 
     /// The same client sending its requests to `base_url` in place of [`DEFAULT_BASE_URL`],
@@ -348,6 +369,27 @@ pub(super) fn checked_symbol(symbol: &str) -> Result<&str, AlphaVantageError> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = AlphaVantageClient::new("demo")
+                .unwrap()
+                .with_base_url(&url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            let _ = client.dividends("IBM").await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
 
     #[test]
     fn a_key_must_be_present_and_plain() {

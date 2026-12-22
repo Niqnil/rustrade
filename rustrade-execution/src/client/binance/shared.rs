@@ -68,7 +68,7 @@ use rustrade_instrument::{
     Side, asset::name::AssetNameExchange, exchange::ExchangeId,
     instrument::name::InstrumentNameExchange,
 };
-use rustrade_integration::protocol::websocket::WsError;
+use rustrade_integration::protocol::{network::NetworkOptions, websocket::WsError};
 use rustrade_integration::rate_limit::{RequestClass, RequestWeightPool};
 use serde::{
     Deserialize, Deserializer,
@@ -1484,13 +1484,18 @@ impl RedirectRefused {
 }
 
 /// The SDK REST client settings for each REST configuration the Binance clients build: every
-/// redirect refused, and this crate's TLS (see [`tls`](super::tls)).
+/// redirect refused, `network`'s options applied, and this crate's TLS (see [`tls`](super::tls))
+/// unless `network` sets its own.
 ///
 /// # TLS
-/// The client takes the rustls configuration [`BinanceTls`](super::tls::BinanceTls) builds, which
-/// prefers a post-quantum key exchange and verifies against the system's trust store, in place of
-/// the SDK's default TLS. Where that configuration cannot be built, the SDK's default stays. REST
-/// is HTTP/1.1 only either way.
+/// The client takes `network`'s TLS configuration, or else the rustls configuration
+/// [`BinanceTls`](super::tls::BinanceTls) builds, which prefers a post-quantum key exchange and
+/// verifies against the system's trust store, in place of the SDK's default TLS. Where that
+/// configuration cannot be built, the SDK's default stays. REST is HTTP/1.1 only either way.
+///
+/// # Network options
+/// The local address and the connect timeout of `network` apply to the client's connections (see
+/// [`network`](super::network)).
 ///
 /// # Redirects
 /// binance-sdk builds its own reqwest client, which by default follows up to ten redirects. On a
@@ -1502,10 +1507,11 @@ impl RedirectRefused {
 /// The SDK returns that answer as an ordinary response, so every REST read must check it before
 /// decoding the body: through [`rest_call_with_retry`] (by [`RestAnswer::redirect`]), or with
 /// [`RedirectRefused::of`] where a read decodes the SDK's response itself.
-pub(crate) fn rest_agent() -> HttpAgent {
-    HttpAgent(Arc::new(|builder| {
+pub(crate) fn rest_agent(network: &NetworkOptions) -> HttpAgent {
+    let network = network.clone();
+    HttpAgent(Arc::new(move |builder| {
         let builder = builder.redirect(reqwest012::redirect::Policy::none());
-        super::tls::BinanceTls::apply_rest(super::tls::BinanceTls::get(), builder)
+        super::network::apply_rest(&network, builder)
     }))
 }
 
@@ -5119,7 +5125,7 @@ mod tests {
                 .api_key("key")
                 .api_secret("secret")
                 .base_path(server.uri())
-                .agent(rest_agent())
+                .agent(rest_agent(&Default::default()))
                 .build()
                 .unwrap(),
         );

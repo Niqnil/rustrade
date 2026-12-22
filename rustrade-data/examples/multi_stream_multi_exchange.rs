@@ -35,13 +35,13 @@ async fn main() {
 
         // Add PublicTrades Streams for various exchanges
         .add(Streams::<PublicTrades>::builder()
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
             ])
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (BinanceFuturesUsd::default(), "btc", "usdt", MarketDataInstrumentKind::Perpetual, PublicTrades),
             ])
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (Okx, "btc", "usdt", MarketDataInstrumentKind::Spot, PublicTrades),
                 (Okx, "btc", "usdt", MarketDataInstrumentKind::Perpetual, PublicTrades),
             ])
@@ -49,20 +49,20 @@ async fn main() {
 
         // Add OrderBooksL1 Stream for various exchanges
         .add(Streams::<OrderBooksL1>::builder()
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL1),
             ])
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (BinanceFuturesUsd::default(), "btc", "usdt", MarketDataInstrumentKind::Perpetual, OrderBooksL1),
             ])
         )
 
         // Add OrderBooksL2 Stream for various exchanges
         .add(Streams::<OrderBooksL2>::builder()
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL2),
             ])
-            .subscribe(WebSocketSubscriber, [
+            .subscribe(WebSocketSubscriber::default(), [
                 (BinanceFuturesUsd::default(), "btc", "usdt", MarketDataInstrumentKind::Perpetual, OrderBooksL2),
             ])
         )

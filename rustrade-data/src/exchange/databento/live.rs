@@ -54,12 +54,15 @@ use super::transformer::{
 use crate::error::DataError;
 use crate::event::{DataKind, MarketEvent};
 use crate::subscription::candle::CandleInterval;
-use databento::LiveClient;
 use databento::dbn::{Mbp1Msg, OhlcvMsg, PitSymbolMap, RecordRef, Schema, TradeMsg};
-use databento::live::Subscription;
+use databento::live::{ClientBuilder, Subscription, TimeoutConf};
+use databento::{ApiKey, LiveClient};
 use futures::Stream;
 use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
+use rustrade_integration::protocol::network::{
+    NetworkOption, NetworkOptions, UnsupportedNetworkOption,
+};
 use std::collections::HashMap;
 use tracing::{debug, trace, warn};
 
@@ -95,6 +98,36 @@ pub struct DatabentoLive<K> {
     exchange: ExchangeId,
 }
 
+/// `timeout` rounded up to whole seconds, at most what `time` can hold.
+///
+/// The `databento` client drops the fraction of a timeout before applying it, which would shorten
+/// 2.5 s to 2 s and leave a timeout under a second no time to connect at all.
+fn whole_seconds(timeout: std::time::Duration) -> time::Duration {
+    let seconds = timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+    time::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX))
+}
+
+/// The `databento` client's timeouts with `network`'s connect timeout, if it sets one.
+///
+/// # Errors
+/// [`UnsupportedNetworkOption`] for any other option set: the client dials the gateway itself.
+fn timeouts(network: &NetworkOptions) -> Result<TimeoutConf, UnsupportedNetworkOption> {
+    network.ensure_supported(
+        &[NetworkOption::ConnectTimeout],
+        "Databento live connection",
+    )?;
+    let defaults = TimeoutConf::default();
+    Ok(match network.connect_timeout() {
+        Some(timeout) => TimeoutConf {
+            connect: Some(whole_seconds(timeout)),
+            ..defaults
+        },
+        None => defaults,
+    })
+}
+
 impl<K> DatabentoLive<K> {
     /// Create a new live client using API key from environment.
     ///
@@ -114,21 +147,27 @@ impl<K> DatabentoLive<K> {
         exchange: ExchangeId,
         instruments: HashMap<String, K>,
     ) -> Result<Self, DataError> {
-        debug!(dataset, "Creating Databento live client from env");
+        Self::from_env_with(dataset, exchange, instruments, NetworkOptions::default()).await
+    }
 
-        let client = LiveClient::builder()
+    /// [`from_env`](Self::from_env), making its connections as `network` says: see
+    /// [`new_with`](Self::new_with) for the options it takes.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if `DATABENTO_API_KEY` is not set, or as [`new_with`](Self::new_with).
+    pub async fn from_env_with(
+        dataset: &str,
+        exchange: ExchangeId,
+        instruments: HashMap<String, K>,
+        network: NetworkOptions,
+    ) -> Result<Self, DataError> {
+        debug!(dataset, "Creating Databento live client from env");
+        let builder = LiveClient::builder()
             .key_from_env()
             .with_context("reading API key from env")?
-            .dataset(dataset)
-            .build()
-            .await
-            .with_context("building live client")?;
-
-        Ok(Self {
-            client,
-            instruments,
-            exchange,
-        })
+            .dataset(dataset);
+        Self::build(builder, &network, exchange, instruments).await
     }
 
     /// Create a new live client with an explicit API key.
@@ -142,12 +181,57 @@ impl<K> DatabentoLive<K> {
         exchange: ExchangeId,
         instruments: HashMap<String, K>,
     ) -> Result<Self, DataError> {
-        debug!(dataset, "Creating Databento live client");
+        Self::new_with(
+            api_key,
+            dataset,
+            exchange,
+            instruments,
+            NetworkOptions::default(),
+        )
+        .await
+    }
 
-        let client = LiveClient::builder()
+    /// [`new`](Self::new), making its connections as `network` says.
+    ///
+    /// Only the connect timeout can be set. It bounds resolving the gateway's host and the TCP
+    /// connect, in place of the `databento` client's own 10 seconds, on this connection and on
+    /// one the client reopens; the authentication that follows keeps its separate 30 seconds. The
+    /// client counts whole seconds, so the timeout is rounded up to the next one. A connect that
+    /// times out is a [`DataError::Databento`] of kind
+    /// [`Network`](DatabentoErrorKind::Network).
+    ///
+    /// A local address and a TLS configuration are refused: the `databento` client opens its own
+    /// plain TCP connection and offers no way to set either.
+    ///
+    /// # Errors
+    ///
+    /// - [`DataError::UnsupportedNetworkOption`] if `network` sets a local address or a TLS
+    ///   configuration; nothing is connected.
+    /// - [`DataError::Databento`] if client construction fails.
+    pub async fn new_with(
+        api_key: &str,
+        dataset: &str,
+        exchange: ExchangeId,
+        instruments: HashMap<String, K>,
+        network: NetworkOptions,
+    ) -> Result<Self, DataError> {
+        debug!(dataset, "Creating Databento live client");
+        let builder = LiveClient::builder()
             .key(api_key)
             .with_context("setting API key")?
-            .dataset(dataset)
+            .dataset(dataset);
+        Self::build(builder, &network, exchange, instruments).await
+    }
+
+    /// Connect and authenticate the client `builder` describes, as `network` says.
+    async fn build(
+        builder: ClientBuilder<ApiKey, String>,
+        network: &NetworkOptions,
+        exchange: ExchangeId,
+        instruments: HashMap<String, K>,
+    ) -> Result<Self, DataError> {
+        let client = builder
+            .timeout_conf(timeouts(network)?)
             .build()
             .await
             .with_context("building live client")?;
@@ -460,6 +544,132 @@ fn ensure_databento_live_ohlcv_supports(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    fn test_key() -> String {
+        format!("db-{}", "x".repeat(29))
+    }
+
+    #[test]
+    fn the_connect_timeout_replaces_the_clients_and_leaves_the_authentications() {
+        let network = NetworkOptions::default().with_connect_timeout(Duration::from_millis(2_500));
+
+        let conf = timeouts(&network).unwrap();
+
+        assert_eq!(conf.connect, Some(time::Duration::seconds(3)));
+        assert_eq!(conf.auth, TimeoutConf::default().auth);
+    }
+
+    #[test]
+    fn a_connect_timeout_is_rounded_up_to_whole_seconds() {
+        for (timeout, seconds) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(500), 1),
+            (Duration::from_secs(1), 1),
+            (Duration::from_millis(1_001), 2),
+        ] {
+            assert_eq!(
+                whole_seconds(timeout),
+                time::Duration::seconds(seconds),
+                "{timeout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_no_option_set_the_clients_timeouts_stay() {
+        assert_eq!(
+            timeouts(&NetworkOptions::default()).unwrap(),
+            TimeoutConf::default()
+        );
+    }
+
+    #[test]
+    fn a_connect_timeout_past_what_the_client_can_hold_is_capped() {
+        let network = NetworkOptions::default().with_connect_timeout(Duration::MAX);
+
+        assert_eq!(
+            timeouts(&network).unwrap().connect,
+            Some(time::Duration::seconds(i64::MAX))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_address_is_refused_before_connecting() {
+        let network = NetworkOptions::default().with_local_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // The gateway's host is named after the dataset. A label past DNS's 63 bytes never
+        // resolves, so a client that did not refuse would fail here, not reach the venue.
+        let unresolvable = "x".repeat(64);
+
+        let error = DatabentoLive::<String>::new_with(
+            &test_key(),
+            &unresolvable,
+            ExchangeId::DatabentoGlbx,
+            HashMap::new(),
+            network,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            DataError::UnsupportedNetworkOption {
+                connection: "Databento live connection".to_owned(),
+                option: NetworkOption::LocalAddress,
+            }
+        );
+    }
+
+    /// The connected client holds the timeout rounded up to whole seconds, which it reopens with.
+    /// The stored value is what shows the rounding: a loopback connect can finish even under the
+    /// zero timeout that the client would otherwise make of 500 ms.
+    #[tokio::test]
+    async fn the_connected_client_keeps_the_connect_timeout() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            socket
+                .write_all(b"lsg_version=0.0.0\ncram=challenge\n")
+                .await
+                .unwrap();
+            let mut auth = String::new();
+            socket.read_line(&mut auth).await.unwrap();
+            socket.write_all(b"success=1|session_id=1\n").await.unwrap();
+            socket
+        });
+        let network = NetworkOptions::default().with_connect_timeout(Duration::from_millis(500));
+        let builder = LiveClient::builder()
+            .key(test_key())
+            .unwrap()
+            .dataset("GLBX.MDP3")
+            .addr(address)
+            .await
+            .unwrap();
+
+        let live = DatabentoLive::<String>::build(
+            builder,
+            &network,
+            ExchangeId::DatabentoGlbx,
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            live.client().timeout_conf().connect,
+            Some(time::Duration::seconds(1))
+        );
+        drop(gateway.await.unwrap());
+    }
 
     #[test]
     fn live_ohlcv_accepts_only_sec1_and_min1() {

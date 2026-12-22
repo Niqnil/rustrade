@@ -20,9 +20,7 @@ async fn main() {
     init_logging();
 
     // Create historical data client
-    let client = HyperliquidHistoricalData::new(Network::Mainnet)
-        .await
-        .expect("Failed to create client");
+    let client = HyperliquidHistoricalData::new(Network::Mainnet).expect("Failed to create client");
 
     // Fetch last 7 days of hourly BTC candles
     let request = HistoricalRequest {
