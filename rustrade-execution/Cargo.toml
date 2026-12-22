@@ -127,7 +127,7 @@ reqwest012 = { package = "reqwest", version = "0.12", default-features = false, 
 # The TLS handed to binance-sdk (see `client::binance::tls`). `aws_lc_rs` for its post-quantum
 # key exchange; no default features, so `logging` stays off for the whole graph, and so does
 # `prefer-post-quantum` on a lock before 0.23.48 (a no-op from 0.23.48). The group order is set
-# in code, for those earlier locks.
+# in code: the hybrid group first for those earlier locks, and X25519 second for 0.23.49 and later.
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 # The tokio-tungstenite major binance-sdk connects its WebSocket with, to name its
