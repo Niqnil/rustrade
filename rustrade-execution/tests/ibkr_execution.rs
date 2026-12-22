@@ -3477,6 +3477,7 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     println!("Amending the price to $2,500, far through the market");
+    let sent_at = Timestamp::now();
     let started = Instant::now();
     let answer = client
         .amend_order(amend_request(
@@ -3486,13 +3487,22 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             AmendPatch::default().with_price(dec!(2500)),
         ))
         .await;
-    println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let open_orders = client
-        .fetch_open_orders(std::slice::from_ref(&aapl))
-        .await
-        .expect("fetch_open_orders failed");
-    let listed = open_orders.iter().any(|order| order.key.cid == cid);
+    let answered_in = started.elapsed();
+    println!("  answered in {answered_in:?}: {:?}", answer.state);
+    // IB can still be cancelling the order when the amend is answered.
+    let mut listed = true;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        listed = client
+            .fetch_open_orders(std::slice::from_ref(&aapl))
+            .await
+            .expect("fetch_open_orders failed")
+            .iter()
+            .any(|order| order.key.cid == cid);
+        if !listed {
+            break;
+        }
+    }
     if listed {
         let _ = client
             .cancel_order(rustrade_execution::order::OrderEvent {
@@ -3506,13 +3516,22 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
     assert!(!listed, "IB no longer lists the order: {answer:?}");
     match &answer.state {
         Err(OrderError::AmendEndedOrder(_)) => {}
-        // IB's cancel came after the client's wait for one. An order that filled instead would
-        // also be unlisted, but leaves a position, which the flat check finds.
-        Ok(amended) if amended.price == Some(dec!(2500)) => {
+        // IB's cancel came after the second the client waits for one. An answer sooner than that
+        // did not wait.
+        Ok(amended)
+            if amended.price == Some(dec!(2500)) && answered_in >= Duration::from_secs(1) =>
+        {
             println!("IB's price check cancelled the order after the amend was answered made");
         }
         _ => panic!("IB's price check ends the order with the amend: {answer:?}"),
     }
+    // An order IB filled is unlisted too.
+    let trades = client
+        .fetch_trades(sent_at, Timestamp::now(), std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_trades failed")
+        .trades;
+    assert!(trades.is_empty(), "the order filled: {trades:?}");
 }
 
 /// Amends the limit of a stop-limit order IB holds until its trigger to a price far through the
