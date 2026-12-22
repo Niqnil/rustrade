@@ -823,6 +823,50 @@ mod tests {
         }
     }
 
+    /// A log written by a test's own subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An error no handshake was waiting for is logged with its cause, which the error's own
+    /// message leaves out.
+    #[test]
+    fn an_unawaited_error_is_logged_with_its_cause() {
+        let error = serde_json::from_str::<u8>("nonsense").unwrap_err();
+        let cause = error.to_string();
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            report_unawaited::<Pinged>(Err(SocketError::Deserialise {
+                error,
+                payload: "nonsense".to_owned(),
+            }));
+        });
+
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("Pinged reported an error outside a subscribe"),
+            "{logged}"
+        );
+        assert!(logged.contains(&cause), "{logged}");
+    }
+
     /// A local endpoint that accepts TCP connections and never completes an upgrade, counting the
     /// connections it accepted.
     async fn stalling_endpoint() -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
