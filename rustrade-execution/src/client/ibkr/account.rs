@@ -4,7 +4,10 @@ use crate::{
     position::{Position, PositionReport},
 };
 use fnv::FnvHashMap;
-use ibapi::{accounts::AccountSummaryTags, contracts::SecurityType};
+use ibapi::{
+    accounts::{AccountSummaryTags, LEDGER_PREFIX},
+    contracts::SecurityType,
+};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -44,6 +47,10 @@ const LEDGER_BASE: &str = "BASE";
 ///
 /// Each account is capped by its own funds and rates, since accounts can differ in base currency,
 /// and the accounts are then summed per currency. The ledger's `BASE` row is skipped.
+///
+/// The ledger's tags are read with or without the `$LEDGER-` prefix, which TWS and IB Gateway put
+/// before them when their API setting "Prepend '$LEDGER-' prefix to per-currency account values"
+/// is on.
 #[derive(Debug, Default)]
 pub struct BalanceAggregator {
     /// Ledger rows by account, then currency. SmolStr avoids heap allocation for short codes.
@@ -61,6 +68,12 @@ struct LedgerCurrency {
     exchange_rate: Option<Decimal>,
 }
 
+impl LedgerCurrency {
+    fn cash(&self) -> Option<Decimal> {
+        self.total_cash_balance.or(self.cash_balance)
+    }
+}
+
 impl BalanceAggregator {
     pub fn new() -> Self {
         Self::default()
@@ -68,7 +81,11 @@ impl BalanceAggregator {
 
     /// Process an AccountSummary event.
     pub fn process(&mut self, summary: &ibapi::accounts::AccountSummary) {
-        let field: fn(&mut LedgerCurrency) -> &mut Option<Decimal> = match summary.tag.as_str() {
+        let tag = summary
+            .tag
+            .strip_prefix(LEDGER_PREFIX)
+            .unwrap_or(&summary.tag);
+        let field: fn(&mut LedgerCurrency) -> &mut Option<Decimal> = match tag {
             AccountSummaryTags::AVAILABLE_FUNDS => {
                 if let Some(value) = parse_summary_value(summary) {
                     self.available_funds
@@ -94,6 +111,11 @@ impl BalanceAggregator {
         }
     }
 
+    /// Whether any ledger row gave a cash balance, the `BASE` row included.
+    pub(crate) fn has_cash_row(&self) -> bool {
+        self.ledger.values().any(|row| row.cash().is_some())
+    }
+
     /// Convert aggregated data to rustrade AssetBalance list, ordered by currency, each stamped
     /// `time`.
     pub fn to_balances(&self, time: Timestamp) -> Vec<AssetBalance<AssetNameExchange>> {
@@ -105,7 +127,7 @@ impl BalanceAggregator {
             if currency.as_str() == LEDGER_BASE {
                 continue;
             }
-            let Some(total) = ledger.total_cash_balance.or(ledger.cash_balance) else {
+            let Some(total) = ledger.cash() else {
                 warn!(%account, %currency, "IB's ledger lists the currency without a cash balance; skipped");
                 continue;
             };
@@ -462,6 +484,36 @@ mod tests {
         assert_eq!(usd.total, dec!(8.30));
         assert_eq!(usd.free, dec!(8.30));
         assert_eq!(usd.accrued, Some(dec!(0.00)));
+    }
+
+    /// A Gateway set to prefix the ledger's tags gives the same balances as one that is not.
+    #[test]
+    fn prefixed_ledger_tags_read_as_bare_ones() {
+        let rows = [
+            ("AvailableFunds", "500", "SGD"),
+            ("CashBalance", "990", "SGD"),
+            ("TotalCashBalance", "1000", "SGD"),
+            ("AccruedCash", "3", "SGD"),
+            ("ExchangeRate", "1", "SGD"),
+            ("TotalCashBalance", "1000", "BASE"),
+        ];
+        let read = |prefix: &str| {
+            let mut agg = BalanceAggregator::new();
+            for (tag, value, currency) in rows {
+                let prefix = if tag == "AvailableFunds" { "" } else { prefix };
+                let tag = format!("{prefix}{tag}");
+                agg.process(&account_summary("DU123456", &tag, value, currency));
+            }
+            agg.to_balances(Timestamp::UNIX_EPOCH)
+        };
+
+        let prefixed = read("$LEDGER-");
+        let sgd = balance_of(&prefixed, "SGD");
+        assert_eq!(
+            (sgd.total, sgd.free, sgd.accrued),
+            (dec!(1000), dec!(500), Some(dec!(3)))
+        );
+        assert_eq!(prefixed, read(""));
     }
 
     /// `free` is the account's `AvailableFunds` in the row's currency when that is below its cash.

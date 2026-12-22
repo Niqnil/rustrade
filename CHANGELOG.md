@@ -492,6 +492,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused after the client shut down reports `Closed` too, since ibapi answers it with the same
   error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
   `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
+- **The IBKR client reads balances from a Gateway that prefixes its ledger tags**
+  (`rustrade-execution`, feature `ibkr`, #1351). TWS and IB Gateway have an API setting, "Prepend
+  '$LEDGER-' prefix to per-currency account values", that renames the account summary's
+  per-currency rows. With it on, `fetch_balances` and `account_snapshot` recognised none of them and
+  answered with no balances, as if the account held no cash. Both forms are read now. A summary that
+  lists no cash balance at all fails the read with `UnindexedClientError::Internal`, where it
+  returned an empty set.
 - **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
   (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
   IBKR client took the size from the completed record's `totalQuantity`, but in completed-order

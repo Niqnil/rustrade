@@ -1037,7 +1037,9 @@ impl ListingLock {
 ///
 /// Errors and stalls are surfaced rather than a partial balance set returned (see
 /// [`read_listing`]). The subscription stays live after the listing, so its end is the `End` item,
-/// and a subscription that stops before it fails the read.
+/// and a subscription that stops before it fails the read. So does a listing with no cash balance
+/// in it: IB's ledger always has one, if only in its `BASE` row, so the balances were not read,
+/// and an empty set would say that the account holds nothing.
 fn read_account_summary(
     stall_timeout: std::time::Duration,
     connected: impl Fn() -> bool,
@@ -1068,6 +1070,11 @@ fn read_account_summary(
     if !ended {
         return Err(UnindexedClientError::Internal(
             "account_summary: the subscription ended before the end of the listing".to_string(),
+        ));
+    }
+    if !aggregator.has_cash_row() {
+        return Err(UnindexedClientError::Internal(
+            "account_summary: IB listed no cash balance for any currency".to_string(),
         ));
     }
     Ok(aggregator)
@@ -4147,7 +4154,7 @@ impl ExecutionClient for IbkrClient {
     ///
     /// As each [account read](crate::client::ibkr#account-read-errors). Also
     /// [`UnindexedClientError::Internal`] if IB's account summary ends, with the connection up,
-    /// before the end of its listing.
+    /// before the end of its listing, or lists no cash balance for any currency.
     async fn fetch_balances(
         &self,
         assets: &[AssetNameExchange],
@@ -7301,6 +7308,22 @@ mod order_reader_tests {
             .unwrap()
             .to_balances(Timestamp::now());
             assert_eq!(balances.len(), 1, "{balances:?}");
+            // Rows, but none that gives a cash balance: not an account that holds nothing.
+            let no_cash = read(vec![
+                Ok(SubscriptionItem::Data(AccountSummaryResult::Summary(
+                    AccountSummary {
+                        account: "DU1".to_string(),
+                        tag: "AvailableFunds".to_string(),
+                        value: "100".to_string(),
+                        currency: "USD".to_string(),
+                    },
+                ))),
+                Ok(SubscriptionItem::Data(AccountSummaryResult::End)),
+            ]);
+            assert!(
+                matches!(no_cash, Err(UnindexedClientError::Internal(_))),
+                "{no_cash:?}"
+            );
             let cut_short = read(vec![summary()]);
             assert!(
                 matches!(cut_short, Err(UnindexedClientError::Internal(_))),
