@@ -837,9 +837,14 @@ impl BinanceMargin {
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
     /// Rules otherwise load on each pair's first order, which waits up to 5 s for them, as does an
-    /// order after a day without a load. Calling this ahead takes that off the first order, and shows a bad symbol or a failed load
-    /// here. Binance refuses the whole request if one symbol is not listed. The rules are the
-    /// pair's spot rules, which Binance margin has no endpoint for. Their
+    /// order after a day without a load. Calling this ahead takes that off the first order, and
+    /// shows a bad symbol or a failed load here. Binance refuses the whole request if one symbol is
+    /// not listed.
+    ///
+    /// Such a load costs request weight 20 and does not wait near the weight limit, so first orders
+    /// on many pairs in one minute can use up the weight kept for orders: load them here instead.
+    ///
+    /// The rules are the pair's spot rules, which Binance margin has no endpoint for. Their
     /// [`amend`](OrderRules::amend) rule is the spot listing's: Binance margin amends nothing, so
     /// a simulated venue standing in for it refuses every amend through its
     /// [`AmendConfig`](crate::client::mock::AmendConfig), whatever that rule says. Their

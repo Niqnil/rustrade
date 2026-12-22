@@ -19,7 +19,9 @@
 //!   sooner than 30 seconds later.
 //! - **None held, or older than 24 hours:** the order waits for a load, up to
 //!   [`RULES_LOAD_WAIT`]. The load does not wait out that pause, since an order waits for it.
-//!   Orders that arrive meanwhile share it, and other symbols' orders do not wait for it.
+//!   Orders that arrive meanwhile share it, and other symbols' orders do not wait for it. Each
+//!   such load costs 20 of the weight the pause keeps for orders, so first orders on many symbols
+//!   in one minute can use it up; the clients' `load_rules` reads them all ahead in one request.
 //!
 //! A symbol with no rules, because the venue lists none, the load failed or it took too long, is
 //! sent unchecked with a warning, and the venue decides. After a failed or overlong load, orders on
@@ -115,8 +117,11 @@ struct Entry {
     loaded: Option<Loaded>,
     /// Set after a failed load: no new attempt before it.
     retry_at: Option<Instant>,
-    /// Held across a load, so that the symbol has one at a time.
-    gate: Arc<tokio::sync::Mutex<()>>,
+    /// Held across a load that orders wait for, so that the symbol has one at a time.
+    load: Arc<tokio::sync::Mutex<()>>,
+    /// Held across a refresh, so that the symbol has one at a time. Apart from `load`, since a
+    /// refresh waits out the pause near the weight limit and an order's load must not wait for it.
+    refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A symbol's rules as loaded.
@@ -131,9 +136,9 @@ struct Loaded {
 enum Held {
     /// Use these, and load nothing.
     Use(Option<OrderRules>),
-    /// Use these, and refresh them under the gate.
+    /// Use these, and refresh them under the refresh gate.
     Stale(Option<OrderRules>, Arc<tokio::sync::Mutex<()>>),
-    /// Wait for a load under the gate.
+    /// Wait for a load under the load gate.
     Missing(Arc<tokio::sync::Mutex<()>>),
 }
 
@@ -155,7 +160,7 @@ impl RulesCache {
     /// The rules to check an order for `symbol` against, or `None` to send it unchecked. See the
     /// module docs for when they are loaded, and when the order waits for that.
     ///
-    /// `load` makes the request, of the kind it is given, and is called only when one is needed. It
+    /// `load` builds the request, of the kind it is given, which is sent only when one is needed. It
     /// answers with the symbol's rules (`None` if the venue lists none) or why it failed. It runs
     /// on a task of its own, so it outlives an order that stops waiting for it.
     pub(crate) async fn rules<F, Fut>(self: &Arc<Self>, symbol: &str, load: F) -> Option<OrderRules>
@@ -179,7 +184,10 @@ impl RulesCache {
                     let load = load(RequestKind::Query);
                     tokio::spawn(async move {
                         let _refreshing = refreshing;
-                        let answer = load.await;
+                        // On a task of its own, so that a panic is recorded as a failure.
+                        let answer = tokio::spawn(load)
+                            .await
+                            .unwrap_or_else(|error| Err(load_stopped(&error)));
                         cache.answered(&symbol, answer);
                     });
                 }
@@ -201,8 +209,14 @@ impl RulesCache {
                 };
                 match tokio::time::timeout(RULES_LOAD_WAIT, loading).await {
                     Ok(Ok(rules)) => rules,
-                    Ok(Err(error)) => self.failed(symbol, &format!("the load stopped: {error}")),
-                    Err(_) => self.failed(symbol, &format!("no answer within {RULES_LOAD_WAIT:?}")),
+                    Ok(Err(error)) => self.failed(symbol, &load_stopped(&error)),
+                    // Of the orders waiting on one load, only the first to give up records it.
+                    Err(_) => match self.held(symbol) {
+                        Held::Use(rules) | Held::Stale(rules, _) => rules,
+                        Held::Missing(_) => {
+                            self.failed(symbol, &format!("no answer within {RULES_LOAD_WAIT:?}"))
+                        }
+                    },
                 }
             }
         }
@@ -220,7 +234,7 @@ impl RulesCache {
         let mut entries = self.entries.lock();
         let Some(entry) = entries.get(symbol) else {
             let entry = entries.entry(SmolStr::new(symbol)).or_default();
-            return Held::Missing(Arc::clone(&entry.gate));
+            return Held::Missing(Arc::clone(&entry.load));
         };
         let now = Instant::now();
         let backing_off = entry.retry_at.is_some_and(|retry_at| now < retry_at);
@@ -229,11 +243,11 @@ impl RulesCache {
                 if loaded.age(now) < RULES_TTL || backing_off {
                     Held::Use(loaded.rules)
                 } else {
-                    Held::Stale(loaded.rules, Arc::clone(&entry.gate))
+                    Held::Stale(loaded.rules, Arc::clone(&entry.refresh))
                 }
             }
             _ if backing_off => Held::Use(None),
-            _ => Held::Missing(Arc::clone(&entry.gate)),
+            _ => Held::Missing(Arc::clone(&entry.load)),
         }
     }
 
@@ -287,6 +301,11 @@ impl RulesCache {
         }
         rules
     }
+}
+
+/// Why a load that did not run to its end failed.
+fn load_stopped(error: &tokio::task::JoinError) -> String {
+    format!("the load stopped: {error}")
 }
 
 impl Loaded {
@@ -776,6 +795,7 @@ pub(crate) fn parse_symbol_rules(symbol: &ExchangeInfoResponseSymbolsInner) -> O
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::client::binance::shared::WeightPool;
     use rust_decimal_macros::dec;
 
     fn symbol(filters: serde_json::Value) -> ExchangeInfoResponseSymbolsInner {
@@ -1263,9 +1283,128 @@ mod tests {
             .await;
         assert_eq!(rules, None);
 
+        let loads = Loads::answering(Ok(Some(some_rules())));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(loads.count(), 0, "backing off");
         tokio::time::advance(RELOAD_BACKOFF).await;
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+    }
+
+    /// A refresh that panics is a failed one: the held rules stay, and it is backed off from.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_panics_keeps_the_old_rules_and_backs_off() {
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        tokio::time::advance(RULES_TTL).await;
+        let rules = cache
+            .rules("BTCUSDT", |_| async { panic!("the refresh failed") })
+            .await;
+        assert_eq!(rules, Some(some_rules()));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
         let loads = Loads::answering(Ok(Some(some_rules())));
         assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loads.count(), 0, "backing off");
+        tokio::time::advance(RELOAD_BACKOFF).await;
+        loads.order(&cache, "BTCUSDT").await;
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// Rules that pass the max age while their refresh is still waiting are loaded for the next
+    /// order at once, not after the refresh.
+    #[tokio::test(start_paused = true)]
+    async fn an_orders_load_does_not_wait_for_a_refresh_under_way() {
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        let second = Duration::from_secs(1);
+        tokio::time::advance(RULES_MAX_AGE - second).await;
+        let refresh = Loads::failing().after(Duration::from_secs(60));
+        assert_eq!(refresh.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(*refresh.kinds.lock(), [RequestKind::Query]);
+
+        tokio::time::advance(second).await;
+        let changed = OrderRules::default().with_amend(AmendRule::Refused);
+        let loads = Loads::answering(Ok(Some(changed)));
+        let started = Instant::now();
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(changed));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(*loads.kinds.lock(), [RequestKind::Essential]);
+
+        // The refresh failing later leaves the newer rules in use.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(changed));
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// Orders that give up on the same load one after another count as one failure: the back-off
+    /// runs from the first.
+    #[tokio::test(start_paused = true)]
+    async fn orders_giving_up_on_one_load_back_off_from_the_first() {
+        let cache = enforcing();
+        let loads = Loads::answering(Ok(Some(some_rules()))).after(Duration::from_secs(20));
+        let started = Instant::now();
+
+        let (first, second) = tokio::join!(loads.order_at_once(&cache, "BTCUSDT"), async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loads.order_at_once(&cache, "BTCUSDT").await
+        });
+        assert_eq!((first, second), (None, None));
+        assert_eq!(started.elapsed(), RULES_LOAD_WAIT + Duration::from_secs(3));
+        assert_eq!(
+            cache.entries.lock()["BTCUSDT"].retry_at,
+            Some(started + RULES_LOAD_WAIT + RELOAD_BACKOFF)
+        );
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// A refresh waits out the weight pool's pause near the limit, so while it lasts none is sent,
+    /// and orders use the held rules meanwhile. A first load is sent through the same pause.
+    #[tokio::test]
+    async fn a_refresh_waits_for_the_weight_pause_and_a_first_load_does_not() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "symbols": [] })),
+            )
+            .mount(&server)
+            .await;
+        let config = binance_sdk::common::config::ConfigurationRestApi::builder()
+            .api_key("key")
+            .api_secret("secret")
+            .base_path(server.uri())
+            .build()
+            .unwrap();
+        let rate_limiter = Arc::new(RateLimitTracker::new(WeightPool::Spot));
+        rate_limiter.throttle(Duration::from_secs(60));
+        let loader = RulesLoader::new(
+            PreSendRules::Enforce,
+            Arc::new(binance_sdk::spot::SpotRestApi::from_config(config)),
+            rate_limiter,
+        );
+        loader.cache.loaded("BTCUSDT", Some(some_rules()));
+        if let Some(loaded) = &mut loader
+            .cache
+            .entries
+            .lock()
+            .get_mut("BTCUSDT")
+            .unwrap()
+            .loaded
+        {
+            loaded.at = loaded.at.checked_sub(RULES_TTL).unwrap();
+        }
+
+        assert_eq!(loader.symbol_rules("BTCUSDT").await, Some(some_rules()));
+        // Answered over the socket, so a refresh sent at once would have arrived before it.
+        assert_eq!(loader.symbol_rules("ETHUSDT").await, None);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].url.query().unwrap().contains("ETHUSDT"),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

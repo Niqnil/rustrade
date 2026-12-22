@@ -169,8 +169,9 @@ pub struct BinanceSpotConfig {
 
     /// Whether an order is checked against its symbol's tick, lot and notional rules before it
     /// is sent, and an amend also against whether its symbol takes one (`amendAllowed`).
-    /// Defaults to [`PreSendRules::Enforce`]. See
-    /// [`BinanceSpot::open_order`](crate::client::ExecutionClient::open_order) and
+    /// Defaults to [`PreSendRules::Enforce`]. The rules held can trail the venue's: see
+    /// [the module's `Loading`](crate::client::binance#orders-are-checked-against-the-symbols-rules-before-they-are-sent).
+    /// See also [`BinanceSpot::open_order`](crate::client::ExecutionClient::open_order) and
     /// [`BinanceSpot::amend_order`](crate::client::ExecutionClient::amend_order).
     #[serde(default)]
     pub pre_send_rules: PreSendRules,
@@ -631,10 +632,14 @@ impl BinanceSpot {
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
     /// Rules otherwise load on each symbol's first order, which waits up to 5 s for them, as does
-    /// an order after a day without a load. Calling this ahead takes that off the first order, and shows a bad symbol or a failed load
-    /// here, not as an unchecked order. Binance refuses the whole request if one symbol is not
-    /// listed. Holds nothing back when [`BinanceSpotConfig::pre_send_rules`] is
-    /// [`PreSendRules::Off`]: the rules are returned but not used.
+    /// an order after a day without a load. Calling this ahead takes that off the first order, and
+    /// shows a bad symbol or a failed load here, not as an unchecked order. Binance refuses the
+    /// whole request if one symbol is not listed. Holds nothing back when
+    /// [`BinanceSpotConfig::pre_send_rules`] is [`PreSendRules::Off`]: the rules are returned but
+    /// not used.
+    ///
+    /// Such a load costs request weight 20 and does not wait near the weight limit, so first orders
+    /// on many symbols in one minute can use up the weight kept for orders: load them here instead.
     ///
     /// Each one's [`reference_band`](OrderRules::reference_band) has only its entry band, from the
     /// listing's percent-price filter;
