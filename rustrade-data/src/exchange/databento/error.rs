@@ -127,7 +127,8 @@ fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
         }
         Some(databento::Error::Http(_)) => return DatabentoErrorKind::Api,
         Some(databento::Error::Api(error)) => return api_error_kind(error),
-        Some(databento::Error::Dbn(_)) => return DatabentoErrorKind::Decode,_ => {}
+        Some(databento::Error::Dbn(_)) => return DatabentoErrorKind::Decode,
+        _ => {}
     }
     // The historical client's decoder reads straight from the HTTP response.
     match err.downcast_ref::<dbn::Error>() {
