@@ -326,7 +326,9 @@ where
 /// # Network options
 /// `network` is the stream's subscriber's ([`Subscriber::network`]): make every request with
 /// them, so a stream's snapshots come from the same local address, over the same TLS
-/// configuration, as its socket.
+/// configuration, as its socket. The exception is a proxy set in the environment: HTTP requests
+/// go through it and the socket does not, so the venue then sees the proxy's address on the
+/// requests (see [`NetworkOptions`] § Proxies).
 pub trait SnapshotFetcher<Exchange, Kind> {
     fn fetch_snapshots<Instrument>(
         network: &NetworkOptions,

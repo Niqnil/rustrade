@@ -130,6 +130,20 @@ impl WebSocketSubscriber {
     /// stream makes while it starts up, such as Binance's order book snapshots. The options
     /// replace any set before. WebSocket connections do not follow the environment's proxy
     /// variables, while those HTTP requests do (see [`NetworkOptions`] § Proxies).
+    ///
+    /// # Connect timeout
+    /// Two other bounds can end an attempt before the options' connect timeout does:
+    /// - The stream's initialisation timeout
+    ///   ([`MarketStreamOptions::with_init_timeout`](crate::streams::consumer::MarketStreamOptions::with_init_timeout),
+    ///   60 s by default) covers the connect too, so a longer connect timeout ends in
+    ///   [`DataError::InitTimeout`](crate::error::DataError::InitTimeout) unless that is raised
+    ///   with it.
+    /// - Each Binance order book snapshot request has 10 s in all, its connect included
+    ///   ([`HTTP_BOOK_L2_SNAPSHOT_TIMEOUT`](crate::exchange::binance::book::l2::HTTP_BOOK_L2_SNAPSHOT_TIMEOUT)),
+    ///   which a longer connect timeout does not extend. A snapshot request that times out,
+    ///   connecting or later, is reported as
+    ///   [`DataError::Socket`](crate::error::DataError::Socket), not as
+    ///   [`DataError::ConnectTimeout`](crate::error::DataError::ConnectTimeout).
     #[must_use]
     pub fn with_network(self, network: NetworkOptions) -> Self {
         Self { network }

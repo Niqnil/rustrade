@@ -489,8 +489,15 @@ impl AlpacaSubscriber {
     /// place of the connector's. They hold on every connection it opens, its reconnects
     /// included. The options replace any set before.
     ///
-    /// Call it before cloning the subscriber: the result opens connections of its own, so a clone
-    /// made *before* this call keeps its own connections, and the options it had.
+    /// A connect timeout longer than the stream's initialisation timeout
+    /// ([`MarketStreamOptions::with_init_timeout`](crate::streams::consumer::MarketStreamOptions::with_init_timeout),
+    /// 60 s by default) ends in [`DataError::InitTimeout`](crate::error::DataError::InitTimeout)
+    /// unless that is raised with it.
+    ///
+    /// Call it before cloning the subscriber or subscribing through it: the result opens
+    /// connections of its own, so a clone made *before* this call, and any stream already open,
+    /// keeps its own connections and the options it had. Streaming the same feed through both is
+    /// then a second connection on the account, which Alpaca refuses.
     #[must_use]
     pub fn with_network(self, network: NetworkOptions) -> Self {
         Self {
