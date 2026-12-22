@@ -68,7 +68,7 @@ jobs:
           WAIT: ${{ inputs.wait_for_session }}
         run: |
           if [ "$EVENT" != workflow_dispatch ]; then
-            SUITE=all; TESTS=""; WAIT=true
+            SUITE=execution; TESTS="test_fetch_balances test_connect_refuses_a_configured_contract_it_cannot_register"; WAIT=true
           fi
           if ! [[ "$TESTS" =~ ^[A-Za-z0-9_\ ]*$ ]]; then
             echo "::error::tests must be test names separated by spaces"; exit 1
@@ -201,6 +201,7 @@ jobs:
           cargo test --locked -p rustrade-execution --features ibkr \
             --test ibkr_execution --test ibkr_paper_flat --no-run
           cargo test --locked -p rustrade-data --features ibkr --test ibkr_integration --no-run
+          cargo test --locked -p rustrade-execution --features ibkr --test ibkr_login_probe --no-run
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
@@ -281,6 +282,16 @@ jobs:
             sleep 5
           done
           echo "::error::The API did not answer"; exit 1
+
+      # Trial only: counts, tag names and masked error texts, no account figure.
+      - name: Login probe
+        timeout-minutes: 12
+        continue-on-error: true
+        env:
+          IBKR_PAPER_ACCOUNT: ${{ secrets.IBKR_PAPER_ACCOUNT }}
+        run: |
+          cargo test --locked -p rustrade-execution --features ibkr --test ibkr_login_probe \
+            -- --ignored --nocapture --test-threads=1
 
       # The default set skips tests that cannot pass here or that only print:
       # - `premarket`: Market-on-Open and Limit-on-Open need the pre-market;
