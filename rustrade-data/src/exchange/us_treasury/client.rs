@@ -9,7 +9,7 @@ use crate::exchange::{
     http::{
         client_builder,
         file::{FileError, get_file},
-        http_base_url, interval, truncate_str,
+        http_base_url, interval, message_with_causes, truncate_str,
     },
     pacer::Pacer,
 };
@@ -100,7 +100,12 @@ impl UsTreasuryClient {
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| UsTreasuryError::invalid_input(format!("building the HTTP client: {e}")))
+            .map_err(|e| {
+                UsTreasuryError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
+            })
     }
 
     /// The same client sending its requests to `base_url` in place of [`DEFAULT_BASE_URL`], such
@@ -190,7 +195,7 @@ impl UsTreasuryClient {
             .await
             .map_err(|e| match e {
                 FileError::Transport(e) => UsTreasuryError::Http {
-                    message: e.to_string(),
+                    message: message_with_causes(&e),
                 },
                 FileError::Redirect { status, location } => UsTreasuryError::Api {
                     status,
@@ -265,6 +270,26 @@ mod tests {
         .await;
 
         assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = UsTreasuryClient::new()
+            .unwrap()
+            .with_base_url(&url)
+            .unwrap();
+
+        let error = {
+            let day = jiff::civil::date(2024, 1, 2);
+            client.par_yield_curve(day..=day).await.unwrap_err()
+        };
+
+        assert!(
+            matches!(&error, UsTreasuryError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
     }
 
     #[test]

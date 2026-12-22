@@ -298,6 +298,23 @@ mod tests {
         assert_eq!(peer, LOOPBACK_2);
     }
 
+    /// A refused connection's error still says why once it is a `DataError`.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = LseClient::new("super-secret-key")
+            .unwrap()
+            .with_base_url(url);
+
+        let error = crate::error::DataError::from(client.usage().await.unwrap_err());
+
+        assert!(
+            matches!(&error, crate::error::DataError::Lse { message, .. }
+                if message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
+
     /// The client built again for the options still sends the key.
     #[tokio::test]
     async fn setting_network_options_keeps_the_api_key() {

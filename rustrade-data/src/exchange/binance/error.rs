@@ -119,7 +119,7 @@ impl From<UnsupportedNetworkOption> for BinanceDataError {
 impl From<reqwest::Error> for BinanceDataError {
     fn from(err: reqwest::Error) -> Self {
         BinanceDataError::Http {
-            message: err.to_string(),
+            message: crate::exchange::http::message_with_causes(&err),
         }
     }
 }

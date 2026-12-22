@@ -18,7 +18,6 @@ pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> String {
 /// `error`'s message followed by each of its causes' messages, joined by `": "`, for an error
 /// flattened into a message. A `reqwest::Error`'s own message leaves out its cause (a timeout, a
 /// refused connection, a TLS failure), so its message alone does not say why a request failed.
-#[cfg(feature = "hyperliquid")]
 pub(crate) fn message_with_causes(error: &(dyn std::error::Error + 'static)) -> String {
     use std::fmt::Write;
 
@@ -207,7 +206,7 @@ mod truncate_str_tests {
     }
 }
 
-#[cfg(all(test, feature = "hyperliquid"))]
+#[cfg(test)]
 mod message_with_causes_tests {
     use super::*;
 
@@ -245,6 +244,23 @@ mod message_with_causes_tests {
             message_with_causes(&error),
             "error sending request: connect: connection refused"
         );
+    }
+}
+
+/// Test support for the clients that flatten a request's error into a message.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test support: a panic is the failure report
+pub(crate) mod refused_test {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    /// A base URL whose port refuses connections, and the system's own words for the refusal: the
+    /// innermost cause of a request there, which a `reqwest::Error`'s own message leaves out.
+    pub(crate) fn refusing_server() -> (String, String) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let refusal = TcpStream::connect(address).unwrap_err().to_string();
+        (format!("http://{address}"), refusal)
     }
 }
 

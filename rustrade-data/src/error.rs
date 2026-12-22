@@ -1,5 +1,6 @@
 #[cfg(feature = "databento")]
 use crate::exchange::databento::DatabentoErrorKind;
+use crate::exchange::http::message_with_causes;
 use crate::subscription::{SubKind, candle::CandleInterval};
 use rustrade_instrument::{
     exchange::ExchangeId, index::error::IndexError, instrument::name::InstrumentNameExchange,
@@ -311,6 +312,10 @@ impl From<SocketError> for DataError {
             },
             SocketError::ConnectTimeout { timeout } => Self::ConnectTimeout { timeout },
             SocketError::ConnectionLimit(message) => Self::ConnectionLimitReached { message },
+            // Its message, with the causes a `reqwest::Error`'s own message leaves out.
+            SocketError::Http(error) => {
+                Self::Socket(format!("HTTP error: {}", message_with_causes(&error)))
+            }
             other => Self::Socket(other.to_string()),
         }
     }
@@ -328,10 +333,14 @@ impl From<UnsupportedNetworkOption> for DataError {
 #[cfg(feature = "lse")]
 impl From<crate::exchange::lse::error::LseError> for DataError {
     fn from(value: crate::exchange::lse::error::LseError) -> Self {
-        Self::Lse {
-            kind: value.kind(),
-            message: value.to_string(),
-        }
+        use crate::exchange::lse::error::LseError;
+        let kind = value.kind();
+        let message = match value {
+            // Its message, with the causes a `reqwest::Error`'s own message leaves out.
+            LseError::Http(error) => format!("HTTP error: {}", message_with_causes(&error)),
+            other => other.to_string(),
+        };
+        Self::Lse { kind, message }
     }
 }
 
@@ -367,6 +376,20 @@ mod tests {
         let error = DataError::from(SocketError::ConnectTimeout { timeout });
 
         assert_eq!(error, DataError::ConnectTimeout { timeout });
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_through_the_conversion() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let error = reqwest::Client::new().get(url).send().await.unwrap_err();
+
+        let error = DataError::from(SocketError::from(error));
+
+        assert!(
+            matches!(&error, DataError::Socket(message)
+                if message.starts_with("HTTP error: ") && message.contains(&refusal)),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::exchange::{
     http::{
         client_builder,
         file::{FileError, USER_AGENT, get_file, is_html},
-        http_base_url, interval, truncate_str,
+        http_base_url, interval, message_with_causes, truncate_str,
     },
     pacer::Pacer,
 };
@@ -120,7 +120,12 @@ impl CboeClient {
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| CboeError::invalid_input(format!("building the HTTP client: {e}")))
+            .map_err(|e| {
+                CboeError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
+            })
     }
 
     /// The same client sending every request to `base_url`, such as a test server or a mirror,
@@ -240,7 +245,7 @@ impl std::fmt::Debug for CboeClient {
 fn file_error(url: &str, error: FileError) -> CboeError {
     match error {
         FileError::Transport(e) => CboeError::Http {
-            message: e.to_string(),
+            message: message_with_causes(&e),
         },
         FileError::Redirect { status, location } => CboeError::Api {
             status,
@@ -319,6 +324,20 @@ mod tests {
         .await;
 
         assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = CboeClient::new().unwrap().with_base_url(&url).unwrap();
+
+        let error = client.index_history(&CboeIndex::VIX).await.unwrap_err();
+
+        assert!(
+            matches!(&error, CboeError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -856,6 +856,28 @@ mod tests {
         assert_eq!(peer, LOOPBACK_2);
     }
 
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = BinanceHistoricalClient::spot().with_base_url(url);
+
+        let error = client
+            .collect_candles(
+                "BTCUSDT",
+                CandleInterval::Min1,
+                ms(BASE_MS + MIN_MS),
+                ms(BASE_MS + 2 * MIN_MS),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, BinanceDataError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
+
     /// A supplied client and an option set do not combine, in either order; with nothing set,
     /// either order is accepted.
     #[test]
