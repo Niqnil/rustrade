@@ -652,7 +652,7 @@ ibapi=6.2.0  # 2026-12-17 | Financial protocol, community-maintained, no officia
 # the caller's socket. The API changes (renamed order and execution types, `SubscriptionItem::Gap`, new
 # `Reconnecting` / `TwsLinkLost` errors, `ConnectionReset` now meaning a write that may have reached TWS,
 # notice 404 a warning, default one-shot timeouts) are handled in the IBKR clients; see CHANGELOG.
-binance-sdk=81.2.0  # 2026-12-15 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=83.0.0  # 2026-12-22 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1338,6 +1338,23 @@ binance-sdk=81.2.0  # 2026-12-15 | Exchange SDK, signing/IO. PINNED: the clients
 # `--all-features` lock through hyperliquid_rust_sdk/ethers (reqwest 0.11).
 # CONSUMER-SIDE API CHURN: the margin keepalive call (`margin/stream.rs`, `ListenKeys::keepalive` now takes
 # no key).
+# Re-verified against the =83.0.0 crates.io source on 2026-12-22 (81.2.0 -> 83.0.0, the whole delta read).
+# .crate sha256 31be9b21142ae0716b7531346370dab3686712370621c470d7e9c4640566853f matches the index; not
+# yanked; publisher unchanged (solutionsGH, 2026-12-11); published from git
+# 0dc40924b7e83e09a4b272c51e0cedeecf48bd2f.
+# Internals: `src/common/`, `src/spot/` and `build.rs` BYTE-IDENTICAL (`common/websocket.rs` md5
+# b66fb659138af42f6bbb37663189dc3c), so items 2 and 3, the REST error mapping, the disconnected-connection
+# property, `build_client` applying our `HttpAgent` last and both standing caveats hold by construction, at
+# the lines recorded for =81.2.0.
+# What changed, all in `margin_trading/rest_api`: `query_cross_isolated_margin_capital_flow_v2` returns
+# `{rows, nextFromId}` instead of a list (not called here), and
+# `MarginAccountNewOrderResponse::margin_buy_borrow_amount` is `Option<String>`, was `Option<i64>`, which
+# never matched the decimal string Binance sends. The clients still decode the new-order answer into their
+# own type (`margin.rs`, `NewOrderAnswer`), so one field's type cannot fail an accepted order.
+# Security: PASS. `unsafe` the same 10 test-only env sites (utils.rs:1672-1722); no new host, fs, env or
+# process access. No RUSTSEC advisory for binance-sdk (advisory-db 068bac9e).
+# Dependency surface: the normalized Cargo.toml differs only in `version`. Our Cargo.lock delta is
+# binance-sdk's version + checksum alone. CONSUMER-SIDE API CHURN: NONE.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:
