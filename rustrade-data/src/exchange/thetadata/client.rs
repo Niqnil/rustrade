@@ -5,13 +5,14 @@ use super::{
     model::{Interval, Row},
     time,
 };
-use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, message_with_causes, read_body_capped};
+use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped};
 use async_stream::try_stream;
 use futures::{Stream, StreamExt};
 use jiff::{
     SignedDuration,
     civil::{Date, Time},
 };
+use rustrade_integration::error::message_with_causes;
 use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;

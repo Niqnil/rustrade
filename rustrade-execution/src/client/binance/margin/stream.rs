@@ -829,7 +829,10 @@ async fn connect_and_subscribe(
             let message = format!("BinanceMargin stream connect failed: {e}");
             return Err(anyhow::Error::new(*e).context(message));
         }
-        Err(e) => anyhow::bail!("BinanceMargin stream connect failed: {e}"),
+        Err(e) => anyhow::bail!(
+            "BinanceMargin stream connect failed: {}",
+            e.message_with_causes()
+        ),
         Ok(ws) => ws,
     };
 

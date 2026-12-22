@@ -138,12 +138,17 @@ pub enum IbkrFlexError {
     /// `Debug` both embed that URL verbatim when present. The `From<reqwest::Error>` conversion
     /// for this type always strips it via [`reqwest::Error::without_url`] before the error is
     /// stored, covering every reqwest site that attaches a URL (`send`, body decode);
-    /// `Client::build()` errors carry no URL, so the strip is a no-op for them. The `source()`
-    /// chain (hyper/IO transport errors) is preserved and does not independently carry the URL.
+    /// `Client::build()` errors carry no URL, so the strip is a no-op for them. The chain
+    /// of its own causes (hyper/IO transport errors) does not independently carry the URL.
+    ///
+    /// The message is only "HTTP error": the inner error is this one's `source()`, so print the
+    /// whole chain, for instance with [`message_with_causes`].
     ///
     /// Safe to log or display without credential scrubbing.
-    #[error("HTTP error: {0}")]
-    Http(reqwest::Error),
+    ///
+    /// [`message_with_causes`]: rustrade_integration::error::message_with_causes
+    #[error("HTTP error")]
+    Http(#[source] reqwest::Error),
 
     /// The service returned a non-success HTTP status whose body was **not** a recognizable Flex
     /// envelope — e.g. a proxy/CDN/WAF error page or a gateway timeout served in front of the Flex
@@ -1028,6 +1033,26 @@ fn nonempty(value: Option<String>) -> Option<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // Tests should panic on unexpected values.
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_request_is_the_source_and_no_message_in_the_chain_holds_the_token() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let request = reqwest::Client::new().get(format!("{url}/SendRequest?t=SECRET"));
+        let error = request.send().await.unwrap_err();
+        assert!(error.to_string().contains("SECRET"), "{error}");
+
+        let error = IbkrFlexError::from(error);
+
+        assert!(
+            std::error::Error::source(&error).is_some_and(|source| source.is::<reqwest::Error>()),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), "HTTP error");
+        let message = rustrade_integration::error::message_with_causes(&error);
+        assert!(message.ends_with(&refusal), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(!format!("{error:?}").contains("SECRET"));
+    }
 
     const SEND_SUCCESS: &str = r#"<FlexStatementResponse timestamp="15 January, 2025 03:00 PM EST">
         <Status>Success</Status>

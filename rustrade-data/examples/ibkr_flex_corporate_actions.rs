@@ -27,6 +27,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rustrade_data::exchange::ibkr::{IbkrFlexClient, IbkrFlexCorporateAction, IbkrReorgType};
+use rustrade_integration::error::message_with_causes;
 use tracing::{info, warn};
 
 #[tokio::main]
@@ -36,7 +37,7 @@ async fn main() {
     let client = match IbkrFlexClient::from_env() {
         Ok(client) => client,
         Err(e) => {
-            warn!("Could not build Flex client: {e}");
+            warn!("Could not build Flex client: {}", message_with_causes(&e));
             warn!("Set IBKR_FLEX_TOKEN and IBKR_FLEX_QUERY_ID (see .env.template)");
             return;
         }
@@ -47,7 +48,7 @@ async fn main() {
     let actions = match client.fetch_corporate_actions().await {
         Ok(actions) => actions,
         Err(e) => {
-            warn!("Flex fetch failed: {e}");
+            warn!("Flex fetch failed: {}", message_with_causes(&e));
             return;
         }
     };
