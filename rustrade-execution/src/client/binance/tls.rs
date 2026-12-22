@@ -10,10 +10,11 @@
 //! [`AgentConnector`](binance_sdk::common::config::AgentConnector) it passes to every handshake.
 //! This module builds that TLS once per process:
 //!
-//! - **rustls with aws-lc-rs**, with the hybrid `X25519MLKEM768` key exchange moved first, so the
-//!   first key share a server sees is post-quantum on every host. rustls sends its X25519 half as
-//!   a second share, so a TLS 1.3 server without the hybrid group still answers in one round trip.
-//!   A server that lacks it, or speaks only TLS 1.2, gets a classical exchange.
+//! - **rustls with aws-lc-rs**, with the hybrid `X25519MLKEM768` key exchange moved first and
+//!   X25519 second, so the first key share a server sees is post-quantum on every host. rustls
+//!   sends the hybrid's X25519 half as a second share, so a TLS 1.3 server without the hybrid
+//!   group still answers in one round trip. A server that lacks it, or speaks only TLS 1.2, gets a
+//!   classical exchange.
 //! - **The system's trust store**, through the platform verifier, including a CA an organisation
 //!   installs on its hosts.
 //! - **ALPN** `http/1.1` for REST and none for the WebSocket, which upgrades an HTTP/1.1
@@ -110,22 +111,27 @@ impl BinanceTls {
     }
 }
 
-/// aws-lc-rs's default provider with `X25519MLKEM768` moved to the front of its key exchange
-/// groups, the others kept in rustls's default order.
+/// aws-lc-rs's default provider with `X25519MLKEM768` first among its key exchange groups and
+/// `X25519` second, the others kept in rustls's default order.
 ///
-/// The client sends a key share for the first group, plus one for its X25519 half, so the order
-/// is what makes the exchange post-quantum against a server that supports it, and a server that
-/// does not still answers without a second round trip. rustls 0.23.48 and later already put
-/// `X25519MLKEM768` first by default, where this sort changes nothing; it is kept for a
-/// downstream build on an earlier 0.23 release without `prefer-post-quantum`, whose default puts
-/// it last. The classical
-/// fallback follows rustls's default (from 0.23.48: SECP384R1, X25519, SECP256R1).
+/// The client sends two key shares, and the order chooses both. The first group's makes the
+/// exchange post-quantum against a server that supports it. The second lets a server that does not
+/// answer without another round trip: up to rustls 0.23.48 it is the hybrid's X25519 half, and from
+/// 0.23.49 it is the first classical group's. X25519 is that group here because its share is then
+/// the hybrid's own half, at no cost, where rustls's default (SECP384R1 first, from 0.23.48) would
+/// generate another key for every handshake.
+///
+/// rustls 0.23.48 and later already put `X25519MLKEM768` first by default. Moving it is kept for a
+/// downstream build on an earlier 0.23 release without `prefer-post-quantum`, whose default puts it
+/// last.
 fn post_quantum_first() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    // Stable, so the classical groups keep their relative order.
-    provider
-        .kx_groups
-        .sort_by_key(|group| group.name() != NamedGroup::X25519MLKEM768);
+    // Stable, so the other groups keep their relative order.
+    provider.kx_groups.sort_by_key(|group| match group.name() {
+        NamedGroup::X25519MLKEM768 => 0,
+        NamedGroup::X25519 => 1,
+        _ => 2,
+    });
     provider
 }
 
@@ -135,7 +141,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_post_quantum_group_comes_first_and_the_classical_ones_keep_their_order() {
+    fn the_hybrid_group_comes_first_then_x25519_and_the_rest_keep_their_order() {
         let default = rustls::crypto::aws_lc_rs::default_provider();
         let names = |provider: &CryptoProvider| {
             provider
@@ -147,17 +153,18 @@ mod tests {
 
         let reordered = names(&post_quantum_first());
 
-        assert_eq!(reordered.first(), Some(&NamedGroup::X25519MLKEM768));
+        assert_eq!(
+            reordered[..2],
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
         // The locked rustls puts it first by default too, as the clients built on reqwest and
         // tokio-tungstenite rely on: a lock update that loses this fails here.
         assert_eq!(names(&default).first(), Some(&NamedGroup::X25519MLKEM768));
-        let classical = |names: Vec<NamedGroup>| {
-            names
-                .into_iter()
-                .filter(|name| *name != NamedGroup::X25519MLKEM768)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(classical(reordered.clone()), classical(names(&default)));
+        let rest = names(&default)
+            .into_iter()
+            .filter(|name| !matches!(name, NamedGroup::X25519MLKEM768 | NamedGroup::X25519))
+            .collect::<Vec<_>>();
+        assert_eq!(reordered[2..], rest);
         assert_eq!(reordered.len(), default.kx_groups.len());
     }
 

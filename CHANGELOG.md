@@ -198,6 +198,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
+  `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
+  rustls's default order puts first. From rustls 0.23.49 the second key share a client sends is its
+  first classical group's, so the default order would generate a SECP384R1 key for every handshake.
+  X25519's share is already part of the hybrid one. With rustls 0.23.48 the shares sent are
+  unchanged.
+
 - **BREAKING: `IbkrHistoricalDataConfig` carries network options, so it is no longer `Copy`,
   `PartialEq` or `Eq`** (`rustrade-data`, feature `ibkr`, #1309). Clone it where it was copied.
 - **BREAKING: `WebSocketSubscriber` carries network options, so it is no longer a unit struct**
