@@ -47,6 +47,7 @@
 //! | `test_connect_refuses_a_configured_contract_it_cannot_register` | Strict connect fails, listing every bad contract, and frees the client ID |
 //! | `test_lenient_connect_reports_the_contracts_it_skips` | Lenient connect registers the rest and returns the skips |
 //! | `test_fetch_balances` | Fetch account balances |
+//! | `test_balances_read_repeatedly_on_one_connection` | More balance reads and snapshots than IB allows summary requests, one after another and at once; and the figures match IB's account summary |
 //! | `test_account_snapshot` | Fetch full account snapshot |
 //! | `test_account_snapshot_positions_match_ib` | The snapshot's positions match IB's own position listing |
 //! | `test_fetch_open_orders` | Fetch currently open orders |
@@ -420,7 +421,7 @@ async fn test_fetch_balances() {
     // A paper account always holds cash.
     assert!(!balances.is_empty(), "no balance returned");
     for balance in &balances {
-        // Stamped when the summary was asked for: within the call, never after it.
+        // Stamped when the balances were asked for: within the call, never after it.
         assert!(
             before <= balance.time_exchange && balance.time_exchange <= after,
             "{balance:?} not stamped within {before} ..= {after}"
@@ -436,6 +437,84 @@ async fn test_fetch_balances() {
             "free is capped at total: {balance:?}"
         );
     }
+}
+
+/// Balances can be read any number of times on one connection, by one read after another and by
+/// several at once on clones, and are what IB's account summary lists.
+///
+/// The client does not use the summary, since IB answers only two requests for it per connection
+/// (error 322 from the third on). The summary is read here on a connection of its own.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_balances_read_repeatedly_on_one_connection() {
+    init_logging();
+
+    let client = connect_client(test_config(36))
+        .await
+        .expect("connection failed");
+    for n in 0..6 {
+        let balances = client.fetch_balances(&[]).await;
+        assert!(
+            balances.as_ref().is_ok_and(|balances| !balances.is_empty()),
+            "read {n}: {:?}",
+            balances.err()
+        );
+    }
+    for n in 0..3 {
+        let snapshot = client.account_snapshot(&[], &[]).await;
+        assert!(
+            snapshot.as_ref().is_ok_and(|s| !s.balances.is_empty()),
+            "snapshot {n}: {:?}",
+            snapshot.err()
+        );
+    }
+    let at_once = futures::future::join_all((0..4).map(|_| {
+        let client = client.clone();
+        async move { client.fetch_balances(&[]).await }
+    }))
+    .await;
+    for (n, balances) in at_once.into_iter().enumerate() {
+        assert!(
+            balances.as_ref().is_ok_and(|balances| !balances.is_empty()),
+            "read {n} of 4 at once: {:?}",
+            balances.err()
+        );
+    }
+
+    let listed = tokio::task::spawn_blocking(|| {
+        let id = test_client_id_base() + 37;
+        let summary_client =
+            ibapi::client::blocking::Client::connect(&format!("127.0.0.1:{}", test_port()), id)
+                .expect("connection failed");
+        let summary = summary_client
+            .account_summary("All", &[AccountSummaryTags::LEDGER_ALL])
+            .expect("account_summary failed");
+        let mut cash = std::collections::BTreeMap::<String, rust_decimal::Decimal>::new();
+        for item in summary.timeout_iter_data(Duration::from_secs(10)) {
+            match item.expect("account summary") {
+                AccountSummaryResult::Summary(row) => {
+                    let tag = row.tag.strip_prefix("$LEDGER-").unwrap_or(&row.tag);
+                    if tag == "TotalCashBalance" && row.currency != "BASE" {
+                        *cash.entry(row.currency).or_default() +=
+                            row.value.parse::<rust_decimal::Decimal>().unwrap();
+                    }
+                }
+                AccountSummaryResult::End => return cash,
+            }
+        }
+        panic!("the account summary did not end");
+    })
+    .await
+    .unwrap();
+    let read: std::collections::BTreeMap<_, _> = client
+        .fetch_balances(&[])
+        .await
+        .expect("fetch_balances")
+        .into_iter()
+        .map(|balance| (balance.asset.to_string(), balance.balance.total))
+        .collect();
+    assert!(read == listed, "totals differ from IB's account summary");
 }
 
 #[tokio::test]

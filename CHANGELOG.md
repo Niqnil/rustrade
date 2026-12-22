@@ -491,6 +491,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused after the client shut down reports `Closed` too, since ibapi answers it with the same
   error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
   `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
+- **BREAKING: IBKR balances can be read more than twice on a connection** (`rustrade-execution`,
+  feature `ibkr`, #1353). `fetch_balances` and `account_snapshot` made an account summary request
+  for each read. IB allows two per connection and does not act on the cancel `ibapi` sends for one,
+  so the third read and every later one failed with IB error 322 until the client reconnected. The
+  balances now come from IB's account updates, two requests for each account the login manages. The
+  read fails with `UnindexedClientError::Internal` if IB lists no cash balance for any one of the
+  accounts, where it needed one from only one of them. `BalanceAggregator::process` is replaced by
+  `process_ledger` and `process_account`, which take `ibapi`'s `AccountMultiValue`.
 - **The IBKR client reads balances from a Gateway that prefixes its ledger tags**
   (`rustrade-execution`, feature `ibkr`, #1351). TWS and IB Gateway have an API setting, "Prepend
   '$LEDGER-' prefix to per-currency account values", that renames the account summary's
