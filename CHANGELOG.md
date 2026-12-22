@@ -203,12 +203,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: `HyperliquidHistoricalData::fetch_candles` refuses a range reaching past the 5,000
-  candles Hyperliquid keeps** (`rustrade-data`, #1323). It returned the newest 5,000 as if they were
-  the whole range, or nothing for a range wholly older. The error is the new
-  `DataError::HistoryNotAvailable`, whose `earliest` is the first start still served. A coin listed
-  so recently that it has fewer candles still succeeds. Telling the two apart costs a second request
-  when a range that starts more than 2,500 intervals ago comes back without its first candle.
 - **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
   `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
   rustls's default order puts first among the classical groups from 0.23.48. From rustls 0.23.49
@@ -238,6 +232,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed one its cause, such as a timeout or a refused connection.
   `HyperliquidMetaError` gains `Refused` (a status other than success, with the start of the body)
   and `Decode` (a response that is not the metadata), which were `Http` before.
+- **BREAKING: `HyperliquidHistoricalData::fetch_candles` refuses a range reaching past the 5,000
+  candles Hyperliquid keeps** (`rustrade-data`, #1323). It returned the newest 5,000 as if they were
+  the whole range, or nothing for a range wholly older. The error is the new
+  `DataError::HistoryNotAvailable`, whose `earliest` is the first start still served. A coin listed
+  so recently that it has fewer candles still succeeds. Telling the two apart costs a second request
+  when a range that starts more than 2,500 intervals ago comes back without its first candle.
 - **BREAKING: `with_client` on the Binance historical and LSE clients returns a `Result`, and
   both clients take network options** (`rustrade-data`, #1309). `BinanceHistoricalClient` and
   `LseClient` gain `with_network`, which takes a `NetworkOptions` and rebuilds the client's HTTP
