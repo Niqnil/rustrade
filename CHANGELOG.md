@@ -34,13 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NetworkOptions::http1_tls` gives a client that takes the configuration itself the same one). A
   client that cannot apply a set option is to refuse it when built, with
   `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
-  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
-  market-data streams and most data REST clients do not take these options yet; the Binance,
-  IBKR and Alpaca execution clients and the Cboe, US Treasury, Federal Reserve, Alpha Vantage and
-  SEC EDGAR clients do, and the Hyperliquid execution client refuses them (below). There is no
-  proxy option: REST clients follow the environment's proxy variables, as reqwest does by default,
-  and WebSockets connect directly. `RestClient`'s `http_client` field can be set to a client built
-  with `apply_to_reqwest`.
+  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The entries
+  here say which clients and streams take the options; the IBKR and Databento live data streams do
+  not yet. There is no proxy option: REST clients follow the environment's proxy variables, as
+  reqwest does by default, and WebSockets connect directly. `RestClient`'s `http_client` field can
+  be set to a client built with `apply_to_reqwest`.
 - **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
   `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
   `NetworkOptions`: a local address that every connection of the client is made from (REST, the

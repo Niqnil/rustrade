@@ -71,6 +71,11 @@ where
 /// [`NetworkOptions`](rustrade_integration::protocol::network::NetworkOptions) every connection
 /// and snapshot request is made with (see [`WebSocketSubscriber::with_network`]).
 ///
+/// The streams use the default
+/// [`MarketStreamOptions`](crate::streams::consumer::MarketStreamOptions), whose initialisation
+/// timeout of 60 s cannot be raised here: a longer connect timeout ends in
+/// [`DataError::InitTimeout`].
+///
 /// See `examples/order_books_l2_manager` for how to use this initialisation paradigm.
 pub async fn init_multi_order_book_l2_manager<SubBatchIter, SubIter, Sub, Exchange, Instrument>(
     subscriber: WebSocketSubscriber,
