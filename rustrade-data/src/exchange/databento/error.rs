@@ -477,8 +477,11 @@ mod tests {
         let error = reqwest::Client::builder()
             .user_agent("line\nbreak")
             .build()
-            .unwrap_err();
+            .unwrap_err()
+            // Its message quotes the URL, whose words would make it another kind, were it read.
+            .with_url("http://localhost/expired".parse().unwrap());
         assert!(error.is_builder());
+        assert!(error.to_string().contains("expired"));
         assert_eq!(
             reported_kind(databento::Error::Http(error)),
             DatabentoErrorKind::Api
