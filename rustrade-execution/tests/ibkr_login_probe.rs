@@ -49,6 +49,11 @@ impl Rows {
         self.currencies.insert(currency.to_owned());
     }
 
+    fn names(&self) -> String {
+        self.tags.keys().cloned().collect::<Vec<_>>().join(" ")
+    }
+
+    #[allow(dead_code)] // Trial only
     fn describe(&self) -> String {
         format!(
             "rows={} tags={} AvailableFunds={} TotalCashBalance={} CashBalance={} ExchangeRate={} \
@@ -65,93 +70,94 @@ impl Rows {
     }
 }
 
-fn read_once(client: &Client, tags: &[&str]) -> String {
+fn read_once(client: &Client, tags: &[&str], names: bool) -> String {
     let mut rows = Rows::default();
     let subscription = client.account_summary("All", tags).expect("account_summary");
     for item in subscription.timeout_iter_data(Duration::from_secs(5)) {
         match item {
             Ok(AccountSummaryResult::Summary(s)) => rows.add(&s.tag, &s.currency),
-            Ok(AccountSummaryResult::End) => return format!("end {}", rows.describe()),
+            Ok(AccountSummaryResult::End) => return if names { format!("end rows={} names: {}", rows.tags.values().sum::<usize>(), rows.names()) } else { "end".to_owned() },
             Err(e) => return format!("error {} {}", masked(&e.to_string()), rows.describe()),
         }
     }
     format!("no end {}", rows.describe())
 }
 
+
 #[test]
 #[ignore = "trial"]
-fn a_summary_after_login() {
-    let started = Instant::now();
-    let held = Client::connect(&address(), 980).expect("connect");
-    let fresh = Client::connect(&address(), 981).expect("connect");
-    let open = held.account_summary("All", TAGS).expect("account_summary");
-    let mut rows = Rows::default();
-    let mut seen = 0;
-    for round in 0..24 {
-        let until = Instant::now() + Duration::from_secs(8);
-        while let Some(left) = until.checked_duration_since(Instant::now()) {
-            match open.next_timeout(left) {
-                None => break,
-                Some(Err(e)) => println!("held: error {}", masked(&e.to_string())),
-                Some(Ok(item)) => match item.into_data() {
-                    Some(AccountSummaryResult::Summary(s)) => rows.add(&s.tag, &s.currency),
-                    Some(AccountSummaryResult::End) => println!(
-                        "held: END at {:.1} s, {}",
-                        started.elapsed().as_secs_f32(),
-                        rows.describe()
-                    ),
-                    None => println!("held: notice"),
-                },
-            }
-        }
-        println!("held: at {:.1} s, {}", started.elapsed().as_secs_f32(), rows.describe());
-        let read = read_once(&fresh, TAGS);
-        println!("fresh: at {:.1} s, {read}", started.elapsed().as_secs_f32());
-        if round == 0 {
-            println!("fresh, base ledger only: {}", read_once(&fresh, &["$LEDGER"]));
-        }
-        if !read.contains("TotalCashBalance=0") {
-            seen += 1;
-            if seen == 2 {
-                break;
-            }
-        }
-    }
+fn a_names() {
+    let client = Client::connect(&address(), 980).expect("connect");
+    println!("names: summary: {}", masked(&read_once(&client, TAGS, true)));
+    drop(client);
+    let client = Client::connect(&address(), 983).expect("connect");
     if let Ok(account) = std::env::var("IBKR_PAPER_ACCOUNT") {
         let mut rows = Rows::default();
-        let updates = fresh.account_updates(account.as_str()).expect("account_updates");
+        let updates = client.account_updates(account.as_str()).expect("account_updates");
         for item in updates.timeout_iter_data(Duration::from_secs(5)) {
             match item {
                 Ok(AccountUpdate::AccountValue(v)) => rows.add(&v.key, &v.currency),
                 Ok(AccountUpdate::End) => break,
                 Ok(_) => {}
-                Err(e) => println!("updates: error {}", masked(&e.to_string())),
+                Err(e) => println!("names: updates error {}", masked(&e.to_string())),
             }
         }
-        println!("updates: {}", rows.describe());
+        println!("names: updates: {}", masked(&rows.names()));
     }
 }
 
+/// How often one connection can read the summary, dropping each read's subscription.
 #[test]
 #[ignore = "trial"]
-fn b_reconnect_under_the_same_id() {
-    for round in 0..15 {
-        drop(Client::connect(&address(), 982).expect("first connect"));
+fn b_repeated_reads() {
+    for (id, pause) in [(984, 0), (985, 1500), (986, 6000)] {
+        let client = Client::connect(&address(), id).expect("connect");
+        for n in 0..5 {
+            println!("repeat: pause {pause} ms, read {n}: {}", masked(&read_once(&client, TAGS, false)));
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+    }
+}
+
+/// The connect test's steps, with the error it hides.
+#[test]
+#[ignore = "trial"]
+fn c_connect_after_a_refused_one() {
+    use rustrade_execution::client::ibkr::{ContractConfig, IbkrClient, IbkrConfig};
+    let account = std::env::var("IBKR_PAPER_ACCOUNT").expect("account");
+    let port = std::env::var("IBKR_PORT").unwrap_or("4002".into()).parse().unwrap();
+    let aapl = ContractConfig {
+        name: "AAPL".to_string(),
+        symbol: "AAPL".to_string(),
+        security_type: "STK".to_string(),
+        exchange: "SMART".to_string(),
+        currency: "USD".to_string(),
+        last_trade_date: None,
+        strike: None,
+        right: None,
+    };
+    let good = || IbkrConfig::new("127.0.0.1", port, 987, account.clone()).with_contracts(vec![aapl.clone()]);
+    for round in 0..8 {
+        let mut bad = good();
+        bad.contracts.push(ContractConfig {
+            name: "NOSUCH".to_string(),
+            symbol: "NOSUCHSYMBOLXQZ".to_string(),
+            ..aapl.clone()
+        });
         let started = Instant::now();
-        loop {
-            match Client::connect(&address(), 982) {
+        if IbkrClient::connect_sync(bad).is_ok() {
+            println!("connect {round}: the bad contract connected");
+        }
+        let refused_in = started.elapsed().as_millis();
+        for wait in [0_u64, 250, 1000, 3000] {
+            std::thread::sleep(Duration::from_millis(wait));
+            match IbkrClient::connect_sync(good()) {
                 Ok(_) => {
-                    println!("reconnect {round}: ok after {} ms", started.elapsed().as_millis());
+                    println!("connect {round}: refused in {refused_in} ms, ok after a wait of {wait} ms");
                     break;
                 }
-                Err(e) => println!(
-                    "reconnect {round}: at {} ms: {}",
-                    started.elapsed().as_millis(),
-                    masked(&format!("{e:?}"))
-                ),
+                Err(e) => println!("connect {round}: after a wait of {wait} ms: {}", masked(&format!("{e:?}"))),
             }
-            assert!(started.elapsed() < Duration::from_secs(30));
-            std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
