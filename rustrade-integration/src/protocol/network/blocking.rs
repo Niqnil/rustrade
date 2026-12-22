@@ -25,7 +25,8 @@ impl NetworkOptions {
     ///   the option with [`ensure_supported`](Self::ensure_supported).
     ///
     /// The host's addresses are tried one after another, in the resolver's order, until one
-    /// connects: unlike the async dial, the two address families are not raced.
+    /// connects: unlike the async dial, the two address families are not raced. An IPv6 address may
+    /// be given in the brackets that `host:port` notation needs (`[::1]`).
     ///
     /// # Blocking
     /// This blocks the calling thread for the DNS lookup and each connect. From async code, call it
@@ -37,6 +38,11 @@ impl NetworkOptions {
     /// timeout ran out ([`io::ErrorKind::TimedOut`]); or when no address accepts the connection,
     /// the last attempt's error. A failure with a local address set names it.
     pub fn connect_tcp_blocking(&self, host: &str, port: u16) -> io::Result<TcpStream> {
+        // `host:port` notation brackets an IPv6 address, which the resolver does not take.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
         let resolved = (host, port).to_socket_addrs().map_err(|error| {
             io::Error::new(error.kind(), format!("resolving {host}:{port}: {error}"))
         })?;
@@ -178,6 +184,21 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
         assert!(
             error.to_string().contains("connecting from 127.0.0.1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_bracketed_ipv6_address_is_dialled() {
+        // Port 9 on the IPv6 loopback, which this host may lack: either way the failure is an
+        // attempt to connect, not a failed lookup of "[::1]".
+        let error = NetworkOptions::default()
+            .with_connect_timeout(Duration::from_secs(5))
+            .connect_tcp_blocking("[::1]", 9)
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("connecting to [::1]:9"),
             "{error}"
         );
     }

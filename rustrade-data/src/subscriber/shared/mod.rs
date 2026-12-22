@@ -61,7 +61,10 @@ use futures::Stream;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
     error::SocketError,
-    protocol::websocket::{WebSocket, WsError, WsMessage},
+    protocol::{
+        network::NetworkOptions,
+        websocket::{WebSocket, WsError, WsMessage},
+    },
     subscription::SubscriptionId,
 };
 use std::{
@@ -151,12 +154,13 @@ pub(crate) trait Protocol: Debug + Sized + Send + 'static {
     /// Waits for the answers to one request.
     type Handshake: Handshake<Self::Answer>;
 
-    /// Open and authenticate a socket to `url`, giving up on establishing the connection after
-    /// `connect_timeout` ([`SocketError::ConnectTimeout`]).
+    /// Open and authenticate a socket to `url`, making the connection as `network` says, and
+    /// giving up on establishing it after `network`'s connect timeout, which is always set
+    /// ([`SocketError::ConnectTimeout`]).
     fn connect(
         credentials: &Self::Credentials,
         url: &Url,
-        connect_timeout: Duration,
+        network: &NetworkOptions,
     ) -> impl Future<Output = Result<(WebSocket, Self::Session), SocketError>> + Send;
 
     /// Refuse `request` before anything is sent on its behalf, if it cannot succeed.
@@ -281,16 +285,27 @@ enum Command<P: Protocol> {
 #[derive(Debug)]
 pub(crate) struct Connections<P: Protocol> {
     credentials: P::Credentials,
+    /// What every connection is made with, its reconnects included.
+    network: NetworkOptions,
     /// Keyed by endpoint, or by `None` alone when one connection serves every endpoint.
     tasks: Mutex<FnvHashMap<Option<Url>, mpsc::UnboundedSender<Command<P>>>>,
 }
 
 impl<P: Protocol> Connections<P> {
-    pub(crate) fn new(credentials: P::Credentials) -> Self {
+    pub(crate) fn new(credentials: P::Credentials, network: NetworkOptions) -> Self {
         Self {
             credentials,
+            network,
             tasks: Mutex::new(FnvHashMap::default()),
         }
+    }
+
+    pub(crate) fn credentials(&self) -> &P::Credentials {
+        &self.credentials
+    }
+
+    pub(crate) fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 
     /// Attach one stream's batch to its connection, connecting first if nothing is attached.
@@ -320,7 +335,12 @@ impl<P: Protocol> Connections<P> {
         }
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = Actor::<P>::new(self.credentials.clone(), rx, tx.downgrade());
+        let task = Actor::<P>::new(
+            self.credentials.clone(),
+            self.network.clone(),
+            rx,
+            tx.downgrade(),
+        );
         tokio::spawn(report_panic::<P>(tokio::spawn(task.run())));
         tasks.insert(key, tx.clone());
 

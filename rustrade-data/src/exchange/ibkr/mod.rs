@@ -92,6 +92,7 @@
 
 mod bar_assembler;
 pub mod candles;
+mod connect;
 pub mod depth;
 // `flex` is private: its public surface is re-exported flat below (matching the `massive`
 // reconciliation module), so callers use a single `ibkr::IbkrFlex*` path rather than the
@@ -155,6 +156,7 @@ use rustrade_instrument::{
     ibkr::{ContractLookup, codes},
     instrument::name::InstrumentNameExchange,
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -236,6 +238,9 @@ pub struct IbkrStreamConfig {
     /// gateway. A request over the limit waits; none is dropped.
     #[serde(default = "default_max_messages_per_second")]
     pub max_messages_per_second: NonZeroU32,
+    /// Set through [`Self::with_network`], which refuses what the connection cannot apply.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 /// The default [`IbkrStreamConfig::max_messages_per_second`]: 40.
@@ -257,6 +262,7 @@ impl IbkrStreamConfig {
             client_id,
             market_data_type: IbkrMarketDataType::default(),
             max_messages_per_second: DEFAULT_MAX_MESSAGES_PER_SECOND,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -271,6 +277,42 @@ impl IbkrStreamConfig {
     pub fn with_max_messages_per_second(mut self, max_messages_per_second: NonZeroU32) -> Self {
         self.max_messages_per_second = max_messages_per_second;
         self
+    }
+
+    /// Make the connection to TWS/Gateway as `network` says. The options replace any set before.
+    ///
+    /// - **Local address**: every connection the stream makes, its reconnects included, is made
+    ///   from it, for a Gateway that accepts API clients only from listed addresses; see
+    ///   [`NetworkOptions::with_local_address`] for the address family rule. The host's addresses
+    ///   are tried one after another, not raced.
+    /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
+    ///   limit; it is divided between the host's addresses to try (only those of the local
+    ///   address's family, when one is set). It does not bound resolving the host or the
+    ///   IB API handshake that follows, which the stream's
+    ///   [`init_timeout`](MarketStreamOptions::init_timeout) covers. A connect that times out is
+    ///   a [`DataError::Socket`].
+    ///
+    /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
+    /// `ibapi` opens the connection itself.
+    ///
+    /// The options are not serialised: a deserialised config sets none, so call this after
+    /// deserialising.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this connection cannot
+    /// apply: [`Tls`](rustrade_integration::protocol::network::NetworkOption::Tls).
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        connect::ensure_supported(&network)?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of the connection to TWS/Gateway ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 }
 
@@ -972,8 +1014,7 @@ where
         let url = format!("{}:{}", config.host, config.port);
         info!(%url, client_id = config.client_id, "Connecting to IB for market data");
 
-        let (client, notices) = Client::builder()
-            .address(&url)
+        let (client, notices) = connect::dial(Client::builder(), &url, &config.network)?
             .client_id(config.client_id)
             .rate_limiter(RateLimiter::per_second(
                 config.max_messages_per_second.get(),

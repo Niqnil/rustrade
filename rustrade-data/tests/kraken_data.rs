@@ -46,7 +46,7 @@ async fn test_order_books_l1_route_to_every_subscription() {
 
     let streams = Streams::<OrderBooksL1>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [
                 (
                     Kraken,
@@ -100,7 +100,7 @@ async fn test_public_trades_route_to_their_subscription() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Kraken,
                 "btc",
@@ -141,7 +141,7 @@ async fn test_a_v1_spelling_is_refused_and_named() {
 
     let Err(error) = Streams::<OrderBooksL1>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [
                 (
                     Kraken,

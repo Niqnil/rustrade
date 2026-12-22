@@ -242,6 +242,9 @@ where
     /// handshake and the WebSocket upgrade together) before the attempt is abandoned with
     /// [`DataError::ConnectTimeout`](crate::error::DataError::ConnectTimeout).
     ///
+    /// A connect timeout set in the subscriber's network options ([`Subscriber::network`])
+    /// replaces it.
+    ///
     /// Defaults to
     /// [`DEFAULT_CONNECT_TIMEOUT`](rustrade_integration::protocol::websocket::DEFAULT_CONNECT_TIMEOUT).
     fn connect_timeout() -> Duration {
