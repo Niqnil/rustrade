@@ -403,6 +403,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
+  #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
+  bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
+  build with a failed assertion. Such a bid is now no bid, as it already was for an option's quotes,
+  and the order is cancelled with `EndReason::Unpriceable`, whichever fill model prices it. A held
+  option buy on such a bar meets a book with only an ask, so under `MidpointFillModel` it now pays
+  the ask rather than the bar's price, as an order arriving to a one-sided book does. Other
+  instruments keep the documented behaviour, since some do trade below zero.
 - **Databento failures that were hidden now reach the caller** (`rustrade-data`, #1338):
   - `load_trades_from_dbn` and `load_quotes_from_dbn` took the end of a file for the end of its data,
     so a file cut short loaded as if it were complete. One that ends part way through a record or a

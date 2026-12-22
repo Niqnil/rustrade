@@ -527,7 +527,10 @@ pub enum VenueRegime {
 ///   [`ApiError::InstrumentInvalid`].
 /// - **A price that is not positive is no price.** Some providers report an interval or a day
 ///   without a trade as zero, so an option's quotes, last prices and bars that are not positive are
-///   dropped as they arrive, and an order meets no price there rather than filling for nothing.
+///   dropped as they arrive, and an order meets no price there rather than filling for nothing. So
+///   is a bid at or below zero that a bar's spread puts around the price of an order held for that
+///   bar: a market sell is then cancelled as [`EndReason::Unpriceable`], and a buy meets a
+///   book with only an ask, which has no midpoint.
 ///
 /// ## Expiry
 /// The venue settles its own options, as a broker does, so an engine trading through it should
@@ -773,7 +776,8 @@ pub enum VenueRegime {
 /// - **A market order held for the next bar**, under
 ///   [`MarketOrderTiming::NextBar`] — priced like a market order, but from the next bar's
 ///   reference price rather than the market it arrived to: the [`FillModel`] is handed that price
-///   as the only one there is, and the slippage moves it. Charged [`Liquidity::Taker`].
+///   as the last price, with the bar's spread around it where the bar gives one, and the slippage
+///   moves what it returns. Charged [`Liquidity::Taker`].
 /// - **An order held on a stale market**, under
 ///   [`StaleMarketPolicy::Wait`] — priced as if it arrived just after the fresh observation that
 ///   releases it, by the rules above: a market order as a market order, a limit order as one
@@ -4401,6 +4405,25 @@ impl SimulatedVenue {
         events
     }
 
+    /// The market a held order released by `bar` meets: `reference`, the bar's price for it, with
+    /// the bar's spread around it.
+    ///
+    /// The spread was measured at the bar's close, so around another of its prices it can put the
+    /// bid at or below zero. For an option that is no bid, as on arrival (see
+    /// [`positive_prices`]).
+    fn market_of_bar(
+        &self,
+        instrument: &InstrumentNameExchange,
+        bar: &MarketBar,
+        reference: Decimal,
+    ) -> MarketSnapshot {
+        let market = MarketSnapshot::from_price_and_spread(reference, bar.spread);
+        match self.is_option(instrument) {
+            true => positive_prices(market),
+            false => market,
+        }
+    }
+
     /// Fills one held market order, as a taker arriving at the price `release` gives it, and
     /// returns `[balance.., trade, cash flow.., order]`, or `[balance, cash flow.., order]` for one
     /// it ends unfilled, the cash flows reporting the interest its loans were charged, if any.
@@ -4431,20 +4454,22 @@ impl SimulatedVenue {
                 // around it where the bar gives one, so a model reading the last price prices from
                 // it, one reading the book crosses that spread, and the configured slippage moves
                 // either, as for any taker. A model that needs a book, from a bar with no spread,
-                // cannot price from it and is given the reference itself.
+                // cannot price from it and is given the reference itself. Not so where the spread
+                // leaves this side no one to trade with: that order has no price.
                 let reference = price.reference(side, bar);
-                let at_reference = MarketSnapshot::from_price_and_spread(reference, bar.spread);
+                let at_reference = self.market_of_bar(&order.key.instrument, bar, reference);
                 let priced = self
                     .taker_price(side, quantity, &at_reference)
-                    .unwrap_or(reference);
-                (Some(priced), at_reference)
+                    .or_else(|| (!at_reference.lacks_counterparty(side)).then_some(reference));
+                (priced, at_reference)
             }
             // Priced exactly as an order arriving now would be.
             Release::Market(market) => (self.taker_price(side, quantity, market), *market),
         };
         let band = self.band_limit(&order.key.instrument, side);
-        // A fresh observation leaving a market the model cannot price for this side: a quote with
-        // only the other side of the book, say. On arrival that order would be refused as
+        // A release leaving a market the model cannot price for this side: a quote with only the
+        // other side of the book, say, or an option's bar whose spread leaves no bid above zero. On
+        // arrival that order would be refused as
         // unpriceable; having been accepted, it is cancelled.
         let Some(reference) = reference else {
             let released =
@@ -4583,8 +4608,8 @@ impl SimulatedVenue {
     ///   venue's [`PostOnlyCrossing`]: it was acknowledged when it was held, so it cannot be
     ///   refused.
     ///
-    /// A bar's reference price is handed over as the only price there is, as for a held market
-    /// order — see [`fill_held`](Self::fill_held).
+    /// A bar's reference price is handed over with the bar's spread around it, as for a held market
+    /// order — see [`market_of_bar`](Self::market_of_bar).
     ///
     /// What the order would cost was held when it arrived, at the market the venue held then. The
     /// hold is released and the order costed afresh, its fill and what it rests as one
@@ -4728,7 +4753,7 @@ impl SimulatedVenue {
             Release::Bar(bar, price) => {
                 let reference = price.reference(side, bar);
                 (
-                    MarketSnapshot::from_price_and_spread(reference, bar.spread),
+                    self.market_of_bar(&order.key.instrument, bar, reference),
                     Some(reference),
                 )
             }
@@ -18564,12 +18589,14 @@ mod tests {
     /// A bar carrying a spread prices a held order from a market that wide around its reference
     /// price, so a model reading the book crosses half of it. A zero spread is a book at the
     /// reference; with no spread, or one below zero, there is no book, and the order fills at the
-    /// reference itself.
+    /// reference itself. A spread wider than twice the reference quotes a bid below zero, which
+    /// only an option does not trade at.
     #[test]
     fn a_bid_ask_model_fills_a_held_order_half_the_next_bars_spread_from_its_reference() {
         for (spread, side, expected) in [
             (Some("2"), Side::Buy, "103"),
             (Some("2"), Side::Sell, "101"),
+            (Some("210"), Side::Sell, "-3"),
             (Some("0"), Side::Buy, "102"),
             (Some("-2"), Side::Buy, "102"),
             (None, Side::Buy, "102"),
