@@ -1237,18 +1237,20 @@ fn a_held_option_sell_is_cancelled_where_the_bars_spread_leaves_no_positive_bid(
 }
 
 /// What a held option order still trades at beside the case above: a bid above zero, the open where
-/// the bar has no spread, and the ask for a buy where there is no bid, since such a book has no
-/// midpoint.
+/// the bar has no spread, and for a buy where there is no bid, the ask, or the open under the model
+/// that reads the last price.
 #[test]
 fn a_held_option_order_fills_where_the_bar_gives_its_side_a_price() {
     let bid_ask = SimFillConfig::BidAsk(BidAskFillModel);
     let midpoint = SimFillConfig::Midpoint(MidpointFillModel);
+    let last_price = SimFillConfig::LastPrice(LastPriceFillModel);
     for (model, side, spread, expected) in [
         (bid_ask, Side::Sell, Some("0.08"), "0.01"),
         (bid_ask, Side::Sell, None, "0.05"),
         (bid_ask, Side::Buy, Some("0.40"), "0.25"),
         (midpoint, Side::Buy, Some("0.40"), "0.25"),
         (midpoint, Side::Buy, Some("0.08"), "0.05"),
+        (last_price, Side::Buy, Some("0.40"), "0.05"),
     ] {
         let (mut venue, bar) = venue_long_an_option(model, spread);
         let _ = venue.open_order(option_request(side, "1", None));

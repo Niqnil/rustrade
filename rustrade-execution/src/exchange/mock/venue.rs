@@ -529,8 +529,8 @@ pub enum VenueRegime {
 ///   without a trade as zero, so an option's quotes, last prices and bars that are not positive are
 ///   dropped as they arrive, and an order meets no price there rather than filling for nothing. So
 ///   is a bid at or below zero that a bar's spread puts around the price of an order held for that
-///   bar: a market sell is then cancelled as [`EndReason::Unpriceable`], and a buy is priced from
-///   the ask alone.
+///   bar: a market sell is then cancelled as [`EndReason::Unpriceable`], and a buy meets a
+///   book with only an ask, which has no midpoint.
 ///
 /// ## Expiry
 /// The venue settles its own options, as a broker does, so an engine trading through it should

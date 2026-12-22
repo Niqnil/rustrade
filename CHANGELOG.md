@@ -405,9 +405,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
   build with a failed assertion. Such a bid is now no bid, as it already was for an option's quotes,
   and the order is cancelled with `EndReason::Unpriceable`, whichever fill model prices it. A held
-  option buy on such a bar is priced from the ask alone, so under `MidpointFillModel` it now pays the
-  ask rather than the bar's price, as an order arriving to a one-sided book does. Other instruments
-  keep the documented behaviour, since some do trade below zero.
+  option buy on such a bar meets a book with only an ask, so under `MidpointFillModel` it now pays
+  the ask rather than the bar's price, as an order arriving to a one-sided book does. Other
+  instruments keep the documented behaviour, since some do trade below zero.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message

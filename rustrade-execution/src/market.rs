@@ -227,8 +227,9 @@ pub struct MarketBar {
     /// than twice the reference price quotes a bid below zero (see
     /// [`MarketSnapshot::quoted_around`]), and a held sell can fill there. Except on an option,
     /// whose price is never below zero: a bid at or below zero is no bid, so a held market sell is
-    /// cancelled as [`Unpriceable`](crate::order::state::EndReason::Unpriceable), and a held buy is
-    /// priced from the ask alone.
+    /// cancelled as [`Unpriceable`](crate::order::state::EndReason::Unpriceable), and a held buy
+    /// meets a book with only an ask, so [`MidpointFillModel`](crate::fill::MidpointFillModel)
+    /// fills it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread: Option<Decimal>,
 }
