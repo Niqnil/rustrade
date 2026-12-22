@@ -3422,11 +3422,12 @@ async fn test_amend_a_resting_limit_order() {
     );
 }
 
-/// Amends a limit order working at the exchange to a buy price far through the market, which
-/// IB's price check refuses by cancelling the order: the amend is answered refused with the order
-/// ended, and IB no longer lists it. Needs the US regular session, where the order is working
-/// (`Submitted`) rather than held. If IB made the amend instead, the order would buy 1 AAPL: run
-/// the paper account's flat check after.
+/// Amends a limit order working at the exchange to a buy price far through the market, which IB's
+/// price check refuses by cancelling the order: the amend is answered refused with the order ended,
+/// or, when IB begins the cancel over a second after its echo, answered made (see
+/// `IbkrClient::amend_order`). Either way IB no longer lists the order. Needs the US regular
+/// session, where the order is working (`Submitted`) rather than held. If IB made the amend
+/// instead, the order would buy 1 AAPL: run the paper account's flat check after.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -3502,11 +3503,16 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             })
             .await;
     }
-    assert!(
-        matches!(answer.state, Err(OrderError::AmendEndedOrder(_))),
-        "IB's price check ends the order with the amend: {answer:?}"
-    );
-    assert!(!listed, "IB no longer lists the order");
+    assert!(!listed, "IB no longer lists the order: {answer:?}");
+    match &answer.state {
+        Err(OrderError::AmendEndedOrder(_)) => {}
+        // IB's cancel came after the client's wait for one. An order that filled instead would
+        // also be unlisted, but leaves a position, which the flat check finds.
+        Ok(amended) if amended.price == Some(dec!(2500)) => {
+            println!("IB's price check cancelled the order after the amend was answered made");
+        }
+        _ => panic!("IB's price check ends the order with the amend: {answer:?}"),
+    }
 }
 
 /// Amends the limit of a stop-limit order IB holds until its trigger to a price far through the

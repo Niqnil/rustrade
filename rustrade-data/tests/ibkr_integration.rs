@@ -363,13 +363,15 @@ async fn test_historical_minute_bars() {
     let request = HistoricalRequest {
         contract,
         end_date: None,
-        duration: 1.days(),
+        // Two sessions, so that the last full one is always in the span: this login's data is
+        // delayed, and just after the open IB has no bars yet for a span of today's session alone.
+        duration: 2.days(),
         bar_size: BarSize::Min,
         what_to_show: WhatToShow::Trades,
         regular_trading_hours_only: true,
     };
 
-    println!("Fetching 1 day of AAPL 1-minute bars...");
+    println!("Fetching 2 days of AAPL 1-minute bars...");
 
     let result = client.fetch_candles(request).await;
 
