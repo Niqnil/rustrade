@@ -23,17 +23,17 @@ async fn main() {
     let mut streams = Streams::<OrderBooksL1>::builder()
 
         // Separate WebSocket connection for BTC_USDT stream since it's very high volume
-        .subscribe(WebSocketSubscriber, [
+        .subscribe(WebSocketSubscriber::default(), [
             (BinanceSpot::default(), "btc", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL1),
         ])
 
         // Separate WebSocket connection for ETH_USDT stream since it's very high volume
-        .subscribe(WebSocketSubscriber, [
+        .subscribe(WebSocketSubscriber::default(), [
             (BinanceSpot::default(), "eth", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL1),
         ])
 
         // Lower volume Instruments can share a WebSocket connection
-        .subscribe(WebSocketSubscriber, [
+        .subscribe(WebSocketSubscriber::default(), [
             (BinanceSpot::default(), "xrp", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL1),
             (BinanceSpot::default(), "sol", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL1),
             (BinanceSpot::default(), "avax", "usdt", MarketDataInstrumentKind::Spot, OrderBooksL1),

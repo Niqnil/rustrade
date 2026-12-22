@@ -6,6 +6,7 @@ use rustrade_instrument::{
 };
 use rustrade_integration::{
     error::SocketError,
+    protocol::network::{NetworkOption, UnsupportedNetworkOption},
     subscription::{SubscriptionId, display_subscription_ids},
 };
 use serde::{Deserialize, Serialize};
@@ -159,7 +160,9 @@ pub enum DataError {
     /// A connection to the venue was not established within `timeout`: the TCP connect, the TLS
     /// handshake and the WebSocket upgrade together. The attempt was abandoned.
     ///
-    /// `timeout` is the integration's
+    /// `timeout` is the connect timeout of the network options the stream's subscriber was given
+    /// ([`Subscriber::network`](crate::subscriber::Subscriber::network)) or, where they set none,
+    /// the integration's
     /// [`Connector::connect_timeout`](crate::exchange::Connector::connect_timeout). Returned by a
     /// stream's first initialisation, and inside [`ReinitFailed`](Self::ReinitFailed) when a
     /// re-initialisation's connect times out, which the stream then retries after its backoff.
@@ -216,6 +219,16 @@ pub enum DataError {
     /// stream then retries after its backoff.
     #[error("IB refused the connection: client ID {client_id} is already in use")]
     IbkrClientIdInUse { client_id: i32 },
+
+    /// A network option was set for a connection that cannot apply it, so nothing was connected.
+    ///
+    /// `connection` names the connection and `option` the first such option. Permanent: it is
+    /// refused until the option is left unset.
+    #[error("{connection} cannot apply the {option} network option")]
+    UnsupportedNetworkOption {
+        connection: String,
+        option: NetworkOption,
+    },
 
     /// A one-shot request, named by `operation`, got no complete answer within the time set for
     /// it, so it was given up.
@@ -303,6 +316,15 @@ impl From<SocketError> for DataError {
     }
 }
 
+impl From<UnsupportedNetworkOption> for DataError {
+    fn from(refused: UnsupportedNetworkOption) -> Self {
+        Self::UnsupportedNetworkOption {
+            connection: refused.connection.to_owned(),
+            option: refused.option,
+        }
+    }
+}
+
 #[cfg(feature = "lse")]
 impl From<crate::exchange::lse::error::LseError> for DataError {
     fn from(value: crate::exchange::lse::error::LseError) -> Self {
@@ -314,8 +336,29 @@ impl From<crate::exchange::lse::error::LseError> for DataError {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: a panic is the failure report
 mod tests {
     use super::*;
+    use rustrade_integration::protocol::network::NetworkOptions;
+
+    #[test]
+    fn a_refused_network_option_keeps_its_wording_through_the_conversion() {
+        let refused = NetworkOptions::default()
+            .with_connect_timeout(Duration::from_secs(1))
+            .ensure_supported(&[], "Test connection")
+            .unwrap_err();
+
+        let error = DataError::from(refused.clone());
+
+        assert_eq!(
+            error,
+            DataError::UnsupportedNetworkOption {
+                connection: "Test connection".to_owned(),
+                option: NetworkOption::ConnectTimeout,
+            }
+        );
+        assert_eq!(error.to_string(), refused.to_string());
+    }
 
     #[test]
     fn a_connect_timeout_keeps_its_type_and_timeout_through_the_conversion() {

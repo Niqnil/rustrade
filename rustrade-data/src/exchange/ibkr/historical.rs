@@ -57,7 +57,10 @@
 //!
 //! [`IbkrMarketStream`]: super::IbkrMarketStream
 
-use super::options::{OptionChainEntry, OptionGreeks};
+use super::{
+    connect,
+    options::{OptionChainEntry, OptionGreeks},
+};
 use crate::{
     books::Level,
     error::DataError,
@@ -82,6 +85,7 @@ use ibapi::{
 };
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use smol_str::format_smolstr;
 use std::{
     hash::{Hash, Hasher},
@@ -116,7 +120,7 @@ pub struct IbkrHistoricalData {
 /// How [`IbkrHistoricalData::connect_with`] sets up its connection.
 ///
 /// Build it with [`default`](Self::default) and the `with_*` setters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct IbkrHistoricalDataConfig {
     /// How long each [`IbkrHistoricalData`] request waits for IB's complete answer before it
@@ -140,6 +144,8 @@ pub struct IbkrHistoricalDataConfig {
     /// Defaults to [`DEFAULT_REQUEST_TIMEOUT`](Self::DEFAULT_REQUEST_TIMEOUT). A long window or a
     /// cold historical data server can make IB slow to answer, so raise it for large fetches.
     pub request_timeout: Option<StdDuration>,
+    /// Set through [`Self::with_network`], which refuses what the connection cannot apply.
+    network: NetworkOptions,
 }
 
 impl IbkrHistoricalDataConfig {
@@ -150,7 +156,38 @@ impl IbkrHistoricalDataConfig {
     /// [`IbkrHistoricalData::connect_with`] fail.
     #[must_use]
     pub fn with_request_timeout(self, request_timeout: Option<StdDuration>) -> Self {
-        Self { request_timeout }
+        Self {
+            request_timeout,
+            ..self
+        }
+    }
+
+    /// This config making the connection to TWS/Gateway as `network` says. The options replace
+    /// any set before.
+    ///
+    /// - **Local address**: the connection is made from it, for a Gateway that accepts API clients
+    ///   only from listed addresses, a reconnect after a drop included; see
+    ///   [`NetworkOptions::with_local_address`] for the address family rule. The host's addresses
+    ///   are tried one after another, not raced.
+    /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
+    ///   limit; it is divided between the host's addresses to try (only those of the local
+    ///   address's family, when one is set). It does not bound resolving the host or the
+    ///   IB API handshake that follows.
+    ///
+    /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
+    /// `ibapi` opens the connection itself.
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this connection cannot
+    /// apply: [`Tls`](rustrade_integration::protocol::network::NetworkOption::Tls).
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, UnsupportedNetworkOption> {
+        connect::ensure_supported(&network)?;
+        Ok(Self { network, ..self })
+    }
+
+    /// The network options of the connection to TWS/Gateway ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
     }
 }
 
@@ -158,6 +195,7 @@ impl Default for IbkrHistoricalDataConfig {
     fn default() -> Self {
         Self {
             request_timeout: Some(Self::DEFAULT_REQUEST_TIMEOUT),
+            network: NetworkOptions::default(),
         }
     }
 }
@@ -189,7 +227,8 @@ impl IbkrHistoricalData {
     /// # Errors
     ///
     /// [`DataError::Socket`] if the connection fails, or if `config` has a zero
-    /// [`request_timeout`](IbkrHistoricalDataConfig::request_timeout).
+    /// [`request_timeout`](IbkrHistoricalDataConfig::request_timeout), or if `url` is not
+    /// `host:port` while `config` sets a network option.
     pub fn connect_with(
         url: &str,
         client_id: i32,
@@ -202,7 +241,7 @@ impl IbkrHistoricalData {
             "Connecting to IB for historical data"
         );
 
-        let builder = Client::builder().address(url).client_id(client_id);
+        let builder = connect::dial(Client::builder(), url, &config.network)?.client_id(client_id);
         // Without a bound `ibapi` applies its own (30 minutes for a download, 30 seconds for a
         // calculation), so `None` asks it to wait without a limit, as documented.
         let builder = match config.request_timeout {
@@ -1678,6 +1717,7 @@ mod tests {
         assert_eq!(config.request_timeout, Some(StdDuration::from_secs(120)));
         assert_eq!(
             config
+                .clone()
                 .with_request_timeout(Some(StdDuration::from_secs(5)))
                 .request_timeout,
             Some(StdDuration::from_secs(5))

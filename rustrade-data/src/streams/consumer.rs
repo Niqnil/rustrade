@@ -142,7 +142,8 @@ impl MarketStreamOptions {
     ///   re-initialisation yields it inside [`DataError::ReinitFailed`] and is retried with the
     ///   backoff in [`reconnect`](Self::reconnect), as any failed attempt is.
     /// - **A backstop:** the connect and the acknowledgements have bounds of their own,
-    ///   [`Connector::connect_timeout`](crate::exchange::Connector::connect_timeout) and
+    ///   [`Connector::connect_timeout`](crate::exchange::Connector::connect_timeout) (or the one the
+    ///   subscriber's [network options](crate::subscriber::Subscriber::network) set) and
     ///   [`Connector::subscription_timeout`](crate::exchange::Connector::subscription_timeout), which
     ///   report what stalled ([`DataError::ConnectTimeout`],
     ///   [`DataError::SubscriptionsUnacknowledged`]). Set `timeout` longer than those together with
@@ -229,8 +230,9 @@ pub type MarketStreamEvent<InstrumentKey, Kind> =
 /// # Errors
 /// Returns the first initialisation's error. A batch the venue did not fully acknowledge is
 /// [`DataError::SubscriptionsUnacknowledged`], naming the subscriptions that received no
-/// acknowledgement. A connection not established within the connector's
-/// [`connect_timeout`](crate::exchange::Connector::connect_timeout) is
+/// acknowledgement. A connection not established within the connect timeout of the subscriber's
+/// [network options](crate::subscriber::Subscriber::network), or where they set none, the
+/// connector's [`connect_timeout`](crate::exchange::Connector::connect_timeout), is
 /// [`DataError::ConnectTimeout`], and an attempt not complete within the options'
 /// [`init_timeout`](MarketStreamOptions::init_timeout) is [`DataError::InitTimeout`].
 ///

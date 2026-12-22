@@ -10,6 +10,7 @@ use crate::{
     error::DataError,
     instrument::InstrumentData,
     streams::consumer::{MarketStreamOptions, MarketStreamResult},
+    subscriber::WebSocketSubscriber,
     subscription::{
         SubKind, Subscription,
         book::{OrderBookEvent, OrderBookL1},
@@ -30,6 +31,7 @@ use rustrade_integration::{
     Validator,
     channel::{UnboundedRx, mpsc_unbounded},
     error::SocketError,
+    protocol::network::NetworkOptions,
 };
 use std::fmt::Debug;
 use tokio::task::JoinHandle;
@@ -68,13 +70,14 @@ pub struct DynamicStreams<InstrumentKey> {
         VecMap<ExchangeId, UnboundedReceiverStream<MarketStreamResult<InstrumentKey, PriceBand>>>,
 }
 
-/// The subscribers [`DynamicStreams`] cannot build for itself.
+/// The subscribers [`DynamicStreams`] cannot build for itself, and the network options of those it
+/// can.
 ///
-/// Most venues are served by a stateless [`WebSocketSubscriber`](crate::subscriber::WebSocketSubscriber),
-/// which [`DynamicStreams`] constructs on its own. A venue whose subscriber carries credentials —
-/// or shares one connection among its streams — needs one built by the caller and supplied here,
-/// through [`DynamicStreams::init_with`]. A subscription to such a venue with no subscriber
-/// supplied fails with [`DataError::SubscriberRequired`].
+/// Most venues are served by a [`WebSocketSubscriber`], which [`DynamicStreams`] builds from the
+/// [`NetworkOptions`] given to [`Self::with_network`] (none set by default). A venue whose
+/// subscriber carries credentials — or shares one connection among its streams — needs one built by
+/// the caller and supplied here, through [`DynamicStreams::init_with`]. A subscription to such a
+/// venue with no subscriber supplied fails with [`DataError::SubscriberRequired`].
 ///
 /// Venues that need one:
 /// - **Alpaca** (`alpaca` feature): `AlpacaCrypto`, `AlpacaIex` and `AlpacaSip`.
@@ -104,6 +107,7 @@ pub struct DynamicStreams<InstrumentKey> {
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct DynamicSubscribers {
+    websocket: WebSocketSubscriber,
     #[cfg(feature = "alpaca")]
     alpaca: Option<AlpacaSubscriber>,
     #[cfg(feature = "lse")]
@@ -113,6 +117,25 @@ pub struct DynamicSubscribers {
 }
 
 impl DynamicSubscribers {
+    /// Make the connections of every venue served by a [`WebSocketSubscriber`] (every venue but
+    /// those listed above) as `network` says, and the HTTP requests their streams make while
+    /// they start up, such as Binance's order book snapshots: see
+    /// [`WebSocketSubscriber::with_network`]. The options replace any set before.
+    ///
+    /// They do not reach the subscribers supplied with `with_alpaca`, `with_lse` or
+    /// `with_massive`, which keep the options they were built with: give those theirs when
+    /// building them.
+    #[must_use]
+    pub fn with_network(mut self, network: NetworkOptions) -> Self {
+        self.websocket = WebSocketSubscriber::new().with_network(network);
+        self
+    }
+
+    /// The subscriber of every venue served by a [`WebSocketSubscriber`].
+    pub(crate) fn websocket(&self) -> &WebSocketSubscriber {
+        &self.websocket
+    }
+
     /// Serve every Alpaca subscription — any feed, either kind — from clones of `subscriber`.
     ///
     /// Alpaca allows an account one market data connection per feed and refuses a second on the
@@ -919,7 +942,9 @@ impl<InstrumentKey> Default for Rxs<InstrumentKey> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::subscriber::Subscriber;
     use crate::subscription::{candle::CandleInterval, exchange_supports_instrument_kind_sub_kind};
+
     use jiff::Timestamp;
     use rust_decimal::Decimal;
     use rustrade_instrument::instrument::{
@@ -929,6 +954,52 @@ mod tests {
             kind::{MarketDataFutureContract, MarketDataInstrumentKind, MarketDataOptionContract},
         },
     };
+
+    #[test]
+    fn with_network_gives_the_websocket_venues_the_options() {
+        let address = std::net::IpAddr::from([127, 0, 0, 2]);
+
+        let subscribers = DynamicSubscribers::default()
+            .with_network(NetworkOptions::default().with_local_address(address));
+
+        assert_eq!(
+            subscribers.websocket().network().local_address(),
+            Some(address)
+        );
+        assert_eq!(
+            DynamicSubscribers::default()
+                .websocket()
+                .network()
+                .local_address(),
+            None
+        );
+    }
+
+    /// From 192.0.2.1, a documentation address no host holds, the connection fails here, before
+    /// reaching Binance.
+    #[tokio::test]
+    async fn init_with_connects_the_websocket_venues_as_the_network_options_say() {
+        let unassigned = std::net::IpAddr::from([192, 0, 2, 1]);
+        let subscribers = DynamicSubscribers::default()
+            .with_network(NetworkOptions::default().with_local_address(unassigned));
+
+        let result = DynamicStreams::init_with(
+            &subscribers,
+            [[Subscription::<_, MarketDataInstrument, _>::from((
+                ExchangeId::BinanceSpot,
+                "btc",
+                "usdt",
+                MarketDataInstrumentKind::Spot,
+                SubKind::PublicTrades,
+            ))]],
+        )
+        .await;
+
+        assert!(
+            matches!(&result, Err(DataError::Socket(message)) if message.contains("192.0.2.1")),
+            "{result:?}"
+        );
+    }
 
     /// Every [`ExchangeId`] variant.
     fn every_exchange() -> Vec<ExchangeId> {
