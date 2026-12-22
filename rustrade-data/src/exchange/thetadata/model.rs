@@ -354,10 +354,47 @@ pub struct EndOfDay {
     pub last_trade: Timestamp,
     /// The day's OHLC, volume and trade count, closing at 00:00 UTC after `date`. On a day without
     /// a trade the prices are zero: skip such candles before feeding them to an engine, which
-    /// would otherwise price the instrument at zero.
+    /// would otherwise price the instrument at zero. Its spread is `None`:
+    /// [`candle_with_closing_spread`](Self::candle_with_closing_spread) sets it.
     pub candle: Candle,
     /// The last NBBO of the day.
     pub closing_nbbo: Nbbo,
+}
+
+impl EndOfDay {
+    /// The day's candle with its [`spread`](Candle::spread) set from the closing NBBO: ask minus
+    /// bid, at most twice the close.
+    ///
+    /// [`candle`](Self::candle) itself carries no spread, because setting one changes what a
+    /// simulated venue charges: a venue that fills takers at the bid or ask then prices them half
+    /// the spread away from the close, not at the close.
+    ///
+    /// - **No ask, or a bid above the ask:** the spread is `None`. ThetaData reports a side with
+    ///   nothing quoted as a zero price, so an index, which has no NBBO, never has a spread.
+    /// - **A zero bid with a real ask** is a book, as for a far out-of-the-money option nobody
+    ///   bids for: the spread is the whole ask.
+    /// - **A bid equal to the ask:** the spread is zero.
+    ///
+    /// # Limitations
+    ///
+    /// The spread is centred on the close, which is the day's last trade, while the NBBO is the
+    /// day's last quote. On a thinly traded contract the trade can be hours older, so `close ±
+    /// spread/2` has the quoted width but need not be the quoted bid and ask. Use
+    /// [`closing_nbbo`](Self::closing_nbbo) for those.
+    ///
+    /// The cap keeps the bid a consumer derives, `close − spread/2`, from going below zero. Where
+    /// it applies, the spread is narrower than the quoted one, so a simulated buy pays less than
+    /// the quoted width implies. A day without a trade has a zero close, so its cap is zero too:
+    /// skip such candles, as for [`candle`](Self::candle).
+    pub fn candle_with_closing_spread(&self) -> Candle {
+        let Nbbo { bid, ask, .. } = self.closing_nbbo;
+        let spread = (!ask.is_zero() && bid <= ask)
+            .then(|| (ask - bid).min(self.candle.close.saturating_mul(Decimal::TWO)));
+        Candle {
+            spread,
+            ..self.candle
+        }
+    }
 }
 
 /// An OHLC report for one symbol: one row of a snapshot of the current day's OHLC.
@@ -920,5 +957,53 @@ mod tests {
             late.candle.close_time,
             "2024-03-05T00:00:00Z".parse::<Timestamp>().unwrap()
         );
+    }
+
+    /// An end-of-day report closing at `close`, with a closing NBBO of `bid` and `ask`.
+    fn end_of_day(close: Decimal, bid: Decimal, ask: Decimal) -> EndOfDay {
+        let line = format!(
+            r#"{{"bid":{bid},"bid_size":1,"bid_exchange":5,"bid_condition":50,"ask":{ask},"ask_size":1,"ask_exchange":9,"ask_condition":50,"created":"2024-03-04T17:15:01","last_trade":"2024-03-04T15:59:58","open":{close},"high":{close},"low":{close},"close":{close},"volume":300,"count":25}}"#
+        );
+        Row::parse(&line).unwrap().end_of_day().unwrap()
+    }
+
+    #[test]
+    fn the_closing_spread_is_the_nbbo_width_and_changes_nothing_else() {
+        let eod = end_of_day(dec!(4.60), dec!(4.55), dec!(4.70));
+        assert_eq!(eod.candle.spread, None);
+        assert_eq!(
+            eod.candle_with_closing_spread(),
+            Candle {
+                spread: Some(dec!(0.15)),
+                ..eod.candle
+            }
+        );
+    }
+
+    #[test]
+    fn a_closing_nbbo_that_is_no_market_gives_no_spread() {
+        let spread = |bid, ask| {
+            end_of_day(dec!(1.20), bid, ask)
+                .candle_with_closing_spread()
+                .spread
+        };
+        assert_eq!(spread(dec!(1.10), dec!(0)), None, "no ask");
+        assert_eq!(spread(dec!(0), dec!(0)), None, "neither side");
+        assert_eq!(spread(dec!(1.30), dec!(1.25)), None, "crossed");
+        assert_eq!(spread(dec!(1.20), dec!(1.20)), Some(dec!(0)), "locked");
+        assert_eq!(spread(dec!(0), dec!(0.05)), Some(dec!(0.05)), "no bid");
+    }
+
+    #[test]
+    fn the_closing_spread_is_capped_at_twice_the_close() {
+        let spread = |close, bid, ask| {
+            end_of_day(close, bid, ask)
+                .candle_with_closing_spread()
+                .spread
+        };
+        assert_eq!(spread(dec!(0.05), dec!(0), dec!(0.10)), Some(dec!(0.10)));
+        assert_eq!(spread(dec!(0.05), dec!(0), dec!(0.11)), Some(dec!(0.10)));
+        assert_eq!(spread(dec!(0.05), dec!(1), dec!(4)), Some(dec!(0.10)));
+        assert_eq!(spread(dec!(0), dec!(0), dec!(0.05)), Some(dec!(0)));
     }
 }

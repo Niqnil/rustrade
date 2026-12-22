@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`EndOfDay::candle_with_closing_spread`: a ThetaData daily candle with its closing bid/ask
+  spread** (`rustrade-data`, #1286). It returns the end-of-day candle with `spread` set to the
+  closing NBBO's ask minus bid, so a simulated venue under `SimFillConfig::BidAsk` charges a taker
+  half of it. The spread is at most twice the close, so the bid derived from it is never below
+  zero, and `None` when the NBBO has no ask or is crossed. `EndOfDay::candle` still carries no
+  spread.
 - **Network options on the IBKR market data and historical clients and the Databento live client**
   (`rustrade-data`, `rustrade-integration`, #1309). `IbkrStreamConfig::with_network` and
   `IbkrHistoricalDataConfig::with_network` take a local address and a connect timeout, applied on
