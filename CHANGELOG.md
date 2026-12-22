@@ -435,6 +435,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A local DBN file with a header cut short was `Network`; it is `Decode`. One that cannot be opened
     or read is `Api`, whatever words its path contains.
 
+- **More Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1339), by their
+  type or HTTP status rather than by words in their message:
+  - `Network`: a historical request that fails on the way, such as a connection closed before the
+    response, and a 5xx status, which is a failure on Databento's side.
+  - `Authentication`: an API key that is missing or malformed, and a key the historical API rejects.
+    A 403 status is `Api`, since the key is valid but has no permission for the request.
+  - `RateLimit`: a 429 status.
+  - `Decode`: a response that is not the JSON or text expected.
 - **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
   feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
   8-K12G3), with no quarterly or annual report filed before it under any CIK passed, now fails with
