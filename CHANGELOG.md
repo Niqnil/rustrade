@@ -188,18 +188,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature `binance`, #1265). `BinanceSpotConfig::order_request_budget()` and
   `BinanceMarginConfig::order_request_budget()` return an `OrderRequestBudget`: the longest each
   wait inside the client can take before an order or cancel request returns, and its `total()`. The
-  waits are the rate-limit cooldown slept through, the server-time read before a signed request,
-  the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
-  WebSocket API session's close after a transport error, and the retries after rate-limit
-  refusals. A caller that bounds these requests, such as an execution manager's `request_timeout`,
-  can check its bound against `total()` instead of copying the client's figures: below it, a
-  request the client would have finished can be cut short, and a sent order's outcome left unknown.
-  At the defaults (5 s `rest_timeout`, server-time sync on) it is 123 s on spot, whose
-  cancel-replace is sent over REST and retried, and 108 s on margin. It does not count loading a
-  symbol's order rules, which an order with `pre_send_rules` enforced can wait on (#1266). The spot
-  client now sets its WebSocket API's wait for an answer (5 s) and both clients their REST retries
-  (3, 1 s apart times the retry's number) themselves, at binance-sdk's defaults, so the budget
-  states the client's own figures.
+  waits are the load of a symbol's order rules when none are usable, up to 5 s with `pre_send_rules`
+  enforced (#1266), the rate-limit cooldown slept through, the server-time read before a signed
+  request, the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
+  WebSocket API session's close after a transport error, and the retries after rate-limit refusals.
+  A caller that bounds these requests, such as an execution manager's `request_timeout`, can check
+  its bound against `total()` instead of copying the client's figures: below it, a request the
+  client would have finished can be cut short, and a sent order's outcome left unknown. At the
+  defaults (5 s `rest_timeout`, server-time sync on) it is 128 s on spot, whose cancel-replace is
+  sent over REST and retried, and 113 s on margin. The spot client now sets its WebSocket API's wait
+  for an answer (5 s) and both clients their REST retries (3, 1 s apart times the retry's number)
+  themselves, at binance-sdk's defaults, so the budget states the client's own figures.
 
 ### Changed
 
@@ -489,6 +488,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports IB sends the quantity left unfilled there, not the size ordered. A 1000-share order
   cancelled after 600 filled was reported with quantity 400. The size is now `totalQuantity +
   filledQuantity`. A filled order, and one cancelled unfilled, came out right before and still do.
+- **A Binance order no longer waits for its symbol's rules to refresh** (`rustrade-execution`,
+  feature `binance`, #1266). With `pre_send_rules` enforced, an order that found the rules an hour
+  old reloaded them before it was sent, and near the request-weight limit that read waited for the
+  minute to end. It now uses the rules held, up to 24 hours old, while one refresh runs in the
+  background. Until the refresh lands, an order can be checked against rules Binance has since
+  changed, and one that breaks only the old rule is refused unsent. An order with no usable rules
+  still waits for them, now for at most 5 s and not for the pause near the limit; past that it is
+  sent unchecked with a warning, as after a failed load. One symbol's load no longer holds up
+  another's first order.
 - **Binance's historical klines client backs off from a `403`** (`rustrade-data`, #1264). Binance
   answers `403` when a request breaks its web application firewall limit, and a CDN in front of it
   answers `403` when it blocks a client. `BinanceHistoricalClient` reported either as

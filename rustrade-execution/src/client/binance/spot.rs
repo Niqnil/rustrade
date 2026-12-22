@@ -375,6 +375,7 @@ impl BinanceSpotConfig {
             Duration::ZERO
         };
         OrderRequestBudget::new(
+            self.pre_send_rules,
             max_cooldown_sleep(self.spot_weight_pool.as_ref()),
             server_time_read,
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -629,8 +630,8 @@ impl BinanceSpot {
     /// Load the order rules of `instruments` from Binance now, and hold them for
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
-    /// Rules otherwise load on each symbol's first order, which adds a request to that order.
-    /// Calling this ahead takes it off the first order, and shows a bad symbol or a failed load
+    /// Rules otherwise load on each symbol's first order, which waits up to 5 s for them, as does
+    /// an order after a day without a load. Calling this ahead takes that off the first order, and shows a bad symbol or a failed load
     /// here, not as an unchecked order. Binance refuses the whole request if one symbol is not
     /// listed. Holds nothing back when [`BinanceSpotConfig::pre_send_rules`] is
     /// [`PreSendRules::Off`]: the rules are returned but not used.
@@ -9354,9 +9355,9 @@ mod tests {
     }
 
     /// The order-request budget's parts at the defaults (5 s `rest_timeout`, server-time sync on,
-    /// a pool of the client's own): a 10 s cooldown, a 24 s server-time read, the 15 s WS-API
+    /// a pool of the client's own): the 5 s rules load, a 10 s cooldown, a 24 s server-time read, the 15 s WS-API
     /// connect, the 5 s answer, the read again after a `-1021` (longer than the 5 s disconnect),
-    /// and three rate-limit retries of a cancel-replace at 10 s + 5 s each: 123 s.
+    /// and three rate-limit retries of a cancel-replace at 10 s + 5 s each: 128 s.
     #[test]
     fn the_order_request_budget_counts_every_wait_at_the_defaults() {
         let budget = BinanceSpotConfig::new("key".into(), "secret".into()).order_request_budget();
@@ -9364,6 +9365,7 @@ mod tests {
         assert_eq!(
             budget,
             OrderRequestBudget {
+                rules_load: secs(5),
                 cooldown: secs(10),
                 server_time_read: secs(24),
                 connect: secs(15),
@@ -9372,7 +9374,7 @@ mod tests {
                 rate_limit_retries: secs(45),
             }
         );
-        assert_eq!(budget.total(), secs(123));
+        assert_eq!(budget.total(), secs(128));
     }
 
     /// The budget follows the config: its server-time read is the one the client is given for its
@@ -9388,8 +9390,11 @@ mod tests {
             server_time::read_timeout(&rest)
         );
 
-        let config = config.with_server_time_sync(false);
+        let config = config
+            .with_server_time_sync(false)
+            .with_pre_send_rules(PreSendRules::Off);
         let budget = config.order_request_budget();
+        assert_eq!(budget.rules_load, Duration::ZERO);
         assert_eq!(budget.server_time_read, Duration::ZERO);
         assert_eq!(budget.after_failure, WS_DISCONNECT_WAIT);
 

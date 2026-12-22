@@ -252,7 +252,8 @@ pub struct BinanceMarginConfig {
     #[serde(default = "crate::margin::default_auto_repay_at_cancel")]
     pub auto_repay_at_cancel: bool,
     /// Whether an order is checked against its pair's tick, lot and notional rules before it is
-    /// sent. Defaults to [`PreSendRules::Enforce`].
+    /// sent. Defaults to [`PreSendRules::Enforce`]. The rules held can trail the venue's: see
+    /// [the module's `Loading`](crate::client::binance#orders-are-checked-against-the-symbols-rules-before-they-are-sent).
     ///
     /// Binance margin publishes no rules of its own: the check reads the pair's spot rules, which
     /// a margin order obeys.
@@ -498,6 +499,7 @@ impl BinanceMarginConfig {
             Duration::ZERO
         };
         OrderRequestBudget::new(
+            self.pre_send_rules,
             max_cooldown_sleep(self.sapi_weight_pool.as_ref()),
             server_time_read,
             Duration::ZERO,
@@ -834,8 +836,8 @@ impl BinanceMargin {
     /// Load the order rules of `instruments` from Binance now, and hold them for
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
-    /// Rules otherwise load on each pair's first order, which adds a request to that order.
-    /// Calling this ahead takes it off the first order, and shows a bad symbol or a failed load
+    /// Rules otherwise load on each pair's first order, which waits up to 5 s for them, as does an
+    /// order after a day without a load. Calling this ahead takes that off the first order, and shows a bad symbol or a failed load
     /// here. Binance refuses the whole request if one symbol is not listed. The rules are the
     /// pair's spot rules, which Binance margin has no endpoint for. Their
     /// [`amend`](OrderRules::amend) rule is the spot listing's: Binance margin amends nothing, so
@@ -7586,6 +7588,38 @@ mod tests {
         );
     }
 
+    /// The first order on a symbol loads its rules through the spot pool's pause near the limit,
+    /// which exists to keep weight for orders.
+    #[tokio::test]
+    async fn a_first_orders_rules_load_does_not_wait_for_the_weight_pause() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(btcusdt_exchange_info())
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_order_accepted(&server, 0).await;
+        let client = margin_client_at(&server, false);
+        client.spot_rate_limiter.throttle(Duration::from_secs(60));
+        let btcusdt = InstrumentNameExchange::new("BTCUSDT");
+        let mut request = margin_open_request(&btcusdt, "x");
+        request.state.price = Some(dec!(100.001));
+
+        // Under the 5 s after which the order would go unchecked.
+        let refused = tokio::time::timeout(Duration::from_secs(4), client.open_order(request))
+            .await
+            .expect("the load waited for the pause");
+        assert!(
+            matches!(
+                refused.state,
+                OrderState::Inactive(crate::order::state::InactiveOrderState::OpenFailed(
+                    OrderError::InvalidPrecision(_)
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+
     /// An order for a symbol whose rules cannot be loaded is sent, for the venue to decide.
     #[tokio::test]
     async fn an_order_whose_rules_cannot_be_loaded_is_sent_unchecked() {
@@ -8566,9 +8600,9 @@ mod tests {
         assert_eq!(config.rest_timeout, Duration::from_secs(8));
     }
 
-    /// The order-request budget's parts at the defaults: a 10 s cooldown, a 24 s server-time read,
+    /// The order-request budget's parts at the defaults: the 5 s rules load, a 10 s cooldown, a 24 s server-time read,
     /// no connect (orders go over REST), the 5 s answer, the read again after a `-1021`, and three
-    /// rate-limit retries at 10 s + 5 s each: 108 s. Without server-time sync, nothing waits on a
+    /// rate-limit retries at 10 s + 5 s each: 113 s. Without server-time sync, nothing waits on a
     /// read; the cooldown is the `/sapi` pool's, not the spot pool's.
     #[test]
     fn the_order_request_budget_counts_every_wait_on_the_sapi_pool() {
@@ -8578,6 +8612,7 @@ mod tests {
         assert_eq!(
             budget,
             OrderRequestBudget {
+                rules_load: secs(5),
                 cooldown: secs(10),
                 server_time_read: secs(24),
                 connect: Duration::ZERO,
@@ -8586,7 +8621,7 @@ mod tests {
                 rate_limit_retries: secs(45),
             }
         );
-        assert_eq!(budget.total(), secs(108));
+        assert_eq!(budget.total(), secs(113));
         let rest =
             BinanceMargin::build_rest_config(BinanceMargin::rest_config_builder(&config, None));
         assert_eq!(budget.server_time_read, server_time::read_timeout(&rest));
