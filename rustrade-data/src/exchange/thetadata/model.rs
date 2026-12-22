@@ -388,8 +388,9 @@ impl EndOfDay {
     /// narrower than the quoted one, so a buy at the ask pays less than the quoted width implies.
     /// Below the cap, a zero closing bid still gives a bid above zero, although nobody bid.
     ///
-    /// The cap covers the close only. The same spread around a lower price, such as the bar's open
-    /// or low, can give a bid below zero.
+    /// The cap covers the close only. A venue that applies the same spread around another price of
+    /// the bar, such as its open or low, can get a bid below zero where that price is under half
+    /// the spread.
     ///
     /// A day without a trade has a zero close, so its cap is zero too: skip such candles, as for
     /// [`candle`](Self::candle).
