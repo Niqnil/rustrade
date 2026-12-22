@@ -46,7 +46,7 @@
 //! }
 //! ```
 
-use super::error::{DatabentoErrorKind, DatabentoResultExt};
+use super::error::{DatabentoError, DatabentoResultExt};
 use super::transformer::{
     dbn_mbp1_to_orderbook_l1, dbn_ohlcv_to_candle, dbn_trade_to_public_trade,
     ensure_databento_ohlcv_supports, rtype_to_candle_interval,
@@ -198,7 +198,7 @@ impl<K> DatabentoLive<K> {
     /// one the client reopens; the authentication that follows keeps its separate 30 seconds. The
     /// client counts whole seconds, so the timeout is rounded up to the next one. A connect that
     /// times out is a [`DataError::Databento`] of kind
-    /// [`Network`](DatabentoErrorKind::Network).
+    /// [`Network`](super::DatabentoErrorKind::Network).
     ///
     /// A local address and a TLS configuration are refused: the `databento` client opens its own
     /// plain TCP connection and offers no way to set either.
@@ -338,8 +338,14 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
     ///
     /// # Errors
     ///
-    /// Returns error if starting the stream fails. Stream items may also contain
-    /// errors for individual record processing failures.
+    /// Returns error if starting the stream fails.
+    ///
+    /// Stream items may also be errors:
+    /// - An error receiving from the gateway is the stream's last item:
+    ///   [`Network`](super::DatabentoErrorKind::Network) for a failed connection or missed
+    ///   heartbeats, [`Decode`](super::DatabentoErrorKind::Decode) for a record that cannot be read,
+    ///   which the decoder does not move past. To continue, connect a new client.
+    /// - A candle that cannot be converted is an error item, and the stream goes on.
     pub async fn start(
         mut self,
     ) -> Result<impl Stream<Item = Result<MarketEvent<K, DataKind>, DataError>>, DataError> {
@@ -350,14 +356,16 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
             .await
             .with_context("starting live stream")?;
 
+        // `None` once receiving has failed, which ends the stream.
         let stream = futures::stream::unfold(
-            StreamState {
+            Some(StreamState {
                 client: self.client,
                 symbol_map: PitSymbolMap::new(),
                 instruments: self.instruments,
                 exchange: self.exchange,
-            },
-            |mut state| async move {
+            }),
+            |state| async move {
+                let mut state = state?;
                 loop {
                     let record = match state.client.next_record().await {
                         Ok(Some(rec)) => rec,
@@ -366,12 +374,8 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
                             return None;
                         }
                         Err(e) => {
-                            let err = DataError::Databento {
-                                kind: DatabentoErrorKind::Network,
-                                context: "receiving record".to_string(),
-                                message: e.to_string(),
-                            };
-                            return Some((Err(err), state));
+                            let err = DatabentoError::new("receiving record", e);
+                            return Some((Err(err.into()), None));
                         }
                     };
 
@@ -387,7 +391,7 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
                         &state.instruments,
                         state.exchange,
                     ) {
-                        return Some((result, state));
+                        return Some((result, Some(state)));
                     }
 
                     // Record type not handled or symbol not in instruments map, continue polling
@@ -543,7 +547,10 @@ fn ensure_databento_live_ohlcv_supports(
 // Test code may unwrap freely since panics indicate test failure
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::super::DatabentoErrorKind;
     use super::*;
+    use databento::dbn::{Metadata, SType, encode::dbn::MetadataEncoder};
+    use futures::StreamExt;
     use std::{
         net::{IpAddr, Ipv4Addr},
         time::Duration,
@@ -551,6 +558,7 @@ mod tests {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
+        task::JoinHandle,
     };
 
     fn test_key() -> String {
@@ -626,6 +634,111 @@ mod tests {
                 option: NetworkOption::LocalAddress,
             }
         );
+    }
+
+    /// Connects to a gateway that closes the connection after `answers`, sending each once the
+    /// client's lines before it have been read (one per answer but the first), and returns the
+    /// client with what is left of the gateway.
+    async fn connect_to_gateway(
+        answers: Vec<Vec<u8>>,
+    ) -> (Result<DatabentoLive<String>, DataError>, JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            for (index, answer) in answers.into_iter().enumerate() {
+                if index > 0 {
+                    socket.read_line(&mut String::new()).await.unwrap();
+                }
+                socket.write_all(&answer).await.unwrap();
+            }
+        });
+        let builder = LiveClient::builder()
+            .key(test_key())
+            .unwrap()
+            .dataset("GLBX.MDP3")
+            .addr(address)
+            .await
+            .unwrap();
+        let live = DatabentoLive::build(
+            builder,
+            &NetworkOptions::default(),
+            ExchangeId::DatabentoGlbx,
+            HashMap::new(),
+        )
+        .await;
+        (live, gateway)
+    }
+
+    const CHALLENGE: &[u8] = b"lsg_version=0.0.0\ncram=challenge\n";
+
+    fn databento_kind(error: &DataError) -> &DatabentoErrorKind {
+        match error {
+            DataError::Databento { kind, .. } => kind,
+            other => panic!("expected DataError::Databento, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_closes_during_the_login_is_a_network_error() {
+        for (case, answers) in [
+            ("before the challenge", vec![]),
+            ("after the key", vec![CHALLENGE.to_vec(), Vec::new()]),
+        ] {
+            let (live, gateway) = connect_to_gateway(answers).await;
+
+            let error = live.unwrap_err();
+
+            assert_eq!(
+                databento_kind(&error),
+                &DatabentoErrorKind::Network,
+                "{case}: {error}"
+            );
+            gateway.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_the_gateway_rejects_is_an_authentication_error() {
+        let rejection = b"success=0|error=User authentication failed\n".to_vec();
+        let (live, gateway) = connect_to_gateway(vec![CHALLENGE.to_vec(), rejection]).await;
+
+        let error = live.unwrap_err();
+
+        assert_eq!(databento_kind(&error), &DatabentoErrorKind::Authentication);
+        gateway.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_record_that_does_not_decode_is_a_decode_error_and_ends_the_stream() {
+        let metadata = Metadata::builder()
+            .dataset("GLBX.MDP3")
+            .schema(None)
+            .start(0)
+            .stype_in(None)
+            .stype_out(SType::InstrumentId)
+            .build();
+        let mut session = Vec::new();
+        MetadataEncoder::new(&mut session)
+            .encode(&metadata)
+            .unwrap();
+        // A record header whose length field, zero, is shorter than the header itself.
+        session.extend_from_slice(&[0; 64]);
+        let (live, gateway) = connect_to_gateway(vec![
+            CHALLENGE.to_vec(),
+            b"success=1|session_id=1\n".to_vec(),
+            session,
+        ])
+        .await;
+
+        // Bounded: a stream that went on would repeat the error without end.
+        let items: Vec<_> = live.unwrap().start().await.unwrap().take(3).collect().await;
+
+        let [Err(error)] = items.as_slice() else {
+            panic!("expected one error, got {items:?}");
+        };
+        assert_eq!(databento_kind(error), &DatabentoErrorKind::Decode);
+        gateway.await.unwrap();
     }
 
     /// The connected client holds the timeout rounded up to whole seconds, which it reopens with.

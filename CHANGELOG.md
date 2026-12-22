@@ -398,6 +398,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
   contains "authentication". It is now `Network`, to be retried with backoff. A rejected key is
   still `Authentication`.
+- **Databento errors carry the right `DatabentoErrorKind`** (`rustrade-data`, #1335). The kind says
+  whether to retry, and these said the wrong thing:
+  - A live record that cannot be decoded was `Network`; it is `Decode`. An error receiving live
+    records now also ends the stream, as `DatabentoLive::start` documented: before, polling on
+    after such a record gave the same error without end.
+  - An I/O error on a live connection, such as a broken pipe or a failed DNS lookup, could be `Api`;
+    it is `Network`.
+  - A live gateway that closes the connection during the login was `Authentication`, or `Api` if it
+    closed before the login began; it is `Network`.
+  - A historical download cut off part way was `Decode` from the `fetch_*_stream` methods, and could
+    be `Api` from the others; it is `Network`.
+  - A local DBN file with a header cut short was `Network`; it is `Decode`. One that cannot be opened
+    or read is `Api`, whatever words its path contains.
 
 - **SEC EDGAR earnings history is no longer cut silently at a reorganisation** (`rustrade-data`,
   feature `sec-edgar`, #1297). A range that starts before a CIK's succession notice (form 8-K12B or
