@@ -90,11 +90,8 @@ impl From<DatabentoError> for DataError {
 /// words in its message.
 fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
     // The authentication timeout's message says "authentication", which below means a rejected key.
-    if let Some(
-        databento::Error::ConnectTimeout(_)
-        | databento::Error::AuthTimeout(_)
-        | databento::Error::HeartbeatTimeout(_),
-    ) = err.downcast_ref::<databento::Error>()
+    if let Some(databento::Error::ConnectTimeout(_) | databento::Error::AuthTimeout(_)) =
+        err.downcast_ref::<databento::Error>()
     {
         return DatabentoErrorKind::Network;
     }
@@ -178,12 +175,6 @@ mod tests {
     #[test]
     fn a_timed_out_connect_is_a_network_error() {
         let err = databento::Error::ConnectTimeout(Duration::seconds(10));
-        assert_eq!(reported_kind(err), DatabentoErrorKind::Network);
-    }
-
-    #[test]
-    fn a_silent_feed_is_a_network_error() {
-        let err = databento::Error::HeartbeatTimeout(Duration::seconds(40));
         assert_eq!(reported_kind(err), DatabentoErrorKind::Network);
     }
 
