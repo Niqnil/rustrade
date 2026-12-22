@@ -365,10 +365,10 @@ impl EndOfDay {
     /// The day's candle with its [`spread`](Candle::spread) set from the closing NBBO: ask minus
     /// bid, at most twice the close.
     ///
-    /// [`candle`](Self::candle) itself carries no spread, because setting one changes what a
-    /// simulated venue does. One that fills takers at the bid or ask prices them half the spread
-    /// away from the close, not at the close. Whatever its fill model, a limit order priced
-    /// between the close and the far side of the book rests instead of filling.
+    /// [`candle`](Self::candle) itself carries no spread, because setting one changes a simulated
+    /// venue's fills. It gives the venue a bid and an ask at the close, half the spread to each
+    /// side of it, in place of a single price: that can change what a market order pays, and
+    /// whether a limit order fills on arrival.
     ///
     /// - **No ask, or a bid above the ask:** the spread is `None`. ThetaData reports a side with
     ///   nothing quoted as a zero price, so an index, which has no NBBO, never has a spread.
@@ -384,13 +384,12 @@ impl EndOfDay {
     /// [`closing_nbbo`](Self::closing_nbbo) for those.
     ///
     /// The cap keeps the bid at the close, `close − spread/2`, from going below zero. Where it
-    /// applies, the spread is narrower than the quoted one, so a simulated buy pays less than the
-    /// quoted width implies, and a simulated sell gets zero. Below the cap, a sell on a zero bid
-    /// still gets `close − spread/2`, although nobody bid.
+    /// applies, that bid is zero, which a venue may take as no bid at all, and the spread is
+    /// narrower than the quoted one, so a buy at the ask pays less than the quoted width implies.
+    /// Below the cap, a zero closing bid still gives a bid above zero, although nobody bid.
     ///
-    /// The cap does not cover a price other than the close. A venue that holds a market order for
-    /// the next bar and fills it at that bar's open or low applies the bar's spread around that
-    /// price, so a sell there is priced below zero where the price is under half the spread.
+    /// The cap covers the close only. The same spread around a lower price, such as the bar's open
+    /// or low, can give a bid below zero.
     ///
     /// A day without a trade has a zero close, so its cap is zero too: skip such candles, as for
     /// [`candle`](Self::candle).
