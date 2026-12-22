@@ -23,7 +23,7 @@ use std::{
 pub(super) struct DbnFile {
     reader: DynReader<'static, BufReader<File>>,
     fsm: DbnFsm,
-    /// Set by the end of the file and by an error, after which there are no more records.
+    /// Set by the end of the file and by an error that stops the decoder: there are no more records.
     ended: bool,
 }
 
@@ -57,12 +57,12 @@ impl DbnFile {
         }
     }
 
-    /// The next record, or `None` at the end of the file. An error is the last item: only `None`
-    /// follows it.
+    /// The next record, or `None` at the end of the file.
     ///
     /// # Errors
     /// If the file cannot be read, ends part way through a record or a compressed frame, or holds
-    /// a record that is damaged or not a `T`.
+    /// a damaged record: only `None` follows. Also if the record is not a `T`, after which the next
+    /// call gives the record that follows it.
     pub(super) fn next_record<T: HasRType<Header = RecordHeader>>(
         &mut self,
     ) -> Result<Option<&T>, DataError> {
@@ -90,12 +90,14 @@ impl DbnFile {
                 ProcessResult::Err(e) => return Err(file_error(CONTEXT, e)),
             }
         }
-        let Some(record) = self.fsm.next_buffered_record() else {
-            return Ok(None);
-        };
-        let record = record.try_get().map_err(|e| file_error(CONTEXT, e))?;
         self.ended = false;
-        Ok(Some(record))
+        let Some(record) = self.fsm.next_buffered_record() else {
+            unreachable!("the loop above ends only with a record buffered")
+        };
+        record
+            .try_get()
+            .map(Some)
+            .map_err(|e| file_error(CONTEXT, e))
     }
 
     /// Reads more of the file into the state machine. Returns whether there was any more.
@@ -124,10 +126,11 @@ mod tests {
     use super::*;
     use crate::exchange::databento::DatabentoErrorKind;
     use databento::dbn::{
-        Metadata, OhlcvMsg, SType, Schema, TradeMsg,
-        encode::{DbnEncoder, EncodeRecord},
+        Compression, Metadata, OhlcvMsg, SType, Schema, TradeMsg,
+        encode::{DbnEncoder, DynWriter, EncodeRecord},
         enums::rtype,
     };
+    use std::io::Write;
 
     const RECORDS: usize = 3;
 
@@ -141,8 +144,8 @@ mod tests {
             .build()
     }
 
-    fn encode<W: io::Write>(mut encoder: DbnEncoder<W>) {
-        for sequence in 0..RECORDS {
+    fn encode<W: io::Write>(mut encoder: DbnEncoder<W>, records: usize) {
+        for sequence in 0..records {
             let trade = TradeMsg {
                 hd: RecordHeader::new::<TradeMsg>(rtype::MBP_0, 1, 42, 1_000),
                 sequence: u32::try_from(sequence).unwrap(),
@@ -152,19 +155,24 @@ mod tests {
         }
     }
 
-    fn plain() -> Vec<u8> {
+    fn plain(records: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
-        encode(DbnEncoder::new(&mut bytes, &metadata()).unwrap());
+        encode(DbnEncoder::new(&mut bytes, &metadata()).unwrap(), records);
         bytes
     }
 
-    fn compressed() -> Vec<u8> {
+    /// `contents` as one compressed frame.
+    fn frame(contents: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        encode(DbnEncoder::with_zstd(&mut bytes, &metadata()).unwrap());
+        let mut writer = DynWriter::new(&mut bytes, Compression::Zstd).unwrap();
+        writer.write_all(contents).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
         bytes
     }
 
-    /// How many trades a file holding `contents` gives, and the error it ends with, if any.
+    /// How many records of type `T` a file holding `contents` gives, and the error it ends with, if
+    /// any.
     fn read<T: HasRType<Header = RecordHeader>>(contents: &[u8]) -> (usize, Option<DataError>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trades.dbn");
@@ -191,7 +199,7 @@ mod tests {
             matches!(
                 &error,
                 Some(DataError::Databento { kind: DatabentoErrorKind::Decode, message, .. })
-                    if message.contains("cut short") || message.contains("unable to determine")
+                    if message.contains("cut short")
             ),
             "{case}: {error:?}"
         );
@@ -199,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_plain_file_cut_anywhere_but_between_records_ends_with_an_error() {
-        let whole = plain();
+        let whole = plain(RECORDS);
         let record = size_of::<TradeMsg>();
         let header = whole.len() - RECORDS * record;
         for length in 0..=whole.len() {
@@ -216,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_compressed_file_cut_anywhere_ends_with_an_error() {
-        let whole = compressed();
+        let whole = frame(&plain(RECORDS));
         assert_eq!(read::<TradeMsg>(&whole), (RECORDS, None));
         for length in 0..whole.len() {
             let (_, error) = read::<TradeMsg>(&whole[..length]);
@@ -225,24 +233,72 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_another_type_ends_the_file() {
-        let (count, error) = read::<OhlcvMsg>(&plain());
-        assert_eq!(count, 0);
+    fn a_file_longer_than_the_read_buffer_gives_every_record() {
+        // Several times the decoder's 64 KiB buffer, so some records span two reads.
+        let records = 5_000;
+        let whole = plain(records);
+        assert_eq!(read::<TradeMsg>(&whole), (records, None));
+        assert_eq!(read::<TradeMsg>(&frame(&whole)), (records, None));
+
+        let (count, error) = read::<TradeMsg>(&whole[..whole.len() - 1]);
+        assert_eq!(count, records - 1);
+        assert_cut_short(error, "without its last byte");
+    }
+
+    #[test]
+    fn a_file_of_two_compressed_frames_is_whole_only_with_all_of_the_second() {
+        let whole = plain(RECORDS);
+        let (start, last) = whole.split_at(whole.len() - size_of::<TradeMsg>());
+        let (first, second) = (frame(start), frame(last));
+        let both = [first.as_slice(), second.as_slice()].concat();
+
+        assert_eq!(read::<TradeMsg>(&both), (RECORDS, None));
+        // Cut between the two, nothing tells it from a complete, shorter file.
+        assert_eq!(read::<TradeMsg>(&first), (RECORDS - 1, None));
+        for length in first.len() + 1..both.len() {
+            let (_, error) = read::<TradeMsg>(&both[..length]);
+            assert_cut_short(error, &format!("{length} of {} bytes", both.len()));
+        }
+    }
+
+    #[test]
+    fn a_record_of_another_type_is_an_error_and_the_file_goes_on() {
+        let trades = plain(RECORDS);
+        let candle = OhlcvMsg {
+            hd: RecordHeader::new::<OhlcvMsg>(rtype::OHLCV_1S, 1, 42, 1_000),
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            volume: 1,
+        };
+        let (start, last) = trades.split_at(trades.len() - size_of::<TradeMsg>());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.dbn");
+        std::fs::write(&path, [start, candle.as_ref(), last].concat()).unwrap();
+        let mut file = DbnFile::open(&path).unwrap();
+
+        for _ in 1..RECORDS {
+            assert!(matches!(file.next_record::<TradeMsg>(), Ok(Some(_))));
+        }
+        let error = file.next_record::<TradeMsg>().unwrap_err();
         assert!(
             matches!(
                 error,
-                Some(DataError::Databento {
+                DataError::Databento {
                     kind: DatabentoErrorKind::Decode,
                     ..
-                })
+                }
             ),
             "{error:?}"
         );
+        assert!(matches!(file.next_record::<TradeMsg>(), Ok(Some(_))));
+        assert!(matches!(file.next_record::<TradeMsg>(), Ok(None)));
     }
 
     #[test]
     fn a_damaged_record_ends_the_file_after_those_before_it() {
-        let mut bytes = plain();
+        let mut bytes = plain(RECORDS);
         // A record whose length field, zero, is shorter than the header itself.
         let last = bytes.len() - size_of::<TradeMsg>();
         bytes[last..].fill(0);

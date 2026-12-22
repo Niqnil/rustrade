@@ -653,7 +653,7 @@ fn assert_ohlcv_rtype_matches(rtype: u8, schema: Schema) -> Result<(), DataError
 ///
 /// # Arguments
 ///
-/// * `path` - Path to `.dbn` or `.dbn.zst` file
+/// * `path` - Path to `.dbn` or `.dbn.zst` file. The older DBZ format is not read
 /// * `exchange` - ExchangeId to tag events with
 /// * `instrument` - Instrument key to tag events with (use `Arc<K>` for efficiency)
 ///
@@ -673,8 +673,9 @@ fn assert_ohlcv_rtype_matches(rtype: u8, schema: Schema) -> Result<(), DataError
 /// ([`DatabentoErrorKind::Decode`]).
 ///
 /// The iterator's last item is the same error if the file cannot be read further, ends
-/// part way through a record or a compressed frame, or holds a record that is damaged or
-/// of another type.
+/// part way through a record or a compressed frame, or holds a damaged record. A record of
+/// another type, such as a symbol mapping in a file saved from a live session, is a
+/// [`DatabentoErrorKind::Decode`] item too, and the iterator goes on after it.
 ///
 /// # ⚠️ An uncompressed file cut exactly between two records gives no error
 ///
@@ -701,7 +702,7 @@ pub fn load_trades_from_dbn<K: Clone>(
 ///
 /// # Arguments
 ///
-/// * `path` - Path to `.dbn` or `.dbn.zst` file
+/// * `path` - Path to `.dbn` or `.dbn.zst` file. The older DBZ format is not read
 /// * `exchange` - ExchangeId to tag events with
 /// * `instrument` - Instrument key to tag events with (use `Arc<K>` for efficiency)
 ///
@@ -721,8 +722,9 @@ pub fn load_trades_from_dbn<K: Clone>(
 /// ([`DatabentoErrorKind::Decode`]).
 ///
 /// The iterator's last item is the same error if the file cannot be read further, ends
-/// part way through a record or a compressed frame, or holds a record that is damaged or
-/// of another type.
+/// part way through a record or a compressed frame, or holds a damaged record. A record of
+/// another type, such as a symbol mapping in a file saved from a live session, is a
+/// [`DatabentoErrorKind::Decode`] item too, and the iterator goes on after it.
 ///
 /// # ⚠️ An uncompressed file cut exactly between two records gives no error
 ///

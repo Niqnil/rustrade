@@ -203,6 +203,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `load_trades_from_dbn` and `load_quotes_from_dbn` no longer read DBZ**, the format that
+  came before DBN (`rustrade-data`, #1338). It was never documented, but such a file used to load. It
+  now gives a `Decode` error; convert it to DBN first.
 - **The Binance clients offer X25519 as their first classical key exchange** (`rustrade-execution`,
   `binance` feature), after the post-quantum `X25519MLKEM768` and ahead of SECP384R1, which
   rustls's default order puts first among the classical groups from 0.23.48. From rustls 0.23.49
@@ -410,11 +413,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     on.
   - A live gateway that closes the connection ended the stream without an error. The stream's last
     item is now a `Network` error, so a live stream no longer ends without one.
-  - The `fetch_*_stream` methods and the file iterators end after a decoder error. Polled on, they
-    repeated it without end.
-
-  The two loaders no longer read DBZ, the format that came before DBN. It was never documented, but
-  such a file used to load.
+  - The `fetch_*_stream` methods and the file iterators end after an error their decoder does not
+    move past, such as a damaged record. Polled on, they repeated it without end. A record of another
+    type in a file is still an error item that the iterator goes on from.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
