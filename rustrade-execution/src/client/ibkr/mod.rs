@@ -231,6 +231,9 @@ mod connect;
 pub mod contract;
 mod ended_orders;
 pub mod execution;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+mod fake_gateway_tests;
 pub mod order;
 mod order_reads;
 mod recovery;
