@@ -400,6 +400,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
+  #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
+  bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug
+  build with a failed assertion. Such a bid is now no bid, as it already was for an option's quotes,
+  and the order is cancelled with `EndReason::Unpriceable`, whichever fill model prices it. Other
+  instruments keep the documented behaviour, since some do trade below zero.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message

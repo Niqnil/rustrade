@@ -139,8 +139,9 @@ impl MarketSnapshot {
     /// gives such an order no price, whatever its fill model: a market order is refused, a limit
     /// order does not cross, and a resting order is not reached by the last price (a print can
     /// still reach it where the queue is modelled). A snapshot with no book at all lacks nothing
-    /// here, since its last price is all there is to trade at; one whose sides come from a bar's
-    /// spread has both.
+    /// here, since its last price is all there is to trade at. One whose sides come from a bar's
+    /// spread has both, unless it is an option's and the spread puts the bid at or below zero, which
+    /// the venue takes for no bid.
     pub fn lacks_counterparty(&self, taker: Side) -> bool {
         match taker {
             Side::Buy => self.best_ask.is_none() && self.best_bid.is_some(),
@@ -224,7 +225,9 @@ pub struct MarketBar {
     /// `None` is "the feed does not say", and a held order is then priced from the bare
     /// reference price. A spread below zero describes no market and counts as `None`. One wider
     /// than twice the reference price quotes a bid below zero (see
-    /// [`MarketSnapshot::quoted_around`]).
+    /// [`MarketSnapshot::quoted_around`]), and a held sell can fill there. Except on an option,
+    /// whose price is never below zero: a bid at or below zero is no bid, and a held market sell is
+    /// cancelled as [`Unpriceable`](crate::order::state::EndReason::Unpriceable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spread: Option<Decimal>,
 }
