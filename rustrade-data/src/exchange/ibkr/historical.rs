@@ -170,8 +170,9 @@ impl IbkrHistoricalDataConfig {
     ///   [`NetworkOptions::with_local_address`] for the address family rule. The host's addresses
     ///   are tried one after another, not raced.
     /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
-    ///   limit; it is divided between the host's addresses of the local address's family. It does
-    ///   not bound resolving the host or the IB API handshake that follows.
+    ///   limit; it is divided between the host's addresses to try (only those of the local
+    ///   address's family, when one is set). It does not bound resolving the host or the
+    ///   IB API handshake that follows.
     ///
     /// TLS is refused: the connection to TWS/Gateway is plain TCP. With neither option set,
     /// `ibapi` opens the connection itself.

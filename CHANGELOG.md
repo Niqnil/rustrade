@@ -14,10 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IbkrHistoricalDataConfig::with_network` take a local address and a connect timeout, applied on
   reconnects too, and refuse a TLS configuration, since the connection to TWS/Gateway is plain TCP.
   `DatabentoLive::new_with` and `from_env_with` take a connect timeout, in place of the `databento`
-  client's 10 s, and refuse the other two, which that client offers no way to set. A refused option
-  is an `UnsupportedNetworkOption`, or the new `DataError::UnsupportedNetworkOption` where the
-  client connects as it is built. `NetworkOptions::connect_tcp_blocking` takes an IPv6 address in
-  brackets (`[::1]`).
+  client's 10 s and rounded up to whole seconds, which is all that client counts, and refuse the
+  other two, which it offers no way to set. A refused option is an `UnsupportedNetworkOption`, or
+  the new `DataError::UnsupportedNetworkOption` where the client connects as it is built;
+  `NetworkOption` is now ordered and serialisable. `NetworkOptions::connect_tcp_blocking` takes an
+  IPv6 address in brackets (`[::1]`).
 - **Network options on the market data streams** (`rustrade-data`, #1309).
   `WebSocketSubscriber::with_network`, `AlpacaSubscriber::with_network`,
   `MassiveSubscriber::with_network`, `LseSubscriber::with_network` and

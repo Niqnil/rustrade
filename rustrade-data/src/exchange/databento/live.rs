@@ -98,6 +98,17 @@ pub struct DatabentoLive<K> {
     exchange: ExchangeId,
 }
 
+/// `timeout` rounded up to whole seconds, at most what `time` can hold.
+///
+/// The `databento` client drops the fraction of a timeout before applying it, which would shorten
+/// 2.5 s to 2 s and leave a timeout under a second no time to connect at all.
+fn whole_seconds(timeout: std::time::Duration) -> time::Duration {
+    let seconds = timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+    time::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX))
+}
+
 /// The `databento` client's timeouts with `network`'s connect timeout, if it sets one.
 ///
 /// # Errors
@@ -110,8 +121,7 @@ fn timeouts(network: &NetworkOptions) -> Result<TimeoutConf, UnsupportedNetworkO
     let defaults = TimeoutConf::default();
     Ok(match network.connect_timeout() {
         Some(timeout) => TimeoutConf {
-            // Longer than `time` can hold is longer than any connect: cap it.
-            connect: Some(timeout.try_into().unwrap_or(time::Duration::MAX)),
+            connect: Some(whole_seconds(timeout)),
             ..defaults
         },
         None => defaults,
@@ -185,8 +195,9 @@ impl<K> DatabentoLive<K> {
     ///
     /// Only the connect timeout can be set. It bounds resolving the gateway's host and the TCP
     /// connect, in place of the `databento` client's own 10 seconds, on this connection and on
-    /// one the client reopens; the authentication that follows keeps its separate 30 seconds. A
-    /// connect that times out is a [`DataError::Databento`] of kind
+    /// one the client reopens; the authentication that follows keeps its separate 30 seconds. The
+    /// client counts whole seconds, so the timeout is rounded up to the next one. A connect that
+    /// times out is a [`DataError::Databento`] of kind
     /// [`Network`](DatabentoErrorKind::Network).
     ///
     /// A local address and a TLS configuration are refused: the `databento` client opens its own
@@ -552,8 +563,25 @@ mod tests {
 
         let conf = timeouts(&network).unwrap();
 
-        assert_eq!(conf.connect, Some(time::Duration::milliseconds(2_500)));
+        assert_eq!(conf.connect, Some(time::Duration::seconds(3)));
         assert_eq!(conf.auth, TimeoutConf::default().auth);
+    }
+
+    #[test]
+    fn a_connect_timeout_is_rounded_up_to_whole_seconds() {
+        for (timeout, seconds) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(500), 1),
+            (Duration::from_secs(1), 1),
+            (Duration::from_millis(1_001), 2),
+        ] {
+            assert_eq!(
+                whole_seconds(timeout),
+                time::Duration::seconds(seconds),
+                "{timeout:?}"
+            );
+        }
     }
 
     #[test]
@@ -570,7 +598,7 @@ mod tests {
 
         assert_eq!(
             timeouts(&network).unwrap().connect,
-            Some(time::Duration::MAX)
+            Some(time::Duration::seconds(i64::MAX))
         );
     }
 
@@ -595,13 +623,13 @@ mod tests {
             error,
             DataError::UnsupportedNetworkOption {
                 connection: "Databento live connection".to_owned(),
-                option: "local address".to_owned(),
+                option: NetworkOption::LocalAddress,
             }
         );
     }
 
-    /// The timeout the options set is the one the connected client holds, and so the one it
-    /// reopens its connection with.
+    /// A timeout under a second leaves time to connect, though the client drops the fraction of
+    /// what it is given. The connected client holds the rounded one, which it reopens with.
     #[tokio::test]
     async fn the_connected_client_keeps_the_connect_timeout() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -617,7 +645,7 @@ mod tests {
             socket.write_all(b"success=1|session_id=1\n").await.unwrap();
             socket
         });
-        let network = NetworkOptions::default().with_connect_timeout(Duration::from_secs(3));
+        let network = NetworkOptions::default().with_connect_timeout(Duration::from_millis(500));
         let builder = LiveClient::builder()
             .key(test_key())
             .unwrap()
@@ -637,7 +665,7 @@ mod tests {
 
         assert_eq!(
             live.client().timeout_conf().connect,
-            Some(time::Duration::seconds(3))
+            Some(time::Duration::seconds(1))
         );
         drop(gateway.await.unwrap());
     }

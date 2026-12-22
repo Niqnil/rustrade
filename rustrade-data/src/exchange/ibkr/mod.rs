@@ -286,8 +286,9 @@ impl IbkrStreamConfig {
     ///   [`NetworkOptions::with_local_address`] for the address family rule. The host's addresses
     ///   are tried one after another, not raced.
     /// - **Connect timeout**: bounds the TCP connects, in place of the operating system's own
-    ///   limit; it is divided between the host's addresses of the local address's family. It does
-    ///   not bound resolving the host or the IB API handshake that follows, which the stream's
+    ///   limit; it is divided between the host's addresses to try (only those of the local
+    ///   address's family, when one is set). It does not bound resolving the host or the
+    ///   IB API handshake that follows, which the stream's
     ///   [`init_timeout`](MarketStreamOptions::init_timeout) covers. A connect that times out is
     ///   a [`DataError::Socket`].
     ///
