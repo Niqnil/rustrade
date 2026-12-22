@@ -400,11 +400,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
-  Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
-  messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
-  sending request for url (..)". The cause (a timeout, a refused connection, a failed TLS handshake)
-  now follows it.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message
@@ -431,6 +426,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to return only the releases since the succession, which looked complete. Retry with the
   predecessor's CIK added, or with the range starting on the notice's filing date.
 
+- **A failed request's error message says why it failed** (`rustrade-data`, #1324). The Alpha
+  Vantage, Binance, Cboe, Federal Reserve, Massive, SEC EDGAR, ThetaData and U.S. Treasury clients'
+  messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
+  sending request for url (..)". The cause (a timeout, a refused connection, a failed TLS handshake)
+  now follows it.
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
   `ConnectionFailed` was reported as `OrderError::Rejected`, and an open then dropped its order-id
