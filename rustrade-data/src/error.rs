@@ -105,14 +105,14 @@ pub enum DataError {
         interval: CandleInterval,
     },
 
-    /// A historical request reaches back past the oldest data the venue still keeps, so nothing was
-    /// returned rather than the part that is left.
+    /// A historical request reaches back past the data the venue serves, so nothing was returned
+    /// rather than the part it sent.
     ///
-    /// `earliest` is the earliest start the venue could still serve in full when it answered. On a
-    /// venue that keeps a fixed number of the newest records it moves forward as new ones arrive,
-    /// so ask again from a little later than it.
+    /// `earliest` is the earliest start that could be relied on when the venue answered. On a venue
+    /// that serves a fixed number of the newest records it moves forward as new ones arrive, so ask
+    /// again from a little later than it.
     #[error(
-        "{exchange} no longer keeps the start of the requested range: the earliest is {earliest}"
+        "{exchange} does not serve the start of the requested range: ask from {earliest} or later"
     )]
     HistoryNotAvailable {
         exchange: ExchangeId,

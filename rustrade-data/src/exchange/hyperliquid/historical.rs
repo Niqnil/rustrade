@@ -46,10 +46,16 @@ use tracing::debug;
 /// candles, a few hundred kilobytes.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How many candles Hyperliquid keeps of each coin and interval: the newest, counted in candles
-/// rather than time. A minute with no trade has a candle too, so there are no gaps, and a delisted
-/// coin's stay as old as they are. Seen on testnet, 2026-12-22.
+/// How many candles Hyperliquid serves at once of a coin and interval: the newest, counted in
+/// candles rather than time. A minute with no trade has a candle too, so there are no gaps, and a
+/// delisted coin's stay as old as they are. It may hold a few more for a while (up to about 250 of
+/// `Min1`), but promises none. Seen on testnet, 2026-12-22.
 const KEPT_CANDLES: u16 = 5_000;
+
+/// An end after any candle, in milliseconds since the epoch (the year 2286), to ask for the newest
+/// ones. The local clock would not do: one that is slow leaves the newest out, and fewer than
+/// [`KEPT_CANDLES`] then come back for a coin that has them all.
+const AFTER_EVERY_CANDLE_MS: u64 = 9_999_999_999_999;
 
 /// Historical data fetcher for Hyperliquid, reading OHLCV candles from its info endpoint.
 ///
@@ -127,21 +133,24 @@ impl HyperliquidHistoricalData {
     ///
     /// # Only the newest 5,000 candles are kept
     ///
-    /// Hyperliquid keeps the newest 5,000 candles of each interval, about 3.5 days of `Min1` and 208
-    /// days of `Hour1`, and drops the rest. A range that needs an older one is refused with
-    /// [`DataError::HistoryNotAvailable`], whose `earliest` is the first `start_time` that is not.
-    /// It moves on by one interval with each new candle, so leave some room when asking again.
+    /// Hyperliquid can be relied on for the newest 5,000 candles of each interval, about 3.5 days
+    /// of `Min1` and 208 days of `Hour1`. A range that lacks older ones is refused with
+    /// [`DataError::HistoryNotAvailable`], whose `earliest` is a `start_time` that is served. It
+    /// moves on by one interval with each new candle, so leave some room when asking again.
     ///
-    /// A coin with fewer than 5,000 candles has lost none, so a range starting before its first
-    /// one succeeds with the candles there are. Hyperliquid does not say which of the two it is, so
-    /// a range starting more than 2,500 intervals ago whose first candle is missing costs a second
-    /// request, for everything kept. A coin with exactly 5,000 candles cannot be told from one that
-    /// has lost some, and is refused.
+    /// Hyperliquid may still hold a few older candles, and sends them for a range that also ends
+    /// early enough. Such a range succeeds when it is complete, but do not count on it.
+    ///
+    /// A coin with fewer than 5,000 candles has lost none, so a range starting before its first one
+    /// succeeds with the candles there are. Hyperliquid does not say which of the two it is, so a
+    /// range starting more than 2,500 intervals ago whose first candle is missing costs a second
+    /// request, for the newest 5,000. A coin with exactly 5,000 candles cannot be told from one
+    /// that has lost some, and is refused.
     ///
     /// # Errors
     ///
-    /// Returns [`DataError::HistoryNotAvailable`] if the range needs candles Hyperliquid no longer
-    /// keeps (see above).
+    /// Returns [`DataError::HistoryNotAvailable`] if the range needs older candles than Hyperliquid
+    /// sent (see above).
     ///
     /// Returns [`DataError::UnsupportedInterval`] if the requested interval is not
     /// supported by Hyperliquid (any sub-minute interval, and `Hour6` — the shared [`CandleInterval`] is
@@ -182,10 +191,10 @@ impl HyperliquidHistoricalData {
         let request_start =
             open_time_from_close(request.start_time, step).unwrap_or(request.start_time);
 
-        #[allow(clippy::cast_sign_loss)] // Timestamps after 1970 are always positive
-        let start_ms = request_start.as_millisecond() as u64;
-        #[allow(clippy::cast_sign_loss)] // Timestamps after 1970 are always positive
-        let end_ms = request.end_time.as_millisecond() as u64;
+        // No candle opens before 1970, so an earlier bound means the same as 1970.
+        let since_1970 = |time: Timestamp| u64::try_from(time.as_millisecond()).unwrap_or(0);
+        let start_ms = since_1970(request_start);
+        let end_ms = since_1970(request.end_time);
 
         let response = self
             .candle_snapshot(&request.coin, request.interval, start_ms, end_ms)
@@ -233,38 +242,36 @@ impl HyperliquidHistoricalData {
     }
 
     /// Refuse a `response` that lacks the start of the range `request` asked for because Hyperliquid
-    /// no longer keeps those candles, rather than because the coin has none that old.
+    /// does not serve those candles, rather than because the coin has none that old.
     async fn ensure_not_cut(
         &self,
         request: &HistoricalRequest,
         response: &[CandleSnapshot],
     ) -> Result<(), DataError> {
-        let now = Timestamp::now();
-        if has_start(response, request.start_time)? || is_recent(request, now) {
+        if has_start(response, request.start_time)? || is_recent(request, Timestamp::now()) {
             return Ok(());
         }
 
-        let everything;
+        let newest;
         let kept = if response.len() >= usize::from(KEPT_CANDLES) {
             response
         } else {
-            #[allow(clippy::cast_sign_loss)] // The clock is past 1970
-            let now_ms = now.as_millisecond() as u64;
-            everything = self
-                .candle_snapshot(&request.coin, request.interval, 0, now_ms)
+            newest = self
+                .candle_snapshot(&request.coin, request.interval, 0, AFTER_EVERY_CANDLE_MS)
                 .await?;
-            &everything
+            &newest
         };
-        if kept.len() < usize::from(KEPT_CANDLES) || has_start(kept, request.start_time)? {
+        let full = kept.len() >= usize::from(KEPT_CANDLES);
+        let Some(oldest) = kept.first().filter(|_| full) else {
+            return Ok(());
+        };
+        if has_start(kept, request.start_time)? {
             return Ok(());
         }
-        match kept.first() {
-            Some(oldest) => Err(DataError::HistoryNotAvailable {
-                exchange: ExchangeId::HyperliquidPerp,
-                earliest: snapshot_candle_to_candle(oldest, request.interval)?.close_time,
-            }),
-            None => Ok(()),
-        }
+        Err(DataError::HistoryNotAvailable {
+            exchange: ExchangeId::HyperliquidPerp,
+            earliest: snapshot_candle_to_candle(oldest, request.interval)?.close_time,
+        })
     }
 }
 
@@ -551,8 +558,9 @@ mod tests {
     }
 
     /// The result of asking for the hours from `start_ms`, five of them, where Hyperliquid answers
-    /// that range with `range` and, if asked for everything it keeps, with `everything`. Fails if
-    /// it is asked for everything when `everything` is `None`, or not asked when it is `Some`.
+    /// that range with `range` and, if asked for its newest candles, with `everything`. Fails if it
+    /// is asked for those when `everything` is `None`, or not asked when it is `Some`, and if the
+    /// request ends at a time a candle could open after.
     async fn fetch_from(
         start_ms: i64,
         range: serde_json::Value,
@@ -561,11 +569,13 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
 
         let server = MockServer::start().await;
-        Mock::given(body_partial_json(json!({"req": {"startTime": 0}})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&everything))
-            .expect(u64::from(everything.is_some()))
-            .mount(&server)
-            .await;
+        Mock::given(body_partial_json(json!({
+            "req": {"startTime": 0, "endTime": 9_999_999_999_999_u64},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&everything))
+        .expect(u64::from(everything.is_some()))
+        .mount(&server)
+        .await;
         Mock::given(body_partial_json(
             json!({"req": {"startTime": start_ms - HOUR_MS}}),
         ))
@@ -636,6 +646,38 @@ mod tests {
         )
         .await;
         assert_eq!(result.unwrap().len(), 2);
+    }
+
+    /// A start before 1970 asks from 1970, rather than wrapping to a time far ahead.
+    #[tokio::test]
+    async fn a_range_from_before_1970_asks_from_1970() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+
+        let server = MockServer::start().await;
+        Mock::given(body_partial_json(
+            json!({"req": {"startTime": 0, "endTime": OLDEST_OPEN_MS + 2 * HOUR_MS}}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(hourly_candles(OLDEST_OPEN_MS, 5_000)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let client = HyperliquidHistoricalData {
+            url: server.uri(),
+            ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()
+        };
+
+        let result = client
+            .fetch_candles(HistoricalRequest {
+                coin: "BTC".to_owned(),
+                interval: CandleInterval::Hour1,
+                start_time: Timestamp::UNIX_EPOCH,
+                end_time: Timestamp::from_millisecond(OLDEST_OPEN_MS + 2 * HOUR_MS).unwrap(),
+            })
+            .await;
+
+        assert_eq!(result, Err(no_longer_kept()));
     }
 
     /// A delisted coin's candles stay kept, so a range after its last is empty, not refused.
