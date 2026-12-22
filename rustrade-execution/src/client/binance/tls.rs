@@ -14,8 +14,9 @@
 //!   X25519 second, so the first key share a new server sees is post-quantum. rustls sends the
 //!   hybrid's X25519 half as a second share, so a TLS 1.3 server without the hybrid group still
 //!   answers in one round trip. A server that lacks it, or speaks only TLS 1.2, gets a classical
-//!   exchange. rustls remembers the group a TLS 1.3 server chose and offers that one's share first
-//!   on later connections to it.
+//!   exchange. rustls remembers the group a TLS 1.3 server chose, and on later connections to it
+//!   sends that group's share in place of this pair (up to 0.23.48, a remembered hybrid still
+//!   carries its X25519 half).
 //! - **The system's trust store**, through the platform verifier, including a CA an organisation
 //!   installs on its hosts.
 //! - **ALPN** `http/1.1` for REST and none for the WebSocket, which upgrades an HTTP/1.1
@@ -119,10 +120,10 @@ impl BinanceTls {
 /// The first group's makes the exchange post-quantum against a server that supports it. The second
 /// lets a server that does not answer without another round trip: up to rustls 0.23.48 it is the
 /// hybrid's X25519 half, and from 0.23.49 it is the first classical group's. X25519 is that group
-/// here because its share is then the hybrid's own half, at no cost, where rustls's default
-/// (SECP384R1 first, from 0.23.48) would generate another key. Once a TLS 1.3 server has chosen a
-/// group, later connections to it send that group's share alone (up to 0.23.48, the hybrid's still
-/// with its X25519 half).
+/// here because its share is then the hybrid's own half, at no cost, where rustls's default order
+/// (SECP384R1 the first classical group, from 0.23.48) would generate another key. Once a TLS 1.3
+/// server has chosen a group, later connections to it send that group's share alone (up to
+/// 0.23.48, the hybrid's still with its X25519 half).
 ///
 /// rustls 0.23.48 and later already put `X25519MLKEM768` first by default. Moving it is kept for a
 /// downstream build on an earlier 0.23 release without `prefer-post-quantum`, whose default puts it
