@@ -119,7 +119,7 @@ where
                         // Subscription failure: the venue's own message, without the
                         // `Subscribe` wrapper `Unacknowledged` would repeat
                         Err(SocketError::Subscribe(message)) => message,
-                        Err(error) => error.to_string(),
+                        Err(error) => error.message_with_causes(),
                     }
                     Some(Err(SocketError::Deserialise { error: _, payload })) => {
                         // Most likely already active subscription payload, so add to market

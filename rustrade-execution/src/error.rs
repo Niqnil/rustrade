@@ -200,7 +200,7 @@ pub enum ConnectivityError {
 
 impl From<SocketError> for ConnectivityError {
     fn from(value: SocketError) -> Self {
-        Self::Socket(value.to_string())
+        Self::Socket(value.message_with_causes())
     }
 }
 
@@ -1459,6 +1459,17 @@ pub enum KeyError {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_socket_error_keeps_its_cause_through_the_conversion() {
+        let cause = serde_json::from_str::<u64>("x").unwrap_err();
+        let expected = format!("Serialising JSON error: {cause}");
+
+        assert_eq!(
+            ConnectivityError::from(SocketError::Serialise(cause)),
+            ConnectivityError::Socket(expected)
+        );
+    }
 
     #[test]
     fn a_rate_limit_carries_and_shows_the_venues_wait() {

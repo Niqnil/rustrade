@@ -449,7 +449,7 @@ impl<P: Protocol> Actor<P> {
         match self.handshake(&mut handshake, limit).await {
             Ok(()) => debug!(count = slots.len(), "{} subscriptions released", P::NAME),
             Err(Refusal::Refused(error) | Refusal::Failed(error)) => warn!(
-                %error,
+                error = %error.message_with_causes(),
                 "{} did not confirm releasing subscriptions no stream holds any longer; they may \
                  still count against the connection's subscription cap",
                 P::NAME,
@@ -650,7 +650,7 @@ fn report_unawaited<P: Protocol>(answer: Result<P::Answer, SocketError>) {
     match answer {
         Ok(answer) => debug!(?answer, "{} answer outside a handshake", P::NAME),
         Err(error) => warn!(
-            %error,
+            error = %error.message_with_causes(),
             "{} reported an error outside a subscribe; the error need not name a subscription, so \
              check whether a stream on this connection has gone quiet",
             P::NAME,

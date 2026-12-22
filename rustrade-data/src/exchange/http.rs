@@ -15,22 +15,6 @@ pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> String {
     s[..s.floor_char_boundary(max_bytes)].to_owned()
 }
 
-/// `error`'s message followed by each of its causes' messages, joined by `": "`, for an error
-/// flattened into a message. A `reqwest::Error`'s own message leaves out its cause (a timeout, a
-/// refused connection, a TLS failure), so its message alone does not say why a request failed.
-pub(crate) fn message_with_causes(error: &(dyn std::error::Error + 'static)) -> String {
-    use std::fmt::Write;
-
-    let mut message = error.to_string();
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        // Writing to a `String` cannot fail.
-        let _ = write!(message, ": {error}");
-        cause = error.source();
-    }
-    message
-}
-
 /// A configured base URL, checked to be `http` or `https`, without a trailing `/`. The error is a
 /// message for the caller's own error type.
 #[cfg(feature = "_paced-rest")]
@@ -203,47 +187,6 @@ mod truncate_str_tests {
         // `floor_char_boundary` saturates at `len`, so an over-large cap is a no-op rather than a
         // panicking slice.
         assert_eq!(truncate_str("abc", usize::MAX), "abc");
-    }
-}
-
-#[cfg(test)]
-mod message_with_causes_tests {
-    use super::*;
-
-    #[derive(Debug, thiserror::Error)]
-    #[error("{message}")]
-    struct Chained {
-        message: &'static str,
-        #[source]
-        cause: Option<Box<Chained>>,
-    }
-
-    fn chained(message: &'static str, cause: Option<Chained>) -> Chained {
-        Chained {
-            message,
-            cause: cause.map(Box::new),
-        }
-    }
-
-    #[test]
-    fn an_error_without_a_cause_is_its_own_message() {
-        assert_eq!(message_with_causes(&chained("refused", None)), "refused");
-    }
-
-    #[test]
-    fn each_cause_follows_in_order() {
-        let error = chained(
-            "error sending request",
-            Some(chained(
-                "connect",
-                Some(chained("connection refused", None)),
-            )),
-        );
-
-        assert_eq!(
-            message_with_causes(&error),
-            "error sending request: connect: connection refused"
-        );
     }
 }
 
