@@ -628,8 +628,9 @@ mod tests {
         );
     }
 
-    /// A timeout under a second leaves time to connect, though the client drops the fraction of
-    /// what it is given. The connected client holds the rounded one, which it reopens with.
+    /// The connected client holds the timeout rounded up to whole seconds, which it reopens with.
+    /// The stored value is what shows the rounding: a loopback connect can finish even under the
+    /// zero timeout that the client would otherwise make of 500 ms.
     #[tokio::test]
     async fn the_connected_client_keeps_the_connect_timeout() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
