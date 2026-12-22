@@ -366,8 +366,9 @@ impl EndOfDay {
     /// bid, at most twice the close.
     ///
     /// [`candle`](Self::candle) itself carries no spread, because setting one changes what a
-    /// simulated venue charges: a venue that fills takers at the bid or ask then prices them half
-    /// the spread away from the close, not at the close.
+    /// simulated venue does. One that fills takers at the bid or ask prices them half the spread
+    /// away from the close, not at the close. Whatever its fill model, a limit order priced
+    /// between the close and the far side of the book rests instead of filling.
     ///
     /// - **No ask, or a bid above the ask:** the spread is `None`. ThetaData reports a side with
     ///   nothing quoted as a zero price, so an index, which has no NBBO, never has a spread.
@@ -382,10 +383,17 @@ impl EndOfDay {
     /// spread/2` has the quoted width but need not be the quoted bid and ask. Use
     /// [`closing_nbbo`](Self::closing_nbbo) for those.
     ///
-    /// The cap keeps the bid a consumer derives, `close − spread/2`, from going below zero. Where
-    /// it applies, the spread is narrower than the quoted one, so a simulated buy pays less than
-    /// the quoted width implies. A day without a trade has a zero close, so its cap is zero too:
-    /// skip such candles, as for [`candle`](Self::candle).
+    /// The cap keeps the bid at the close, `close − spread/2`, from going below zero. Where it
+    /// applies, the spread is narrower than the quoted one, so a simulated buy pays less than the
+    /// quoted width implies, and a simulated sell gets zero. Below the cap, a sell on a zero bid
+    /// still gets `close − spread/2`, although nobody bid.
+    ///
+    /// The cap does not cover a price other than the close. A venue that holds a market order for
+    /// the next bar and fills it at that bar's open or low applies the bar's spread around that
+    /// price, so a sell there is priced below zero where the price is under half the spread.
+    ///
+    /// A day without a trade has a zero close, so its cap is zero too: skip such candles, as for
+    /// [`candle`](Self::candle).
     pub fn candle_with_closing_spread(&self) -> Candle {
         let Nbbo { bid, ask, .. } = self.closing_nbbo;
         let spread = (!ask.is_zero() && bid <= ask)
