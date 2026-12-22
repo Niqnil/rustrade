@@ -131,7 +131,7 @@ impl HyperliquidHistoricalData {
     ///
     /// Vector of candles in chronological order (oldest first).
     ///
-    /// # Only the newest 5,000 candles are kept
+    /// # Only the newest 5,000 candles can be relied on
     ///
     /// Hyperliquid can be relied on for the newest 5,000 candles of each interval, about 3.5 days
     /// of `Min1` and 208 days of `Hour1`. A range that lacks older ones is refused with
@@ -139,7 +139,8 @@ impl HyperliquidHistoricalData {
     /// moves on by one interval with each new candle, so leave some room when asking again.
     ///
     /// Hyperliquid may still hold a few older candles, and sends them for a range that also ends
-    /// early enough. Such a range succeeds when it is complete, but do not count on it.
+    /// early enough. Such a range succeeds when it is complete, but do not count on it: `earliest` can be one of
+    /// those candles too, and a range that ends later then needs a later start.
     ///
     /// A coin with fewer than 5,000 candles has lost none, so a range starting before its first one
     /// succeeds with the candles there are. Hyperliquid does not say which of the two it is, so a
@@ -292,8 +293,8 @@ pub struct HistoricalRequest {
 }
 
 impl HistoricalRequest {
-    /// Create a request for hourly candles over the last N days. Hyperliquid keeps about 208 (see
-    /// [`fetch_candles`](HyperliquidHistoricalData::fetch_candles)).
+    /// Create a request for hourly candles over the last N days. Hyperliquid can be relied on for
+    /// about 208 (see [`fetch_candles`](HyperliquidHistoricalData::fetch_candles)).
     ///
     /// # Panics
     /// If `days` reaches back past the earliest instant a [`Timestamp`] holds (about 7.3 million

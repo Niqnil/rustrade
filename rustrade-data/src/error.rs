@@ -108,9 +108,9 @@ pub enum DataError {
     /// A historical request reaches back past the data the venue serves, so nothing was returned
     /// rather than the part it sent.
     ///
-    /// `earliest` is the earliest start that could be relied on when the venue answered. On a venue
-    /// that serves a fixed number of the newest records it moves forward as new ones arrive, so ask
-    /// again from a little later than it.
+    /// `earliest` is a start the venue served for a range with the same end. On a venue that serves
+    /// a fixed number of the newest records it moves forward as new ones arrive, so ask again from
+    /// a little later than it. A range that ends later may need a later start too.
     #[error(
         "{exchange} does not serve the start of the requested range: ask from {earliest} or later"
     )]

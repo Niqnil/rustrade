@@ -379,8 +379,9 @@ async fn test_historical_invalid_coin() {
     );
 }
 
-/// Hyperliquid keeps the newest 5,000 candles of an interval: a range needing an older one is
-/// refused, naming the earliest start that is not, and one starting there succeeds. Testnet.
+/// Hyperliquid can be relied on for the newest 5,000 candles of an interval: a range up to now that
+/// reaches past them is refused, naming a start that is served, and one starting there succeeds.
+/// Testnet.
 #[tokio::test]
 #[ignore]
 async fn test_historical_range_past_the_candles_kept_is_refused() {
