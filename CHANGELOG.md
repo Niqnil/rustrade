@@ -400,6 +400,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Databento failures that were hidden now reach the caller** (`rustrade-data`, #1338):
+  - `load_trades_from_dbn` and `load_quotes_from_dbn` took the end of a file for the end of its data,
+    so a file cut short loaded as if it were complete. One that ends part way through a record or a
+    compressed frame now gives a `Decode` error as its last item. A file cut exactly between two
+    records, or between two compressed frames, still cannot be told from a complete one.
+  - An error the live gateway reports, such as a refused subscription, was only logged. It is now an
+    error item of `DatabentoLive`'s stream, with the kind that matches its code, and the stream goes
+    on.
+  - A live gateway that closes the connection ended the stream without an error. The stream's last
+    item is now a `Network` error, so a live stream no longer ends without one.
+  - The `fetch_*_stream` methods and the file iterators end after a decoder error. Polled on, they
+    repeated it without end.
+
+  The two loaders no longer read DBZ, the format that came before DBN. It was never documented, but
+  such a file used to load.
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
   (`rustrade-data`, #1333). An authentication that timed out was a
   `DatabentoErrorKind::Authentication` error, documented as not worth retrying, because its message

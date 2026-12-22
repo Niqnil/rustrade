@@ -1,7 +1,7 @@
 //! Error types and conversions for Databento integration.
 
 use crate::error::DataError;
-use databento::dbn;
+use databento::dbn::{self, ErrorCode, ErrorMsg, ErrorRec};
 use serde::{Deserialize, Serialize};
 use std::error::Error as StdError;
 use std::fmt;
@@ -13,26 +13,28 @@ use std::fmt;
 /// - [`RateLimit`](DatabentoErrorKind::RateLimit): Retry with exponential backoff
 /// - [`Network`](DatabentoErrorKind::Network): Retry with backoff
 /// - [`Decode`](DatabentoErrorKind::Decode): Don't retry the same data. A stream or iterator whose
-///   decoder could not read a record may not move past it: drop it. A record that was read but could
-///   not be converted to a candle is also this kind, and the stream goes on after it
+///   decoder could not read a record ends after the error. A record that was read but could not be
+///   converted to a candle is also this kind, and the stream goes on after it
 /// - [`Api`](DatabentoErrorKind::Api): Check message for details
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DatabentoErrorKind {
     /// API key missing, invalid, or expired.
     Authentication,
-    /// Request throttled due to rate limits.
+    /// Request throttled due to rate limits, or too many live connections open at once.
     RateLimit,
     /// Connection or network-level failure, including a historical download cut off part way, and
     /// a live gateway that did not finish authenticating in time or closed the connection without
-    /// answering, which says nothing about the API key.
+    /// answering, which says nothing about the API key. Also a live gateway that closed the
+    /// connection while streaming, or reported an internal error of its own.
     Network,
     /// Failed to decode DBN record or response, or a local DBN file whose contents are damaged or
-    /// whose header is cut short. A file cut short after its header gives no error: see
-    /// [`load_trades_from_dbn`](super::historical::load_trades_from_dbn).
+    /// cut short.
     Decode,
     /// Other API error (check message for details). Also covers a request refused before it is
     /// sent because a parameter cannot be expressed in the API's format (the error's context names
-    /// the parameter), and a local DBN file the operating system could not open or read.
+    /// the parameter), a local DBN file the operating system could not open or read, and a live
+    /// gateway's report that it refused a subscription, could not resolve a symbol or skipped
+    /// records.
     Api,
 }
 
@@ -120,7 +122,11 @@ fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
         None => {}
     }
 
-    let mut msg = err.to_string();
+    classify_message(err.to_string())
+}
+
+/// Classify an error that has no type to settle its kind, by words in its message.
+fn classify_message(mut msg: String) -> DatabentoErrorKind {
     msg.make_ascii_lowercase();
 
     if msg.contains("api key")
@@ -186,6 +192,46 @@ pub(crate) fn file_error(context: &'static str, err: dbn::Error) -> DataError {
     }
 }
 
+/// The error for a local DBN file that ends part way through `part`.
+pub(crate) fn cut_short_error(context: &'static str, part: &str) -> DataError {
+    DataError::Databento {
+        kind: DatabentoErrorKind::Decode,
+        context: context.to_owned(),
+        message: format!("the file is cut short: it ends part way through {part}"),
+    }
+}
+
+/// The error for a record in which the live gateway reports one.
+pub(crate) fn gateway_error(error: &ErrorMsg) -> DataError {
+    let text = error
+        .err()
+        .unwrap_or("the gateway's message is not valid UTF-8");
+    // A code this version of `dbn` does not know reads as none.
+    let code = error.code().unwrap_or(ErrorCode::Unset);
+    let kind = match code {
+        ErrorCode::AuthFailed | ErrorCode::ApiKeyDeactivated => DatabentoErrorKind::Authentication,
+        ErrorCode::ConnectionLimitExceeded => DatabentoErrorKind::RateLimit,
+        ErrorCode::InternalError => DatabentoErrorKind::Network,
+        ErrorCode::Unset => classify_message(text.to_owned()),
+        // The subscription was refused, or records were skipped or are no longer kept.
+        _ => DatabentoErrorKind::Api,
+    };
+    DataError::Databento {
+        kind,
+        context: format!("gateway error {}", error.raw_code()),
+        message: text.to_owned(),
+    }
+}
+
+/// The error for a live gateway that closed the connection while streaming.
+pub(crate) fn connection_closed_error() -> DataError {
+    DataError::Databento {
+        kind: DatabentoErrorKind::Network,
+        context: "receiving record".to_owned(),
+        message: "the gateway closed the connection".to_owned(),
+    }
+}
+
 /// Create a decode error from a message (for use in iterator/stream contexts).
 pub(crate) fn decode_error(message: impl Into<String>) -> DataError {
     DataError::Databento {
@@ -209,6 +255,48 @@ mod tests {
             DataError::Databento { kind, .. } => kind,
             other => panic!("expected DataError::Databento, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_gateway_error_gets_the_kind_of_its_code() {
+        use DatabentoErrorKind::{Api, Authentication, Network, RateLimit};
+        // Words that would make it another kind, were the message read.
+        let message = "connection throttled: expired api key";
+        for (code, expected) in [
+            (ErrorCode::AuthFailed, Authentication),
+            (ErrorCode::ApiKeyDeactivated, Authentication),
+            (ErrorCode::ConnectionLimitExceeded, RateLimit),
+            (ErrorCode::InternalError, Network),
+            (ErrorCode::SymbolResolutionFailed, Api),
+            (ErrorCode::InvalidSubscription, Api),
+            (ErrorCode::SkippedRecordsAfterSlowReading, Api),
+            (ErrorCode::ReplayDataAgedOut, Api),
+        ] {
+            let error = gateway_error(&ErrorMsg::new(0, Some(code), message, true));
+            assert_eq!(
+                error,
+                DataError::Databento {
+                    kind: expected,
+                    context: format!("gateway error {}", code as u8),
+                    message: message.to_owned(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_gateway_error_with_no_code_gets_its_kind_from_its_message() {
+        let error = gateway_error(&ErrorMsg::new(0, None, "Too many requests", true));
+        assert!(
+            matches!(
+                &error,
+                DataError::Databento {
+                    kind: DatabentoErrorKind::RateLimit,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
