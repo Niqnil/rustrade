@@ -18,19 +18,21 @@ use std::fmt;
 /// - [`Api`](DatabentoErrorKind::Api): Check message for details
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DatabentoErrorKind {
-    /// API key missing, invalid, or expired.
+    /// API key missing, malformed, invalid, or expired.
     Authentication,
     /// Request throttled due to rate limits, or too many live connections open at once.
     RateLimit,
     /// Connection or network-level failure, including a historical download cut off part way, and
     /// a live gateway that did not finish authenticating in time or closed the connection without
     /// answering, which says nothing about the API key. Also a live gateway that closed the
-    /// connection while streaming, or reported an internal error of its own.
+    /// connection while streaming, or reported an internal error of its own, and a failure on the
+    /// historical API's side (a 408 or 5xx status), such as an overload or an outage.
     Network,
     /// Failed to decode DBN record or response, or a local DBN file whose contents are damaged or
     /// cut short.
     Decode,
-    /// Other API error (check message for details). Also covers a request refused before it is
+    /// Other API error (check message for details), including a valid API key without permission for
+    /// the request (a 403 status). Also covers a request refused before it is
     /// sent because a parameter cannot be expressed in the API's format (the error's context names
     /// the parameter), a local DBN file the operating system could not open or read, and a live
     /// gateway's report that it refused a subscription, could not resolve a symbol or skipped
@@ -112,6 +114,19 @@ fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
         Some(databento::Error::Auth(reason)) if reason.is_empty() => {
             return DatabentoErrorKind::Network;
         }
+        Some(databento::Error::BadArgument { param_name, .. }) => {
+            return match *param_name {
+                "key" => DatabentoErrorKind::Authentication,
+                _ => DatabentoErrorKind::Api,
+            };
+        }
+        // A client or request that could not be built sent nothing. Any other is a request, or the
+        // reading of its response, that failed.
+        Some(databento::Error::Http(error)) if !error.is_builder() => {
+            return DatabentoErrorKind::Network;
+        }
+        Some(databento::Error::Http(_)) => return DatabentoErrorKind::Api,
+        Some(databento::Error::Api(error)) => return api_error_kind(error),
         Some(databento::Error::Dbn(_)) => return DatabentoErrorKind::Decode,
         _ => {}
     }
@@ -123,6 +138,28 @@ fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
     }
 
     classify_message(err.to_string())
+}
+
+/// Classify the historical API's answer by its status, not by its message, which quotes the request
+/// and links to the docs.
+fn api_error_kind(error: &databento::error::ApiError) -> DatabentoErrorKind {
+    match error.status_code.as_u16() {
+        401 => DatabentoErrorKind::Authentication,
+        // The key is valid but has no permission for the request.
+        403 => DatabentoErrorKind::Api,
+        408 | 500..=599 => DatabentoErrorKind::Network,
+        429 => DatabentoErrorKind::RateLimit,
+        // A key the API cannot read is a 400 whose case says so, e.g.
+        // `auth_invalid_username_in_basic_auth`.
+        _ if error
+            .case
+            .as_deref()
+            .is_some_and(|case| case.starts_with("auth_")) =>
+        {
+            DatabentoErrorKind::Authentication
+        }
+        _ => DatabentoErrorKind::Api,
+    }
 }
 
 /// Classify an error that has no type to settle its kind, by words in its message.
@@ -359,5 +396,95 @@ mod tests {
     fn a_rejected_key_stays_an_authentication_error() {
         let err = databento::Error::Auth("User authentication failed".to_owned());
         assert_eq!(reported_kind(err), DatabentoErrorKind::Authentication);
+    }
+
+    /// An answer with `status` and `case`, whose message would make it another kind, were it read.
+    fn api_error(status: u16, case: Option<&str>) -> databento::Error {
+        databento::Error::Api(databento::error::ApiError {
+            request_id: None,
+            status_code: reqwest::StatusCode::from_u16(status).unwrap(),
+            case: case.map(str::to_owned),
+            message: "could not decode".to_owned(),
+            docs_url: None,
+            payload: None,
+        })
+    }
+
+    #[test]
+    fn an_api_error_gets_the_kind_of_its_status() {
+        use DatabentoErrorKind::{Api, Authentication, Network, RateLimit};
+        for (status, case, expected) in [
+            (400, None, Api),
+            (400, Some("validation_failed"), Api),
+            (
+                400,
+                Some("auth_invalid_username_in_basic_auth"),
+                Authentication,
+            ),
+            (401, None, Authentication),
+            (403, None, Api),
+            (403, Some("auth_insufficient_permissions"), Api),
+            (408, None, Network),
+            (422, Some("dataset_not_found"), Api),
+            (429, None, RateLimit),
+            (500, None, Network),
+            (503, None, Network),
+            (599, None, Network),
+        ] {
+            let kind = reported_kind(api_error(status, case));
+            assert_eq!(kind, expected, "{status} {case:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_key_is_an_authentication_error_and_another_bad_argument_is_not() {
+        let key = databento::HistoricalClient::builder()
+            .key("too-short")
+            .err()
+            .unwrap();
+        assert_eq!(reported_kind(key), DatabentoErrorKind::Authentication);
+
+        let other = databento::Error::BadArgument {
+            param_name: "symbols",
+            desc: "expired connection".to_owned(),
+        };
+        assert_eq!(reported_kind(other), DatabentoErrorKind::Api);
+    }
+
+    /// A server that reads the request and closes the connection without answering.
+    #[tokio::test]
+    async fn a_connection_closed_before_the_response_is_a_network_error() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1024]).await.unwrap();
+        });
+
+        let error = reqwest::Client::new().get(url).send().await.unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(
+            reported_kind(databento::Error::Http(error)),
+            DatabentoErrorKind::Network
+        );
+    }
+
+    #[test]
+    fn an_http_client_that_cannot_be_built_is_not_a_network_error() {
+        let error = reqwest::Client::builder()
+            .user_agent("line\nbreak")
+            .build()
+            .unwrap_err()
+            // Its message quotes the URL, whose words would make it another kind, were it read.
+            .with_url("http://localhost/expired".parse().unwrap());
+        assert!(error.is_builder());
+        assert!(error.to_string().contains("expired"));
+        assert_eq!(
+            reported_kind(databento::Error::Http(error)),
+            DatabentoErrorKind::Api
+        );
     }
 }
