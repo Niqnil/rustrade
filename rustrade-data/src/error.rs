@@ -159,7 +159,9 @@ pub enum DataError {
     /// A connection to the venue was not established within `timeout`: the TCP connect, the TLS
     /// handshake and the WebSocket upgrade together. The attempt was abandoned.
     ///
-    /// `timeout` is the integration's
+    /// `timeout` is the connect timeout of the network options the stream's subscriber was given
+    /// ([`Subscriber::network`](crate::subscriber::Subscriber::network)) or, where they set none,
+    /// the integration's
     /// [`Connector::connect_timeout`](crate::exchange::Connector::connect_timeout). Returned by a
     /// stream's first initialisation, and inside [`ReinitFailed`](Self::ReinitFailed) when a
     /// re-initialisation's connect times out, which the stream then retries after its backoff.

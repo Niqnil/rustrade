@@ -44,7 +44,7 @@ async fn main() {
     // Subscribe to HYPE/USDC spot trades
     let trades = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [Subscription {
                 exchange: HyperliquidSpot,
                 instrument: hype_usdc.clone(),
@@ -58,7 +58,7 @@ async fn main() {
     // Subscribe to HYPE/USDC spot L2 order book
     let books = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [Subscription {
                 exchange: HyperliquidSpot,
                 instrument: hype_usdc.clone(),

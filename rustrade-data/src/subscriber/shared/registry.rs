@@ -470,7 +470,11 @@ mod tests {
         type Answer = ();
         type Handshake = Settled;
 
-        async fn connect(_: &(), _: &Url, _: Duration) -> Result<(WebSocket, ()), SocketError> {
+        async fn connect(
+            _: &(),
+            _: &Url,
+            _: &rustrade_integration::protocol::network::NetworkOptions,
+        ) -> Result<(WebSocket, ()), SocketError> {
             Err(SocketError::Subscribe(
                 "the registry tests open no socket".to_owned(),
             ))

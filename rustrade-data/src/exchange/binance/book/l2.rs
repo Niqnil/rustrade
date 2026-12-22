@@ -10,7 +10,8 @@ use derive_more::Constructor;
 use jiff::Timestamp;
 use rustrade_instrument::exchange::ExchangeId;
 use rustrade_integration::{
-    error::SocketError, serde::de::de_str_with, subscription::SubscriptionId,
+    error::SocketError, protocol::network::NetworkOptions, serde::de::de_str_with,
+    subscription::SubscriptionId,
 };
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, time::Duration};
@@ -80,6 +81,19 @@ pub struct BinanceOrderBookL2Snapshot {
 /// connecting until the body has arrived, before the stream initialisation fails with
 /// [`SocketError::HttpTimeout`].
 pub const HTTP_BOOK_L2_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The HTTP client one stream initialisation fetches its snapshots with, making its connections as
+/// `network` says. Every snapshot of the initialisation shares it, and with it its connection pool
+/// and TLS setup.
+///
+/// # Errors
+/// [`SocketError::Http`] if the client cannot be built with the options.
+pub(crate) fn snapshot_client(network: &NetworkOptions) -> Result<reqwest::Client, SocketError> {
+    network
+        .apply_to_reqwest(reqwest::Client::builder())
+        .build()
+        .map_err(SocketError::from)
+}
 
 /// Fetch one [`BinanceOrderBookL2Snapshot`] from `url` with `client`, giving up after `timeout`.
 pub(crate) async fn fetch_l2_snapshot(

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Network options on the market data streams** (`rustrade-data`, #1309).
+  `WebSocketSubscriber::with_network`, `AlpacaSubscriber::with_network`,
+  `MassiveSubscriber::with_network`, `LseSubscriber::with_network` and
+  `DynamicSubscribers::with_network` take a `NetworkOptions`: a local address that every connection
+  of a stream connects from, its reconnects included, a TLS configuration in place of the default,
+  and a connect timeout in place of the connector's. A stream's initial order book snapshots over
+  HTTP (Binance spot and USD-margined futures) are fetched with the same options as its socket,
+  except that they follow the environment's proxy variables and the socket does not.
 - **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
   SEC EDGAR reader does for its releases, so releases from another source can be timed the same
@@ -26,13 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NetworkOptions::http1_tls` gives a client that takes the configuration itself the same one). A
   client that cannot apply a set option is to refuse it when built, with
   `UnsupportedNetworkOption`, rather than connect without it (`NetworkOptions::ensure_supported`).
-  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The
-  market-data streams and most data REST clients do not take these options yet; the Binance,
-  IBKR and Alpaca execution clients and the Cboe, US Treasury, Federal Reserve, Alpha Vantage and
-  SEC EDGAR clients do, and the Hyperliquid execution client refuses them (below). There is no
-  proxy option: REST clients follow the environment's proxy variables, as reqwest does by default,
-  and WebSockets connect directly. `RestClient`'s `http_client` field can be set to a client built
-  with `apply_to_reqwest`.
+  `connect` and `connect_with_timeout` stay, as shortcuts with the default options. The entries
+  here say which clients and streams take the options; the IBKR and Databento live data streams do
+  not yet. There is no proxy option: REST clients follow the environment's proxy variables, as
+  reqwest does by default, and WebSockets connect directly. `RestClient`'s `http_client` field can
+  be set to a client built with `apply_to_reqwest`.
 - **Network options on the Binance spot and margin clients** (`rustrade-execution`, #1309).
   `BinanceSpotConfig::with_network` and `BinanceMarginConfig::with_network` take a
   `NetworkOptions`: a local address that every connection of the client is made from (REST, the
@@ -182,6 +188,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `WebSocketSubscriber` carries network options, so it is no longer a unit struct**
+  (`rustrade-data`, #1309). Write `WebSocketSubscriber::default()` (or `new()`) where
+  `WebSocketSubscriber` was a value. It no longer derives `Copy`, `PartialEq`, `Eq`,
+  `PartialOrd`, `Ord`, `Hash`, `Serialize` or `Deserialize`, since a TLS configuration has none of
+  them. The `Subscriber` trait gains a required `network(&self) -> &NetworkOptions`,
+  `SnapshotFetcher::fetch_snapshots` takes the stream's subscriber's `&NetworkOptions` first, and
+  `init_multi_order_book_l2_manager` takes the `WebSocketSubscriber` its batches subscribe through
+  as its first argument.
 - **BREAKING: Hyperliquid's historical candles no longer go through `hyperliquid_rust_sdk`**
   (`rustrade-data`, feature `hyperliquid`, #1309). `HyperliquidHistoricalData` reads Hyperliquid's
   `candleSnapshot` from its info endpoint with the crate's own HTTP client, so `rustrade-data` no

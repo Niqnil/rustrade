@@ -168,7 +168,7 @@ async fn test_trade_stream_connection() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -195,7 +195,7 @@ async fn test_trade_stream_receives_data() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -239,7 +239,7 @@ async fn test_l2_book_stream_connection() {
 
     let streams = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -266,7 +266,7 @@ async fn test_l2_book_stream_receives_data() {
 
     let streams = Streams::<OrderBooksL2>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [(
                 Hyperliquid,
                 "btc",
@@ -300,7 +300,7 @@ async fn test_multiple_symbols_stream() {
 
     let streams = Streams::<PublicTrades>::builder()
         .subscribe(
-            WebSocketSubscriber,
+            WebSocketSubscriber::default(),
             [
                 (
                     Hyperliquid,
