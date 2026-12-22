@@ -1237,15 +1237,20 @@ fn a_held_option_sell_is_cancelled_where_the_bars_spread_leaves_no_positive_bid(
 }
 
 /// What a held option order still trades at beside the case above: a bid above zero, the open where
-/// the bar has no spread, and the ask for a buy, which a missing bid takes nothing from.
+/// the bar has no spread, and the ask for a buy where there is no bid, since such a book has no
+/// midpoint.
 #[test]
 fn a_held_option_order_fills_where_the_bar_gives_its_side_a_price() {
-    for (side, spread, expected) in [
-        (Side::Sell, Some("0.08"), "0.01"),
-        (Side::Sell, None, "0.05"),
-        (Side::Buy, Some("0.40"), "0.25"),
+    let bid_ask = SimFillConfig::BidAsk(BidAskFillModel);
+    let midpoint = SimFillConfig::Midpoint(MidpointFillModel);
+    for (model, side, spread, expected) in [
+        (bid_ask, Side::Sell, Some("0.08"), "0.01"),
+        (bid_ask, Side::Sell, None, "0.05"),
+        (bid_ask, Side::Buy, Some("0.40"), "0.25"),
+        (midpoint, Side::Buy, Some("0.40"), "0.25"),
+        (midpoint, Side::Buy, Some("0.08"), "0.05"),
     ] {
-        let (mut venue, bar) = venue_long_an_option(SimFillConfig::BidAsk(BidAskFillModel), spread);
+        let (mut venue, bar) = venue_long_an_option(model, spread);
         let _ = venue.open_order(option_request(side, "1", None));
 
         let events = venue.apply_market(&option_name(), bar, time(4));
@@ -1254,14 +1259,42 @@ fn a_held_option_order_fills_where_the_bar_gives_its_side_a_price() {
         assert_eq!(
             trades.len(),
             1,
-            "a {side:?} with spread {spread:?}: {events:?}"
+            "a {side:?} under {model:?} with spread {spread:?}: {events:?}"
         );
         assert_eq!(
             trades[0].price,
             d(expected),
-            "a {side:?} with spread {spread:?}"
+            "a {side:?} under {model:?} with spread {spread:?}"
         );
     }
+}
+
+/// A limit order held on a stale market meets the same market: with no bid there is no midpoint, so
+/// a buy fills at the ask.
+#[test]
+fn a_held_option_limit_buy_fills_at_the_ask_where_the_bars_spread_leaves_no_positive_bid() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        config.market_order_timing = MarketOrderTiming::NextBar(NextBarPrice::Open);
+        config.fill_model = SimFillConfig::Midpoint(MidpointFillModel);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    let bar = MarketBar::new(d("0.05"), d("0.25"), d("0.05"), d("0.20"));
+    let plain = MarketObservation::new(traded("0.20")).with_bar(Some(bar));
+    let _ = venue.apply_market(&option_name(), plain, time(2));
+    advance(&mut venue, time(13));
+    let _ = venue.open_order(limit(option_name(), Side::Buy, "0.30", "1", "waiting"));
+    assert!(venue.account.orders().holds(&option_name()));
+
+    let spread = Some(d("0.40"));
+    let fresh = MarketObservation::new(MarketSnapshot::from_price_and_spread(d("0.20"), spread))
+        .with_bar(Some(bar.with_spread(spread)));
+    let events = venue.apply_market(&option_name(), fresh, time(14));
+
+    let trades = trades(&events);
+    assert_eq!(trades.len(), 1, "{events:?}");
+    assert_eq!(trades[0].price, d("0.25"));
 }
 
 /// A venue that holds market orders for the next bar and is long one option at `time(3)`, and the

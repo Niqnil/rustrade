@@ -527,7 +527,10 @@ pub enum VenueRegime {
 ///   [`ApiError::InstrumentInvalid`].
 /// - **A price that is not positive is no price.** Some providers report an interval or a day
 ///   without a trade as zero, so an option's quotes, last prices and bars that are not positive are
-///   dropped as they arrive, and an order meets no price there rather than filling for nothing.
+///   dropped as they arrive, and an order meets no price there rather than filling for nothing. So
+///   is a bid at or below zero that a bar's spread puts around the price of an order held for that
+///   bar: a market sell is then cancelled as [`EndReason::Unpriceable`], and a buy is priced from
+///   the ask alone.
 ///
 /// ## Expiry
 /// The venue settles its own options, as a broker does, so an engine trading through it should
@@ -773,7 +776,8 @@ pub enum VenueRegime {
 /// - **A market order held for the next bar**, under
 ///   [`MarketOrderTiming::NextBar`] — priced like a market order, but from the next bar's
 ///   reference price rather than the market it arrived to: the [`FillModel`] is handed that price
-///   as the only one there is, and the slippage moves it. Charged [`Liquidity::Taker`].
+///   as the last price, with the bar's spread around it where the bar gives one, and the slippage
+///   moves what it returns. Charged [`Liquidity::Taker`].
 /// - **An order held on a stale market**, under
 ///   [`StaleMarketPolicy::Wait`] — priced as if it arrived just after the fresh observation that
 ///   releases it, by the rules above: a market order as a market order, a limit order as one
@@ -4604,8 +4608,8 @@ impl SimulatedVenue {
     ///   venue's [`PostOnlyCrossing`]: it was acknowledged when it was held, so it cannot be
     ///   refused.
     ///
-    /// A bar's reference price is handed over as the only price there is, as for a held market
-    /// order — see [`fill_held`](Self::fill_held).
+    /// A bar's reference price is handed over with the bar's spread around it, as for a held market
+    /// order — see [`market_of_bar`](Self::market_of_bar).
     ///
     /// What the order would cost was held when it arrived, at the market the venue held then. The
     /// hold is released and the order costed afresh, its fill and what it rests as one
