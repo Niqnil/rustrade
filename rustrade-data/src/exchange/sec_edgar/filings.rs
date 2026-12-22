@@ -666,7 +666,7 @@ mod properties {
     use proptest::{collection::vec, option, prelude::*, sample::select};
     use std::collections::BTreeSet;
 
-    /// Days are counted from here, over a range short enough that windows often touch or overlap.
+    /// Days are counted from here, over a range short enough that the windows of its periods touch.
     fn day(offset: i64) -> Date {
         Date::constant(2024, 1, 1)
             .checked_add(jiff::Span::new().days(offset))
@@ -674,18 +674,24 @@ mod properties {
     }
 
     /// Any filing the index can hold: each date unrelated to the others, so that late, early and
-    /// same-day filings all occur.
+    /// same-day filings all occur. Only a periodic report's date is one of a few, so that an index
+    /// often holds a period twice, and several filings in one window.
     fn any_filing() -> impl Strategy<Value = Filing> {
-        (
-            select(vec![
-                "10-Q", "10-K", "10-QT", "10-KT", "10-Q/A", "8-K", "8-K", "8-K", "8-K/A", "6-K",
-            ]),
-            0_i64..120,
+        let periodic = (
+            select(vec!["10-Q", "10-K", "10-QT", "10-KT", "10-Q/A"]),
+            option::weighted(0.9, select(vec![0_i64, 30, 60, 90])),
+        );
+        let current = (
+            select(vec!["8-K", "8-K", "8-K", "8-K/A", "6-K"]),
             option::weighted(0.9, 0_i64..120),
+        );
+        (
+            prop_oneof![periodic, current],
+            0_i64..120,
             0_u8..24,
             select(vec!["2.02", "2.02,9.01", "9.01, 2.02", "5.02", "12.02", ""]),
         )
-            .prop_map(|(form, filed, report, hour, items)| Filing {
+            .prop_map(|((form, report), filed, hour, items)| Filing {
                 accession_number: String::new(),
                 form: form.into(),
                 filed: day(filed),
@@ -697,7 +703,7 @@ mod properties {
 
     /// A filing index, each filing with an accession number of its own.
     fn any_index() -> impl Strategy<Value = Vec<Filing>> {
-        vec(any_filing(), 0..12).prop_map(numbered)
+        vec(any_filing(), 0..20).prop_map(numbered)
     }
 
     fn numbered(mut filings: Vec<Filing>) -> Vec<Filing> {
@@ -715,7 +721,8 @@ mod properties {
     }
 
     proptest! {
-        // A failing case is printed with its seed, not saved to a file in the source tree.
+        // A failure prints its shrunk input, not a seed, and saves no file in the source tree. To
+        // keep a case, copy that input into an example test.
         #![proptest_config(ProptestConfig {
             failure_persistence: None,
             cases: 2_000,
@@ -759,23 +766,27 @@ mod properties {
             prop_assert_eq!(key(pairs(&index)), key(pairs(&shuffled)));
         }
 
-        // Only for two companies whose quarters end together, as a registrant's and its
-        // successor's do. Otherwise a release can be lost: see the test below.
+        // The pairing is not told who filed what, so this also covers a registrant merged with its
+        // successor on the same calendar. On different calendars a release can be lost: see the
+        // test below.
         #[test]
-        fn merging_a_successors_index_loses_no_release(
-            (a, b) in (0_i64..90, quarters(), quarters()).prop_map(|(calendar, a, b)| {
-                (company("a", calendar, &a), company("b", calendar, &b))
-            })
+        fn every_quarter_on_one_fiscal_calendar_gets_its_own_release(
+            calendar in 0_i64..90, quarters in quarters()
         ) {
-            merge_keeps_every_period(&a, &b)?;
+            let index = company(calendar, &quarters);
+            let expected: Vec<(Date, &Filing)> = index
+                .chunks(2)
+                .map(|quarter| (quarter[1].report_date.unwrap(), &quarter[0]))
+                .collect();
+            prop_assert_eq!(pairs(&index), expected);
         }
     }
 
     /// The limit the module docs state for registrants whose fiscal periods end on different dates.
     #[test]
     fn a_period_ending_before_another_registrants_release_displaces_it() {
-        let a = company("a", 0, &vec![(true, 25, 5)]);
-        let b = company("b", 20, &vec![(true, 40, 5)]);
+        let a = company(0, &[(true, 25, 5)]);
+        let b = company(20, &[(true, 40, 5)]);
         assert_eq!(pairs(&a), [(day(0), &a[0])]);
         let merged: Vec<Filing> = a.iter().chain(&b).cloned().collect();
         assert_eq!(pairs(&merged), [(day(20), &b[0])]);
@@ -789,10 +800,11 @@ mod properties {
         vec((any::<bool>(), 10_i64..45, 0_i64..15), 1..5)
     }
 
-    /// The index of a company whose quarters end `calendar` days into each 91-day quarter.
-    fn company(name: &str, calendar: i64, quarters: &Quarters) -> Vec<Filing> {
+    /// The index of a company whose quarters end `calendar` days into each 91-day quarter: the
+    /// release and then the report of each quarter it files for.
+    fn company(calendar: i64, quarters: &[(bool, i64, i64)]) -> Vec<Filing> {
         let filing = |number: usize, form: &str, filed: i64, report: i64, items: &str| Filing {
-            accession_number: format!("{name}-{form}-{number}"),
+            accession_number: format!("{form}-{number}"),
             form: form.into(),
             filed: day(filed),
             report_date: Some(day(report)),
@@ -812,17 +824,5 @@ mod properties {
                 ]
             })
             .collect()
-    }
-
-    fn merge_keeps_every_period(a: &[Filing], b: &[Filing]) -> Result<(), TestCaseError> {
-        let merged: Vec<Filing> = a.iter().chain(b).cloned().collect();
-        let merged: BTreeSet<Date> = pairs(&merged).into_iter().map(|(end, _)| end).collect();
-        for (end, release) in pairs(a).into_iter().chain(pairs(b)) {
-            prop_assert!(
-                merged.contains(&end),
-                "{end} lost {release:?}; merged: {merged:?}"
-            );
-        }
-        Ok(())
     }
 }
