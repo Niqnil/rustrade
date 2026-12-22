@@ -940,14 +940,16 @@ mod tests {
     async fn a_download_cut_off_part_way_is_a_network_error() {
         use futures::StreamExt;
 
+        // The context tells a cut-off download from a request that failed, also `Network`.
         fn assert_network<T: std::fmt::Debug>(method: &str, result: Option<Result<T, DataError>>) {
             assert!(
                 matches!(
                     &result,
                     Some(Err(DataError::Databento {
                         kind: DatabentoErrorKind::Network,
+                        context,
                         ..
-                    }))
+                    })) if context.starts_with("decoding")
                 ),
                 "{method}: {result:?}"
             );

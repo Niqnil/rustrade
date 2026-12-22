@@ -13,7 +13,7 @@ use std::fmt;
 /// - [`RateLimit`](DatabentoErrorKind::RateLimit): Retry with exponential backoff
 /// - [`Network`](DatabentoErrorKind::Network): Retry with backoff
 /// - [`Decode`](DatabentoErrorKind::Decode): Don't retry the same data. A stream or iterator whose
-///   decoder could not read a record does not move past it: drop it. A record that was read but could
+///   decoder could not read a record may not move past it: drop it. A record that was read but could
 ///   not be converted to a candle is also this kind, and the stream goes on after it
 /// - [`Api`](DatabentoErrorKind::Api): Check message for details
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
