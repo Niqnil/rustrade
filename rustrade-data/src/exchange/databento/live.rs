@@ -346,6 +346,9 @@ impl<K: Clone + Send + 'static> DatabentoLive<K> {
     ///   heartbeats, [`Decode`](super::DatabentoErrorKind::Decode) for a record that cannot be read,
     ///   which the decoder does not move past. To continue, connect a new client.
     /// - A candle that cannot be converted is an error item, and the stream goes on.
+    ///
+    /// A gateway that closes the connection ends the stream without an error item, so an end is not
+    /// by itself a sign that all is well.
     pub async fn start(
         mut self,
     ) -> Result<impl Stream<Item = Result<MarketEvent<K, DataKind>, DataError>>, DataError> {

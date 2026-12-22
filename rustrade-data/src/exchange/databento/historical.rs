@@ -664,6 +664,12 @@ fn assert_ohlcv_rtype_matches(rtype: u8, schema: Schema) -> Result<(), DataError
 /// ([`DatabentoErrorKind::Api`]) or its DBN header is damaged or cut short
 /// ([`DatabentoErrorKind::Decode`]). The iterator's items may be the same errors,
 /// after which it should be dropped.
+///
+/// # ⚠️ A file cut short after its header gives no error
+///
+/// The decoder takes the end of the file for the end of the data, even part way
+/// through a record, so the iterator ends early as if the file were complete.
+/// Check that a download finished before loading it.
 pub fn load_trades_from_dbn<K: Clone>(
     path: &Path,
     exchange: ExchangeId,
@@ -706,6 +712,12 @@ pub fn load_trades_from_dbn<K: Clone>(
 /// ([`DatabentoErrorKind::Api`]) or its DBN header is damaged or cut short
 /// ([`DatabentoErrorKind::Decode`]). The iterator's items may be the same errors,
 /// after which it should be dropped.
+///
+/// # ⚠️ A file cut short after its header gives no error
+///
+/// The decoder takes the end of the file for the end of the data, even part way
+/// through a record, so the iterator ends early as if the file were complete.
+/// Check that a download finished before loading it.
 pub fn load_quotes_from_dbn<K: Clone>(
     path: &Path,
     exchange: ExchangeId,
@@ -878,11 +890,10 @@ mod tests {
         );
     }
 
-    /// An HTTP response that ends before its declared length, after a valid DBN header.
-    #[tokio::test]
-    async fn a_download_cut_off_part_way_is_a_network_error() {
+    /// The URL of a server that answers every request with a response that ends before its declared
+    /// length, after a valid DBN header.
+    async fn server_cutting_downloads_off() -> String {
         use databento::dbn::{Metadata, SType, encode::dbn::Encoder};
-        use futures::StreamExt;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let metadata = Metadata::builder()
@@ -897,62 +908,97 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
-            // Read the whole request: closing with some unread would reset the connection.
-            let mut length = 0;
+        tokio::spawn(async move {
             loop {
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                let line = line.trim_end().to_ascii_lowercase();
-                if let Some(value) = line.strip_prefix("content-length: ") {
-                    length = value.parse().unwrap();
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                // Read the whole request: closing with some unread would reset the connection.
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if let Some(value) = line.strip_prefix("content-length: ") {
+                        length = value.parse().unwrap();
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
                 }
-                if line.is_empty() {
-                    break;
-                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                    body.len() + 1_000
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
             }
-            socket.read_exact(&mut vec![0; length]).await.unwrap();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
-                body.len() + 1_000
-            );
-            socket.write_all(head.as_bytes()).await.unwrap();
-            socket.write_all(&body).await.unwrap();
         });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_download_cut_off_part_way_is_a_network_error() {
+        use futures::StreamExt;
+
+        fn assert_network<T: std::fmt::Debug>(method: &str, result: Option<Result<T, DataError>>) {
+            assert!(
+                matches!(
+                    &result,
+                    Some(Err(DataError::Databento {
+                        kind: DatabentoErrorKind::Network,
+                        ..
+                    }))
+                ),
+                "{method}: {result:?}"
+            );
+        }
+
+        let url = server_cutting_downloads_off().await;
         let mut client = DatabentoHistorical::build(
             test_key(),
             Some(url.parse().unwrap()),
             &NetworkOptions::default(),
         )
         .unwrap();
-        let params = GetRangeParams::builder()
-            .dataset("GLBX.MDP3")
-            .symbols("ESM5")
-            .schema(Schema::Trades)
-            .date_time_range((
-                time::macros::datetime!(2024-01-01 00:00 UTC),
-                time::macros::datetime!(2024-01-02 00:00 UTC),
-            ))
-            .build();
-
-        let stream = client
-            .fetch_trades_stream(&params, ExchangeId::DatabentoGlbx, "ES")
-            .await
-            .unwrap();
-        let first = std::pin::pin!(stream).next().await;
-
-        assert!(
-            matches!(
-                &first,
-                Some(Err(DataError::Databento {
-                    kind: DatabentoErrorKind::Network,
-                    ..
-                }))
+        let exchange = ExchangeId::DatabentoGlbx;
+        let params = |schema| {
+            GetRangeParams::builder()
+                .dataset("GLBX.MDP3")
+                .symbols("ESM5")
+                .schema(schema)
+                .date_time_range((
+                    time::macros::datetime!(2024-01-01 00:00 UTC),
+                    time::macros::datetime!(2024-01-02 00:00 UTC),
+                ))
+                .build()
+        };
+        let (trades, quotes) = (params(Schema::Trades), params(Schema::Mbp1));
+        let candles = DatabentoOhlcvParams {
+            dataset: "GLBX.MDP3".to_owned(),
+            symbols: vec!["ESM5".to_owned()],
+            time_range: (
+                "2024-01-01T00:00:00Z".parse().unwrap(),
+                "2024-01-02T00:00:00Z".parse().unwrap(),
             ),
-            "{first:?}"
-        );
-        server.await.unwrap();
+            interval: CandleInterval::Min1,
+        };
+
+        let stream = client.fetch_trades_stream(&trades, exchange, "ES").await;
+        let first = std::pin::pin!(stream.unwrap()).next().await;
+        assert_network("fetch_trades_stream", first);
+        let stream = client.fetch_quotes_stream(&quotes, exchange, "ES").await;
+        let first = std::pin::pin!(stream.unwrap()).next().await;
+        assert_network("fetch_quotes_stream", first);
+        let stream = client.fetch_candles_stream(&candles, exchange, "ES").await;
+        let first = std::pin::pin!(stream.unwrap()).next().await;
+        assert_network("fetch_candles_stream", first);
+
+        let all = client.fetch_trades(&trades, exchange, "ES").await;
+        assert_network("fetch_trades", Some(all));
+        let all = client.fetch_quotes(&quotes, exchange, "ES").await;
+        assert_network("fetch_quotes", Some(all));
+        let all = client.fetch_candles(&candles, exchange, "ES").await;
+        assert_network("fetch_candles", Some(all));
     }
 
     #[test]

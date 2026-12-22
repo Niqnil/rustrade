@@ -12,8 +12,9 @@ use std::fmt;
 /// - [`Authentication`](DatabentoErrorKind::Authentication): Don't retry, fix credentials
 /// - [`RateLimit`](DatabentoErrorKind::RateLimit): Retry with exponential backoff
 /// - [`Network`](DatabentoErrorKind::Network): Retry with backoff
-/// - [`Decode`](DatabentoErrorKind::Decode): Don't retry the same data. From a stream or iterator,
-///   drop it: the decoder does not move past a record it cannot read
+/// - [`Decode`](DatabentoErrorKind::Decode): Don't retry the same data. A stream or iterator whose
+///   decoder could not read a record does not move past it: drop it. A record that was read but could
+///   not be converted to a candle is also this kind, and the stream goes on after it
 /// - [`Api`](DatabentoErrorKind::Api): Check message for details
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DatabentoErrorKind {
@@ -26,7 +27,8 @@ pub enum DatabentoErrorKind {
     /// answering, which says nothing about the API key.
     Network,
     /// Failed to decode DBN record or response, or a local DBN file whose contents are damaged or
-    /// cut short.
+    /// whose header is cut short. A file cut short after its header gives no error: see
+    /// [`load_trades_from_dbn`](super::historical::load_trades_from_dbn).
     Decode,
     /// Other API error (check message for details). Also covers a request refused before it is
     /// sent because a parameter cannot be expressed in the API's format (the error's context names
@@ -170,8 +172,8 @@ impl<T, E: StdError + Send + Sync + 'static> DatabentoResultExt<T> for Result<T,
 ///
 /// An error the operating system reported (no such file, permission denied) is
 /// [`Api`](DatabentoErrorKind::Api), the kind for "check the message". Any other means the file's
-/// contents are damaged or cut short, the decompressor's own I/O errors included, and is
-/// [`Decode`](DatabentoErrorKind::Decode).
+/// contents are damaged or its header is cut short, the decompressor's own I/O errors included, and
+/// is [`Decode`](DatabentoErrorKind::Decode).
 pub(crate) fn file_error(context: &'static str, err: dbn::Error) -> DataError {
     let kind = match &err {
         dbn::Error::Io { source, .. } if source.raw_os_error().is_some() => DatabentoErrorKind::Api,
