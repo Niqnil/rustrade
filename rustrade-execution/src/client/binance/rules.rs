@@ -210,7 +210,7 @@ impl RulesCache {
                 match tokio::time::timeout(RULES_LOAD_WAIT, loading).await {
                     Ok(Ok(rules)) => rules,
                     Ok(Err(error)) => self.failed(symbol, &load_stopped(&error)),
-                    // Of the orders waiting on one load, only the first to give up records it.
+                    // An order that gives up on a load after another has adds no failure of its own.
                     Err(_) => match self.held(symbol) {
                         Held::Use(rules) | Held::Stale(rules, _) => rules,
                         Held::Missing(_) => {
@@ -1397,8 +1397,9 @@ mod tests {
         }
 
         assert_eq!(loader.symbol_rules("BTCUSDT").await, Some(some_rules()));
-        // Answered over the socket, so a refresh sent at once would have arrived before it.
         assert_eq!(loader.symbol_rules("ETHUSDT").await, None);
+        // Time for a refresh that did not wait to arrive.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(

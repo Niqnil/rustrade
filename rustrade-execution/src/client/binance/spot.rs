@@ -638,8 +638,9 @@ impl BinanceSpot {
     /// [`BinanceSpotConfig::pre_send_rules`] is [`PreSendRules::Off`]: the rules are returned but
     /// not used.
     ///
-    /// Such a load costs request weight 20 and does not wait near the weight limit, so first orders
-    /// on many symbols in one minute can use up the weight kept for orders: load them here instead.
+    /// A first order's own load costs request weight 20 and does not wait near the weight limit, so
+    /// first orders on many symbols in one minute can use up the weight kept for orders: load them
+    /// here instead.
     ///
     /// Each one's [`reference_band`](OrderRules::reference_band) has only its entry band, from the
     /// listing's percent-price filter;

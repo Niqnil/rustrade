@@ -841,8 +841,9 @@ impl BinanceMargin {
     /// shows a bad symbol or a failed load here. Binance refuses the whole request if one symbol is
     /// not listed.
     ///
-    /// Such a load costs request weight 20 and does not wait near the weight limit, so first orders
-    /// on many pairs in one minute can use up the weight kept for orders: load them here instead.
+    /// A first order's own load costs request weight 20 and does not wait near the weight limit, so
+    /// first orders on many pairs in one minute can use up the weight kept for orders: load them
+    /// here instead.
     ///
     /// The rules are the pair's spot rules, which Binance margin has no endpoint for. Their
     /// [`amend`](OrderRules::amend) rule is the spot listing's: Binance margin amends nothing, so
