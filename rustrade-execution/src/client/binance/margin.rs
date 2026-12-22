@@ -3865,10 +3865,11 @@ const ORDER_PATH: &str = "/sapi/v1/margin/order";
 /// `margin_account_new_order` builds it.
 ///
 /// [`BinanceMargin::open_margin_order`] sends the order through the SDK's `send_request` instead of
-/// that call, so that the answer decodes into [`NewOrderAnswer`]. The SDK's response type reads
-/// `marginBuyBorrowAmount` as an integer, while Binance sends a decimal string, so every order
-/// that borrows failed its decode. The destructuring names every field, so a field the SDK adds
-/// fails to compile here rather than go unsent.
+/// that call, so that the answer decodes into [`NewOrderAnswer`], which holds only the fields the
+/// client reads: a field the SDK types wrongly cannot fail the decode of an order Binance has
+/// accepted. `marginBuyBorrowAmount` was one until binance-sdk 83.0.0, an integer in its response
+/// type where Binance sends a decimal string. The destructuring names every field, so a field the
+/// SDK adds fails to compile here rather than go unsent.
 fn new_order_query(params: MarginAccountNewOrderParams) -> BTreeMap<String, serde_json::Value> {
     use serde_json::json;
 

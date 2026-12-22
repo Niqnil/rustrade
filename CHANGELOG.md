@@ -376,6 +376,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entering rate-limit degradation mode" and "Binance request weight near the per-minute limit,
   pausing queries until the next minute".
 
+- **`binance-sdk` 81.2.0 → 83.0.0** (`rustrade-execution`, `binance` feature, #1330). The SDK
+  corrects the type of a margin order's borrowed amount, which the clients already read for
+  themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
+  are unchanged, so the requests the clients send are too. An application that depends on
+  `binance-sdk` directly must move to the same version.
+
 ### Fixed
 
 - **A Databento live gateway that is slow to authenticate is no longer reported as a bad API key**
