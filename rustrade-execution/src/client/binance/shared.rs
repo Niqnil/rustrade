@@ -18,6 +18,7 @@
 //! Event deduplication lives in [`crate::client::dedup`], shared with the other clients that
 //! need it, and is re-exported here so Binance call sites keep a single import site.
 
+use super::rules::RULES_LOAD_WAIT;
 use super::server_time::{ServerTime, SigningClock};
 use crate::client::log_excerpt::{excerpt, frame_excerpt};
 use crate::{
@@ -40,6 +41,7 @@ use crate::{
             UnindexedOrderState,
         },
     },
+    rules::PreSendRules,
     trade::{AssetFees, TimeSource, Trade, TradeId},
 };
 
@@ -683,10 +685,6 @@ pub(crate) const WS_DISCONNECT_WAIT: Duration = Duration::from_secs(5);
 /// it.
 ///
 /// # Not counted
-/// - Loading a symbol's order rules, which comes before an order or an amend when
-///   `pre_send_rules` is enforced and the symbol's rules are missing or more than an hour old. It
-///   honours the weight pool's pause near the limit, which can last until the minute ends, so it
-///   has no useful bound. [`PreSendRules::Off`](crate::rules::PreSendRules::Off) removes it.
 /// - Contention: other requests extending the rate-limit cooldown while this one waits, other
 ///   clients sharing the weight pool, other requests waiting on the same WebSocket API connect.
 /// - The binance-sdk's own work before its timer starts (queueing a WebSocket API frame), and
@@ -694,6 +692,11 @@ pub(crate) const WS_DISCONNECT_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OrderRequestBudget {
+    /// Waiting for the symbol's order rules before an order or an amend is checked, when the
+    /// client holds none less than 24 hours old: past it, the request is sent unchecked. Rules
+    /// that are only due a refresh are not waited for. Zero with
+    /// [`PreSendRules::Off`].
+    pub rules_load: Duration,
     /// Sleeping through a rate-limit cooldown before the request is first sent: the weight pool's
     /// [`max_cooldown_sleep`](rustrade_integration::rate_limit::RequestWeightPool::max_cooldown_sleep).
     /// A longer cooldown fails the request unsent instead.
@@ -724,6 +727,7 @@ impl OrderRequestBudget {
     pub fn total(&self) -> Duration {
         // Destructured in full, so that a new field fails to compile until it is summed here.
         let Self {
+            rules_load,
             cooldown,
             server_time_read,
             connect,
@@ -732,6 +736,7 @@ impl OrderRequestBudget {
             rate_limit_retries,
         } = *self;
         [
+            cooldown,
             server_time_read,
             connect,
             request,
@@ -739,15 +744,17 @@ impl OrderRequestBudget {
             rate_limit_retries,
         ]
         .into_iter()
-        .fold(cooldown, Duration::saturating_add)
+        .fold(rules_load, Duration::saturating_add)
     }
 
-    /// The budget of a client whose weight pool sleeps through `cooldown`, whose server-time
+    /// The budget of a client that checks orders as `pre_send_rules` says, whose weight pool sleeps
+    /// through `cooldown`, whose server-time
     /// read takes up to `server_time_read` (zero without one), and which connects a WebSocket API
     /// session within `connect` (zero over REST) and waits up to `disconnect` for a dropped one to
     /// close (zero over REST). Both clients send some order requests over REST, which are retried
     /// after rate-limit refusals.
     pub(crate) fn new(
+        pre_send_rules: PreSendRules,
         cooldown: Duration,
         server_time_read: Duration,
         connect: Duration,
@@ -758,6 +765,10 @@ impl OrderRequestBudget {
             .saturating_add(request)
             .saturating_mul(MAX_RATE_LIMIT_RETRIES);
         Self {
+            rules_load: match pre_send_rules {
+                PreSendRules::Enforce => RULES_LOAD_WAIT,
+                PreSendRules::Off => Duration::ZERO,
+            },
             cooldown,
             server_time_read,
             connect,
@@ -1100,10 +1111,11 @@ pub(crate) enum RequestKind {
     Order,
     /// Reads account or order state. Also waits while the weight used is near the limit.
     Query,
-    /// Reads what a reconnect's fill recovery needs, or what that recovery depends on. Like
-    /// [`Order`](Self::Order), waits only for a rate-limit cooldown: the pause near the limit can
-    /// outlast the recovery's time budget, which would leave its fills to a retry minutes later,
-    /// or undelivered once every retry has failed.
+    /// Reads what a reconnect's fill recovery needs, or what that recovery depends on, or the
+    /// symbol rules an order is waiting for. Like [`Order`](Self::Order), waits only for a
+    /// rate-limit cooldown: the pause near the limit can outlast the recovery's time budget, which
+    /// would leave its fills to a retry minutes later, or undelivered once every retry has failed,
+    /// and it exists to keep weight for orders.
     Essential,
 }
 

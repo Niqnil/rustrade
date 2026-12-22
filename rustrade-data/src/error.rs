@@ -1,6 +1,5 @@
 #[cfg(feature = "databento")]
 use crate::exchange::databento::DatabentoErrorKind;
-use crate::exchange::http::message_with_causes;
 use crate::subscription::{SubKind, candle::CandleInterval};
 use jiff::Timestamp;
 use rustrade_instrument::{
@@ -327,15 +326,7 @@ impl From<SocketError> for DataError {
             },
             SocketError::ConnectTimeout { timeout } => Self::ConnectTimeout { timeout },
             SocketError::ConnectionLimit(message) => Self::ConnectionLimitReached { message },
-            // Their messages, with the causes a `reqwest::Error`'s own message leaves out.
-            SocketError::Http(error) => {
-                Self::Socket(format!("HTTP error: {}", message_with_causes(&error)))
-            }
-            SocketError::HttpTimeout(error) => Self::Socket(format!(
-                "HTTP request timed out: {}",
-                message_with_causes(&error)
-            )),
-            other => Self::Socket(other.to_string()),
+            other => Self::Socket(other.message_with_causes()),
         }
     }
 }
@@ -356,7 +347,10 @@ impl From<crate::exchange::lse::error::LseError> for DataError {
         let kind = value.kind();
         let message = match value {
             // Its message, with the causes a `reqwest::Error`'s own message leaves out.
-            LseError::Http(error) => format!("HTTP error: {}", message_with_causes(&error)),
+            LseError::Http(error) => format!(
+                "HTTP error: {}",
+                rustrade_integration::error::message_with_causes(&error)
+            ),
             other => other.to_string(),
         };
         Self::Lse { kind, message }

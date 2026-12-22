@@ -10,13 +10,14 @@ use crate::{
     exchange::{
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
-            message_with_causes, read_body_capped,
+            read_body_capped,
         },
         new_york,
         pacer::Pacer,
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
+use rustrade_integration::error::message_with_causes;
 use rustrade_integration::protocol::network::NetworkOptions;
 use serde::{Deserialize, de::DeserializeOwned};
 use smol_str::SmolStr;

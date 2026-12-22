@@ -8,12 +8,13 @@ use crate::{
         allowance::RequestAllowance,
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
-            message_with_causes, read_body_capped,
+            read_body_capped,
         },
         pacer::Pacer,
     },
 };
 use jiff::Timestamp;
+use rustrade_integration::error::message_with_causes;
 use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 

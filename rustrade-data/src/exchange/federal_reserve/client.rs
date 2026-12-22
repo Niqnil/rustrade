@@ -9,11 +9,12 @@ use crate::exchange::{
     http::{
         client_builder,
         file::{FileError, get_page},
-        http_base_url, interval, message_with_causes, truncate_str,
+        http_base_url, interval, truncate_str,
     },
     pacer::Pacer,
 };
 use reqwest::StatusCode;
+use rustrade_integration::error::message_with_causes;
 use rustrade_integration::protocol::network::NetworkOptions;
 use std::{num::NonZeroU32, ops::RangeInclusive, sync::Arc, time::Duration};
 

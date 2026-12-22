@@ -4567,7 +4567,8 @@ async fn connect_and_subscribe(config: &AlpacaConfig) -> Result<WebSocket, Unind
         .await
         .map_err(|e| {
             UnindexedClientError::Connectivity(ConnectivityError::Socket(format!(
-                "WS connect: {e}"
+                "WS connect: {}",
+                e.message_with_causes()
             )))
         })?;
 
@@ -8577,6 +8578,26 @@ mod tests {
                 "took {:?}",
                 started.elapsed()
             );
+        }
+
+        #[tokio::test]
+        async fn a_refused_account_stream_connection_says_so() {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let refusal = std::net::TcpStream::connect(address).unwrap_err();
+            let mut config = config_with(NetworkOptions::default());
+            config.ws_url_override = Some(format!("ws://{address}"));
+
+            let result = connect_and_subscribe(&config).await;
+
+            let Err(UnindexedClientError::Connectivity(ConnectivityError::Socket(message))) =
+                result
+            else {
+                panic!("expected a socket error: {:?}", result.err());
+            };
+            assert!(message.starts_with("WS connect: "), "{message}");
+            assert!(message.contains(&refusal.to_string()), "{message}");
         }
 
         /// The caller's TLS reaches the account stream's `wss://` connection, offering only
