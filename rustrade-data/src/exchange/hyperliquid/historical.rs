@@ -28,7 +28,6 @@
 use super::{Network, info};
 use crate::{
     error::DataError,
-    exchange::http::message_with_causes,
     subscription::candle::{
         Candle, CandleInterval, IntervalStep, close_time_from_open, open_time_from_close,
     },
@@ -36,6 +35,7 @@ use crate::{
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::exchange::ExchangeId;
+use rustrade_integration::error::message_with_causes;
 use rustrade_integration::protocol::network::NetworkOptions;
 use serde::Deserialize;
 use serde_json::json;

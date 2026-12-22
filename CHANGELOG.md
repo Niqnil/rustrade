@@ -196,18 +196,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   feature `binance`, #1265). `BinanceSpotConfig::order_request_budget()` and
   `BinanceMarginConfig::order_request_budget()` return an `OrderRequestBudget`: the longest each
   wait inside the client can take before an order or cancel request returns, and its `total()`. The
-  waits are the rate-limit cooldown slept through, the server-time read before a signed request,
-  the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
-  WebSocket API session's close after a transport error, and the retries after rate-limit
-  refusals. A caller that bounds these requests, such as an execution manager's `request_timeout`,
-  can check its bound against `total()` instead of copying the client's figures: below it, a
-  request the client would have finished can be cut short, and a sent order's outcome left unknown.
-  At the defaults (5 s `rest_timeout`, server-time sync on) it is 123 s on spot, whose
-  cancel-replace is sent over REST and retried, and 108 s on margin. It does not count loading a
-  symbol's order rules, which an order with `pre_send_rules` enforced can wait on (#1266). The spot
-  client now sets its WebSocket API's wait for an answer (5 s) and both clients their REST retries
-  (3, 1 s apart times the retry's number) themselves, at binance-sdk's defaults, so the budget
-  states the client's own figures.
+  waits are the load of a symbol's order rules when none are usable, up to 5 s with `pre_send_rules`
+  enforced (#1266), the rate-limit cooldown slept through, the server-time read before a signed
+  request, the WebSocket API connect (spot), the answer, the server-time read after a `-1021` or a
+  WebSocket API session's close after a transport error, and the retries after rate-limit refusals.
+  A caller that bounds these requests, such as an execution manager's `request_timeout`, can check
+  its bound against `total()` instead of copying the client's figures: below it, a request the
+  client would have finished can be cut short, and a sent order's outcome left unknown. At the
+  defaults (5 s `rest_timeout`, server-time sync on) it is 128 s on spot, whose cancel-replace is
+  sent over REST and retried, and 113 s on margin. The spot client now sets its WebSocket API's wait
+  for an answer (5 s) and both clients their REST retries (3, 1 s apart times the retry's number)
+  themselves, at binance-sdk's defaults, so the budget states the client's own figures.
 
 ### Changed
 
@@ -477,6 +476,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   messages, and those of a `DataError` made from a `SocketError` or an `LseError`, kept only "error
   sending request for url (..)", or "HTTP request timed out" for a `SocketError`'s timeout. The cause
   (a timeout, a refused connection, a failed TLS handshake) now follows.
+- **`SocketError` and `IbkrFlexError::Http` return the error they hold from `source()`**
+  (`rustrade-integration`, `rustrade-data`, #1348), so code that walks the chain finds the
+  `reqwest`, `serde_json` or `prost` error, or the boxed WebSocket one
+  (`Box<tungstenite::Error>`). Their own messages, and those of `SocketError::QueryParams`,
+  `UrlEncoded` and `UrlParse`, no longer include that error's text: "HTTP error" where it was "HTTP
+  error: error sending request for url (..)". To print the causes too, use the new
+  `SocketError::message_with_causes`, or `rustrade_integration::error::message_with_causes` for any
+  error. A `DataError` or `ConnectivityError` made from a `SocketError` still says why, and the
+  latter now includes a failed request's cause.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or
@@ -491,12 +499,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused after the client shut down reports `Closed` too, since ibapi answers it with the same
   error. An amend whose answer a shutdown cuts off is now `Closed` as well (was a transient
   `Socket`). Code that matched `Rejected` for these should read `is_outcome_unknown()`.
+- **The IBKR client reads balances from a Gateway that prefixes its ledger tags**
+  (`rustrade-execution`, feature `ibkr`, #1351). TWS and IB Gateway have an API setting, "Prepend
+  '$LEDGER-' prefix to per-currency account values", that renames the account summary's
+  per-currency rows. With it on, `fetch_balances` and `account_snapshot` recognised none of them and
+  answered with no balances, as if the account held no cash. Both forms are read now. A summary that
+  lists no cash balance at all fails the read with `UnindexedClientError::Internal`, where it
+  returned an empty set.
 - **An IBKR order the client no longer tracks reports its full size when IB lists it completed**
   (`rustrade-execution`, #1269). Looking up an order it does not track, as after a restart, the
   IBKR client took the size from the completed record's `totalQuantity`, but in completed-order
   reports IB sends the quantity left unfilled there, not the size ordered. A 1000-share order
   cancelled after 600 filled was reported with quantity 400. The size is now `totalQuantity +
   filledQuantity`. A filled order, and one cancelled unfilled, came out right before and still do.
+- **A Binance order no longer waits for its symbol's rules to refresh** (`rustrade-execution`,
+  feature `binance`, #1266). With `pre_send_rules` enforced, an order that found the rules an hour
+  old reloaded them before it was sent, and near the request-weight limit that read waited for the
+  minute to end. It now uses the rules held, up to 24 hours old, while one refresh runs in the
+  background. Until the refresh lands, an order can be checked against rules Binance has since
+  changed, and one that breaks only the old rule is refused unsent. An order with no usable rules
+  still waits for them, now for at most 5 s and not for the pause near the limit; past that it is
+  sent unchecked with a warning, as after a failed load. One symbol's load no longer holds up
+  another's first order.
 - **Binance's historical klines client backs off from a `403`** (`rustrade-data`, #1264). Binance
   answers `403` when a request breaks its web application firewall limit, and a CDN in front of it
   answers `403` when it blocks a client. `BinanceHistoricalClient` reported either as

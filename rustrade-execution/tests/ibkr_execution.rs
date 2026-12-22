@@ -344,10 +344,23 @@ async fn test_connect_refuses_a_configured_contract_it_cannot_register() {
         other => panic!("expected the bad contracts to fail the connect, got {other:?}"),
     }
 
-    // The refused connect dropped its connection, so the same client ID connects again.
-    let client = connect_client(resolved_aapl_config(23))
-        .await
-        .expect("the client ID was freed");
+    // The refused connect dropped its connection, so the same client ID connects again once IB has
+    // processed the close. Until then IB answers that the ID is in use, and nothing else.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = loop {
+        let connected =
+            tokio::task::spawn_blocking(|| IbkrClient::connect_sync(resolved_aapl_config(23)))
+                .await
+                .unwrap();
+        match connected {
+            Ok(client) => break client,
+            Err(IbkrConnectError::ClientIdInUse { .. }) => {
+                assert!(Instant::now() < deadline, "the client ID was not freed");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => panic!("expected the client ID to be free or in use, got {error:?}"),
+        }
+    };
     assert_eq!(client.contract_registry().len(), 1);
 }
 
