@@ -471,12 +471,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a timeout, a refused connection, a failed TLS handshake) now follows.
 - **`SocketError` and `IbkrFlexError::Http` return the error they hold from `source()`**
   (`rustrade-integration`, `rustrade-data`, #1348), so code that walks the chain finds the
-  `reqwest`, `serde_json`, `prost` or WebSocket error. Their own messages no longer include that
-  error's text: "HTTP error" where it was "HTTP error: error sending request for url (..)". Print the
-  whole chain, or use the new `SocketError::message_with_causes`, or
-  `rustrade_integration::error::message_with_causes` for any error. A `DataError` or
-  `ConnectivityError` made from a `SocketError` still says why, and the latter now includes a failed
-  request's cause.
+  `reqwest`, `serde_json` or `prost` error, or the boxed WebSocket one
+  (`Box<tungstenite::Error>`). Their own messages, and those of `SocketError::QueryParams`,
+  `UrlEncoded` and `UrlParse`, no longer include that error's text: "HTTP error" where it was "HTTP
+  error: error sending request for url (..)". To print the causes too, use the new
+  `SocketError::message_with_causes`, or `rustrade_integration::error::message_with_causes` for any
+  error. A `DataError` or `ConnectivityError` made from a `SocketError` still says why, and the
+  latter now includes a failed request's cause.
 
 - **An IBKR send that may have reached TWS is no longer reported rejected** (`rustrade-execution`,
   #1271). A `place_order` or `cancel_order` that failed with ibapi's `Shutdown` or

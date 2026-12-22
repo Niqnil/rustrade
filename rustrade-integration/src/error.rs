@@ -7,8 +7,9 @@ use thiserror::Error;
 /// All socket IO related errors generated in `rustrade-integration`.
 ///
 /// A variant that holds another error returns it from [`source()`](std::error::Error::source) and
-/// leaves it out of its own message, so printing the whole chain shows each cause once. To print
-/// the error in one message, use [`message_with_causes`](Self::message_with_causes).
+/// leaves it out of its own message. To print the error with its causes in one message, use
+/// [`message_with_causes`](Self::message_with_causes): some errors held here, such as a WebSocket
+/// error, print their own cause as well as returning it, and it shows such a cause once.
 ///
 /// `#[non_exhaustive]`: new failure kinds are added as variants, so a `match` needs a wildcard arm.
 #[non_exhaustive]
@@ -112,7 +113,8 @@ impl SocketError {
     /// This error's message with its causes, for a log line or an error type that keeps only text.
     ///
     /// As the free function [`message_with_causes`], except that a payload that could not be
-    /// deserialised comes last, after the reason, since it can be long.
+    /// deserialised comes last, after the reason, since it can be long. A failed request's causes
+    /// include its URL, query string and all.
     pub fn message_with_causes(&self) -> String {
         match self {
             Self::Deserialise { error, payload } => format!(
@@ -138,6 +140,9 @@ impl SocketError {
 /// Some errors, such as a `reqwest::Error`, leave their cause (a timeout, a refused connection, a
 /// TLS failure) out of their own message, so that message alone does not say why a request failed.
 /// Others end with it, and a cause the message already ends with is not repeated.
+///
+/// A `reqwest::Error`'s message includes the request's URL. If the URL carries a credential, remove
+/// it first ([`reqwest::Error::without_url`]).
 pub fn message_with_causes(error: &(dyn std::error::Error + 'static)) -> String {
     let mut message = error.to_string();
     let mut cause = error.source();
