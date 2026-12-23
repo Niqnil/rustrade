@@ -28,12 +28,13 @@
 //!
 //! - Connection: TCP socket to TWS/Gateway
 //! - Orders: Subscription-based events (OrderStatus, ExecutionData, CommissionAndFeesReport)
-//! - Account: Subscription-based position and balance updates
+//! - Account: Balances and positions, read on request
 //!
 //! # Balances and carrying costs
 //!
-//! Balances are read from IB's account summary, one per currency in IB's ledger (`$LEDGER:ALL`),
-//! named by the currency's code. Every account the login manages is summed per currency.
+//! Balances are read from IB's values for each account the login manages, one per currency in IB's
+//! ledger, named by the currency's code, and summed per currency over the accounts. A login that
+//! manages several accounts, such as an advisor's, has not been tested.
 //! [`ExecutionClient::account_stream`] delivers no balances.
 //!
 //! - `total` is the currency's `TotalCashBalance` (else `CashBalance`): its cash, negative while
@@ -188,11 +189,11 @@
 //! A read that fails returns nothing of what it read: part of a listing is not mistaken for all
 //! of it.
 //!
-//! `account_snapshot` sends its request for the login's accounts only while the client is
-//! connected, so it fails at once while the connection is down. When the connection drops between
-//! that check and the request, `ibapi` holds the request while it reconnects, for at most the
-//! 30 seconds it gives that request: the snapshot then fails with [`ConnectivityError::Timeout`]
-//! if the reconnect has not ended by then.
+//! `account_snapshot` and `fetch_balances` send their request for the login's accounts only while
+//! the client is connected, so they fail at once while the connection is down. When the connection
+//! drops between that check and the request, `ibapi` holds the request while it reconnects, for at
+//! most the 30 seconds it gives that request: the read then fails with
+//! [`ConnectivityError::Timeout`] if the reconnect has not ended by then.
 //!
 //! # Caller Responsibilities
 //!
@@ -230,6 +231,9 @@ mod connect;
 pub mod contract;
 mod ended_orders;
 pub mod execution;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
+mod fake_gateway_tests;
 pub mod order;
 mod order_reads;
 mod recovery;
@@ -280,7 +284,7 @@ use execution::{
 };
 use futures::stream::BoxStream;
 use ibapi::{
-    accounts::{AccountGroup, AccountId, AccountSummaryResult},
+    accounts::{AccountId, AccountMultiValue, AccountUpdateMulti, LedgerOnly},
     client::blocking::Client,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
@@ -329,7 +333,7 @@ pub struct IbkrConfig {
     pub client_id: i32,
     /// Account ID (e.g., "DU123456" for paper).
     ///
-    /// Currently unused — balance/position queries use "All" group.
+    /// Currently unused: balances and positions are read for every account the login manages.
     /// Reserved for future multi-account routing (advisor accounts).
     pub account: String,
     /// Contracts to resolve and register on connect. [`IbkrClient::connect_sync`] fails if any
@@ -554,10 +558,6 @@ fn security_types_of(kind: InstrumentKindDiscriminant) -> &'static [&'static str
         InstrumentKindDiscriminant::Perpetual | InstrumentKindDiscriminant::Cfd => &[],
     }
 }
-
-/// Account group for "All" accounts (used by reqAccountSummary).
-static ACCOUNT_GROUP_ALL: std::sync::LazyLock<AccountGroup> =
-    std::sync::LazyLock::new(|| AccountGroup("All".to_string()));
 
 /// How long `account_snapshot` waits for IB's next report of an account's positions before
 /// giving up on that account's listing.
@@ -1033,51 +1033,138 @@ impl ListingLock {
     }
 }
 
-/// Read one account-summary listing into balances.
+/// The accounts the login manages, as IB lists them now.
 ///
-/// Errors and stalls are surfaced rather than a partial balance set returned (see
-/// [`read_listing`]). The subscription stays live after the listing, so its end is the `End` item,
-/// and a subscription that stops before it fails the read. So does a listing with no cash balance
-/// in it: IB's ledger always has one, if only in its `BASE` row, so the balances were not read,
-/// and an empty set would say that the account holds nothing.
-fn read_account_summary(
+/// `ibapi` holds this request while the client is down, until the reconnect ends or the request's
+/// 30 s deadline passes. So none is sent then, and this fails at once.
+///
+/// # Errors
+/// As [`read_error`], and [`UnindexedClientError::Internal`] if IB lists no account.
+fn login_accounts(client: &Client) -> Result<Vec<AccountId>, UnindexedClientError> {
+    const WHAT: &str = "managed accounts";
+    if !client.is_connected() {
+        // `ibapi` refuses a request that has an ID at once, saying whether it is reconnecting or
+        // has given up. If it takes this one, the client is connected again.
+        let accepted = client
+            .account_updates_multi(LedgerOnly::Yes)
+            .subscribe()
+            .map_err(|e| read_error(WHAT, e))?;
+        drop(accepted);
+    }
+    let accounts = client.managed_accounts().map_err(|e| read_error(WHAT, e))?;
+    if accounts.is_empty() {
+        // `ibapi` also answers with no accounts when the session ends mid-request.
+        return Err(UnindexedClientError::Internal(
+            "no managed accounts: IB listed none, or the session ended".to_string(),
+        ));
+    }
+    Ok(accounts.into_iter().map(AccountId).collect())
+}
+
+/// Read the balances of `accounts`, each stamped with the time the first request was sent.
+///
+/// `request` asks IB for one listing of an account's values, given a name for it in errors, and
+/// returns what reads its next item.
+///
+/// # Errors
+/// As [`read_account_values`] and [`require_cash_row`]: never the balances of only some accounts.
+fn read_balances<Next>(
+    accounts: &[AccountId],
+    stall_timeout: std::time::Duration,
+    connected: impl Fn() -> bool,
+    request: impl Fn(&str, &AccountId, LedgerOnly) -> Result<Next, UnindexedClientError>,
+) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError>
+where
+    Next: FnMut(
+        std::time::Duration,
+    ) -> Option<
+        Result<ibapi::subscriptions::SubscriptionItem<AccountUpdateMulti>, ibapi::Error>,
+    >,
+{
+    // The values describe the accounts no earlier than this.
+    let sent = Timestamp::now();
+    let mut aggregator = BalanceAggregator::new();
+    for account in accounts {
+        // Two listings, since the one with `AvailableFunds` leaves some ledger rows ambiguous: see
+        // `BalanceAggregator`. Both are requested before either is read, so that they describe the
+        // account at nearly the same time.
+        let ledger_name = format!("ledger of {account}");
+        let values_name = format!("account values of {account}");
+        let ledger = request(&ledger_name, account, LedgerOnly::Yes)?;
+        let values = request(&values_name, account, LedgerOnly::No)?;
+
+        read_account_values(&ledger_name, stall_timeout, &connected, ledger, |row| {
+            aggregator.process_ledger(row);
+        })?;
+        require_cash_row(&aggregator, account)?;
+        read_account_values(&values_name, stall_timeout, &connected, values, |row| {
+            aggregator.process_account(row);
+        })?;
+        if !aggregator.has_available_funds(&account.0) {
+            warn!(
+                %account,
+                "IB listed no AvailableFunds for the account; its free balances are not capped"
+            );
+        }
+    }
+    Ok(aggregator.to_balances(sent))
+}
+
+/// Hand each row of one account-values listing to `on_row`, up to IB's end of the listing.
+///
+/// Errors and stalls are surfaced rather than a partial listing accepted (see [`read_listing`]).
+/// The subscription stays live after the listing, so its end is the `End` item, and a subscription
+/// that stops before it fails the read.
+fn read_account_values(
+    what: &str,
     stall_timeout: std::time::Duration,
     connected: impl Fn() -> bool,
     next: impl FnMut(
         std::time::Duration,
     ) -> Option<
-        Result<ibapi::subscriptions::SubscriptionItem<AccountSummaryResult>, ibapi::Error>,
+        Result<ibapi::subscriptions::SubscriptionItem<AccountUpdateMulti>, ibapi::Error>,
     >,
-) -> Result<BalanceAggregator, UnindexedClientError> {
-    let mut aggregator = BalanceAggregator::new();
+    mut on_row: impl FnMut(&AccountMultiValue),
+) -> Result<(), UnindexedClientError> {
     let mut ended = false;
     read_listing(
-        "account_summary",
+        what,
         stall_timeout,
         connected,
         next,
-        |summary| match summary {
-            AccountSummaryResult::Summary(s) => {
-                aggregator.process(&s);
+        |update| match update {
+            AccountUpdateMulti::AccountMultiValue(row) => {
+                on_row(&row);
                 ControlFlow::Continue(())
             }
-            AccountSummaryResult::End => {
+            AccountUpdateMulti::End => {
                 ended = true;
                 ControlFlow::Break(())
             }
         },
     )?;
     if !ended {
-        return Err(UnindexedClientError::Internal(
-            "account_summary: the subscription ended before the end of the listing".to_string(),
-        ));
+        return Err(UnindexedClientError::Internal(format!(
+            "{what}: the subscription ended before the end of the listing"
+        )));
     }
-    if !aggregator.has_cash_row() {
-        return Err(UnindexedClientError::Internal(
-            "account_summary: IB listed no cash balance for any currency".to_string(),
-        ));
+    Ok(())
+}
+
+/// Fail unless `account`'s ledger gave a cash balance.
+///
+/// IB's ledger always has one, if only in its `BASE` row, so without one the account's balances
+/// were not read. Leaving them out would say that the account holds nothing.
+fn require_cash_row(
+    aggregator: &BalanceAggregator,
+    account: &AccountId,
+) -> Result<(), UnindexedClientError> {
+    if aggregator.has_cash_row(&account.0) {
+        return Ok(());
     }
-    Ok(aggregator)
+    Err(UnindexedClientError::Internal(format!(
+        "ledger of {account}: IB listed no cash balance for any currency"
+    )))
 }
 
 /// Fail with [`ApiError::InstrumentInvalid`] on the first of `instruments` that IB's reports
@@ -2254,6 +2341,48 @@ impl IbkrClient {
         self.client.disconnect();
     }
 
+    /// [`login_accounts`], off the async runtime.
+    async fn login_accounts(&self) -> Result<Vec<AccountId>, UnindexedClientError> {
+        let client = self.client.clone();
+        tokio::task::spawn_blocking(move || login_accounts(&client))
+            .await
+            .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
+    }
+
+    /// The balances of `accounts` in `assets`, or in every currency when that is empty:
+    /// [`read_balances`], off the async runtime.
+    ///
+    /// Account updates rather than the account summary: IB allows a connection two summary
+    /// requests, and does not act on the cancel `ibapi` sends for one, so a third read on a
+    /// connection would fail (error 322). It does act on the cancel of these, which `ibapi` sends
+    /// when the subscription drops.
+    async fn balances_of(
+        &self,
+        accounts: Vec<AccountId>,
+        assets: &[AssetNameExchange],
+    ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
+        let client = self.client.clone();
+        let mut balances = tokio::task::spawn_blocking(move || {
+            read_balances(
+                &accounts,
+                LISTING_STALL_TIMEOUT,
+                || client.is_connected(),
+                |what, account, ledger_only| {
+                    let subscription = client
+                        .account_updates_multi(ledger_only)
+                        .account(account.clone())
+                        .subscribe()
+                        .map_err(|e| read_error(what, e))?;
+                    Ok(move |timeout| subscription.next_timeout(timeout))
+                },
+            )
+        })
+        .await
+        .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+        balances.retain(|balance| is_requested(assets, &balance.asset));
+        Ok(balances)
+    }
+
     /// Place a bracket order (entry + take-profit + stop-loss) with OCA linking.
     ///
     /// A bracket order consists of three linked orders:
@@ -3194,7 +3323,8 @@ impl ExecutionClient for IbkrClient {
     /// nothing for 5 seconds before it, that account's read gives up and the next
     /// one starts, so a login with N accounts can wait up to N × 5 seconds. The
     /// positions received are returned rather than blocking indefinitely, without
-    /// the flat reports that need every account's listing to be complete.
+    /// the flat reports that need every account's listing to be complete. The balances are read at
+    /// the same time, as [`fetch_balances`](ExecutionClient::fetch_balances) reads them.
     ///
     /// Each read uses IB's positions-multi request for that account, whose replies
     /// carry a request ID, so concurrent calls on clones of this client never read
@@ -3205,43 +3335,19 @@ impl ExecutionClient for IbkrClient {
         instruments: &[InstrumentNameExchange],
     ) -> Result<UnindexedAccountSnapshot, UnindexedClientError> {
         check_instruments(&self.contracts, instruments)?;
-        // H-2 fix: Run balances and positions concurrently (independent IB requests)
-        let client = self.client.clone();
-        let contracts = self.contracts.clone();
         let instruments_filter = instruments_filter(instruments);
 
-        let balances_future = self.fetch_balances(assets);
+        let client = self.client.clone();
+        let contracts = self.contracts.clone();
         let positions_filter = instruments_filter.clone();
-        let positions_future = tokio::task::spawn_blocking(move || {
+        let read_positions = move |accounts: Vec<AccountId>| {
             let instruments_filter = positions_filter;
-            // While the client is down, `ibapi` would hold a request for the login's accounts
-            // until the reconnect ends or the request's 30 s deadline passes. So none is sent, and
-            // the snapshot fails at once rather than after a wait. The balances read, refused at
-            // once when it runs after the drop, is checked first and then says why: transient
-            // while `ibapi` reconnects, `Internal` once it has given up. Had it finished just
-            // before the drop, this error is the snapshot's.
-            if !client.is_connected() {
-                return Err(ConnectivityError::Socket(
-                    "managed accounts: not connected to TWS/Gateway".to_string(),
-                )
-                .into());
-            }
-            let accounts = client
-                .managed_accounts()
-                .map_err(|e| read_error("managed accounts", e))?;
-            if accounts.is_empty() {
-                // `ibapi` also answers with no accounts when the session ends mid-request.
-                return Err(UnindexedClientError::Internal(
-                    "no managed accounts: IB listed none, or the session ended".to_string(),
-                ));
-            }
-
             let mut positions = PositionAggregator::default();
             let mut listed_all = true;
             for account in accounts {
                 listed_all &= read_account_positions(
                     &client,
-                    AccountId(account),
+                    account,
                     &contracts,
                     instruments_filter.as_ref(),
                     &mut positions,
@@ -3256,7 +3362,20 @@ impl ExecutionClient for IbkrClient {
             // listed no position for is flat.
             let requested: Vec<_> = instruments_filter.iter().flatten().cloned().collect();
             Ok::<_, UnindexedClientError>((positions, requested))
-        });
+        };
+
+        // One listing of the login's accounts serves both reads, which then run at the same time.
+        let accounts_future = async {
+            let accounts = self.login_accounts().await?;
+            let (balances, positions) = tokio::join!(
+                self.balances_of(accounts.clone(), assets),
+                tokio::task::spawn_blocking(move || read_positions(accounts)),
+            );
+            let balances = balances?;
+            let (positions, requested) = positions
+                .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+            Ok::<_, UnindexedClientError>((balances, positions, requested))
+        };
 
         let client = self.client.clone();
         let contracts = self.contracts.clone();
@@ -3279,11 +3398,8 @@ impl ExecutionClient for IbkrClient {
         // ibapi routes responses by request_id via thread-safe channels (RwLock<HashMap>),
         // so concurrent requests on the same client are safe. The open-order listing is a shared
         // request, serialized by `ListingLock`.
-        let (balances_result, positions_result, orders_result) =
-            tokio::join!(balances_future, positions_future, orders_future);
-        let balances = balances_result?;
-        let (positions, requested) = positions_result
-            .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))??;
+        let (accounts_result, orders_result) = tokio::join!(accounts_future, orders_future);
+        let (balances, positions, requested) = accounts_result?;
         let listed = match orders_result
             .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
         {
@@ -4146,45 +4262,31 @@ impl ExecutionClient for IbkrClient {
     ///
     /// # Limitations
     ///
-    /// IB's account summary carries no time, so each balance's `time_exchange` is this host's
-    /// time when the request was sent, as the [`ExecutionClient::fetch_balances`] contract
-    /// describes.
+    /// IB's account values carry no time, so each balance's `time_exchange` is this host's time
+    /// when the first request for them was sent, as the [`ExecutionClient::fetch_balances`]
+    /// contract describes. IB updates an account's values when they change, and otherwise about
+    /// every 3 minutes. It does not document how old the values that answer a request can be, so
+    /// one read just after a fill may not include it.
+    ///
+    /// `free` is capped by a value from a second request, made at nearly the same time as the
+    /// first. A change between the two can leave the cap off by that change until the next read.
+    ///
+    /// The accounts are read one after another, so the read takes longer the more accounts the
+    /// login manages. A listing that IB stops sending for 10 seconds fails the whole read.
     ///
     /// # Errors
     ///
     /// As each [account read](crate::client::ibkr#account-read-errors). Also
-    /// [`UnindexedClientError::Internal`] if IB's account summary ends, with the connection up,
-    /// before the end of its listing, or lists no cash balance for any currency. A new client is
-    /// not known to help with the latter: check what the account's ledger shows in TWS.
+    /// [`UnindexedClientError::Internal`] if IB lists no accounts for the login, if a listing of an
+    /// account's values stops, with the connection up, before its end, or if IB lists no cash
+    /// balance for one of the accounts: the balances of the others are not returned without it. A
+    /// new client is not known to help with the last: check what the account's ledger shows in TWS.
     async fn fetch_balances(
         &self,
         assets: &[AssetNameExchange],
     ) -> Result<Vec<AssetBalance<AssetNameExchange>>, UnindexedClientError> {
-        let client = self.client.clone();
-        let assets = assets.to_vec();
-
-        tokio::task::spawn_blocking(move || {
-            // The balances' time: the summary describes the account no earlier than this.
-            let sent = Timestamp::now();
-            // IB's reqAccountSummary expects a group name ("All" for all linked accounts),
-            // not an account ID. Using account ID causes error 321 "Unified group name is invalid".
-            let sub = client
-                .account_summary(ACCOUNT_GROUP_ALL.clone(), account::BALANCE_SUMMARY_TAGS)
-                .map_err(|e| read_error("account_summary", e))?;
-
-            let mut balances = read_account_summary(
-                LISTING_STALL_TIMEOUT,
-                || client.is_connected(),
-                |timeout| sub.next_timeout(timeout),
-            )?
-            .to_balances(sent);
-
-            balances.retain(|balance| is_requested(&assets, &balance.asset));
-
-            Ok(balances)
-        })
-        .await
-        .map_err(|e| UnindexedClientError::TaskFailed(format!("task join: {e}")))?
+        let accounts = self.login_accounts().await?;
+        self.balances_of(accounts, assets).await
     }
 
     /// Fetch the open orders this API client placed.
@@ -7278,59 +7380,216 @@ mod order_reader_tests {
             }
         }
 
-        /// The account summary stays live after its listing, so only its `End` item ends the
-        /// read; one that stops before it is not a whole balance set.
-        #[test]
-        fn an_account_summary_read_needs_its_end_item() {
-            use ibapi::accounts::{AccountSummary, AccountSummaryResult};
+        fn account_row(account: &str, key: &str, currency: &str) -> AccountMultiValue {
+            AccountMultiValue {
+                account: account.to_string(),
+                key: key.to_string(),
+                value: "100".to_string(),
+                currency: currency.to_string(),
+                ..AccountMultiValue::default()
+            }
+        }
 
-            let row = |tag: &str, currency: &str| {
-                Ok(SubscriptionItem::Data(AccountSummaryResult::Summary(
-                    AccountSummary {
-                        account: "DU1".to_string(),
-                        tag: tag.to_string(),
-                        value: "100".to_string(),
-                        currency: currency.to_string(),
-                    },
-                )))
+        /// An account's values stay live after their listing, so only its `End` item ends the
+        /// read; one that stops, stalls, drops or fails before it is not a whole listing.
+        #[test]
+        fn an_account_values_read_needs_its_end_item() {
+            let row = |key: &str| {
+                Ok(SubscriptionItem::Data(
+                    AccountUpdateMulti::AccountMultiValue(account_row("DU1", key, "USD")),
+                ))
             };
-            let summary = || row("TotalCashBalance", "USD");
-            let read = |items| {
-                read_account_summary(
+            let end = || Ok(SubscriptionItem::Data(AccountUpdateMulti::End));
+            let read = |items, stalls, connected: bool| {
+                let mut keys = Vec::new();
+                read_account_values(
+                    "ledger of DU1",
+                    Duration::from_millis(40),
+                    || connected,
+                    subscription(items, stalls),
+                    |row| keys.push(row.key.clone()),
+                )
+                .map(|()| keys)
+            };
+
+            // Rows after the end are updates to the listing, not part of it.
+            assert_eq!(
+                read(vec![row("a"), row("b"), end(), row("c")], false, true),
+                Ok(vec!["a".to_string(), "b".to_string()])
+            );
+            let cut_short = read(vec![row("a")], false, true);
+            assert!(
+                matches!(&cut_short, Err(UnindexedClientError::Internal(e)) if e.contains("DU1")),
+                "{cut_short:?}"
+            );
+            assert_eq!(
+                read(vec![row("a")], true, true),
+                Err(ConnectivityError::Timeout.into())
+            );
+            let dropped = read(vec![row("a")], false, false);
+            assert!(
+                matches!(
+                    dropped,
+                    Err(UnindexedClientError::Connectivity(
+                        ConnectivityError::Socket(_)
+                    ))
+                ),
+                "{dropped:?}"
+            );
+            let refused = read(vec![row("a"), Err(ibapi::Error::Shutdown)], false, true);
+            assert!(
+                matches!(refused, Err(UnindexedClientError::Internal(_))),
+                "{refused:?}"
+            );
+        }
+
+        /// Each account needs a cash balance of its own: another account's does not stand in for
+        /// it, nor does a row without cash.
+        #[test]
+        fn every_account_needs_a_cash_row() {
+            let (one, two) = (AccountId("DU1".into()), AccountId("DU2".into()));
+            let mut aggregator = BalanceAggregator::new();
+            aggregator.process_ledger(&account_row("DU1", "TotalCashBalance", "USD"));
+            aggregator.process_ledger(&account_row("DU2", "ExchangeRate", "USD"));
+            aggregator.process_account(&account_row("DU2", "AvailableFunds", "USD"));
+
+            assert_eq!(require_cash_row(&aggregator, &one), Ok(()));
+            let missing = require_cash_row(&aggregator, &two);
+            assert!(
+                matches!(&missing, Err(UnindexedClientError::Internal(e)) if e.contains("DU2")),
+                "{missing:?}"
+            );
+
+            // The ledger's total alone is a cash balance, in no currency that is held.
+            aggregator.process_ledger(&account_row("DU2", "$LEDGER-TotalCashBalance", "BASE"));
+            assert_eq!(require_cash_row(&aggregator, &two), Ok(()));
+            assert_eq!(aggregator.to_balances(Timestamp::now()).len(), 1);
+        }
+
+        /// Each account's cash comes from its ledger-only listing and its `AvailableFunds` from the
+        /// other, and every account must be read whole.
+        #[test]
+        fn balances_come_from_two_listings_of_every_account() {
+            let row = |account: &str, key: &str, value: &str| {
+                Ok(SubscriptionItem::Data(
+                    AccountUpdateMulti::AccountMultiValue(AccountMultiValue {
+                        value: value.to_string(),
+                        ..account_row(account, key, "USD")
+                    }),
+                ))
+            };
+            let end = || Ok(SubscriptionItem::Data(AccountUpdateMulti::End));
+            let accounts = [AccountId("DU1".into()), AccountId("DU2".into())];
+            // `cash` is the key of the second account's cash row, and the flags say whether its
+            // listings end.
+            let calls = std::cell::RefCell::new(Vec::new());
+            let read = |cash: &str, ledger_ends: bool, values_end: bool| {
+                read_balances(
+                    &accounts,
                     Duration::from_millis(40),
                     || true,
-                    subscription(items, false),
+                    |_, account, ledger_only| {
+                        let id = account.0.as_str();
+                        let second = id == "DU2";
+                        let (mut items, ends) = match ledger_only {
+                            LedgerOnly::Yes => (
+                                vec![
+                                    row(id, if second { cash } else { "TotalCashBalance" }, "1000"),
+                                    row(id, "ExchangeRate", "1"),
+                                    row(id, "AccruedCash", "3"),
+                                ],
+                                ledger_ends,
+                            ),
+                            // Unprefixed, the account's own accrual reads like the ledger's.
+                            LedgerOnly::No => (
+                                vec![
+                                    row(id, "AvailableFunds", if second { "20" } else { "500" }),
+                                    row(id, "AccruedCash", "77"),
+                                    row(id, "TotalCashBalance", "1000"),
+                                    row(id, "ExchangeRate", "1"),
+                                ],
+                                values_end,
+                            ),
+                        };
+                        if ends || !second {
+                            items.push(end());
+                        }
+                        calls.borrow_mut().push((id.to_string(), "request"));
+                        let mut next = subscription(items, false);
+                        let (calls, id) = (&calls, id.to_string());
+                        Ok(move |timeout| {
+                            calls.borrow_mut().push((id.clone(), "read"));
+                            next(timeout)
+                        })
+                    },
                 )
             };
 
-            let balances = read(vec![
-                summary(),
-                Ok(SubscriptionItem::Data(AccountSummaryResult::End)),
-            ])
-            .unwrap()
-            .to_balances(Timestamp::now());
+            let before = Timestamp::now();
+            let balances = read("TotalCashBalance", true, true).unwrap();
             assert_eq!(balances.len(), 1, "{balances:?}");
-            // The ledger's total alone is a cash balance, in no currency that is held.
-            let base_only = read(vec![
-                row("TotalCashBalance", "BASE"),
-                Ok(SubscriptionItem::Data(AccountSummaryResult::End)),
-            ])
-            .unwrap()
-            .to_balances(Timestamp::now());
-            assert!(base_only.is_empty(), "{base_only:?}");
-            // Rows, but none that gives a cash balance: not an account that holds nothing.
-            let no_cash = read(vec![
-                row("AvailableFunds", "USD"),
-                Ok(SubscriptionItem::Data(AccountSummaryResult::End)),
-            ]);
-            assert!(
-                matches!(no_cash, Err(UnindexedClientError::Internal(_))),
-                "{no_cash:?}"
+            let usd = &balances[0];
+            assert_eq!(
+                (usd.balance.total, usd.balance.free, usd.balance.accrued),
+                (dec!(2000), dec!(520), Some(dec!(6)))
             );
-            let cut_short = read(vec![summary()]);
+            assert!(before <= usd.time_exchange && usd.time_exchange <= Timestamp::now());
+            // Both listings of an account are requested before either is read.
+            for account in ["DU1", "DU2"] {
+                let calls = calls.borrow();
+                let of_account = calls.iter().filter(|(id, _)| id == account);
+                let first: Vec<_> = of_account.map(|(_, call)| *call).take(3).collect();
+                assert_eq!(first, ["request", "request", "read"], "{account}");
+            }
+
+            for (what, result) in [
+                ("no cash row", read("NetLiquidation", true, true)),
+                ("ledger cut short", read("TotalCashBalance", false, true)),
+                ("values cut short", read("TotalCashBalance", true, false)),
+            ] {
+                assert!(
+                    matches!(&result, Err(UnindexedClientError::Internal(e)) if e.contains("DU2")),
+                    "{what}: {result:?}"
+                );
+            }
+        }
+
+        /// Only an account that lists no `AvailableFunds` is warned about, and its balances are
+        /// read all the same.
+        #[test]
+        fn an_account_without_available_funds_is_warned_about() {
+            let (log, _guard) = crate::test_log::capture_warnings();
+            let accounts = [AccountId("DU1".into()), AccountId("DU2".into())];
+            let balances = read_balances(
+                &accounts,
+                Duration::from_millis(40),
+                || true,
+                |_, account, ledger_only| {
+                    let id = account.0.as_str();
+                    let keys: &[&str] = match ledger_only {
+                        LedgerOnly::Yes => &["TotalCashBalance", "ExchangeRate"],
+                        LedgerOnly::No if id == "DU1" => &["AvailableFunds"],
+                        LedgerOnly::No => &["NetLiquidation"],
+                    };
+                    let rows = keys.iter().map(|key| {
+                        AccountUpdateMulti::AccountMultiValue(account_row(id, key, "USD"))
+                    });
+                    let items = rows
+                        .chain([AccountUpdateMulti::End])
+                        .map(|update| Ok(SubscriptionItem::Data(update)))
+                        .collect();
+                    Ok(subscription(items, false))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(balances.len(), 1, "{balances:?}");
+            let log = log.text();
+            let warnings: Vec<_> = log.lines().collect();
+            assert_eq!(warnings.len(), 1, "{log}");
             assert!(
-                matches!(cut_short, Err(UnindexedClientError::Internal(_))),
-                "{cut_short:?}"
+                warnings[0].contains("no AvailableFunds") && warnings[0].contains("DU2"),
+                "{log}"
             );
         }
 
