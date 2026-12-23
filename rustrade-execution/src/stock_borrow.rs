@@ -24,12 +24,21 @@ use thiserror::Error;
 /// stock. Each charge is debited in cash from the asset the stock is quoted in, and reported as a
 /// [`CashFlowKind::BorrowFee`](crate::cash_flow::CashFlowKind::BorrowFee) naming the stock.
 ///
+/// # Which short is charged
+/// The short held **across** the boundary. One bought back at the boundary instant is still charged
+/// for it, and one opened at that instant is not: at any instant the venue charges what is due
+/// before it fills anything. No boundary before the venue's clock first moves is charged.
+///
 /// # Contract
 /// - [`stocks`](Self::stocks) names every stock the model charges. The venue reads it once, when it
 ///   is given the model, and never asks for a charge on any other.
 /// - `next_boundary` must return an instant strictly after `after`, or `None` when the stock has no
 ///   boundary. A boundary at or before `after` would charge one instant forever, so the venue
 ///   **panics** on one.
+/// - Boundaries are a fixed schedule, whatever instant they are asked from: where
+///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` up to
+///   `b`. One counted from `after`, such as `after` plus an hour, moves each time the clock does,
+///   and may never be charged.
 /// - A charge's [`fee`](StockBorrowCharge::fee) must not be negative: a borrow fee is never paid to
 ///   the borrower. The venue **panics** on a negative one.
 /// - Every method must be a pure function of its arguments: the venue may ask for the same boundary
@@ -50,10 +59,12 @@ pub trait StockBorrowModel: Debug + Send + Sync {
     /// The first boundary strictly after `after` at which a short in `stock` is charged, or `None`
     /// if there is none.
     ///
-    /// The venue also asks this of a stock not among [`stocks`](Self::stocks) when it has a
-    /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider): at each boundary
-    /// answered it charges nothing, but warns if the provider says the stock is not easy to
-    /// borrow. `None` there means the venue never checks.
+    /// # A stock not among [`stocks`](Self::stocks)
+    /// The venue also asks about an asset the account borrows that none of them is charged for,
+    /// when it has a [`ShortabilityProvider`](crate::shortability::ShortabilityProvider). It asks
+    /// about the first instrument, by name, that borrows the asset. At each boundary answered it
+    /// charges nothing, but warns if the provider says any instrument that borrows the asset is
+    /// not easy to borrow. `None` means it never checks, so answer for any stock to be warned.
     fn next_boundary(&self, stock: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp>;
 
     /// What `short`, held at `boundary`, is charged there.

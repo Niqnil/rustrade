@@ -1855,6 +1855,10 @@ impl SimulatedVenue {
     ///
     /// Asked on the arrival of every order that would open or increase a short, as described in
     /// the type's `# Locates and the short-sale restriction`.
+    ///
+    /// # Panics
+    /// If a configured [`MarginInterestModel`] or [`StockBorrowModel`] breaks its contract with a
+    /// boundary not after the instant it was asked from, for a loan the account already owes.
     #[must_use]
     pub fn with_shortability(mut self, provider: Arc<dyn ShortabilityProvider>) -> Self {
         self.shortability = Some(provider);
@@ -1864,8 +1868,8 @@ impl SimulatedVenue {
 
     /// The next instant at which this venue has something to do of its own accord: an open order
     /// reaching its deadline, a holding-cost boundary of a position it holds, an interest boundary
-    /// of a loan it made, a stock borrow fee's cutoff while it has lent stock, an option it lists
-    /// expiring, or an [expiry sell-out](MockExecutionConfig::expiry_sell_out) check.
+    /// of a loan it made, a stock borrow model's boundary while it has lent stock, an option it
+    /// lists expiring, or an [expiry sell-out](MockExecutionConfig::expiry_sell_out) check.
     ///
     /// For a driver with a timeline of its own, such as `SimRunner`, which moves the clock to this
     /// instant so that an expiry or a charge happens when it is due rather than when the next

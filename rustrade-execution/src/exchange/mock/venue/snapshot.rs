@@ -61,7 +61,7 @@ use thiserror::Error;
 ///
 /// # What it does not hold
 /// - **The configuration**, and the models set by builder methods (holding costs, margin interest,
-///   a stock borrow fee, a fill model, shortability, a session calendar): code, not data. Restore
+///   a stock borrow model, a fill model, shortability, a session calendar): code, not data. Restore
 ///   with the configuration and models the venue ran with. A changed fee model or interest model
 ///   applies from the restore on. A changed session calendar applies to day orders accepted after
 ///   the restore: one the snapshot holds keeps the deadline it was given, which the snapshot
