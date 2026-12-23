@@ -682,9 +682,9 @@ pub struct BorrowReject {
     pub message: String,
     /// How much more the venue could still have lent, in the units the order was sized in, where
     /// known: for a short sale, the most a smaller order could have sold short; for a spot margin
-    /// sell, the most it could have borrowed, on top of whatever free base the account holds. For
-    /// an amend, it is what is left beyond what the order already takes as it rests. Set by the
-    /// simulated venue; no live client reports it yet.
+    /// sell, the most it could have borrowed, on top of whatever free base the account holds and no
+    /// resting sell will take. For an amend, it is what is left beyond what the order already takes
+    /// as it rests. Set by the simulated venue; no live client reports it yet.
     pub available: Option<Decimal>,
 }
 

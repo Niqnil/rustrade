@@ -5843,7 +5843,8 @@ impl SimulatedVenue {
     /// an order spends that before it borrows. Resting orders need no adjustment: what they
     /// borrowed when placed is in the debt, and what they hold is still in the equity. The
     /// exception is a sell seeded through `initial_state`, which holds nothing: what it would
-    /// borrow at its fill counts against what the provider leaves.
+    /// borrow at its fill counts against what the provider leaves, and free base it will take is
+    /// not there for another order to sell on top of this figure.
     ///
     /// # Valued without an order's market
     /// The query carries no market snapshot, so only the markets this venue holds value the
@@ -5949,8 +5950,8 @@ impl SimulatedVenue {
                     free: self.account.free(base),
                     borrowed: self.account.borrowed(base),
                 };
-                let BaseStock { borrowed, .. } = resting
-                    .after_selling(&self.unheld_sells(config, base), config.min_borrow(base));
+                let BaseStock { borrowed, .. } =
+                    resting.after_unheld(&self.unheld_sells(base), config, base);
                 available.map(|available| (available - borrowed).max(Decimal::ZERO))
             }
             Err(_) => Some(Decimal::ZERO),
@@ -8244,13 +8245,12 @@ impl SimulatedVenue {
             Settles::Spot => {
                 let config = self.spot_margin.as_ref()?;
                 let base = &terms.underlying.base;
-                let min_borrow = config.min_borrow(base);
-                let unheld = self.unheld_sells(config, base);
+                let unheld = self.unheld_sells(base);
                 let resting = BaseStock {
                     free: self.account.free(base),
                     borrowed: self.account.borrowed(base),
                 };
-                let before = resting.after_selling(&unheld, min_borrow);
+                let before = resting.after_unheld(&unheld, config, base);
 
                 // An amend frees what the order holds and leaves its loan owed, before the order as
                 // amended takes what it needs: see `commit_afresh`.
@@ -8267,8 +8267,9 @@ impl SimulatedVenue {
                     .into_iter()
                     .filter(|order| !sale.replaces(&order.key.cid))
                     .collect();
-                let accepted = BaseStock { free, ..resting }.sell(sale.quantity, min_borrow);
-                let after = accepted.after_selling(&others, min_borrow);
+                let accepted =
+                    BaseStock { free, ..resting }.sell(sale.quantity, config.min_borrow(base));
+                let after = accepted.after_unheld(&others, config, base);
                 if accepted.borrowed > resting.borrowed || after.borrowed > before.borrowed {
                     return Some(Short::Borrows {
                         before: before.borrowed,
@@ -8285,41 +8286,34 @@ impl SimulatedVenue {
         }
     }
 
-    /// The resting spot sells of `base` that hold nothing yet and will borrow what they lack when
-    /// they fill, in the order they are taken to fill: best price first, then earliest first.
+    /// The resting spot sells of `base` that hold nothing yet, and take it only when they fill, in
+    /// the order they are taken to fill: best price first, and at one price in the book's order.
     ///
     /// Those are the ones seeded through `initial_state`. A sell this venue booked holds its base,
-    /// borrowed when it was placed if need be, so `free` and the loan already show it. None where
-    /// the venue's default effect, which a seeded order takes, does not borrow, and none without a
-    /// price, since nothing ever fills one.
-    fn unheld_sells(&self, config: &SpotMarginConfig, base: &AssetNameExchange) -> Vec<&OpenOrder> {
-        if config.margin_effect() != MarginEffect::Borrow {
-            return Vec::new();
-        }
-        let mut unheld: Vec<&OpenOrder> = self
-            .account
-            .orders()
+    /// borrowed when it was placed if need be, so `free` and the loan already show it. One with no
+    /// price is left out, since nothing ever fills it.
+    fn unheld_sells(&self, base: &AssetNameExchange) -> Vec<&OpenOrder> {
+        let orders = self.account.orders();
+        let instruments: BTreeSet<&InstrumentNameExchange> = orders
             .iter_unreserved()
-            .filter(|order| {
-                order.side == Side::Sell
-                    && order.price.is_some()
-                    && self
-                        .find_instrument_data(&order.key.instrument)
-                        .is_ok_and(|instrument| {
-                            matches!(instrument.kind, InstrumentKind::Spot)
-                                && instrument.underlying.base == *base
-                        })
+            .filter(|order| order.side == Side::Sell)
+            .map(|order| &order.key.instrument)
+            .filter(|instrument| {
+                self.find_instrument_data(instrument)
+                    .is_ok_and(|instrument| {
+                        matches!(instrument.kind, InstrumentKind::Spot)
+                            && instrument.underlying.base == *base
+                    })
             })
             .collect();
-        // With a minimum borrow the total depends on the order, and the book iterates in none.
-        unheld.sort_unstable_by(|a, b| {
-            (a.price, a.state.time_exchange, &a.key.cid).cmp(&(
-                b.price,
-                b.state.time_exchange,
-                &b.key.cid,
-            ))
-        });
-        unheld
+        let mut unheld: Vec<&RestingOrder> = instruments
+            .into_iter()
+            .flat_map(|instrument| orders.resting_entries(instrument, Side::Sell))
+            .filter(|resting| resting.reservation.is_none())
+            .collect();
+        // Stable, so it only merges the instruments: each one's orders keep the book's order.
+        unheld.sort_by_key(|resting| (resting.order.price, resting.queued_at()));
+        unheld.into_iter().map(|resting| &resting.order).collect()
     }
 
     /// Refuses an order that would open or increase a short which the configured
@@ -11267,9 +11261,20 @@ impl BaseStock {
         }
     }
 
-    /// Once each of `orders` has filled, in turn and whole.
-    fn after_selling(self, orders: &[&OpenOrder], min_borrow: Decimal) -> Self {
-        orders.iter().fold(self, |stock, order| {
+    /// Once each of `unheld`, the sells of `base` that hold nothing yet, has filled, in turn and
+    /// whole. Unchanged where the default effect of `config`, which such an order takes, does not
+    /// borrow: it then sells only what is free.
+    fn after_unheld(
+        self,
+        unheld: &[&OpenOrder],
+        config: &SpotMarginConfig,
+        base: &AssetNameExchange,
+    ) -> Self {
+        if config.margin_effect() != MarginEffect::Borrow {
+            return self;
+        }
+        let min_borrow = config.min_borrow(base);
+        unheld.iter().fold(self, |stock, order| {
             stock.sell(remaining(order), min_borrow)
         })
     }

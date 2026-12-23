@@ -590,6 +590,49 @@ fn a_sell_cannot_use_a_loan_a_seeded_sell_has_not_taken() {
     assert_eq!(borrowed(&venue), d("1"));
 }
 
+/// Seeded sells at one price fill in the order they were listed, which is not their ids'.
+#[test]
+fn seeded_sells_at_one_price_borrow_in_the_books_order() {
+    let config = with_min_borrow(margin_config("0.5", "1000000", "3"), base(), "1");
+    let mut config = seeding(config, Side::Sell, "1.5", "0");
+    let mut second = config.initial_state.instruments[0].orders[0].clone();
+    second.order.key.cid = ClientOrderId::new("a");
+    second.order.quantity = d("0.5");
+    config.initial_state.instruments[0].orders.push(second);
+    let mut venue = lending_venue(&config, available("3"));
+
+    // The 1.5 takes the 0.5 held and borrows 1, then the 0.5 borrows 1.
+    assert_eq!(capacity(&venue, Side::Sell), Some(d("1")));
+    rise(&mut venue);
+    assert_eq!(borrowed(&venue), d("2"));
+}
+
+/// Base a seeded sell will take is spoken for whether or not that sell can borrow, so selling past
+/// the rest is selling what is owed.
+#[test]
+fn a_restriction_counts_base_a_seeded_sell_will_take() {
+    let seeded = seeding(margin_config("0", "1000000", "3"), Side::Sell, "1", "0");
+    for effect in [MarginEffect::Borrow, MarginEffect::NoSideEffect] {
+        let mut config = seeded.clone();
+        config.spot_margin = Some(SpotMarginConfig::new(quote(), d("3"), effect).unwrap());
+        config.initial_state.balances[0].balance =
+            Balance::new_margin(d("1.5"), d("1.5"), d("1"), Decimal::ZERO);
+        let table = ShortabilityTable::new(Shortability::new()).with_short_sale_restriction(
+            instrument_name(),
+            time(0),
+            time(10),
+        );
+        let mut venue =
+            lending_venue(&config, Shortability::new()).with_shortability(Arc::new(table));
+
+        assert_eq!(
+            borrow_rejection(&sell(&mut venue, "owed", "0.5")).reason,
+            BorrowRejectReason::ShortSaleRestricted,
+            "{effect:?}"
+        );
+    }
+}
+
 /// Each seeded sell borrows for itself, no less than the minimum each time, best price first.
 #[test]
 fn seeded_sells_each_borrow_in_turn() {
