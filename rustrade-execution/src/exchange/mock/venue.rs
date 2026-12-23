@@ -417,8 +417,9 @@ pub enum VenueRegime {
 /// debt it starts from, and are not reported.
 ///
 /// Its loans are free unless it is given a [`MarginInterestModel`] through
-/// [`with_margin_interest`](Self::with_margin_interest). Then each loan is charged when it is
-/// taken, and at each of the model's boundaries while principal is owed in its asset:
+/// [`with_margin_interest`](Self::with_margin_interest). Then each loan is charged when the
+/// model says: when it is taken, at each of the model's boundaries while principal is owed in its
+/// asset, or both:
 /// - **At borrow**, on the amount lent, when the order that borrows is accepted. The balance the
 ///   order restates includes the interest. The [`AccountEventKind::CashFlow`] reporting it is
 ///   linked to the order: it carries the loan, lent at the charge, and the order, in
@@ -432,8 +433,8 @@ pub enum VenueRegime {
 ///   the position it belongs to. Its loan keeps the charge's time.
 /// - **At a boundary**, on the principal owed when it falls, as `[balance, cash flow]` stamped at the
 ///   boundary, when a driver moves the clock to or past it, as for holding costs (see
-///   `# Holding costs`). A loan taken at a boundary's instant is charged at borrow, not again at
-///   that boundary.
+///   `# Holding costs`). A loan taken at a boundary's instant is not charged at that
+///   boundary, only at borrow if the model charges there.
 ///
 /// The interest is added to the loan, so `total` and `free` are unchanged and what a fill
 /// delivers repays it first. Each cash flow is a
@@ -1638,8 +1639,8 @@ impl SimulatedVenue {
 
     /// This venue, charging interest on its spot margin loans as `model` says.
     ///
-    /// Each loan is charged when it is taken, on the amount lent, and at each of the model's
-    /// boundaries while the account owes principal in its asset, on that principal, as described
+    /// The model may charge a loan when it is taken, on the amount lent, and at each of its
+    /// boundaries while the account owes principal in the asset, on that principal, as described
     /// on [`MarginInterestModel`]. See the type's `# Spot margin` for how a charge is reported.
     ///
     /// # Panics
@@ -11479,7 +11480,10 @@ mod tests {
             AccrualDays, BorrowFeeModel, DailyAccrual, DayCount, FinancingModel, FinancingRates,
             FundingModel, HoldingCharge, RateSeries, WeekendsOnly,
         },
-        margin::{InterestCharge, InterestSchedule, MarginEffect, PeriodicMarginInterest},
+        margin::{
+            DailyMarginInterest, InterestCharge, InterestSchedule, MarginEffect,
+            PeriodicMarginInterest,
+        },
         order::{
             OrderEvent, OrderKey, TimeInForce,
             id::{ClientOrderId, StrategyId},
@@ -22424,7 +22428,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Margin interest: charged when a loan is taken, then at each boundary while it is open.
+    // Margin interest: charged when a loan is taken, at each boundary while it is open, or both, as
+    // the model says.
     // ---------------------------------------------------------------------------------------
 
     /// 87.6% a year on the Act365 basis is exactly 0.01% an hour.
@@ -23091,6 +23096,87 @@ mod tests {
     #[should_panic(expected = "without MockExecutionConfig::spot_margin")]
     fn a_cash_venue_given_an_interest_model_panics() {
         let _ = make_venue("1", "100000").with_margin_interest(Arc::new(hourly_interest(base())));
+    }
+
+    /// A request-priced margin venue holding 10,000 of quote, charged daily on a quote debit at
+    /// 7.2% a year on Act360 (0.02% a day) at 20:00 New York time, settling at T+1. It has just
+    /// bought 0.4 BTC at 50,000, borrowing 10,000, on Tuesday evening in New York, 2023-11-14.
+    fn margin_venue_owing_quote_daily() -> (SimulatedVenue, OpenOutcome) {
+        let accrual = DailyAccrual::new(
+            Time::constant(20, 0, 0, 0),
+            rustrade_instrument::zone::new_york().clone(),
+            AccrualDays::Settlement {
+                calendar: Arc::new(WeekendsOnly),
+                lag: 1,
+            },
+            DayCount::Act360,
+        );
+        let interest =
+            DailyMarginInterest::new(accrual).with_rates(quote(), RateSeries::constant(d("0.072")));
+        let mut venue = margin_venue("0", "10000", "3").with_margin_interest(Arc::new(interest));
+        advance(&mut venue, time(1));
+        let outcome = venue.open_order(buy_request("0.4", market_prices("50000")));
+        (venue, outcome)
+    }
+
+    #[test]
+    fn a_stock_debit_is_charged_in_arrears_for_the_days_until_it_would_settle() {
+        let (mut venue, bought) = margin_venue_owing_quote_daily();
+        assert!(
+            !bought
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, AccountEventKind::CashFlow(_))),
+            "a daily debit is charged nothing when it is borrowed"
+        );
+
+        let events = venue.advance_time("2023-11-20T20:00:00Z".parse().unwrap());
+        let charged = charges(&events)
+            .into_iter()
+            .map(|(_, flow)| (flow.time_exchange.to_string(), flow.amount))
+            .collect::<Vec<_>>();
+
+        // Bought on Tuesday, so owed from Wednesday, when it settles. Thursday's debit settles on
+        // Friday and is owed until Monday. No cutoff at the weekend.
+        assert_eq!(
+            charged,
+            [
+                ("2023-11-15T01:00:00Z".to_string(), d("-2")),
+                ("2023-11-16T01:00:00Z".to_string(), d("-2")),
+                ("2023-11-17T01:00:00Z".to_string(), d("-6")),
+                ("2023-11-18T01:00:00Z".to_string(), d("-2")),
+            ]
+        );
+        assert_eq!(
+            charges(&events)[3]
+                .0
+                .balance
+                .margin
+                .map(|debt| debt.interest),
+            Some(d("12")),
+            "each charge is owed on top of the principal, which alone is charged"
+        );
+    }
+
+    #[test]
+    fn a_stock_debit_repaid_before_the_cutoff_costs_nothing() {
+        let (mut venue, _) = margin_venue_owing_quote_daily();
+
+        let sold = venue.open_order(with_effect(
+            sell_request("0.4", market_prices("50000")),
+            MarginEffect::Repay,
+        ));
+
+        assert_eq!(
+            filled_received(&sold).balance,
+            Balance::new_margin(d("10000"), d("10000"), Decimal::ZERO, Decimal::ZERO)
+        );
+        assert_eq!(venue.next_deadline(), None);
+        assert!(
+            venue
+                .advance_time("2023-11-20T20:00:00Z".parse().unwrap())
+                .is_empty()
+        );
     }
 
     /// A model that breaks its contract: `boundary` returns the instant it is asked from, and
