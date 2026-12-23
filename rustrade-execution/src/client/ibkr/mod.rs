@@ -7554,6 +7554,45 @@ mod order_reader_tests {
             }
         }
 
+        /// Only an account that lists no `AvailableFunds` is warned about, and its balances are
+        /// read all the same.
+        #[test]
+        fn an_account_without_available_funds_is_warned_about() {
+            let (log, _guard) = crate::test_log::capture_warnings();
+            let accounts = [AccountId("DU1".into()), AccountId("DU2".into())];
+            let balances = read_balances(
+                &accounts,
+                Duration::from_millis(40),
+                || true,
+                |_, account, ledger_only| {
+                    let id = account.0.as_str();
+                    let keys: &[&str] = match ledger_only {
+                        LedgerOnly::Yes => &["TotalCashBalance", "ExchangeRate"],
+                        LedgerOnly::No if id == "DU1" => &["AvailableFunds"],
+                        LedgerOnly::No => &["NetLiquidation"],
+                    };
+                    let rows = keys.iter().map(|key| {
+                        AccountUpdateMulti::AccountMultiValue(account_row(id, key, "USD"))
+                    });
+                    let items = rows
+                        .chain([AccountUpdateMulti::End])
+                        .map(|update| Ok(SubscriptionItem::Data(update)))
+                        .collect();
+                    Ok(subscription(items, false))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(balances.len(), 1, "{balances:?}");
+            let log = log.text();
+            let warnings: Vec<_> = log.lines().collect();
+            assert_eq!(warnings.len(), 1, "{log}");
+            assert!(
+                warnings[0].contains("no AvailableFunds") && warnings[0].contains("DU2"),
+                "{log}"
+            );
+        }
+
         fn listed(api_client_id: i32, order_id: i32, order: ibapi::orders::Order) -> Orders {
             Orders::OpenOrder(OrderData {
                 contract: Contract {
