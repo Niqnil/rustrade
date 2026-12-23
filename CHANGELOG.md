@@ -34,8 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   except that they follow the environment's proxy variables and the socket does not.
 - **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
-  SEC EDGAR reader does for its releases, so releases from another source can be timed the same
-  way before they are merged with those. Early closes are not known to it.
+  SEC EDGAR reader does by default for its releases, so releases from another source can be timed
+  the same way before they are merged with those. Early closes are not known to it.
+- **Earnings releases timed against the day's actual session** (`rustrade-data`, #1312).
+  `ReleaseTiming::from_session_calendar` places a release's instant against the session a
+  `SessionCalendar` gives for its day, so a release after an early close is `AfterClose`, where the
+  fixed 09:30 to 16:00 said `DuringSession`. So is one on a day with no session, whatever the time.
+  `SecEdgarClient::with_session_calendar` times the client's releases that way; without a calendar
+  it keeps the fixed hours. A calendar that cannot answer for a release's day fails the read with
+  the new `SecEdgarError::SessionCalendar`, and one that does not keep New York time is refused.
 - **Network options: a local address, a caller's TLS and a connect timeout**
   (`rustrade-integration`, #1291, #1292, #1309). `protocol::network::NetworkOptions` holds a local
   address to connect from, for a venue that accepts an API key only from listed addresses; a

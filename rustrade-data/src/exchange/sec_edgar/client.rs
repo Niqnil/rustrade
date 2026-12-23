@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
+use rustrade_instrument::calendar::SessionCalendar;
 use rustrade_integration::error::message_with_causes;
 use rustrade_integration::protocol::network::NetworkOptions;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -43,6 +44,12 @@ const DEFAULT_REQUESTS_PER_SECOND: NonZeroU32 = match NonZeroU32::new(9) {
 /// holiday put up to four calendar days between them; the rest is margin for closures. Releases
 /// whose 8-K is dated later than this after the requested range are not read.
 const MAX_FILING_LAG: SignedDuration = SignedDuration::from_hours(192);
+
+/// Noon UTC on 2026-01-15 and on 2026-07-15: New York's standard and its daylight time.
+const NEW_YORK_PROBES: [Timestamp; 2] = [
+    Timestamp::constant(1_768_478_400, 0),
+    Timestamp::constant(1_784_116_800, 0),
+];
 
 /// The period [`SEC_MAX_REQUESTS_PER_SECOND`] and the client's pace count over.
 const SECOND: Duration = Duration::from_secs(1);
@@ -77,6 +84,8 @@ pub struct SecEdgarClient {
     www_url: String,
     data_url: String,
     pacer: Arc<Pacer>,
+    /// Times releases against each day's session; `None` for the fixed 09:30 to 16:00.
+    calendar: Option<Arc<dyn SessionCalendar>>,
 }
 
 impl SecEdgarClient {
@@ -101,6 +110,40 @@ impl SecEdgarClient {
             www_url: DEFAULT_WWW_URL.to_owned(),
             data_url: DEFAULT_DATA_URL.to_owned(),
             pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
+            calendar: None,
+        })
+    }
+
+    /// The same client timing each release against the session `calendar` gives for its day
+    /// ([`ReleaseTiming::from_session_calendar`]), in place of a fixed 09:30 to 16:00
+    /// ([`ReleaseTiming::from_new_york_time`]). A release after an early close, or at any time on
+    /// a weekend or a holiday, is then [`ReleaseTiming::AfterClose`].
+    ///
+    /// Give the regular session of the US equity exchanges, with their holidays and early closes
+    /// for every date asked for. The client can tell neither a missing holiday nor a missing early
+    /// close: a calendar that does not list one times that day's releases as on a regular day.
+    ///
+    /// # Errors
+    /// [`SecEdgarError::InvalidInput`] if the calendar's zone does not keep New York time, by
+    /// which releases are dated. It is compared at one winter and one summer instant of 2026, so a
+    /// zone that differs from New York only at other times is not detected.
+    pub fn with_session_calendar(
+        self,
+        calendar: Arc<dyn SessionCalendar>,
+    ) -> Result<Self, SecEdgarError> {
+        // Compared by the wall clock in winter and in summer, not by name, which has aliases.
+        let keeps_new_york_time = NEW_YORK_PROBES
+            .into_iter()
+            .all(|at| calendar.zone().to_datetime(at) == new_york::wall_clock(at));
+        if !keeps_new_york_time {
+            return Err(SecEdgarError::invalid_input(format!(
+                "the session calendar's zone, {:?}, does not keep New York time",
+                calendar.zone()
+            )));
+        }
+        Ok(Self {
+            calendar: Some(calendar),
+            ..self
         })
     }
 
@@ -235,6 +278,9 @@ impl SecEdgarClient {
     /// - [`SecEdgarError::SuccessionGap`] if the range starts before one of `ciks` filed a
     ///   succession notice, and none of `ciks` has a quarterly or annual report filed before it:
     ///   the releases before it are under a CIK not passed. With several, it names the earliest.
+    /// - [`SecEdgarError::SessionCalendar`] if a calendar is set
+    ///   ([`with_session_calendar`](Self::with_session_calendar)) and cannot say what session the
+    ///   day of a release in the range has.
     /// - [`SecEdgarError::ForeignPrivateIssuer`] if the companies file 20-F, 40-F and 6-K
     ///   reports, naming the first of `ciks` that does.
     /// - Any request's error.
@@ -322,11 +368,20 @@ impl SecEdgarClient {
             if date < from || date > to {
                 continue;
             }
+            let timing = match &self.calendar {
+                Some(calendar) => ReleaseTiming::from_session_calendar(known_at, calendar.as_ref())
+                    .map_err(|source| SecEdgarError::SessionCalendar {
+                        accession_number: filing.accession_number.clone(),
+                        released_at: known_at,
+                        source,
+                    })?,
+                None => ReleaseTiming::from_new_york_time(local.time()),
+            };
             releases.push(EarningsRelease::new(
                 symbol.clone(),
                 period_end,
                 date,
-                ReleaseTiming::from_new_york_time(local.time()),
+                timing,
                 ReleaseStatus::Reported,
                 known_at,
                 ReleaseSource::new(EarningsProvider::SecEdgar, observed_at)
@@ -413,6 +468,7 @@ impl std::fmt::Debug for SecEdgarClient {
             .field("www_url", &self.www_url)
             .field("data_url", &self.data_url)
             .field("pacer", &self.pacer)
+            .field("calendar", &self.calendar)
             .finish_non_exhaustive()
     }
 }
