@@ -308,9 +308,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Option chains.** `fetch_option_chain` with an exchange set is now answered for a futures
     underlying only; for any other it fails with `DataError::Socket` and sends nothing, where
     `ibapi` 5 returned an empty chain.
-- **A simulated venue gives no price to a taker on the side a one-sided book lacks**
-  (`rustrade-execution`, #1294). A book that quotes offers and no bids has no one to sell to, and the last price says
-  only what traded before. Until now a market sell against it filled at the last price under
+- **BREAKING: A simulated venue gives no price to a taker on the side a one-sided book lacks**
+  (`rustrade-execution`, #1294). Backtest results can change where a book quotes one side only. A
+  book that quotes offers and no bids has no one to sell to, and the last price says only what
+  traded before. Until now a market sell against it filled at the last price under
   `SimFillConfig::BidAsk`, and under `Midpoint` and `LastPrice`, and a sell limit at or below the
   last price counted as marketable and filled. The venue now decides that before asking any fill
   model, custom ones included:
@@ -355,7 +356,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CA certificate** (a minimal container image) now fails every `wss://` connect with a TLS error,
   as its REST requests already did: install the system's CA bundle, or pass a TLS configuration
   with `NetworkOptions::with_tls`.
-- **Breaking: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
+- **BREAKING: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
 - **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
@@ -379,8 +380,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `alpaca_broker-spy261218c00580000`, is kept as given; before, any name holding `_`, `-` or a
   digit was copied. The name produced is unchanged for every input.
 
-- **BREAKING:** `client::ibkr::order::OrderContext` has a new `algo` field (`IbAlgoFields`, the
-  algo as IB names it), so a struct literal of it needs one.
+- **BREAKING: `client::ibkr::order::OrderContext` has a new `algo` field** (`rustrade-execution`,
+  feature `ibkr`, #882), an `IbAlgoFields`: the algo as IB names it. A struct literal of it needs
+  one.
 
 - **BREAKING: Binance's historical klines client follows the IP's request weight, and tells an IP
   ban from a throttle** (`rustrade-data`, #1260). `BinanceHistoricalClient` now keeps a
@@ -551,8 +553,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
   only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
   lacked filled in from it. A book stamped at or after the close now gives the sides even with one
-  side or neither: a side it has stands, and a side it lacks stays missing. `BidAskFillModel` still falls back to
-  the last price for a missing side (#1294).
+  side or neither: a side it has stands, and a side it lacks stays missing. A taker on the missing
+  side gets no price (#1294).
 
 ## [0.25.0] - 2026-12-15
 
