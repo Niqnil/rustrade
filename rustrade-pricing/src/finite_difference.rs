@@ -1723,6 +1723,40 @@ mod tests {
     }
 
     #[test]
+    fn puts_with_two_exercise_boundaries_match_published_prices() {
+        // q < r < 0, strike 100. The reference prices come from another scheme (TR-BDF2, each step
+        // solved exactly by policy iteration) and are published to three decimals. At the longest
+        // life of each set the two boundaries have met, so early exercise only starts to pay later
+        // in the option's life.
+        let cases = [
+            // (volatility, rate, yield, years, spot, European, American)
+            (0.08, -0.005, -0.01, 10.0, 100.0, 8.368, 8.598),
+            (0.08, -0.005, -0.01, 10.0, 120.0, 2.886, 2.952),
+            (0.08, -0.005, -0.01, 15.0, 100.0, 9.988, 10.287),
+            (0.08, -0.005, -0.01, 15.0, 120.0, 4.295, 4.410),
+            (0.08, -0.005, -0.01, 20.0, 100.0, 11.337, 11.684),
+            (0.08, -0.005, -0.01, 20.0, 120.0, 5.527, 5.687),
+            (0.22, -0.01, -0.03, 3.0, 100.0, 13.062, 13.321),
+            (0.22, -0.01, -0.03, 3.0, 120.0, 6.979, 7.102),
+            (0.22, -0.01, -0.03, 5.0, 100.0, 16.405, 16.763),
+            (0.22, -0.01, -0.03, 5.0, 120.0, 10.312, 10.525),
+            (0.22, -0.01, -0.03, 7.0, 100.0, 19.082, 19.494),
+            (0.22, -0.01, -0.03, 7.0, 120.0, 13.035, 13.315),
+        ];
+        let fine = FiniteDifferenceModel::new(1600, 800).unwrap();
+        for (volatility, rate, dividend_yield, years, spot, european, american) in cases {
+            for (exercise, expected) in [(European, european), (American, american)] {
+                let inputs = OptionInputs::new(Put, exercise, spot, 100.0, years, rate)
+                    .with_dividend_yield(dividend_yield);
+                let price = fine.price(&inputs, volatility).unwrap();
+                let label = format!("{exercise} vol {volatility}, {years} y, spot {spot}");
+                // The published rounding, plus what either grid is still off by.
+                assert_close(price, expected, 1.5e-3, &label);
+            }
+        }
+    }
+
+    #[test]
     fn an_american_price_has_no_seam_where_the_exercise_region_can_start_to_split() {
         // Each case gives the exact solution of the same discrete problem, so the price does not
         // jump where the case changes: across q = 0 at a positive rate, across r = 0 for a put
