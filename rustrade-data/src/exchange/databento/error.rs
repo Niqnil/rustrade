@@ -103,10 +103,11 @@ impl From<DatabentoError> for DataError {
 /// goes through [`file_error`] instead.
 fn classify_error(err: &(dyn StdError + 'static)) -> DatabentoErrorKind {
     match err.downcast_ref::<databento::Error>() {
+        // `AuthTimeout` is settled here because its message says "authentication", which below
+        // means a rejected key.
         Some(
             databento::Error::Io(_)
             | databento::Error::ConnectTimeout(_)
-            // Its message says "authentication", which below means a rejected key.
             | databento::Error::AuthTimeout(_)
             | databento::Error::HeartbeatTimeout(_),
         ) => return DatabentoErrorKind::Network,
