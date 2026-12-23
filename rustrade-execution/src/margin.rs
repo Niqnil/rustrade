@@ -1053,6 +1053,10 @@ impl From<SpotMarginLiquidation> for SpotMarginLiquidationRepr {
 /// - `next_boundary` must return an instant strictly after `after`, or `None` when the model
 ///   never charges the asset at a boundary. A boundary at or before `after` would charge one
 ///   instant forever, so the venue **panics** on one.
+/// - Boundaries are a fixed schedule, whatever instant they are asked from: where
+///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` until
+///   `b`, and a later one at `b`. One counted from `after`, such as `after` plus an hour, moves
+///   each time the clock does, and may never be charged.
 /// - A charge's [`interest`](InterestCharge::interest) must not be negative: interest is owed,
 ///   never paid out. The venue **panics** on a negative one.
 /// - Both methods must be pure functions of their arguments: the venue may ask for the same
@@ -1301,7 +1305,8 @@ impl MarginInterestModel for PeriodicMarginInterest {
 /// - **Which assets.** Only those given rates, usually the account's cash. A loan of any other
 ///   asset, or a cutoff before its series begins, is charged nothing. A venue books a short sale as
 ///   a loan of the shares sold, which a stock broker charges no interest on but may charge a
-///   borrow fee for, so give shares no rates here.
+///   borrow fee for, so give shares no rates here: see
+///   [`StockBorrowFee`](crate::stock_borrow::StockBorrowFee).
 ///
 /// # The cutoff
 /// Give the accrual the time the market's *trade date* ends, not the time its regular session

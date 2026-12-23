@@ -231,7 +231,8 @@ pub enum CashFlowKind {
     BorrowFee {
         /// The fee rate charged, as the venue quotes it: usually annualised.
         rate: Option<Decimal>,
-        /// The quantity borrowed that the fee was charged on.
+        /// The quantity the fee was charged on, in units of what was borrowed. A venue may charge
+        /// for more than was borrowed, such as whole lots.
         quantity: Option<Decimal>,
     },
     /// Interest on borrowed cash or assets.

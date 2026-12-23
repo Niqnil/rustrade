@@ -189,6 +189,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   do. A loan repaid before the cutoff costs nothing. `PeriodicMarginInterest` stays the model for a
   crypto venue's hourly interest. Not modelled: monthly posting, tiered rates, netting the loan
   against free cash, and short sale proceeds held as collateral.
+- **A daily borrow fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowModel` trait says what a short in a
+  stock is charged, and when. The one provided, `StockBorrowFee`, charges cash at a daily cutoff
+  for the shares the account is short, rounded up to whole lots, at a marked-up close times the
+  stock's annualised rate: by default lots of 100 and 102% of the close rounded up to a dollar, as US
+  brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, its rates and a `CloseSeries`,
+  each of which refuses an empty history. Set a model with `SimVenueOptions::with_stock_borrow` or
+  `SimulatedVenue::with_stock_borrow`. Shares borrowed for a sell that has not filled cost
+  nothing. Not modelled: monthly posting, locates and recalls. The new `AccountState::short` gives
+  how much of an asset the account is short.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request
@@ -444,9 +454,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
   are unchanged, so the requests the clients send are too. An application that depends on
   `binance-sdk` directly should move to the same version, so that only one copy is built.
+- **A `HoldingCostModel`'s or `MarginInterestModel`'s boundaries must be a fixed schedule**
+  (`rustrade-execution`, #910), as their contracts now say. A simulated venue could already skip
+  every boundary of a model that counts them from the instant it is asked from, such as an hour
+  after it. The built-in models keep a fixed schedule.
 
 ### Fixed
 
+- **A simulated venue's clock that jumps past an option's expiry charges interest on the loan its
+  delivery took** (`rustrade-execution`, #910). A put exercised without the shares, or a call
+  without the cash, borrows at the expiry. Interest boundaries later in the same `advance_time` or
+  `apply_market` were not charged. A driver that stops at each `next_deadline`, as `SimRunner` does,
+  was not affected.
 - **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
   #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
   bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug

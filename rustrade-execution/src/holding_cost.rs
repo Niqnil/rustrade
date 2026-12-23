@@ -55,6 +55,10 @@ use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
 /// - `next_boundary` must return an instant strictly after `after`, or `None` when the model never
 ///   charges the instrument. A boundary at or before `after` would charge one instant forever, so
 ///   the venue **panics** on one.
+/// - Boundaries are a fixed schedule, whatever instant they are asked from: where
+///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` until
+///   `b`, and a later one at `b`. One counted from `after`, such as `after` plus an hour, moves
+///   each time the clock does, and may never be charged.
 /// - Both methods must be pure functions of their arguments: the venue may ask for the same
 ///   boundary more than once, and charges it once.
 ///
@@ -570,6 +574,10 @@ impl HoldingCostModel for FundingModel {
 ///
 /// Charged as [`CashFlowKind::BorrowFee`], with the rate and the quantity borrowed in units of the
 /// underlying (`|quantity| × contract_size`).
+///
+/// It charges a position, which a simulated venue holds in a CFD. A margin account's short in a
+/// spot stock is a loan of the stock, which a
+/// [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel) charges.
 ///
 /// Its boundaries do not depend on the position's side, so a long in an instrument it has rates
 /// for is still woken for at each cutoff, and charged nothing there.
