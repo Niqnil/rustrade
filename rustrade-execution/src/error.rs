@@ -443,9 +443,10 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     ///
     /// Reported by the Binance margin client, by Binance's code, by the Alpaca client, by the
     /// text of a 403 or 422, and by the
-    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), for a CFD short its
-    /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) does not allow, and for
-    /// a spot margin borrow past an asset's cap
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), for a short its
+    /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) does not allow, a CFD's
+    /// or a spot sell's that borrows on a margin account, and for a spot margin borrow past an
+    /// asset's cap
     /// ([`SpotMarginConfig::with_max_borrow`](crate::margin::SpotMarginConfig::with_max_borrow)).
     /// Other clients report such refusals as [`OrderRejected`](Self::OrderRejected) until their
     /// venue's wording is confirmed.
@@ -681,8 +682,9 @@ pub struct BorrowReject {
     pub message: String,
     /// How much more the venue could still have lent, in the units the order was sized in, where
     /// known: for a short sale, the most a smaller order could have sold short; for a spot margin
-    /// sell, the most it could have borrowed, on top of whatever free base the account holds. Set
-    /// by the simulated venue; no live client reports it yet.
+    /// sell, the most it could have borrowed, on top of whatever free base the account holds and no
+    /// resting sell will take. For an amend, it is what is left beyond what the order already takes
+    /// as it rests. Set by the simulated venue; no live client reports it yet.
     pub available: Option<Decimal>,
 }
 

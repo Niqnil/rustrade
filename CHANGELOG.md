@@ -367,6 +367,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING: `Candle` has a new public field, `spread`** (`rustrade-data`, #1272). Code that
   builds a `Candle` with a struct literal must set it; `spread: None` keeps the old meaning. A
   candle serialised before the field existed still deserialises, with no spread.
+- **A simulated venue asks its shortability provider about a margin account's shorts**
+  (`rustrade-execution`, #910). `SimulatedVenue::with_shortability` covered CFD shorts only, so a
+  spot sell that borrowed its base was always lent it. Such a sell is now refused with
+  `BorrowRejected` when the instrument is not shortable, when it would borrow past what is
+  available, or when a short-sale restriction is in effect and it is marketable, as a CFD short is.
+  `SimulatedVenue::borrow_capacity` counts what the provider leaves for a sell. The new
+  `AccountState::borrowed` gives the principal owed of an asset, without interest.
+- **`BorrowReject::available` on a refused amend is what is left beyond what the order already
+  takes** (`rustrade-execution`, #910). For a CFD sell it used to include the order's own quantity.
+- **BREAKING: `ShortabilityTable::new` takes how to describe an instrument it has no entry for**
+  (`rustrade-execution`, #910), and the table no longer implements `Default`. A gap in the data used
+  to allow every short. Pass `Shortability::new().with_shortable(false)` to refuse one, or
+  `Shortability::new()` to allow it as before.
 - **`IndexedInstruments` lookups no longer scan the collection** (`rustrade-instrument`, #1279).
   `find_instrument`, `find_asset` and `find_exchange` read the index's position, in O(1).
   `find_instrument_index` and `find_asset_index` binary-search, in O(log n), so resolving every

@@ -589,6 +589,26 @@ fn an_exercised_put_without_the_shares_on_a_margin_venue_borrows_them() {
     );
 }
 
+/// A delivery cannot be refused, so it borrows shares the lender says nobody can short.
+#[test]
+fn an_exercised_put_borrows_shares_that_are_not_shortable() {
+    let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
+        config.spot_margin =
+            Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+    })
+    .with_shortability(Arc::new(ShortabilityTable::new(
+        Shortability::new().with_shortable(false),
+    )));
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "1");
+    feed(&mut venue, "80", "20", time(50));
+
+    let events = venue.advance_time(expiry());
+
+    assert_eq!(trades(&events).len(), 2, "{events:?}");
+    assert_eq!(venue.account.borrowed(&spy()), d("100"));
+}
+
 #[test]
 fn a_cash_settled_option_pays_its_intrinsic_value() {
     let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Cash, |_| {});

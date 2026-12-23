@@ -33,7 +33,8 @@ pub struct Shortability {
     /// Whether the venue lists the instrument as easy to borrow, rather than hard to borrow.
     pub easy_to_borrow: Option<bool>,
     /// How much the venue has to lend, in the units an order on the instrument is sized in: its
-    /// total, not what is left after this account's own shorts.
+    /// total, not what is left after this account's own shorts. Spot instruments sharing a base
+    /// asset share what there is of it, so each is given the asset's total.
     pub available: Option<Decimal>,
     /// The annualised fee for borrowing the instrument, as a fraction: `0.05` is 5% a year.
     ///
@@ -123,19 +124,29 @@ pub trait ShortabilityProvider: Debug + Send + Sync {
 /// A [`ShortabilityProvider`] from per-instrument histories: each instrument's [`Shortability`]
 /// as a step function of time, and the windows in which a short-sale restriction is in effect.
 ///
-/// Missing data allows the short: an instrument with no entry, or a time before its first one, is
-/// [`Shortability::new`], with nothing known, and an instrument is unrestricted outside its
-/// windows.
-#[derive(Debug, Clone, Default)]
+/// An instrument with no entry, or a time before its first one, is described by `missing`, which
+/// [`new`](Self::new) takes so that whoever builds the table decides what a gap in the data means.
+/// An entry replaces `missing` whole: a field the entry leaves unknown stays unknown, and an
+/// unknown field allows the short. An instrument is unrestricted outside its windows.
+#[derive(Debug, Clone)]
 pub struct ShortabilityTable {
+    missing: Shortability,
     shortability: FnvHashMap<InstrumentNameExchange, BTreeMap<Timestamp, Shortability>>,
     restrictions: FnvHashMap<InstrumentNameExchange, Vec<(Timestamp, Timestamp)>>,
 }
 
 impl ShortabilityTable {
-    /// An empty table, which allows every short.
-    pub fn new() -> Self {
-        Self::default()
+    /// An empty table, describing as `missing` every instrument with no entry, and every instrument
+    /// before its first one.
+    ///
+    /// - `Shortability::new().with_shortable(false)` refuses a short the table has no data for.
+    /// - [`Shortability::new`], with nothing known, allows it without limit.
+    pub fn new(missing: Shortability) -> Self {
+        Self {
+            missing,
+            shortability: FnvHashMap::default(),
+            restrictions: FnvHashMap::default(),
+        }
     }
 
     /// With `instrument` described by `shortability` from `from` until its next entry. An entry
@@ -184,8 +195,8 @@ impl ShortabilityProvider for ShortabilityTable {
         self.shortability
             .get(instrument)
             .and_then(|series| series.range(..=time).next_back())
-            .map(|(_, shortability)| shortability.clone())
-            .unwrap_or_default()
+            .map_or(&self.missing, |(_, shortability)| shortability)
+            .clone()
     }
 
     fn short_sale_restricted(&self, instrument: &InstrumentNameExchange, time: Timestamp) -> bool {
@@ -257,7 +268,7 @@ mod tests {
             .with_easy_to_borrow(false);
         let closed = Shortability::new().with_shortable(false);
         // Added out of order: the table orders its entries by instant.
-        let table = ShortabilityTable::new()
+        let table = ShortabilityTable::new(Shortability::new())
             .with_shortability(name(), utc("2026-01-03T00:00:00Z"), closed.clone())
             .with_shortability(name(), utc("2026-01-01T00:00:00Z"), hard.clone());
 
@@ -276,9 +287,31 @@ mod tests {
     }
 
     #[test]
+    fn a_table_describes_what_it_has_no_entry_for_as_missing() {
+        let refused = Shortability::new().with_shortable(false);
+        let listed = Shortability::new().with_shortable(true);
+        let first = utc("2026-01-02T00:00:00Z");
+        let table = ShortabilityTable::new(refused.clone()).with_shortability(
+            name(),
+            first,
+            listed.clone(),
+        );
+
+        assert_eq!(table.shortability(&name(), first), listed);
+        assert_eq!(
+            table.shortability(&name(), utc("2026-01-01T23:59:59Z")),
+            refused
+        );
+        assert_eq!(
+            table.shortability(&InstrumentNameExchange::new("MSFT"), first),
+            refused
+        );
+    }
+
+    #[test]
     fn a_later_entry_at_the_same_instant_replaces_the_earlier() {
         let instant = utc("2026-01-01T00:00:00Z");
-        let table = ShortabilityTable::new()
+        let table = ShortabilityTable::new(Shortability::new())
             .with_shortability(name(), instant, Shortability::new().with_shortable(true))
             .with_shortability(name(), instant, Shortability::new().with_shortable(false));
 
@@ -287,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_restriction_is_in_effect_from_its_start_until_just_before_its_end() {
-        let table = ShortabilityTable::new()
+        let table = ShortabilityTable::new(Shortability::new())
             .with_short_sale_restriction(
                 name(),
                 utc("2026-01-01T15:00:00Z"),
@@ -314,7 +347,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "must end after it starts")]
     fn a_restriction_that_ends_before_it_starts_panics() {
-        let _ = ShortabilityTable::new().with_short_sale_restriction(
+        let _ = ShortabilityTable::new(Shortability::new()).with_short_sale_restriction(
             name(),
             utc("2026-01-02T00:00:00Z"),
             utc("2026-01-01T00:00:00Z"),
