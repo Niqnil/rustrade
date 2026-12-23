@@ -739,7 +739,7 @@ fn resting_cfd_quantity(venue: &SimulatedVenue, name: &str) -> Decimal {
 
 #[test]
 fn only_a_raised_or_marketable_cfd_sell_asks_whether_it_may_short() {
-    let table = ShortabilityTable::new()
+    let table = ShortabilityTable::new(Shortability::new())
         .with_shortability(
             cfd_instrument_name(),
             time(0),

@@ -85,7 +85,8 @@ impl SimVenueOptions {
         self
     }
 
-    /// These options, refusing a CFD short that `provider` does not allow.
+    /// These options, refusing a short that `provider` does not allow: a CFD's, or a spot sell's
+    /// that borrows on a margin account.
     #[must_use]
     pub fn with_shortability(mut self, provider: Arc<dyn ShortabilityProvider>) -> Self {
         self.shortability = Some(provider);

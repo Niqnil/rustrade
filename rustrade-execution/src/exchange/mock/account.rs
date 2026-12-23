@@ -122,6 +122,15 @@ impl AccountState {
             .map_or(Decimal::ZERO, |margin| margin.owed())
     }
 
+    /// The principal this account owes of `asset`, without interest, zero for an asset it has never
+    /// held or borrowed.
+    pub fn borrowed(&self, asset: &AssetNameExchange) -> Decimal {
+        self.balances
+            .get(asset)
+            .and_then(|balance| balance.balance.margin)
+            .map_or(Decimal::ZERO, |margin| margin.borrowed)
+    }
+
     /// What a borrow cap of `cap` leaves to lend of `asset`, once what this account already owes
     /// of it, principal plus interest, is counted. Never negative: a debt past the cap leaves zero.
     pub fn cap_room(&self, asset: &AssetNameExchange, cap: Decimal) -> Decimal {

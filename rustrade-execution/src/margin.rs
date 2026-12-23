@@ -317,7 +317,9 @@ pub struct OrderLoan {
 ///   Binance values at an index over several venues. The borrow price window above stands in for
 ///   the window Binance takes over that index.
 /// - **The venue's lending pool.** The venue has whatever it lends: no shared pool runs short, as
-///   one can on a real venue whatever the account's own limits allow.
+///   one can on a real venue whatever the account's own limits allow. A
+///   [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) can say how much of an
+///   instrument's base there is to borrow for a short sale.
 /// - **Interest**, by this configuration alone. A venue given a [`MarginInterestModel`] charges
 ///   it; see that trait.
 ///
