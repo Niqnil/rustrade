@@ -96,12 +96,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Integration tests: panics are the correct failure mode
 
 use ibapi::{
-    accounts::{AccountId, AccountSummaryResult, AccountSummaryTags, AccountUpdate},
+    accounts::{
+        AccountId, AccountSummaryResult, AccountSummaryTags, AccountUpdate, AccountUpdateMulti,
+        LedgerOnly,
+    },
     contracts::{Contract, Currency, Exchange, SecurityType, Symbol},
     market_data::{MarketDataType, realtime::GenericTick},
     subscriptions::SubscriptionItem,
 };
 use jiff::{SignedDuration, Timestamp};
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade_execution::{
     AccountEventKind,
@@ -128,6 +132,7 @@ use rustrade_instrument::{
 };
 use serial_test::serial;
 use std::{
+    collections::BTreeMap,
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
@@ -482,39 +487,74 @@ async fn test_balances_read_repeatedly_on_one_connection() {
         );
     }
 
-    let listed = tokio::task::spawn_blocking(|| {
-        let id = test_client_id_base() + 37;
-        let summary_client =
-            ibapi::client::blocking::Client::connect(&format!("127.0.0.1:{}", test_port()), id)
-                .expect("connection failed");
-        let summary = summary_client
-            .account_summary("All", &[AccountSummaryTags::LEDGER_ALL])
-            .expect("account_summary failed");
-        let mut cash = std::collections::BTreeMap::<String, rust_decimal::Decimal>::new();
-        for item in summary.timeout_iter_data(Duration::from_secs(10)) {
-            match item.expect("account summary") {
-                AccountSummaryResult::Summary(row) => {
-                    let tag = row.tag.strip_prefix("$LEDGER-").unwrap_or(&row.tag);
-                    if tag == "TotalCashBalance" && row.currency != "BASE" {
-                        *cash.entry(row.currency).or_default() +=
-                            row.value.parse::<rust_decimal::Decimal>().unwrap();
-                    }
-                }
-                AccountSummaryResult::End => return cash,
-            }
+    // A balance can change between two reads, so the summary is held against the client's reads
+    // on both sides of it, and read again when those differ.
+    for attempt in 0..3 {
+        let before = totals(&client).await;
+        let listed = tokio::task::spawn_blocking(move || summary_totals(37 + attempt))
+            .await
+            .unwrap();
+        if before == totals(&client).await {
+            assert!(before == listed, "totals differ from IB's account summary");
+            return;
         }
-        panic!("the account summary did not end");
-    })
-    .await
-    .unwrap();
-    let read: std::collections::BTreeMap<_, _> = client
-        .fetch_balances(&[])
-        .await
-        .expect("fetch_balances")
+    }
+    panic!("the balances changed during each of three comparisons");
+}
+
+/// The total of each balance the client reads.
+async fn totals(client: &IbkrClient) -> BTreeMap<String, Decimal> {
+    let balances = client.fetch_balances(&[]).await.expect("fetch_balances");
+    balances
         .into_iter()
         .map(|balance| (balance.asset.to_string(), balance.balance.total))
-        .collect();
-    assert!(read == listed, "totals differ from IB's account summary");
+        .collect()
+}
+
+/// Each currency's cash in IB's account summary, read on a connection of its own. Also checks that
+/// IB lists each account's `AvailableFunds` where the client looks for it, since the client falls
+/// back to an uncapped `free` without it.
+fn summary_totals(client_id_offset: i32) -> BTreeMap<String, Decimal> {
+    let address = format!("127.0.0.1:{}", test_port());
+    let client = ibapi::client::blocking::Client::connect(
+        &address,
+        test_client_id_base() + client_id_offset,
+    )
+    .expect("connection failed");
+
+    for account in client.managed_accounts().expect("managed_accounts") {
+        let values = client
+            .account_updates_multi(LedgerOnly::No)
+            .account(account.as_str())
+            .subscribe()
+            .expect("account_updates_multi");
+        let listed = values
+            .timeout_iter_data(Duration::from_secs(10))
+            .map(|update| update.expect("account values"))
+            .take_while(|update| !matches!(update, AccountUpdateMulti::End))
+            .any(|update| {
+                matches!(update, AccountUpdateMulti::AccountMultiValue(row)
+                    if row.key == "AvailableFunds" && row.value.parse::<Decimal>().is_ok())
+            });
+        assert!(listed, "no AvailableFunds listed for an account");
+    }
+
+    let summary = client
+        .account_summary("All", &[AccountSummaryTags::LEDGER_ALL])
+        .expect("account_summary failed");
+    let mut cash = BTreeMap::<String, Decimal>::new();
+    for item in summary.timeout_iter_data(Duration::from_secs(10)) {
+        match item.expect("account summary") {
+            AccountSummaryResult::Summary(row) => {
+                let tag = row.tag.strip_prefix("$LEDGER-").unwrap_or(&row.tag);
+                if tag == "TotalCashBalance" && row.currency != "BASE" {
+                    *cash.entry(row.currency).or_default() += row.value.parse::<Decimal>().unwrap();
+                }
+            }
+            AccountSummaryResult::End => return cash,
+        }
+    }
+    panic!("the account summary did not end");
 }
 
 #[tokio::test]

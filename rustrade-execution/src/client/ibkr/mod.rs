@@ -28,7 +28,7 @@
 //!
 //! - Connection: TCP socket to TWS/Gateway
 //! - Orders: Subscription-based events (OrderStatus, ExecutionData, CommissionAndFeesReport)
-//! - Account: Subscription-based position and balance updates
+//! - Account: Balances and positions, read on request
 //!
 //! # Balances and carrying costs
 //!
@@ -1100,6 +1100,12 @@ where
         read_account_values(&values_name, stall_timeout, &connected, values, |row| {
             aggregator.process_account(row);
         })?;
+        if !aggregator.has_available_funds(&account.0) {
+            warn!(
+                %account,
+                "IB listed no AvailableFunds for the account; its free balances are not capped"
+            );
+        }
     }
     Ok(aggregator.to_balances(sent))
 }
@@ -3317,7 +3323,8 @@ impl ExecutionClient for IbkrClient {
     /// nothing for 5 seconds before it, that account's read gives up and the next
     /// one starts, so a login with N accounts can wait up to N × 5 seconds. The
     /// positions received are returned rather than blocking indefinitely, without
-    /// the flat reports that need every account's listing to be complete.
+    /// the flat reports that need every account's listing to be complete. The balances are read at
+    /// the same time, as [`fetch_balances`](ExecutionClient::fetch_balances) reads them.
     ///
     /// Each read uses IB's positions-multi request for that account, whose replies
     /// carry a request ID, so concurrent calls on clones of this client never read
@@ -4263,6 +4270,9 @@ impl ExecutionClient for IbkrClient {
     ///
     /// `free` is capped by a value from a second request, made at nearly the same time as the
     /// first. A change between the two can leave the cap off by that change until the next read.
+    ///
+    /// The accounts are read one after another, so the read takes longer the more accounts the
+    /// login manages. A listing that IB stops sending for 10 seconds fails the whole read.
     ///
     /// # Errors
     ///
@@ -7472,6 +7482,7 @@ mod order_reader_tests {
             let accounts = [AccountId("DU1".into()), AccountId("DU2".into())];
             // `cash` is the key of the second account's cash row, and the flags say whether its
             // listings end.
+            let calls = std::cell::RefCell::new(Vec::new());
             let read = |cash: &str, ledger_ends: bool, values_end: bool| {
                 read_balances(
                     &accounts,
@@ -7503,7 +7514,13 @@ mod order_reader_tests {
                         if ends || !second {
                             items.push(end());
                         }
-                        Ok(subscription(items, false))
+                        calls.borrow_mut().push((id.to_string(), "request"));
+                        let mut next = subscription(items, false);
+                        let (calls, id) = (&calls, id.to_string());
+                        Ok(move |timeout| {
+                            calls.borrow_mut().push((id.clone(), "read"));
+                            next(timeout)
+                        })
                     },
                 )
             };
@@ -7517,6 +7534,13 @@ mod order_reader_tests {
                 (dec!(2000), dec!(520), Some(dec!(6)))
             );
             assert!(before <= usd.time_exchange && usd.time_exchange <= Timestamp::now());
+            // Both listings of an account are requested before either is read.
+            for account in ["DU1", "DU2"] {
+                let calls = calls.borrow();
+                let of_account = calls.iter().filter(|(id, _)| id == account);
+                let first: Vec<_> = of_account.map(|(_, call)| *call).take(3).collect();
+                assert_eq!(first, ["request", "request", "read"], "{account}");
+            }
 
             for (what, result) in [
                 ("no cash row", read("NetLiquidation", true, true)),

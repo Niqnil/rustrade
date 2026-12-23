@@ -113,6 +113,11 @@ impl BalanceAggregator {
             .any(|((listed, _), row)| listed == account && row.cash().is_some())
     }
 
+    /// Whether `account` listed its `AvailableFunds`, as a number.
+    pub(crate) fn has_available_funds(&self, account: &str) -> bool {
+        self.available_funds.contains_key(account)
+    }
+
     /// Convert aggregated data to rustrade AssetBalance list, ordered by currency, each stamped
     /// `time`.
     pub fn to_balances(&self, time: Timestamp) -> Vec<AssetBalance<AssetNameExchange>> {
@@ -526,6 +531,8 @@ mod tests {
             agg.process_account(&account_value("DU123456", key, value, currency));
         }
 
+        assert!(agg.has_available_funds("DU123456"));
+        assert!(!agg.has_available_funds("DU2"));
         let balances = agg.to_balances(Timestamp::now());
         assert_eq!(balances.len(), 1, "{balances:?}");
         let sgd = balance_of(&balances, "SGD");

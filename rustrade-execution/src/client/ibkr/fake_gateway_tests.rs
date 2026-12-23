@@ -5,7 +5,7 @@ use super::*;
 use rust_decimal_macros::dec;
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     thread,
     time::{Duration, Instant},
 };
@@ -102,11 +102,13 @@ struct Asked {
     live_updates: HashSet<u64>,
 }
 
-/// A gateway for a login that manages `DU1` and `DU2`, serving every connection until the test
-/// process ends.
+/// A gateway for a login that manages `DU1` and `DU2`, serving every connection until it is
+/// [cut](Self::cut) or the test process ends.
 struct FakeGateway {
     port: u16,
     asked: Arc<Mutex<Asked>>,
+    /// The connections served, or `None` once cut.
+    served: Arc<Mutex<Option<Vec<TcpStream>>>>,
 }
 
 impl FakeGateway {
@@ -116,15 +118,33 @@ impl FakeGateway {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let asked = Arc::new(Mutex::new(Asked::default()));
-        let shared = Arc::clone(&asked);
+        let served = Arc::new(Mutex::new(Some(Vec::new())));
+        let (shared, connections) = (Arc::clone(&asked), Arc::clone(&served));
         thread::spawn(move || {
             for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                // Once cut, a new connection is closed before the handshake.
+                let Some(connections) = &mut *connections.lock() else {
+                    continue;
+                };
+                connections.push(stream.try_clone().unwrap());
                 let asked = Arc::clone(&shared);
                 // Ends with an error when the client hangs up.
-                thread::spawn(move || Self::serve(stream.unwrap(), &asked));
+                thread::spawn(move || Self::serve(stream, &asked));
             }
         });
-        Self { port, asked }
+        Self {
+            port,
+            asked,
+            served,
+        }
+    }
+
+    /// Drop every connection, and let no reconnect succeed.
+    fn cut(&self) {
+        for stream in self.served.lock().take().unwrap() {
+            stream.shutdown(Shutdown::Both).unwrap();
+        }
     }
 
     fn frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -302,4 +322,37 @@ async fn balances_on_a_client_that_has_shut_down_fail_at_once() {
     }
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(gateway.asked.lock().account_lists, 0);
+}
+
+/// While `ibapi` reconnects after a dropped connection, the reads fail at once, as transient.
+/// `ibapi` would hold a request for the login's accounts until the reconnect ends, or for 30 s.
+#[tokio::test]
+async fn balances_during_a_reconnect_fail_at_once_as_transient() {
+    let gateway = FakeGateway::start();
+    let client = gateway.connect().await;
+    gateway.cut();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.client.is_connected() {
+        assert!(Instant::now() < deadline, "the client did not see the drop");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for read in ["fetch_balances", "account_snapshot"] {
+        let started = Instant::now();
+        let result = match read {
+            "fetch_balances" => client.fetch_balances(&[]).await.map(|_| ()),
+            _ => client.account_snapshot(&[], &[]).await.map(|_| ()),
+        };
+        assert!(
+            matches!(
+                result,
+                Err(UnindexedClientError::Connectivity(
+                    ConnectivityError::Socket(_)
+                ))
+            ),
+            "{read}: {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{read}");
+    }
+    client.disconnect();
 }
