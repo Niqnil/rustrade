@@ -1318,6 +1318,10 @@ impl MarginInterestModel for PeriodicMarginInterest {
 ///   broker nets the two, so sell with [`MarginEffect::Repay`]: the proceeds of any other order
 ///   leave the loan owed, and charged.
 /// - **Tiered rates.** An asset has one rate at a time, whatever the size of the debit.
+/// - **Trading days that do not settle.** The accrual has one calendar for its cutoffs and for
+///   settlement. A loan taken or repaid on a day the market trades but does not settle, such as a
+///   US bank holiday on which the stock exchanges open, can be charged for a day or so more or less
+///   than a broker charges. One held across that day is not affected.
 ///
 /// # Panics
 /// When the venue asks for a cutoff or a charge, if the accrual's settlement calendar never

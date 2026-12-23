@@ -22428,7 +22428,8 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Margin interest: charged when a loan is taken, then at each boundary while it is open.
+    // Margin interest: charged when a loan is taken, at each boundary while it is open, or both, as
+    // the model says.
     // ---------------------------------------------------------------------------------------
 
     /// 87.6% a year on the Act365 basis is exactly 0.01% an hour.
