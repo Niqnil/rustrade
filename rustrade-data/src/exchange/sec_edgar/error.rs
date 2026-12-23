@@ -1,7 +1,8 @@
 //! Errors from the SEC EDGAR integration.
 
 use super::Cik;
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
+use rustrade_instrument::calendar::CalendarError;
 
 /// Byte cap on a response body or a decode snippet carried in an error. SEC answers an error with
 /// an HTML page; the cap keeps it from flooding a log line.
@@ -75,11 +76,29 @@ pub enum SecEdgarError {
         notice_filed_on: Date,
         notice: String,
     },
+
+    /// The session calendar set with
+    /// [`with_session_calendar`](super::SecEdgarClient::with_session_calendar) could not say what
+    /// session the day of a release in the range has, such as a day outside the dates it knows.
+    /// No release is returned, since that one could not be timed. Extend the calendar, or narrow
+    /// the range. Transient only if the calendar could not be consulted
+    /// ([`CalendarError::Unavailable`]).
+    #[error(
+        "the session calendar cannot time the release {accession_number}, accepted {released_at}"
+    )]
+    SessionCalendar {
+        /// The accession number of the release's 8-K.
+        accession_number: String,
+        /// When SEC accepted it.
+        released_at: Timestamp,
+        /// The calendar's error.
+        source: CalendarError,
+    },
 }
 
 impl SecEdgarError {
-    /// Whether retrying the same request later may succeed: throttled, a transport failure, or a
-    /// server error (HTTP 500, 502, 503 or 504).
+    /// Whether retrying the same request later may succeed: throttled, a transport failure, a
+    /// server error (HTTP 500, 502, 503 or 504), or a session calendar that could not be consulted.
     ///
     /// A refusal is not: SEC gives the same answer to a User-Agent it does not accept, which no
     /// retry cures, as to a client over the rate, whose block lifts only after a pause far longer
@@ -94,6 +113,9 @@ impl SecEdgarError {
             | Self::InvalidInput { .. }
             | Self::ForeignPrivateIssuer { .. }
             | Self::SuccessionGap { .. } => false,
+            Self::SessionCalendar { source, .. } => {
+                matches!(source, CalendarError::Unavailable { .. })
+            }
         }
     }
 
@@ -205,6 +227,13 @@ mod tests {
         );
         assert!(!SecEdgarError::decode("bad").is_transient());
         assert!(!SecEdgarError::invalid_input("bad").is_transient());
+        let calendar = |source| SecEdgarError::SessionCalendar {
+            accession_number: "0000001234-26-000008".to_owned(),
+            released_at: Timestamp::UNIX_EPOCH,
+            source,
+        };
+        assert!(calendar(CalendarError::unavailable("down")).is_transient());
+        assert!(!calendar(CalendarError::out_of_range(Date::MAX)).is_transient());
         assert!(!SecEdgarError::ForeignPrivateIssuer { cik: Cik::new(1) }.is_transient());
         assert!(
             !SecEdgarError::SuccessionGap {

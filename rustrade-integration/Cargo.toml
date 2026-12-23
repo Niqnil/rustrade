@@ -32,7 +32,10 @@ error = ["subscription", "dep:url", "dep:serde_qs", "dep:serde_urlencoded", "dep
 metric = []
 # A venue's request-weight limit, shared by the clients that draw on it (`rate_limit`).
 rate-limit = ["dep:tokio", "dep:tracing", "dep:parking_lot", "dep:jiff", "dep:thiserror"]
-protocol = ["error", "metric", "serde", "subscription", "dep:futures", "dep:tokio-tungstenite", "dep:reqwest", "dep:hmac", "dep:hex", "dep:base64", "dep:tokio", "dep:jiff", "dep:bytes", "dep:tracing"]
+# The WebSocket connect dials through hyper-util's connector and verifies `wss://` against the
+# system's trust store (`protocol::websocket::connect`). No new crate enters the graph: reqwest's
+# `rustls` feature already builds all four, with these features.
+protocol = ["error", "metric", "serde", "subscription", "dep:futures", "dep:tokio-tungstenite", "dep:reqwest", "dep:hmac", "dep:hex", "dep:base64", "dep:tokio", "dep:jiff", "dep:bytes", "dep:tracing", "dep:hyper-util", "dep:tower-service", "dep:socket2", "dep:rustls", "dep:rustls-platform-verifier"]
 serde = ["dep:serde_json", "dep:prost", "dep:bytes", "dep:thiserror", "dep:tracing", "dep:jiff"]
 subscription = ["dep:smol_str"]
 socket = ["dep:tokio", "dep:pin-project", "dep:futures"]
@@ -91,6 +94,17 @@ smol_str = { workspace = true, optional = true, features = ["serde"] }
 tokio-tungstenite = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+# The WebSocket dial (happy eyeballs, local address). `HttpConnector` and the `Service` it
+# implements.
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-legacy", "tokio"], optional = true }
+tower-service = { version = "0.3", optional = true }
+# The blocking dial (`NetworkOptions::connect_tcp_blocking`): `std`'s `TcpStream` cannot bind a local
+# address before it connects. Already in the graph at this version through tokio and reqwest.
+socket2 = { version = "0.6.3", optional = true }
+# The WebSocket's default TLS: the system's trust store through the platform verifier, on the
+# process-default `CryptoProvider` or aws-lc-rs (as reqwest's own default).
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
 
 # Cryptographic Signatures
 hmac = { workspace = true, optional = true }
@@ -103,6 +117,11 @@ itertools = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 derive_more = { workspace = true, optional = true, features = ["display", "constructor"] }
 prost = { workspace = true, optional = true }
+
+# A test binary of its own: it installs a process-default rustls provider.
+[[test]]
+name = "websocket_default_tls_provider"
+required-features = ["protocol"]
 
 # Each example builds only with the features it uses, so a test build with fewer features skips it.
 [[example]]

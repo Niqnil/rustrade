@@ -35,15 +35,20 @@
 //!   quarter ends and a 10-K 60 to 90 days after the year ends.
 //! - **Dated by the 8-K's acceptance.** The release's
 //!   [`date`](crate::earnings::EarningsRelease::date),
-//!   [`timing`](crate::earnings::EarningsRelease::timing) (against the regular session, 09:30 to
-//!   16:00 New York time) and [`known_at`](crate::earnings::EarningsRelease::known_at) come from
-//!   the 8-K's acceptance time in the company's filing index, so they describe the filing.
+//!   [`timing`](crate::earnings::EarningsRelease::timing) (by default against 09:30 to 16:00 New
+//!   York time, by
+//!   [`ReleaseTiming::from_new_york_time`](crate::earnings::ReleaseTiming::from_new_york_time))
+//!   and [`known_at`](crate::earnings::EarningsRelease::known_at) come from the 8-K's acceptance
+//!   time in the company's filing index, so they describe the filing.
 //!   Companies usually furnish the 8-K with the release, minutes after it, but Item 2.02 allows up
 //!   to four business days: a late filing dates its release late, and even a filing on the same
 //!   day can move its timing (a release before the open whose 8-K is accepted after the close
-//!   reads as [`AfterClose`](crate::earnings::ReleaseTiming::AfterClose)). Early closes are not
-//!   known here, so a release after an early close but before 16:00 reads as
-//!   [`DuringSession`](crate::earnings::ReleaseTiming::DuringSession).
+//!   reads as [`AfterClose`](crate::earnings::ReleaseTiming::AfterClose)). Early closes,
+//!   weekends and holidays are not known by default, so a release after an early close but before
+//!   16:00 reads as [`DuringSession`](crate::earnings::ReleaseTiming::DuringSession). Give the
+//!   client a calendar that lists them with
+//!   [`with_session_calendar`](SecEdgarClient::with_session_calendar) to time each release
+//!   against its own day's session.
 //!
 //! **A company that reorganised under a new holding company** usually files under a new CIK from
 //! the succession on, and its earlier releases stay under the old CIK, while
@@ -67,6 +72,12 @@
 //! - **A missing link in a chain of reorganisations**: with the first and the last CIK passed but
 //!   not one in between, the first's reports precede every notice, so the middle one's releases
 //!   are missing with no error. Pass every CIK in the chain.
+//! - **Registrants whose fiscal periods end on different dates**, passed together: a release filed
+//!   after another registrant's next period has ended is not paired with its own period. It is
+//!   missing, or paired with the other's period, with no error. A predecessor and a successor that
+//!   keep the same fiscal calendar are not affected.
+//! - **Unrelated companies passed together**: a period that ends on the same date for both gets
+//!   at most one release between them. Read them one call each.
 //!
 //! # Example
 //! ```no_run

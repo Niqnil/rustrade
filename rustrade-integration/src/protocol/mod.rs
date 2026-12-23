@@ -5,6 +5,10 @@ use futures::Stream;
 /// [`StreamParser`].
 pub mod websocket;
 
+/// [`NetworkOptions`](network::NetworkOptions): the local address, TLS configuration and connect
+/// timeout a client's connections use.
+pub mod network;
+
 /// Contains HTTP client capable of executing signed & unsigned requests, as well as an associated
 /// execution oriented HTTP request.
 pub mod http;

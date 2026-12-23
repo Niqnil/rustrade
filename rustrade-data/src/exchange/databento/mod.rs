@@ -67,6 +67,7 @@
 //! | DBEQ.MAX | `DatabentoDbeq` | Composite US equities |
 //! | OPRA.PILLAR | `DatabentoOpra` | US options consolidated |
 
+mod dbn_file;
 mod error;
 pub mod historical;
 pub mod live;

@@ -10,14 +10,24 @@
 //! # Loading
 //!
 //! Rules load lazily, one symbol at a time, on the first order for the symbol: a client needs no
-//! symbol list up front. [`RulesCache`] reloads them once they are an hour old. Loading is
-//! single-flight: orders that arrive while a load is under way wait for it instead of sending
-//! their own request. A failed reload keeps the old rules until they are 24 hours old, so a
-//! blip at the venue does not turn into a stream of false refusals. Rules older than that are
-//! dropped, and a symbol with no rules, because the venue lists none or the load failed, is sent
-//! unchecked with a warning, and the venue decides. After a failed load a symbol is left alone for
-//! 30 seconds, so an outage costs one request per window, not one per order. One gate serves every
-//! symbol, so a slow load delays the first order of another symbol that needs one.
+//! symbol list up front. [`RulesCache`] decides when:
+//! - **Up to an hour old:** used as they are.
+//! - **An hour to 24 hours old:** used as they are too, while one refresh runs off the order's
+//!   path. An order never waits for it, and the refresh waits out the weight pool's pause near the
+//!   limit, which keeps that weight for orders. An order can therefore be checked against rules
+//!   the venue has since changed, until the refresh lands. A failed refresh is tried again no
+//!   sooner than 30 seconds later.
+//! - **None held, or older than 24 hours:** the order waits for a load, up to
+//!   [`RULES_LOAD_WAIT`]. The load does not wait out that pause, since an order waits for it.
+//!   Orders that arrive meanwhile share it, and other symbols' orders do not wait for it. Each
+//!   such load costs 20 of the weight the pause keeps for orders, so first orders on many symbols
+//!   in one minute can use it up; the clients' `load_rules` reads them all ahead in one request.
+//!
+//! A symbol with no rules, because the venue lists none, the load failed or it took too long, is
+//! sent unchecked with a warning, and the venue decides. After a failed or overlong load, orders on
+//! the symbol are sent unchecked for 30 seconds without waiting for another, so an outage costs one
+//! request per window, not one per order. An overlong load carries on, and its rules are used once
+//! it answers.
 //!
 //! # What is read
 //!
@@ -92,140 +102,221 @@ const RULES_TTL: Duration = Duration::from_secs(60 * 60);
 /// How old a symbol's rules may be before a failed reload stops them being used.
 const RULES_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long to leave a symbol alone after a failed reload of its stale rules, so that every
-/// order during an outage does not send a request of its own.
+/// How long an order waits for its symbol's rules when none are usable, before it is sent
+/// unchecked. Counted by [`OrderRequestBudget::rules_load`](super::OrderRequestBudget::rules_load).
+pub(crate) const RULES_LOAD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long to leave a symbol alone after a failed load, so that every order during an outage does
+/// not send a request of its own.
 const RELOAD_BACKOFF: Duration = Duration::from_secs(30);
 
-/// One symbol's rules as last loaded.
+/// What is held for one symbol.
+#[derive(Debug, Default)]
+struct Entry {
+    /// The last successful load, until it is older than the max age.
+    loaded: Option<Loaded>,
+    /// Set after a failed load: no new attempt before it.
+    retry_at: Option<Instant>,
+    /// Held across a load that orders wait for, so that the symbol has one at a time.
+    load: Arc<tokio::sync::Mutex<()>>,
+    /// Held across a refresh, so that the symbol has one at a time. Apart from `load`, since a
+    /// refresh waits out the pause near the weight limit and an order's load must not wait for it.
+    refresh: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A symbol's rules as loaded.
 #[derive(Debug, Clone, Copy)]
 struct Loaded {
     /// `None` when the venue lists no rules for the symbol.
     rules: Option<OrderRules>,
-    loaded_at: Instant,
-    /// Set after a failed reload: no new attempt before it.
-    retry_at: Option<Instant>,
+    at: Instant,
+}
+
+/// What an order does about its symbol's rules. The rules are `None` to send it unchecked.
+enum Held {
+    /// Use these, and load nothing.
+    Use(Option<OrderRules>),
+    /// Use these, and refresh them under the refresh gate.
+    Stale(Option<OrderRules>, Arc<tokio::sync::Mutex<()>>),
+    /// Wait for a load under the load gate.
+    Missing(Arc<tokio::sync::Mutex<()>>),
 }
 
 /// The rules of the symbols a client has traded, and the policy for loading them.
 #[derive(Debug)]
 pub(crate) struct RulesCache {
     mode: PreSendRules,
-    ttl: Duration,
-    max_age: Duration,
-    entries: Mutex<HashMap<SmolStr, Loaded>>,
-    /// Held across a load, so concurrent orders share one request.
-    load_gate: tokio::sync::Mutex<()>,
+    entries: Mutex<HashMap<SmolStr, Entry>>,
 }
 
 impl RulesCache {
     pub(crate) fn new(mode: PreSendRules) -> Self {
         Self {
             mode,
-            ttl: RULES_TTL,
-            max_age: RULES_MAX_AGE,
             entries: Mutex::new(HashMap::new()),
-            load_gate: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// The rules to check an order for `symbol` against, or `None` to send it unchecked.
+    /// The rules to check an order for `symbol` against, or `None` to send it unchecked. See the
+    /// module docs for when they are loaded, and when the order waits for that.
     ///
-    /// Loads them with `load` when none are held or they are older than the TTL. `load` returns
-    /// the symbol's rules (`None` if the venue lists none) or why it failed.
-    pub(crate) async fn rules<F, Fut>(&self, symbol: &str, load: F) -> Option<OrderRules>
+    /// `load` builds the request, of the kind it is given, which is sent only when one is needed. It
+    /// answers with the symbol's rules (`None` if the venue lists none) or why it failed. It runs
+    /// on a task of its own, so it outlives an order that stops waiting for it.
+    pub(crate) async fn rules<F, Fut>(self: &Arc<Self>, symbol: &str, load: F) -> Option<OrderRules>
     where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Option<OrderRules>, String>>,
+        F: FnOnce(RequestKind) -> Fut,
+        Fut: Future<Output = Result<Option<OrderRules>, String>> + Send + 'static,
     {
         if self.mode == PreSendRules::Off {
             return None;
         }
-        if let Some(rules) = self.usable(symbol) {
-            return rules;
-        }
-        let _single_flight = self.load_gate.lock().await;
-        // Another order may have loaded it while this one waited for the gate.
-        if let Some(rules) = self.usable(symbol) {
-            return rules;
-        }
-        match load().await {
-            Ok(rules) => {
-                if rules.is_none() {
-                    warn!(%symbol, "Binance lists no order rules for the symbol: orders are sent unchecked");
+        match self.held(symbol) {
+            Held::Use(rules) => rules,
+            Held::Stale(rules, gate) => {
+                // A gate already held is a refresh under way. One that ended since `held` looked
+                // has left nothing to refresh.
+                if let Ok(refreshing) = gate.try_lock_owned()
+                    && matches!(self.held(symbol), Held::Stale(..))
+                {
+                    let cache = Arc::clone(self);
+                    let symbol = SmolStr::new(symbol);
+                    let load = load(RequestKind::Query);
+                    tokio::spawn(async move {
+                        let _refreshing = refreshing;
+                        // On a task of its own, so that a panic is recorded as a failure.
+                        let answer = tokio::spawn(load)
+                            .await
+                            .unwrap_or_else(|error| Err(load_stopped(&error)));
+                        cache.answered(&symbol, answer);
+                    });
                 }
-                self.entries.lock().insert(
-                    SmolStr::new(symbol),
-                    Loaded {
-                        rules,
-                        loaded_at: Instant::now(),
-                        retry_at: None,
-                    },
-                );
                 rules
             }
-            Err(error) => self.keep_stale(symbol, &error),
+            Held::Missing(gate) => {
+                let loading = {
+                    let cache = Arc::clone(self);
+                    let symbol = SmolStr::new(symbol);
+                    let load = load(RequestKind::Essential);
+                    tokio::spawn(async move {
+                        let _loading = gate.lock_owned().await;
+                        // Another order may have loaded them while this one waited for the gate.
+                        match cache.held(&symbol) {
+                            Held::Use(rules) | Held::Stale(rules, _) => rules,
+                            Held::Missing(_) => cache.answered(&symbol, load.await),
+                        }
+                    })
+                };
+                match tokio::time::timeout(RULES_LOAD_WAIT, loading).await {
+                    Ok(Ok(rules)) => rules,
+                    Ok(Err(error)) => self.failed(symbol, &load_stopped(&error)),
+                    // An order that gives up on a load after another has adds no failure of its own.
+                    Err(_) => match self.held(symbol) {
+                        Held::Use(rules) | Held::Stale(rules, _) => rules,
+                        Held::Missing(_) => {
+                            self.failed(symbol, &format!("no answer within {RULES_LOAD_WAIT:?}"))
+                        }
+                    },
+                }
+            }
         }
     }
 
     /// Hold the rules of `listed` as just loaded, for symbols loaded together.
     pub(crate) fn store(&self, listed: &HashMap<SmolStr, OrderRules>) {
-        let now = Instant::now();
-        let mut entries = self.entries.lock();
         for (symbol, rules) in listed {
-            entries.insert(
-                symbol.clone(),
-                Loaded {
-                    rules: Some(*rules),
-                    loaded_at: now,
-                    retry_at: None,
-                },
-            );
+            self.loaded(symbol, Some(*rules));
         }
     }
 
-    /// The held rules if they need no load: fresh, or inside the back-off of a failed reload (then
-    /// only while within the max age). `Some(None)` means no rules are to be used.
-    fn usable(&self, symbol: &str) -> Option<Option<OrderRules>> {
-        let entries = self.entries.lock();
-        let held = entries.get(symbol)?;
+    /// What an order on `symbol` does now.
+    fn held(&self, symbol: &str) -> Held {
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.get(symbol) else {
+            let entry = entries.entry(SmolStr::new(symbol)).or_default();
+            return Held::Missing(Arc::clone(&entry.load));
+        };
         let now = Instant::now();
-        let age = now.saturating_duration_since(held.loaded_at);
-        match held.retry_at {
-            Some(retry_at) if now < retry_at => {
-                Some(if age < self.max_age { held.rules } else { None })
+        let backing_off = entry.retry_at.is_some_and(|retry_at| now < retry_at);
+        match entry.loaded {
+            Some(loaded) if loaded.age(now) < RULES_MAX_AGE => {
+                if loaded.age(now) < RULES_TTL || backing_off {
+                    Held::Use(loaded.rules)
+                } else {
+                    Held::Stale(loaded.rules, Arc::clone(&entry.refresh))
+                }
             }
-            Some(_) => None,
-            None => (age < self.ttl).then_some(held.rules),
+            _ if backing_off => Held::Use(None),
+            _ => Held::Missing(Arc::clone(&entry.load)),
         }
+    }
+
+    /// Record a load's answer for `symbol`. Returns the rules to use.
+    fn answered(
+        &self,
+        symbol: &str,
+        answer: Result<Option<OrderRules>, String>,
+    ) -> Option<OrderRules> {
+        match answer {
+            Ok(rules) => {
+                if rules.is_none() {
+                    warn!(%symbol, "Binance lists no order rules for the symbol: orders are sent unchecked");
+                }
+                self.loaded(symbol, rules);
+                rules
+            }
+            Err(error) => self.failed(symbol, &error),
+        }
+    }
+
+    /// Hold `rules` as just loaded for `symbol`.
+    fn loaded(&self, symbol: &str, rules: Option<OrderRules>) {
+        let mut entries = self.entries.lock();
+        let entry = entries.entry(SmolStr::new(symbol)).or_default();
+        entry.loaded = Some(Loaded {
+            rules,
+            at: Instant::now(),
+        });
+        entry.retry_at = None;
     }
 
     /// After a failed load: the held rules while they are within the max age, else none. Either
     /// way the symbol is left alone for [`RELOAD_BACKOFF`], so a first load that fails, or rules
     /// gone over-age, do not send a request for every order.
-    fn keep_stale(&self, symbol: &str, error: &str) -> Option<OrderRules> {
-        let mut entries = self.entries.lock();
-        let now = Instant::now();
-        let held = entries.entry(SmolStr::new(symbol)).or_insert(Loaded {
-            rules: None,
-            loaded_at: now,
-            retry_at: None,
-        });
-        if now.saturating_duration_since(held.loaded_at) >= self.max_age {
-            held.rules = None;
-        }
-        held.retry_at = Some(now + RELOAD_BACKOFF);
-        if held.rules.is_some() {
+    fn failed(&self, symbol: &str, error: &str) -> Option<OrderRules> {
+        let rules = {
+            let mut entries = self.entries.lock();
+            let now = Instant::now();
+            let entry = entries.entry(SmolStr::new(symbol)).or_default();
+            entry.loaded = entry
+                .loaded
+                .filter(|loaded| loaded.age(now) < RULES_MAX_AGE);
+            entry.retry_at = Some(now + RELOAD_BACKOFF);
+            entry.loaded.and_then(|loaded| loaded.rules)
+        };
+        if rules.is_some() {
             warn!(%symbol, %error, "Binance order rules failed to reload: keeping the old ones");
         } else {
             warn!(%symbol, %error, "Binance order rules unavailable: orders are sent unchecked");
         }
-        held.rules
+        rules
+    }
+}
+
+/// Why a load that did not run to its end failed.
+fn load_stopped(error: &tokio::task::JoinError) -> String {
+    format!("the load stopped: {error}")
+}
+
+impl Loaded {
+    fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.at)
     }
 }
 
 /// A client's rules: what it holds, and the spot REST connection it loads more with.
 pub(crate) struct RulesLoader {
-    cache: RulesCache,
+    cache: Arc<RulesCache>,
     rest: Arc<RestApi>,
     rate_limiter: Arc<RateLimitTracker>,
 }
@@ -238,7 +329,7 @@ impl RulesLoader {
         rate_limiter: Arc<RateLimitTracker>,
     ) -> Self {
         Self {
-            cache: RulesCache::new(mode),
+            cache: Arc::new(RulesCache::new(mode)),
             rest,
             rate_limiter,
         }
@@ -293,12 +384,16 @@ impl RulesLoader {
     /// send it unchecked.
     async fn symbol_rules(&self, symbol: &str) -> Option<OrderRules> {
         self.cache
-            .rules(symbol, || async {
+            .rules(symbol, |kind| {
+                let rest = Arc::clone(&self.rest);
+                let rate_limiter = Arc::clone(&self.rate_limiter);
                 let wanted = [symbol.to_owned()];
-                let mut loaded = fetch_symbols(&self.rest, &self.rate_limiter, &wanted)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok(loaded.remove(symbol))
+                async move {
+                    let mut loaded = fetch_symbols(&rest, &rate_limiter, kind, &wanted)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(loaded.remove(wanted[0].as_str()))
+                }
             })
             .await
     }
@@ -367,7 +462,7 @@ impl RulesLoader {
             .iter()
             .map(|instrument| instrument.name().to_string())
             .collect();
-        let loaded = fetch_symbols(&self.rest, &self.rate_limiter, &symbols)
+        let loaded = fetch_symbols(&self.rest, &self.rate_limiter, RequestKind::Query, &symbols)
             .await
             .map_err(|error| classify_rest_query_error(&error, None))?;
         self.cache.store(&loaded);
@@ -520,16 +615,17 @@ pub(crate) type LoadedSpecs<AssetKey> = Result<
     UnindexedClientError,
 >;
 
-/// Read `symbols` from the spot `exchangeInfo`, with the rate-limit retry the
-/// clients' other requests have. A symbol Binance lists no rules for is absent from the result.
+/// Read `symbols` from the spot `exchangeInfo` as a request of `kind`, with the rate-limit retry
+/// the clients' other requests have. A symbol Binance lists no rules for is absent from the result.
 ///
 /// Binance refuses the whole request when one symbol is not listed.
 pub(crate) async fn fetch_symbols(
     rest: &Arc<RestApi>,
     rate_limiter: &RateLimitTracker,
+    kind: RequestKind,
     symbols: &[String],
 ) -> anyhow::Result<HashMap<SmolStr, OrderRules>> {
-    let response = rest_call_with_retry(rest, rate_limiter, RequestKind::Query, |rest| {
+    let response = rest_call_with_retry(rest, rate_limiter, kind, |rest| {
         let symbols = symbols.to_vec();
         Box::pin(async move {
             let params = ExchangeInfoParams::builder().symbols(symbols).build()?;
@@ -699,8 +795,8 @@ pub(crate) fn parse_symbol_rules(symbol: &ExchangeInfoResponseSymbolsInner) -> O
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+    use crate::client::binance::shared::WeightPool;
     use rust_decimal_macros::dec;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn symbol(filters: serde_json::Value) -> ExchangeInfoResponseSymbolsInner {
         match serde_json::from_value(serde_json::json!({
@@ -1018,191 +1114,390 @@ mod tests {
         assert_eq!(average_price_reference(Some(-5)), ReferenceSource::Reported);
     }
 
+    fn enforcing() -> Arc<RulesCache> {
+        Arc::new(RulesCache::new(PreSendRules::Enforce))
+    }
+
+    /// Loads that each give the same answer after a delay, recording the kind of each request made.
+    struct Loads {
+        answer: Result<Option<OrderRules>, String>,
+        delay: Duration,
+        kinds: Arc<Mutex<Vec<RequestKind>>>,
+    }
+
+    impl Loads {
+        fn answering(answer: Result<Option<OrderRules>, String>) -> Self {
+            Self {
+                answer,
+                delay: Duration::ZERO,
+                kinds: Arc::default(),
+            }
+        }
+
+        fn failing() -> Self {
+            Self::answering(Err("offline".to_owned()))
+        }
+
+        fn after(self, delay: Duration) -> Self {
+            Self { delay, ..self }
+        }
+
+        /// What an order on `symbol` is checked against, once any refresh it started that is due
+        /// at this instant has run.
+        async fn order(&self, cache: &Arc<RulesCache>, symbol: &str) -> Option<OrderRules> {
+            let rules = self.order_at_once(cache, symbol).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            rules
+        }
+
+        async fn order_at_once(&self, cache: &Arc<RulesCache>, symbol: &str) -> Option<OrderRules> {
+            cache
+                .rules(symbol, |kind| {
+                    let (answer, delay) = (self.answer.clone(), self.delay);
+                    let kinds = Arc::clone(&self.kinds);
+                    async move {
+                        kinds.lock().push(kind);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        answer
+                    }
+                })
+                .await
+        }
+
+        fn count(&self) -> usize {
+            self.kinds.lock().len()
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn rules_load_once_and_are_reused_until_the_ttl() {
         assert_eq!(RULES_TTL, Duration::from_secs(3_600));
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        let loads = AtomicUsize::new(0);
-        let load = || async {
-            loads.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(some_rules()))
-        };
-        assert_eq!(cache.rules("BTCUSDT", load).await, Some(some_rules()));
-        assert_eq!(cache.rules("BTCUSDT", load).await, Some(some_rules()));
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        let cache = enforcing();
+        let loads = Loads::answering(Ok(Some(some_rules())));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loads.count(), 1);
 
         tokio::time::advance(RULES_TTL - Duration::from_secs(1)).await;
-        cache.rules("BTCUSDT", load).await;
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            1,
-            "still fresh a second before the TTL"
-        );
+        loads.order(&cache, "BTCUSDT").await;
+        assert_eq!(loads.count(), 1, "still fresh a second before the TTL");
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        cache.rules("BTCUSDT", load).await;
-        assert_eq!(loads.load(Ordering::SeqCst), 2, "reloaded at the TTL");
+        loads.order(&cache, "BTCUSDT").await;
+        assert_eq!(loads.count(), 2, "reloaded at the TTL");
+        loads.order(&cache, "BTCUSDT").await;
+        assert_eq!(loads.count(), 2, "fresh again");
 
-        cache.rules("ETHUSDT", load).await;
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            3,
-            "each symbol loads on its own"
-        );
+        loads.order(&cache, "ETHUSDT").await;
+        assert_eq!(loads.count(), 3, "each symbol loads on its own");
     }
 
     #[tokio::test(start_paused = true)]
     async fn off_never_loads_and_checks_nothing() {
-        let cache = RulesCache::new(PreSendRules::Off);
-        let loaded = cache
-            .rules("BTCUSDT", || async {
-                panic!("Off must not load");
-                #[allow(unreachable_code)] // gives the async block its output type
-                Ok(None)
-            })
-            .await;
-        assert_eq!(loaded, None);
+        let cache = Arc::new(RulesCache::new(PreSendRules::Off));
+        let loads = Loads::answering(Ok(Some(some_rules())));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(loads.count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn concurrent_orders_for_a_symbol_share_one_load() {
-        let cache = Arc::new(RulesCache::new(PreSendRules::Enforce));
-        let loads = Arc::new(AtomicUsize::new(0));
-        let orders = (0..5).map(|_| {
-            let cache = Arc::clone(&cache);
-            let loads = Arc::clone(&loads);
-            tokio::spawn(async move {
-                cache
-                    .rules("BTCUSDT", || async move {
-                        loads.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        Ok(Some(some_rules()))
-                    })
-                    .await
-            })
-        });
-        for order in orders.collect::<Vec<_>>() {
-            assert_eq!(order.await.ok().flatten(), Some(some_rules()));
+    async fn concurrent_first_orders_for_a_symbol_share_one_load() {
+        let cache = enforcing();
+        let loads = Loads::answering(Ok(Some(some_rules()))).after(Duration::from_millis(50));
+        let orders = (0..5).map(|_| loads.order(&cache, "BTCUSDT"));
+        for rules in futures::future::join_all(orders).await {
+            assert_eq!(rules, Some(some_rules()));
         }
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(*loads.kinds.lock(), [RequestKind::Essential]);
+    }
+
+    /// Orders use the rules due a refresh at once, while a single refresh runs, as a request that
+    /// leaves the last of the weight to orders. The rules it brings are used from then on.
+    #[tokio::test(start_paused = true)]
+    async fn orders_do_not_wait_for_a_refresh_and_start_only_one() {
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        tokio::time::advance(RULES_TTL).await;
+        let changed = OrderRules::default().with_amend(AmendRule::Refused);
+        let refresh = Duration::from_secs(60);
+        let loads = Loads::answering(Ok(Some(changed))).after(refresh);
+        let started = Instant::now();
+
+        for _ in 0..3 {
+            assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(*loads.kinds.lock(), [RequestKind::Query]);
+
+        tokio::time::sleep(refresh + Duration::from_millis(1)).await;
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(changed));
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// An order with no rules waits for them only so long, then goes unchecked, as do those after
+    /// it until the back-off ends. The load carries on, and its answer ends the back-off.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_stops_waiting_for_a_slow_first_load_whose_answer_is_still_used() {
+        assert_eq!(RULES_LOAD_WAIT, Duration::from_secs(5));
+        let cache = enforcing();
+        let loads = Loads::answering(Ok(Some(some_rules()))).after(Duration::from_secs(8));
+        let started = Instant::now();
+
+        assert_eq!(loads.order_at_once(&cache, "BTCUSDT").await, None);
+        assert_eq!(started.elapsed(), RULES_LOAD_WAIT);
+        assert_eq!(loads.order_at_once(&cache, "BTCUSDT").await, None);
+        assert_eq!(started.elapsed(), RULES_LOAD_WAIT, "backing off");
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loads.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_load_does_not_hold_back_another_symbols_first_order() {
+        let cache = enforcing();
+        let slow = Loads::answering(Ok(Some(some_rules()))).after(Duration::from_secs(4));
+        let quick = Loads::answering(Ok(Some(some_rules())));
+        let started = Instant::now();
+
+        let (_, waited) = tokio::join!(slow.order(&cache, "BTCUSDT"), async {
+            assert_eq!(quick.order(&cache, "ETHUSDT").await, Some(some_rules()));
+            started.elapsed()
+        });
+        assert_eq!(waited, Duration::ZERO);
+    }
+
+    /// A load that panics is a failed one, and leaves the symbol free to load again.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_that_panics_sends_unchecked_and_can_be_tried_again() {
+        let cache = enforcing();
+        let rules = cache
+            .rules("BTCUSDT", |_| async {
+                tokio::task::yield_now().await;
+                panic!("the load failed")
+            })
+            .await;
+        assert_eq!(rules, None);
+
+        let loads = Loads::answering(Ok(Some(some_rules())));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(loads.count(), 0, "backing off");
+        tokio::time::advance(RELOAD_BACKOFF).await;
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+    }
+
+    /// The warning for a load that panicked says that it stopped, and gives the panic.
+    #[tokio::test]
+    async fn a_stopped_load_is_described_with_its_panic() {
+        let error = tokio::spawn(async { panic!("the load failed") })
+            .await
+            .unwrap_err();
+        let described = load_stopped(&error);
+        assert!(described.starts_with("the load stopped: "), "{described}");
+        assert!(described.contains("the load failed"), "{described}");
+    }
+
+    /// A refresh that panics is a failed one: the held rules stay, and it is backed off from.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_panics_keeps_the_old_rules_and_backs_off() {
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        tokio::time::advance(RULES_TTL).await;
+        let rules = cache
+            .rules("BTCUSDT", |_| async { panic!("the refresh failed") })
+            .await;
+        assert_eq!(rules, Some(some_rules()));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        let loads = Loads::answering(Ok(Some(some_rules())));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loads.count(), 0, "backing off");
+        tokio::time::advance(RELOAD_BACKOFF).await;
+        loads.order(&cache, "BTCUSDT").await;
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// Rules that pass the max age while their refresh is still waiting are loaded for the next
+    /// order at once, not after the refresh.
+    #[tokio::test(start_paused = true)]
+    async fn an_orders_load_does_not_wait_for_a_refresh_under_way() {
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        let second = Duration::from_secs(1);
+        tokio::time::advance(RULES_MAX_AGE - second).await;
+        let refresh = Loads::failing().after(Duration::from_secs(60));
+        assert_eq!(refresh.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(*refresh.kinds.lock(), [RequestKind::Query]);
+
+        tokio::time::advance(second).await;
+        let changed = OrderRules::default().with_amend(AmendRule::Refused);
+        let loads = Loads::answering(Ok(Some(changed)));
+        let started = Instant::now();
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(changed));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(*loads.kinds.lock(), [RequestKind::Essential]);
+
+        // The refresh failing later leaves the newer rules in use.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(changed));
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// Orders that give up on the same load one after another count as one failure: the back-off
+    /// runs from the first.
+    #[tokio::test(start_paused = true)]
+    async fn orders_giving_up_on_one_load_back_off_from_the_first() {
+        let cache = enforcing();
+        let loads = Loads::answering(Ok(Some(some_rules()))).after(Duration::from_secs(20));
+        let started = Instant::now();
+
+        let (first, second) = tokio::join!(loads.order_at_once(&cache, "BTCUSDT"), async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loads.order_at_once(&cache, "BTCUSDT").await
+        });
+        assert_eq!((first, second), (None, None));
+        assert_eq!(started.elapsed(), RULES_LOAD_WAIT + Duration::from_secs(3));
+        assert_eq!(
+            cache.entries.lock()["BTCUSDT"].retry_at,
+            Some(started + RULES_LOAD_WAIT + RELOAD_BACKOFF)
+        );
+        assert_eq!(loads.count(), 1);
+    }
+
+    /// A refresh waits out the weight pool's pause near the limit, so while it lasts none is sent,
+    /// and orders use the held rules meanwhile. A first load is sent through the same pause.
+    #[tokio::test]
+    async fn a_refresh_waits_for_the_weight_pause_and_a_first_load_does_not() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/v3/exchangeInfo"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "symbols": [] })),
+            )
+            .mount(&server)
+            .await;
+        let config = binance_sdk::common::config::ConfigurationRestApi::builder()
+            .api_key("key")
+            .api_secret("secret")
+            .base_path(server.uri())
+            .build()
+            .unwrap();
+        let rate_limiter = Arc::new(RateLimitTracker::new(WeightPool::Spot));
+        rate_limiter.throttle(Duration::from_secs(60));
+        let loader = RulesLoader::new(
+            PreSendRules::Enforce,
+            Arc::new(binance_sdk::spot::SpotRestApi::from_config(config)),
+            rate_limiter,
+        );
+        loader.cache.loaded("BTCUSDT", Some(some_rules()));
+        if let Some(loaded) = &mut loader
+            .cache
+            .entries
+            .lock()
+            .get_mut("BTCUSDT")
+            .unwrap()
+            .loaded
+        {
+            loaded.at = loaded.at.checked_sub(RULES_TTL).unwrap();
+        }
+
+        assert_eq!(loader.symbol_rules("BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loader.symbol_rules("ETHUSDT").await, None);
+        // Time for a refresh that did not wait to arrive.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].url.query().unwrap().contains("ETHUSDT"),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_first_load_sends_unchecked_and_backs_off_before_trying_again() {
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        let attempts = AtomicUsize::new(0);
-        let failing = || async {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            Err("offline".to_owned())
-        };
-        assert_eq!(cache.rules("BTCUSDT", failing).await, None);
-        assert_eq!(cache.rules("BTCUSDT", failing).await, None);
-        assert_eq!(attempts.load(Ordering::SeqCst), 1, "backing off");
+        let cache = enforcing();
+        let failing = Loads::failing();
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(failing.count(), 1, "backing off");
         tokio::time::advance(RELOAD_BACKOFF).await;
-        let loaded = cache
-            .rules("BTCUSDT", || async { Ok(Some(some_rules())) })
-            .await;
-        assert_eq!(loaded, Some(some_rules()));
+        let loads = Loads::answering(Ok(Some(some_rules())));
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_symbol_with_no_rules_is_remembered_so_it_is_not_loaded_per_order() {
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        let loads = AtomicUsize::new(0);
-        let load = || async {
-            loads.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
-        };
-        assert_eq!(cache.rules("XYZ", load).await, None);
-        assert_eq!(cache.rules("XYZ", load).await, None);
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        let cache = enforcing();
+        let loads = Loads::answering(Ok(None));
+        assert_eq!(loads.order(&cache, "XYZ").await, None);
+        assert_eq!(loads.order(&cache, "XYZ").await, None);
+        assert_eq!(loads.count(), 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failed_reload_keeps_the_old_rules_and_backs_off_until_they_are_a_day_old() {
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        cache
-            .rules("BTCUSDT", || async { Ok(Some(some_rules())) })
-            .await;
-        let attempts = AtomicUsize::new(0);
-        let failing = || async {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            Err("offline".to_owned())
-        };
+    async fn a_failed_refresh_keeps_the_old_rules_and_backs_off_until_they_are_a_day_old() {
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        let failing = Loads::failing();
 
         tokio::time::advance(RULES_TTL).await;
-        assert_eq!(cache.rules("BTCUSDT", failing).await, Some(some_rules()));
-        assert_eq!(cache.rules("BTCUSDT", failing).await, Some(some_rules()));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1, "backing off");
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(failing.count(), 1, "backing off");
 
         tokio::time::advance(RELOAD_BACKOFF).await;
-        assert_eq!(cache.rules("BTCUSDT", failing).await, Some(some_rules()));
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "tries again after the back-off"
-        );
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(failing.count(), 2, "tries again after the back-off");
 
         tokio::time::advance(RULES_MAX_AGE).await;
         assert_eq!(
-            cache.rules("BTCUSDT", failing).await,
+            failing.order(&cache, "BTCUSDT").await,
             None,
             "a day old: dropped"
         );
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_successful_reload_replaces_the_rules() {
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        cache
-            .rules("BTCUSDT", || async { Ok(Some(some_rules())) })
-            .await;
-        tokio::time::advance(RULES_TTL).await;
-        let changed = OrderRules::default().with_amend(AmendRule::Refused);
         assert_eq!(
-            cache.rules("BTCUSDT", || async { Ok(Some(changed)) }).await,
-            Some(changed)
+            *failing.kinds.lock(),
+            [
+                RequestKind::Query,
+                RequestKind::Query,
+                RequestKind::Essential
+            ]
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn stored_rules_are_used_without_a_load() {
-        let cache = RulesCache::new(PreSendRules::Enforce);
+        let cache = enforcing();
         cache.store(&HashMap::from([(SmolStr::new("BTCUSDT"), some_rules())]));
-        let rules = cache
-            .rules("BTCUSDT", || async { Err("must not load".to_owned()) })
-            .await;
-        assert_eq!(rules, Some(some_rules()));
+        let loads = Loads::failing();
+        assert_eq!(loads.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        assert_eq!(loads.count(), 0);
     }
 
-    /// The max age is a day, and rules exactly that old are no longer used.
+    /// The max age is a day, and rules exactly that old are no longer used, in a back-off or not.
     #[tokio::test(start_paused = true)]
-    async fn rules_are_dropped_at_exactly_the_max_age_inside_a_back_off() {
+    async fn rules_are_dropped_at_exactly_the_max_age() {
         assert_eq!(RULES_MAX_AGE, Duration::from_secs(86_400));
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        cache
-            .rules("BTCUSDT", || async { Ok(Some(some_rules())) })
-            .await;
-        let failing = || async { Err("offline".to_owned()) };
-        tokio::time::advance(RULES_MAX_AGE - Duration::from_secs(10)).await;
-        assert_eq!(cache.rules("BTCUSDT", failing).await, Some(some_rules()));
-        // Still inside the back-off, now exactly one max age since the load.
-        tokio::time::advance(Duration::from_secs(10)).await;
-        assert_eq!(cache.rules("BTCUSDT", failing).await, None);
-    }
+        let failing = Loads::failing();
 
-    #[tokio::test(start_paused = true)]
-    async fn a_failure_inside_the_back_off_past_the_max_age_drops_the_rules() {
-        let cache = RulesCache::new(PreSendRules::Enforce);
-        cache
-            .rules("BTCUSDT", || async { Ok(Some(some_rules())) })
-            .await;
-        tokio::time::advance(RULES_MAX_AGE - Duration::from_secs(1)).await;
-        let failing = || async { Err("offline".to_owned()) };
-        assert_eq!(cache.rules("BTCUSDT", failing).await, Some(some_rules()));
-        // Inside the 30 s back-off, but now past the max age.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(cache.rules("BTCUSDT", failing).await, None);
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        tokio::time::advance(RULES_MAX_AGE - Duration::from_secs(10)).await;
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, Some(some_rules()));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(failing.count(), 1, "still backing off");
+
+        let cache = enforcing();
+        cache.loaded("BTCUSDT", Some(some_rules()));
+        tokio::time::advance(RULES_MAX_AGE).await;
+        assert_eq!(failing.order(&cache, "BTCUSDT").await, None);
+        assert_eq!(failing.count(), 2);
     }
 }

@@ -200,7 +200,7 @@ pub enum ConnectivityError {
 
 impl From<SocketError> for ConnectivityError {
     fn from(value: SocketError) -> Self {
-        Self::Socket(value.to_string())
+        Self::Socket(value.message_with_causes())
     }
 }
 
@@ -443,9 +443,10 @@ pub enum ApiError<AssetKey = AssetIndex, InstrumentKey = InstrumentIndex> {
     ///
     /// Reported by the Binance margin client, by Binance's code, by the Alpaca client, by the
     /// text of a 403 or 422, and by the
-    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), for a CFD short its
-    /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) does not allow, and for
-    /// a spot margin borrow past an asset's cap
+    /// [`SimulatedVenue`](crate::exchange::mock::SimulatedVenue), for a short its
+    /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) does not allow, a CFD's
+    /// or a spot sell's that borrows on a margin account, and for a spot margin borrow past an
+    /// asset's cap
     /// ([`SpotMarginConfig::with_max_borrow`](crate::margin::SpotMarginConfig::with_max_borrow)).
     /// Other clients report such refusals as [`OrderRejected`](Self::OrderRejected) until their
     /// venue's wording is confirmed.
@@ -681,8 +682,9 @@ pub struct BorrowReject {
     pub message: String,
     /// How much more the venue could still have lent, in the units the order was sized in, where
     /// known: for a short sale, the most a smaller order could have sold short; for a spot margin
-    /// sell, the most it could have borrowed, on top of whatever free base the account holds. Set
-    /// by the simulated venue; no live client reports it yet.
+    /// sell, the most it could have borrowed, on top of whatever free base the account holds and no
+    /// resting sell will take. For an amend, it is what is left beyond what the order already takes
+    /// as it rests. Set by the simulated venue; no live client reports it yet.
     pub available: Option<Decimal>,
 }
 
@@ -1459,6 +1461,17 @@ pub enum KeyError {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_socket_error_keeps_its_cause_through_the_conversion() {
+        let cause = serde_json::from_str::<u64>("x").unwrap_err();
+        let expected = format!("Serialising JSON error: {cause}");
+
+        assert_eq!(
+            ConnectivityError::from(SocketError::Serialise(cause)),
+            ConnectivityError::Socket(expected)
+        );
+    }
 
     #[test]
     fn a_rate_limit_carries_and_shows_the_venues_wait() {

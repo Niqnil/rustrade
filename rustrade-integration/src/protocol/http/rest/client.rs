@@ -14,6 +14,12 @@ use std::borrow::Cow;
 #[derive(Debug)]
 pub struct RestClient<'a, Strategy, Parser> {
     /// HTTP [`reqwest::Client`] for executing signed [`reqwest::Request`]s.
+    ///
+    /// [`new`](Self::new) sets `reqwest::Client::new()`. To make the connections as
+    /// [`NetworkOptions`](crate::protocol::network::NetworkOptions) say (a local address, a TLS
+    /// configuration, a connect timeout), replace it with a client built from
+    /// [`apply_to_reqwest`](crate::protocol::network::NetworkOptions::apply_to_reqwest):
+    /// `options.apply_to_reqwest(reqwest::Client::builder()).build()?`.
     pub http_client: reqwest::Client,
 
     /// Base Url of the API being interacted with.

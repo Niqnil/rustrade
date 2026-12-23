@@ -48,6 +48,7 @@ pub use corporate_action::{IbkrFlexCorporateAction, IbkrReorgType, parse_corpora
 
 use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped, truncate_str};
 use quick_xml::{Reader, events::Event};
+use rustrade_integration::protocol::network::NetworkOptions;
 use serde::Deserialize;
 use smol_str::SmolStr;
 use std::{env, fmt, time::Duration};
@@ -137,12 +138,17 @@ pub enum IbkrFlexError {
     /// `Debug` both embed that URL verbatim when present. The `From<reqwest::Error>` conversion
     /// for this type always strips it via [`reqwest::Error::without_url`] before the error is
     /// stored, covering every reqwest site that attaches a URL (`send`, body decode);
-    /// `Client::build()` errors carry no URL, so the strip is a no-op for them. The `source()`
-    /// chain (hyper/IO transport errors) is preserved and does not independently carry the URL.
+    /// `Client::build()` errors carry no URL, so the strip is a no-op for them. The chain
+    /// of its own causes (hyper/IO transport errors) does not independently carry the URL.
+    ///
+    /// The message is only "HTTP error": the inner error is this one's `source()`, so print the
+    /// whole chain, for instance with [`message_with_causes`].
     ///
     /// Safe to log or display without credential scrubbing.
-    #[error("HTTP error: {0}")]
-    Http(reqwest::Error),
+    ///
+    /// [`message_with_causes`]: rustrade_integration::error::message_with_causes
+    #[error("HTTP error")]
+    Http(#[source] reqwest::Error),
 
     /// The service returned a non-success HTTP status whose body was **not** a recognizable Flex
     /// envelope — e.g. a proxy/CDN/WAF error page or a gateway timeout served in front of the Flex
@@ -389,7 +395,35 @@ impl IbkrFlexClient {
     ///
     /// Returns [`IbkrFlexError::Http`] if the underlying HTTP client cannot be built.
     pub fn new(config: IbkrFlexConfig) -> Result<Self, IbkrFlexError> {
-        let http = reqwest::Client::builder()
+        Ok(Self {
+            http: Self::build_http(&NetworkOptions::default())?,
+            token: config.token,
+            query_id: config.query_id,
+            base_url: FLEX_BASE_URL.to_owned(),
+            poll_policy: FlexPollPolicy::default(),
+        })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Both
+    /// requests of a fetch go through the one HTTP client this replaces, so the options hold on
+    /// each. It follows the environment's proxy variables, so with one set the server sees the
+    /// proxy's address (see [`NetworkOptions`] § Proxies). Requests stay `https` only. The
+    /// options replace any set before; the credentials and poll policy are kept. Clones made
+    /// before this call keep their own connections.
+    ///
+    /// # Errors
+    /// [`IbkrFlexError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, IbkrFlexError> {
+        Ok(Self {
+            http: Self::build_http(&network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, making its connections as `network` says.
+    fn build_http(network: &NetworkOptions) -> Result<reqwest::Client, IbkrFlexError> {
+        let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             // Transport-layer token protection. The Flex `token` rides in every request URL's `t=`
             // query parameter, so it must never traverse an unencrypted connection. Two guards work
@@ -403,15 +437,8 @@ impl IbkrFlexClient {
             // content-layer scheme check on the SendRequest poll URL cannot
             // intercept redirects reqwest would otherwise follow, which is why these guards exist.)
             .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self {
-            http,
-            token: config.token,
-            query_id: config.query_id,
-            base_url: FLEX_BASE_URL.to_owned(),
-            poll_policy: FlexPollPolicy::default(),
-        })
+            .redirect(reqwest::redirect::Policy::none());
+        Ok(network.apply_to_reqwest(builder).build()?)
     }
 
     /// Override the GetStatement [`FlexPollPolicy`] (poll timing / budget).
@@ -1007,6 +1034,26 @@ fn nonempty(value: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_failed_request_is_the_source_and_no_message_in_the_chain_holds_the_token() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let request = reqwest::Client::new().get(format!("{url}/SendRequest?t=SECRET"));
+        let error = request.send().await.unwrap_err();
+        assert!(error.to_string().contains("SECRET"), "{error}");
+
+        let error = IbkrFlexError::from(error);
+
+        assert!(
+            std::error::Error::source(&error).is_some_and(|source| source.is::<reqwest::Error>()),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), "HTTP error");
+        let message = rustrade_integration::error::message_with_causes(&error);
+        assert!(message.ends_with(&refusal), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(!format!("{error:?}").contains("SECRET"));
+    }
+
     const SEND_SUCCESS: &str = r#"<FlexStatementResponse timestamp="15 January, 2025 03:00 PM EST">
         <Status>Success</Status>
         <ReferenceCode>1234567890</ReferenceCode>
@@ -1460,6 +1507,25 @@ mod tests {
             }
             other => panic!("expected HttpStatus, got {other:?}"),
         }
+    }
+
+    /// The options reach the client both requests go through, and setting them keeps the base URL
+    /// set before. The URL is `https`, as the client requires: the listener closes the connection
+    /// during the TLS handshake, after the address it came from is known.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let mut client = IbkrFlexClient::new(IbkrFlexConfig::new("tok", "1").unwrap()).unwrap();
+            client.base_url = url.replace("http://", "https://");
+            let client = client.with_network(from_loopback_2()).unwrap();
+            let _ = client.fetch_statement_xml().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
     }
 
     /// Build a `reqwest::Response` directly, with no socket and no mock server, via reqwest's

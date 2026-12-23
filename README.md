@@ -79,6 +79,7 @@ types each execution client accepts.
 | **SEC EDGAR** | US Stocks | Past earnings releases from company filings |
 | **Cboe** | Indices (VIX family), VX futures | Index history, VX expiries and daily settlements, from Cboe's public files. ⚠️ Personal, non-commercial use only |
 | **US Treasury** | Interest rates | Daily par yield curve (constant maturity rates) from 1990; no account or key |
+| **Federal Reserve** | Monetary policy events | FOMC meeting calendar and statement release times; no account or key |
 
 > **⚠️ London Strategic Edge data is NOT redistributable, and organisations need a licence.**
 > This integration's *code* is MIT like the rest of the repository; the *data* it retrieves is

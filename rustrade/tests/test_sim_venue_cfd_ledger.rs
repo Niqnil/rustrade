@@ -685,7 +685,7 @@ async fn a_backtest_short_the_venue_will_not_lend_is_refused() {
     );
     assert_eq!(usd_end(&lent).total, margin - dec!(5_000));
 
-    let table = ShortabilityTable::new().with_shortability(
+    let table = ShortabilityTable::new(Shortability::new()).with_shortability(
         InstrumentNameExchange::new("spx500_usd"),
         ts("2025-03-24T00:00:00Z"),
         Shortability::new().with_shortable(false),

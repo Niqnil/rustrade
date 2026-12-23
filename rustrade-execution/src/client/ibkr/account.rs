@@ -4,7 +4,10 @@ use crate::{
     position::{Position, PositionReport},
 };
 use fnv::FnvHashMap;
-use ibapi::{accounts::AccountSummaryTags, contracts::SecurityType};
+use ibapi::{
+    accounts::{AccountMultiValue, AccountSummaryTags},
+    contracts::SecurityType,
+};
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -17,21 +20,19 @@ use std::{
 };
 use tracing::warn;
 
-/// The account-summary tags [`BalanceAggregator`] reads: `AvailableFunds`, and IB's per-currency
-/// ledger for every currency of every account in the group.
-pub(crate) const BALANCE_SUMMARY_TAGS: &[&str] = &[
-    AccountSummaryTags::AVAILABLE_FUNDS,
-    AccountSummaryTags::LEDGER_ALL,
-];
-
 /// The ledger's row for its totals converted into base currency. It is a sum of the other rows,
 /// not a currency anyone holds.
 const LEDGER_BASE: &str = "BASE";
 
-/// Per-currency balances from an account-summary listing of `AvailableFunds` and `$LEDGER:ALL`.
+/// Per-currency balances from IB's account values, as `ibapi`'s `account_updates_multi` lists them.
 ///
-/// One balance per currency in IB's ledger (`$LEDGER:ALL`), summed over every account in the
-/// group:
+/// An account's values come from two listings: its ledger rows from a ledger-only one
+/// ([`Self::process_ledger`]), and its `AvailableFunds` from one with the account-level values
+/// ([`Self::process_account`]). The second repeats the ledger, and its `AccruedCash` can be the
+/// ledger's or the account's with nothing in the row to tell them apart, so no ledger row is read
+/// from it.
+///
+/// One balance per currency in IB's ledger, summed over every account:
 /// - `total` is the currency's `TotalCashBalance`, or its `CashBalance` when that is missing.
 ///   IB defines both, like the account-level `TotalCashValue`, as cash recognized at the time of
 ///   trade plus futures PnL.
@@ -44,6 +45,10 @@ const LEDGER_BASE: &str = "BASE";
 ///
 /// Each account is capped by its own funds and rates, since accounts can differ in base currency,
 /// and the accounts are then summed per currency. The ledger's `BASE` row is skipped.
+///
+/// The ledger's tags are read with or without the `$LEDGER-` prefix, which TWS and IB Gateway put
+/// before them when their API setting "Prepend '$LEDGER-' prefix to per-currency account values"
+/// is on.
 #[derive(Debug, Default)]
 pub struct BalanceAggregator {
     /// Ledger rows by account, then currency. SmolStr avoids heap allocation for short codes.
@@ -61,37 +66,56 @@ struct LedgerCurrency {
     exchange_rate: Option<Decimal>,
 }
 
+impl LedgerCurrency {
+    fn cash(&self) -> Option<Decimal> {
+        self.total_cash_balance.or(self.cash_balance)
+    }
+}
+
 impl BalanceAggregator {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Process an AccountSummary event.
-    pub fn process(&mut self, summary: &ibapi::accounts::AccountSummary) {
-        let field: fn(&mut LedgerCurrency) -> &mut Option<Decimal> = match summary.tag.as_str() {
-            AccountSummaryTags::AVAILABLE_FUNDS => {
-                if let Some(value) = parse_summary_value(summary) {
-                    self.available_funds
-                        .insert(SmolStr::new(&summary.account), value);
-                }
-                return;
-            }
+    /// Process a row of a ledger-only listing. A key this does not read is ignored.
+    pub fn process_ledger(&mut self, row: &AccountMultiValue) {
+        let field: fn(&mut LedgerCurrency) -> &mut Option<Decimal> = match row.base_key() {
             "TotalCashBalance" => |c| &mut c.total_cash_balance,
             "CashBalance" => |c| &mut c.cash_balance,
             AccountSummaryTags::ACCRUED_CASH => |c| &mut c.accrued_cash,
             "ExchangeRate" => |c| &mut c.exchange_rate,
             _ => return,
         };
-        if let Some(value) = parse_summary_value(summary) {
+        if let Some(value) = parse_account_value(row) {
             let currency = self
                 .ledger
-                .entry((
-                    SmolStr::new(&summary.account),
-                    SmolStr::new(&summary.currency),
-                ))
+                .entry((SmolStr::new(&row.account), SmolStr::new(&row.currency)))
                 .or_default();
             *field(currency) = Some(value);
         }
+    }
+
+    /// Process a row of a listing with the account-level values. Only `AvailableFunds` is read
+    /// from it, not the ledger rows it repeats: see [`BalanceAggregator`].
+    pub fn process_account(&mut self, row: &AccountMultiValue) {
+        if row.key == AccountSummaryTags::AVAILABLE_FUNDS
+            && let Some(value) = parse_account_value(row)
+        {
+            self.available_funds
+                .insert(SmolStr::new(&row.account), value);
+        }
+    }
+
+    /// Whether a ledger row of `account` gave a cash balance, the `BASE` row included.
+    pub(crate) fn has_cash_row(&self, account: &str) -> bool {
+        self.ledger
+            .iter()
+            .any(|((listed, _), row)| listed == account && row.cash().is_some())
+    }
+
+    /// Whether `account` listed its `AvailableFunds`, as a number.
+    pub(crate) fn has_available_funds(&self, account: &str) -> bool {
+        self.available_funds.contains_key(account)
     }
 
     /// Convert aggregated data to rustrade AssetBalance list, ordered by currency, each stamped
@@ -105,7 +129,7 @@ impl BalanceAggregator {
             if currency.as_str() == LEDGER_BASE {
                 continue;
             }
-            let Some(total) = ledger.total_cash_balance.or(ledger.cash_balance) else {
+            let Some(total) = ledger.cash() else {
                 warn!(%account, %currency, "IB's ledger lists the currency without a cash balance; skipped");
                 continue;
             };
@@ -155,13 +179,13 @@ impl BalanceAggregator {
     }
 }
 
-/// Parse an account-summary value, warning if it is not a number.
-fn parse_summary_value(summary: &ibapi::accounts::AccountSummary) -> Option<Decimal> {
+/// Parse an account value, warning if it is not a number.
+fn parse_account_value(row: &AccountMultiValue) -> Option<Decimal> {
     // Parse directly to Decimal to preserve precision
-    Decimal::from_str(&summary.value)
-        .inspect_err(|e| {
-            warn!(tag = %summary.tag, value = %summary.value, error = %e, "Failed to parse balance")
-        })
+    Decimal::from_str(&row.value)
+        .inspect_err(
+            |e| warn!(key = %row.key, value = %row.value, error = %e, "Failed to parse balance"),
+        )
         .ok()
 }
 
@@ -372,24 +396,20 @@ fn entry_price(report: &ibapi::accounts::Position) -> Option<Decimal> {
 #[allow(clippy::unwrap_used)] // Test code: panics are the correct failure mode
 mod tests {
     use super::*;
-    use ibapi::accounts::AccountSummary;
     use rust_decimal_macros::dec;
 
-    fn mock_account_summary(tag: &str, value: &str, currency: &str) -> AccountSummary {
-        account_summary("DU123456", tag, value, currency)
-    }
-
-    fn account_summary(account: &str, tag: &str, value: &str, currency: &str) -> AccountSummary {
-        AccountSummary {
+    fn account_value(account: &str, key: &str, value: &str, currency: &str) -> AccountMultiValue {
+        AccountMultiValue {
             account: account.to_string(),
-            tag: tag.to_string(),
+            key: key.to_string(),
             value: value.to_string(),
             currency: currency.to_string(),
+            ..AccountMultiValue::default()
         }
     }
 
     /// Feed `agg` one account's `AvailableFunds` and a ledger row per `(currency, cash,
-    /// accrued, rate)`, as `$LEDGER:ALL` lists them.
+    /// accrued, rate)`, as IB lists them.
     fn ledger(
         agg: &mut BalanceAggregator,
         available_funds: Option<(&str, &str)>,
@@ -406,7 +426,7 @@ mod tests {
         rows: &[(&str, &str, &str, &str)],
     ) {
         if let Some((currency, value)) = available_funds {
-            agg.process(&account_summary(account, "AvailableFunds", value, currency));
+            agg.process_account(&account_value(account, "AvailableFunds", value, currency));
         }
         for &(currency, cash, accrued, rate) in rows {
             for (tag, value) in [
@@ -417,7 +437,7 @@ mod tests {
                 ("ExchangeRate", rate),
                 ("RealCurrency", currency),
             ] {
-                agg.process(&account_summary(account, tag, value, currency));
+                agg.process_ledger(&account_value(account, tag, value, currency));
             }
         }
     }
@@ -462,6 +482,64 @@ mod tests {
         assert_eq!(usd.total, dec!(8.30));
         assert_eq!(usd.free, dec!(8.30));
         assert_eq!(usd.accrued, Some(dec!(0.00)));
+    }
+
+    /// A Gateway set to prefix the ledger's tags gives the same balances as one that is not.
+    #[test]
+    fn prefixed_ledger_tags_read_as_bare_ones() {
+        let rows = [
+            ("CashBalance", "990", "SGD"),
+            ("TotalCashBalance", "1000", "SGD"),
+            ("AccruedCash", "3", "SGD"),
+            ("ExchangeRate", "1", "SGD"),
+            ("TotalCashBalance", "1000", "BASE"),
+        ];
+        let read = |prefix: &str| {
+            let mut agg = BalanceAggregator::new();
+            agg.process_account(&account_value("DU123456", "AvailableFunds", "500", "SGD"));
+            for (key, value, currency) in rows {
+                let key = format!("{prefix}{key}");
+                agg.process_ledger(&account_value("DU123456", &key, value, currency));
+            }
+            agg.to_balances(Timestamp::UNIX_EPOCH)
+        };
+
+        let prefixed = read("$LEDGER-");
+        let sgd = balance_of(&prefixed, "SGD");
+        assert_eq!(
+            (sgd.total, sgd.free, sgd.accrued),
+            (dec!(1000), dec!(500), Some(dec!(3)))
+        );
+        assert_eq!(prefixed, read(""));
+    }
+
+    /// The listing with the account-level values gives `AvailableFunds` alone. Its bare
+    /// `AccruedCash` can be the account's total, and its ledger rows are the other listing's.
+    #[test]
+    fn the_account_listing_gives_available_funds_alone() {
+        let mut agg = BalanceAggregator::new();
+        ledger(&mut agg, None, &[("SGD", "1000", "3", "1")]);
+        for (key, value, currency) in [
+            ("AccruedCash", "99", "SGD"),
+            ("$LEDGER-AccruedCash", "98", "SGD"),
+            ("TotalCashBalance", "97", "SGD"),
+            ("TotalCashBalance", "96", "USD"),
+            ("ExchangeRate", "95", "SGD"),
+            ("AvailableFunds-S", "94", "SGD"),
+            ("AvailableFunds", "500", "SGD"),
+        ] {
+            agg.process_account(&account_value("DU123456", key, value, currency));
+        }
+
+        assert!(agg.has_available_funds("DU123456"));
+        assert!(!agg.has_available_funds("DU2"));
+        let balances = agg.to_balances(Timestamp::now());
+        assert_eq!(balances.len(), 1, "{balances:?}");
+        let sgd = balance_of(&balances, "SGD");
+        assert_eq!(
+            (sgd.total, sgd.free, sgd.accrued),
+            (dec!(1000), dec!(500), Some(dec!(3)))
+        );
     }
 
     /// `free` is the account's `AvailableFunds` in the row's currency when that is below its cash.
@@ -513,10 +591,10 @@ mod tests {
     #[test]
     fn test_balance_aggregator_sums_accruals_reported() {
         let mut agg = BalanceAggregator::new();
-        agg.process(&account_summary("DU1", "CashBalance", "10", "EUR"));
-        agg.process(&account_summary("DU2", "CashBalance", "20", "EUR"));
-        agg.process(&account_summary("DU2", "AccruedCash", "-1", "EUR"));
-        agg.process(&account_summary("DU1", "CashBalance", "5", "JPY"));
+        agg.process_ledger(&account_value("DU1", "CashBalance", "10", "EUR"));
+        agg.process_ledger(&account_value("DU2", "CashBalance", "20", "EUR"));
+        agg.process_ledger(&account_value("DU2", "AccruedCash", "-1", "EUR"));
+        agg.process_ledger(&account_value("DU1", "CashBalance", "5", "JPY"));
 
         let balances = agg.to_balances(Timestamp::now());
         let eur = balance_of(&balances, "EUR");
@@ -546,8 +624,8 @@ mod tests {
     #[test]
     fn test_balance_aggregator_cash_fallbacks() {
         let mut agg = BalanceAggregator::new();
-        agg.process(&mock_account_summary("CashBalance", "75", "EUR"));
-        agg.process(&mock_account_summary("AccruedCash", "1", "JPY"));
+        agg.process_ledger(&account_value("DU123456", "CashBalance", "75", "EUR"));
+        agg.process_ledger(&account_value("DU123456", "AccruedCash", "1", "JPY"));
 
         let balances = agg.to_balances(Timestamp::now());
         assert_eq!(balances.len(), 1, "JPY has no cash: {balances:?}");

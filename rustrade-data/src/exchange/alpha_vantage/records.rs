@@ -2,7 +2,10 @@
 
 use super::error::{AlphaVantageError, cap};
 use crate::{
-    earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus, ReleaseTiming},
+    earnings::{
+        EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus, ReleaseTiming,
+        US_SESSION_OPEN,
+    },
     exchange::new_york,
 };
 use jiff::{
@@ -21,9 +24,6 @@ const SYMBOL: &str = "symbol";
 const REPORT_DATE: &str = "reportDate";
 const FISCAL_DATE_ENDING: &str = "fiscalDateEnding";
 const TIME_OF_THE_DAY: &str = "timeOfTheDay";
-
-/// The regular session's open in New York, by which a release before the open is public.
-const SESSION_OPEN: Time = jiff::civil::time(9, 30, 0, 0);
 
 /// The error for a JSON body that is one of Alpha Vantage's notices, if it is one.
 pub(crate) fn notice(body: &str) -> Option<AlphaVantageError> {
@@ -218,7 +218,7 @@ fn timing(text: &str) -> Result<ReleaseTiming, AlphaVantageError> {
 /// open, else the end of `date` (00:00 New York the next day), the latest the date allows.
 fn session_bound(date: Date, timing: ReleaseTiming) -> Result<Timestamp, AlphaVantageError> {
     let local = match timing {
-        ReleaseTiming::BeforeOpen => date.to_datetime(SESSION_OPEN),
+        ReleaseTiming::BeforeOpen => date.to_datetime(US_SESSION_OPEN),
         _ => date
             .tomorrow()
             .map_err(|_| AlphaVantageError::decode(format!("reportedDate {date} has no next day")))?
@@ -357,7 +357,7 @@ mod tests {
             {"fiscalDateEnding": "2026-07-31", "reportedDate": "2026-11-13", "reportTime": ""}
         ]}"#;
         let releases = history(body, "XYZ", observed()).unwrap();
-        let open = new_york::to_utc(day(2026, 11, 13).to_datetime(SESSION_OPEN)).unwrap();
+        let open = new_york::to_utc(day(2026, 11, 13).to_datetime(US_SESSION_OPEN)).unwrap();
         let rows: Vec<_> = releases
             .iter()
             .map(|r| (r.timing, r.status, r.known_at))

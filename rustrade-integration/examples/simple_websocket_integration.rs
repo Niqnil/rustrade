@@ -93,7 +93,7 @@ async fn main() {
             }
             Err(error) => {
                 // React to any errors produced by the internal transformation
-                eprintln!("{error}")
+                eprintln!("{}", error.message_with_causes())
             }
         }
     }

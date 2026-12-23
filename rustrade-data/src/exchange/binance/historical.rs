@@ -65,7 +65,9 @@
 //! case rarely trips a `429` in the first place.
 
 use super::error::BinanceDataError;
-use crate::exchange::http::{MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped, truncate_str};
+use crate::exchange::http::{
+    HttpClientSource, MAX_ERROR_BODY_DOWNLOAD_BYTES, read_body_capped, truncate_str,
+};
 use crate::subscription::candle::{
     Candle, CandleInterval, close_time_from_open, open_time_from_close,
 };
@@ -74,7 +76,10 @@ use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use reqwest::{Client, StatusCode};
 use rust_decimal::Decimal;
-use rustrade_integration::rate_limit::{RequestClass, RequestWeightPool};
+use rustrade_integration::{
+    protocol::network::NetworkOptions,
+    rate_limit::{RequestClass, RequestWeightPool},
+};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 use tracing::{debug, warn};
@@ -199,6 +204,7 @@ impl Surface {
 #[derive(Clone, Debug)]
 pub struct BinanceHistoricalClient {
     client: Client,
+    client_source: HttpClientSource,
     base_url: String,
     surface: Surface,
     pace: Duration,
@@ -212,6 +218,7 @@ impl BinanceHistoricalClient {
     pub fn spot() -> Self {
         Self {
             client: Client::new(),
+            client_source: HttpClientSource::Built(NetworkOptions::default()),
             base_url: SPOT_BASE_URL.to_owned(),
             surface: Surface::Spot,
             pace: DEFAULT_SPOT_PACE,
@@ -235,6 +242,7 @@ impl BinanceHistoricalClient {
     pub fn futures() -> Self {
         Self {
             client: Client::new(),
+            client_source: HttpClientSource::Built(NetworkOptions::default()),
             base_url: FUTURES_BASE_URL.to_owned(),
             surface: Surface::FuturesContinuous,
             pace: DEFAULT_FUTURES_PACE,
@@ -297,6 +305,30 @@ impl BinanceHistoricalClient {
         self
     }
 
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default, and bounded by its connect timeout. Every
+    /// request goes through the one HTTP client this replaces, so the options hold on all of
+    /// them. It follows the environment's proxy variables, so with one set Binance sees the
+    /// proxy's address (see [`NetworkOptions`] § Proxies). The options replace any set before;
+    /// the base URL, pace and weight pool are kept. Clones made before this call keep their own
+    /// connections.
+    ///
+    /// With a client supplied by [`with_client`](Self::with_client), options that set nothing
+    /// leave it in place.
+    ///
+    /// # Errors
+    /// - [`BinanceDataError::Network`] if a client was supplied with
+    ///   [`with_client`](Self::with_client) and `network` sets an option, which could not reach
+    ///   it.
+    /// - [`BinanceDataError::Http`] if the HTTP client cannot be built with them.
+    pub fn with_network(mut self, network: NetworkOptions) -> Result<Self, BinanceDataError> {
+        if self.client_source.builds_for(&network)? {
+            self.client = network.apply_to_reqwest(Client::builder()).build()?;
+            self.client_source = HttpClientSource::Built(network);
+        }
+        Ok(self)
+    }
+
     /// Inject a pre-built [`reqwest::Client`].
     ///
     /// By default each constructor builds its own `Client` (one connection pool
@@ -307,10 +339,15 @@ impl BinanceHistoricalClient {
     /// Note: a 30-second per-request timeout is always applied at request level
     /// regardless of any client-level timeout configured on the injected
     /// `Client`, so a shorter client-level timeout will not take effect.
-    #[must_use]
-    pub fn with_client(mut self, client: Client) -> Self {
+    ///
+    /// # Errors
+    /// [`BinanceDataError::Network`] if [`with_network`](Self::with_network) set an option
+    /// before: the supplied client would drop it. Set the client's connections up on `client`
+    /// itself instead.
+    pub fn with_client(mut self, client: Client) -> Result<Self, BinanceDataError> {
+        self.client_source.supply()?;
         self.client = client;
-        self
+        Ok(self)
     }
 
     /// Fetch historical candles for `symbol` at `interval`, paginating
@@ -768,6 +805,114 @@ mod tests {
     use super::*;
     use jiff::SignedDuration;
     use rust_decimal_macros::dec;
+
+    /// Send one candle request through `client`; its result is not looked at.
+    #[cfg(target_os = "linux")]
+    async fn send(client: &BinanceHistoricalClient) {
+        let start = Timestamp::from_second(1_700_000_000).unwrap();
+        let end = start + SignedDuration::from_hours(1);
+        let _ = client
+            .collect_candles("BTCUSDT", CandleInterval::Min1, start, end)
+            .await;
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = BinanceHistoricalClient::spot()
+                .with_base_url(url)
+                .with_network(from_loopback_2())
+                .unwrap();
+            send(&client).await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// Options that set nothing leave a supplied client in place.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn options_setting_nothing_keep_a_supplied_client() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let supplied = Client::builder().local_address(LOOPBACK_2).build().unwrap();
+            let client = BinanceHistoricalClient::futures()
+                .with_base_url(url)
+                .with_client(supplied)
+                .unwrap()
+                .with_network(NetworkOptions::default())
+                .unwrap();
+            send(&client).await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = BinanceHistoricalClient::spot().with_base_url(url);
+
+        let error = client
+            .collect_candles(
+                "BTCUSDT",
+                CandleInterval::Min1,
+                ms(BASE_MS + MIN_MS),
+                ms(BASE_MS + 2 * MIN_MS),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, BinanceDataError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
+
+    /// A supplied client and an option set do not combine, in either order; with nothing set,
+    /// either order is accepted.
+    #[test]
+    fn a_supplied_client_and_an_option_set_are_refused_together() {
+        use rustrade_integration::protocol::network::NetworkOption;
+        let timeout = || NetworkOptions::default().with_connect_timeout(Duration::from_secs(1));
+        let refused = |result: Result<BinanceHistoricalClient, BinanceDataError>| match result {
+            Err(BinanceDataError::Network(refused)) => refused.option,
+            other => panic!("expected Network, got {other:?}"),
+        };
+
+        let set_then_supplied = BinanceHistoricalClient::spot()
+            .with_network(timeout())
+            .unwrap()
+            .with_client(Client::new());
+        let supplied_then_set = BinanceHistoricalClient::spot()
+            .with_client(Client::new())
+            .unwrap()
+            .with_network(timeout());
+
+        assert_eq!(refused(set_then_supplied), NetworkOption::ConnectTimeout);
+        assert_eq!(refused(supplied_then_set), NetworkOption::ConnectTimeout);
+        assert!(
+            BinanceHistoricalClient::spot()
+                .with_network(NetworkOptions::default())
+                .unwrap()
+                .with_client(Client::new())
+                .is_ok()
+        );
+        assert!(
+            BinanceHistoricalClient::spot()
+                .with_client(Client::new())
+                .is_ok()
+        );
+    }
 
     #[test]
     fn row_deserializes_ohlcv_as_decimal_strings() {

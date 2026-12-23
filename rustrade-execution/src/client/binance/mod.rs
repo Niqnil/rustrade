@@ -20,8 +20,12 @@
 //!
 //! - **What is checked** is in [`OrderRules::check`](crate::rules::OrderRules::check). A pass is
 //!   not a guarantee: the filters that need a reference price or account state stay the venue's.
-//! - **Loading.** Rules refresh hourly. A failed refresh keeps the old rules for up to 24 hours,
-//!   and a symbol with no rules is sent unchecked, with a warning. `load_rules` on each client
+//! - **Loading.** The first order on a symbol waits for its rules, up to 5 s. An order that finds
+//!   them over an hour old uses them and starts a refresh, which it does not wait for. So an order
+//!   can be checked against rules Binance has since changed, until the refresh lands: one that
+//!   passes wrongly is refused by Binance, but one that fails wrongly is refused unsent. Rules
+//!   older than 24 hours are not used, and the order waits as a first one does. A symbol whose
+//!   rules did not load is sent unchecked, with a warning. `load_rules` on each client
 //!   loads a set of symbols ahead of their first order, and `load_specs` loads them the same way
 //!   and returns each as an `InstrumentSpec` for the symbol's
 //!   [`Instrument`](rustrade_instrument::instrument::Instrument), counted in
@@ -276,6 +280,7 @@ mod amend;
 mod cancel_replace;
 mod commission;
 mod margin;
+mod network;
 mod restatement;
 mod rules;
 #[cfg(test)]

@@ -278,11 +278,12 @@ pub enum MarketOrderTiming {
     /// The hold is released and the order filled as a taker, at the reference price
     /// [`NextBarPrice`] picks, priced by the venue's [`FillModel`] and moved by its slippage like
     /// any other taker fill. The fill is costed afresh, and an order the account can no longer
-    /// afford is cancelled and reported. Its time in force decides the rest as on arrival:
-    /// immediate-or-cancel keeps what the bar's size allows and ends the remainder, fill-or-kill
-    /// trades all of it or nothing, and a market order's leftover is dropped, each ended as
-    /// [`ImmediateRemainder`] says (cancelled by default). The fill is stamped at the bar's
-    /// instant.
+    /// afford is cancelled and reported. So is an option sell where the bar's spread leaves no bid
+    /// above zero (see [`MarketBar::spread`](crate::market::MarketBar::spread)). Its time in force
+    /// decides the rest as on arrival: immediate-or-cancel keeps what the bar's size allows and
+    /// ends the remainder, fill-or-kill trades all of it or nothing, and a market order's leftover
+    /// is dropped, each ended as [`ImmediateRemainder`] says (cancelled by default). The fill is
+    /// stamped at the bar's instant.
     ///
     /// # When the data ends first
     /// An order still held when its driver runs out of data is retired as expired, filled

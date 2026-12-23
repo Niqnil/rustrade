@@ -134,6 +134,7 @@ use rustrade_instrument::{
         kind::InstrumentKindDiscriminant, name::InstrumentNameExchange, spec::InstrumentSpec,
     },
 };
+use rustrade_integration::protocol::network::{NetworkOptions, UnsupportedNetworkOption};
 use rustrade_integration::rate_limit::RequestWeightPool;
 use serde::Deserialize;
 use smol_str::format_smolstr;
@@ -168,8 +169,9 @@ pub struct BinanceSpotConfig {
 
     /// Whether an order is checked against its symbol's tick, lot and notional rules before it
     /// is sent, and an amend also against whether its symbol takes one (`amendAllowed`).
-    /// Defaults to [`PreSendRules::Enforce`]. See
-    /// [`BinanceSpot::open_order`](crate::client::ExecutionClient::open_order) and
+    /// Defaults to [`PreSendRules::Enforce`]. The rules held can trail the venue's: see
+    /// [the module's `Loading`](crate::client::binance#orders-are-checked-against-the-symbols-rules-before-they-are-sent).
+    /// See also [`BinanceSpot::open_order`](crate::client::ExecutionClient::open_order) and
     /// [`BinanceSpot::amend_order`](crate::client::ExecutionClient::amend_order).
     #[serde(default)]
     pub pre_send_rules: PreSendRules,
@@ -215,6 +217,11 @@ pub struct BinanceSpotConfig {
     /// on the same IP. `None`, the default, gives the client a pool of its own. Not deserialised.
     #[serde(skip)]
     spot_weight_pool: Option<Arc<RequestWeightPool>>,
+
+    /// The network options of this client's connections, set with
+    /// [`with_network`](Self::with_network). None set by default. Not deserialised.
+    #[serde(skip)]
+    network: NetworkOptions,
 }
 
 /// Serde default for [`BinanceSpotConfig::testnet`]: an absent `testnet` field deserializes to the
@@ -240,6 +247,7 @@ impl std::fmt::Debug for BinanceSpotConfig {
                 "spot_weight_pool",
                 &self.spot_weight_pool.as_ref().map(|pool| pool.name()),
             )
+            .field("network", &self.network)
             .finish()
     }
 }
@@ -261,6 +269,7 @@ impl BinanceSpotConfig {
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
             spot_weight_pool: None,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -302,6 +311,38 @@ impl BinanceSpotConfig {
         self
     }
 
+    /// Set the network options of this client's connections: its REST requests and its WebSocket
+    /// API, which carries orders and the account stream.
+    ///
+    /// - **Local address**: every connection is made from it, for an API key that Binance accepts
+    ///   only from listed addresses; see [`NetworkOptions::with_local_address`] for the address
+    ///   family rule. REST follows the environment's proxy variables, so with one set the venue
+    ///   sees the proxy's address, not the local one (see [`NetworkOptions`] § Proxies); the
+    ///   WebSocket API connects directly.
+    /// - **TLS**: the configuration in place of this crate's own (which prefers a post-quantum key
+    ///   exchange and verifies against the system's trust store), offering only `http/1.1` over
+    ///   ALPN.
+    /// - **Connect timeout**: refused, as a choice. binance-sdk ends every WebSocket handshake at a
+    ///   fixed 10 s, so the option could not hold on every connection of the client. The REST
+    ///   requests are bounded by [`rest_timeout`](Self::rest_timeout).
+    ///
+    /// # Errors
+    /// [`UnsupportedNetworkOption`] naming the first option set that this client cannot apply
+    /// (the connect timeout), so a setting is never dropped silently.
+    pub fn with_network(
+        mut self,
+        network: NetworkOptions,
+    ) -> Result<Self, UnsupportedNetworkOption> {
+        network.ensure_supported(&super::network::SDK_WEBSOCKET_OPTIONS, "BinanceSpot")?;
+        self.network = network;
+        Ok(self)
+    }
+
+    /// The network options of this client's connections ([`with_network`](Self::with_network)).
+    pub fn network(&self) -> &NetworkOptions {
+        &self.network
+    }
+
     /// Set how long one attempt at a REST request other than a cancel-replace may take
     /// ([`rest_timeout`](Self::rest_timeout)).
     #[must_use]
@@ -335,6 +376,7 @@ impl BinanceSpotConfig {
             Duration::ZERO
         };
         OrderRequestBudget::new(
+            self.pre_send_rules,
             max_cooldown_sleep(self.spot_weight_pool.as_ref()),
             server_time_read,
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -355,6 +397,7 @@ impl BinanceSpotConfig {
             server_time_sync: default_server_time_sync(),
             rest_timeout: DEFAULT_REST_TIMEOUT,
             spot_weight_pool: None,
+            network: NetworkOptions::default(),
         }
     }
 
@@ -588,11 +631,16 @@ impl BinanceSpot {
     /// Load the order rules of `instruments` from Binance now, and hold them for
     /// [`open_order`](ExecutionClient::open_order) to check against.
     ///
-    /// Rules otherwise load on each symbol's first order, which adds a request to that order.
-    /// Calling this ahead takes it off the first order, and shows a bad symbol or a failed load
-    /// here, not as an unchecked order. Binance refuses the whole request if one symbol is not
-    /// listed. Holds nothing back when [`BinanceSpotConfig::pre_send_rules`] is
-    /// [`PreSendRules::Off`]: the rules are returned but not used.
+    /// Rules otherwise load on each symbol's first order, which waits up to 5 s for them, as does
+    /// an order after a day without a load. Calling this ahead takes that off the first order, and
+    /// shows a bad symbol or a failed load here, not as an unchecked order. Binance refuses the
+    /// whole request if one symbol is not listed. Holds nothing back when
+    /// [`BinanceSpotConfig::pre_send_rules`] is [`PreSendRules::Off`]: the rules are returned but
+    /// not used.
+    ///
+    /// A first order's own load costs request weight 20 and does not wait near the weight limit, so
+    /// first orders on many symbols in one minute can use up the weight kept for orders: load them
+    /// here instead.
     ///
     /// Each one's [`reference_band`](OrderRules::reference_band) has only its entry band, from the
     /// listing's percent-price filter;
@@ -766,7 +814,7 @@ impl BinanceSpot {
             .timeout(sdk_timeout_ms(config.rest_timeout))
             .retries(REST_RETRIES)
             .backoff(REST_BACKOFF_MS)
-            .agent(rest_agent());
+            .agent(rest_agent(&config.network));
         match signing {
             Some(signing) => builder.timestamp_provider(signing.provider()),
             None => builder,
@@ -925,7 +973,8 @@ impl BinanceSpot {
     }
 
     /// The WS-API configuration [`build_ws_handle`](Self::build_ws_handle) connects with: signed
-    /// with `config`'s credentials, on `signing`'s clock when set, over this crate's TLS.
+    /// with `config`'s credentials, on `signing`'s clock when set, over the caller's TLS or this
+    /// crate's, and from the caller's local address when set.
     ///
     /// # Panics
     /// Panics if the binance-sdk configuration builder fails (invalid credentials format).
@@ -943,9 +992,13 @@ impl BinanceSpot {
         if let Some(signing) = signing {
             builder = builder.timestamp_provider(signing.provider());
         }
-        // This crate's TLS (see `tls`), or the SDK's own where it cannot be built.
-        if let Some(connector) = super::tls::BinanceTls::ws_connector() {
+        // The caller's TLS, or this crate's (see `tls`), or the SDK's own where that cannot be
+        // built; and the handshake from the caller's local address, when set.
+        if let Some(connector) = super::network::ws_agent(&config.network) {
             builder = builder.agent(connector);
+        }
+        if let Some(handshake) = super::network::ws_handshake(&config.network) {
+            builder = builder.handshake(handshake);
         }
         builder
             .build()
@@ -2636,7 +2689,7 @@ async fn connection_manager(
         // subscription; that task processes events sequentially from an internal channel,
         // so FnMut callbacks are never invoked concurrently per subscription. If the SDK
         // changes to concurrent callbacks, these `Option::take()` calls would need a Mutex.
-        // verified against binance-sdk =81.2.0. Re-verify on SDK upgrade.
+        // verified against binance-sdk =83.0.0. Re-verify on SDK upgrade.
         let subscription = ws.subscribe_on_ws_events(move |event| {
             let Some(ref sender) = event_tx else { return };
             match event {
@@ -2854,7 +2907,7 @@ async fn connection_manager(
         // must explicitly unsubscribe — Subscription::drop only detaches the
         // internal JoinHandle, it doesn't abort it.
         // unsubscribe() aborts the callback task without waiting for it (verified against
-        // binance-sdk =81.2.0): a callback already running finishes, and none starts once the
+        // binance-sdk =83.0.0): a callback already running finishes, and none starts once the
         // task sees the abort. That is benign: the callback holds its own clone of the
         // `heartbeat_flag` Arc, so dropping ours here is safe, and an event it still forwards
         // reaches the consumer through the dedup cache like any other from this connection.
@@ -9308,9 +9361,9 @@ mod tests {
     }
 
     /// The order-request budget's parts at the defaults (5 s `rest_timeout`, server-time sync on,
-    /// a pool of the client's own): a 10 s cooldown, a 24 s server-time read, the 15 s WS-API
+    /// a pool of the client's own): the 5 s rules load, a 10 s cooldown, a 24 s server-time read, the 15 s WS-API
     /// connect, the 5 s answer, the read again after a `-1021` (longer than the 5 s disconnect),
-    /// and three rate-limit retries of a cancel-replace at 10 s + 5 s each: 123 s.
+    /// and three rate-limit retries of a cancel-replace at 10 s + 5 s each: 128 s.
     #[test]
     fn the_order_request_budget_counts_every_wait_at_the_defaults() {
         let budget = BinanceSpotConfig::new("key".into(), "secret".into()).order_request_budget();
@@ -9318,6 +9371,7 @@ mod tests {
         assert_eq!(
             budget,
             OrderRequestBudget {
+                rules_load: secs(5),
                 cooldown: secs(10),
                 server_time_read: secs(24),
                 connect: secs(15),
@@ -9326,7 +9380,7 @@ mod tests {
                 rate_limit_retries: secs(45),
             }
         );
-        assert_eq!(budget.total(), secs(123));
+        assert_eq!(budget.total(), secs(128));
     }
 
     /// The budget follows the config: its server-time read is the one the client is given for its
@@ -9342,8 +9396,11 @@ mod tests {
             server_time::read_timeout(&rest)
         );
 
-        let config = config.with_server_time_sync(false);
+        let config = config
+            .with_server_time_sync(false)
+            .with_pre_send_rules(PreSendRules::Off);
         let budget = config.order_request_budget();
+        assert_eq!(budget.rules_load, Duration::ZERO);
         assert_eq!(budget.server_time_read, Duration::ZERO);
         assert_eq!(budget.after_failure, WS_DISCONNECT_WAIT);
 
@@ -9376,6 +9433,53 @@ mod tests {
                 built.agent.is_some(),
                 "the WS-API session keeps the SDK's default TLS (does the test host have system CA \
                  certificates?)"
+            );
+        }
+    }
+
+    /// The configuration's network options reach its WebSocket API session: the caller's TLS (with
+    /// only `http/1.1` over ALPN) and, when a local address is set, the handshake that dials from it.
+    #[test]
+    fn the_ws_api_session_takes_the_configs_network_options() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let plain = BinanceSpotConfig::new("key".into(), "secret".into());
+        assert!(BinanceSpot::ws_config(&plain, None).handshake.is_none());
+
+        let tls = super::super::network::tests::tls_offering(&[b"h2", b"http/1.1"]);
+        let options = NetworkOptions::default()
+            .with_tls(tls)
+            .with_local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let config = plain.with_network(options).unwrap();
+
+        let built = BinanceSpot::ws_config(&config, None);
+
+        assert!(built.handshake.is_some(), "the local address is dropped");
+        let Some(binance_sdk::common::config::AgentConnector(
+            tokio_tungstenite026::Connector::Rustls(tls),
+        )) = built.agent
+        else {
+            panic!("the caller's TLS is dropped");
+        };
+        assert_eq!(tls.alpn_protocols, [b"http/1.1".to_vec()]);
+    }
+
+    /// The configuration's network options reach both of its REST clients.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_rest_clients_connect_from_the_configs_local_address() {
+        use rustrade_integration::protocol::network::NetworkOptions;
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let config = BinanceSpotConfig::new("key".into(), "secret".into())
+            .with_network(NetworkOptions::default().with_local_address(local))
+            .unwrap();
+
+        for builder in [
+            BinanceSpot::rest_config_builder(&config, None),
+            BinanceSpot::order_rest_config_builder(&config, None),
+        ] {
+            assert_eq!(
+                super::super::network::tests::rest_peer_ip(builder).await,
+                local
             );
         }
     }

@@ -6,7 +6,7 @@ use super::{
     filings::{self, Columns, Filing, PageRef, Releases, Submissions},
 };
 use crate::{
-    earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus},
+    earnings::{EarningsProvider, EarningsRelease, ReleaseSource, ReleaseStatus, ReleaseTiming},
     exchange::{
         http::{
             MAX_ERROR_BODY_DOWNLOAD_BYTES, client_builder, http_base_url, interval,
@@ -17,6 +17,9 @@ use crate::{
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
+use rustrade_instrument::calendar::SessionCalendar;
+use rustrade_integration::error::message_with_causes;
+use rustrade_integration::protocol::network::NetworkOptions;
 use serde::{Deserialize, de::DeserializeOwned};
 use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
@@ -41,6 +44,12 @@ const DEFAULT_REQUESTS_PER_SECOND: NonZeroU32 = match NonZeroU32::new(9) {
 /// holiday put up to four calendar days between them; the rest is margin for closures. Releases
 /// whose 8-K is dated later than this after the requested range are not read.
 const MAX_FILING_LAG: SignedDuration = SignedDuration::from_hours(192);
+
+/// Noon UTC on 2026-01-15 and on 2026-07-15: New York's standard and its daylight time.
+const NEW_YORK_PROBES: [Timestamp; 2] = [
+    Timestamp::constant(1_768_478_400, 0),
+    Timestamp::constant(1_784_116_800, 0),
+];
 
 /// The period [`SEC_MAX_REQUESTS_PER_SECOND`] and the client's pace count over.
 const SECOND: Duration = Duration::from_secs(1);
@@ -69,9 +78,14 @@ pub struct SecEdgarClient {
     /// Holds the User-Agent as a default header. `Debug` leaves it out: `reqwest::Client` prints
     /// its default headers, which would put the contact email in logs.
     http: reqwest::Client,
+    /// The checked User-Agent, kept to build the HTTP client again with other network options
+    /// ([`build_http`](Self::build_http)). `Debug` leaves it out, as it holds the contact email.
+    user_agent: String,
     www_url: String,
     data_url: String,
     pacer: Arc<Pacer>,
+    /// Times releases against each day's session; `None` for the fixed 09:30 to 16:00.
+    calendar: Option<Arc<dyn SessionCalendar>>,
 }
 
 impl SecEdgarClient {
@@ -89,19 +103,83 @@ impl SecEdgarClient {
                  e.g. \"Sample Company Name admin@example.com\"",
             ));
         }
-        let http = client_builder()
+        let http = Self::build_http(user_agent, &NetworkOptions::default())?;
+        Ok(Self {
+            http,
+            user_agent: user_agent.to_owned(),
+            www_url: DEFAULT_WWW_URL.to_owned(),
+            data_url: DEFAULT_DATA_URL.to_owned(),
+            pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
+            calendar: None,
+        })
+    }
+
+    /// The same client timing each release against the session `calendar` gives for its day
+    /// ([`ReleaseTiming::from_session_calendar`]), in place of a fixed 09:30 to 16:00
+    /// ([`ReleaseTiming::from_new_york_time`]). A release after an early close, or at any time on
+    /// a weekend or a holiday, is then [`ReleaseTiming::AfterClose`].
+    ///
+    /// Give the regular session of the US equity exchanges, with their holidays and early closes
+    /// for every date asked for. The client can tell neither a missing holiday nor a missing early
+    /// close: a calendar that does not list one times that day's releases as on a regular day.
+    ///
+    /// # Errors
+    /// [`SecEdgarError::InvalidInput`] if the calendar's zone does not keep New York time, by
+    /// which releases are dated. It is compared at one winter and one summer instant of 2026, so a
+    /// zone that differs from New York only at other times is not detected.
+    pub fn with_session_calendar(
+        self,
+        calendar: Arc<dyn SessionCalendar>,
+    ) -> Result<Self, SecEdgarError> {
+        // Compared by the wall clock in winter and in summer, not by name, which has aliases.
+        let keeps_new_york_time = NEW_YORK_PROBES
+            .into_iter()
+            .all(|at| calendar.zone().to_datetime(at) == new_york::wall_clock(at));
+        if !keeps_new_york_time {
+            return Err(SecEdgarError::invalid_input(format!(
+                "the session calendar's zone, {:?}, does not keep New York time",
+                calendar.zone()
+            )));
+        }
+        Ok(Self {
+            calendar: Some(calendar),
+            ..self
+        })
+    }
+
+    /// The same client making its connections as `network` says: from its local address, with
+    /// its TLS configuration in place of the default (which verifies against the operating
+    /// system's trust store), and bounded by its connect timeout in place of 10 s. Every request
+    /// goes through the one HTTP client this replaces, so the options hold on all of them. It
+    /// follows the environment's proxy variables, so with one set the server sees the proxy's
+    /// address (see [`NetworkOptions`] § Proxies). The options replace any set before. Clones
+    /// made before this call keep their own connections, and every clone keeps sharing the pace.
+    ///
+    /// # Errors
+    /// [`SecEdgarError::InvalidInput`] if the HTTP client cannot be built with them.
+    pub fn with_network(self, network: NetworkOptions) -> Result<Self, SecEdgarError> {
+        Ok(Self {
+            http: Self::build_http(&self.user_agent, &network)?,
+            ..self
+        })
+    }
+
+    /// The HTTP client every request goes through, sending `user_agent` and making its
+    /// connections as `network` says.
+    fn build_http(
+        user_agent: &str,
+        network: &NetworkOptions,
+    ) -> Result<reqwest::Client, SecEdgarError> {
+        client_builder(network)
             .user_agent(user_agent)
             .build()
             .map_err(|e| {
                 // A User-Agent with characters a header cannot carry fails here.
-                SecEdgarError::invalid_input(format!("building the HTTP client: {e}"))
-            })?;
-        Ok(Self {
-            http,
-            www_url: DEFAULT_WWW_URL.to_owned(),
-            data_url: DEFAULT_DATA_URL.to_owned(),
-            pacer: Arc::new(Pacer::new(interval(SECOND, DEFAULT_REQUESTS_PER_SECOND))),
-        })
+                SecEdgarError::invalid_input(format!(
+                    "building the HTTP client: {}",
+                    message_with_causes(&e)
+                ))
+            })
     }
 
     /// The same client sending its requests to other servers in place of
@@ -200,6 +278,9 @@ impl SecEdgarClient {
     /// - [`SecEdgarError::SuccessionGap`] if the range starts before one of `ciks` filed a
     ///   succession notice, and none of `ciks` has a quarterly or annual report filed before it:
     ///   the releases before it are under a CIK not passed. With several, it names the earliest.
+    /// - [`SecEdgarError::SessionCalendar`] if a calendar is set
+    ///   ([`with_session_calendar`](Self::with_session_calendar)) and cannot say what session the
+    ///   day of a release in the range has.
     /// - [`SecEdgarError::ForeignPrivateIssuer`] if the companies file 20-F, 40-F and 6-K
     ///   reports, naming the first of `ciks` that does.
     /// - Any request's error.
@@ -287,11 +368,20 @@ impl SecEdgarClient {
             if date < from || date > to {
                 continue;
             }
+            let timing = match &self.calendar {
+                Some(calendar) => ReleaseTiming::from_session_calendar(known_at, calendar.as_ref())
+                    .map_err(|source| SecEdgarError::SessionCalendar {
+                        accession_number: filing.accession_number.clone(),
+                        released_at: known_at,
+                        source,
+                    })?,
+                None => ReleaseTiming::from_new_york_time(local.time()),
+            };
             releases.push(EarningsRelease::new(
                 symbol.clone(),
                 period_end,
                 date,
-                filings::timing(local.time()),
+                timing,
                 ReleaseStatus::Reported,
                 known_at,
                 ReleaseSource::new(EarningsProvider::SecEdgar, observed_at)
@@ -358,7 +448,7 @@ impl SecEdgarClient {
     async fn get_text(&self, url: &str) -> Result<String, SecEdgarError> {
         self.pacer.wait().await;
         let transport = |e: reqwest::Error| SecEdgarError::Http {
-            message: e.to_string(),
+            message: message_with_causes(&e),
         };
         let response = self.http.get(url).send().await.map_err(transport)?;
         let status = response.status();
@@ -378,6 +468,7 @@ impl std::fmt::Debug for SecEdgarClient {
             .field("www_url", &self.www_url)
             .field("data_url", &self.data_url)
             .field("pacer", &self.pacer)
+            .field("calendar", &self.calendar)
             .finish_non_exhaustive()
     }
 }
@@ -423,6 +514,69 @@ fn base_url(text: &str) -> Result<String, SecEdgarError> {
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
     use super::*;
+
+    /// The HTTP client `with_network` builds sends the User-Agent the client was made with.
+    #[tokio::test]
+    async fn the_client_built_for_network_options_keeps_the_user_agent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = SecEdgarClient::new("Sample Company admin@example.com")
+            .unwrap()
+            .with_base_urls(&server.uri(), &server.uri())
+            .unwrap()
+            .with_network(NetworkOptions::default().with_connect_timeout(Duration::from_secs(5)))
+            .unwrap();
+
+        let _ = client.company_tickers().await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("user-agent").unwrap(),
+            "Sample Company admin@example.com"
+        );
+    }
+
+    /// The options reach the client every request goes through, and setting them keeps the base
+    /// URL set before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requests_connect_from_the_network_options_local_address() {
+        use crate::exchange::http::network_test::{LOOPBACK_2, from_loopback_2, peer_of};
+
+        let peer = peer_of(|url| async move {
+            let client = SecEdgarClient::new("Sample Company admin@example.com")
+                .unwrap()
+                .with_base_urls(&url, &url)
+                .unwrap()
+                .with_network(from_loopback_2())
+                .unwrap();
+            let _ = client.company_tickers().await;
+        })
+        .await;
+
+        assert_eq!(peer, LOOPBACK_2);
+    }
+
+    /// A refused connection's error says why, not only that sending the request failed.
+    #[tokio::test]
+    async fn a_refused_connection_keeps_its_cause_in_the_message() {
+        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let client = SecEdgarClient::new("Sample Company admin@example.com")
+            .unwrap()
+            .with_base_urls(&url, &url)
+            .unwrap();
+
+        let error = client.company_tickers().await.unwrap_err();
+
+        assert!(
+            matches!(&error, SecEdgarError::Http { message } if message.contains(&refusal)),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn a_user_agent_needs_a_name_and_an_email() {

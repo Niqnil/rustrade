@@ -66,6 +66,9 @@ jobs:
     # their timeouts sum rather than overlap.
     timeout-minutes: 30
     env:
+      # Must match `ci.yml`'s `test` job `env`: rust-cache hashes every `CARGO*` and `RUST*`
+      # variable set when it runs into its key, so any difference misses CI's cache.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       LSE_API_KEY: ${{ secrets.LSE_API_KEY }}
     steps:
       - name: Checkout sources
@@ -79,9 +82,12 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+      # Reads CI's test cache, never saves to it: this job builds one package's tests with one
+      # feature, and saving that under CI's key would leave CI a smaller cache.
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2
         with:
           shared-key: "rustrade-ci-test"
+          save-if: false
 
       # Runs first: an auth or catalogue failure here explains a failure below.
       - name: Client canary (markets, pairs, usage, candle spacing, chunk invariance)
