@@ -1924,17 +1924,16 @@ where
         if let PlaceOrder::OrderStatus(status) = event {
             use ibapi::orders::OrderStatusKind;
             match status.status {
+                // `Filled` counts as accepted: a marketable order can fill before any working
+                // status is delivered on the placement subscription — ibapi sends
+                // `OrderStatus(Filled)` directly in that case. The order is live, not rejected; its
+                // authoritative terminal/fill state arrives via the account stream. Report it
+                // accepted so the order-id mapping is retained and the stream's
+                // executions/commissions are captured (treating it as a rejection would remove the
+                // mapping and drop those events).
                 OrderStatusKind::Submitted
                 | OrderStatusKind::PreSubmitted
                 | OrderStatusKind::PendingSubmit
-                // A marketable order can fill before any working status is
-                // delivered on the placement subscription — ibapi sends
-                // `OrderStatus(Filled)` directly in that case. The order is
-                // live, not rejected; its authoritative terminal/fill state
-                // arrives via the account stream. Report it accepted so the
-                // order-id mapping is retained and the stream's
-                // executions/commissions are captured (treating it as a
-                // rejection would remove the mapping and drop those events).
                 | OrderStatusKind::Filled => {
                     return PlacementOutcome::Accepted {
                         filled: status.filled,
