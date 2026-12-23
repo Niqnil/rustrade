@@ -278,8 +278,8 @@ pub enum CashFlowKind {
 
 /// When in a loan's life a [`CashFlowKind::MarginInterest`] charge falls.
 ///
-/// A venue charges the interest on a new loan when it is taken and again at each of its charging
-/// boundaries. A charge on a new loan can carry a time before the position it belongs to opened,
+/// A venue may charge the interest on a loan when it is taken, at each of its charging boundaries,
+/// or both. A charge on a new loan can carry a time before the position it belongs to opened,
 /// since a venue may stamp it at the start of the period the loan was taken in. Such a producer
 /// gives the flow that period as its [`CashFlow::period`], which lets the `rustrade` engine still
 /// give the charge to that position.

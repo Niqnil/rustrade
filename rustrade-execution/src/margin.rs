@@ -1034,8 +1034,8 @@ impl From<SpotMarginLiquidation> for SpotMarginLiquidationRepr {
     }
 }
 
-/// Charges interest on a simulated margin loan: once when the loan is taken, and at boundaries in
-/// time while it stays open.
+/// Charges interest on a simulated margin loan: when the loan is taken, at boundaries in time while
+/// it stays open, or both.
 ///
 /// The simulated venue asks for a charge on each loan its spot margin takes
 /// ([`InterestDue::Borrow`], on the amount just lent), and, through
@@ -1285,7 +1285,8 @@ impl MarginInterestModel for PeriodicMarginInterest {
 /// broker's interest on a margin account's debit balance.
 ///
 /// - **When.** At each cutoff of the [`DailyAccrual`], on the principal owed there. Nothing is
-///   charged when a loan is taken, so one repaid before the next cutoff costs nothing.
+///   charged when a loan is taken, so one repaid before the next cutoff costs nothing. The cutoff
+///   must be the instant the market's trade date ends: see `# The cutoff`.
 /// - **How many days.** What the accrual says each cutoff covers. A broker that charges the
 ///   *settled* debit every calendar day is reproduced by [`AccrualDays::Settlement`] with the
 ///   market's settlement lag. The venue books a loan on its trade date, and a loan held from one
@@ -1300,13 +1301,27 @@ impl MarginInterestModel for PeriodicMarginInterest {
 ///   a loan of the shares sold, which a stock broker charges no interest on but may charge a
 ///   borrow fee for, so give shares no rates here.
 ///
+/// # The cutoff
+/// Give the accrual the time the market's *trade date* ends, not the time its regular session
+/// closes. For US stocks that is 20:00 New York time, since a trade in extended hours keeps that
+/// day's trade date. With a 16:00 cutoff, a purchase at 17:00 would first be charged at the next
+/// day's cutoff, as if it settled a day later than it does, and a sale at 17:00 would be charged
+/// for days its proceeds had already settled the debit.
+///
 /// # What it does not model
 /// - **Posting.** Brokers accrue interest daily and debit it once a month. Here each charge is owed
 ///   at its cutoff, so equity falls as interest accrues. Interest never earns interest, where a
 ///   broker charges it on a debit that includes the months already posted.
 /// - **Short sale proceeds.** The venue adds them to free cash, so a purchase they pay for borrows
 ///   nothing. A broker holds them as collateral for the short and charges interest on the purchase.
+/// - **Netting.** Interest is charged on the loan, not on the loan less the account's free cash. A
+///   broker nets the two, so sell with [`MarginEffect::Repay`]: the proceeds of any other order
+///   leave the loan owed, and charged.
 /// - **Tiered rates.** An asset has one rate at a time, whatever the size of the debit.
+///
+/// # Panics
+/// When the venue asks for a cutoff or a charge, if the accrual's settlement calendar never
+/// settles: see [`DailyAccrual::next_boundary`].
 ///
 /// [`AccrualDays::Settlement`]: crate::holding_cost::AccrualDays::Settlement
 /// [`AccrualDays::Calendar`]: crate::holding_cost::AccrualDays::Calendar
@@ -1317,7 +1332,8 @@ pub struct DailyMarginInterest {
 }
 
 impl DailyMarginInterest {
-    /// Interest charged at each of `accrual`'s cutoffs, with no asset's rates yet.
+    /// Interest charged at each of `accrual`'s cutoffs, with no asset's rates yet. The cutoff must
+    /// be the time the market's trade date ends, such as 20:00 New York time for US stocks.
     pub fn new(accrual: DailyAccrual) -> Self {
         Self {
             accrual,
@@ -2149,11 +2165,11 @@ mod tests {
         AssetNameExchange::new("usd")
     }
 
-    /// Interest on USD at 7.2% a year on Act360, which is 0.02% a day, charged at 16:00 New York
-    /// time on the days `days` says.
+    /// Interest on USD at 7.2% a year on Act360, which is 0.02% a day, charged at 20:00 New York
+    /// time, when a US stock's trade date ends, on the days `days` says.
     fn daily_usd(days: AccrualDays) -> DailyMarginInterest {
         DailyMarginInterest::new(DailyAccrual::new(
-            time(16, 0, 0, 0),
+            time(20, 0, 0, 0),
             new_york().clone(),
             days,
             DayCount::Act360,
@@ -2173,8 +2189,8 @@ mod tests {
     fn a_daily_debit_is_charged_at_the_cutoff_and_never_when_borrowed() {
         let model = daily_usd(AccrualDays::Calendar);
         let borrowed = utc("2026-10-14T14:30:00Z");
-        // 16:00 in New York, on daylight time and then on standard time.
-        let cutoff = utc("2026-10-14T20:00:00Z");
+        // 20:00 in New York, on daylight time and then on standard time.
+        let cutoff = utc("2026-10-15T00:00:00Z");
 
         assert_eq!(
             model.charge(&usd(), dec!(10000), InterestDue::Borrow(borrowed)),
@@ -2187,7 +2203,7 @@ mod tests {
         );
         assert_eq!(
             model.next_boundary(&usd(), utc("2026-12-14T14:30:00Z")),
-            Some(utc("2026-12-14T21:00:00Z"))
+            Some(utc("2026-12-15T01:00:00Z"))
         );
     }
 
@@ -2202,25 +2218,25 @@ mod tests {
         };
 
         // Wednesday settles Thursday, and Thursday's trades Friday: one day.
-        assert_eq!(charged("2026-10-14T20:00:00Z"), dec!(2));
+        assert_eq!(charged("2026-10-15T00:00:00Z"), dec!(2));
         // Thursday settles Friday, and Friday's trades Monday: three days.
-        assert_eq!(charged("2026-10-15T20:00:00Z"), dec!(6));
+        assert_eq!(charged("2026-10-16T00:00:00Z"), dec!(6));
         // Friday settles Monday, and Monday's trades Tuesday: one day, and no weekend cutoff.
-        assert_eq!(charged("2026-10-16T20:00:00Z"), dec!(2));
+        assert_eq!(charged("2026-10-17T00:00:00Z"), dec!(2));
         assert_eq!(
-            model.next_boundary(&usd(), utc("2026-10-16T20:00:00Z")),
-            Some(utc("2026-10-19T20:00:00Z"))
+            model.next_boundary(&usd(), utc("2026-10-17T00:00:00Z")),
+            Some(utc("2026-10-20T00:00:00Z"))
         );
         // Thursday before Labor Day settles Friday, and Friday's trades Tuesday: four days.
-        assert_eq!(charged("2026-09-03T20:00:00Z"), dec!(8));
+        assert_eq!(charged("2026-09-04T00:00:00Z"), dec!(8));
     }
 
     #[test]
     fn a_daily_debit_uses_the_rate_at_the_cutoff_and_its_unit() {
-        let changes = utc("2026-10-14T20:00:00Z");
+        let changes = utc("2026-10-15T00:00:00Z");
         let rates = RateSeries::new(vec![(changes, dec!(0.072))]).unwrap();
         let model = DailyMarginInterest::new(DailyAccrual::new(
-            time(16, 0, 0, 0),
+            time(20, 0, 0, 0),
             new_york().clone(),
             AccrualDays::Calendar,
             DayCount::Act360,

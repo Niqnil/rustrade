@@ -417,8 +417,9 @@ pub enum VenueRegime {
 /// debt it starts from, and are not reported.
 ///
 /// Its loans are free unless it is given a [`MarginInterestModel`] through
-/// [`with_margin_interest`](Self::with_margin_interest). Then each loan is charged when it is
-/// taken, and at each of the model's boundaries while principal is owed in its asset:
+/// [`with_margin_interest`](Self::with_margin_interest). Then each loan is charged when the
+/// model says: when it is taken, at each of the model's boundaries while principal is owed in its
+/// asset, or both:
 /// - **At borrow**, on the amount lent, when the order that borrows is accepted. The balance the
 ///   order restates includes the interest. The [`AccountEventKind::CashFlow`] reporting it is
 ///   linked to the order: it carries the loan, lent at the charge, and the order, in
@@ -432,8 +433,8 @@ pub enum VenueRegime {
 ///   the position it belongs to. Its loan keeps the charge's time.
 /// - **At a boundary**, on the principal owed when it falls, as `[balance, cash flow]` stamped at the
 ///   boundary, when a driver moves the clock to or past it, as for holding costs (see
-///   `# Holding costs`). A loan taken at a boundary's instant is charged at borrow, not again at
-///   that boundary.
+///   `# Holding costs`). A loan taken at a boundary's instant is not charged at that
+///   boundary, only at borrow if the model charges there.
 ///
 /// The interest is added to the loan, so `total` and `free` are unchanged and what a fill
 /// delivers repays it first. Each cash flow is a
@@ -1638,8 +1639,8 @@ impl SimulatedVenue {
 
     /// This venue, charging interest on its spot margin loans as `model` says.
     ///
-    /// Each loan is charged when it is taken, on the amount lent, and at each of the model's
-    /// boundaries while the account owes principal in its asset, on that principal, as described
+    /// The model may charge a loan when it is taken, on the amount lent, and at each of its
+    /// boundaries while the account owes principal in the asset, on that principal, as described
     /// on [`MarginInterestModel`]. See the type's `# Spot margin` for how a charge is reported.
     ///
     /// # Panics
@@ -23097,11 +23098,11 @@ mod tests {
     }
 
     /// A request-priced margin venue holding 10,000 of quote, charged daily on a quote debit at
-    /// 7.2% a year on Act360 (0.02% a day) at 16:00 New York time, settling at T+1. It has just
+    /// 7.2% a year on Act360 (0.02% a day) at 20:00 New York time, settling at T+1. It has just
     /// bought 0.4 BTC at 50,000, borrowing 10,000, on Tuesday evening in New York, 2023-11-14.
     fn margin_venue_owing_quote_daily() -> (SimulatedVenue, OpenOutcome) {
         let accrual = DailyAccrual::new(
-            Time::constant(16, 0, 0, 0),
+            Time::constant(20, 0, 0, 0),
             rustrade_instrument::zone::new_york().clone(),
             AccrualDays::Settlement {
                 calendar: Arc::new(WeekendsOnly),
@@ -23134,22 +23135,24 @@ mod tests {
             .map(|(_, flow)| (flow.time_exchange.to_string(), flow.amount))
             .collect::<Vec<_>>();
 
-        // Thursday's debit settles on Friday and is owed until Monday. No cutoff at the weekend.
+        // Bought on Tuesday, so owed from Wednesday, when it settles. Thursday's debit settles on
+        // Friday and is owed until Monday. No cutoff at the weekend.
         assert_eq!(
             charged,
             [
-                ("2023-11-15T21:00:00Z".to_string(), d("-2")),
-                ("2023-11-16T21:00:00Z".to_string(), d("-6")),
-                ("2023-11-17T21:00:00Z".to_string(), d("-2")),
+                ("2023-11-15T01:00:00Z".to_string(), d("-2")),
+                ("2023-11-16T01:00:00Z".to_string(), d("-2")),
+                ("2023-11-17T01:00:00Z".to_string(), d("-6")),
+                ("2023-11-18T01:00:00Z".to_string(), d("-2")),
             ]
         );
         assert_eq!(
-            charges(&events)[2]
+            charges(&events)[3]
                 .0
                 .balance
                 .margin
                 .map(|debt| debt.interest),
-            Some(d("10")),
+            Some(d("12")),
             "each charge is owed on top of the principal, which alone is charged"
         );
     }
