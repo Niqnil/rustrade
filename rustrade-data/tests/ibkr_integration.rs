@@ -6,9 +6,8 @@
 //!
 //! **Run on CI by the `IBKR Paper` workflow** (`.github/workflows/ibkr-paper.yml`): weekly in the
 //! US regular session and on demand, against an IB Gateway container logged in to the paper
-//! account. Its default set skips the depth, OPRA and option calculator tests; see the workflow for
-//! why. Its log shows test names, results and panic sites only, so run a failing test locally to
-//! see its output.
+//! account. Its default set skips the depth and OPRA tests; see the workflow for why. Its log shows
+//! test names, results and panic sites only, so run a failing test locally to see its output.
 //!
 //! **Tested locally:** Tier 0 (connection) and Tier 1 (free IBKR Pro subscriptions).
 //! **NOT tested locally:** Tier 2 (L2 depth) and Tier 3 (OPRA) — paid subscriptions.
