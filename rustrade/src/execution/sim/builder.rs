@@ -51,8 +51,9 @@ pub struct SimVenueOptions {
     /// Shared rather than owned, so the models, and the rate histories they carry, can be built
     /// once for a whole sweep of backtests.
     pub holding_costs: Vec<Arc<dyn HoldingCostModel>>,
-    /// What the venue may lend for a CFD short, and when a short-sale restriction is in effect —
-    /// see [`SimulatedVenue::with_shortability`]. `None` lends without limit.
+    /// What the venue may lend for a short, a CFD's or a margin account's spot sell, and when a
+    /// short-sale restriction is in effect — see [`SimulatedVenue::with_shortability`]. `None`
+    /// lends without limit.
     pub shortability: Option<Arc<dyn ShortabilityProvider>>,
     /// Prices each taker fill in place of the configuration's
     /// [`fill_model`](MockExecutionConfig::fill_model) — see

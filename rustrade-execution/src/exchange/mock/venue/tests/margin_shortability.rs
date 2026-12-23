@@ -51,6 +51,59 @@ fn borrowed(venue: &SimulatedVenue) -> Decimal {
     venue.account.borrowed(&base())
 }
 
+fn capacity(venue: &SimulatedVenue, side: Side) -> Option<Decimal> {
+    venue
+        .borrow_capacity(&instrument_name(), side)
+        .unwrap()
+        .borrowable_now
+}
+
+/// `config`, whose account already has an order on `side` resting under `seeded`, `filled` of its
+/// `quantity` done: a sell at 50,000, a buy at 48,000.
+fn seeding(
+    mut config: MockExecutionConfig,
+    side: Side,
+    quantity: &str,
+    filled: &str,
+) -> MockExecutionConfig {
+    let price = match side {
+        Side::Buy => "48000",
+        Side::Sell => "50000",
+    };
+    let order = Order {
+        side,
+        quantity: d(quantity),
+        time_in_force: gtc(),
+        state: OrderState::active(Open::new(
+            VenueOrderId::Assigned(OrderId::new("seeded")),
+            time(0),
+            d(filled),
+        )),
+        ..seeded_gtd("seeded", price, time(0), time(1000))
+    };
+    config
+        .initial_state
+        .instruments
+        .push(InstrumentAccountSnapshot {
+            instrument: instrument_name(),
+            orders: vec![OrderReport::state_only(order)],
+            orders_complete: true,
+            position: PositionReport::Unreported,
+            isolated: None,
+        });
+    config
+}
+
+/// Trades the market up through 50,000, filling what rests there.
+fn rise(venue: &mut SimulatedVenue) {
+    advance(venue, time(2));
+    let _ = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("50100", "50200")),
+        time(2),
+    );
+}
+
 /// The reason an amend was refused the borrow, and what it was told is left.
 fn amend_rejection(outcome: &AmendOutcome) -> (BorrowRejectReason, Option<Decimal>) {
     match &outcome.response.state {
@@ -331,13 +384,6 @@ fn a_restricted_margin_short_must_rest_above_the_bid() {
 
 #[test]
 fn a_borrow_capacity_leaves_no_more_than_the_lender_has() {
-    let capacity = |venue: &SimulatedVenue, side| {
-        venue
-            .borrow_capacity(&instrument_name(), side)
-            .unwrap()
-            .borrowable_now
-    };
-
     let mut venue = short_venue("0", available("1"));
     assert_eq!(capacity(&venue, Side::Sell), Some(d("1")));
     let _ = sell(&mut venue, "short", "0.4");
@@ -358,4 +404,178 @@ fn a_borrow_capacity_leaves_no_more_than_the_lender_has() {
         capacity(&unlimited, Side::Buy),
         "a buy borrows quote, which the provider says nothing about"
     );
+}
+
+#[test]
+fn a_borrow_capacity_is_the_least_any_limit_leaves_and_never_below_zero() {
+    // More is owed than the lender now has.
+    let mut venue = short_venue("0", available("1"));
+    let _ = sell(&mut venue, "short", "1");
+    let venue = venue.with_shortability(Arc::new(ShortabilityTable::new(available("0.4"))));
+    assert_eq!(capacity(&venue, Side::Sell), Some(Decimal::ZERO));
+
+    // No loan may be under the minimum, so less than it is nothing.
+    let config = with_min_borrow(margin_config("0", "1000000", "3"), base(), "1");
+    let below = lending_venue(&config, available("0.9"));
+    assert_eq!(capacity(&below, Side::Sell), Some(Decimal::ZERO));
+    let at = lending_venue(&config, available("1"));
+    assert_eq!(capacity(&at, Side::Sell), Some(d("1")));
+
+    // The asset's cap and the lender's limit, whichever is less.
+    let config = with_max_borrow(margin_config("0", "1000000", "3"), base(), "2");
+    for (lent, left) in [("1", "1"), ("3", "2")] {
+        let venue = lending_venue(&config, available(lent));
+        assert_eq!(capacity(&venue, Side::Sell), Some(d(left)), "lent {lent}");
+    }
+}
+
+#[test]
+fn a_short_refused_for_what_is_available_or_a_restriction_moves_no_balance() {
+    let restricted = ShortabilityTable::new(Shortability::new()).with_short_sale_restriction(
+        instrument_name(),
+        time(0),
+        time(10),
+    );
+    for (table, reason) in [
+        (
+            ShortabilityTable::new(available("0.5")),
+            BorrowRejectReason::InventoryUnavailable,
+        ),
+        (restricted, BorrowRejectReason::ShortSaleRestricted),
+    ] {
+        let mut venue = short_venue("0.25", Shortability::new()).with_shortability(Arc::new(table));
+        let before = venue.balances(&[]);
+
+        let outcome = sell(&mut venue, "short", "1");
+
+        assert_eq!(borrow_rejection(&outcome).reason, reason);
+        assert_eq!(venue.balances(&[]), before);
+    }
+}
+
+/// A sell held for the next bar borrowed what it holds when it was accepted: it counts from then
+/// on, and is not asked about again when the bar releases it.
+#[test]
+fn a_held_margin_sell_counts_and_is_released_without_a_second_check() {
+    let bar = |venue: &mut SimulatedVenue, at| {
+        advance(venue, time(at));
+        venue.apply_market(
+            &instrument_name(),
+            MarketObservation::new(traded("49000"))
+                .with_bar(Some(ohlc("49000", "49000", "49000", "49000"))),
+            time(at),
+        )
+    };
+    let config = margin_config("0", "1000000", "3")
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let mut venue = lending_venue(&config, available("1.5"));
+    let _ = bar(&mut venue, 2);
+    let _ = sell(&mut venue, "held", "1");
+    assert!(venue.account.orders().is_held(&ClientOrderId::new("held")));
+
+    let past = sell(&mut venue, "past", "1");
+    assert_eq!(borrow_rejection(&past).available, Some(d("0.5")));
+
+    venue = venue.with_shortability(Arc::new(ShortabilityTable::new(not_shortable())));
+    let _ = bar(&mut venue, 3);
+    assert!(venue.account.is_filled(&ClientOrderId::new("held")));
+    assert_eq!(borrowed(&venue), d("1"));
+}
+
+/// A sell seeded through `initial_state` holds nothing and borrows at its fill, so what it will
+/// borrow is out of what an order placed before then may.
+#[test]
+fn a_seeded_sell_counts_as_the_loan_its_fill_will_take() {
+    let config = seeding(
+        margin_config("0.5", "1000000", "3"),
+        Side::Sell,
+        "1.4",
+        "0.4",
+    );
+    let mut venue = lending_venue(&config, available("1.25"));
+    // The 1 it has left takes the 0.5 held and borrows 0.5.
+    assert_eq!(borrowed(&venue), Decimal::ZERO);
+    assert_eq!(capacity(&venue, Side::Sell), Some(d("0.75")));
+
+    let past = sell(&mut venue, "past", "0.76");
+    let reject = borrow_rejection(&past);
+    assert_eq!(reject.reason, BorrowRejectReason::InventoryUnavailable);
+    assert_eq!(reject.available, Some(d("0.75")));
+
+    assert_eq!(
+        filled_trade(&sell(&mut venue, "rest", "0.75")).quantity,
+        d("0.75")
+    );
+    rise(&mut venue);
+    assert!(venue.account.is_filled(&ClientOrderId::new("seeded")));
+    assert_eq!(borrowed(&venue), d("1.25"), "all there was, and no more");
+}
+
+/// What a seeded sell needs is measured with the minimum borrow, whose excess is left free.
+#[test]
+fn a_seeded_sells_loan_is_no_less_than_the_minimum_borrow() {
+    let config = with_min_borrow(margin_config("0", "1000000", "3"), base(), "1");
+    let mut venue = lending_venue(&seeding(config, Side::Sell, "0.2", "0"), available("1"));
+    assert_eq!(capacity(&venue, Side::Sell), Some(Decimal::ZERO));
+    assert_eq!(
+        borrow_rejection(&sell(&mut venue, "past", "0.9")).available,
+        Some(Decimal::ZERO)
+    );
+
+    assert_eq!(
+        filled_trade(&sell(&mut venue, "rest", "0.8")).quantity,
+        d("0.8")
+    );
+    rise(&mut venue);
+    assert_eq!(borrowed(&venue), d("1"));
+}
+
+/// Only a seeded sell the venue would lend to counts: a buy pays quote, and under a default effect
+/// that does not borrow the seeded sell takes the free base and no loan.
+#[test]
+fn a_seeded_order_that_will_not_borrow_base_takes_nothing_from_what_is_available() {
+    let buy = seeding(margin_config("0", "1000000", "3"), Side::Buy, "1", "0");
+    assert_eq!(
+        capacity(&lending_venue(&buy, available("1")), Side::Sell),
+        Some(d("1"))
+    );
+
+    let mut config = seeding(margin_config("0.5", "1000000", "3"), Side::Sell, "1", "0");
+    config.spot_margin =
+        Some(SpotMarginConfig::new(quote(), d("3"), MarginEffect::NoSideEffect).unwrap());
+    let mut venue = lending_venue(&config, available("0.6"));
+    assert_eq!(capacity(&venue, Side::Sell), Some(d("0.6")));
+    let past = venue.open_order(with_effect(
+        market_order("past", Side::Sell, "0.7", TimeInForce::ImmediateOrCancel),
+        MarginEffect::Borrow,
+    ));
+    assert_eq!(borrow_rejection(&past).available, Some(d("0.6")));
+}
+
+/// A seeded sell takes its hold when it is first changed, and may borrow it, so the lender is asked
+/// even when the change lowers it.
+#[test]
+fn a_seeded_sell_is_asked_about_when_a_change_first_makes_it_borrow() {
+    let lowered = || AmendPatch::default().with_quantity(d("0.8"));
+    let seeded = ClientOrderId::new("seeded");
+    let config = seeding(margin_config("0", "1000000", "3"), Side::Sell, "1", "0");
+
+    let mut venue = lending_venue(&config, available("0.7"));
+    match venue.modify_externally(&seeded, lowered()) {
+        Err(OrderError::Rejected(ApiError::BorrowRejected(reject))) => {
+            assert_eq!(reject.reason, BorrowRejectReason::InventoryUnavailable);
+            assert_eq!(reject.available, Some(d("0.7")));
+        }
+        other => panic!("expected BorrowRejected, got: {other:?}"),
+    }
+    assert_eq!(borrowed(&venue), Decimal::ZERO);
+
+    let mut venue = lending_venue(&config, available("0.8"));
+    assert!(venue.modify_externally(&seeded, lowered()).is_ok());
+    assert_eq!(borrowed(&venue), d("0.8"));
+
+    // Covered by the account's own base, it borrows nothing, so nothing is asked.
+    let config = seeding(margin_config("1", "1000000", "3"), Side::Sell, "1", "0");
+    let mut venue = lending_venue(&config, not_shortable());
+    assert!(venue.modify_externally(&seeded, lowered()).is_ok());
 }

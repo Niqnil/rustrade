@@ -33,7 +33,8 @@ pub struct Shortability {
     /// Whether the venue lists the instrument as easy to borrow, rather than hard to borrow.
     pub easy_to_borrow: Option<bool>,
     /// How much the venue has to lend, in the units an order on the instrument is sized in: its
-    /// total, not what is left after this account's own shorts.
+    /// total, not what is left after this account's own shorts. Spot instruments sharing a base
+    /// asset share what there is of it, so each is given the asset's total.
     pub available: Option<Decimal>,
     /// The annualised fee for borrowing the instrument, as a fraction: `0.05` is 5% a year.
     ///
@@ -123,9 +124,10 @@ pub trait ShortabilityProvider: Debug + Send + Sync {
 /// A [`ShortabilityProvider`] from per-instrument histories: each instrument's [`Shortability`]
 /// as a step function of time, and the windows in which a short-sale restriction is in effect.
 ///
-/// An instrument with no entry, or a time before its first one, is described by the table's
-/// default, which [`new`](Self::new) takes so that a gap in the data is never silently shortable.
-/// An instrument is unrestricted outside its windows.
+/// An instrument with no entry, or a time before its first one, is described by `missing`, which
+/// [`new`](Self::new) takes so that whoever builds the table decides what a gap in the data means.
+/// An entry replaces `missing` whole: a field the entry leaves unknown stays unknown, and an
+/// unknown field allows the short. An instrument is unrestricted outside its windows.
 #[derive(Debug, Clone)]
 pub struct ShortabilityTable {
     missing: Shortability,
@@ -285,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_describes_what_it_has_no_entry_for_by_its_default() {
+    fn a_table_describes_what_it_has_no_entry_for_as_missing() {
         let refused = Shortability::new().with_shortable(false);
         let listed = Shortability::new().with_shortable(true);
         let first = utc("2026-01-02T00:00:00Z");

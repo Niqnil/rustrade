@@ -55,7 +55,7 @@ use crate::{
     position::{Position, PositionReport},
     rules::{AmendRule, OrderRules, ReferenceBand, ReferenceSource},
     short_option::{Collateral, ShortPutCollateral},
-    shortability::ShortabilityProvider,
+    shortability::{Shortability, ShortabilityProvider},
     slippage::Slippage,
     trade::{AssetFees, TimeSource, Trade, TradeId, TradeOrigin},
 };
@@ -672,14 +672,19 @@ pub enum VenueRegime {
 /// [`ApiError::BorrowRejected`] for the first of these that applies:
 /// - [`NotShortable`](BorrowRejectReason::NotShortable): the provider says the instrument is not
 ///   shortable, or that it is delisted at or before the venue's clock
-///   ([`Shortability::delisting_at`](crate::shortability::Shortability::delisting_at)).
+///   ([`Shortability::delisting_at`]).
 /// - [`InventoryUnavailable`](BorrowRejectReason::InventoryUnavailable): the short would exceed
 ///   what the provider says is available. That is the lender's total, so the account's own short
 ///   counts against it, and so does every resting sell, as if it had filled. On a margin account
 ///   the short is the principal owed in the base asset, which a resting sell borrowed when it was
 ///   placed, and the order adds what it would borrow: its shortfall, or the asset's
-///   [`min_borrow`](SpotMarginConfig::min_borrow) if that is more. The refusal carries what is
-///   left in [`BorrowReject::available`].
+///   [`min_borrow`](SpotMarginConfig::min_borrow) if that is more. A resting sell seeded by
+///   `initial_state` has borrowed nothing yet, so what it would borrow at its fill counts. The
+///   refusal carries what is left in [`BorrowReject::available`]: for an amend, beyond what the
+///   order already takes as it rests.
+///
+///   The loan is per base asset and the answer per instrument, so two spot instruments sharing a
+///   base count the same loan. A provider gives each of them the lender's total for the asset.
 /// - [`ShortSaleRestricted`](BorrowRejectReason::ShortSaleRestricted): a short-sale restriction
 ///   is in effect and the order is marketable: a market order, or a sell limit at or below the
 ///   best bid (the last price, on a feed with no book). A limit above the bid rests, and so does
@@ -1220,7 +1225,7 @@ pub struct SimulatedVenue {
     /// Whether a holding cost has already been valued at a position's entry price for want of a
     /// market, which is warned of once per venue rather than at every boundary.
     valued_at_entry: bool,
-    /// What this venue may lend for a CFD short, or `None` to lend without limit. Set by
+    /// What this venue may lend for a short, or `None` to lend without limit. Set by
     /// [`with_shortability`](Self::with_shortability).
     shortability: Option<Arc<dyn ShortabilityProvider>>,
     /// When a market order fills: on arrival, or held for its instrument's next bar. Fixed at
@@ -5833,9 +5838,11 @@ impl SimulatedVenue {
     /// while a liquidation is under way, when this venue lends nothing.
     /// [`account_limit`](BorrowCapacity::account_limit) is the asset's cap, unset when it has none.
     ///
-    /// It is the room to borrow alone. The account's free balance of the asset is not added,
-    /// though an order spends that before it borrows. Resting orders need no adjustment: what they
-    /// borrowed when placed is in the debt, and what they hold is still in the equity.
+    /// It is the room to borrow alone. The account's free balance of the asset is not added, though
+    /// an order spends that before it borrows. Resting orders need no adjustment: what they
+    /// borrowed when placed is in the debt, and what they hold is still in the equity. The
+    /// exception is a sell seeded through `initial_state`, which holds nothing: what it would
+    /// borrow at its fill counts against what the provider leaves.
     ///
     /// # Valued without an order's market
     /// The query carries no market snapshot, so only the markets this venue holds value the
@@ -5890,10 +5897,10 @@ impl SimulatedVenue {
         }
         let short_room = match side {
             Side::Buy => None,
-            Side::Sell => self.short_room(instrument, asset),
+            Side::Sell => self.short_room(config, instrument, asset),
         };
         // The most any limit but the leverage limit leaves.
-        let cap_room = cap
+        let limit_room = cap
             .map(|cap| self.account.cap_room(asset, cap))
             .into_iter()
             .chain(short_room)
@@ -5903,14 +5910,14 @@ impl SimulatedVenue {
         // The cap or the lender alone rules a loan out when it leaves none, or less than the least
         // that may be lent, whatever the leverage limit would leave.
         let ruled_out = self.liquidation.under_way()
-            || cap_room.is_some_and(|room| room.is_zero() || room < min_borrow);
+            || limit_room.is_some_and(|room| room.is_zero() || room < min_borrow);
         let room = match ruled_out {
             true => Some(Decimal::ZERO),
             false => self
                 .values_every_holding(config.valuation_asset())
                 .then(|| self.leverage_room(config, asset, None))
                 .flatten()
-                .map(|room| cap_room.map_or(room, |cap_room| cap_room.min(room))),
+                .map(|room| limit_room.map_or(room, |limit| limit.min(room))),
         };
         if let Some(room) = room {
             capacity = capacity.with_borrowable_now(match room < min_borrow {
@@ -5921,26 +5928,27 @@ impl SimulatedVenue {
         Ok(capacity)
     }
 
-    /// How much more of `asset`, `instrument`'s base, the [`ShortabilityProvider`] leaves this
+    /// How much more of `base`, `instrument`'s base asset, the [`ShortabilityProvider`] leaves this
     /// margin account to borrow for a short now: nothing for an instrument that is not shortable,
     /// and `None` where the provider sets no limit, or there is none.
     ///
-    /// The same rules, on the same figures, as [`check_shortability`](Self::check_shortability)
-    /// applies to an order.
+    /// By the rule, and on the figures, [`check_shortability`](Self::check_shortability) applies to
+    /// an order.
     fn short_room(
         &self,
+        config: &SpotMarginConfig,
         instrument: &InstrumentNameExchange,
-        asset: &AssetNameExchange,
+        base: &AssetNameExchange,
     ) -> Option<Decimal> {
         let now = self.time_exchange();
-        let shortability = self.shortability.as_ref()?.shortability(instrument, now);
-        if shortability.shortable == Some(false)
-            || shortability.delisting_at.is_some_and(|at| at <= now)
-        {
-            return Some(Decimal::ZERO);
+        let provider = self.shortability.as_ref()?;
+        match lendable(&provider.shortability(instrument, now), now) {
+            Ok(available) => {
+                let borrowed = self.base_left(config, base, None).borrowed;
+                available.map(|available| (available - borrowed).max(Decimal::ZERO))
+            }
+            Err(_) => Some(Decimal::ZERO),
         }
-        let available = shortability.available?;
-        Some((available - self.account.borrowed(asset)).max(Decimal::ZERO))
     }
 
     /// Whether the markets this venue holds value, in `valuation`, every asset the account holds
@@ -6235,8 +6243,9 @@ impl SimulatedVenue {
     ///   [`HaltPolicy::Reject`]. Under [`HaltPolicy::Hold`], and in the resume window under
     ///   either, the amend is made against an empty market, so it trades nothing and the
     ///   post-only and stale-market refusals above do not apply.
-    /// - The shortability check an arriving CFD sell gets, for an amend that raises a sell's
-    ///   quantity or reprices it to cross the market.
+    /// - The shortability check an arriving sell gets, for an amend that raises a sell's quantity
+    ///   or reprices it to cross the market. [`BorrowReject::available`] is then what the lender
+    ///   has beyond what the order already takes as it rests.
     /// - [`ApiError::BalanceInsufficient`], or a borrow limit, as for an arriving order, when the
     ///   account cannot afford the amended order. No event is reported, though the order's
     ///   balance is restamped.
@@ -6288,7 +6297,8 @@ impl SimulatedVenue {
     /// holds what the order as changed needs, as an order this venue booked does. That hold is
     /// taken from the seeded `free` balance, which this venue treats as the order's to draw on: if
     /// the seeded balances already keep the order's own hold out of `free`, the order is held
-    /// twice.
+    /// twice. On a margin account that hold may borrow, so any change of a seeded spot sell gets
+    /// the shortability check an arriving one does.
     ///
     /// Everything else is the book's, and is as [`amend_order`](Self::amend_order) describes:
     /// the change's [`patch`](ExternalChange::patch) is applied to the order as this venue holds
@@ -6715,8 +6725,11 @@ impl SimulatedVenue {
         let terms = self
             .instrument_terms(instrument)
             .map_err(UnindexedOrderError::Rejected)?;
-        // A lowered or unmoved sell asks for no more short than the venue already accepted.
-        if raised || (repriced && marketable) {
+        // A lowered or unmoved sell asks for no more short than the venue already accepted. A spot
+        // order that holds nothing, one seeded through `initial_state`, takes its hold only now,
+        // and may borrow it, so any amend of it asks.
+        let unheld = reservation.is_none() && matches!(terms.settles, Settles::Spot);
+        if raised || (repriced && marketable) || unheld {
             let sale = ShortSale {
                 instrument,
                 exchange: order.key.exchange,
@@ -6727,7 +6740,10 @@ impl SimulatedVenue {
                 effect: reservation
                     .as_ref()
                     .map_or_else(|| self.margin_effect(None), |held| held.effect),
-                replacing: Some((cid, reservation.as_ref())),
+                replacing: Some(Replacing {
+                    cid,
+                    reservation: reservation.as_ref(),
+                }),
             };
             self.check_shortability(&sale, &terms, Some(&market))
                 .map_err(UnindexedOrderError::Rejected)?;
@@ -8184,50 +8200,47 @@ impl SimulatedVenue {
         }
     }
 
-    /// What `sale` sells short, or `None` for a sale that opens or increases no short.
+    /// The short `sale` opens or increases, or `None` for a sale that does neither.
     ///
-    /// A short is measured as if every resting sell on the instrument had filled, so that one this
-    /// venue has already accepted on the book counts. An amended order already resting is left out
-    /// of the resting sells, and measured at what it would have left to fill once amended.
-    fn short_of(&self, sale: &ShortSale<'_>, terms: &InstrumentTerms) -> Option<Short> {
+    /// A short is measured as if every resting sell had filled, so that one this venue has already
+    /// accepted on the book counts. An amended order is measured at what it would have left to fill
+    /// once amended.
+    fn short_opened(&self, sale: &ShortSale<'_>, terms: &InstrumentTerms) -> Option<Short> {
         if sale.side != Side::Sell {
             return None;
         }
         match terms.settles {
             // A CFD short borrows nothing, but a venue may still refuse one on a stock it cannot
-            // borrow, so the whole short counts as lent.
+            // borrow, so the whole short counts as lent. No loan is made as it rests, so an amend
+            // through the market asks the lender again.
             Settles::Cfd => {
-                let resting_sells: Decimal = self
-                    .account
-                    .orders_open()
-                    .filter(|order| {
-                        order.key.instrument == *sale.instrument
-                            && order.side == Side::Sell
-                            && sale.replacing.is_none_or(|(cid, _)| order.key.cid != *cid)
-                    })
-                    .map(|order| order.state.quantity_remaining(order.quantity))
-                    .sum();
-                // The position left if every resting sell fills, before and after this order does
-                // too.
-                let committed = self.net_position(terms, sale.instrument).quantity - resting_sells;
-                let before = (-committed).max(Decimal::ZERO);
-                let after = (sale.quantity - committed).max(Decimal::ZERO);
-                (after > before).then_some(Short {
-                    lent: Some(Lent { before, after }),
+                let mut others = Decimal::ZERO;
+                let mut amended = Decimal::ZERO;
+                for order in self.account.orders_open().filter(|order| {
+                    order.key.instrument == *sale.instrument && order.side == Side::Sell
+                }) {
+                    let remaining = order.state.quantity_remaining(order.quantity);
+                    match sale.replaces(&order.key.cid) {
+                        true => amended += remaining,
+                        false => others += remaining,
+                    }
+                }
+                // The position left if every other resting sell fills.
+                let committed = self.net_position(terms, sale.instrument).quantity - others;
+                let short_of = |position: Decimal| (-position).max(Decimal::ZERO);
+                let after = short_of(committed - sale.quantity);
+                (after > short_of(committed)).then(|| Short::Borrows {
+                    before: short_of(committed - amended),
+                    after,
                 })
             }
             Settles::Spot => {
                 let config = self.spot_margin.as_ref()?;
                 let base = &terms.underlying.base;
-                // What the other resting sells hold is not free. An amend frees what the order
-                // holds, and leaves its loan owed, before the order as amended takes what it needs:
-                // see `commit_afresh`.
-                let held = sale
-                    .replacing
-                    .and_then(|(_, reservation)| reservation)
-                    .map_or(Decimal::ZERO, |reservation| reservation.amount);
-                let deliverable = self.account.free(base) + held;
-                let borrowed = self.account.borrowed(base);
+                let BaseLeft {
+                    deliverable,
+                    borrowed,
+                } = self.base_left(config, base, sale.replacing);
                 if sale.quantity <= deliverable - borrowed {
                     // The account's own base covers it.
                     return None;
@@ -8235,18 +8248,74 @@ impl SimulatedVenue {
 
                 let shortfall = sale.quantity - deliverable;
                 if shortfall <= Decimal::ZERO {
-                    return Some(Short { lent: None });
+                    return Some(Short::AlreadyLent);
                 }
                 // Without the effect it borrows nothing, and is refused for its balance.
-                (sale.effect == MarginEffect::Borrow).then(|| Short {
-                    lent: Some(Lent {
-                        before: borrowed,
-                        after: borrowed + shortfall.max(config.min_borrow(base)),
-                    }),
+                (sale.effect == MarginEffect::Borrow).then(|| Short::Borrows {
+                    before: borrowed,
+                    after: borrowed + shortfall.max(config.min_borrow(base)),
                 })
             }
             // An option short is secured instead, in `check_option_order`.
             Settles::Option { .. } => None,
+        }
+    }
+
+    /// What a margin account has of `base` for its next spot sell, once every resting sell has had
+    /// what it needs.
+    ///
+    /// A sell this venue booked holds its base, borrowed when it was placed if need be, so `free`
+    /// and the loan already show it. One seeded through `initial_state` holds nothing until it
+    /// fills, so what it would then take, and borrow, is counted here.
+    ///
+    /// `replacing`, an order being amended, frees what it holds and leaves its loan owed, before
+    /// the order as amended takes what it needs: see [`commit_afresh`](Self::commit_afresh).
+    fn base_left(
+        &self,
+        config: &SpotMarginConfig,
+        base: &AssetNameExchange,
+        replacing: Option<Replacing<'_>>,
+    ) -> BaseLeft {
+        let released = replacing
+            .and_then(|replacing| replacing.reservation)
+            .map_or(Decimal::ZERO, |reservation| reservation.amount);
+        let free = self.account.free(base) + released;
+        let borrowed = self.account.borrowed(base);
+
+        let unheld: Decimal = self
+            .account
+            .orders()
+            .iter_unreserved()
+            .filter(|order| {
+                order.side == Side::Sell
+                    && replacing.is_none_or(|replacing| order.key.cid != *replacing.cid)
+                    && self
+                        .find_instrument_data(&order.key.instrument)
+                        .is_ok_and(|instrument| {
+                            matches!(instrument.kind, InstrumentKind::Spot)
+                                && instrument.underlying.base == *base
+                        })
+            })
+            .map(|order| order.state.quantity_remaining(order.quantity))
+            .sum();
+        let shortfall = unheld - free;
+        if unheld.is_zero() || shortfall <= Decimal::ZERO {
+            return BaseLeft {
+                deliverable: free - unheld,
+                borrowed,
+            };
+        }
+        // A seeded order takes the venue's default effect.
+        if config.margin_effect() != MarginEffect::Borrow {
+            return BaseLeft {
+                deliverable: free.min(Decimal::ZERO),
+                borrowed,
+            };
+        }
+        let lent = shortfall.max(config.min_borrow(base));
+        BaseLeft {
+            deliverable: lent - shortfall,
+            borrowed: borrowed + lent,
         }
     }
 
@@ -8256,8 +8325,9 @@ impl SimulatedVenue {
     ///
     /// An order whose short part is nothing — a buy, or a sell that only reduces a long — passes
     /// untouched, and one that sells short what was already lent is asked only about the
-    /// restriction: see [`short_of`](Self::short_of). `market` is the snapshot the order will be
-    /// priced from, so whether it is marketable is judged against the book it would fill on.
+    /// restriction: see [`short_opened`](Self::short_opened). `market` is the snapshot the order
+    /// will be priced from, so whether it is marketable is judged against the book it would fill
+    /// on.
     fn check_shortability(
         &self,
         sale: &ShortSale<'_>,
@@ -8267,45 +8337,44 @@ impl SimulatedVenue {
         let Some(provider) = &self.shortability else {
             return Ok(());
         };
-        let Some(short) = self.short_of(sale, terms) else {
+        let Some(short) = self.short_opened(sale, terms) else {
             return Ok(());
         };
 
         let instrument = sale.instrument;
         let now = self.time_exchange();
         let exchange = sale.exchange;
-        if let Some(lent) = short.lent {
-            let shortability = provider.shortability(instrument, now);
-
-            if let Some(delisting_at) = shortability.delisting_at
-                && delisting_at <= now
-            {
-                return Err(ApiError::BorrowRejected(BorrowReject::new(
+        if let Short::Borrows { before, after } = short {
+            let refuse = |message| {
+                Err(ApiError::BorrowRejected(BorrowReject::new(
                     BorrowRejectReason::NotShortable,
                     None,
-                    format!(
+                    message,
+                )))
+            };
+            let available = match lendable(&provider.shortability(instrument, now), now) {
+                Ok(available) => available,
+                Err(NotLent::Delisted(at)) => {
+                    return refuse(format!(
                         "{instrument} cannot be sold short on {exchange} at {now}: it is \
-                         delisted at {delisting_at}"
-                    ),
-                )));
-            }
-            if shortability.shortable == Some(false) {
-                return Err(ApiError::BorrowRejected(BorrowReject::new(
-                    BorrowRejectReason::NotShortable,
-                    None,
-                    format!("{instrument} cannot be sold short on {exchange} at {now}"),
-                )));
-            }
-
-            if let Some(available) = shortability.available
-                && lent.after > available
+                         delisted at {at}"
+                    ));
+                }
+                Err(NotLent::NotShortable) => {
+                    return refuse(format!(
+                        "{instrument} cannot be sold short on {exchange} at {now}"
+                    ));
+                }
+            };
+            if let Some(available) = available
+                && after > available
             {
                 let message = format!(
                     "selling {} {instrument} on {exchange} would take its short, resting sells \
-                     included, to {}, past the {available} there is to borrow at {now}",
-                    sale.quantity, lent.after
+                     included, to {after}, past the {available} there is to borrow at {now}",
+                    sale.quantity
                 );
-                let left = (available - lent.before).max(Decimal::ZERO);
+                let left = (available - before).max(Decimal::ZERO);
                 return Err(ApiError::BorrowRejected(
                     BorrowReject::new(BorrowRejectReason::InventoryUnavailable, None, message)
                         .with_available(left),
@@ -11151,21 +11220,52 @@ struct ShortSale<'a> {
     /// What the order does to a margin account's loans, resolved from its request and the venue's
     /// default.
     effect: MarginEffect,
-    /// The resting order this sale amends, and what is held against it: left out of the resting
-    /// sells it is measured behind.
-    replacing: Option<(&'a ClientOrderId, Option<&'a Reservation>)>,
+    /// The resting order this sale amends.
+    replacing: Option<Replacing<'a>>,
+}
+
+/// The resting order a [`ShortSale`] amends, which the order as amended takes the place of.
+#[derive(Clone, Copy)]
+struct Replacing<'a> {
+    cid: &'a ClientOrderId,
+    /// What is held against it, or `None` for one seeded through `initial_state`.
+    reservation: Option<&'a Reservation>,
 }
 
 /// The short a [`ShortSale`] opens or increases.
-struct Short {
-    /// What the lender would have to lend for it, or `None` when it sells what was already lent.
-    lent: Option<Lent>,
+enum Short {
+    /// It sells what the account was already lent, so the lender is asked for nothing.
+    AlreadyLent,
+    /// It needs the lender: what the account has from it `before` the sale, a resting order the
+    /// sale amends included, and what it would have `after`.
+    Borrows { before: Decimal, after: Decimal },
 }
 
-/// What an account has of an instrument from its lender, before and after a [`ShortSale`].
-struct Lent {
-    before: Decimal,
-    after: Decimal,
+/// What [`SimulatedVenue::base_left`] finds of a base asset.
+struct BaseLeft {
+    /// What a sell may deliver without borrowing. Below zero where a charge took the free balance
+    /// there.
+    deliverable: Decimal,
+    /// The principal owed.
+    borrowed: Decimal,
+}
+
+/// Why a lender lends nothing of an instrument for a short.
+enum NotLent {
+    /// It stopped lending it at this instant.
+    Delisted(Timestamp),
+    /// It says the instrument is not shortable.
+    NotShortable,
+}
+
+/// The lender's rule: how much of an instrument described by `shortability` there is to lend for a
+/// short at `now`, in total, `None` for no known limit; or why it lends none.
+fn lendable(shortability: &Shortability, now: Timestamp) -> Result<Option<Decimal>, NotLent> {
+    match shortability.delisting_at {
+        Some(at) if at <= now => Err(NotLent::Delisted(at)),
+        _ if shortability.shortable == Some(false) => Err(NotLent::NotShortable),
+        _ => Ok(shortability.available),
+    }
 }
 
 impl<'a> ShortSale<'a> {
@@ -11183,6 +11283,11 @@ impl<'a> ShortSale<'a> {
             effect,
             replacing: None,
         }
+    }
+
+    /// Whether this sale amends the order resting under `cid`.
+    fn replaces(&self, cid: &ClientOrderId) -> bool {
+        self.replacing.is_some_and(|replacing| replacing.cid == cid)
     }
 }
 

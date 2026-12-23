@@ -676,6 +676,31 @@ fn borrow_refusal(outcome: &AmendOutcome) -> BorrowRejectReason {
     }
 }
 
+/// What an amend refused the borrow was told is left.
+fn borrow_left(outcome: &AmendOutcome) -> Option<Decimal> {
+    match refusal(outcome) {
+        OrderError::Rejected(ApiError::BorrowRejected(reject)) => reject.available,
+        other => panic!("expected BorrowRejected, got: {other:?}"),
+    }
+}
+
+/// What is left is what the lender has beyond the order as it rests and every other resting sell,
+/// so raising it by that much is made.
+#[test]
+fn a_refused_cfd_raise_is_told_what_is_left_beyond_the_order_as_it_rests() {
+    let mut venue = make_cfd_venue_lending(lending(Shortability::new().with_available(d("5"))));
+    for (cid, quantity) in [("short", "2"), ("other", "1")] {
+        let rested = venue.open_order(cfd_limit(cid, Side::Sell, quantity, "5100"));
+        assert!(rested.response.state.is_accepted());
+    }
+
+    let past = amend_cfd(&mut venue, "short", quantity("5"));
+    assert_eq!(borrow_left(&past), Some(d("2")));
+
+    let raised = amend_cfd(&mut venue, "short", quantity("4"));
+    assert!(raised.response.state.is_ok());
+}
+
 #[test]
 fn a_raised_cfd_sell_is_measured_without_its_own_old_quantity() {
     let mut venue = make_cfd_venue_lending(lending(Shortability::new().with_available(d("3"))));
@@ -695,6 +720,7 @@ fn a_raised_cfd_sell_is_measured_without_its_own_old_quantity() {
         borrow_refusal(&past),
         BorrowRejectReason::InventoryUnavailable
     );
+    assert_eq!(borrow_left(&past), Some(Decimal::ZERO), "it takes all 3");
     assert_eq!(resting_cfd_quantity(&venue, "short"), d("3"));
 }
 
@@ -730,6 +756,7 @@ fn a_partly_filled_cfd_sells_raise_is_measured_by_what_it_has_left_to_sell() {
         borrow_refusal(&past),
         BorrowRejectReason::InventoryUnavailable
     );
+    assert_eq!(borrow_left(&past), Some(Decimal::ZERO), "it takes all 3");
     assert_eq!(resting_cfd_quantity(&venue, "short"), d("3"));
 }
 

@@ -845,6 +845,15 @@ impl OpenOrders {
         self.by_id.values().map(|resting| &resting.order)
     }
 
+    /// Every open order the venue holds nothing against, in no particular order: see
+    /// [`RestingOrder::reservation`].
+    pub fn iter_unreserved(&self) -> impl Iterator<Item = &OpenOrder> + '_ {
+        self.by_id
+            .values()
+            .filter(|resting| resting.reservation.is_none())
+            .map(|resting| &resting.order)
+    }
+
     /// One instrument's resting orders on one side, **best price first** and earliest first within
     /// a price.
     ///
