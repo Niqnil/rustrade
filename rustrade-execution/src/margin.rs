@@ -1054,9 +1054,9 @@ impl From<SpotMarginLiquidation> for SpotMarginLiquidationRepr {
 ///   never charges the asset at a boundary. A boundary at or before `after` would charge one
 ///   instant forever, so the venue **panics** on one.
 /// - Boundaries are a fixed schedule, whatever instant they are asked from: where
-///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` up to
-///   `b`. One counted from `after`, such as `after` plus an hour, moves each time the clock does,
-///   and may never be charged.
+///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` until
+///   `b`, and a later one at `b`. One counted from `after`, such as `after` plus an hour, moves
+///   each time the clock does, and may never be charged.
 /// - A charge's [`interest`](InterestCharge::interest) must not be negative: interest is owed,
 ///   never paid out. The venue **panics** on a negative one.
 /// - Both methods must be pure functions of their arguments: the venue may ask for the same

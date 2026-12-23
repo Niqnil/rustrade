@@ -27,7 +27,8 @@ use thiserror::Error;
 /// # Which short is charged
 /// The short held **across** the boundary. One bought back at the boundary instant is still charged
 /// for it, and one opened at that instant is not: at any instant the venue charges what is due
-/// before it fills anything. No boundary before the venue's clock first moves is charged.
+/// before it fills anything. Charging starts at the first instant the venue's clock is moved to, so
+/// no boundary at or before it is charged.
 ///
 /// # Contract
 /// - [`stocks`](Self::stocks) names every stock the model charges. The venue reads it once, when it
@@ -36,9 +37,9 @@ use thiserror::Error;
 ///   boundary. A boundary at or before `after` would charge one instant forever, so the venue
 ///   **panics** on one.
 /// - Boundaries are a fixed schedule, whatever instant they are asked from: where
-///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` up to
-///   `b`. One counted from `after`, such as `after` plus an hour, moves each time the clock does,
-///   and may never be charged.
+///   `next_boundary` answers `b` for `after`, it answers `b` for every instant from `after` until
+///   `b`, and a later one at `b`. One counted from `after`, such as `after` plus an hour, moves
+///   each time the clock does, and may never be charged.
 /// - A charge's [`fee`](StockBorrowCharge::fee) must not be negative: a borrow fee is never paid to
 ///   the borrower. The venue **panics** on a negative one.
 /// - Every method must be a pure function of its arguments: the venue may ask for the same boundary

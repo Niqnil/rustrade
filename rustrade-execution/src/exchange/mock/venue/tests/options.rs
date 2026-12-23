@@ -736,7 +736,7 @@ fn an_option_position_is_never_charged_a_holding_cost() {
     struct EverySecond;
     impl HoldingCostModel for EverySecond {
         fn next_boundary(&self, _: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp> {
-            Some(after + SignedDuration::from_secs(1))
+            Some(Timestamp::from_second(after.as_second() + 1).unwrap())
         }
         fn charge(
             &self,

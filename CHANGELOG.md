@@ -446,6 +446,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
   are unchanged, so the requests the clients send are too. An application that depends on
   `binance-sdk` directly should move to the same version, so that only one copy is built.
+- **A `HoldingCostModel`'s or `MarginInterestModel`'s boundaries must be a fixed schedule**
+  (`rustrade-execution`, #910), as their contracts now say. A simulated venue could already skip
+  every boundary of a model that counts them from the instant it is asked from, such as an hour
+  after it. The built-in models keep a fixed schedule.
 
 ### Fixed
 
