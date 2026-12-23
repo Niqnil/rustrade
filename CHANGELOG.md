@@ -34,8 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   except that they follow the environment's proxy variables and the socket does not.
 - **`ReleaseTiming::from_new_york_time`, the rule that times an earnings release** (`rustrade-data`,
   #1311). It places a New York time of day against the US regular session, 09:30 to 16:00, as the
-  SEC EDGAR reader does for its releases, so releases from another source can be timed the same
-  way before they are merged with those. Early closes are not known to it.
+  SEC EDGAR reader does by default for its releases, so releases from another source can be timed
+  the same way before they are merged with those. Early closes are not known to it.
 - **Earnings releases timed against the day's actual session** (`rustrade-data`, #1312).
   `ReleaseTiming::from_session_calendar` places a release's instant against the session a
   `SessionCalendar` gives for its day, so a release after an early close is `AfterClose`, where the

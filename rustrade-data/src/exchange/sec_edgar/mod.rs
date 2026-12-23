@@ -35,8 +35,8 @@
 //!   quarter ends and a 10-K 60 to 90 days after the year ends.
 //! - **Dated by the 8-K's acceptance.** The release's
 //!   [`date`](crate::earnings::EarningsRelease::date),
-//!   [`timing`](crate::earnings::EarningsRelease::timing) (against the regular session, 09:30 to
-//!   16:00 New York time, by
+//!   [`timing`](crate::earnings::EarningsRelease::timing) (by default against 09:30 to 16:00 New
+//!   York time, by
 //!   [`ReleaseTiming::from_new_york_time`](crate::earnings::ReleaseTiming::from_new_york_time))
 //!   and [`known_at`](crate::earnings::EarningsRelease::known_at) come from the 8-K's acceptance
 //!   time in the company's filing index, so they describe the filing.

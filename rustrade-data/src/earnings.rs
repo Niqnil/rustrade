@@ -228,8 +228,10 @@ impl ReleaseTiming {
     ///
     /// For issuers listed on a US exchange only: other exchanges' sessions are not known here.
     ///
-    /// The rule the SEC EDGAR reader dates its releases by. Use it for releases from other sources
-    /// that are merged with those, so both sources give a release the same first session.
+    /// The rule the SEC EDGAR reader times its releases by when it has no session calendar. Use it
+    /// for releases from other sources that are merged with those, so both sources give a release
+    /// the same first session. If the reader has a calendar, time the others with
+    /// [`from_session_calendar`](Self::from_session_calendar) and that same calendar.
     ///
     /// Convert the release's instant to New York's wall clock first, as below with
     /// `rustrade_instrument::zone::new_york()`.
@@ -281,8 +283,9 @@ impl ReleaseTiming {
     /// one just opened.
     ///
     /// # Errors
-    /// The calendar's [`CalendarError`] if it cannot say what session the day has, such as
-    /// [`CalendarError::OutOfRange`] for a day outside the dates it knows.
+    /// - The calendar's [`CalendarError`] if it cannot say what session the day has, such as
+    ///   [`CalendarError::OutOfRange`] for a day outside the dates it knows.
+    /// - [`CalendarError::Inconsistent`] if it answers with a session dated another day.
     ///
     /// ```
     /// use jiff::{Timestamp, civil::{date, time}};
@@ -311,7 +314,19 @@ impl ReleaseTiming {
         calendar: &dyn SessionCalendar,
     ) -> Result<Self, CalendarError> {
         let date = calendar.zone().to_datetime(released).date();
-        Ok(match calendar.session_on(date)? {
+        let session = calendar.session_on(date)?;
+        if let Some(session) = &session
+            && session.date() != date
+        {
+            return Err(CalendarError::inconsistent(
+                date,
+                format!(
+                    "asked for its session, it gave the one of {}",
+                    session.date()
+                ),
+            ));
+        }
+        Ok(match session {
             Some(session) if released < session.open() => Self::BeforeOpen,
             Some(session) if released < session.close() => Self::DuringSession,
             _ => Self::AfterClose,
@@ -461,6 +476,39 @@ mod tests {
                 "{local}"
             );
         }
+    }
+
+    /// A calendar that answers with another day's session is reported, not trusted.
+    #[test]
+    fn a_session_of_another_day_is_an_error() {
+        use rustrade_instrument::{
+            calendar::{DailySession, Session},
+            zone,
+        };
+
+        #[derive(Debug)]
+        struct NextDay(DailySession);
+        impl SessionCalendar for NextDay {
+            fn zone(&self) -> &jiff::tz::TimeZone {
+                self.0.zone()
+            }
+            fn session_on(&self, date: Date) -> Result<Option<Session>, CalendarError> {
+                self.0.session_on(date.tomorrow().unwrap())
+            }
+        }
+
+        let calendar = NextDay(
+            DailySession::new(US_SESSION_OPEN, US_SESSION_CLOSE, zone::new_york().clone()).unwrap(),
+        );
+        let timed = ReleaseTiming::from_session_calendar(
+            "2026-07-15T16:00:00Z".parse().unwrap(),
+            &calendar,
+        );
+        assert!(
+            matches!(&timed, Err(CalendarError::Inconsistent { date, .. })
+                if *date == jiff::civil::date(2026, 7, 15)),
+            "{timed:?}"
+        );
     }
 
     fn release(period_end: Date, known_at: Timestamp) -> EarningsRelease {

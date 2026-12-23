@@ -125,7 +125,8 @@ impl SecEdgarClient {
     ///
     /// # Errors
     /// [`SecEdgarError::InvalidInput`] if the calendar's zone does not keep New York time, by
-    /// which releases are dated.
+    /// which releases are dated. It is compared at one winter and one summer instant of 2026, so a
+    /// zone that differs from New York only at other times is not detected.
     pub fn with_session_calendar(
         self,
         calendar: Arc<dyn SessionCalendar>,
