@@ -764,6 +764,36 @@ fn resting_cfd_quantity(venue: &SimulatedVenue, name: &str) -> Decimal {
     venue.account.orders().get(&cid(name)).unwrap().quantity
 }
 
+/// A CFD order borrows nothing as it rests, so one the venue holds nothing against, as a seeded one
+/// is, is asked about no more often than any other.
+#[test]
+fn a_lowered_cfd_sell_holding_nothing_is_not_asked_about() {
+    let mut venue = make_cfd_venue_lending(lending(Shortability::new()));
+    let rested = venue.open_order(cfd_limit("short", Side::Sell, "2", "5100"));
+    assert!(rested.response.state.is_accepted());
+    let mut resting = venue.account.remove_order(&cid("short")).unwrap();
+    resting.reservation = None;
+    assert!(venue.account.book(resting).is_ok());
+    let mut venue =
+        venue.with_shortability(Arc::new(lending(Shortability::new().with_shortable(false))));
+
+    assert!(
+        venue
+            .modify_externally(&cid("short"), quantity("1"))
+            .is_ok()
+    );
+    assert_eq!(resting_cfd_quantity(&venue, "short"), d("1"));
+}
+
+#[test]
+fn a_resting_cfd_buy_takes_nothing_from_what_is_available() {
+    let mut venue = make_cfd_venue_lending(lending(Shortability::new().with_available(d("1"))));
+    let rested = venue.open_order(cfd_limit("buy", Side::Buy, "5", "4900"));
+    assert!(rested.response.state.is_accepted());
+
+    cfd_market_fill(&mut venue, Side::Sell, "1");
+}
+
 #[test]
 fn only_a_raised_or_marketable_cfd_sell_asks_whether_it_may_short() {
     let table = ShortabilityTable::new(Shortability::new())

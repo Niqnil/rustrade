@@ -693,3 +693,68 @@ fn a_seeded_sell_is_asked_about_when_a_change_first_makes_it_borrow() {
     let mut venue = lending_venue(&config, not_shortable());
     assert!(venue.modify_externally(&seeded, lowered()).is_ok());
 }
+
+/// A seeded sell on another instrument counts where it sells the same base, and not otherwise.
+#[test]
+fn a_seeded_sell_counts_across_the_instruments_sharing_its_base() {
+    for (sold, left) in [(base(), "0.4"), (eth(), "1")] {
+        let mut config = seeding(margin_config("0", "1000000", "3"), Side::Sell, "0.6", "0");
+        let seeded = &mut config.initial_state.instruments[0];
+        seeded.instrument = eth_instrument_name();
+        seeded.orders[0].order.key.instrument = eth_instrument_name();
+        let mut instruments = btc_and_eth_instruments();
+        instruments
+            .get_mut(&eth_instrument_name())
+            .unwrap()
+            .underlying
+            .base = sold.clone();
+        let mut venue = SimulatedVenue::new_market_driven(&config, instruments)
+            .with_shortability(Arc::new(ShortabilityTable::new(available("1"))));
+        advance(&mut venue, time(1));
+        let _ = venue.apply_market(
+            &instrument_name(),
+            MarketObservation::new(book("49000", "49100")),
+            time(1),
+        );
+
+        assert_eq!(capacity(&venue, Side::Sell), Some(d(left)), "{sold}");
+    }
+}
+
+/// Selling the account's own base out from under a seeded sell leaves that sell to borrow, so the
+/// lender is asked before the base goes.
+#[test]
+fn selling_base_a_seeded_sell_needs_is_asked_about() {
+    let config = seeding(margin_config("0.5", "1000000", "3"), Side::Sell, "0.5", "0");
+    let mut venue = lending_venue(&config, not_shortable());
+
+    assert_eq!(
+        borrow_rejection(&sell(&mut venue, "short", "0.5")).reason,
+        BorrowRejectReason::NotShortable
+    );
+}
+
+/// An order that may not borrow, but sells all that is free with some of it owed, is still a short
+/// sale.
+#[test]
+fn a_restriction_applies_to_owed_base_sold_without_borrowing() {
+    let mut config = margin_config("0", "1000000", "3");
+    config.initial_state.balances[0].balance =
+        Balance::new_margin(d("1.5"), d("1.5"), d("1"), Decimal::ZERO);
+    let table = ShortabilityTable::new(Shortability::new()).with_short_sale_restriction(
+        instrument_name(),
+        time(0),
+        time(10),
+    );
+    let mut venue = lending_venue(&config, Shortability::new()).with_shortability(Arc::new(table));
+
+    let outcome = venue.open_order(with_effect(
+        market_order("all", Side::Sell, "1.5", TimeInForce::ImmediateOrCancel),
+        MarginEffect::NoSideEffect,
+    ));
+
+    assert_eq!(
+        borrow_rejection(&outcome).reason,
+        BorrowRejectReason::ShortSaleRestricted
+    );
+}
