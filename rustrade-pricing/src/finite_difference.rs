@@ -1728,6 +1728,10 @@ mod tests {
         // solved exactly by policy iteration) and are published to three decimals. At the longest
         // life of each set the two boundaries have met, so early exercise only starts to pay later
         // in the option's life.
+        //
+        // Both spots lie above the exercise region, so this checks the prices, not the correction
+        // the second boundary needs: `a_split_exercise_region_is_solved_exactly_for_both_kinds`
+        // covers that.
         let cases = [
             // (volatility, rate, yield, years, spot, European, American)
             (0.08, -0.005, -0.01, 10.0, 100.0, 8.368, 8.598),
