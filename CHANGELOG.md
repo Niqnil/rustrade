@@ -173,6 +173,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`VenueOptionsPolicy`: `Refused` by default, or `FilledAsBase`) says which. `FilledAsBase`
   fills the order as if it carried no options, so its fills can differ from the live venue's: an
   algo such as Adaptive works the order over time, inside the spread.
+- **Daily margin interest on a stock margin account's debit balance, on a simulated venue**
+  (`rustrade-execution`, #909). The new `DailyMarginInterest` charges a loan once a day in arrears,
+  at a cutoff in the venue's time zone, for the days its `DailyAccrual` says the cutoff covers.
+  With `AccrualDays::Settlement` it charges the settled debit for every calendar day, as US stock
+  brokers do. A loan repaid before the cutoff costs nothing. `PeriodicMarginInterest` stays the
+  model for a crypto venue's hourly interest. Not modelled: monthly posting, tiered rates, and
+  short sale proceeds held as collateral.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request

@@ -238,7 +238,8 @@ pub enum CashFlowKind {
     MarginInterest {
         /// The interest rate charged, as its source quotes it: per the venue's own period from a
         /// live venue (daily from Binance), annualised from the simulated venue's
-        /// [`PeriodicMarginInterest`](crate::margin::PeriodicMarginInterest).
+        /// [`PeriodicMarginInterest`](crate::margin::PeriodicMarginInterest) and
+        /// [`DailyMarginInterest`](crate::margin::DailyMarginInterest).
         rate: Option<Decimal>,
         /// The amount borrowed that the interest was charged on.
         principal: Option<Decimal>,
