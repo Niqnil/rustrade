@@ -679,9 +679,10 @@ pub enum VenueRegime {
 ///   the short is the principal owed in the base asset, which a resting sell borrowed when it was
 ///   placed, and the order adds what it would borrow: its shortfall, or the asset's
 ///   [`min_borrow`](SpotMarginConfig::min_borrow) if that is more. A resting sell seeded by
-///   `initial_state` has borrowed nothing yet, so what it would borrow at its fill counts. The
-///   refusal carries what is left in [`BorrowReject::available`]: for an amend, beyond what the
-///   order already takes as it rests.
+///   `initial_state` has borrowed nothing yet, so what it would borrow at its fill counts, taking
+///   each such sell to fill whole and in turn, best price first. One that fills in parts can borrow
+///   more, since each part's loan is at least the minimum borrow. The refusal carries what is left
+///   in [`BorrowReject::available`]: for an amend, beyond what the order already takes as it rests.
 ///
 ///   The loan is per base asset and the answer per instrument, so two spot instruments sharing a
 ///   base count the same loan. A provider gives each of them the lender's total for the asset.
@@ -5944,7 +5945,12 @@ impl SimulatedVenue {
         let provider = self.shortability.as_ref()?;
         match lendable(&provider.shortability(instrument, now), now) {
             Ok(available) => {
-                let borrowed = self.base_left(config, base, None).borrowed;
+                let resting = BaseStock {
+                    free: self.account.free(base),
+                    borrowed: self.account.borrowed(base),
+                };
+                let BaseStock { borrowed, .. } = resting
+                    .after_selling(&self.unheld_sells(config, base), config.min_borrow(base));
                 available.map(|available| (available - borrowed).max(Decimal::ZERO))
             }
             Err(_) => Some(Decimal::ZERO),
@@ -8219,10 +8225,9 @@ impl SimulatedVenue {
                 for order in self.account.orders_open().filter(|order| {
                     order.key.instrument == *sale.instrument && order.side == Side::Sell
                 }) {
-                    let remaining = order.state.quantity_remaining(order.quantity);
                     match sale.replaces(&order.key.cid) {
-                        true => amended += remaining,
-                        false => others += remaining,
+                        true => amended += remaining(order),
+                        false => others += remaining(order),
                     }
                 }
                 // The position left if every other resting sell fills.
@@ -8234,61 +8239,70 @@ impl SimulatedVenue {
                     after,
                 })
             }
+            // Followed as it would happen: the order borrows what it lacks when it is accepted, and
+            // the sells that hold nothing yet borrow what they lack after it, as they fill.
             Settles::Spot => {
                 let config = self.spot_margin.as_ref()?;
                 let base = &terms.underlying.base;
-                let BaseLeft {
-                    deliverable,
-                    borrowed,
-                } = self.base_left(config, base, sale.replacing);
-                if sale.quantity <= deliverable - borrowed {
-                    // The account's own base covers it.
+                let min_borrow = config.min_borrow(base);
+                let unheld = self.unheld_sells(config, base);
+                let resting = BaseStock {
+                    free: self.account.free(base),
+                    borrowed: self.account.borrowed(base),
+                };
+                let before = resting.after_selling(&unheld, min_borrow);
+
+                // An amend frees what the order holds and leaves its loan owed, before the order as
+                // amended takes what it needs: see `commit_afresh`.
+                let released = sale
+                    .replacing
+                    .and_then(|replacing| replacing.reservation)
+                    .map_or(Decimal::ZERO, |reservation| reservation.amount);
+                let free = resting.free + released;
+                if sale.quantity > free && sale.effect != MarginEffect::Borrow {
+                    // It borrows nothing, and is refused for its balance.
                     return None;
                 }
-
-                let shortfall = sale.quantity - deliverable;
-                if shortfall <= Decimal::ZERO {
-                    return Some(Short::AlreadyLent);
+                let others: Vec<&OpenOrder> = unheld
+                    .into_iter()
+                    .filter(|order| !sale.replaces(&order.key.cid))
+                    .collect();
+                let accepted = BaseStock { free, ..resting }.sell(sale.quantity, min_borrow);
+                let after = accepted.after_selling(&others, min_borrow);
+                if accepted.borrowed > resting.borrowed || after.borrowed > before.borrowed {
+                    return Some(Short::Borrows {
+                        before: before.borrowed,
+                        after: after.borrowed,
+                    });
                 }
-                // Without the effect it borrows nothing, and is refused for its balance.
-                (sale.effect == MarginEffect::Borrow).then(|| Short::Borrows {
-                    before: borrowed,
-                    after: borrowed + shortfall.max(config.min_borrow(base)),
-                })
+
+                // No loan is made for it, so it is short only where it sells base that is owed.
+                let spoken_for: Decimal = others.iter().map(|order| remaining(order)).sum();
+                (sale.quantity > free - spoken_for - resting.borrowed).then_some(Short::AlreadyLent)
             }
             // An option short is secured instead, in `check_option_order`.
             Settles::Option { .. } => None,
         }
     }
 
-    /// What a margin account has of `base` for its next spot sell, once every resting sell has had
-    /// what it needs.
+    /// The resting spot sells of `base` that hold nothing yet and will borrow what they lack when
+    /// they fill, in the order they are taken to fill: best price first, then earliest first.
     ///
-    /// A sell this venue booked holds its base, borrowed when it was placed if need be, so `free`
-    /// and the loan already show it. One seeded through `initial_state` holds nothing until it
-    /// fills, so what it would then take, and borrow, is counted here.
-    ///
-    /// `replacing`, an order being amended, frees what it holds and leaves its loan owed, before
-    /// the order as amended takes what it needs: see [`commit_afresh`](Self::commit_afresh).
-    fn base_left(
-        &self,
-        config: &SpotMarginConfig,
-        base: &AssetNameExchange,
-        replacing: Option<Replacing<'_>>,
-    ) -> BaseLeft {
-        let released = replacing
-            .and_then(|replacing| replacing.reservation)
-            .map_or(Decimal::ZERO, |reservation| reservation.amount);
-        let free = self.account.free(base) + released;
-        let borrowed = self.account.borrowed(base);
-
-        let unheld: Decimal = self
+    /// Those are the ones seeded through `initial_state`. A sell this venue booked holds its base,
+    /// borrowed when it was placed if need be, so `free` and the loan already show it. None where
+    /// the venue's default effect, which a seeded order takes, does not borrow, and none without a
+    /// price, since nothing ever fills one.
+    fn unheld_sells(&self, config: &SpotMarginConfig, base: &AssetNameExchange) -> Vec<&OpenOrder> {
+        if config.margin_effect() != MarginEffect::Borrow {
+            return Vec::new();
+        }
+        let mut unheld: Vec<&OpenOrder> = self
             .account
             .orders()
             .iter_unreserved()
             .filter(|order| {
                 order.side == Side::Sell
-                    && replacing.is_none_or(|replacing| order.key.cid != *replacing.cid)
+                    && order.price.is_some()
                     && self
                         .find_instrument_data(&order.key.instrument)
                         .is_ok_and(|instrument| {
@@ -8296,27 +8310,16 @@ impl SimulatedVenue {
                                 && instrument.underlying.base == *base
                         })
             })
-            .map(|order| order.state.quantity_remaining(order.quantity))
-            .sum();
-        let shortfall = unheld - free;
-        if unheld.is_zero() || shortfall <= Decimal::ZERO {
-            return BaseLeft {
-                deliverable: free - unheld,
-                borrowed,
-            };
-        }
-        // A seeded order takes the venue's default effect.
-        if config.margin_effect() != MarginEffect::Borrow {
-            return BaseLeft {
-                deliverable: free.min(Decimal::ZERO),
-                borrowed,
-            };
-        }
-        let lent = shortfall.max(config.min_borrow(base));
-        BaseLeft {
-            deliverable: lent - shortfall,
-            borrowed: borrowed + lent,
-        }
+            .collect();
+        // With a minimum borrow the total depends on the order, and the book iterates in none.
+        unheld.sort_unstable_by(|a, b| {
+            (a.price, a.state.time_exchange, &a.key.cid).cmp(&(
+                b.price,
+                b.state.time_exchange,
+                &b.key.cid,
+            ))
+        });
+        unheld
     }
 
     /// Refuses an order that would open or increase a short which the configured
@@ -11241,13 +11244,40 @@ enum Short {
     Borrows { before: Decimal, after: Decimal },
 }
 
-/// What [`SimulatedVenue::base_left`] finds of a base asset.
-struct BaseLeft {
-    /// What a sell may deliver without borrowing. Below zero where a charge took the free balance
-    /// there.
-    deliverable: Decimal,
+/// What a margin account has of a base asset, as sells take it.
+#[derive(Clone, Copy)]
+struct BaseStock {
+    free: Decimal,
     /// The principal owed.
     borrowed: Decimal,
+}
+
+impl BaseStock {
+    /// Once `quantity` is sold, borrowing what `free` lacks, and no less than `min_borrow`, as
+    /// [`AccountState::commit`] does.
+    fn sell(self, quantity: Decimal, min_borrow: Decimal) -> Self {
+        let shortfall = quantity - self.free;
+        let lent = match shortfall > Decimal::ZERO {
+            true => shortfall.max(min_borrow),
+            false => Decimal::ZERO,
+        };
+        Self {
+            free: self.free + lent - quantity,
+            borrowed: self.borrowed + lent,
+        }
+    }
+
+    /// Once each of `orders` has filled, in turn and whole.
+    fn after_selling(self, orders: &[&OpenOrder], min_borrow: Decimal) -> Self {
+        orders.iter().fold(self, |stock, order| {
+            stock.sell(remaining(order), min_borrow)
+        })
+    }
+}
+
+/// What `order` has left to fill.
+fn remaining(order: &OpenOrder) -> Decimal {
+    order.state.quantity_remaining(order.quantity)
 }
 
 /// Why a lender lends nothing of an instrument for a short.
