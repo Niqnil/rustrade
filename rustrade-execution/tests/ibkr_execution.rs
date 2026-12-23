@@ -4,8 +4,11 @@
 //!
 //! # Status
 //!
-//! **NOT TESTED in CI.** IBKR has not confirmed permission to use credentials
-//! for CI, and requires IB Gateway/TWS running locally.
+//! **Run on CI by the `IBKR Paper` workflow** (`.github/workflows/ibkr-paper.yml`): weekly in the
+//! US regular session and on demand, against an IB Gateway container logged in to the paper
+//! account. Its default set skips the short-sale, pre-market and `_raw` tests; see the workflow for
+//! why. Its log shows test names, results and panic sites only, so run a failing test locally to
+//! see its output.
 //!
 //! **Tested locally:** All execution tests (Tier 0) run on paper trading accounts
 //! — no market data subscriptions needed. The shortability tests (Tier 1) need market data.
@@ -347,10 +350,23 @@ async fn test_connect_refuses_a_configured_contract_it_cannot_register() {
         other => panic!("expected the bad contracts to fail the connect, got {other:?}"),
     }
 
-    // The refused connect dropped its connection, so the same client ID connects again.
-    let client = connect_client(resolved_aapl_config(23))
-        .await
-        .expect("the client ID was freed");
+    // The refused connect dropped its connection, so the same client ID connects again once IB has
+    // processed the close. Until then IB answers that the ID is in use, and nothing else.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = loop {
+        let connected =
+            tokio::task::spawn_blocking(|| IbkrClient::connect_sync(resolved_aapl_config(23)))
+                .await
+                .unwrap();
+        match connected {
+            Ok(client) => break client,
+            Err(IbkrConnectError::ClientIdInUse { .. }) => {
+                assert!(Instant::now() < deadline, "the client ID was not freed");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => panic!("expected the client ID to be free or in use, got {error:?}"),
+        }
+    };
     assert_eq!(client.contract_registry().len(), 1);
 }
 
@@ -3538,11 +3554,12 @@ async fn test_amend_a_resting_limit_order() {
     );
 }
 
-/// Amends a limit order working at the exchange to a buy price far through the market, which
-/// IB's price check refuses by cancelling the order: the amend is answered refused with the order
-/// ended, and IB no longer lists it. Needs the US regular session, where the order is working
-/// (`Submitted`) rather than held. If IB made the amend instead, the order would buy 1 AAPL: run
-/// the paper account's flat check after.
+/// Amends a limit order working at the exchange to a buy price far through the market, which IB's
+/// price check refuses by cancelling the order: the amend is answered refused with the order ended,
+/// or, when IB begins the cancel over a second after its echo, answered made (see
+/// `IbkrClient::amend_order`). Either way IB no longer lists the order. Needs the US regular
+/// session, where the order is working (`Submitted`) rather than held. If IB made the amend
+/// instead, the order would buy 1 AAPL: run the paper account's flat check after.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -3592,6 +3609,7 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     println!("Amending the price to $2,500, far through the market");
+    let sent_at = Timestamp::now();
     let started = Instant::now();
     let answer = client
         .amend_order(amend_request(
@@ -3601,13 +3619,22 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             AmendPatch::default().with_price(dec!(2500)),
         ))
         .await;
-    println!("  answered in {:?}: {:?}", started.elapsed(), answer.state);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let open_orders = client
-        .fetch_open_orders(std::slice::from_ref(&aapl))
-        .await
-        .expect("fetch_open_orders failed");
-    let listed = open_orders.iter().any(|order| order.key.cid == cid);
+    let answered_in = started.elapsed();
+    println!("  answered in {answered_in:?}: {:?}", answer.state);
+    // IB can still be cancelling the order when the amend is answered.
+    let mut listed = true;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        listed = client
+            .fetch_open_orders(std::slice::from_ref(&aapl))
+            .await
+            .expect("fetch_open_orders failed")
+            .iter()
+            .any(|order| order.key.cid == cid);
+        if !listed {
+            break;
+        }
+    }
     if listed {
         let _ = client
             .cancel_order(rustrade_execution::order::OrderEvent {
@@ -3618,11 +3645,25 @@ async fn test_an_amend_ib_refuses_by_cancelling_the_order_ends_it() {
             })
             .await;
     }
-    assert!(
-        matches!(answer.state, Err(OrderError::AmendEndedOrder(_))),
-        "IB's price check ends the order with the amend: {answer:?}"
-    );
-    assert!(!listed, "IB no longer lists the order");
+    assert!(!listed, "IB no longer lists the order: {answer:?}");
+    match &answer.state {
+        Err(OrderError::AmendEndedOrder(_)) => {}
+        // IB's cancel came after the second the client waits for one. An answer sooner than that
+        // did not wait.
+        Ok(amended)
+            if amended.price == Some(dec!(2500)) && answered_in >= Duration::from_secs(1) =>
+        {
+            println!("IB's price check cancelled the order after the amend was answered made");
+        }
+        _ => panic!("IB's price check ends the order with the amend: {answer:?}"),
+    }
+    // An order IB filled is unlisted too.
+    let trades = client
+        .fetch_trades(sent_at, Timestamp::now(), std::slice::from_ref(&aapl))
+        .await
+        .expect("fetch_trades failed")
+        .trades;
+    assert!(trades.is_empty(), "the order filled: {trades:?}");
 }
 
 /// Amends the limit of a stop-limit order IB holds until its trigger to a price far through the

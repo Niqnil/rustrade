@@ -4,8 +4,11 @@
 //!
 //! # Status
 //!
-//! **NOT TESTED in CI.** IBKR has not confirmed permission to use credentials
-//! for CI, and requires IB Gateway/TWS running locally.
+//! **Run on CI by the `IBKR Paper` workflow** (`.github/workflows/ibkr-paper.yml`): weekly in the
+//! US regular session and on demand, against an IB Gateway container logged in to the paper
+//! account. Its default set skips the depth, OPRA and option calculator tests; see the workflow for
+//! why. Its log shows test names, results and panic sites only, so run a failing test locally to
+//! see its output.
 //!
 //! **Tested locally:** Tier 0 (connection) and Tier 1 (free IBKR Pro subscriptions).
 //! **NOT tested locally:** Tier 2 (L2 depth) and Tier 3 (OPRA) — paid subscriptions.
@@ -360,13 +363,15 @@ async fn test_historical_minute_bars() {
     let request = HistoricalRequest {
         contract,
         end_date: None,
-        duration: 1.days(),
+        // Two sessions, so that the last full one is always in the span: this login's data is
+        // delayed, and just after the open IB has no bars yet for a span of today's session alone.
+        duration: 2.days(),
         bar_size: BarSize::Min,
         what_to_show: WhatToShow::Trades,
         regular_trading_hours_only: true,
     };
 
-    println!("Fetching 1 day of AAPL 1-minute bars...");
+    println!("Fetching 2 days of AAPL 1-minute bars...");
 
     let result = client.fetch_candles(request).await;
 

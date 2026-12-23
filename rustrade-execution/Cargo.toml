@@ -223,6 +223,10 @@ required-features = ["hyperliquid"]
 name = "ibkr_execution"
 required-features = ["ibkr"]
 
+[[test]]
+name = "ibkr_paper_flat"
+required-features = ["ibkr"]
+
 # Examples that depend on optional features. Without `required-features`,
 # `cargo check --all-targets` (default features) fails to compile them.
 
