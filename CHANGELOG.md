@@ -185,8 +185,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowFee` charges cash at a daily cutoff
   for the shares the account is short, rounded up to whole lots, at a marked-up close times the
   stock's annualised rate: by default lots of 100 and 102% of the close rounded up to a dollar, as US
-  brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, which refuses an empty rate
-  or price history. Set it with `SimVenueOptions::with_stock_borrow_fee` or
+  brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, its rates and a `CloseSeries`,
+  each of which refuses an empty history. Set it with `SimVenueOptions::with_stock_borrow_fee` or
   `SimulatedVenue::with_stock_borrow_fee`. Shares borrowed for a sell that has not filled cost
   nothing. Not modelled: monthly posting, locates and recalls. The new `AccountState::short` gives
   how much of an asset the account is short.
@@ -448,6 +448,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A simulated venue's clock that jumps past an option's expiry charges interest on the loan its
+  delivery took** (`rustrade-execution`, #910). A put exercised without the shares, or a call
+  without the cash, borrows at the expiry. Interest boundaries later in the same `advance_time` or
+  `apply_market` were not charged. A driver that stops at each `next_deadline`, as `SimRunner` does,
+  was not affected.
 - **A simulated option sell held for the next bar no longer fills below zero** (`rustrade-execution`,
   #1341). The bar's spread is measured at its close, so around the bar's open or low it can put the
   bid at or below zero. A held market sell then filled there, paying its buyer, or stopped a debug

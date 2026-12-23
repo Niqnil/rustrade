@@ -2149,12 +2149,13 @@ mod tests {
         subscription::{candle::Candle, trade::PublicTrade},
     };
     use rustrade_execution::{
-        AccountSnapshot, MarginEffect, PeriodicMarginInterest, SpotMarginConfig, StockBorrowFee,
+        AccountSnapshot, CloseSeries, MarginEffect, PeriodicMarginInterest, SpotMarginConfig,
+        StockBorrowFee, StockBorrowTerms,
         balance::{AssetBalance, Balance},
         client::mock::{MockExecutionConfig, VenueLatency},
         exchange::mock::VenueInstrumentMarket,
         fill::{BarShare, MarketOrderTiming, NextBarPrice, RestingLiquidity, StaleMarketPolicy},
-        holding_cost::{AccrualDays, DailyAccrual, DayCount},
+        holding_cost::{AccrualDays, DailyAccrual, DayCount, RateSeries},
         market::MarketSnapshot,
         order::{
             OrderKey, OrderKind, TimeInForce,
@@ -2166,8 +2167,11 @@ mod tests {
         },
     };
     use rustrade_instrument::{
-        Side, asset::name::AssetNameExchange, index::IndexedInstruments,
-        instrument::InstrumentIndex, test_utils::instrument,
+        Side,
+        asset::name::AssetNameExchange,
+        index::IndexedInstruments,
+        instrument::{InstrumentIndex, name::InstrumentNameExchange},
+        test_utils::instrument,
     };
     use rustrade_integration::channel::Tx;
     use std::sync::Arc;
@@ -3247,7 +3251,7 @@ mod tests {
             AccrualDays::Calendar,
             DayCount::Act360,
         ));
-        let options = SimVenueOptions::default().with_stock_borrow_fee(Arc::new(fee));
+        let options = SimVenueOptions::default().with_stock_borrow_fee(Arc::new(fee.clone()));
 
         let refused = SimExecutionBuilder::new(&instruments)
             .add_venue_with_options(config(0), options.clone());
@@ -3266,8 +3270,21 @@ mod tests {
         );
         assert!(
             SimExecutionBuilder::new(&instruments)
-                .add_venue_with_options(margin, options)
+                .add_venue_with_options(margin.clone(), options)
                 .is_ok()
+        );
+
+        // What the venue refuses of the fee itself reaches the caller.
+        let closes = CloseSeries::new(vec![(Timestamp::MIN, dec!(1))]).unwrap();
+        let terms = StockBorrowTerms::new(RateSeries::constant(dec!(0)), closes).unwrap();
+        let unlisted = fee.with_stock(InstrumentNameExchange::new("unlisted"), terms);
+        let refused = SimExecutionBuilder::new(&instruments).add_venue_with_options(
+            margin,
+            SimVenueOptions::default().with_stock_borrow_fee(Arc::new(unlisted)),
+        );
+        assert!(
+            matches!(&refused, Err(RustradeError::ExecutionBuilder(reason)) if reason.contains("unlisted")),
+            "{refused:?}"
         );
     }
 

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Timestamp, civil::Time, tz::TimeZone};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use rustrade::engine::state::{
@@ -27,13 +27,13 @@ use rustrade::engine::state::{
     position::PositionId,
 };
 use rustrade_execution::{
-    AccountEventKind, AccountSnapshot, MarginEffect, PeriodicMarginInterest, SpotFeeAsset,
-    SpotMarginConfig, SpotMarginLiquidation,
+    AccountEventKind, AccountSnapshot, CloseSeries, MarginEffect, PeriodicMarginInterest,
+    SpotFeeAsset, SpotMarginConfig, SpotMarginLiquidation, StockBorrowFee, StockBorrowTerms,
     balance::{AssetBalance, Balance, MarginDetails},
     client::mock::MockExecutionConfig,
     exchange::mock::SimulatedVenue,
     fee::{FeeModelConfig, PercentageFeeModel},
-    holding_cost::{DayCount, RateSeries},
+    holding_cost::{AccrualDays, DailyAccrual, DayCount, RateSeries},
     indexer::AccountEventIndexer,
     map::generate_execution_instrument_map,
     market::{MarketObservation, MarketSnapshot},
@@ -482,4 +482,52 @@ fn a_liquidation_flattens_the_engine_position_and_leaves_its_balances_the_venues
         balance_now(&venue, base()).margin.unwrap(),
         MarginDetails::default()
     );
+}
+
+/// A stock borrow fee names the stock and is paid in its quote asset, so the engine adds it to the
+/// short position's carry, as a live venue's would be.
+#[test]
+fn a_stock_borrow_fee_is_carry_of_the_engines_short_position() {
+    let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+    let indexer = AccountEventIndexer::new(Arc::new(
+        generate_execution_instrument_map(&instruments, EXCHANGE).unwrap(),
+    ));
+    let mut engine: EngineState<DefaultGlobalData, DefaultInstrumentMarketData> =
+        EngineState::builder(&instruments, DefaultGlobalData, |_| {
+            DefaultInstrumentMarketData::default()
+        })
+        .time_engine_start(TIME)
+        .build();
+    let accrual = DailyAccrual::new(
+        Time::constant(20, 0, 0, 0),
+        TimeZone::UTC,
+        AccrualDays::Calendar,
+        DayCount::Act360,
+    );
+    let closes = CloseSeries::new(vec![(TIME, dec!(100))]).unwrap();
+    let terms = StockBorrowTerms::new(RateSeries::constant(dec!(0.36)), closes).unwrap();
+    let mut venue = venue(SpotFeeAsset::default())
+        .with_stock_borrow_fee(Arc::new(
+            StockBorrowFee::new(accrual).with_stock(instrument_name(), terms),
+        ))
+        .unwrap();
+    assert!(venue.advance_time(TIME).is_empty());
+
+    let sold = venue.open_order(market_order(Side::Sell, dec!(150), dec!(100)));
+    let held = venue.advance_time(TIME + SignedDuration::from_hours(48));
+    for event in sold.events.into_iter().chain(held) {
+        let _ = engine.update_from_account(&indexer.account_event(event).unwrap());
+    }
+
+    let position = &engine
+        .instruments
+        .instrument_index(&InstrumentIndex(0))
+        .position
+        .positions[&PositionId::NETTING];
+    assert_eq!(
+        (position.side, position.quantity_abs),
+        (Side::Sell, dec!(150))
+    );
+    // Two cutoffs, each 200 shares at 102 for 0.1% a day.
+    assert_eq!(position.carry, dec!(-40.8));
 }

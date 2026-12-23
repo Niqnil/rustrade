@@ -15,6 +15,72 @@ use rustrade_instrument::{
 };
 use thiserror::Error;
 
+/// A stock's closing prices as a step function of time: each applies from its instant until the
+/// next one's.
+///
+/// Its own type, so that prices cannot be given where fee rates belong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseSeries(RateSeries);
+
+impl CloseSeries {
+    /// A series from `closes`, each a price in the asset the stock is quoted in and the instant it
+    /// takes effect.
+    ///
+    /// A [`StockBorrowFee`] reads the close in effect at its cutoff, so stamp each with when the
+    /// broker starts to use it: at its session's close for a broker that values the day's short at
+    /// that day's close, or at the next session's for one that uses the close before.
+    ///
+    /// Across a split, give the close in effect in the shares held then: a close from before the
+    /// split needs a point at the split restating it, or the shares after it are valued at the
+    /// price of those before.
+    ///
+    /// # Errors
+    /// [`CloseSeriesError`] if there is no close, if the instants are not strictly ascending, or if
+    /// a close is not positive.
+    pub fn new(closes: Vec<(Timestamp, Decimal)>) -> Result<Self, CloseSeriesError> {
+        if closes.is_empty() {
+            return Err(CloseSeriesError::Empty);
+        }
+        if let Some((_, close)) = closes.iter().find(|(_, close)| *close <= Decimal::ZERO) {
+            return Err(CloseSeriesError::NotPositive(*close));
+        }
+        RateSeries::new(closes)
+            .map(Self)
+            .map_err(|error| CloseSeriesError::Unsorted {
+                index: error.index,
+                previous: error.previous,
+                time: error.time,
+            })
+    }
+
+    /// The close in effect at `time`, or `None` before the first.
+    pub fn at(&self, time: Timestamp) -> Option<Decimal> {
+        self.0.at(time)
+    }
+}
+
+/// Why [`CloseSeries::new`] refused its closes.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CloseSeriesError {
+    /// There is no close, so nothing values the shares borrowed.
+    #[error("a close series needs at least one closing price")]
+    Empty,
+    /// The instants are not strictly ascending.
+    #[error("closes must be strictly ascending: close {index} at {time} follows {previous}")]
+    Unsorted {
+        /// The index of the first close that does not follow its predecessor.
+        index: usize,
+        /// Its predecessor's instant.
+        previous: Timestamp,
+        /// Its own instant.
+        time: Timestamp,
+    },
+    /// A stock's price is above zero.
+    #[error("closing price {0} is not positive")]
+    NotPositive(Decimal),
+}
+
 /// What a hard-to-borrow stock costs to borrow over time: its annualised fee rates and its closing
 /// prices.
 ///
@@ -23,54 +89,36 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StockBorrowTerms {
     rates: RateSeries,
-    closes: RateSeries,
+    closes: CloseSeries,
 }
 
 impl StockBorrowTerms {
-    /// Terms charging the annualised `rates`, as fractions (`0.05` is 5% a year), on a value taken
-    /// from `closes`, the stock's price in the asset it is quoted in.
-    ///
-    /// Each close applies from its instant until the next one's. A fee reads the one in effect at
-    /// its cutoff, so stamp a close with when the broker starts to use it: at the session's close
-    /// for a broker that marks the day's short at that day's close, or at the next day's for one
-    /// that uses the close before.
+    /// Terms charging the annualised `rates`, as fractions (`0.05` is 5% a year), on shares valued
+    /// at `closes`.
     ///
     /// # Errors
-    /// [`StockBorrowTermsError`] if either series is empty, if a rate is negative, or if a close is
-    /// not positive.
-    pub fn new(rates: RateSeries, closes: RateSeries) -> Result<Self, StockBorrowTermsError> {
+    /// [`StockBorrowTermsError`] if there is no rate, or if one is negative.
+    pub fn new(rates: RateSeries, closes: CloseSeries) -> Result<Self, StockBorrowTermsError> {
         if rates.rates().next().is_none() {
             return Err(StockBorrowTermsError::NoRates);
         }
-        if closes.rates().next().is_none() {
-            return Err(StockBorrowTermsError::NoCloses);
-        }
         if let Some(rate) = rates.rates().find(|rate| *rate < Decimal::ZERO) {
             return Err(StockBorrowTermsError::NegativeRate(rate));
-        }
-        if let Some(close) = closes.rates().find(|close| *close <= Decimal::ZERO) {
-            return Err(StockBorrowTermsError::CloseNotPositive(close));
         }
         Ok(Self { rates, closes })
     }
 }
 
-/// Why [`StockBorrowTerms::new`] refused its series.
+/// Why [`StockBorrowTerms::new`] refused its rates.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum StockBorrowTermsError {
     /// There is no fee rate, so the stock would be lent for nothing.
     #[error("a hard-to-borrow stock needs at least one borrow fee rate")]
     NoRates,
-    /// There is no closing price, so nothing values the shares borrowed.
-    #[error("a hard-to-borrow stock needs at least one closing price")]
-    NoCloses,
     /// A borrow fee is never paid to the borrower.
     #[error("borrow fee rate {0} is negative")]
     NegativeRate(Decimal),
-    /// A stock's price is above zero.
-    #[error("closing price {0} is not positive")]
-    CloseNotPositive(Decimal),
 }
 
 /// The daily fee a stock broker charges for the hard-to-borrow shares an account is short.
@@ -97,6 +145,11 @@ pub enum StockBorrowTermsError {
 /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider) says at a cutoff that such a
 /// stock is not easy to borrow, the venue warns that its short was charged nothing. It warns too
 /// for a cutoff before a stock's first rate or close, which charges nothing.
+///
+/// Terms cover the account's whole short in the asset the stock is borrowed as, whichever
+/// instrument sold it: the account has one loan of it. The fee names the stock given the terms and
+/// is paid in the asset that one is quoted in, so a short sold through another instrument is
+/// charged to a position it does not belong to.
 ///
 /// # Which cutoff, and which days
 /// Give the accrual the time the market's *trade date* ends, 20:00 New York time for US stocks, so
@@ -131,7 +184,8 @@ impl StockBorrowFee {
         }
     }
 
-    /// Charges a short in `stock`, a spot instrument whose base is the stock, on `terms`.
+    /// Charges a short in `stock`, a spot instrument whose base is the stock, on `terms`, in place
+    /// of any it was given before. See `# What is charged` for a stock two instruments sell.
     #[must_use]
     pub fn with_stock(mut self, stock: InstrumentNameExchange, terms: StockBorrowTerms) -> Self {
         self.stocks.insert(stock, terms);
@@ -194,13 +248,17 @@ impl StockBorrowFee {
     }
 
     /// What being short `short` shares of `stock` across `cutoff`, one of its accrual's, costs, or
-    /// `None` where the stock has no terms, or no rate or close by then.
+    /// `None` where `short` is not above zero, or the stock has no terms, or no rate or close by
+    /// then.
     pub fn charge(
         &self,
         stock: &InstrumentNameExchange,
         short: Decimal,
         cutoff: Timestamp,
     ) -> Option<StockBorrowCharge> {
+        if short <= Decimal::ZERO {
+            return None;
+        }
         let terms = self.stocks.get(stock)?;
         let rate = terms.rates.at(cutoff)?;
         let close = terms.closes.at(cutoff)?;
@@ -271,7 +329,11 @@ mod tests {
         InstrumentNameExchange::new("GME")
     }
 
-    fn fee(rates: RateSeries, closes: RateSeries) -> StockBorrowFee {
+    fn close(price: Decimal) -> CloseSeries {
+        CloseSeries::new(vec![(Timestamp::MIN, price)]).unwrap()
+    }
+
+    fn fee(rates: RateSeries, closes: CloseSeries) -> StockBorrowFee {
         StockBorrowFee::new(DailyAccrual::new(
             Time::constant(20, 0, 0, 0),
             new_york().clone(),
@@ -285,10 +347,7 @@ mod tests {
     /// 1,872 a year, 5.20 a day.
     #[test]
     fn a_short_is_charged_in_whole_lots_at_the_marked_up_close() {
-        let fee = fee(
-            RateSeries::constant(dec!(0.36)),
-            RateSeries::constant(dec!(24.60)),
-        );
+        let fee = fee(RateSeries::constant(dec!(0.36)), close(dec!(24.60)));
         let cutoff = at("2026-12-23T01:00:00Z");
 
         assert_eq!(fee.next_boundary(at("2026-12-22T12:00:00Z")), cutoff);
@@ -315,13 +374,10 @@ mod tests {
     /// 15 shares at 25 x 1.05 = 26.25, rounded up to 26.5: 397.5 at 36% is 0.3975 a day.
     #[test]
     fn the_lot_markup_and_price_step_can_be_set() {
-        let fee = fee(
-            RateSeries::constant(dec!(0.36)),
-            RateSeries::constant(dec!(25)),
-        )
-        .with_lot(dec!(5))
-        .with_markup(dec!(1.05))
-        .with_price_step(dec!(0.5));
+        let fee = fee(RateSeries::constant(dec!(0.36)), close(dec!(25)))
+            .with_lot(dec!(5))
+            .with_markup(dec!(1.05))
+            .with_price_step(dec!(0.5));
 
         let charge = fee
             .charge(&gme(), dec!(11), at("2026-12-23T01:00:00Z"))
@@ -333,8 +389,10 @@ mod tests {
     fn a_cutoff_reads_the_rate_and_close_in_effect_then() {
         let first = at("2026-12-22T21:00:00Z");
         let second = at("2026-12-23T21:00:00Z");
-        let series = |a, b| RateSeries::new(vec![(first, a), (second, b)]).unwrap();
-        let fee = fee(series(dec!(0.36), dec!(0.72)), series(dec!(49), dec!(98)));
+        let fee = fee(
+            RateSeries::new(vec![(first, dec!(0.36)), (second, dec!(0.72))]).unwrap(),
+            CloseSeries::new(vec![(first, dec!(49)), (second, dec!(98))]).unwrap(),
+        );
         let charged = |cutoff| {
             fee.charge(&gme(), dec!(100), cutoff)
                 .map(|charge| charge.fee)
@@ -347,30 +405,51 @@ mod tests {
 
     #[test]
     fn terms_that_would_lend_a_stock_for_nothing_by_omission_are_refused() {
-        let one = || RateSeries::constant(dec!(1));
-        let refused = |rates, closes| StockBorrowTerms::new(rates, closes).unwrap_err();
+        let refused = |rates| StockBorrowTerms::new(rates, close(dec!(1))).unwrap_err();
 
         assert_eq!(
-            refused(RateSeries::default(), one()),
+            refused(RateSeries::default()),
             StockBorrowTermsError::NoRates
         );
         assert_eq!(
-            refused(one(), RateSeries::default()),
-            StockBorrowTermsError::NoCloses
-        );
-        assert_eq!(
-            refused(RateSeries::constant(dec!(-0.01)), one()),
+            refused(RateSeries::constant(dec!(-0.01))),
             StockBorrowTermsError::NegativeRate(dec!(-0.01))
         );
+        assert!(StockBorrowTerms::new(RateSeries::constant(dec!(0)), close(dec!(1))).is_ok());
+    }
+
+    #[test]
+    fn closes_that_would_misvalue_a_stock_are_refused() {
+        let first = at("2026-12-22T21:00:00Z");
+        let second = at("2026-12-23T21:00:00Z");
+
+        assert_eq!(CloseSeries::new(vec![]), Err(CloseSeriesError::Empty));
         assert_eq!(
-            refused(one(), RateSeries::constant(dec!(0))),
-            StockBorrowTermsError::CloseNotPositive(dec!(0))
+            CloseSeries::new(vec![(first, dec!(1)), (second, dec!(0))]),
+            Err(CloseSeriesError::NotPositive(dec!(0)))
         );
-        assert!(StockBorrowTerms::new(RateSeries::constant(dec!(0)), one()).is_ok());
+        assert_eq!(
+            CloseSeries::new(vec![(second, dec!(1)), (first, dec!(2))]),
+            Err(CloseSeriesError::Unsorted {
+                index: 1,
+                previous: second,
+                time: first,
+            })
+        );
+        let closes = CloseSeries::new(vec![(second, dec!(2))]).unwrap();
+        assert_eq!((closes.at(first), closes.at(second)), (None, Some(dec!(2))));
+    }
+
+    #[test]
+    fn only_a_short_is_charged() {
+        let fee = fee(RateSeries::constant(dec!(0.36)), close(dec!(1)));
+        let cutoff = at("2026-12-23T01:00:00Z");
+        assert_eq!(fee.charge(&gme(), dec!(0), cutoff), None);
+        assert_eq!(fee.charge(&gme(), dec!(-150), cutoff), None);
     }
 
     fn free() -> StockBorrowFee {
-        fee(RateSeries::constant(dec!(0)), RateSeries::constant(dec!(1)))
+        fee(RateSeries::constant(dec!(0)), close(dec!(1)))
     }
 
     #[test]

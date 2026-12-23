@@ -97,7 +97,9 @@ impl Shortability {
 
 /// Says what a simulated venue may lend for a short sale, at any instant of a run.
 ///
-/// The venue asks when an order arrives that would open or increase a short. Both methods must be
+/// The venue asks when an order arrives that would open or increase a short, when its borrow
+/// capacity is queried, and, given a [`StockBorrowFee`](crate::stock_borrow::StockBorrowFee), at
+/// each of the fee's cutoffs about a short in a stock with no borrow terms. Both methods must be
 /// pure functions of their arguments, so a replay asks the same question and gets the same answer.
 ///
 /// `Send + Sync` because a venue holds its provider behind an `Arc`, so that one provider, and the

@@ -1297,10 +1297,10 @@ pub struct SimulatedVenue {
     ///
     /// Cached, like [`next_charge`](Self::next_charge), and recomputed when a boundary is charged
     /// or when [`AccountState::loans_changed`] says which assets owe principal may have changed.
-    next_interest: Option<Timestamp>,
-    /// The [`AccountState::loans_changed`] count [`next_interest`](Self::next_interest) was
+    next_loan_charge: Option<Timestamp>,
+    /// The [`AccountState::loans_changed`] count [`next_loan_charge`](Self::next_loan_charge) was
     /// computed at.
-    next_interest_loans: u64,
+    next_loan_charge_loans: u64,
     /// The debt last reported for each asset of a spot-margin account, so that a balance
     /// restatement whose debt differs is followed by an [`AccountEventKind::MarginDebt`]. Seeded
     /// with the debt the account starts with.
@@ -1616,8 +1616,8 @@ impl SimulatedVenue {
             fee_asset: config.fee_asset.clone(),
             margin_interest: None,
             stock_borrow: None,
-            next_interest: None,
-            next_interest_loans: 0,
+            next_loan_charge: None,
+            next_loan_charge_loans: 0,
             reported_debt,
             liquidation: Default::default(),
             checkpoint_sequence: 0,
@@ -1685,7 +1685,7 @@ impl SimulatedVenue {
              a cash account takes no loans to charge"
         );
         self.margin_interest = Some(model);
-        self.refresh_next_interest();
+        self.refresh_next_loan_charge();
         self
     }
 
@@ -1700,6 +1700,9 @@ impl SimulatedVenue {
     /// [`StockBorrowFeeError`] if this venue has no [`MockExecutionConfig::spot_margin`], so it
     /// lends no shares, if a stock given terms is not a spot instrument it trades, or if two of
     /// them share a base asset, which the account borrows as one loan.
+    ///
+    /// # Panics
+    /// As [`StockBorrowFee::next_boundary`].
     pub fn with_stock_borrow_fee(
         mut self,
         fee: Arc<StockBorrowFee>,
@@ -1708,7 +1711,7 @@ impl SimulatedVenue {
             return Err(StockBorrowFeeError::NoSpotMargin);
         }
         self.stock_borrow = Some(StockBorrow::new(fee, &self.instruments)?);
-        self.refresh_next_interest();
+        self.refresh_next_loan_charge();
         Ok(self)
     }
 
@@ -1854,21 +1857,22 @@ impl SimulatedVenue {
     #[must_use]
     pub fn with_shortability(mut self, provider: Arc<dyn ShortabilityProvider>) -> Self {
         self.shortability = Some(provider);
+        self.refresh_next_loan_charge();
         self
     }
 
     /// The next instant at which this venue has something to do of its own accord: an open order
-    /// reaching its deadline, a holding-cost boundary of a position it holds, an interest
-    /// boundary of a loan it made, an option it lists expiring, or an
-    /// [expiry sell-out](MockExecutionConfig::expiry_sell_out) check.
+    /// reaching its deadline, a holding-cost boundary of a position it holds, an interest boundary
+    /// of a loan it made, a stock borrow fee's cutoff while it has lent stock, an option it lists
+    /// expiring, or an [expiry sell-out](MockExecutionConfig::expiry_sell_out) check.
     ///
     /// For a driver with a timeline of its own, such as `SimRunner`, which moves the clock to this
     /// instant so that an expiry or a charge happens when it is due rather than when the next
     /// market event or request happens to arrive. `None` when nothing is due.
     ///
     /// Recompute it after anything that moves this venue: an order, a fill, or the clock. A
-    /// holding-cost or interest boundary is reported only once the venue's clock has first moved,
-    /// since that is where charging starts.
+    /// holding-cost, interest or borrow fee boundary is reported only once the venue's clock has
+    /// first moved, since that is where charging starts.
     ///
     /// # Panics
     /// If the [expiry sell-out](MockExecutionConfig::expiry_sell_out), the
@@ -1892,7 +1896,7 @@ impl SimulatedVenue {
         expiry
             .into_iter()
             .chain(self.next_charge)
-            .chain(self.next_interest)
+            .chain(self.next_loan_charge)
             .chain(self.next_option_expiry)
             .chain(self.next_sell_out)
             .min()
@@ -1921,13 +1925,29 @@ impl SimulatedVenue {
         });
     }
 
-    /// Recomputes [`next_interest`](Self::next_interest) from the loans owed now.
-    fn refresh_next_interest(&mut self) {
-        self.next_interest_loans = self.account.loans_changed();
+    /// The assets owed that a stock borrow fee's cutoff has something to do for: those a stock with
+    /// terms is borrowed as, and, where a [`ShortabilityProvider`] can say one is hard to borrow,
+    /// those any other stock is.
+    fn stocks_borrowed<'a>(
+        &'a self,
+        borrow: &'a StockBorrow,
+    ) -> impl Iterator<Item = &'a AssetNameExchange> + 'a {
+        self.account
+            .loans()
+            .map(|(asset, _)| asset)
+            .filter(move |asset| {
+                borrow.charged.contains_key(*asset)
+                    || (self.shortability.is_some() && borrow.stocks.contains_key(*asset))
+            })
+    }
+
+    /// Recomputes [`next_loan_charge`](Self::next_loan_charge) from the loans owed now.
+    fn refresh_next_loan_charge(&mut self) {
+        self.next_loan_charge_loans = self.account.loans_changed();
         if self.margin_interest.is_none() && self.stock_borrow.is_none() {
             return;
         }
-        self.next_interest = self.accrued_through.and_then(|after| {
+        self.next_loan_charge = self.accrued_through.and_then(|after| {
             let interest = self.margin_interest.as_deref().and_then(|model| {
                 self.account
                     .loans()
@@ -1937,18 +1957,18 @@ impl SimulatedVenue {
             let borrow_fee = self
                 .stock_borrow
                 .as_ref()
-                .filter(|borrow| self.account.loans().any(|(asset, _)| borrow.lends(asset)))
+                .filter(|borrow| self.stocks_borrowed(borrow).next().is_some())
                 .map(|borrow| borrow.fee.next_boundary(after));
             interest.into_iter().chain(borrow_fee).min()
         });
     }
 
-    /// Recomputes [`next_interest`](Self::next_interest) if the assets owing principal may have
-    /// changed since it was last computed. Called at the end of every input that can lend or
+    /// Recomputes [`next_loan_charge`](Self::next_loan_charge) if the assets owing principal may
+    /// have changed since it was last computed. Called at the end of every input that can lend or
     /// repay.
-    fn refresh_next_interest_if_loans_changed(&mut self) {
-        if self.account.loans_changed() != self.next_interest_loans {
-            self.refresh_next_interest();
+    fn refresh_next_loan_charge_if_loans_changed(&mut self) {
+        if self.account.loans_changed() != self.next_loan_charge_loans {
+            self.refresh_next_loan_charge();
         }
     }
 
@@ -1992,10 +2012,10 @@ impl SimulatedVenue {
     /// eaten the expiries, leaving its client holding orders the venue no longer has and a balance
     /// it has already released.
     ///
-    /// # And the holding costs and interest it reached
-    /// Every holding-cost and interest boundary between the previous instant and this one is
-    /// charged first, in time order, each as `[balance, cash flow]` stamped at its boundary — see
-    /// the type's `# Holding costs` and `# Spot margin`. They precede the expiries, which are
+    /// # And the holding costs, interest and stock borrow fees it reached
+    /// Every holding-cost, interest and borrow fee boundary between the previous instant and this
+    /// one is charged first, in time order, each as `[balance, cash flow]` stamped at its boundary
+    /// — see the type's `# Holding costs` and `# Spot margin`. They precede the expiries, which are
     /// stamped at `time_exchange`.
     ///
     /// # And the liquidation it caused
@@ -2043,7 +2063,7 @@ impl SimulatedVenue {
         self.settle_pending_expiries(time_exchange, &mut events);
         events.append(&mut self.sweep_expired(time_exchange));
         self.check_margin(time_exchange, &mut events);
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(&mut events);
         events
     }
@@ -2056,8 +2076,9 @@ impl SimulatedVenue {
             .map_or(time_exchange, |reached| reached.max(time_exchange))
     }
 
-    /// Charges every holding-cost and interest boundary in `(accrued_through, now]`, the first
-    /// against the position held across it and the second against the principal owed when it falls,
+    /// Charges every holding-cost, interest and stock borrow fee boundary in
+    /// `(accrued_through, now]`, the first against the position held across it, the second against
+    /// the principal owed when it falls and the third against what the account is short then,
     /// returning `[balance, cash flow]` per charge. In boundary order, and at one boundary the
     /// holding costs, by instrument then model, before the interest, by asset, before the stock
     /// borrow fees, by asset.
@@ -2066,19 +2087,36 @@ impl SimulatedVenue {
     /// venue's state moves only on its inputs, and each input charges what is due before it fills
     /// anything. So what is held and owed now is what was held and owed across every boundary
     /// being charged, and a gap of several boundaries is caught up exactly. Interest charged at
-    /// one boundary is not principal, so it does not change what the next one charges.
+    /// one boundary is not principal, so it does not change what the next one charges. The
+    /// exception is an option's expiry, whose delivery can lend, so the clock stops at each one on
+    /// the way, and the boundaries after it are charged on what it left.
     ///
     /// # Panics
     /// If a model returns a boundary that is not after the instant it was asked from, or a
     /// negative interest — see the contracts of [`HoldingCostModel`] and [`MarginInterestModel`].
     fn accrue(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
+        let mut events = Vec::new();
+        while let Some(expiry) = self.next_option_expiry.filter(|expiry| {
+            *expiry < now
+                && self
+                    .accrued_through
+                    .is_some_and(|reached| *expiry > reached)
+        }) {
+            events.append(&mut self.accrue_through(expiry));
+        }
+        events.append(&mut self.accrue_through(now));
+        events
+    }
+
+    /// [`accrue`](Self::accrue), over a stretch with no option expiry before `now` itself.
+    fn accrue_through(&mut self, now: Timestamp) -> Vec<UnindexedAccountEvent> {
         self.assert_expiry_rules_placed();
         let after = match self.accrued_through {
             // The clock's first move: charging starts here.
             None => {
                 self.accrued_through = Some(now);
                 self.refresh_next_charge();
-                self.refresh_next_interest();
+                self.refresh_next_loan_charge();
                 self.refresh_next_option_expiry();
                 // A sell-out check at or before this instant is not run: the venue holds no
                 // market yet to sell at, as charging starts here.
@@ -2107,14 +2145,14 @@ impl SimulatedVenue {
         };
         // Every input refreshes this as it ends, but the ledger is public, so one changed since is
         // caught here, while the cache is still computed from `after`.
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.accrued_through = Some(now);
 
         // Nothing falls in `(after, now]`, so the first boundary after `now` is still the first
         // after `after`, and the caches stay right.
         let falls = |next: Option<Timestamp>| next.is_some_and(|due| due <= now);
         if !falls(self.next_charge)
-            && !falls(self.next_interest)
+            && !falls(self.next_loan_charge)
             && !falls(self.next_option_expiry)
             && !falls(self.next_sell_out)
         {
@@ -2143,14 +2181,17 @@ impl SimulatedVenue {
             }
         }
         if let Some(borrow) = &self.stock_borrow {
-            for (asset, _) in self
-                .account
-                .loans()
-                .filter(|(asset, _)| borrow.lends(asset))
-            {
-                let boundaries =
+            let borrowed: Vec<_> = self.stocks_borrowed(borrow).collect();
+            if !borrowed.is_empty() {
+                let cutoffs =
                     boundaries_through(after, now, |from| Some(borrow.fee.next_boundary(from)));
-                due.extend(boundaries.map(|boundary| (boundary, Due::BorrowFee(asset.clone()))));
+                for cutoff in cutoffs {
+                    due.extend(
+                        borrowed
+                            .iter()
+                            .map(|asset| (cutoff, Due::BorrowFee((*asset).clone()))),
+                    );
+                }
             }
         }
         let first = self
@@ -2206,7 +2247,7 @@ impl SimulatedVenue {
             }
         }
         self.refresh_next_charge();
-        self.refresh_next_interest();
+        self.refresh_next_loan_charge();
         self.refresh_next_option_expiry();
         self.refresh_next_sell_out();
         events
@@ -3632,7 +3673,7 @@ impl SimulatedVenue {
             }
         }
         self.check_margin(time_exchange, &mut events);
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(&mut events);
         events
     }
@@ -3902,7 +3943,7 @@ impl SimulatedVenue {
                 events.extend(self.retire_expired(resting, time_exchange, EndReason::RunEnded));
             }
         }
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(&mut events);
         events
     }
@@ -6327,7 +6368,7 @@ impl SimulatedVenue {
             }
             None => Vec::new(),
         };
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(&mut events);
 
         VenueOutcome { events, response }
@@ -6445,7 +6486,7 @@ impl SimulatedVenue {
         let mut events = Vec::new();
         let state = self.amend_resting(&request, &mut events);
         if state.is_ok() {
-            self.refresh_next_interest_if_loans_changed();
+            self.refresh_next_loan_charge_if_loans_changed();
             self.report_debt_changes(&mut events);
         }
         VenueOutcome {
@@ -6549,7 +6590,7 @@ impl SimulatedVenue {
             "SimulatedVenue refused an external modification of {cid} after reporting {events:?}"
         );
         result?;
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(&mut events);
         Ok(events)
     }
@@ -7187,7 +7228,7 @@ impl SimulatedVenue {
             }
             None => Vec::new(),
         };
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(&mut events);
 
         let cancelled = Order {
@@ -10035,11 +10076,6 @@ impl StockBorrow {
             charged,
             stocks,
         })
-    }
-
-    /// Whether `asset` is borrowed to sell a stock short, rather than cash borrowed to buy one.
-    fn lends(&self, asset: &AssetNameExchange) -> bool {
-        self.stocks.contains_key(asset)
     }
 }
 

@@ -694,7 +694,7 @@ impl SimulatedVenue {
 
         // Cancelling an order can repay the loan it took, and the split restates a loan of the
         // equity.
-        self.refresh_next_interest_if_loans_changed();
+        self.refresh_next_loan_charge_if_loans_changed();
         self.report_debt_changes(events);
     }
 

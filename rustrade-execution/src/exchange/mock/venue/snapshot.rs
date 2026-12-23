@@ -61,10 +61,11 @@ use thiserror::Error;
 ///
 /// # What it does not hold
 /// - **The configuration**, and the models set by builder methods (holding costs, margin interest,
-///   a fill model, shortability, a session calendar): code, not data. Restore with the
-///   configuration and models the venue ran with. A changed fee model or interest model applies
-///   from the restore on. A changed session calendar applies to day orders accepted after the
-///   restore: one the snapshot holds keeps the deadline it was given, which the snapshot records.
+///   a stock borrow fee, a fill model, shortability, a session calendar): code, not data. Restore
+///   with the configuration and models the venue ran with. A changed fee model or interest model
+///   applies from the restore on. A changed session calendar applies to day orders accepted after
+///   the restore: one the snapshot holds keeps the deadline it was given, which the snapshot
+///   records.
 /// - **The market**: what the venue last observed is stale by the time it is restored. A restored
 ///   venue holds no market until its driver feeds one, so it values and matches nothing before
 ///   then, as a fresh venue does not.
@@ -675,7 +676,7 @@ impl SimulatedVenue {
         venue.restated_strikes = restated_strikes.into_iter().collect();
         venue.lapse_instructed = lapse_instructed.into_iter().collect();
         venue.refresh_next_charge();
-        venue.refresh_next_interest();
+        venue.refresh_next_loan_charge();
         venue.refresh_next_option_expiry();
         venue.refresh_next_sell_out();
         // An option the snapshot still holds past its expiry was waiting for a price to settle at,
