@@ -43,9 +43,12 @@
 //!   Companies usually furnish the 8-K with the release, minutes after it, but Item 2.02 allows up
 //!   to four business days: a late filing dates its release late, and even a filing on the same
 //!   day can move its timing (a release before the open whose 8-K is accepted after the close
-//!   reads as [`AfterClose`](crate::earnings::ReleaseTiming::AfterClose)). Early closes are not
-//!   known here, so a release after an early close but before 16:00 reads as
-//!   [`DuringSession`](crate::earnings::ReleaseTiming::DuringSession).
+//!   reads as [`AfterClose`](crate::earnings::ReleaseTiming::AfterClose)). Early closes,
+//!   weekends and holidays are not known by default, so a release after an early close but before
+//!   16:00 reads as [`DuringSession`](crate::earnings::ReleaseTiming::DuringSession). Give the
+//!   client a calendar that lists them with
+//!   [`with_session_calendar`](SecEdgarClient::with_session_calendar) to time each release
+//!   against its own day's session.
 //!
 //! **A company that reorganised under a new holding company** usually files under a new CIK from
 //! the succession on, and its earlier releases stay under the old CIK, while

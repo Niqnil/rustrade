@@ -41,6 +41,7 @@ use jiff::{
     Timestamp,
     civil::{Date, Time},
 };
+use rustrade_instrument::calendar::{CalendarError, SessionCalendar};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -208,7 +209,9 @@ pub enum ReleaseTiming {
     BeforeOpen,
     /// During the regular session.
     DuringSession,
-    /// After the regular session closes.
+    /// After the regular session closes. From
+    /// [`from_session_calendar`](Self::from_session_calendar), also at any time on a day with no
+    /// session: the next session is the first to reflect it.
     AfterClose,
     /// The provider does not say.
     Unknown,
@@ -231,8 +234,10 @@ impl ReleaseTiming {
     /// Convert the release's instant to New York's wall clock first, as below with
     /// `rustrade_instrument::zone::new_york()`.
     ///
-    /// Early closes are not known here: on a day the session closes early, a release after the
-    /// early close but before 16:00 reads as [`DuringSession`](Self::DuringSession).
+    /// The day is not known here. On a day the session closes early, a release after the early
+    /// close but before 16:00 reads as [`DuringSession`](Self::DuringSession), and so does one
+    /// between 09:30 and 16:00 on a weekend or a holiday.
+    /// [`from_session_calendar`](Self::from_session_calendar) gets these right.
     ///
     /// ```
     /// use jiff::{Timestamp, civil::time};
@@ -257,6 +262,60 @@ impl ReleaseTiming {
         } else {
             Self::AfterClose
         }
+    }
+
+    /// Where `released` falls against the session `calendar` gives for its day, the date in the
+    /// calendar's own [`zone`](SessionCalendar::zone): before that session's open is
+    /// [`BeforeOpen`](Self::BeforeOpen), from the open and before the close
+    /// [`DuringSession`](Self::DuringSession), from the close [`AfterClose`](Self::AfterClose).
+    /// On a day with no session it is [`AfterClose`](Self::AfterClose) at any time, since the next
+    /// session is the first to reflect the release.
+    ///
+    /// Early closes and holidays count as far as the calendar knows them: a
+    /// [`DailySession`](rustrade_instrument::calendar::DailySession) with no dates listed answers
+    /// a regular session on every weekday.
+    ///
+    /// Give it the regular session of the issuer's listing exchange. A calendar whose sessions
+    /// open on the evening before their date, as futures sessions do, does not fit: an evening
+    /// release is timed against the session of its own date, which has closed, not against the
+    /// one just opened.
+    ///
+    /// # Errors
+    /// The calendar's [`CalendarError`] if it cannot say what session the day has, such as
+    /// [`CalendarError::OutOfRange`] for a day outside the dates it knows.
+    ///
+    /// ```
+    /// use jiff::{Timestamp, civil::{date, time}};
+    /// use rustrade_data::earnings::ReleaseTiming;
+    /// use rustrade_instrument::{calendar::{DailySession, SessionDates}, zone};
+    ///
+    /// // Thanksgiving 2026 is a holiday, and the day after it closes at 13:00.
+    /// let calendar = DailySession::new(time(9, 30, 0, 0), time(16, 0, 0, 0), zone::new_york().clone())
+    ///     .unwrap()
+    ///     .with_dates(
+    ///         SessionDates::new([date(2026, 11, 26)], [date(2026, 11, 27)]).unwrap(),
+    ///         Some(time(13, 0, 0, 0)),
+    ///     )
+    ///     .unwrap();
+    /// let timing = |at: &str| {
+    ///     ReleaseTiming::from_session_calendar(at.parse::<Timestamp>().unwrap(), &calendar).unwrap()
+    /// };
+    /// // 14:00 in New York (EST, UTC-5): in the session on Wednesday, after the close on Friday.
+    /// assert_eq!(timing("2026-11-25T19:00:00Z"), ReleaseTiming::DuringSession);
+    /// assert_eq!(timing("2026-11-27T19:00:00Z"), ReleaseTiming::AfterClose);
+    /// // 08:00 on the holiday itself: Friday's session is the first to reflect it.
+    /// assert_eq!(timing("2026-11-26T13:00:00Z"), ReleaseTiming::AfterClose);
+    /// ```
+    pub fn from_session_calendar(
+        released: Timestamp,
+        calendar: &dyn SessionCalendar,
+    ) -> Result<Self, CalendarError> {
+        let date = calendar.zone().to_datetime(released).date();
+        Ok(match calendar.session_on(date)? {
+            Some(session) if released < session.open() => Self::BeforeOpen,
+            Some(session) if released < session.close() => Self::DuringSession,
+            _ => Self::AfterClose,
+        })
     }
 }
 
@@ -354,6 +413,54 @@ mod tests {
         assert_eq!(timing(at(15, 59, 59)), ReleaseTiming::DuringSession);
         assert_eq!(timing(at(16, 0, 0)), ReleaseTiming::AfterClose);
         assert_eq!(timing(at(23, 59, 59)), ReleaseTiming::AfterClose);
+    }
+
+    /// Bounds to the second on a regular day, an early close, a holiday and a weekend, in winter
+    /// and summer time.
+    #[test]
+    fn a_calendar_times_a_release_against_its_own_days_session() {
+        use ReleaseTiming::{AfterClose, BeforeOpen, DuringSession};
+        use rustrade_instrument::{
+            calendar::{DailySession, SessionDates},
+            zone,
+        };
+
+        let (day, time) = (jiff::civil::date, jiff::civil::time);
+        let calendar =
+            DailySession::new(US_SESSION_OPEN, US_SESSION_CLOSE, zone::new_york().clone())
+                .unwrap()
+                .with_dates(
+                    SessionDates::new([day(2026, 11, 26)], [day(2026, 11, 27)]).unwrap(),
+                    Some(time(13, 0, 0, 0)),
+                )
+                .unwrap();
+        for (date, h, m, s, expected) in [
+            (day(2026, 7, 15), 0, 0, 0, BeforeOpen),
+            (day(2026, 7, 15), 9, 29, 59, BeforeOpen),
+            (day(2026, 7, 15), 9, 30, 0, DuringSession),
+            (day(2026, 7, 15), 15, 59, 59, DuringSession),
+            (day(2026, 7, 15), 16, 0, 0, AfterClose),
+            // Already the next day in UTC.
+            (day(2026, 7, 15), 23, 59, 59, AfterClose),
+            // The early close.
+            (day(2026, 11, 27), 9, 29, 59, BeforeOpen),
+            (day(2026, 11, 27), 12, 59, 59, DuringSession),
+            (day(2026, 11, 27), 13, 0, 0, AfterClose),
+            (day(2026, 11, 27), 15, 0, 0, AfterClose),
+            // A holiday and a Saturday have no session.
+            (day(2026, 11, 26), 8, 0, 0, AfterClose),
+            (day(2026, 11, 26), 12, 0, 0, AfterClose),
+            (day(2026, 11, 28), 8, 0, 0, AfterClose),
+            (day(2026, 11, 28), 12, 0, 0, AfterClose),
+        ] {
+            let local = date.at(h, m, s, 0);
+            let released = zone::new_york().to_timestamp(local).unwrap();
+            assert_eq!(
+                ReleaseTiming::from_session_calendar(released, &calendar),
+                Ok(expected),
+                "{local}"
+            );
+        }
     }
 
     fn release(period_end: Date, known_at: Timestamp) -> EarningsRelease {

@@ -1,7 +1,8 @@
 //! Errors from the SEC EDGAR integration.
 
 use super::Cik;
-use jiff::civil::Date;
+use jiff::{Timestamp, civil::Date};
+use rustrade_instrument::calendar::CalendarError;
 
 /// Byte cap on a response body or a decode snippet carried in an error. SEC answers an error with
 /// an HTML page; the cap keeps it from flooding a log line.
@@ -75,6 +76,23 @@ pub enum SecEdgarError {
         notice_filed_on: Date,
         notice: String,
     },
+
+    /// The session calendar set with
+    /// [`with_session_calendar`](super::SecEdgarClient::with_session_calendar) could not say what
+    /// session the day of a release in the range has, such as a day outside the dates it knows.
+    /// No release is returned, since that one could not be timed. Extend the calendar, or narrow
+    /// the range.
+    #[error(
+        "the session calendar cannot time the release {accession_number}, accepted {released_at}"
+    )]
+    SessionCalendar {
+        /// The accession number of the release's 8-K.
+        accession_number: String,
+        /// When SEC accepted it.
+        released_at: Timestamp,
+        /// The calendar's error.
+        source: CalendarError,
+    },
 }
 
 impl SecEdgarError {
@@ -93,7 +111,8 @@ impl SecEdgarError {
             | Self::Decode { .. }
             | Self::InvalidInput { .. }
             | Self::ForeignPrivateIssuer { .. }
-            | Self::SuccessionGap { .. } => false,
+            | Self::SuccessionGap { .. }
+            | Self::SessionCalendar { .. } => false,
         }
     }
 
