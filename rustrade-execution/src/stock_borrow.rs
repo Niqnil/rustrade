@@ -2,9 +2,10 @@
 //!
 //! A simulated margin account sells a stock short by borrowing it, so its short is a loan of the
 //! stock rather than a position a [`HoldingCostModel`](crate::holding_cost::HoldingCostModel) can
-//! charge. [`StockBorrowFee`] charges that short instead, in cash, on the terms given for each
-//! hard-to-borrow stock ([`StockBorrowTerms`]). Give it to a venue with
-//! [`SimulatedVenue::with_stock_borrow_fee`](crate::exchange::mock::SimulatedVenue::with_stock_borrow_fee).
+//! charge. A [`StockBorrowModel`] charges that short instead, in cash. The one provided,
+//! [`StockBorrowFee`], charges a daily fee on the terms given for each hard-to-borrow stock
+//! ([`StockBorrowTerms`]). Give a model to a venue with
+//! [`SimulatedVenue::with_stock_borrow`](crate::exchange::mock::SimulatedVenue::with_stock_borrow).
 
 use crate::holding_cost::{DailyAccrual, RateSeries};
 use fnv::FnvHashMap;
@@ -13,7 +14,93 @@ use rust_decimal::Decimal;
 use rustrade_instrument::{
     asset::name::AssetNameExchange, instrument::name::InstrumentNameExchange,
 };
+use std::fmt::Debug;
 use thiserror::Error;
+
+/// Charges a simulated margin account for the stock it is short, at boundaries in time.
+///
+/// The venue asks for each stock's boundaries through [`next_boundary`](Self::next_boundary), and
+/// calls [`charge`](Self::charge) once for each its clock reaches while the account is short the
+/// stock. Each charge is debited in cash from the asset the stock is quoted in, and reported as a
+/// [`CashFlowKind::BorrowFee`](crate::cash_flow::CashFlowKind::BorrowFee) naming the stock.
+///
+/// # Contract
+/// - [`stocks`](Self::stocks) names every stock the model charges. The venue reads it once, when it
+///   is given the model, and never asks for a charge on any other.
+/// - `next_boundary` must return an instant strictly after `after`, or `None` when the stock has no
+///   boundary. A boundary at or before `after` would charge one instant forever, so the venue
+///   **panics** on one.
+/// - A charge's [`fee`](StockBorrowCharge::fee) must not be negative: a borrow fee is never paid to
+///   the borrower. The venue **panics** on a negative one.
+/// - Every method must be a pure function of its arguments: the venue may ask for the same boundary
+///   more than once, and charges it once.
+///
+/// In return, the venue asks [`charge`](Self::charge) only about a positive
+/// [`quantity`](HeldShort::quantity).
+///
+/// `Send + Sync` because a venue holds its model behind an `Arc`, so that one model, and the
+/// history it carries, can be shared by every run of a backtest sweep without being copied.
+pub trait StockBorrowModel: Debug + Send + Sync {
+    /// The stocks this model charges, in any order, each a spot instrument whose base is the stock.
+    ///
+    /// The venue refuses a model naming an instrument it does not trade as spot, or two that share
+    /// a base asset, which the account borrows as one loan.
+    fn stocks(&self) -> Vec<&InstrumentNameExchange>;
+
+    /// The first boundary strictly after `after` at which a short in `stock` is charged, or `None`
+    /// if there is none.
+    ///
+    /// The venue also asks this of a stock not among [`stocks`](Self::stocks) when it has a
+    /// [`ShortabilityProvider`](crate::shortability::ShortabilityProvider): at each boundary
+    /// answered it charges nothing, but warns if the provider says the stock is not easy to
+    /// borrow. `None` there means the venue never checks.
+    fn next_boundary(&self, stock: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp>;
+
+    /// What `short`, held at `boundary`, is charged there.
+    ///
+    /// `None` says the model has nothing to price it with, which the venue warns of. For a short
+    /// that is free, return a charge of zero, which is neither reported nor warned of.
+    fn charge(&self, short: &HeldShort<'_>, boundary: Timestamp) -> Option<StockBorrowCharge>;
+}
+
+/// A short in a stock as a [`StockBorrowModel`] sees it at one boundary.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldShort<'a> {
+    /// The stock, as one of the model's [`stocks`](StockBorrowModel::stocks).
+    pub stock: &'a InstrumentNameExchange,
+    /// The shares the account is short: the principal it owes less the shares it holds. Always
+    /// positive.
+    pub quantity: Decimal,
+}
+
+impl<'a> HeldShort<'a> {
+    /// A short of `quantity` shares of `stock`.
+    pub fn new(stock: &'a InstrumentNameExchange, quantity: Decimal) -> Self {
+        Self { stock, quantity }
+    }
+}
+
+/// One charge a [`StockBorrowModel`] makes at one boundary.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StockBorrowCharge {
+    /// The fee, in the asset the stock is quoted in. Never negative; zero charges nothing.
+    pub fee: Decimal,
+    /// The shares charged on, which may be more than the account is short, such as whole lots.
+    /// Reported as the cash flow's `quantity` and used for nothing else.
+    pub shares: Decimal,
+    /// The rate charged, reported as the cash flow's `rate` and used for nothing else.
+    /// [`StockBorrowFee`] reports the annualised rate.
+    pub rate: Option<Decimal>,
+}
+
+impl StockBorrowCharge {
+    /// A charge of `fee`, in the asset the stock is quoted in, on `shares` at `rate`.
+    pub fn new(fee: Decimal, shares: Decimal, rate: Option<Decimal>) -> Self {
+        Self { fee, shares, rate }
+    }
+}
 
 /// A stock's closing prices as a step function of time: each applies from its instant until the
 /// next one's.
@@ -148,8 +235,8 @@ pub enum StockBorrowTermsError {
 ///
 /// Terms cover the account's whole short in the asset the stock is borrowed as, whichever
 /// instrument sold it: the account has one loan of it. The fee names the stock given the terms and
-/// is paid in the asset that one is quoted in, so a short sold through another instrument is
-/// charged to a position it does not belong to.
+/// is paid in the asset that one is quoted in, so for a short sold through another instrument the
+/// engine adds it to the named stock's position, or to none if there is none.
 ///
 /// # Which cutoff, and which days
 /// Give the accrual the time the market's *trade date* ends, 20:00 New York time for US stocks, so
@@ -233,42 +320,32 @@ impl StockBorrowFee {
         self.price_step = step;
         self
     }
+}
 
-    /// The stocks given terms, in no particular order.
-    pub fn stocks(&self) -> impl Iterator<Item = &InstrumentNameExchange> + '_ {
-        self.stocks.keys()
+impl StockBorrowModel for StockBorrowFee {
+    /// The stocks given terms.
+    fn stocks(&self) -> Vec<&InstrumentNameExchange> {
+        self.stocks.keys().collect()
     }
 
-    /// The first cutoff strictly after `after`.
+    /// The first cutoff strictly after `after`, the same for every stock, with terms or without.
     ///
     /// # Panics
     /// As [`DailyAccrual::next_boundary`].
-    pub fn next_boundary(&self, after: Timestamp) -> Timestamp {
-        self.accrual.next_boundary(after)
+    fn next_boundary(&self, _: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp> {
+        Some(self.accrual.next_boundary(after))
     }
 
-    /// What being short `short` shares of `stock` across `cutoff`, one of its accrual's, costs, or
-    /// `None` where `short` is not above zero, or the stock has no terms, or no rate or close by
-    /// then.
-    pub fn charge(
-        &self,
-        stock: &InstrumentNameExchange,
-        short: Decimal,
-        cutoff: Timestamp,
-    ) -> Option<StockBorrowCharge> {
-        if short <= Decimal::ZERO {
-            return None;
-        }
-        let terms = self.stocks.get(stock)?;
-        let rate = terms.rates.at(cutoff)?;
-        let close = terms.closes.at(cutoff)?;
-        let shares = round_up(short, self.lot);
+    /// The fee at `boundary`, one of the accrual's cutoffs, or `None` where the stock has no terms,
+    /// or no rate or close by then.
+    fn charge(&self, short: &HeldShort<'_>, boundary: Timestamp) -> Option<StockBorrowCharge> {
+        let terms = self.stocks.get(short.stock)?;
+        let rate = terms.rates.at(boundary)?;
+        let close = terms.closes.at(boundary)?;
+        let shares = round_up(short.quantity, self.lot);
         let price = round_up(close * self.markup, self.price_step);
-        Some(StockBorrowCharge {
-            rate,
-            shares,
-            fee: self.accrual.accrue(shares * price * rate, cutoff),
-        })
+        let fee = self.accrual.accrue(shares * price * rate, boundary);
+        Some(StockBorrowCharge::new(fee, shares, Some(rate)))
     }
 }
 
@@ -277,31 +354,19 @@ fn round_up(value: Decimal, step: Decimal) -> Decimal {
     (value / step).ceil() * step
 }
 
-/// One day's [`StockBorrowFee`] on one stock.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StockBorrowCharge {
-    /// The annualised rate charged.
-    pub rate: Decimal,
-    /// The shares charged on, in whole lots.
-    pub shares: Decimal,
-    /// The fee, never negative, in the asset the stock is quoted in.
-    pub fee: Decimal,
-}
-
-/// Why a simulated venue refused a [`StockBorrowFee`].
+/// Why a simulated venue refused a [`StockBorrowModel`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum StockBorrowFeeError {
+pub enum StockBorrowError {
     /// The venue has no spot margin configuration: a cash account borrows no shares to charge for.
-    #[error("a cash account borrows no shares, so a stock borrow fee needs spot_margin")]
+    #[error("a cash account borrows no shares, so a stock borrow model needs spot_margin")]
     NoSpotMargin,
-    /// Terms were given for something that is not a spot instrument this venue trades.
-    #[error("{0} has borrow terms but is not a spot instrument the venue trades")]
+    /// The model charges something that is not a spot instrument this venue trades.
+    #[error("{0} is charged a borrow fee but is not a spot instrument the venue trades")]
     NotSpot(InstrumentNameExchange),
-    /// Terms were given for two instruments with one base asset. The account has one loan of that
-    /// asset, so which terms it is charged on would be a guess.
-    #[error("{first} and {second} both have borrow terms, and both are borrowed as {base}")]
+    /// The model charges two instruments with one base asset. The account has one loan of that
+    /// asset, so which of the two it is charged as would be a guess.
+    #[error("{first} and {second} are both charged a borrow fee, and both are borrowed as {base}")]
     SharedBase {
         /// The asset borrowed.
         base: AssetNameExchange,
@@ -350,25 +415,28 @@ mod tests {
         let fee = fee(RateSeries::constant(dec!(0.36)), close(dec!(24.60)));
         let cutoff = at("2026-12-23T01:00:00Z");
 
-        assert_eq!(fee.next_boundary(at("2026-12-22T12:00:00Z")), cutoff);
         assert_eq!(
-            fee.charge(&gme(), dec!(150), cutoff),
-            Some(StockBorrowCharge {
-                rate: dec!(0.36),
-                shares: dec!(200),
-                fee: dec!(5.2),
-            })
+            fee.next_boundary(&gme(), at("2026-12-22T12:00:00Z")),
+            Some(cutoff)
+        );
+        assert_eq!(
+            fee.charge(&HeldShort::new(&gme(), dec!(150)), cutoff),
+            Some(StockBorrowCharge::new(
+                dec!(5.2),
+                dec!(200),
+                Some(dec!(0.36))
+            ))
         );
         // A whole lot is not rounded past itself.
         assert_eq!(
-            fee.charge(&gme(), dec!(200), cutoff).unwrap().shares,
+            fee.charge(&HeldShort::new(&gme(), dec!(200)), cutoff)
+                .unwrap()
+                .shares,
             dec!(200)
         );
-        assert_eq!(
-            fee.charge(&InstrumentNameExchange::new("F"), dec!(150), cutoff),
-            None
-        );
-        assert_eq!(fee.stocks().collect::<Vec<_>>(), [&gme()]);
+        let other = InstrumentNameExchange::new("F");
+        assert_eq!(fee.charge(&HeldShort::new(&other, dec!(150)), cutoff), None);
+        assert_eq!(fee.stocks(), [&gme()]);
     }
 
     /// 15 shares at 25 x 1.05 = 26.25, rounded up to 26.5: 397.5 at 36% is 0.3975 a day.
@@ -380,7 +448,10 @@ mod tests {
             .with_price_step(dec!(0.5));
 
         let charge = fee
-            .charge(&gme(), dec!(11), at("2026-12-23T01:00:00Z"))
+            .charge(
+                &HeldShort::new(&gme(), dec!(11)),
+                at("2026-12-23T01:00:00Z"),
+            )
             .unwrap();
         assert_eq!((charge.shares, charge.fee), (dec!(15), dec!(0.3975)));
     }
@@ -394,7 +465,7 @@ mod tests {
             CloseSeries::new(vec![(first, dec!(49)), (second, dec!(98))]).unwrap(),
         );
         let charged = |cutoff| {
-            fee.charge(&gme(), dec!(100), cutoff)
+            fee.charge(&HeldShort::new(&gme(), dec!(100)), cutoff)
                 .map(|charge| charge.fee)
         };
 
@@ -438,14 +509,6 @@ mod tests {
         );
         let closes = CloseSeries::new(vec![(second, dec!(2))]).unwrap();
         assert_eq!((closes.at(first), closes.at(second)), (None, Some(dec!(2))));
-    }
-
-    #[test]
-    fn only_a_short_is_charged() {
-        let fee = fee(RateSeries::constant(dec!(0.36)), close(dec!(1)));
-        let cutoff = at("2026-12-23T01:00:00Z");
-        assert_eq!(fee.charge(&gme(), dec!(0), cutoff), None);
-        assert_eq!(fee.charge(&gme(), dec!(-150), cutoff), None);
     }
 
     fn free() -> StockBorrowFee {

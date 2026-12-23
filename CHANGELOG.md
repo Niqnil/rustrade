@@ -182,12 +182,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crypto venue's hourly interest. Not modelled: monthly posting, tiered rates, netting the loan
   against free cash, and short sale proceeds held as collateral.
 - **A daily borrow fee on a margin account's hard-to-borrow shorts, on a simulated venue**
-  (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowFee` charges cash at a daily cutoff
+  (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowModel` trait says what a short in a
+  stock is charged, and when. The one provided, `StockBorrowFee`, charges cash at a daily cutoff
   for the shares the account is short, rounded up to whole lots, at a marked-up close times the
   stock's annualised rate: by default lots of 100 and 102% of the close rounded up to a dollar, as US
   brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, its rates and a `CloseSeries`,
-  each of which refuses an empty history. Set it with `SimVenueOptions::with_stock_borrow_fee` or
-  `SimulatedVenue::with_stock_borrow_fee`. Shares borrowed for a sell that has not filled cost
+  each of which refuses an empty history. Set a model with `SimVenueOptions::with_stock_borrow` or
+  `SimulatedVenue::with_stock_borrow`. Shares borrowed for a sell that has not filled cost
   nothing. Not modelled: monthly posting, locates and recalls. The new `AccountState::short` gives
   how much of an asset the account is short.
 

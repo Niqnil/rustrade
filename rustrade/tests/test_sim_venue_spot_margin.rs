@@ -507,7 +507,7 @@ fn a_stock_borrow_fee_is_carry_of_the_engines_short_position() {
     let closes = CloseSeries::new(vec![(TIME, dec!(100))]).unwrap();
     let terms = StockBorrowTerms::new(RateSeries::constant(dec!(0.36)), closes).unwrap();
     let mut venue = venue(SpotFeeAsset::default())
-        .with_stock_borrow_fee(Arc::new(
+        .with_stock_borrow(Arc::new(
             StockBorrowFee::new(accrual).with_stock(instrument_name(), terms),
         ))
         .unwrap();

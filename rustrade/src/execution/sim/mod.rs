@@ -3251,7 +3251,7 @@ mod tests {
             AccrualDays::Calendar,
             DayCount::Act360,
         ));
-        let options = SimVenueOptions::default().with_stock_borrow_fee(Arc::new(fee.clone()));
+        let options = SimVenueOptions::default().with_stock_borrow(Arc::new(fee.clone()));
 
         let refused = SimExecutionBuilder::new(&instruments)
             .add_venue_with_options(config(0), options.clone());
@@ -3280,7 +3280,7 @@ mod tests {
         let unlisted = fee.with_stock(InstrumentNameExchange::new("unlisted"), terms);
         let refused = SimExecutionBuilder::new(&instruments).add_venue_with_options(
             margin,
-            SimVenueOptions::default().with_stock_borrow_fee(Arc::new(unlisted)),
+            SimVenueOptions::default().with_stock_borrow(Arc::new(unlisted)),
         );
         assert!(
             matches!(&refused, Err(RustradeError::ExecutionBuilder(reason)) if reason.contains("unlisted")),

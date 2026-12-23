@@ -3,7 +3,7 @@
 
 use super::options::{buy, driven_venue, expiry, feed, spy, spy_name};
 use super::*;
-use crate::stock_borrow::{CloseSeries, StockBorrowTerms};
+use crate::stock_borrow::{CloseSeries, StockBorrowCharge, StockBorrowFee, StockBorrowTerms};
 
 /// Charged at 20:00 New York time every calendar day, in lots of 1. At 36% a year on 102% of a
 /// 50,000 close, 51 a day for each lot.
@@ -45,7 +45,7 @@ fn cutoffs() -> [Timestamp; 3] {
 /// A margin account holding `usdt` of quote and no BTC, its book at 49,000 / 49,100, charged `fee`.
 fn charged_venue(usdt: &str, fee: StockBorrowFee) -> SimulatedVenue {
     margin_market_venue("0", usdt)
-        .with_stock_borrow_fee(Arc::new(fee))
+        .with_stock_borrow(Arc::new(fee))
         .unwrap()
 }
 
@@ -237,7 +237,7 @@ fn a_short_with_no_terms_is_free_and_known_for_hard_to_borrow_when_the_provider_
 fn a_fee_the_venue_could_not_charge_is_refused() {
     let refused = |config: &MockExecutionConfig, instruments, fee: StockBorrowFee| {
         SimulatedVenue::new_market_driven(config, instruments)
-            .with_stock_borrow_fee(Arc::new(fee))
+            .with_stock_borrow(Arc::new(fee))
             .unwrap_err()
     };
     let margin = margin_config("0", "100000", "3");
@@ -249,7 +249,7 @@ fn a_fee_the_venue_could_not_charge_is_refused() {
             spot_instruments(),
             daily_fee()
         ),
-        StockBorrowFeeError::NoSpotMargin
+        StockBorrowError::NoSpotMargin
     );
     let unknown = InstrumentNameExchange::new("unknown");
     assert_eq!(
@@ -258,7 +258,7 @@ fn a_fee_the_venue_could_not_charge_is_refused() {
             spot_instruments(),
             daily_fee().with_stock(unknown.clone(), terms())
         ),
-        StockBorrowFeeError::NotSpot(unknown)
+        StockBorrowError::NotSpot(unknown)
     );
     assert_eq!(
         refused(
@@ -266,7 +266,7 @@ fn a_fee_the_venue_could_not_charge_is_refused() {
             instruments_of(cfd_instrument()),
             unpriced_fee().with_stock(cfd_instrument_name(), terms())
         ),
-        StockBorrowFeeError::NotSpot(cfd_instrument_name())
+        StockBorrowError::NotSpot(cfd_instrument_name())
     );
     let mut shared = btc_and_eth_instruments();
     shared
@@ -280,7 +280,7 @@ fn a_fee_the_venue_could_not_charge_is_refused() {
             shared,
             daily_fee().with_stock(eth_instrument_name(), terms())
         ),
-        StockBorrowFeeError::SharedBase {
+        StockBorrowError::SharedBase {
             base: base(),
             first: instrument_name(),
             second: eth_instrument_name(),
@@ -293,7 +293,7 @@ fn a_fee_the_venue_could_not_charge_is_refused() {
 fn shares_lent_beyond_the_sale_are_not_charged() {
     let config = with_min_borrow(margin_config("0", "100000", "3"), base(), "2");
     let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments())
-        .with_stock_borrow_fee(Arc::new(daily_fee()))
+        .with_stock_borrow(Arc::new(daily_fee()))
         .unwrap();
     advance(&mut venue, time(1));
     let _ = venue.apply_market(
@@ -328,7 +328,7 @@ fn a_jump_past_an_expiry_charges_the_short_it_opened() {
                 Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
         })
         .with_margin_interest(Arc::new(interest))
-        .with_stock_borrow_fee(Arc::new(fee))
+        .with_stock_borrow(Arc::new(fee))
         .unwrap();
         feed(&mut venue, "100", "1.5", time(2));
         buy(&mut venue, "1");
@@ -386,7 +386,7 @@ fn a_short_sold_through_another_instrument_is_charged_on_the_stocks_terms() {
         .base = base();
     let mut venue =
         SimulatedVenue::new_market_driven(&margin_config("0", "100000", "3"), instruments)
-            .with_stock_borrow_fee(Arc::new(daily_fee()))
+            .with_stock_borrow(Arc::new(daily_fee()))
             .unwrap();
     advance(&mut venue, time(1));
     let _ = venue.apply_market(
@@ -428,9 +428,108 @@ fn a_restored_venue_given_the_fee_charges_the_short_it_held() {
         venue.snapshot(),
     )
     .unwrap()
-    .with_stock_borrow_fee(Arc::new(daily_fee()))
+    .with_stock_borrow(Arc::new(daily_fee()))
     .unwrap();
 
     assert_eq!(restored.next_deadline(), Some(cutoffs()[0]));
     assert_eq!(fees(&restored.advance_time(cutoffs()[0])).len(), 1);
+}
+
+/// A model of its own: each stock charged a flat fee at its own interval, counted from the instant
+/// asked from, and nothing priced for a stock with no fee.
+#[derive(Debug, Default)]
+struct Flat(Vec<(InstrumentNameExchange, SignedDuration, Option<Decimal>)>);
+
+impl Flat {
+    fn with(mut self, stock: InstrumentNameExchange, seconds: i64, fee: Option<&str>) -> Self {
+        self.0
+            .push((stock, SignedDuration::from_secs(seconds), fee.map(d)));
+        self
+    }
+}
+
+impl StockBorrowModel for Flat {
+    fn stocks(&self) -> Vec<&InstrumentNameExchange> {
+        self.0.iter().map(|(stock, ..)| stock).collect()
+    }
+
+    fn next_boundary(&self, stock: &InstrumentNameExchange, after: Timestamp) -> Option<Timestamp> {
+        let (_, interval, _) = self.0.iter().find(|(name, ..)| name == stock)?;
+        Some(after + *interval)
+    }
+
+    fn charge(&self, short: &HeldShort<'_>, _: Timestamp) -> Option<StockBorrowCharge> {
+        let (.., fee) = self.0.iter().find(|(name, ..)| name == short.stock)?;
+        Some(StockBorrowCharge::new((*fee)?, short.quantity, None))
+    }
+}
+
+/// A margin venue at `time(1)` short 1 BTC and 1 ETH, charged by `model`.
+fn short_two_stocks(model: Flat) -> SimulatedVenue {
+    let mut venue = SimulatedVenue::new_market_driven(
+        &margin_config("0", "100000", "3"),
+        btc_and_eth_instruments(),
+    )
+    .with_stock_borrow(Arc::new(model))
+    .unwrap();
+    advance(&mut venue, time(1));
+    for stock in [instrument_name(), eth_instrument_name()] {
+        let _ = venue.apply_market(&stock, MarketObservation::new(book("100", "101")), time(1));
+        let mut order = market_order("short", Side::Sell, "1", TimeInForce::ImmediateOrCancel);
+        order.key.instrument = stock.clone();
+        order.key.cid = ClientOrderId::new(stock.name().as_str());
+        assert_eq!(filled_trade(&venue.open_order(order)).quantity, d("1"));
+    }
+    venue
+}
+
+/// A caller's own model is charged as it says, each stock at its own boundaries.
+#[test]
+fn each_stock_is_charged_at_the_boundaries_its_model_gives_it() {
+    let mut venue = short_two_stocks(Flat::default().with(instrument_name(), 20, Some("3")).with(
+        eth_instrument_name(),
+        30,
+        Some("5"),
+    ));
+    assert_eq!(venue.next_deadline(), Some(time(21)));
+
+    let charged: Vec<_> = fees(&venue.advance_time(time(50)))
+        .into_iter()
+        .map(|(_, flow)| (flow.time_exchange, flow.instrument, flow.amount, flow.kind))
+        .collect();
+
+    let kind = CashFlowKind::BorrowFee {
+        rate: None,
+        quantity: Some(d("1")),
+    };
+    let (btc, eth) = (Some(instrument_name()), Some(eth_instrument_name()));
+    assert_eq!(
+        charged,
+        [
+            (time(21), btc.clone(), d("-3"), kind.clone()),
+            (time(31), eth, d("-5"), kind.clone()),
+            (time(41), btc, d("-3"), kind),
+        ]
+    );
+}
+
+/// A stock the model has no boundary for is never charged, nor one it cannot price.
+#[test]
+fn a_stock_with_no_boundary_or_no_price_is_not_charged() {
+    let mut venue = short_two_stocks(Flat::default().with(instrument_name(), 20, None));
+    assert_eq!(venue.next_deadline(), Some(time(21)));
+    assert!(venue.advance_time(time(50)).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "charged a negative fee")]
+fn a_model_charging_a_negative_fee_panics() {
+    let mut venue = short_two_stocks(Flat::default().with(instrument_name(), 20, Some("-0.01")));
+    let _ = venue.advance_time(time(50));
+}
+
+#[test]
+#[should_panic(expected = "which is not after")]
+fn a_model_whose_boundary_is_not_after_the_instant_asked_panics() {
+    let _ = short_two_stocks(Flat::default().with(instrument_name(), 0, Some("1")));
 }
