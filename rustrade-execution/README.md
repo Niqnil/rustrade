@@ -63,10 +63,14 @@ The `new` constructors are `ExecutionClient::new`. Each connector is behind a Ca
 none is enabled by default: `alpaca`, `binance` (Spot and Margin), `hyperliquid` (perpetuals and
 spot), and `ibkr`. The mock client is always available. It implements `OrderStatusClient`,
 `OptionExerciseClient` and `BorrowCapacityClient`, which answers only when its venue lends
-(`MockExecutionConfig::spot_margin`). It is the only client that amends a working order in place
-(`ExecutionClient::amend_support`); the others refuse every amend. Its simulated venue also holds
-options, long or fully secured short, and settles them at expiry. Configured with an instrument's
-order rules, it refuses an order that breaks them, as a live venue would.
+(`MockExecutionConfig::spot_margin`). Its simulated venue also holds options, long or fully secured
+short, and settles them at expiry. Configured with an instrument's order rules, it refuses an order
+that breaks them, as a live venue would.
+
+`ExecutionClient::amend_support` says what a client can change on a working order. Alpaca,
+Hyperliquid and IBKR amend its price, quantity and trigger price; Binance Spot only lowers its
+quantity; `BinanceMargin` refuses every amend; and the mock client amends what its
+`MockExecutionConfig::amend` allows.
 
 - **Hyperliquid** perpetuals are named `{coin}-{collateral}-PERP` (`BTC-USDC-PERP`,
   `xyz:TSLA-USDC-PERP`). `HyperliquidClient::connect` reads the default DEX, plus each
@@ -129,5 +133,10 @@ also reports what the order borrowed (`MarginPlacement::borrowed`). Binance spot
 `NoSideEffect` only.
 Alpaca, Hyperliquid and IBKR refuse every `Some`, unsent, with
 `OrderError::UnsupportedMarginEffect`, since margin is set per account there.
+
+`RequestOpen::venue_options` carries options that one venue alone takes: so far IBKR's Adaptive
+algo. Every other live client refuses a request carrying any, unsent, with
+`OrderError::UnsupportedVenueOptions`. The mock client refuses it too, unless
+`MockExecutionConfig::venue_order_options` says to fill it as if it carried none.
 
 See the [workspace README](../README.md) for documentation, examples, and contributing guidelines.

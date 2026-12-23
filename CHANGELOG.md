@@ -332,11 +332,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MarketSnapshot::lacks_counterparty` state the rule.
 
 - **WebSocket connections send small frames without delay** (`rustrade-integration`). Every
-  WebSocket opened through `protocol::websocket::connect` or `connect_with_timeout` now sets
-  `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca trade-updates
-  and Binance margin user-data streams. Before, Nagle's
-  algorithm could hold a small frame (a subscription, a pong, an authentication message) until the
-  peer acknowledged the previous one.
+  WebSocket opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with`
+  now sets `TCP_NODELAY` on its socket: the WebSocket market-data connectors, and the Alpaca
+  trade-updates and Binance margin user-data streams. Before, Nagle's algorithm could hold a small
+  frame (a subscription, a pong, an authentication message) until the peer acknowledged the
+  previous one.
 - **WebSocket connections race IPv6 and IPv4** (`rustrade-integration`, #1291). Every WebSocket
   opened through `protocol::websocket::connect`, `connect_with_timeout` or `connect_with` now
   dials as the REST clients do: when the host has addresses of both families, the other family
@@ -414,7 +414,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   corrects the type of a margin order's borrowed amount, which the clients already read for
   themselves, and reshapes a margin capital-flow query they don't use. Its common and spot modules
   are unchanged, so the requests the clients send are too. An application that depends on
-  `binance-sdk` directly must move to the same version.
+  `binance-sdk` directly should move to the same version, so that only one copy is built.
 
 ### Fixed
 
@@ -553,8 +553,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   book's mid, which a one-sided book lacks. So a book stamped at or after the candle's close with
   only an ask (or only a bid) had its side replaced by the older candle's quote, and the side it
   lacked filled in from it. A book stamped at or after the close now gives the sides even with one
-  side or neither: a side it has stands, and a side it lacks stays missing. A taker on the missing
-  side gets no price (#1294).
+  side or neither: a side it has stands, and a side it lacks stays missing. A simulated venue
+  gives a taker on the missing side no price (#1294).
 
 ## [0.25.0] - 2026-12-15
 
