@@ -571,6 +571,10 @@ impl HoldingCostModel for FundingModel {
 /// Charged as [`CashFlowKind::BorrowFee`], with the rate and the quantity borrowed in units of the
 /// underlying (`|quantity| × contract_size`).
 ///
+/// It charges a position, which a simulated venue holds in a CFD. A margin account's short in a
+/// spot stock is a loan of the stock, which [`StockBorrowFee`](crate::stock_borrow::StockBorrowFee)
+/// charges.
+///
 /// Its boundaries do not depend on the position's side, so a long in an instrument it has rates
 /// for is still woken for at each cutoff, and charged nothing there.
 #[derive(Debug, Clone)]

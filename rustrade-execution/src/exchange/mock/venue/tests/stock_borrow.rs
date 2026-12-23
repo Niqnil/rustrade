@@ -1,0 +1,290 @@
+//! What a margin account's short in a stock costs to borrow: a cash fee at each cutoff, on what is
+//! short rather than on what is owed.
+
+use super::*;
+use crate::stock_borrow::StockBorrowTerms;
+
+/// Charged at 20:00 New York time every calendar day, in lots of 1. At 36% a year on 102% of a
+/// 50,000 close, 51 a day for each lot.
+fn daily_fee() -> StockBorrowFee {
+    unpriced_fee().with_stock(
+        instrument_name(),
+        StockBorrowTerms::new(
+            RateSeries::constant(d("0.36")),
+            RateSeries::constant(d("50000")),
+        )
+        .unwrap(),
+    )
+}
+
+/// [`daily_fee`] with no stock given terms.
+fn unpriced_fee() -> StockBorrowFee {
+    StockBorrowFee::new(DailyAccrual::new(
+        Time::constant(20, 0, 0, 0),
+        rustrade_instrument::zone::new_york().clone(),
+        AccrualDays::Calendar,
+        DayCount::Act360,
+    ))
+    .with_lot(d("1"))
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+/// The first three cutoffs of a run, which starts at 17:13 in New York on 2023-11-14.
+fn cutoffs() -> [Timestamp; 3] {
+    [
+        at("2023-11-15T01:00:00Z"),
+        at("2023-11-16T01:00:00Z"),
+        at("2023-11-17T01:00:00Z"),
+    ]
+}
+
+/// A margin account holding `usdt` of quote and no BTC, its book at 49,000 / 49,100, charged `fee`.
+fn charged_venue(usdt: &str, fee: StockBorrowFee) -> SimulatedVenue {
+    margin_market_venue("0", usdt)
+        .with_stock_borrow_fee(Arc::new(fee))
+        .unwrap()
+}
+
+fn trade(venue: &mut SimulatedVenue, side: Side, quantity: &str, effect: MarginEffect) {
+    let outcome = venue.open_order(with_effect(
+        market_order("order", side, quantity, TimeInForce::ImmediateOrCancel),
+        effect,
+    ));
+    assert_eq!(filled_trade(&outcome).quantity, d(quantity));
+}
+
+/// The cash flows of `events`, each with the balance restated right before it.
+fn fees(
+    events: &[UnindexedAccountEvent],
+) -> Vec<(
+    AssetBalance<AssetNameExchange>,
+    CashFlow<AssetNameExchange, InstrumentNameExchange>,
+)> {
+    charges(events)
+        .into_iter()
+        .map(|(balance, flow)| (balance.clone(), flow.clone()))
+        .collect()
+}
+
+#[test]
+fn a_short_pays_the_fee_in_cash_at_each_cutoff() {
+    let mut venue = charged_venue("100000", daily_fee());
+    assert_eq!(venue.next_deadline(), None, "nothing is borrowed");
+    trade(&mut venue, Side::Sell, "0.4", MarginEffect::Borrow);
+    let free = balance_now(&venue, quote()).free;
+    assert_eq!(venue.next_deadline(), Some(cutoffs()[0]));
+
+    let events = venue.advance_time(at("2023-11-17T12:00:00Z"));
+
+    let charged = fees(&events);
+    assert_eq!(charged.len(), 3, "{events:?}");
+    let mut left = free;
+    for ((balance, flow), cutoff) in charged.iter().zip(cutoffs()) {
+        left -= d("51");
+        assert_eq!((&balance.asset, balance.balance.free), (&quote(), left));
+        assert_eq!(balance.time_exchange, cutoff);
+        assert_eq!(
+            flow.kind,
+            CashFlowKind::BorrowFee {
+                rate: Some(d("0.36")),
+                quantity: Some(d("1")),
+            }
+        );
+        assert_eq!((&flow.asset, flow.amount), (&quote(), d("-51")));
+        assert_eq!(flow.instrument, Some(instrument_name()));
+        assert_eq!(flow.time_exchange, cutoff);
+    }
+    assert_ne!(charged[0].1.id, charged[1].1.id);
+    assert_eq!(
+        venue.account.borrowed(&base()),
+        d("0.4"),
+        "the fee is cash, not shares"
+    );
+    assert_eq!(venue.next_deadline(), Some(at("2023-11-18T01:00:00Z")));
+}
+
+/// Shares bought back cover the short whether they repay the loan or are only held against it.
+#[test]
+fn a_covered_short_pays_nothing() {
+    for (effect, owed) in [
+        (MarginEffect::Repay, "0"),
+        (MarginEffect::NoSideEffect, "2"),
+    ] {
+        let mut venue = charged_venue("100000", daily_fee());
+        trade(&mut venue, Side::Sell, "2", MarginEffect::Borrow);
+        trade(&mut venue, Side::Buy, "0.5", effect);
+        let events = venue.advance_time(cutoffs()[0]);
+        let charged = fees(&events);
+        assert_eq!(charged.len(), 1, "{effect:?}");
+        assert_eq!(charged[0].1.amount, d("-102"), "1.5 is short, as 2 lots");
+
+        trade(&mut venue, Side::Buy, "1.5", effect);
+        assert_eq!(venue.account.borrowed(&base()), d(owed), "{effect:?}");
+        assert!(fees(&venue.advance_time(cutoffs()[2])).is_empty());
+    }
+}
+
+/// A resting sell borrowed its shares when it was placed, but has sold nothing short yet.
+#[test]
+fn shares_borrowed_for_a_resting_sell_cost_nothing_until_it_fills() {
+    let mut venue = charged_venue("100000", daily_fee());
+    let rested = venue.open_order(gtc_limit("resting", Side::Sell, "1", "50000"));
+    assert!(rested.response.state.is_accepted());
+    assert_eq!(venue.account.borrowed(&base()), d("1"));
+
+    assert!(fees(&venue.advance_time(cutoffs()[0])).is_empty());
+
+    let _ = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("50100", "50200")),
+        at("2023-11-15T02:00:00Z"),
+    );
+    assert!(venue.account.is_filled(&ClientOrderId::new("resting")));
+    assert_eq!(fees(&venue.advance_time(cutoffs()[1])).len(), 1);
+}
+
+#[test]
+fn cash_borrowed_to_buy_a_stock_is_not_charged_a_borrow_fee() {
+    let mut venue = charged_venue("10000", daily_fee());
+    trade(&mut venue, Side::Buy, "0.4", MarginEffect::Borrow);
+    assert!(venue.account.borrowed(&quote()) > Decimal::ZERO);
+
+    assert_eq!(venue.next_deadline(), None);
+    assert!(fees(&venue.advance_time(cutoffs()[2])).is_empty());
+}
+
+/// The fee and the interest on a loan fall due by their own clocks, and at one instant the interest
+/// comes first.
+#[test]
+fn a_borrow_fee_and_margin_interest_are_each_charged_when_due() {
+    let mut venue = charged_venue("100000", daily_fee())
+        .with_margin_interest(Arc::new(hourly_interest(base())));
+    trade(&mut venue, Side::Sell, "1", MarginEffect::Borrow);
+    assert_eq!(venue.next_deadline(), Some(at("2023-11-14T23:00:00Z")));
+    let _ = venue.advance_time(at("2023-11-15T00:30:00Z"));
+
+    let kinds: Vec<_> = fees(&venue.advance_time(cutoffs()[0]))
+        .into_iter()
+        .map(|(_, flow)| (flow.asset, flow.amount < Decimal::ZERO))
+        .collect();
+
+    assert_eq!(kinds, [(base(), true), (quote(), true)]);
+}
+
+/// The fee is charged whether or not the account can cover it.
+#[test]
+fn a_fee_the_account_cannot_cover_takes_free_below_zero() {
+    let mut venue = charged_venue("100", daily_fee());
+    trade(&mut venue, Side::Sell, "0.001", MarginEffect::Borrow);
+
+    let events = venue.advance_time(cutoffs()[2]);
+
+    assert_eq!(fees(&events).len(), 3);
+    assert_eq!(
+        balance_now(&venue, quote()).free,
+        d("100") + d("49") - d("153")
+    );
+}
+
+#[test]
+fn a_cutoff_before_a_stocks_first_rate_or_at_a_zero_rate_charges_nothing() {
+    let [first, second, third] = cutoffs();
+    let rates = RateSeries::new(vec![(second, d("0")), (third, d("0.36"))]).unwrap();
+    let fee = unpriced_fee().with_stock(
+        instrument_name(),
+        StockBorrowTerms::new(rates, RateSeries::constant(d("50000"))).unwrap(),
+    );
+    let mut venue = charged_venue("100000", fee);
+    trade(&mut venue, Side::Sell, "1", MarginEffect::Borrow);
+
+    assert!(venue.advance_time(first).is_empty());
+    assert!(venue.advance_time(second).is_empty());
+    assert_eq!(fees(&venue.advance_time(third)).len(), 1);
+}
+
+/// A stock with no terms is free to short. The venue finds it only where the provider says it is
+/// not easy to borrow, which it then warns of.
+#[test]
+fn a_short_with_no_terms_is_free_and_known_for_hard_to_borrow_when_the_provider_says_so() {
+    let venue_saying = |easy: Option<bool>| {
+        let mut shortability = Shortability::new();
+        shortability.easy_to_borrow = easy;
+        let mut venue = charged_venue("100000", unpriced_fee())
+            .with_shortability(Arc::new(ShortabilityTable::new(shortability)));
+        trade(&mut venue, Side::Sell, "1", MarginEffect::Borrow);
+        assert!(fees(&venue.advance_time(cutoffs()[0])).is_empty());
+        venue
+    };
+    let hard = |venue: &SimulatedVenue, asset| {
+        let borrow = venue.stock_borrow.as_ref().unwrap();
+        venue.hard_to_borrow(borrow, &asset, cutoffs()[0]).cloned()
+    };
+
+    assert_eq!(
+        hard(&venue_saying(Some(false)), base()),
+        Some(instrument_name())
+    );
+    assert_eq!(hard(&venue_saying(Some(false)), quote()), None);
+    assert_eq!(hard(&venue_saying(Some(true)), base()), None);
+    assert_eq!(hard(&venue_saying(None), base()), None);
+}
+
+#[test]
+fn a_fee_the_venue_could_not_charge_is_refused() {
+    let refused = |config: &MockExecutionConfig, instruments, fee: StockBorrowFee| {
+        SimulatedVenue::new_market_driven(config, instruments)
+            .with_stock_borrow_fee(Arc::new(fee))
+            .unwrap_err()
+    };
+    let margin = margin_config("0", "100000", "3");
+    let terms = || {
+        StockBorrowTerms::new(RateSeries::constant(d("0.1")), RateSeries::constant(d("1"))).unwrap()
+    };
+
+    assert_eq!(
+        refused(
+            &spot_config("0", "100000", FeeModelConfig::default()),
+            spot_instruments(),
+            daily_fee()
+        ),
+        StockBorrowFeeError::NoSpotMargin
+    );
+    let unknown = InstrumentNameExchange::new("unknown");
+    assert_eq!(
+        refused(
+            &margin,
+            spot_instruments(),
+            daily_fee().with_stock(unknown.clone(), terms())
+        ),
+        StockBorrowFeeError::NotSpot(unknown)
+    );
+    assert_eq!(
+        refused(
+            &margin,
+            instruments_of(cfd_instrument()),
+            unpriced_fee().with_stock(cfd_instrument_name(), terms())
+        ),
+        StockBorrowFeeError::NotSpot(cfd_instrument_name())
+    );
+    let mut shared = btc_and_eth_instruments();
+    shared
+        .get_mut(&eth_instrument_name())
+        .unwrap()
+        .underlying
+        .base = base();
+    assert_eq!(
+        refused(
+            &margin,
+            shared,
+            daily_fee().with_stock(eth_instrument_name(), terms())
+        ),
+        StockBorrowFeeError::SharedBase {
+            base: base(),
+            first: instrument_name(),
+            second: eth_instrument_name(),
+        }
+    );
+}

@@ -2140,6 +2140,7 @@ mod tests {
     use super::*;
     use crate::engine::execution_tx::{ExecutionTxMap, MultiExchangeTxMap};
     use futures::{StreamExt, stream};
+    use jiff::{civil::Time, tz::TimeZone};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use rustrade_data::{
@@ -2148,12 +2149,12 @@ mod tests {
         subscription::{candle::Candle, trade::PublicTrade},
     };
     use rustrade_execution::{
-        AccountSnapshot, MarginEffect, PeriodicMarginInterest, SpotMarginConfig,
+        AccountSnapshot, MarginEffect, PeriodicMarginInterest, SpotMarginConfig, StockBorrowFee,
         balance::{AssetBalance, Balance},
         client::mock::{MockExecutionConfig, VenueLatency},
         exchange::mock::VenueInstrumentMarket,
         fill::{BarShare, MarketOrderTiming, NextBarPrice, RestingLiquidity, StaleMarketPolicy},
-        holding_cost::DayCount,
+        holding_cost::{AccrualDays, DailyAccrual, DayCount},
         market::MarketSnapshot,
         order::{
             OrderKey, OrderKind, TimeInForce,
@@ -3218,6 +3219,40 @@ mod tests {
             .add_venue_with_options(config(0), options.clone());
         assert!(
             matches!(&refused, Err(RustradeError::ExecutionBuilder(reason)) if reason.contains("no spot_margin")),
+            "{refused:?}"
+        );
+
+        let margin = config(0).with_spot_margin(
+            SpotMarginConfig::new(
+                AssetNameExchange::new("usdt"),
+                dec!(3),
+                MarginEffect::Borrow,
+            )
+            .unwrap(),
+        );
+        assert!(
+            SimExecutionBuilder::new(&instruments)
+                .add_venue_with_options(margin, options)
+                .is_ok()
+        );
+    }
+
+    /// A stock borrow fee on a venue that lends no shares is refused, as margin interest is.
+    #[test]
+    fn a_venue_charging_a_stock_borrow_fee_without_spot_margin_is_refused() {
+        let instruments = IndexedInstruments::new([instrument(EXCHANGE, "btc", "usdt")]);
+        let fee = StockBorrowFee::new(DailyAccrual::new(
+            Time::constant(20, 0, 0, 0),
+            TimeZone::UTC,
+            AccrualDays::Calendar,
+            DayCount::Act360,
+        ));
+        let options = SimVenueOptions::default().with_stock_borrow_fee(Arc::new(fee));
+
+        let refused = SimExecutionBuilder::new(&instruments)
+            .add_venue_with_options(config(0), options.clone());
+        assert!(
+            matches!(&refused, Err(RustradeError::ExecutionBuilder(reason)) if reason.contains("needs spot_margin")),
             "{refused:?}"
         );
 

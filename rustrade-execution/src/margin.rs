@@ -1301,7 +1301,8 @@ impl MarginInterestModel for PeriodicMarginInterest {
 /// - **Which assets.** Only those given rates, usually the account's cash. A loan of any other
 ///   asset, or a cutoff before its series begins, is charged nothing. A venue books a short sale as
 ///   a loan of the shares sold, which a stock broker charges no interest on but may charge a
-///   borrow fee for, so give shares no rates here.
+///   borrow fee for, so give shares no rates here: see
+///   [`StockBorrowFee`](crate::stock_borrow::StockBorrowFee).
 ///
 /// # The cutoff
 /// Give the accrual the time the market's *trade date* ends, not the time its regular session

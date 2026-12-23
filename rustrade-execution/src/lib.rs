@@ -165,6 +165,10 @@ pub mod shortability;
 pub mod slippage;
 pub use shortability::{Shortability, ShortabilityProvider, ShortabilityTable};
 pub use slippage::{SlippageConfig, SlippageConfigError};
+pub mod stock_borrow;
+pub use stock_borrow::{
+    StockBorrowCharge, StockBorrowFee, StockBorrowFeeError, StockBorrowTerms, StockBorrowTermsError,
+};
 pub mod stored;
 // Only the venue clients' tests assert on logged lines.
 #[cfg(all(

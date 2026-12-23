@@ -181,6 +181,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   do. A loan repaid before the cutoff costs nothing. `PeriodicMarginInterest` stays the model for a
   crypto venue's hourly interest. Not modelled: monthly posting, tiered rates, netting the loan
   against free cash, and short sale proceeds held as collateral.
+- **A daily borrow fee on a margin account's hard-to-borrow shorts, on a simulated venue**
+  (`rustrade-execution`, `rustrade`, #910). The new `StockBorrowFee` charges cash at a daily cutoff
+  for the shares the account is short, rounded up to whole lots, at a marked-up close times the
+  stock's annualised rate: by default lots of 100 and 102% of the close rounded up to a dollar, as US
+  brokers charge. Each hard-to-borrow stock is given `StockBorrowTerms`, which refuses an empty rate
+  or price history. Set it with `SimVenueOptions::with_stock_borrow_fee` or
+  `SimulatedVenue::with_stock_borrow_fee`. Shares borrowed for a sell that has not filled cost
+  nothing. Not modelled: monthly posting, locates and recalls. The new `AccountState::short` gives
+  how much of an asset the account is short.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request

@@ -24,6 +24,7 @@ use rustrade_execution::{
     map::generate_execution_instrument_map,
     margin::MarginInterestModel,
     shortability::ShortabilityProvider,
+    stock_borrow::StockBorrowFee,
 };
 use rustrade_instrument::{
     calendar::SessionCalendar,
@@ -66,6 +67,10 @@ pub struct SimVenueOptions {
     /// [`MockExecutionConfig::spot_margin`]: without it the venue takes no loans, and adding the
     /// venue is refused.
     pub margin_interest: Option<Arc<dyn MarginInterestModel>>,
+    /// What the hard-to-borrow stock the account is short costs to borrow — see
+    /// [`SimulatedVenue::with_stock_borrow_fee`]. `None` charges nothing. Needs
+    /// [`MockExecutionConfig::spot_margin`], as [`margin_interest`](Self::margin_interest) does.
+    pub stock_borrow_fee: Option<Arc<StockBorrowFee>>,
     /// When the venue's trading sessions open and close, and what it does with orders while one
     /// is closed, in place of the configuration's [`sessions`](MockExecutionConfig::sessions) —
     /// see [`SimulatedVenue::with_session_calendar`] and [`ClosedSessionPolicy`]. It replaces the
@@ -110,6 +115,13 @@ impl SimVenueOptions {
         self
     }
 
+    /// These options, charging `fee` for the hard-to-borrow stock the account is short.
+    #[must_use]
+    pub fn with_stock_borrow_fee(mut self, fee: Arc<StockBorrowFee>) -> Self {
+        self.stock_borrow_fee = Some(fee);
+        self
+    }
+
     /// These options, opening and closing the venue's trading sessions as `calendar` says, which
     /// is when a day limit order expires, and handling orders between them as `when_closed` says —
     /// see [`SessionCalendar`] and [`ClosedSessionPolicy`].
@@ -142,6 +154,8 @@ impl SimVenueOptions {
 ///   spells one asset two ways;
 /// - `options` carries a [`margin_interest`](SimVenueOptions::margin_interest) model while
 ///   `config` has no [`spot_margin`](MockExecutionConfig::spot_margin);
+/// - `options` carries a [`stock_borrow_fee`](SimVenueOptions::stock_borrow_fee) that
+///   [`SimulatedVenue::with_stock_borrow_fee`] refuses;
 /// - `restore` is refused by [`SimulatedVenue::from_snapshot`], or is of a venue that was not
 ///   market-driven;
 /// - `options` carries a [`session_calendar`](SimVenueOptions::session_calendar) that cannot
@@ -161,6 +175,7 @@ pub(crate) fn market_driven_venue(
         shortability,
         fill_model,
         margin_interest,
+        stock_borrow_fee,
         session_calendar,
     } = options;
 
@@ -218,6 +233,13 @@ pub(crate) fn market_driven_venue(
     }
     if let Some(model) = margin_interest {
         venue = venue.with_margin_interest(model);
+    }
+    if let Some(fee) = stock_borrow_fee {
+        venue = venue.with_stock_borrow_fee(fee).map_err(|error| {
+            RustradeError::ExecutionBuilder(format!(
+                "simulated venue {exchange} cannot charge its stock borrow fee: {error}"
+            ))
+        })?;
     }
     if let Some((calendar, when_closed)) = session_calendar {
         venue = venue
@@ -305,7 +327,9 @@ impl<'a> SimExecutionBuilder<'a> {
     /// # Errors
     /// Also returns [`RustradeError::ExecutionBuilder`] if `options` carries a
     /// [`margin_interest`](SimVenueOptions::margin_interest) model while `config` has no
-    /// [`spot_margin`](MockExecutionConfig::spot_margin).
+    /// [`spot_margin`](MockExecutionConfig::spot_margin), or a
+    /// [`stock_borrow_fee`](SimVenueOptions::stock_borrow_fee) that
+    /// [`SimulatedVenue::with_stock_borrow_fee`] refuses.
     pub fn add_venue_with_options(
         self,
         config: MockExecutionConfig,

@@ -131,6 +131,18 @@ impl AccountState {
             .map_or(Decimal::ZERO, |margin| margin.borrowed)
     }
 
+    /// How much of `asset` this account is short: the principal owed less what it holds, held
+    /// orders' share included, and never below zero. What a resting sell borrowed is held until it
+    /// fills, so it is not short yet.
+    pub fn short(&self, asset: &AssetNameExchange) -> Decimal {
+        self.balances
+            .get(asset)
+            .and_then(|balance| Some((balance.balance.margin?.borrowed, balance.balance.total)))
+            .map_or(Decimal::ZERO, |(borrowed, total)| {
+                (borrowed - total).max(Decimal::ZERO)
+            })
+    }
+
     /// What a borrow cap of `cap` leaves to lend of `asset`, once what this account already owes
     /// of it, principal plus interest, is counted. Never negative: a debt past the cap leaves zero.
     pub fn cap_room(&self, asset: &AssetNameExchange, cap: Decimal) -> Decimal {
