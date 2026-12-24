@@ -792,10 +792,7 @@ mod tests {
     /// message leaves out.
     #[tokio::test]
     async fn a_failed_request_is_a_socket_error_naming_the_cause() {
-        // A port nothing listens on: the connection is refused.
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        let (_port, url, _) = crate::exchange::http::refused_test::refusing_server();
         let client = HyperliquidHistoricalData {
             url,
             ..HyperliquidHistoricalData::new(Network::Mainnet).unwrap()

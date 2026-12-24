@@ -1036,7 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_request_is_the_source_and_no_message_in_the_chain_holds_the_token() {
-        let (url, refusal) = crate::exchange::http::refused_test::refusing_server();
+        let (_port, url, refusal) = crate::exchange::http::refused_test::refusing_server();
         let request = reqwest::Client::new().get(format!("{url}/SendRequest?t=SECRET"));
         let error = request.send().await.unwrap_err();
         assert!(error.to_string().contains("SECRET"), "{error}");

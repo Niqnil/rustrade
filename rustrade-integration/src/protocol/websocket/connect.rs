@@ -614,12 +614,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_tcp_connect_is_an_io_error_of_that_kind() {
-        // A port nothing listens on: bind one, then close it.
-        let address = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let (_socket, address) = crate::test_refusing::refusing_addr();
 
         let result = connect_with_timeout(format!("ws://{address}"), Duration::from_secs(10)).await;
 
