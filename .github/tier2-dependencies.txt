@@ -652,7 +652,7 @@ ibapi=6.2.0  # 2026-12-17 | Financial protocol, community-maintained, no officia
 # the caller's socket. The API changes (renamed order and execution types, `SubscriptionItem::Gap`, new
 # `Reconnecting` / `TwsLinkLost` errors, `ConnectionReset` now meaning a write that may have reached TWS,
 # notice 404 a warning, default one-shot timeouts) are handled in the IBKR clients; see CHANGELOG.
-binance-sdk=83.0.0  # 2026-12-22 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
+binance-sdk=83.1.0  # 2026-12-24 | Exchange SDK, signing/IO. PINNED: the clients couple to `binance_sdk::common` internals (lower-stability than the public per-market API). ANY bump MUST re-verify each still in use before merge:
 #   1. common::websocket::WebsocketApi::send_message      — RETIRED: no production caller since #761 moved the margin account stream to the v2 listen key (typed REST + our own WS connection). Re-verify only if a caller returns.
 #   2. ws.common.events.subscribe (WebsocketEventEmitter) — receive/event-callback path: the spot account stream's `subscribe_on_ws_events` (spot.rs), whose callback relies on sequential delivery
 #   3. common::utils::send_request                        — signature + HMAC signing + X-MBX-APIKEY header (the margin new-order and cancel requests, decoded into our own answer types; the collateral-ratio read)
@@ -1355,6 +1355,21 @@ binance-sdk=83.0.0  # 2026-12-22 | Exchange SDK, signing/IO. PINNED: the clients
 # process access. No RUSTSEC advisory for binance-sdk (advisory-db 068bac9e).
 # Dependency surface: the normalized Cargo.toml differs only in `version`. Our Cargo.lock delta is
 # binance-sdk's version + checksum alone. CONSUMER-SIDE API CHURN: NONE.
+#
+# Re-verified against the =83.1.0 crates.io source on 2026-12-24 (83.0.0 -> 83.1.0, the whole delta read).
+# .crate sha256 fc3db9226a9eeec780bbcb9bd09adc87f64ebf4bf3963b80b44b0e03f84369bc matches the index; not
+# yanked; publisher unchanged (solutionsGH, 2026-12-17); published from git
+# c865435163f6c67742739b06d3c113823228a95d.
+# EVERYTHING WE COMPILE IS BYTE-IDENTICAL to 83.0.0: `src/common/` (`common/websocket.rs` md5
+# b66fb659138af42f6bbb37663189dc3c), `src/spot/`, `src/margin_trading/`, `src/lib.rs` and `build.rs`. So
+# items 2 and 3, the REST error mapping, the disconnected-connection property and both standing caveats hold
+# by construction, at the same lines.
+# What changed: `wallet` gains a signed `cancel_withdraw` endpoint, and `sub_account` two doc lines; neither
+# is compiled under `spot` + `margin_trading`.
+# Security: PASS. No new `unsafe`, host, env, filesystem or process access in `src/`. No OSV advisory for
+# binance-sdk (queried 2026-12-24).
+# Dependency surface: the normalized Cargo.toml differs only in `version` and one `wallet` `[[example]]`. Our
+# Cargo.lock delta is binance-sdk's version + checksum alone. CONSUMER-SIDE API CHURN: NONE.
 quick-xml  # 2026-07-08 | New direct dep (XML parsing of broker Flex statements). Reviewed @ 0.41.0: #![forbid(unsafe_code)] crate-wide, zero net-new transitive deps (serde+memchr only, both already in tree), no RUSTSEC advisories, de-facto-standard parser. Not pinned — any version bump still needs review.
 #   Re-reviewed @ 0.42.0 (2026-09-16), the review this entry's "any version bump still needs
 #   review" mandates. All four properties recorded at 0.41.0 re-verified and still hold:
