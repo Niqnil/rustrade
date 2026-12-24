@@ -322,6 +322,32 @@ fn an_order_raised_after_the_cutoff_and_lowered_returns_only_live_locates() {
     assert_eq!(unused(&venue), d("1"), "the last share's locate has lapsed");
 }
 
+/// An order lowered to what the account holds has no loan left, so it keeps no locate.
+#[test]
+fn an_order_lowered_to_the_shares_held_keeps_no_locate() {
+    let mut venue = locating_venue("2");
+    let _ = venue
+        .account
+        .deliver(&delivery(base(), "2"), MarginEffect::NoSideEffect, time(1));
+    let _ = venue.open_order(gtc_limit("resting", Side::Sell, "3", "50000"));
+    let kept = |venue: &SimulatedVenue| {
+        let cid = ClientOrderId::new("resting");
+        let resting = venue.account.orders().resting_order(&cid).unwrap();
+        let reservation = resting.reservation.as_ref().unwrap();
+        reservation.located.map(|located| located.shares)
+    };
+    assert_eq!(kept(&venue), Some(d("1")));
+
+    let lowered = amend(
+        &mut venue,
+        "resting",
+        AmendPatch::default().with_quantity(d("2")),
+    );
+    assert_eq!(amended(&lowered).quantity, d("2"));
+    assert_eq!(kept(&venue), None);
+    assert_eq!(unused(&venue), d("1"));
+}
+
 /// An amend the account cannot pay to locate for leaves the order, its hold and its locate alone.
 #[test]
 fn an_amend_whose_locate_cannot_be_paid_is_refused() {
@@ -460,6 +486,74 @@ fn a_part_filled_order_returns_the_locate_of_its_minimum_borrow() {
         assert_eq!(venue.account.borrowed(&base()), d("0.4"), "{limit}");
         assert_eq!(unused(&venue), d("1.6"), "{limit}: 0.6 unsold, 1 extra");
     }
+}
+
+/// A sell of 1 at a price of 1 for a commission of 2, through `instrument`, from a margin account
+/// holding 5 of quote and 10 ETH, whose locates cost `price` a share. The fill owes 1 of what the
+/// instrument is quoted in.
+fn sell_below_its_commission(
+    instrument: InstrumentNameExchange,
+    price: &str,
+) -> (SimulatedVenue, OpenOutcome) {
+    let config = config_from_balances(
+        vec![
+            funded(base(), d("0")),
+            funded(quote(), d("5")),
+            funded(eth(), d("10")),
+        ],
+        FeeModelConfig::PerContract(PerContractFeeModel {
+            commission_per_contract: d("2"),
+        }),
+    )
+    .with_spot_margin(SpotMarginConfig::new(quote(), d("3"), MarginEffect::Borrow).unwrap());
+    let mut instruments = btc_and_eth_instruments();
+    let btc_eth = spot_instrument("BTCETH", "BTC", "ETH");
+    instruments.insert(btc_eth.name_exchange.clone(), btc_eth);
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments)
+        .with_stock_borrow(Arc::new(located_at(RateSeries::constant(d(price)))))
+        .unwrap();
+    advance(&mut venue, time(1));
+    for name in ["BTCUSDT", "ETHUSDT", "BTCETH"] {
+        let _ = venue.apply_market(
+            &InstrumentNameExchange::new(name),
+            MarketObservation::new(book("1", "1.1")),
+            time(1),
+        );
+    }
+    let mut order = market_order("short", Side::Sell, "1", TimeInForce::ImmediateOrCancel);
+    order.key.instrument = instrument;
+    let outcome = venue.open_order(order);
+    (venue, outcome)
+}
+
+/// A fill whose commission exceeds its proceeds takes the rest from the balance the locate is paid
+/// from, so that balance must cover both.
+#[test]
+fn a_locate_and_what_a_fill_owes_are_paid_from_one_balance() {
+    let (venue, outcome) = sell_below_its_commission(instrument_name(), "4");
+    assert_eq!(located(&outcome.events), [d("1")]);
+    assert_eq!(free(&venue), d("0"));
+
+    let (venue, outcome) = sell_below_its_commission(instrument_name(), "4.5");
+    assert!(
+        matches!(
+            open_error(&outcome),
+            OrderError::Rejected(ApiError::BalanceInsufficient(Some(asset), _))
+                if *asset == quote()
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(free(&venue), d("5"));
+}
+
+/// Sold through an instrument quoted in another asset, the fill owes that asset, and the locate is
+/// still paid in what the stock is quoted in.
+#[test]
+fn a_locate_is_not_paid_from_what_the_fill_owes_in_another_asset() {
+    let (venue, outcome) = sell_below_its_commission(InstrumentNameExchange::new("BTCETH"), "5");
+    assert_eq!(located(&outcome.events), [d("1")]);
+    assert_eq!(free(&venue), d("0"));
+    assert_eq!(balance_now(&venue, eth()).free, d("9"));
 }
 
 /// A stock easy to borrow for now has a price of zero: its short needs no cash and reports nothing.
@@ -679,10 +773,12 @@ fn the_daily_fee_is_charged_beside_the_locate() {
         "100000",
         unpriced_fee().with_stock(instrument_name(), terms),
     );
-    assert_eq!(located(&short(&mut venue, "1").events), [d("1")]);
+    let shorted = short(&mut venue, "1");
+    assert_eq!(located(&shorted.events), [d("1")]);
     let charged = fees(&venue.advance_time(cutoffs()[0]));
     assert_eq!(charged.len(), 1);
     assert_eq!(charged[0].1.amount, d("-51"));
+    assert_ne!(charged[0].1.id, flows(&shorted.events)[0].id);
 }
 
 /// A caller's own model, which answers every locate with `answer` and has no boundary.
@@ -746,6 +842,26 @@ fn a_locate_is_used_up_beside_shares_that_need_none() {
         assert_eq!(unused(&venue), d("0"), "{answer:?}");
         let _ = cancel(&mut venue, "resting");
         assert_eq!(unused(&venue), d("0.6"), "{answer:?}");
+    }
+}
+
+/// A stock lent without a price for its locate is warned of once. One that needs no locate is not.
+#[test]
+fn an_unpriced_locate_is_warned_of_once() {
+    for (answer, expected) in [(Locate::Unpriced, 1), (Locate::NotNeeded, 0)] {
+        let mut venue = margin_market_venue("0", "100000")
+            .with_stock_borrow(Arc::new(Answering(instrument_name(), Some(answer))))
+            .unwrap();
+        let ((), logged) = warnings(|| {
+            for _ in 0..2 {
+                let _ = short(&mut venue, "1");
+            }
+        });
+        let logged = logged
+            .iter()
+            .filter(|message| message.contains("charged no locate fee"))
+            .count();
+        assert_eq!(logged, expected, "{answer:?}");
     }
 }
 
