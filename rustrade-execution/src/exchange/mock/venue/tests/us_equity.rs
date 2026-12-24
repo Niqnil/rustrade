@@ -560,6 +560,27 @@ fn an_arriving_order_values_the_stock_as_the_rest_of_the_account_is_valued() {
 }
 
 #[test]
+fn an_order_resting_on_another_stock_closes_nothing_of_this_one() {
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Buy, "300");
+    rests(&mut venue, qqq_name(), Side::Sell, "110", "50", "short");
+    // 1,000 of equity, against 1,650 for the short alone.
+    quote_at(&mut venue, spy_name(), "70", "70", 2);
+    fills(&mut venue, spy_name(), Side::Sell, "300");
+}
+
+#[test]
+fn a_price_of_zero_values_no_stock() {
+    let mut stocks = instruments();
+    let _ = stocks.remove(&option_name());
+    let mut venue = SimulatedVenue::new(&config_with("10000", finra()), stocks);
+    refused(
+        &venue.open_order(request(spy_name(), Side::Sell, "1", market_prices("0"))),
+        "cannot value spy",
+    );
+}
+
+#[test]
 fn a_flip_needs_margin_for_the_part_it_opens() {
     let mut venue = account("10000");
     fills(&mut venue, spy_name(), Side::Buy, "400");
