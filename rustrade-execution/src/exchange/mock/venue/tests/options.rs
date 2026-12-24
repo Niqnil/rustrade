@@ -2620,6 +2620,58 @@ fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
     assert_eq!(behind_others.quantity, d("2"), "and left out");
 }
 
+/// What is left of a part-filled sale is costed without counting itself: it closes the rest of the
+/// long, so it holds no shares as the short it would otherwise seem to open does.
+#[test]
+fn the_rest_of_a_part_filled_sale_that_closes_the_long_holds_no_shares() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        config.resting_liquidity = RestingLiquidity::Capped {
+            bar_share: BarShare::new(d("0.1")).unwrap(),
+        };
+    });
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "2");
+    let rested = venue.open_order(limit(option_name(), Side::Sell, "2", "2", "ask"));
+    assert!(rested.response.state.is_accepted());
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+
+    let trade = MarketTrade::new(d("2.1")).with_size(Some(d("1")));
+    let print = MarketObservation::new(traded("2.1")).with_trade(Some(trade));
+    let _ = venue.apply_market(&option_name(), print, time(3));
+
+    assert_eq!(option_position(&venue), Some(d("1")), "one of the two sold");
+    assert_eq!(totals(&venue, spy()), (d("100"), d("100")));
+}
+
+/// A held sale that rests at its release is costed behind the sales already resting: one closes the
+/// long, so this one opens a short and keeps holding the shares.
+#[test]
+fn a_held_sale_released_to_rest_behind_one_that_closes_the_long_holds_the_shares() {
+    let mut venue = driven_venue(OptionKind::Call, OptionSettlement::Physical, |config| {
+        funds("1000", "100")(config);
+        config.stale_market = StaleMarketPolicy::Wait {
+            max_age: Duration::from_secs(10),
+        };
+    });
+    feed(&mut venue, "100", "1.5", time(2));
+    buy(&mut venue, "1");
+    let closing = venue.open_order(limit(option_name(), Side::Sell, "5", "1", "ask"));
+    assert!(closing.response.state.is_accepted());
+    assert!(!venue.account.orders().holds(&option_name()));
+    advance(&mut venue, time(13));
+    let opening = venue.open_order(limit(option_name(), Side::Sell, "5", "1", "waiting"));
+    assert!(opening.response.state.is_accepted());
+    assert!(venue.account.orders().holds(&option_name()));
+
+    feed(&mut venue, "100", "1.6", time(14));
+
+    assert!(!venue.account.orders().holds(&option_name()), "released");
+    assert_eq!(venue.account.orders_open().count(), 2, "and both rest");
+    assert_eq!(option_position(&venue), Some(d("1")));
+    assert_eq!(totals(&venue, spy()), (d("100"), Decimal::ZERO));
+}
+
 /// Under `NextBar`, an option's bar at its expiry releases nothing: `apply_market` retires the
 /// option's orders as it expires, before it releases what is held. So nothing fills ahead of it.
 #[test]
