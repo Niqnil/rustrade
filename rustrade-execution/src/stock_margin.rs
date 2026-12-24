@@ -287,9 +287,9 @@ impl MarginEnforcement {
 /// here instead of by one leverage limit.
 ///
 /// Every instrument the venue trades must be quoted in the
-/// [valuation asset](Self::valuation_asset), which is the account's cash, and fees must be charged
-/// in it: the venue refuses [`SpotFeeAsset::Received`](crate::fee::SpotFeeAsset::Received). Every
-/// other asset the account holds or owes is taken for a stock.
+/// [valuation asset](Self::valuation_asset), which is the account's cash. The venue refuses
+/// [`SpotFeeAsset::Received`](crate::fee::SpotFeeAsset::Received), which takes a buy's fee out of
+/// the shares, as no US broker does. Every other asset the account holds or owes is taken for a stock.
 ///
 /// # What an order may open
 /// An order that opens or increases a position is refused if it would leave the account's equity
@@ -374,7 +374,8 @@ impl MarginEnforcement {
 /// status and level as above, cancels every open order, then closes only as much as ends the
 /// shortfall: the position whose closing frees the most of the requirement first, then the next.
 /// Each trade is sized with its spread and fee counted and rounded up to the instrument's quantity
-/// step, else to a whole share. A position that cannot end the shortfall is closed whole, even
+/// step, else to a whole share; a fee charged only from some order size can make it larger than it
+/// need be. A position that cannot end the shortfall is closed whole, even
 /// where its spread and fee cost more than closing it frees. A trade fills as a market order would on arrival, within the price band
 /// and the depth on offer, however old the market is
 /// ([`StaleMarketPolicy`](crate::fill::StaleMarketPolicy) holds orders, not these), and is reported

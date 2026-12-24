@@ -9867,8 +9867,20 @@ impl SimulatedVenue {
         if !matches!(terms.settles, Settles::Option { .. }) || !position.opposes(side) {
             return position;
         }
-        let resting: Decimal = self
-            .account
+        let resting = self.resting_quantity(instrument, side, excluding);
+        // The entry price is no part of what an option settlement reads.
+        position.after(side, resting, position.entry)
+    }
+
+    /// What the orders open on `side` of `instrument` have left to fill, but for those `excluding`
+    /// leaves out.
+    fn resting_quantity(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        excluding: impl Fn(&ClientOrderId) -> bool,
+    ) -> Decimal {
+        self.account
             .orders_open()
             .filter(|order| {
                 order.key.instrument == *instrument
@@ -9876,9 +9888,7 @@ impl SimulatedVenue {
                     && !excluding(&order.key.cid)
             })
             .map(|order| order.state.quantity_remaining(order.quantity))
-            .sum();
-        // The entry price is no part of what an option settlement reads.
-        position.after(side, resting, position.entry)
+            .sum()
     }
 
     /// Moves `instrument`'s net position by a fill, if it is cash-settled. A spot fill moves the

@@ -418,13 +418,11 @@ impl SimulatedVenue {
         let left_to_close = match spot {
             true => self.stock_left_to_close(base, order.side, left_out),
             false => {
-                let held = self
-                    .behind_resting(terms, order.instrument, order.side, position, left_out)
-                    .quantity;
-                match order.side {
-                    Side::Buy => -held,
-                    Side::Sell => held,
-                }
+                let held = match order.side {
+                    Side::Buy => -position.quantity,
+                    Side::Sell => position.quantity,
+                };
+                held - self.resting_quantity(order.instrument, order.side, left_out)
             }
         };
         if order.quantity <= left_to_close {

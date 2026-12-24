@@ -778,6 +778,41 @@ fn a_cutoff_that_cannot_value_the_account_leaves_the_day_to_the_next() {
     assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("200"))]);
 }
 
+#[test]
+fn a_stock_sold_since_the_last_cutoff_and_never_priced_again_leaves_the_call_as_it_is() {
+    let config = config_with("10000", finra().with_enforcement(call(1))).with_sessions(sessions());
+    let mut venue = account_at("10000", call(1), "2023-11-15T15:00:00Z");
+    fills(&mut venue, qqq_name(), Side::Buy, "100");
+    let _ = venue.advance_time(at("2023-11-15T20:50:00Z"));
+    let _ = set(&mut venue, spy_name(), "100", "2023-11-16T15:00:00Z");
+    let _ = set(&mut venue, qqq_name(), "100", "2023-11-16T15:00:00Z");
+    fills(&mut venue, qqq_name(), Side::Sell, "100");
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    let events = venue.advance_time(at("2023-11-16T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::MarginCall, "initial"));
+
+    let restore =
+        || SimulatedVenue::from_snapshot(&config, instruments(), venue.snapshot()).unwrap();
+    // Due, and liquidated down to twice the equity, though QQQ has no price.
+    let mut due = restore();
+    let _ = set(&mut due, spy_name(), "100", "2023-11-17T15:00:00Z");
+    let events = due.advance_time(at("2023-11-17T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::Liquidation, "initial"));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("200"))]);
+    assert!(!due.liquidation.under_way());
+
+    // Met by selling, and a later day is still checked.
+    let mut met = restore();
+    let _ = set(&mut met, spy_name(), "100", "2023-11-17T15:00:00Z");
+    fills(&mut met, spy_name(), Side::Sell, "200");
+    let events = met.advance_time(at("2023-11-17T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::MarginRestored, "initial"));
+    let _ = set(&mut met, spy_name(), "100", "2023-11-20T15:00:00Z");
+    fills(&mut met, spy_name(), Side::Buy, "1");
+    let events = met.advance_time(at("2023-11-20T20:50:00Z"));
+    assert_eq!(told(&events), says(NoticeKind::MarginCall, "initial"));
+}
+
 /// An account of 400 SPY at 99, being liquidated once SPY trades again.
 fn waiting_on_a_halt() -> SimulatedVenue {
     let mut venue = account("10000", LIQUIDATE);
@@ -827,6 +862,50 @@ fn an_account_being_liquidated_writes_no_option_but_sells_one_it_holds() {
         &market(&mut venue, option_name(), Side::Sell, "1"),
         "being liquidated",
     );
+}
+
+#[test]
+fn resting_orders_that_close_a_cfd_leave_nothing_for_another_during_a_liquidation() {
+    let cfd = InstrumentNameExchange::new("GOLD");
+    let mut instruments = instruments();
+    instruments.insert(
+        cfd.clone(),
+        Instrument {
+            name_exchange: cfd.clone(),
+            underlying: Underlying {
+                base: AssetNameExchange::new("gold"),
+                quote: usd(),
+            },
+            kind: InstrumentKind::Cfd(CfdContract {
+                contract_size: Decimal::ONE,
+                settlement_asset: usd(),
+            }),
+            ..cfd_instrument()
+        },
+    );
+    let config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments);
+    advance(&mut venue, time(1));
+    quote_at(&mut venue, spy_name(), "100", "100", 1);
+    quote_at(&mut venue, cfd.clone(), "10", "10", 1);
+    fills(&mut venue, cfd.clone(), Side::Buy, "2");
+    fills(&mut venue, spy_name(), Side::Buy, "380");
+    let halted =
+        MarketObservation::new(book("90", "90")).with_trading(Some(VenueTradingState::Halted));
+    let _ = venue.apply_market(&spy_name(), halted, time(2));
+    assert!(venue.liquidation.under_way());
+
+    rests(&mut venue, cfd.clone(), Side::Sell, "20", "1", "one");
+    rests(&mut venue, cfd.clone(), Side::Sell, "20", "1", "two");
+    let third = venue.open_order(super::options::limit(
+        cfd.clone(),
+        Side::Sell,
+        "20",
+        "1",
+        "three",
+    ));
+    refused(&third, "being liquidated");
+    refused(&market(&mut venue, cfd, Side::Buy, "1"), "being liquidated");
 }
 
 #[test]

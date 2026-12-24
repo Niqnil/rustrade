@@ -287,22 +287,26 @@ impl SimulatedVenue {
         Some(valued)
     }
 
-    /// The account against `requirement`, or `None` if a stock it holds or owes, or one of the
-    /// positions `before`, has no price yet.
+    /// The account against `requirement`, or `None` if a stock it holds or owes has no price yet,
+    /// whichever the requirement.
     ///
     /// Of the initial requirement, the account falls short only by what its trades since the
-    /// positions `before` have added.
+    /// positions `before` have added. One of those sold since has no price after a restore until it
+    /// is observed again, if it ever is, and counts for nothing until then: the account is still
+    /// left what its equity supports.
     fn standing(&self, requirement: Requirement, before: Option<&Positions>) -> Option<Standing> {
         let config = self.stock_margin()?;
         let cash = config.valuation_asset();
         let held = self.stocks_valued(config, requirement, self.stock_nets(cash))?;
-        let before = match before {
-            Some(before) => {
-                let before = before.iter().map(|(stock, net)| (stock, *net));
-                Some(self.stocks_valued(config, requirement, before)?.required)
-            }
-            None => None,
-        };
+        let before = before.map(|before| {
+            before
+                .iter()
+                .filter_map(|(stock, net)| {
+                    let mark = self.price_in(stock, cash, None)?;
+                    Some(net.abs() * per_share(config, requirement, stock, *net, mark))
+                })
+                .sum()
+        });
         let cash = self
             .account
             .balances()
@@ -663,7 +667,10 @@ impl SimulatedVenue {
 }
 
 /// The least number of `step`s, up to all of `position`, whose closing `ends` a shortfall, or all of
-/// it if none does. `ends` holds for every quantity above one it holds for.
+/// it if none does.
+///
+/// Exact while `ends` holds for every quantity above one it holds for. A fee charged only from some
+/// order size breaks that, and the quantity found may then be more than the least.
 fn least_ending(position: Decimal, step: Decimal, ends: impl Fn(Decimal) -> bool) -> Decimal {
     let Some(steps) = position.checked_div(step) else {
         return position;
