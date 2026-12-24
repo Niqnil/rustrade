@@ -624,6 +624,13 @@ fn an_account_with_no_equity_to_spare_has_no_capacity() {
     let venue = account("1999");
     assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("0")));
     assert_eq!(capacity(&venue, spy_name(), Side::Sell), Some(d("0")));
+    // At the minimum it borrows: 8,000 of stock on 2,000 of cash, or 66.66 shares short.
+    let venue = account("2000");
+    assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("6000")));
+    assert_eq!(
+        capacity(&venue, spy_name(), Side::Sell).map(|room| room.trunc_with_scale(2)),
+        Some(d("66.66"))
+    );
 
     // Every dollar backs QQQ.
     let mut venue = account("10000");
