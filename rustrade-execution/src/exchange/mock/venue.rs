@@ -4637,7 +4637,7 @@ impl SimulatedVenue {
                 &order.key.instrument,
                 side,
                 position.after(side, quantity, price),
-                Some(cid),
+                |other| other == cid,
             );
             self.settlement(
                 terms,
@@ -4795,9 +4795,10 @@ impl SimulatedVenue {
         };
 
         let mut events = Vec::with_capacity(held.len() * 4);
-        for cid in held {
+        for (at, cid) in held.iter().enumerate() {
+            let behind = &held[at + 1..];
             // Handed out by the held index with nothing in between, so this always finds it.
-            let Some(resting) = self.account.remove_order(&cid) else {
+            let Some(resting) = self.account.remove_order(cid) else {
                 continue;
             };
             // Only a limit order is held with a price: `hold_on_arrival` drops a market order's.
@@ -4812,9 +4813,9 @@ impl SimulatedVenue {
             );
             events.extend(match resting.order.price {
                 Some(limit) => {
-                    self.release_held_limit(resting, limit, release, &terms, time_exchange)
+                    self.release_held_limit(resting, behind, limit, release, &terms, time_exchange)
                 }
-                None => self.fill_held(resting, release, &terms, time_exchange),
+                None => self.fill_held(resting, behind, release, &terms, time_exchange),
             });
         }
         events
@@ -4908,6 +4909,7 @@ impl SimulatedVenue {
     /// release's price is another, so the hold is released and the fill costed afresh, as a
     /// resting CFD fill is, and an order the account can no longer afford is cancelled — see
     /// [`settle_resting`](Self::settle_resting). So is one the release's market cannot price.
+    /// `behind` names the orders the same release decides after this one.
     fn fill_held(
         &mut self,
         RestingOrder {
@@ -4916,6 +4918,7 @@ impl SimulatedVenue {
             reduce_only,
             ..
         }: RestingOrder,
+        behind: &[ClientOrderId],
         release: Release<'_>,
         terms: &InstrumentTerms,
         time_exchange: Timestamp,
@@ -4984,10 +4987,13 @@ impl SimulatedVenue {
         }
 
         // Checked again, at the price and for the size it trades: see `UsEquityMarginConfig`.
-        let proposed =
-            ProposedOrder::released(&order, reservation.as_ref(), filled_quantity, || {
-                self.margin_effect(None)
-            });
+        let proposed = ProposedOrder::released(
+            &order,
+            reservation.as_ref(),
+            behind,
+            filled_quantity,
+            || self.margin_effect(None),
+        );
         let price = clamp_to_band(side, reference, band);
         if self
             .check_stock_margin_at(
@@ -5117,6 +5123,7 @@ impl SimulatedVenue {
     /// hold is released and the order costed afresh, its fill and what it rests as one
     /// requirement, as on arrival, so an order the account can no longer afford is cancelled.
     /// Whatever joins the book is stamped `time_exchange`, which is when it joined the queue.
+    /// `behind` names the orders the same release decides after this one.
     fn release_held_limit(
         &mut self,
         RestingOrder {
@@ -5126,6 +5133,7 @@ impl SimulatedVenue {
             reduce_only,
             ..
         }: RestingOrder,
+        behind: &[ClientOrderId],
         limit: Decimal,
         release: Release<'_>,
         terms: &InstrumentTerms,
@@ -5133,14 +5141,17 @@ impl SimulatedVenue {
     ) -> Vec<UnindexedAccountEvent> {
         // Checked again, as on arrival, against the market it is released to: see
         // `UsEquityMarginConfig`.
-        let (market, _) = self.release_market(&order.key.instrument, order.side, release);
+        let (market, reference) = self.release_market(&order.key.instrument, order.side, release);
         let quantity = remaining(&order);
-        let proposed = ProposedOrder::released(&order, reservation.as_ref(), quantity, || {
-            self.margin_effect(None)
-        });
-        if self
-            .check_stock_margin(&proposed, terms, Some(&market))
-            .is_err()
+        let proposed =
+            ProposedOrder::released(&order, reservation.as_ref(), behind, quantity, || {
+                self.margin_effect(None)
+            });
+        let band = self.band_limit(&order.key.instrument, order.side);
+        if let Some((price, liquidity)) = self.estimate(&proposed, band, Some(&market), reference)
+            && self
+                .check_stock_margin_at(&proposed, terms, Some(&market), price, liquidity)
+                .is_err()
         {
             let released =
                 reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
@@ -5335,13 +5346,10 @@ impl SimulatedVenue {
                 Some((price, _)) => position.after(side, filled_quantity, *price),
                 None => position,
             };
-            let position = self.behind_resting(
-                terms,
-                &order.key.instrument,
-                side,
-                position,
-                Some(&order.key.cid),
-            );
+            let position =
+                self.behind_resting(terms, &order.key.instrument, side, position, |other| {
+                    *other == order.key.cid
+                });
             self.settlement(
                 terms,
                 position,
@@ -7286,7 +7294,7 @@ impl SimulatedVenue {
             replacing: Some(Replacing {
                 cid,
                 reservation: reservation.as_ref(),
-                released: false,
+                released_before: None,
             }),
         };
         if raised || (repriced && marketable) || unheld {
@@ -8477,6 +8485,7 @@ impl SimulatedVenue {
             &ProposedOrder::opening(&request, effect),
             band,
             market.as_ref(),
+            None,
         );
         let Some((estimate, liquidity)) = estimate else {
             let cause = self
@@ -9277,7 +9286,7 @@ impl SimulatedVenue {
                     &request.key.instrument,
                     side,
                     position.after(side, filled_quantity, fill_price),
-                    None,
+                    |_| false,
                 ),
                 side,
                 unfilled,
@@ -9531,11 +9540,15 @@ impl SimulatedVenue {
     /// Within the price band `band` sets: an order priced through it takes only a market within
     /// it, at no worse than the band's limit, and a market order fills no further than the band.
     /// One the band leaves uncrossed rests, as a maker at its own limit, as does a post-only one.
+    ///
+    /// `reference` is the price of the bar that releases a held limit order, which prices it where
+    /// the venue's [`FillModel`] cannot.
     fn estimate(
         &self,
         order: &ProposedOrder<'_>,
         band: Option<Decimal>,
         market: Option<&MarketSnapshot>,
+        reference: Option<Decimal>,
     ) -> Option<(Decimal, Liquidity)> {
         let side = order.side;
         let taker = || market.and_then(|market| self.taker_price(side, order.quantity, market));
@@ -9550,7 +9563,7 @@ impl SimulatedVenue {
             {
                 // A crossed market prices it, but a model that needs more of a book than the
                 // market has falls back to the worst price it may trade at, as on arrival.
-                let estimate = taker().unwrap_or(bound);
+                let estimate = taker().or(reference).unwrap_or(bound);
                 Some((clamp_to_limit(side, estimate, bound), Liquidity::Taker))
             }
             Some((limit, _)) => Some((limit, Liquidity::Maker)),
@@ -9788,7 +9801,7 @@ impl SimulatedVenue {
             instrument,
             side,
             self.net_position(terms, instrument),
-            None,
+            |_| false,
         )
     }
 
@@ -9796,15 +9809,15 @@ impl SimulatedVenue {
     /// [`position_behind_resting`](Self::position_behind_resting) explains. Only a position that
     /// opposes `side` moves: resting orders that only add to it change nothing an order closes.
     ///
-    /// `excluding` names an order left out of the sum: the order being costed, when it is still
-    /// on the book, so it does not count itself.
+    /// `excluding` says which orders are left out of the sum: the order being costed, when it is
+    /// still on the book, so it does not count itself.
     fn behind_resting(
         &self,
         terms: &InstrumentTerms,
         instrument: &InstrumentNameExchange,
         side: Side,
         position: NetPosition,
-        excluding: Option<&ClientOrderId>,
+        excluding: impl Fn(&ClientOrderId) -> bool,
     ) -> NetPosition {
         if !matches!(terms.settles, Settles::Option { .. }) || !position.opposes(side) {
             return position;
@@ -9815,7 +9828,7 @@ impl SimulatedVenue {
             .filter(|order| {
                 order.key.instrument == *instrument
                     && order.side == side
-                    && Some(&order.key.cid) != excluding
+                    && !excluding(&order.key.cid)
             })
             .map(|order| order.state.quantity_remaining(order.quantity))
             .sum();
@@ -12004,9 +12017,10 @@ struct Replacing<'a> {
     cid: &'a ClientOrderId,
     /// What is held against it, or `None` for one seeded through `initial_state`.
     reservation: Option<&'a Reservation>,
-    /// Whether it was held for a market and is now released to one, which decides it as an
-    /// arrival is decided, rather than amended.
-    released: bool,
+    /// For an order held for a market and now released to one, which decides it as an arrival is
+    /// decided: the orders the same release decides after it. They come behind it, so it is
+    /// decided as if they had not arrived. `None` for an amend.
+    released_before: Option<&'a [ClientOrderId]>,
 }
 
 /// The short a [`ProposedOrder`] opens or increases.
@@ -12104,11 +12118,13 @@ impl<'a> ProposedOrder<'a> {
         }
     }
 
-    /// The held `order`, `quantity` of it, as it is released to a market. `default_effect` gives
+    /// The held `order`, `quantity` of it, as it is released to a market ahead of those `behind`
+    /// it. `default_effect` gives
     /// the effect of an order nothing is held against.
     fn released(
         order: &'a OpenOrder,
         reservation: Option<&'a Reservation>,
+        behind: &'a [ClientOrderId],
         quantity: Decimal,
         default_effect: impl FnOnce() -> MarginEffect,
     ) -> Self {
@@ -12127,7 +12143,7 @@ impl<'a> ProposedOrder<'a> {
             replacing: Some(Replacing {
                 cid: &order.key.cid,
                 reservation,
-                released: true,
+                released_before: Some(behind),
             }),
         }
     }
@@ -12135,6 +12151,22 @@ impl<'a> ProposedOrder<'a> {
     /// Whether this amends the order resting under `cid`.
     fn replaces(&self, cid: &ClientOrderId) -> bool {
         self.replacing.is_some_and(|replacing| replacing.cid == cid)
+    }
+
+    /// Whether it is decided as if the order under `cid` were not there: the one it takes the
+    /// place of, or one released behind it.
+    fn leaves_out(&self, cid: &ClientOrderId) -> bool {
+        self.replaces(cid)
+            || self
+                .replacing
+                .and_then(|replacing| replacing.released_before)
+                .is_some_and(|behind| behind.contains(cid))
+    }
+
+    /// Whether it is a held order being released.
+    fn is_released(&self) -> bool {
+        self.replacing
+            .is_some_and(|replacing| replacing.released_before.is_some())
     }
 }
 

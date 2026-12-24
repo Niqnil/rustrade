@@ -2611,14 +2611,10 @@ fn the_resting_sells_an_order_is_measured_behind_leave_out_the_one_named() {
     let position = venue.net_position(&terms, &option_name());
     assert_eq!(position.quantity, d("2"));
 
-    let behind_all = venue.behind_resting(&terms, &option_name(), Side::Sell, position, None);
-    let behind_others = venue.behind_resting(
-        &terms,
-        &option_name(),
-        Side::Sell,
-        position,
-        Some(&ClientOrderId::new("ask")),
-    );
+    let behind_all = venue.behind_resting(&terms, &option_name(), Side::Sell, position, |_| false);
+    let behind_others = venue.behind_resting(&terms, &option_name(), Side::Sell, position, |cid| {
+        *cid == ClientOrderId::new("ask")
+    });
 
     assert_eq!(behind_all.quantity, d("1"), "the resting sell of 1 counted");
     assert_eq!(behind_others.quantity, d("2"), "and left out");

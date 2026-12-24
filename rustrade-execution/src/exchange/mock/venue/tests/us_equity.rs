@@ -444,6 +444,38 @@ fn a_market_order_held_for_a_bar_is_checked_again_at_the_bar_s_price() {
 }
 
 #[test]
+fn of_orders_held_for_one_bar_the_first_to_arrive_is_decided_first() {
+    let config = config_with("10000", finra())
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let traded = |events: &[UnindexedAccountEvent]| {
+        trades_in(events)
+            .iter()
+            .map(|trade| (trade.side, trade.quantity))
+            .collect::<Vec<_>>()
+    };
+
+    // Together they are all the account could buy at 100, so at 100.01 the second goes.
+    let mut venue = venue_of(&config);
+    assert!(bar(&mut venue, "100", "100", 2).is_empty());
+    fills(&mut venue, spy_name(), Side::Buy, "201");
+    fills(&mut venue, spy_name(), Side::Buy, "199");
+    let events = bar(&mut venue, "100.01", "100.01", 3);
+    assert_eq!(traded(&events), [(Side::Buy, d("201"))]);
+    assert!(unaffordable(&events));
+
+    // The first sell closes the long, so it is not refused, whatever the second would open.
+    let mut venue = venue_of(&config);
+    assert!(bar(&mut venue, "100", "100", 2).is_empty());
+    fills(&mut venue, spy_name(), Side::Buy, "100");
+    assert_eq!(trades_in(&bar(&mut venue, "100", "100", 3)).len(), 1);
+    fills(&mut venue, spy_name(), Side::Sell, "100");
+    fills(&mut venue, spy_name(), Side::Sell, "101");
+    let events = bar(&mut venue, "10", "10", 4);
+    assert_eq!(traded(&events), [(Side::Sell, d("100"))]);
+    assert!(unaffordable(&events));
+}
+
+#[test]
 fn a_limit_order_held_on_a_stale_market_is_checked_again_when_it_is_released() {
     let max_age = std::time::Duration::from_millis(5);
     let config =
@@ -462,6 +494,34 @@ fn a_limit_order_held_on_a_stale_market_is_checked_again_when_it_is_released() {
         assert_eq!(trades_in(&events).len(), usize::from(accepted));
         assert_eq!(unaffordable(&events), !accepted);
     }
+}
+
+#[test]
+fn a_limit_order_released_by_a_bar_the_model_cannot_price_is_checked_at_the_bar_s_price() {
+    /// Prices a taker from the book alone, which a bar without a spread does not have.
+    #[derive(Debug)]
+    struct BookOnly;
+    impl FillModel for BookOnly {
+        fn fill_price(&self, fill: &FillContext<'_>) -> Option<Decimal> {
+            fill.market.best_ask
+        }
+    }
+    let max_age = std::time::Duration::from_millis(5);
+    let mut config = config_with("0", finra())
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open))
+        .with_stale_market(StaleMarketPolicy::Wait { max_age });
+    config.initial_state.balances = vec![funded(usd(), d("0")), funded(qqq(), d("100"))];
+    let mut venue = venue_of(&config).with_fill_model(Arc::new(BookOnly));
+    assert!(bar(&mut venue, "100", "100", 2).is_empty());
+    advance(&mut venue, time(50));
+    rests(&mut venue, spy_name(), Side::Buy, "120", "150", "held");
+
+    // 8,900 against 5,975 at the bar's 100. At the limit it would lose 3,000 of that.
+    quote_at(&mut venue, qqq_name(), "89", "89", 51);
+    let events = bar(&mut venue, "100", "100", 52);
+    let trades = trades_in(&events);
+    assert_eq!(trades.len(), 1, "{events:?}");
+    assert_eq!(trades[0].price, d("100"));
 }
 
 #[test]
