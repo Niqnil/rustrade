@@ -1,5 +1,5 @@
-//! What a US stock margin account must keep as equity against each position: the requirement a
-//! simulated venue checks an order, and the account, against.
+//! What a US stock margin account must keep as equity against each position, and the simulated
+//! venue's configuration of such an account, [`UsEquityMarginConfig`].
 //!
 //! A requirement is a share of a position's value, which may depend on the stock's price and on
 //! which side the position is, and for a short may not fall below an amount per share.
@@ -7,9 +7,11 @@
 //! broker's own ("house") requirements are usually higher, and change: build them from
 //! [`MarginBand`]s.
 
+use crate::margin::{MarginEffect, default_auto_repay_at_cancel};
 use rust_decimal::Decimal;
-use rustrade_instrument::Side;
+use rustrade_instrument::{Side, asset::name::AssetNameExchange};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The requirement on a stock priced at [`from_price`](Self::from_price) or more, up to the next
@@ -173,6 +175,259 @@ impl StockMarginRequirement {
     }
 }
 
+/// A US stock margin account on the simulated venue: what it must keep as equity against its
+/// positions, and so what an order may open.
+///
+/// Set it as `MockExecutionConfig::spot_margin`. The venue then lends as
+/// [`SpotMarginConfig`](crate::margin::SpotMarginConfig) describes under `# What it lends, and
+/// when`, and repays as it describes under `# What it repays`, but limits an order by the rules
+/// here instead of by one leverage limit.
+///
+/// Every instrument the venue trades must be quoted in the
+/// [valuation asset](Self::valuation_asset), which is the account's cash. Every other asset the
+/// account holds or owes is taken for a stock.
+///
+/// # What an order may open
+/// An order that opens or increases a position is refused if it would leave the account's equity
+/// below its maintenance requirement. This gives the leverage FINRA Rule 4210 allows during the
+/// day: at a requirement of 25%, up to four times the equity in long stock. It applies whether or
+/// not the order needs a loan, since cash from a short sale can pay for a purchase that the
+/// account's equity cannot support.
+/// - **Equity** is cash plus the value of the stock held, less the value of the stock owed, each
+///   with its interest, at the mid of each stock's market, else its last price. A holding the
+///   venue cannot value counts as no equity. While it cannot value a stock the account owes, or
+///   the one an order would open, it refuses every order that opens a position.
+/// - **The requirement** is the sum over stocks of what
+///   [`maintenance_of`](Self::maintenance_of) requires of the position, long or short, net of
+///   what is owed.
+/// - **An order that would trade at once** counts as filled in full at the price the venue's fill
+///   model gives, before slippage, so what it pays in spread and fee lowers the equity it is
+///   checked against.
+/// - **A resting order** counts as if filled, valued at its limit price. For each stock the
+///   requirement is the greatest of: the position as it is, with its resting buys filled, and
+///   with its resting sells filled. A resting order that would close a position therefore
+///   releases nothing until it fills.
+///
+/// An order that only reduces a position is never refused for margin. One that flips a position
+/// needs margin for the part it opens. An order opens a position if the orders resting on its side
+/// already close all there is.
+///
+/// Buying an option needs its premium in full: what an order buying one to open would pay, and what
+/// resting option buys would, comes off the equity above. An amend is refused only if it leaves
+/// the account short of its requirement and by more than it was.
+///
+/// Each refusal is an [`ApiError::BalanceInsufficient`] in the valuation asset, as a live stock
+/// broker's "insufficient buying power" is.
+///
+/// [`ApiError::BalanceInsufficient`]: crate::error::ApiError::BalanceInsufficient
+///
+/// # Minimum equity
+/// An order that opens a position is refused if it needs a loan, of cash or of stock, while the
+/// account's equity is below [`minimum_equity`](Self::minimum_equity): $2,000 by default, as
+/// FINRA Rule 4210(b) sets. Below it the account can still buy with the cash it has.
+///
+/// # What it does not model
+/// - **What happens after an order is accepted.** An account whose equity falls below its
+///   requirement can open nothing more, but it is not called or liquidated, and nothing checks
+///   Regulation T's 50% at the end of the day.
+/// - **An order seeded through `initial_state`** counts against every other order, but is not
+///   itself checked when it fills.
+/// - **An exercised or assigned option** delivers its stock whatever the requirement, as the
+///   clearing house does.
+/// - **Options and CFDs held.** Their value and unrealised profit are in neither the equity nor the
+///   requirement, and the cash securing a short option still counts as equity.
+/// - **Concentration.** A broker may require more of an account holding mostly one stock. Give that
+///   stock a requirement of its own with [`with_stock_maintenance`](Self::with_stock_maintenance).
+///
+/// Serialised, amounts are decimal strings. `minimum_equity`, `maintenance` and
+/// `auto_repay_at_cancel` take their defaults when left out, and `stock_maintenance` is a map from
+/// stock to requirement, left out when empty. Deserialising refuses what the builders refuse.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(try_from = "UsEquityMarginRepr", into = "UsEquityMarginRepr")]
+pub struct UsEquityMarginConfig(UsEquityMarginRepr);
+
+/// The serialised form of a [`UsEquityMarginConfig`], before validation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+struct UsEquityMarginRepr {
+    valuation_asset: AssetNameExchange,
+    margin_effect: MarginEffect,
+    #[serde(default = "default_auto_repay_at_cancel")]
+    auto_repay_at_cancel: bool,
+    #[serde(default = "default_minimum_equity", with = "rust_decimal::serde::str")]
+    minimum_equity: Decimal,
+    #[serde(default = "StockMarginRequirement::finra_minimum")]
+    maintenance: StockMarginRequirement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stock_maintenance: BTreeMap<AssetNameExchange, StockMarginRequirement>,
+}
+
+/// FINRA Rule 4210(b)'s minimum equity for a margin account, in dollars.
+fn default_minimum_equity() -> Decimal {
+    Decimal::from(2_000)
+}
+
+/// Why a [`UsEquityMarginConfig`] was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum UsEquityMarginConfigError {
+    /// A negative minimum equity.
+    #[error("US equity margin minimum_equity {0} is negative")]
+    NegativeMinimumEquity(Decimal),
+    /// A maintenance requirement with a rate of zero, which would lend without limit.
+    #[error(
+        "US equity margin maintenance{} has a rate of zero from a price of {from_price}, which \
+         would lend without limit",
+        .stock.as_ref().map(|stock| format!(" of {stock}")).unwrap_or_default()
+    )]
+    #[non_exhaustive]
+    ZeroRate {
+        /// The stock whose requirement it is, or `None` for the one every other stock has.
+        stock: Option<AssetNameExchange>,
+        /// Where the band with the rate starts.
+        from_price: Decimal,
+    },
+}
+
+impl UsEquityMarginConfig {
+    /// A US stock margin account whose cash is `valuation_asset`, applying `margin_effect` to each
+    /// order that does not carry its own, with FINRA's minimums:
+    /// [`StockMarginRequirement::finra_minimum`] of every stock, and $2,000 of equity to borrow.
+    ///
+    /// The effect has no default, so that a configuration says whether the venue may take on debt
+    /// for an order. Brokers usually lend without being asked, which is
+    /// [`MarginEffect::Borrow`].
+    pub fn new(valuation_asset: AssetNameExchange, margin_effect: MarginEffect) -> Self {
+        Self(UsEquityMarginRepr {
+            valuation_asset,
+            margin_effect,
+            auto_repay_at_cancel: default_auto_repay_at_cancel(),
+            minimum_equity: default_minimum_equity(),
+            maintenance: StockMarginRequirement::finra_minimum(),
+            stock_maintenance: BTreeMap::new(),
+        })
+    }
+
+    /// This configuration, repaying a loan its order no longer needs when `auto_repay_at_cancel`
+    /// is true, the default, and leaving it owed when false. See
+    /// [`SpotMarginConfig::with_auto_repay_at_cancel`].
+    ///
+    /// [`SpotMarginConfig::with_auto_repay_at_cancel`]:
+    ///     crate::margin::SpotMarginConfig::with_auto_repay_at_cancel
+    #[must_use]
+    pub fn with_auto_repay_at_cancel(mut self, auto_repay_at_cancel: bool) -> Self {
+        self.0.auto_repay_at_cancel = auto_repay_at_cancel;
+        self
+    }
+
+    /// This configuration, lending nothing to open a position while the account's equity is below
+    /// `minimum_equity`. Zero for no minimum.
+    ///
+    /// # Errors
+    /// [`UsEquityMarginConfigError::NegativeMinimumEquity`] if `minimum_equity` is negative.
+    pub fn with_minimum_equity(
+        mut self,
+        minimum_equity: Decimal,
+    ) -> Result<Self, UsEquityMarginConfigError> {
+        self.0.minimum_equity = minimum_equity;
+        Self::try_from(self.0)
+    }
+
+    /// This configuration, requiring `maintenance` of every stock without a requirement of its own,
+    /// in place of FINRA's minimum: a broker's house requirement.
+    ///
+    /// # Errors
+    /// [`UsEquityMarginConfigError::ZeroRate`] if any band's rate is zero.
+    pub fn with_maintenance(
+        mut self,
+        maintenance: StockMarginRequirement,
+    ) -> Result<Self, UsEquityMarginConfigError> {
+        self.0.maintenance = maintenance;
+        Self::try_from(self.0)
+    }
+
+    /// This configuration, requiring `maintenance` of `stock`, whatever every other stock has.
+    /// Replaces any requirement `stock` had of its own.
+    ///
+    /// # Errors
+    /// [`UsEquityMarginConfigError::ZeroRate`] if any band's rate is zero.
+    pub fn with_stock_maintenance(
+        mut self,
+        stock: AssetNameExchange,
+        maintenance: StockMarginRequirement,
+    ) -> Result<Self, UsEquityMarginConfigError> {
+        self.0.stock_maintenance.insert(stock, maintenance);
+        Self::try_from(self.0)
+    }
+
+    /// The account's cash, which equity and requirements are valued in.
+    pub fn valuation_asset(&self) -> &AssetNameExchange {
+        &self.0.valuation_asset
+    }
+
+    /// The effect of an order whose request carries none.
+    pub fn margin_effect(&self) -> MarginEffect {
+        self.0.margin_effect
+    }
+
+    /// Whether a loan its order no longer needs is repaid. See
+    /// [`with_auto_repay_at_cancel`](Self::with_auto_repay_at_cancel).
+    pub fn auto_repay_at_cancel(&self) -> bool {
+        self.0.auto_repay_at_cancel
+    }
+
+    /// The least equity the account may have and still borrow to open a position. See
+    /// [`with_minimum_equity`](Self::with_minimum_equity).
+    pub fn minimum_equity(&self) -> Decimal {
+        self.0.minimum_equity
+    }
+
+    /// The maintenance requirement of `stock`: its own, else the one every other stock has.
+    pub fn maintenance_of(&self, stock: &AssetNameExchange) -> &StockMarginRequirement {
+        self.0
+            .stock_maintenance
+            .get(stock)
+            .unwrap_or(&self.0.maintenance)
+    }
+
+    /// Every asset this configuration names.
+    pub(crate) fn assets(&self) -> impl Iterator<Item = &AssetNameExchange> {
+        std::iter::once(&self.0.valuation_asset).chain(self.0.stock_maintenance.keys())
+    }
+}
+
+impl TryFrom<UsEquityMarginRepr> for UsEquityMarginConfig {
+    type Error = UsEquityMarginConfigError;
+
+    fn try_from(repr: UsEquityMarginRepr) -> Result<Self, Self::Error> {
+        if repr.minimum_equity < Decimal::ZERO {
+            return Err(UsEquityMarginConfigError::NegativeMinimumEquity(
+                repr.minimum_equity,
+            ));
+        }
+        let requirements = std::iter::once((None, &repr.maintenance)).chain(
+            repr.stock_maintenance
+                .iter()
+                .map(|(stock, requirement)| (Some(stock), requirement)),
+        );
+        for (stock, StockMarginRequirement { long, short }) in requirements {
+            let mut bands = long.bands().iter().chain(short.bands());
+            if let Some(band) = bands.find(|band| band.rate.is_zero()) {
+                return Err(UsEquityMarginConfigError::ZeroRate {
+                    stock: stock.cloned(),
+                    from_price: band.from_price,
+                });
+            }
+        }
+        Ok(Self(repr))
+    }
+}
+
+impl From<UsEquityMarginConfig> for UsEquityMarginRepr {
+    fn from(config: UsEquityMarginConfig) -> Self {
+        config.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test code: panics on bad input are acceptable
 mod tests {
@@ -260,6 +515,98 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<StockMarginRequirement>(&json).unwrap(),
             finra
+        );
+    }
+
+    fn asset(name: &str) -> AssetNameExchange {
+        AssetNameExchange::new(name)
+    }
+
+    fn flat(long: Decimal, short: Decimal) -> StockMarginRequirement {
+        let schedule = |rate| MarginSchedule::new(vec![MarginBand::new(dec!(0), rate)]).unwrap();
+        StockMarginRequirement {
+            long: schedule(long),
+            short: schedule(short),
+        }
+    }
+
+    #[test]
+    fn a_configuration_defaults_to_finra_s_minimums() {
+        let config = UsEquityMarginConfig::new(asset("usd"), MarginEffect::Borrow);
+        assert_eq!(config.minimum_equity(), dec!(2000));
+        assert_eq!(
+            config.maintenance_of(&asset("aapl")),
+            &StockMarginRequirement::finra_minimum()
+        );
+        assert!(config.auto_repay_at_cancel());
+        assert_eq!(
+            serde_json::from_str::<UsEquityMarginConfig>(
+                r#"{"valuation_asset":"usd","margin_effect":"borrow"}"#
+            )
+            .unwrap(),
+            config,
+            "what is left out takes its default"
+        );
+    }
+
+    #[test]
+    fn a_stock_s_own_requirement_replaces_the_account_s() {
+        let config = UsEquityMarginConfig::new(asset("usd"), MarginEffect::NoSideEffect)
+            .with_maintenance(flat(dec!(0.3), dec!(0.4)))
+            .unwrap()
+            .with_stock_maintenance(asset("gme"), flat(dec!(1), dec!(3)))
+            .unwrap()
+            .with_minimum_equity(dec!(0))
+            .unwrap()
+            .with_auto_repay_at_cancel(false);
+        assert_eq!(
+            config.maintenance_of(&asset("aapl")),
+            &flat(dec!(0.3), dec!(0.4))
+        );
+        assert_eq!(
+            config.maintenance_of(&asset("gme")),
+            &flat(dec!(1), dec!(3))
+        );
+        assert_eq!(config.margin_effect(), MarginEffect::NoSideEffect);
+        assert!(!config.auto_repay_at_cancel());
+        assert_eq!(
+            config.assets().collect::<Vec<_>>(),
+            [&asset("usd"), &asset("gme")]
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UsEquityMarginConfig>(&json).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn a_configuration_that_lends_without_limit_is_refused() {
+        use UsEquityMarginConfigError::{NegativeMinimumEquity, ZeroRate};
+        let config = UsEquityMarginConfig::new(asset("usd"), MarginEffect::Borrow);
+        assert_eq!(
+            config.clone().with_minimum_equity(dec!(-1)),
+            Err(NegativeMinimumEquity(dec!(-1)))
+        );
+        for requirement in [flat(dec!(0), dec!(1)), flat(dec!(1), dec!(0))] {
+            assert_eq!(
+                config.clone().with_maintenance(requirement.clone()),
+                Err(ZeroRate {
+                    stock: None,
+                    from_price: dec!(0)
+                })
+            );
+            let error = config
+                .clone()
+                .with_stock_maintenance(asset("gme"), requirement)
+                .unwrap_err();
+            assert!(error.to_string().contains("maintenance of gme"), "{error}");
+        }
+        assert!(
+            serde_json::from_str::<UsEquityMarginConfig>(
+                r#"{"valuation_asset":"usd","margin_effect":"borrow","minimum_equity":"-1"}"#
+            )
+            .is_err()
         );
     }
 }

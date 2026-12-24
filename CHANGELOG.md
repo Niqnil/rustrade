@@ -210,6 +210,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not say how much there is to borrow. Not modelled: the separate request for a locate that some
   brokers require before the order. **Breaking:** `Reservation` has a new public field, `located`:
   give `None` when building one.
+- **A US stock margin account on a simulated venue** (`rustrade-execution`, `rustrade`, #911). Give
+  the new `UsEquityMarginConfig` to `MockExecutionConfig::with_spot_margin`. An order that opens or
+  increases a position is refused, with `BalanceInsufficient`, if it would leave the account's
+  equity below its maintenance requirement, with every resting order counted as if filled: up to
+  four times the equity in long stock at FINRA's 25%. An order that only reduces a position is never
+  refused for margin. Below an equity of $2,000, which can be set, the account borrows nothing to
+  open a position. The requirements are FINRA Rule 4210's minimums
+  (`StockMarginRequirement::finra_minimum`) unless given a broker's own, by price band, side and
+  stock. Every instrument must be quoted in the account's cash. A `SimStart` below its requirement
+  is refused with the new `SimStartError::BelowMaintenance`. Not modelled: margin calls and
+  liquidation of such an account, Regulation T's 50% at the end of the day, concentration, and
+  options requirements.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request
@@ -408,7 +420,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING: `MockExecutionConfig::spot_margin` holds a `SpotMarginRegime`** (`rustrade-execution`,
   #911), so that a simulated margin account can follow rules other than a crypto venue's.
   `SpotMarginRegime::Cross` holds today's `SpotMarginConfig`, whose behaviour is unchanged.
-  `with_spot_margin` takes either. Code that sets the field wraps the configuration with `.into()`,
+  `SpotMarginRegime::UsEquity` holds a `UsEquityMarginConfig` (see Added). `with_spot_margin` takes
+  a regime or either configuration. Code that sets the field wraps the configuration with `.into()`,
   and code that reads it calls `cross` or `into_cross`. Serialised, the configuration now sits under
   its regime's name: `"spot_margin": {"cross": {..}}`.
 - **BREAKING: `ShortabilityTable::new` takes how to describe an instrument it has no entry for**

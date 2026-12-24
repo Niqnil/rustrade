@@ -106,11 +106,10 @@ impl SimulatedVenue {
         time_exchange: Timestamp,
         events: &mut Vec<UnindexedAccountEvent>,
     ) {
-        let Some(config) = self.spot_margin.as_ref() else {
+        let Some(config) = self.spot_margin.as_ref().and_then(SpotMarginRegime::cross) else {
             return;
         };
-        let SpotMarginRegime::Cross(cross) = config;
-        let Some(liquidation) = cross.liquidation() else {
+        let Some(liquidation) = config.liquidation() else {
             return;
         };
         let valuation = config.valuation_asset().clone();
@@ -662,6 +661,7 @@ impl SimulatedVenue {
     fn debt_in(&self) -> Decimal {
         self.spot_margin
             .as_ref()
+            .and_then(SpotMarginRegime::cross)
             // The ratios weight only equity, so either check values the debt alike.
             .and_then(|config| self.valued(config, MarginCheck::Liquidation, None, Prices::Current))
             .map_or(Decimal::ZERO, |valued| valued.debt)
@@ -685,7 +685,7 @@ impl SimulatedVenue {
 }
 
 /// What a spot settlement's credit delivers, in the asset it receives.
-fn delivered(credit: &Credit) -> Decimal {
+pub(super) fn delivered(credit: &Credit) -> Decimal {
     match credit {
         Credit::Delivery(delivery) => delivery.amount,
         Credit::PaidBack(_) => Decimal::ZERO,

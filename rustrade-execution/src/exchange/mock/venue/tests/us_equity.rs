@@ -1,0 +1,668 @@
+//! What a US stock margin account lets an order open: the maintenance requirement each opening
+//! order is checked against, and what is never refused.
+
+use super::{
+    amend::{amend_of, price},
+    options::{
+        balance, config as option_config, driven_instruments, limit, option_name, spy,
+        spy_instrument, spy_name, usd,
+    },
+    *,
+};
+use crate::{
+    exchange::mock::venue::{NotQuotedInCash, VenueConfigError, VenueRestoreError},
+    order::amend::AmendPatch,
+    stock_margin::{MarginBand, MarginSchedule, StockMarginRequirement, UsEquityMarginConfig},
+};
+use rustrade_instrument::instrument::kind::option::{OptionKind, OptionSettlement};
+
+fn qqq() -> AssetNameExchange {
+    AssetNameExchange::new("qqq")
+}
+
+fn qqq_name() -> InstrumentNameExchange {
+    InstrumentNameExchange::new("QQQ")
+}
+
+/// SPY, a call on it, and QQQ.
+fn instruments() -> FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>> {
+    let mut instruments = driven_instruments(OptionKind::Call, OptionSettlement::Physical);
+    let spy = spy_instrument();
+    instruments.insert(
+        qqq_name(),
+        Instrument {
+            name_internal: InstrumentNameInternal::new("qqq"),
+            name_exchange: qqq_name(),
+            underlying: Underlying {
+                base: qqq(),
+                quote: usd(),
+            },
+            ..spy
+        },
+    );
+    instruments
+}
+
+/// FINRA's minimums, $2,000 to borrow, lending unasked.
+fn finra() -> UsEquityMarginConfig {
+    UsEquityMarginConfig::new(usd(), MarginEffect::Borrow)
+}
+
+fn config_with(cash: &str, margin: UsEquityMarginConfig) -> MockExecutionConfig {
+    option_config(cash, FeeModelConfig::default()).with_spot_margin(margin)
+}
+
+/// Sets `instrument` trading at `bid` and `ask` at `time(at)`.
+fn quote_at(
+    venue: &mut SimulatedVenue,
+    instrument: InstrumentNameExchange,
+    bid: &str,
+    ask: &str,
+    at: i64,
+) {
+    let _ = venue.apply_market(
+        &instrument,
+        MarketObservation::new(book(bid, ask)),
+        time(at),
+    );
+}
+
+/// A venue under `config` with every stock at 100 and the call at 5, neither with a spread.
+fn venue_of(config: &MockExecutionConfig) -> SimulatedVenue {
+    let mut venue = SimulatedVenue::new_market_driven(config, instruments());
+    advance(&mut venue, time(1));
+    quote_at(&mut venue, spy_name(), "100", "100", 1);
+    quote_at(&mut venue, qqq_name(), "100", "100", 1);
+    quote_at(&mut venue, option_name(), "5", "5", 1);
+    venue
+}
+
+/// An account of `cash` under [`finra`], on [`venue_of`].
+fn account(cash: &str) -> SimulatedVenue {
+    venue_of(&config_with(cash, finra()))
+}
+
+fn market(
+    venue: &mut SimulatedVenue,
+    instrument: InstrumentNameExchange,
+    side: Side,
+    quantity: &str,
+) -> OpenOutcome {
+    let mut order = request(instrument, side, quantity, None);
+    order.key.cid = ClientOrderId::new(format!("{side}-{quantity}-{}", venue.order_sequence));
+    venue.open_order(order)
+}
+
+#[track_caller]
+fn fills(
+    venue: &mut SimulatedVenue,
+    instrument: InstrumentNameExchange,
+    side: Side,
+    quantity: &str,
+) {
+    let outcome = market(venue, instrument, side, quantity);
+    assert!(
+        outcome.response.state.is_accepted(),
+        "{side} {quantity}: {:?}",
+        outcome.response.state
+    );
+}
+
+#[track_caller]
+fn rests(
+    venue: &mut SimulatedVenue,
+    instrument: InstrumentNameExchange,
+    side: Side,
+    price: &str,
+    quantity: &str,
+    cid: &str,
+) {
+    let outcome = venue.open_order(limit(instrument, side, price, quantity, cid));
+    assert!(
+        outcome.response.state.is_accepted(),
+        "{side} {quantity} at {price}: {:?}",
+        outcome.response.state
+    );
+}
+
+/// Asserts `outcome` refused its order for the account's margin, in its cash, with `why` in the
+/// reason, and moved nothing.
+#[track_caller]
+fn refused(outcome: &OpenOutcome, why: &str) {
+    match &outcome.response.state {
+        OrderState::Inactive(InactiveOrderState::OpenFailed(OrderError::Rejected(
+            ApiError::BalanceInsufficient(Some(asset), reason),
+        ))) => {
+            assert_eq!(*asset, usd());
+            assert!(reason.contains(why), "{reason}");
+        }
+        other => panic!("expected a margin refusal, got: {other:?}"),
+    }
+    assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+}
+
+const REQUIREMENT: &str = "maintenance requirement";
+
+#[test]
+fn a_buy_may_take_long_stock_to_four_times_the_equity() {
+    let mut venue = account("10000");
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "400.01"),
+        "an equity of 10000 usd against a maintenance requirement of 10000.25",
+    );
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    assert_eq!(venue.account.borrowed(&usd()), d("30000"));
+
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "0.01"),
+        REQUIREMENT,
+    );
+    // The limit is the account's, not the stock's.
+    refused(
+        &market(&mut venue, qqq_name(), Side::Buy, "0.01"),
+        REQUIREMENT,
+    );
+}
+
+#[test]
+fn a_short_is_held_to_its_own_requirement() {
+    let mut venue = account("10000");
+    // 30% of 100 a share.
+    refused(
+        &market(&mut venue, spy_name(), Side::Sell, "333.4"),
+        REQUIREMENT,
+    );
+    fills(&mut venue, spy_name(), Side::Sell, "333");
+    assert_eq!(venue.account.borrowed(&spy()), d("333"));
+    refused(
+        &market(&mut venue, spy_name(), Side::Sell, "1"),
+        REQUIREMENT,
+    );
+}
+
+#[test]
+fn cash_from_a_short_does_not_pay_for_what_the_equity_cannot_support() {
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Sell, "300");
+    assert_eq!(balance(&venue, usd()).free, d("40000"));
+
+    // Needs no loan, but 9,000 of the 10,000 already backs the short.
+    refused(
+        &market(&mut venue, qqq_name(), Side::Buy, "41"),
+        "an equity of 10000 usd against a maintenance requirement of 10025",
+    );
+    fills(&mut venue, qqq_name(), Side::Buy, "40");
+    assert_eq!(venue.account.borrowed(&usd()), Decimal::ZERO);
+}
+
+#[test]
+fn a_stock_s_own_requirement_decides_what_it_may_be_bought_with() {
+    let whole = MarginSchedule::new(vec![MarginBand::new(d("0"), d("1"))]).unwrap();
+    let margin = finra()
+        .with_stock_maintenance(
+            qqq(),
+            StockMarginRequirement {
+                long: whole.clone(),
+                short: whole,
+            },
+        )
+        .unwrap();
+    let mut venue = venue_of(&config_with("10000", margin));
+
+    refused(
+        &market(&mut venue, qqq_name(), Side::Buy, "101"),
+        REQUIREMENT,
+    );
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+}
+
+#[test]
+fn the_spread_and_fee_an_order_pays_lower_the_equity_it_is_checked_against() {
+    // Bought at 101 and worth 100: 10,000 less a share's loss each is what 25 a share needs.
+    let mut venue = account("10000");
+    quote_at(&mut venue, spy_name(), "99", "101", 2);
+    refused(&market(&mut venue, spy_name(), Side::Buy, "385"), "9615");
+    fills(&mut venue, spy_name(), Side::Buy, "384");
+
+    // Sold at 99 and worth 100, against 30 a share.
+    let mut venue = account("10000");
+    quote_at(&mut venue, spy_name(), "99", "101", 2);
+    refused(&market(&mut venue, spy_name(), Side::Sell, "323"), "9677");
+    fills(&mut venue, spy_name(), Side::Sell, "322");
+
+    // 1% of 40,000.
+    let mut config = config_with("10000", finra());
+    config.fee_model = FeeModelConfig::Percentage(PercentageFeeModel::new(d("0.01")));
+    let mut venue = venue_of(&config);
+    refused(&market(&mut venue, spy_name(), Side::Buy, "400"), "9600");
+}
+
+#[test]
+fn a_fee_taken_in_another_asset_counts_too() {
+    let mut config = config_with("10000", finra())
+        .with_fee_asset(FeeAssetConfig::new(qqq(), Decimal::ZERO).unwrap());
+    config.fee_model = FeeModelConfig::Percentage(PercentageFeeModel::new(d("0.01")));
+    config.initial_state.balances.push(funded(qqq(), d("10")));
+    let mut venue = venue_of(&config);
+    // An equity of 11,000 less the fee, against 250 for QQQ and 25 a share.
+    refused(&market(&mut venue, spy_name(), Side::Buy, "424"), "10576");
+    fills(&mut venue, spy_name(), Side::Buy, "412");
+}
+
+#[test]
+fn a_resting_order_that_opens_counts_as_if_filled_at_its_limit() {
+    let mut venue = account("10000");
+    // 9,000 at 25% of 90.
+    rests(&mut venue, spy_name(), Side::Buy, "90", "400", "spy");
+    refused(
+        &venue.open_order(limit(qqq_name(), Side::Buy, "90", "45", "over")),
+        "requirement of 10012.5",
+    );
+    refused(
+        &market(&mut venue, qqq_name(), Side::Buy, "41"),
+        REQUIREMENT,
+    );
+    rests(&mut venue, qqq_name(), Side::Buy, "90", "44", "qqq");
+
+    // A sell short rests at 30% of its limit.
+    let mut venue = account("10000");
+    refused(
+        &venue.open_order(limit(spy_name(), Side::Sell, "110", "304", "over")),
+        "requirement of 10032",
+    );
+    rests(&mut venue, spy_name(), Side::Sell, "110", "303", "spy");
+}
+
+#[test]
+fn a_stock_s_resting_buys_and_sells_are_not_added_together() {
+    let mut venue = account("10000");
+    rests(&mut venue, spy_name(), Side::Buy, "90", "400", "buy");
+    // 9,900 were it alone, against the buy's 9,000: only one side can be the position.
+    rests(&mut venue, spy_name(), Side::Sell, "110", "300", "sell");
+    refused(
+        &venue.open_order(limit(spy_name(), Side::Sell, "110", "4", "over")),
+        "requirement of 10032",
+    );
+}
+
+#[test]
+fn a_resting_order_that_closes_releases_nothing_until_it_fills() {
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    rests(&mut venue, spy_name(), Side::Sell, "110", "400", "exit");
+    refused(&market(&mut venue, qqq_name(), Side::Buy, "1"), REQUIREMENT);
+    // The resting sell already closes the whole position, so this one would open a short.
+    refused(
+        &venue.open_order(limit(spy_name(), Side::Sell, "120", "300", "again")),
+        REQUIREMENT,
+    );
+}
+
+#[test]
+fn an_order_that_only_reduces_is_never_refused_for_margin() {
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    quote_at(&mut venue, spy_name(), "70", "80", 2);
+    refused(
+        &market(&mut venue, spy_name(), Side::Sell, "500"),
+        "below the minimum of 2000",
+    );
+    rests(&mut venue, spy_name(), Side::Sell, "110", "100", "exit");
+    fills(&mut venue, spy_name(), Side::Sell, "300");
+
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Sell, "300");
+    quote_at(&mut venue, spy_name(), "140", "140", 2);
+    // It costs 2,000 more than the account's cash, which the venue lends below its minimum equity.
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "301"),
+        "below the minimum of 2000",
+    );
+    fills(&mut venue, spy_name(), Side::Buy, "300");
+    assert_eq!(venue.account.borrowed(&usd()), d("2000"));
+}
+
+#[test]
+fn a_flip_needs_margin_for_the_part_it_opens() {
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Buy, "400");
+    refused(
+        &market(&mut venue, spy_name(), Side::Sell, "734"),
+        "requirement of 10020",
+    );
+    fills(&mut venue, spy_name(), Side::Sell, "733");
+}
+
+#[test]
+fn an_account_below_the_minimum_equity_borrows_nothing_to_open() {
+    let mut venue = account("1999");
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "20"),
+        "an equity of 1999 usd is below the minimum of 2000",
+    );
+    refused(&market(&mut venue, spy_name(), Side::Sell, "1"), "minimum");
+    // Paid for with cash.
+    fills(&mut venue, spy_name(), Side::Buy, "19");
+
+    let mut venue = account("2000");
+    fills(&mut venue, spy_name(), Side::Buy, "21");
+    let mut venue = venue_of(&config_with(
+        "1000",
+        finra().with_minimum_equity(d("1000")).unwrap(),
+    ));
+    fills(&mut venue, spy_name(), Side::Buy, "40");
+}
+
+#[test]
+fn an_order_that_may_not_borrow_is_refused_for_its_balance() {
+    let mut venue = venue_of(&config_with(
+        "10000",
+        UsEquityMarginConfig::new(usd(), MarginEffect::NoSideEffect),
+    ));
+    let outcome = market(&mut venue, spy_name(), Side::Buy, "500");
+    assert!(insufficient_reason(&outcome).starts_with("Available Balance"));
+    fills(&mut venue, spy_name(), Side::Buy, "100");
+}
+
+#[test]
+fn an_option_s_premium_comes_off_the_equity() {
+    // The short needs 9,000 of the 10,000, and a contract costs 500.
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Sell, "300");
+    refused(
+        &market(&mut venue, option_name(), Side::Buy, "3"),
+        "an equity of 8500 usd against a maintenance requirement of 9000",
+    );
+    fills(&mut venue, option_name(), Side::Buy, "1");
+    fills(&mut venue, option_name(), Side::Buy, "1");
+    // Selling one is not refused, and gives its premium back.
+    fills(&mut venue, option_name(), Side::Sell, "1");
+
+    // A resting buy's premium counts as paid.
+    let mut venue = account("10000");
+    rests(&mut venue, option_name(), Side::Buy, "4", "10", "call");
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "241"),
+        "an equity of 6000 usd against a maintenance requirement of 6025",
+    );
+    fills(&mut venue, spy_name(), Side::Buy, "240");
+}
+
+#[test]
+fn buying_back_a_short_option_is_not_refused_for_margin() {
+    let mut config = config_with("10000", finra());
+    config.initial_state.balances = vec![funded(usd(), d("10000")), funded(spy(), d("100"))];
+    let mut venue = venue_of(&config);
+    fills(&mut venue, option_name(), Side::Sell, "1");
+    fills(&mut venue, qqq_name(), Side::Sell, "600");
+    quote_at(&mut venue, qqq_name(), "110", "110", 2);
+
+    refused(
+        &market(&mut venue, option_name(), Side::Buy, "2"),
+        REQUIREMENT,
+    );
+    fills(&mut venue, option_name(), Side::Buy, "1");
+}
+
+/// Amends the SPY order resting under `cid`.
+fn amend(venue: &mut SimulatedVenue, cid: &str, patch: AmendPatch) -> AmendOutcome {
+    let request = amend_of(venue, spy_name(), cid, patch);
+    venue.amend_order(request)
+}
+
+/// Why an amend was refused for the account's margin, or `None` if it was made.
+fn amend_refusal(outcome: AmendOutcome) -> Option<String> {
+    match outcome.response.state {
+        Ok(_) => None,
+        Err(OrderError::Rejected(ApiError::BalanceInsufficient(Some(_), reason))) => Some(reason),
+        Err(other) => panic!("expected a margin refusal, got: {other:?}"),
+    }
+}
+
+#[test]
+fn an_amend_is_refused_only_when_it_leaves_the_account_shorter() {
+    let quantity = |quantity: &str| AmendPatch::default().with_quantity(d(quantity));
+    let mut venue = account("10000");
+    fills(&mut venue, qqq_name(), Side::Buy, "40");
+    rests(&mut venue, spy_name(), Side::Buy, "90", "400", "spy");
+
+    // The order as it was does not count beside the order as amended.
+    for (patch, required) in [
+        (quantity("401"), "requirement of 10022.5"),
+        (price("91"), "requirement of 10100"),
+        // Through the market, so it would fill.
+        (price("101"), "requirement of 11000"),
+    ] {
+        let reason = amend_refusal(amend(&mut venue, "spy", patch)).expect("a refusal");
+        assert!(reason.contains(required), "{reason}");
+    }
+
+    // QQQ's fall leaves 9,000 against 9,900: the order may shrink, not grow.
+    quote_at(&mut venue, qqq_name(), "75", "75", 2);
+    assert_eq!(
+        amend_refusal(amend(&mut venue, "spy", quantity("399"))),
+        None
+    );
+    assert!(amend_refusal(amend(&mut venue, "spy", quantity("400"))).is_some());
+    assert_eq!(amend_refusal(amend(&mut venue, "spy", price("89"))), None);
+}
+
+#[test]
+fn an_account_owing_a_stock_with_no_price_opens_nothing() {
+    let mut config = config_with("10000", finra());
+    config.initial_state.balances.push(AssetBalance::new(
+        qqq(),
+        Balance::new_margin(d("0"), d("0"), d("1"), d("0")),
+        time(0),
+    ));
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments());
+    advance(&mut venue, time(1));
+    quote_at(&mut venue, spy_name(), "100", "100", 1);
+
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "1"),
+        "owes a stock this venue cannot value",
+    );
+    // A stock with no price itself is not opened either, even at a limit.
+    let mut venue =
+        SimulatedVenue::new_market_driven(&config_with("10000", finra()), instruments());
+    advance(&mut venue, time(1));
+    refused(
+        &venue.open_order(limit(qqq_name(), Side::Buy, "100", "1", "blind")),
+        "cannot value qqq",
+    );
+}
+
+fn capacity(
+    venue: &SimulatedVenue,
+    instrument: InstrumentNameExchange,
+    side: Side,
+) -> Option<Decimal> {
+    venue
+        .borrow_capacity(&instrument, side)
+        .unwrap()
+        .borrowable_now
+}
+
+#[test]
+fn the_borrow_capacity_is_the_loan_behind_the_largest_order_accepted() {
+    type Setup = fn(&mut SimulatedVenue);
+    let cases: [(Setup, &str, &str); 7] = [
+        // 40,000 of stock on 10,000 of cash; 333.33 shares short.
+        (|_| {}, "30000", "333.33"),
+        // Holding 100: the rest of the 40,000; sold, then 333.33 short.
+        (
+            |venue| fills(venue, spy_name(), Side::Buy, "100"),
+            "30000",
+            "333.33",
+        ),
+        // Short 100: bought back out of the 20,000 of cash, then 40,000 long.
+        (
+            |venue| fills(venue, spy_name(), Side::Sell, "100"),
+            "30000",
+            "233.33",
+        ),
+        // 2,500 backs QQQ, whose 10,000 took all the cash.
+        (
+            |venue| fills(venue, qqq_name(), Side::Buy, "100"),
+            "30000",
+            "250",
+        ),
+        // A resting buy takes 2,250 of the equity, and holds 9,000 of the cash.
+        (
+            |venue| rests(venue, spy_name(), Side::Buy, "90", "100", "rest"),
+            "30000",
+            "333.33",
+        ),
+        // A resting sell takes 3,300, and has borrowed 100.
+        (
+            |venue| rests(venue, spy_name(), Side::Sell, "110", "100", "rest"),
+            "30000",
+            "223.33",
+        ),
+        // A resting option buy takes 4,000 of both.
+        (
+            |venue| rests(venue, option_name(), Side::Buy, "4", "10", "rest"),
+            "18000",
+            "200",
+        ),
+    ];
+    for (index, (setup, buy, sell)) in cases.into_iter().enumerate() {
+        for (side, expected) in [(Side::Buy, buy), (Side::Sell, sell)] {
+            let mut venue = account("10000");
+            setup(&mut venue);
+            let room = capacity(&venue, spy_name(), side).expect("every stock has a price");
+            assert_eq!(
+                room.trunc_with_scale(2),
+                d(expected),
+                "case {index}, {side}"
+            );
+
+            // What the account has free goes first, at a price of 100 a share.
+            let (asset, per_share) = match side {
+                Side::Buy => (usd(), d("100")),
+                Side::Sell => (spy(), d("1")),
+            };
+            let most = ((venue.account.free(&asset) + room) / per_share).trunc_with_scale(2);
+            refused(
+                &market(
+                    &mut venue,
+                    spy_name(),
+                    side,
+                    &(most + d("0.01")).to_string(),
+                ),
+                REQUIREMENT,
+            );
+            fills(&mut venue, spy_name(), side, &most.to_string());
+        }
+    }
+}
+
+#[test]
+fn an_account_with_no_equity_to_spare_has_no_capacity() {
+    // Below the minimum equity.
+    let venue = account("1999");
+    assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("0")));
+    assert_eq!(capacity(&venue, spy_name(), Side::Sell), Some(d("0")));
+
+    // Every dollar backs QQQ.
+    let mut venue = account("10000");
+    fills(&mut venue, qqq_name(), Side::Buy, "400");
+    assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("0")));
+    assert_eq!(capacity(&venue, spy_name(), Side::Sell), Some(d("0")));
+
+    // Below its requirement.
+    quote_at(&mut venue, qqq_name(), "95", "95", 2);
+    assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("0")));
+    assert_eq!(capacity(&venue, qqq_name(), Side::Buy), Some(d("0")));
+
+    // QQQ's fall leaves 2,362.5 for SPY. Whatever that bought, the sells resting on SPY would
+    // still open more than it backs.
+    let mut venue = account("10000");
+    rests(&mut venue, spy_name(), Side::Sell, "110", "200", "rest");
+    fills(&mut venue, qqq_name(), Side::Buy, "130");
+    quote_at(&mut venue, qqq_name(), "55", "55", 2);
+    assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("0")));
+    refused(
+        &market(&mut venue, spy_name(), Side::Buy, "94"),
+        REQUIREMENT,
+    );
+}
+
+#[test]
+fn a_call_is_kept_for_exercise_on_what_the_account_may_borrow() {
+    use crate::expiry::{ExpiryAnchor, ExpirySellOut};
+    // Exercising one takes 10,000 of cash for 100 shares, on a tenth of a contract's premium.
+    for (cash, kept) in [("4000", true), ("2900", false)] {
+        let mut config = config_with(cash, finra());
+        config.expiry_sell_out = Some(ExpirySellOut::new(ExpiryAnchor::BeforeExpiry(
+            std::time::Duration::from_secs(10),
+        )));
+        let mut venue = venue_of(&config);
+        fills(&mut venue, option_name(), Side::Buy, "1");
+        quote_at(&mut venue, spy_name(), "120", "120", 50);
+        quote_at(&mut venue, option_name(), "20", "20", 50);
+
+        let sold = venue
+            .advance_time(time(90))
+            .iter()
+            .any(|event| matches!(event.kind, AccountEventKind::Trade(_)));
+        assert_eq!(sold, !kept, "{cash}");
+    }
+}
+
+#[test]
+fn an_instrument_quoted_in_another_asset_is_refused_when_the_venue_is_built() {
+    let mut foreign = instruments();
+    for (name, base) in [("ZZZ", "zzz"), ("VOD", "vod")] {
+        foreign.insert(
+            InstrumentNameExchange::new(name),
+            Instrument {
+                name_internal: InstrumentNameInternal::new(base),
+                name_exchange: InstrumentNameExchange::new(name),
+                underlying: Underlying {
+                    base: AssetNameExchange::new(base),
+                    quote: AssetNameExchange::new("gbp"),
+                },
+                ..spy_instrument()
+            },
+        );
+    }
+    let expected = NotQuotedInCash {
+        instrument: InstrumentNameExchange::new("VOD"),
+        quote: AssetNameExchange::new("gbp"),
+        cash: usd(),
+    };
+    let config = config_with("10000", finra());
+    assert_eq!(
+        SimulatedVenue::try_new(&config, foreign.clone()).err(),
+        Some(VenueConfigError::NotQuotedInCash(expected.clone()))
+    );
+
+    // A cross margin account may trade them, and its snapshot is not restored as this one's.
+    let cross = option_config("10000", FeeModelConfig::default())
+        .with_spot_margin(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+    let snapshot = SimulatedVenue::new(&cross, foreign.clone()).snapshot();
+    assert_eq!(
+        SimulatedVenue::from_snapshot(&config, foreign, snapshot).err(),
+        Some(VenueRestoreError::NotQuotedInCash(expected))
+    );
+}
+
+#[test]
+fn a_venue_priced_by_each_request_values_the_stock_at_the_order_s_own_market() {
+    let mut instruments = instruments();
+    let _ = instruments.remove(&option_name());
+    let config = config_with("10000", finra());
+    let mut venue = SimulatedVenue::new(&config, instruments);
+    let mut buy = |instrument: InstrumentNameExchange, quantity: &str| {
+        let mut order = request(instrument, Side::Buy, quantity, market_prices("100"));
+        order.key.cid = ClientOrderId::new(quantity);
+        venue.open_order(order)
+    };
+
+    refused(&buy(spy_name(), "401"), "requirement of 10025");
+    assert!(buy(spy_name(), "300").response.state.is_accepted());
+    // Nothing prices SPY now, so it counts as no equity beside the 20,000 owed.
+    refused(&buy(qqq_name(), "1"), "an equity of -20000 usd is below");
+}

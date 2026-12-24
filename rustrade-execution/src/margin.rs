@@ -14,8 +14,10 @@ use crate::order::{
     Order,
     state::{ActiveOrderState, InactiveOrderState, OrderState, UnindexedOrderState},
 };
+use crate::stock_margin::UsEquityMarginConfig;
 use derive_more::Constructor;
 use fnv::FnvHashMap;
+use itertools::Either;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -774,7 +776,7 @@ impl From<SpotMarginConfig> for SpotMarginRepr {
 
 /// The rules a simulated spot margin account follows: what it may borrow, and what it must keep.
 ///
-/// Serialised under the regime's name, `{"cross": {..}}`.
+/// Serialised under the regime's name: `{"cross": {..}}` or `{"us_equity": {..}}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -782,6 +784,8 @@ pub enum SpotMarginRegime {
     /// A cross margin account as a crypto venue runs one: one leverage limit over the account's
     /// equity.
     Cross(SpotMarginConfig),
+    /// A US stock margin account as a broker runs one: a maintenance requirement on each position.
+    UsEquity(UsEquityMarginConfig),
 }
 
 impl From<SpotMarginConfig> for SpotMarginRegime {
@@ -790,11 +794,18 @@ impl From<SpotMarginConfig> for SpotMarginRegime {
     }
 }
 
+impl From<UsEquityMarginConfig> for SpotMarginRegime {
+    fn from(config: UsEquityMarginConfig) -> Self {
+        Self::UsEquity(config)
+    }
+}
+
 impl SpotMarginRegime {
     /// The configuration of a [`Cross`](Self::Cross) account, or `None` for any other.
     pub fn cross(&self) -> Option<&SpotMarginConfig> {
         match self {
             Self::Cross(config) => Some(config),
+            Self::UsEquity(_) => None,
         }
     }
 
@@ -802,6 +813,15 @@ impl SpotMarginRegime {
     pub fn into_cross(self) -> Option<SpotMarginConfig> {
         match self {
             Self::Cross(config) => Some(config),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// The configuration of a [`UsEquity`](Self::UsEquity) account, or `None` for any other.
+    pub fn us_equity(&self) -> Option<&UsEquityMarginConfig> {
+        match self {
+            Self::Cross(_) => None,
+            Self::UsEquity(config) => Some(config),
         }
     }
 
@@ -809,6 +829,7 @@ impl SpotMarginRegime {
     pub fn valuation_asset(&self) -> &AssetNameExchange {
         match self {
             Self::Cross(config) => config.valuation_asset(),
+            Self::UsEquity(config) => config.valuation_asset(),
         }
     }
 
@@ -816,6 +837,7 @@ impl SpotMarginRegime {
     pub fn margin_effect(&self) -> MarginEffect {
         match self {
             Self::Cross(config) => config.margin_effect(),
+            Self::UsEquity(config) => config.margin_effect(),
         }
     }
 
@@ -824,6 +846,7 @@ impl SpotMarginRegime {
     pub fn auto_repay_at_cancel(&self) -> bool {
         match self {
             Self::Cross(config) => config.auto_repay_at_cancel(),
+            Self::UsEquity(config) => config.auto_repay_at_cancel(),
         }
     }
 
@@ -831,6 +854,7 @@ impl SpotMarginRegime {
     pub fn min_borrow(&self, asset: &AssetNameExchange) -> Decimal {
         match self {
             Self::Cross(config) => config.min_borrow(asset),
+            Self::UsEquity(_) => Decimal::ZERO,
         }
     }
 
@@ -838,13 +862,15 @@ impl SpotMarginRegime {
     pub fn max_borrow(&self, asset: &AssetNameExchange) -> Option<Decimal> {
         match self {
             Self::Cross(config) => config.max_borrow(asset),
+            Self::UsEquity(_) => None,
         }
     }
 
     /// Every asset this regime names, possibly more than once.
     pub(crate) fn assets(&self) -> impl Iterator<Item = &AssetNameExchange> {
         match self {
-            Self::Cross(config) => config.assets(),
+            Self::Cross(config) => Either::Left(config.assets()),
+            Self::UsEquity(config) => Either::Right(config.assets()),
         }
     }
 }

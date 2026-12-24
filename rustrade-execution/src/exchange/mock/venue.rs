@@ -104,12 +104,13 @@ mod session;
 mod snapshot;
 mod spot_pairs;
 mod taker_pricing;
+mod us_equity;
 
 use queue::{Meets, Standing};
 
 pub use config::{
     AssetSource, AssetSpelledTwice, ExpiryRule, ExpiryRuleUnplaceable, InvalidOrderRules,
-    VenueConfigError,
+    NotQuotedInCash, VenueConfigError,
 };
 pub use corporate_action::{
     CorporateActionOutcome, CorporateActionRefusal, CorporateActionResponse,
@@ -406,7 +407,8 @@ pub enum VenueRegime {
 /// # Spot margin
 /// By default this venue is a cash account: a spot order must be paid for with what the account
 /// holds, so a sell of base it lacks is refused. Configured with
-/// [`MockExecutionConfig::spot_margin`], it is a cross margin account instead. An order's
+/// [`MockExecutionConfig::spot_margin`], it is a margin account instead, following the rules of one
+/// [`SpotMarginRegime`]: a crypto venue's cross margin, or a US stock broker's. An order's
 /// [`MarginEffect`] (its request's, else the configuration's) decides what it does to the loans: a
 /// `Borrow` is lent the shortfall of the asset it pays with when the venue accepts it, or that
 /// asset's configured minimum borrow if it is more, and the venue holds the loan against it and
@@ -414,7 +416,9 @@ pub enum VenueRegime {
 /// loans, interest first, from what its fill delivers; a `NoSideEffect` does neither. Every
 /// balance then reports its loan in [`Balance::margin`], and the account's
 /// holding of an asset is its `total` less what it owes. See
-/// [`SpotMarginConfig`] for how much it lends and what it does not model.
+/// [`SpotMarginConfig`] for how much a cross margin account lends and what it does not model, and
+/// [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig) for what a stock margin
+/// account's order may open.
 ///
 /// A restatement whose loan differs from the one last reported for its asset is followed at once
 /// by an [`AccountEventKind::MarginDebt`] stating the new debt, at the restatement's time, as a
@@ -1486,6 +1490,8 @@ impl SimulatedVenue {
     /// - [`VenueConfigError::OrderRules`] if [`MockExecutionConfig::order_rules`] gives rules for
     ///   an instrument the venue does not trade, or a rule whose minimum is above its maximum: see
     ///   [`InvalidOrderRules`].
+    /// - [`VenueConfigError::NotQuotedInCash`] if it sets a US stock margin account and an
+    ///   instrument is not quoted in its cash.
     pub fn try_new(
         config: &MockExecutionConfig,
         instruments: FnvHashMap<InstrumentNameExchange, Instrument<ExchangeId, AssetNameExchange>>,
@@ -1544,6 +1550,7 @@ impl SimulatedVenue {
                 .map(|balance| &balance.asset),
         ))?;
         config::check_order_rules(&config.order_rules, &instruments)?;
+        config::check_stocks_quoted_in_cash(config, &instruments)?;
         let positions = seeded_positions(&config.initial_state, &instruments)?;
         let mut account = AccountState::try_from(config.initial_state.clone())?;
         if config.spot_margin.is_some() {
@@ -3279,7 +3286,8 @@ impl SimulatedVenue {
     }
 
     /// The most a margin account may borrow of the asset `debit` pays with, for an arrival on an
-    /// instrument with `terms`: see [`SpotMarginConfig`]'s `# How much it lends`.
+    /// instrument with `terms`: see [`SpotMarginConfig`]'s `# How much it lends`. A
+    /// [`UsEquity`](SpotMarginRegime::UsEquity) account lends whatever the debit lacks.
     ///
     /// Zero unless spot margin lends, the order's `effect` is [`Borrow`](MarginEffect::Borrow),
     /// the instrument is spot, no liquidation is under way, and `free` falls short of the debit,
@@ -3305,13 +3313,22 @@ impl SimulatedVenue {
             return Decimal::ZERO;
         }
 
-        let priced = market.map(|market| (&terms.underlying, market));
-        // A debt this venue cannot value could be any size, so it lends nothing more.
-        self.leverage_room(config, &debit.asset, priced)
-            .unwrap_or(Decimal::ZERO)
+        match config {
+            SpotMarginRegime::Cross(config) => {
+                let priced = market.map(|market| (&terms.underlying, market));
+                // A debt this venue cannot value could be any size, so it lends nothing more.
+                self.leverage_room(config, &debit.asset, priced)
+                    .unwrap_or(Decimal::ZERO)
+            }
+            // `check_stock_margin` has decided whether the account may hold what the order opens,
+            // and whether it may borrow at all, so an order it accepted is lent what it lacks.
+            SpotMarginRegime::UsEquity(_) => {
+                debit.settled + debit.reserved - self.account.free(&debit.asset)
+            }
+        }
     }
 
-    /// How much more of `asset` the leverage limit of `regime` lets this account borrow, whatever
+    /// How much more of `asset` the leverage limit of `config` lets this account borrow, whatever
     /// order would borrow it: `(max_leverage − 1) · equity − debt`, never negative, in units of
     /// `asset`. See [`SpotMarginConfig`]'s `# How much it lends`.
     ///
@@ -3323,17 +3340,16 @@ impl SimulatedVenue {
     /// current ones. See [`SpotMarginConfig`]'s `# Borrow price window`.
     fn leverage_room(
         &self,
-        regime: &SpotMarginRegime,
+        config: &SpotMarginConfig,
         asset: &AssetNameExchange,
         priced: Option<(&Underlying<AssetNameExchange>, &MarketSnapshot)>,
     ) -> Option<Decimal> {
-        let SpotMarginRegime::Cross(config) = regime;
         let room = |prices: Prices<'_>| {
             // The asset being borrowed: owed, under the window, whatever the account owes now.
             let asset_price =
                 self.price_of(asset, config.valuation_asset(), priced, prices, true)?;
             let Valued { equity, debt } =
-                self.valued(regime, MarginCheck::Borrow, priced, prices)?;
+                self.valued(config, MarginCheck::Borrow, priced, prices)?;
 
             let headroom = (config.max_leverage() - Decimal::ONE) * equity - debt;
             // `price_of` never values an asset at zero, so the division is safe.
@@ -3420,7 +3436,7 @@ impl SimulatedVenue {
     /// account alike but for the ratios and the borrow price window.
     fn valued(
         &self,
-        config: &SpotMarginRegime,
+        config: &SpotMarginConfig,
         check: MarginCheck,
         priced: Option<(&Underlying<AssetNameExchange>, &MarketSnapshot)>,
         prices: Prices<'_>,
@@ -6282,6 +6298,10 @@ impl SimulatedVenue {
     /// A sell borrows `instrument`'s base asset, a buy its quote asset, which the result names.
     /// [`borrowable_now`](BorrowCapacity::borrowable_now) is the lesser of what the leverage limit
     /// and the asset's borrow cap leave, as [`SpotMarginConfig`]'s `# How much it lends` says.
+    /// For a [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig) account it is the
+    /// loan behind the largest order its requirements allow in `instrument`, one that trades at the
+    /// mid, else the last price, with no fee. An order that pays a spread or a fee may borrow
+    /// slightly less.
     /// For a sell it is also no more than a [`ShortabilityProvider`] leaves to borrow now, and zero
     /// for an instrument the provider says is not shortable. A short-sale restriction leaves it as
     /// it is, since a sell priced above the bid may still borrow. So does the fee a
@@ -6369,7 +6389,12 @@ impl SimulatedVenue {
             true => Some(Decimal::ZERO),
             false => self
                 .values_every_holding(config.valuation_asset())
-                .then(|| self.leverage_room(config, asset, None))
+                .then(|| match config {
+                    SpotMarginRegime::Cross(config) => self.leverage_room(config, asset, None),
+                    SpotMarginRegime::UsEquity(config) => {
+                        self.stock_room(config, &terms.underlying.base, side)
+                    }
+                })
                 .flatten()
                 .map(|room| limit_room.map_or(room, |limit| limit.min(room))),
         };
@@ -7193,25 +7218,28 @@ impl SimulatedVenue {
         // order that holds nothing, one seeded through `initial_state`, takes its hold only now,
         // and may borrow it, so any amend of it asks.
         let unheld = reservation.is_none() && matches!(terms.settles, Settles::Spot);
+        let proposed = ProposedOrder {
+            instrument,
+            exchange: order.key.exchange,
+            side: order.side,
+            kind: order.kind,
+            price: amended.price,
+            quantity: amended.quantity - filled,
+            post_only,
+            effect: reservation
+                .as_ref()
+                .map_or_else(|| self.margin_effect(None), |held| held.effect),
+            replacing: Some(Replacing {
+                cid,
+                reservation: reservation.as_ref(),
+            }),
+        };
         if raised || (repriced && marketable) || unheld {
-            let sale = ShortSale {
-                instrument,
-                exchange: order.key.exchange,
-                side: order.side,
-                kind: order.kind,
-                price: amended.price,
-                quantity: amended.quantity - filled,
-                effect: reservation
-                    .as_ref()
-                    .map_or_else(|| self.margin_effect(None), |held| held.effect),
-                replacing: Some(Replacing {
-                    cid,
-                    reservation: reservation.as_ref(),
-                }),
-            };
-            self.check_shortability(&sale, &terms, Some(&market))
+            self.check_shortability(&proposed, &terms, Some(&market))
                 .map_err(UnindexedOrderError::Rejected)?;
         }
+        self.check_stock_margin(&proposed, &terms, Some(&market))
+            .map_err(UnindexedOrderError::Rejected)?;
 
         let candidate = Order {
             price: amended.price,
@@ -7880,9 +7908,13 @@ impl SimulatedVenue {
             );
         }
 
-        // Before anything touches the ledger: a refused short leaves no trace on it.
-        let sale = ShortSale::opening(&request, self.margin_effect(request.state.margin_effect));
-        if let Err(error) = self.check_shortability(&sale, &terms, market.as_ref()) {
+        // Before anything touches the ledger: a refused order leaves no trace on it.
+        let proposed =
+            ProposedOrder::opening(&request, self.margin_effect(request.state.margin_effect));
+        if let Err(error) = self
+            .check_shortability(&proposed, &terms, market.as_ref())
+            .and_then(|()| self.check_stock_margin(&proposed, &terms, market.as_ref()))
+        {
             return (build_open_order_err_response(request, error), None);
         }
 
@@ -8383,40 +8415,15 @@ impl SimulatedVenue {
             OrderKind::Limit => request.state.price,
             _ => None,
         };
-        let post_only = matches!(
-            request.state.time_in_force,
-            TimeInForce::GoodUntilCancelled { post_only: true }
-        );
-
-        // The price the order would fill at now, unslipped: the hold is an estimate, released and
-        // costed afresh when the order is released, so it takes no draw from the slippage stream.
-        let taker_estimate =
-            || market.and_then(|market| self.taker_price(side, request.state.quantity, &market));
-        // Decided within the price band, as the release will decide it: an order priced through
-        // the band takes only a market within it, at no worse than the band's limit, and a market
-        // order fills no further than the band. One the band leaves uncrossed rests, as a maker at
-        // its own limit.
+        // Decided within the price band, as the release will decide it.
         let band = self.band_limit(&request.key.instrument, side);
-        let (estimate, liquidity) =
-            match limit.map(|limit| (limit, clamp_to_band(side, limit, band))) {
-                Some((_, bound))
-                    if !post_only && market.is_some_and(|market| crosses(side, bound, &market)) =>
-                {
-                    // A crossed market prices it, but a model that needs more of a book than the
-                    // market has falls back to the worst price it may trade at, as on arrival.
-                    let estimate = taker_estimate().unwrap_or(bound);
-                    (
-                        Some(clamp_to_limit(side, estimate, bound)),
-                        Liquidity::Taker,
-                    )
-                }
-                Some((limit, _)) => (Some(limit), Liquidity::Maker),
-                None => (
-                    taker_estimate().map(|estimate| clamp_to_band(side, estimate, band)),
-                    Liquidity::Taker,
-                ),
-            };
-        let Some(estimate) = estimate else {
+        let effect = self.margin_effect(request.state.margin_effect);
+        let estimate = self.estimate(
+            &ProposedOrder::opening(&request, effect),
+            band,
+            market.as_ref(),
+        );
+        let Some((estimate, liquidity)) = estimate else {
             let cause = self
                 .split_unobserved(&request.key.instrument)
                 .or_else(|| {
@@ -8449,7 +8456,6 @@ impl SimulatedVenue {
         );
 
         let debit = settlement.reserved();
-        let effect = self.margin_effect(request.state.margin_effect);
         let Rested {
             committed,
             charges,
@@ -8672,7 +8678,7 @@ impl SimulatedVenue {
     /// A short is measured as if every resting sell had filled, so that one this venue has already
     /// accepted on the book counts. An amended order is measured at what it would have left to fill
     /// once amended.
-    fn short_opened(&self, sale: &ShortSale<'_>, terms: &InstrumentTerms) -> Option<Short> {
+    fn short_opened(&self, sale: &ProposedOrder<'_>, terms: &InstrumentTerms) -> Option<Short> {
         if sale.side != Side::Sell {
             return None;
         }
@@ -8801,7 +8807,7 @@ impl SimulatedVenue {
     /// on.
     fn check_shortability(
         &self,
-        sale: &ShortSale<'_>,
+        sale: &ProposedOrder<'_>,
         terms: &InstrumentTerms,
         market: Option<&MarketSnapshot>,
     ) -> Result<(), UnindexedApiError> {
@@ -9461,6 +9467,40 @@ impl SimulatedVenue {
         market: &MarketSnapshot,
     ) -> Option<Decimal> {
         self.fill_model.price(side, quantity, market)
+    }
+
+    /// The price `order` would trade at if the venue decided it now, unslipped, and whether as a
+    /// taker, or `None` for an order without a limit that nothing prices. An estimate, so it takes
+    /// no draw from the slippage stream.
+    ///
+    /// Within the price band `band` sets: an order priced through it takes only a market within
+    /// it, at no worse than the band's limit, and a market order fills no further than the band.
+    /// One the band leaves uncrossed rests, as a maker at its own limit, as does a post-only one.
+    fn estimate(
+        &self,
+        order: &ProposedOrder<'_>,
+        band: Option<Decimal>,
+        market: Option<&MarketSnapshot>,
+    ) -> Option<(Decimal, Liquidity)> {
+        let side = order.side;
+        let taker = || market.and_then(|market| self.taker_price(side, order.quantity, market));
+        let limit = match order.kind {
+            OrderKind::Limit => Some(order.price?),
+            _ => None,
+        };
+        match limit.map(|limit| (limit, clamp_to_band(side, limit, band))) {
+            Some((_, bound))
+                if !order.post_only
+                    && market.is_some_and(|market| crosses(side, bound, market)) =>
+            {
+                // A crossed market prices it, but a model that needs more of a book than the
+                // market has falls back to the worst price it may trade at, as on arrival.
+                let estimate = taker().unwrap_or(bound);
+                Some((clamp_to_limit(side, estimate, bound), Liquidity::Taker))
+            }
+            Some((limit, _)) => Some((limit, Liquidity::Maker)),
+            None => taker().map(|price| (clamp_to_band(side, price, band), Liquidity::Taker)),
+        }
     }
 
     /// What is left to take at the best price on the far side of `side`, where a feed says.
@@ -10636,8 +10676,7 @@ enum MarginCheck {
 
 impl MarginCheck {
     /// The fraction of `asset`'s positive net that counts as equity for this check.
-    fn collateral_ratio(self, regime: &SpotMarginRegime, asset: &AssetNameExchange) -> Decimal {
-        let SpotMarginRegime::Cross(config) = regime;
+    fn collateral_ratio(self, config: &SpotMarginConfig, asset: &AssetNameExchange) -> Decimal {
         match self {
             Self::Borrow => config.borrow_collateral_ratio(asset),
             Self::Liquidation => config.liquidation_collateral_ratio(asset),
@@ -11883,9 +11922,10 @@ struct Unaffordable {
     insufficient: BalanceInsufficient,
 }
 
-/// A sale [`check_shortability`](SimulatedVenue::check_shortability) judges: an arriving
-/// order, or a resting one as an amend would leave it.
-struct ShortSale<'a> {
+/// An order the venue decides whether to accept: an arriving one, or a resting one as an amend
+/// would leave it. What [`check_shortability`](SimulatedVenue::check_shortability) and
+/// [`check_stock_margin`](SimulatedVenue::check_stock_margin) judge.
+struct ProposedOrder<'a> {
     instrument: &'a InstrumentNameExchange,
     exchange: ExchangeId,
     side: Side,
@@ -11893,14 +11933,15 @@ struct ShortSale<'a> {
     price: Option<Decimal>,
     /// What the order has left to fill.
     quantity: Decimal,
+    post_only: bool,
     /// What the order does to a margin account's loans, resolved from its request and the venue's
     /// default.
     effect: MarginEffect,
-    /// The resting order this sale amends.
+    /// The resting order this one amends.
     replacing: Option<Replacing<'a>>,
 }
 
-/// The resting order a [`ShortSale`] amends, which the order as amended takes the place of.
+/// The resting order a [`ProposedOrder`] amends, which the order as amended takes the place of.
 #[derive(Clone, Copy)]
 struct Replacing<'a> {
     cid: &'a ClientOrderId,
@@ -11908,7 +11949,7 @@ struct Replacing<'a> {
     reservation: Option<&'a Reservation>,
 }
 
-/// The short a [`ShortSale`] opens or increases.
+/// The short a [`ProposedOrder`] opens or increases.
 enum Short {
     /// It sells what the account was already lent, so the lender is asked for nothing.
     AlreadyLent,
@@ -11982,7 +12023,7 @@ fn lendable(shortability: &Shortability, now: Timestamp) -> Result<Option<Decima
     }
 }
 
-impl<'a> ShortSale<'a> {
+impl<'a> ProposedOrder<'a> {
     fn opening(
         request: &'a OrderRequestOpen<ExchangeId, InstrumentNameExchange>,
         effect: MarginEffect,
@@ -11994,12 +12035,16 @@ impl<'a> ShortSale<'a> {
             kind: request.state.kind,
             price: request.state.price,
             quantity: request.state.quantity,
+            post_only: matches!(
+                request.state.time_in_force,
+                TimeInForce::GoodUntilCancelled { post_only: true }
+            ),
             effect,
             replacing: None,
         }
     }
 
-    /// Whether this sale amends the order resting under `cid`.
+    /// Whether this amends the order resting under `cid`.
     fn replaces(&self, cid: &ClientOrderId) -> bool {
         self.replacing.is_some_and(|replacing| replacing.cid == cid)
     }
@@ -24952,5 +24997,6 @@ mod tests {
     mod session_close;
     mod snapshot;
     mod stock_borrow;
+    mod us_equity;
     mod venue_options;
 }

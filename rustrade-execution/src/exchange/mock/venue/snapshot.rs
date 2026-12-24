@@ -3,7 +3,7 @@
 use super::price_window::PriceWindow;
 use super::{
     NetPosition, SimulatedVenue, VenueRegime,
-    config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules},
+    config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules, NotQuotedInCash},
     liquidation::LiquidationState,
 };
 use crate::{
@@ -304,6 +304,11 @@ pub enum VenueRestoreError {
     /// be enforced as given, as [`try_new`](SimulatedVenue::try_new) refuses.
     #[error(transparent)]
     OrderRules(#[from] InvalidOrderRules),
+
+    /// An instrument is not quoted in the cash of the configuration's US stock margin account, as
+    /// [`try_new`](SimulatedVenue::try_new) refuses.
+    #[error(transparent)]
+    NotQuotedInCash(#[from] NotQuotedInCash),
 }
 
 impl FormatVersion for SimulatedVenueSnapshot {
@@ -504,6 +509,8 @@ impl SimulatedVenue {
     ///   cannot be placed for an option, as [`try_new`](Self::try_new) refuses.
     /// - [`VenueRestoreError::OrderRules`] if `config`'s order rules cannot be enforced, as
     ///   [`try_new`](Self::try_new) refuses.
+    /// - [`VenueRestoreError::NotQuotedInCash`] if `config` sets a US stock margin account and an
+    ///   instrument is not quoted in its cash.
     ///
     /// # Cost
     /// The slippage stream is resumed by drawing again every value the snapshot's venue drew, one
@@ -601,6 +608,7 @@ impl SimulatedVenue {
                 .chain(snapshot.reported_debt.iter().map(|(asset, _)| asset)),
         ))?;
         config::check_order_rules(&config.order_rules, &instruments)?;
+        config::check_stocks_quoted_in_cash(config, &instruments)?;
         if let Some((short, _)) = snapshot.positions.iter().find(|(name, position)| {
             matches!(
                 &instruments[name].kind,

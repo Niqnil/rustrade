@@ -171,7 +171,10 @@ pub use stock_borrow::{
     StockBorrowError, StockBorrowFee, StockBorrowModel, StockBorrowTerms, StockBorrowTermsError,
 };
 pub mod stock_margin;
-pub use stock_margin::{MarginBand, MarginSchedule, MarginScheduleError, StockMarginRequirement};
+pub use stock_margin::{
+    MarginBand, MarginSchedule, MarginScheduleError, StockMarginRequirement, UsEquityMarginConfig,
+    UsEquityMarginConfigError,
+};
 pub mod stored;
 // Only the venue clients' tests assert on logged lines.
 #[cfg(all(
