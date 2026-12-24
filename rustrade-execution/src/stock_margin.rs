@@ -17,6 +17,7 @@ use thiserror::Error;
 /// The requirement on a stock priced at [`from_price`](Self::from_price) or more, up to the next
 /// band of its [`MarginSchedule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct MarginBand {
     /// The lowest price the band applies at.
     #[serde(with = "rust_decimal::serde::str")]
@@ -98,6 +99,9 @@ impl MarginSchedule {
     /// The equity required for each share of a stock priced at `price`.
     ///
     /// A price below zero is required what a price of zero is.
+    ///
+    /// # Panics
+    /// If the band's rate times `price` is more than a [`Decimal`] holds.
     pub fn per_share(&self, price: Decimal) -> Decimal {
         let price = price.max(Decimal::ZERO);
         // The first band starts at zero, so one always applies.
@@ -134,7 +138,27 @@ impl From<MarginSchedule> for Vec<MarginBand> {
 ///
 /// A short's requirement is equity beyond the proceeds of the sale, which the account holds as
 /// cash against the shares it owes: Regulation T's 150% of a short sale is a rate of 0.5 here.
+///
+/// A broker's house requirement, by price band (these figures are made up):
+/// ```
+/// use rust_decimal_macros::dec;
+/// use rustrade_execution::stock_margin::{MarginBand, MarginSchedule, StockMarginRequirement};
+///
+/// let house = StockMarginRequirement::new(
+///     // All of a stock below $3, else 30%.
+///     MarginSchedule::new(vec![
+///         MarginBand::new(dec!(0), dec!(1)),
+///         MarginBand::new(dec!(3), dec!(0.3)),
+///     ])?,
+///     // The greater of 40% and $5 a share.
+///     MarginSchedule::new(vec![MarginBand::new(dec!(0), dec!(0.4)).with_per_share(dec!(5))])?,
+/// );
+/// assert_eq!(house.long.per_share(dec!(100)), dec!(30));
+/// assert_eq!(house.short.per_share(dec!(10)), dec!(5));
+/// # Ok::<(), rustrade_execution::stock_margin::MarginScheduleError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct StockMarginRequirement {
     /// The requirement on shares held.
     pub long: MarginSchedule,
@@ -143,6 +167,11 @@ pub struct StockMarginRequirement {
 }
 
 impl StockMarginRequirement {
+    /// `long` of shares held, and `short` of shares owed.
+    pub fn new(long: MarginSchedule, short: MarginSchedule) -> Self {
+        Self { long, short }
+    }
+
     /// The maintenance minimums of FINRA Rule 4210(c): 25% of a long; of a short, the greater of
     /// 30% and $5 a share at $5 or more, and the greater of 100% and $2.50 a share below that.
     pub fn finra_minimum() -> Self {
@@ -165,7 +194,10 @@ impl StockMarginRequirement {
     }
 
     /// The equity a position of `shares` must be backed by at `price`, held for
-    /// [`Side::Buy`] and owed for [`Side::Sell`].
+    /// [`Side::Buy`] and owed for [`Side::Sell`]. `shares` is a size, never negative.
+    ///
+    /// # Panics
+    /// If the requirement is more than a [`Decimal`] holds.
     pub fn required(&self, side: Side, shares: Decimal, price: Decimal) -> Decimal {
         let schedule = match side {
             Side::Buy => &self.long,
@@ -208,6 +240,13 @@ impl StockMarginRequirement {
 ///   with its resting sells filled. A resting order that would close a position therefore
 ///   releases nothing until it fills.
 ///
+/// - **A held order** ([`MarketOrderTiming::NextBar`], a stale market, a halt or a closed session)
+///   is checked when it arrives and again when it is released, at the price it then meets. One the
+///   account can no longer support is cancelled with [`EndReason::InsufficientFunds`].
+///
+/// [`MarketOrderTiming::NextBar`]: crate::fill::MarketOrderTiming::NextBar
+/// [`EndReason::InsufficientFunds`]: crate::order::state::EndReason::InsufficientFunds
+///
 /// An order that only reduces a position is never refused for margin. One that flips a position
 /// needs margin for the part it opens. An order opens a position if the orders resting on its side
 /// already close all there is.
@@ -230,6 +269,9 @@ impl StockMarginRequirement {
 /// - **What happens after an order is accepted.** An account whose equity falls below its
 ///   requirement can open nothing more, but it is not called or liquidated, and nothing checks
 ///   Regulation T's 50% at the end of the day.
+/// - **What a resting order's fill costs beyond its limit.** Its fee is not counted while it rests,
+///   nor what it loses against the mid, so the fill of one accepted at the limit of what the
+///   account supports can leave the account below its requirement.
 /// - **An order seeded through `initial_state`** counts against every other order, but is not
 ///   itself checked when it fills.
 /// - **An exercised or assigned option** delivers its stock whatever the requirement, as the
@@ -241,13 +283,15 @@ impl StockMarginRequirement {
 ///
 /// Serialised, amounts are decimal strings. `minimum_equity`, `maintenance` and
 /// `auto_repay_at_cancel` take their defaults when left out, and `stock_maintenance` is a map from
-/// stock to requirement, left out when empty. Deserialising refuses what the builders refuse.
+/// stock to requirement, left out when empty. Deserialising refuses what the builders refuse, and a
+/// key it does not know, since a misspelled requirement would otherwise lend at the default one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(try_from = "UsEquityMarginRepr", into = "UsEquityMarginRepr")]
 pub struct UsEquityMarginConfig(UsEquityMarginRepr);
 
 /// The serialised form of a [`UsEquityMarginConfig`], before validation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct UsEquityMarginRepr {
     valuation_asset: AssetNameExchange,
     margin_effect: MarginEffect,
@@ -547,6 +591,15 @@ mod tests {
             config,
             "what is left out takes its default"
         );
+    }
+
+    #[test]
+    fn a_misspelled_key_is_refused() {
+        let error = serde_json::from_str::<UsEquityMarginConfig>(
+            r#"{"valuation_asset":"usd","margin_effect":"borrow","stock_maintenence":{}}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stock_maintenence"), "{error}");
     }
 
     #[test]

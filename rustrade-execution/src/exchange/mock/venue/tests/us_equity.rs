@@ -4,8 +4,8 @@
 use super::{
     amend::{amend_of, price},
     options::{
-        balance, config as option_config, driven_instruments, limit, option_name, spy,
-        spy_instrument, spy_name, usd,
+        balance, config as option_config, driven_instruments, limit, option_instrument,
+        option_name, spy, spy_instrument, spy_name, usd,
     },
     *,
 };
@@ -323,6 +323,148 @@ fn an_order_that_only_reduces_is_never_refused_for_margin() {
 }
 
 #[test]
+fn an_order_that_only_reduces_needs_nothing_valued() {
+    // Each request prices its own stock alone, so the QQQ owed has no price when SPY is sold.
+    let mut stocks = instruments();
+    let _ = stocks.remove(&option_name());
+    let mut venue = SimulatedVenue::new(&config_with("10000", finra()), stocks);
+    let mut order = |instrument, side, quantity: &str| {
+        let mut order = request(instrument, side, quantity, market_prices("100"));
+        order.key.cid = ClientOrderId::new(format!("{side}-{quantity}"));
+        venue.open_order(order)
+    };
+    assert!(
+        order(spy_name(), Side::Buy, "40")
+            .response
+            .state
+            .is_accepted()
+    );
+    assert!(
+        order(qqq_name(), Side::Sell, "10")
+            .response
+            .state
+            .is_accepted()
+    );
+    let unvalued = "owes a stock this venue cannot value";
+    refused(&order(spy_name(), Side::Sell, "41"), unvalued);
+    assert!(
+        order(spy_name(), Side::Sell, "40")
+            .response
+            .state
+            .is_accepted()
+    );
+
+    // Nor does a sell of a stock that has no price itself.
+    let mut config = config_with("10000", finra());
+    config.initial_state.balances.push(funded(qqq(), d("10")));
+    let mut venue = SimulatedVenue::new_market_driven(&config, instruments());
+    advance(&mut venue, time(1));
+    rests(&mut venue, qqq_name(), Side::Sell, "100", "6", "first");
+    refused(
+        &venue.open_order(limit(qqq_name(), Side::Sell, "100", "5", "more")),
+        "cannot value qqq",
+    );
+    rests(&mut venue, qqq_name(), Side::Sell, "100", "4", "rest");
+}
+
+#[test]
+fn an_option_order_s_market_does_not_value_the_stock_beneath_it() {
+    let mut config = config_with("10000", finra());
+    config.long_option_expiry = LongOptionExpiry::Lapse;
+    let mut venue = SimulatedVenue::new(&config, instruments());
+    let sold = venue.open_order(request(spy_name(), Side::Sell, "10", market_prices("100")));
+    assert!(sold.response.state.is_accepted());
+    let mut call = request(option_name(), Side::Buy, "1", market_prices("5"));
+    call.key.cid = ClientOrderId::new("call");
+    refused(
+        &venue.open_order(call),
+        "owes a stock this venue cannot value",
+    );
+}
+
+/// The events of an SPY bar opening at `open` and closing at `close`, at `time(at)`.
+fn bar(venue: &mut SimulatedVenue, open: &str, close: &str, at: i64) -> Vec<UnindexedAccountEvent> {
+    let (open, close) = (d(open), d(close));
+    let bar = MarketBar::new(open, open.max(close), open.min(close), close);
+    let observation = MarketObservation::new(MarketSnapshot::from_last_price(Some(close)));
+    venue.apply_market(&spy_name(), observation.with_bar(Some(bar)), time(at))
+}
+
+/// Whether the last of `events` cancelled an order for want of funds.
+fn unaffordable(events: &[UnindexedAccountEvent]) -> bool {
+    matches!(
+        &order_of(events.last().unwrap()).state,
+        OrderState::Inactive(InactiveOrderState::Cancelled(cancelled))
+            if cancelled.reason == Some(EndReason::InsufficientFunds)
+    )
+}
+
+#[test]
+fn a_market_order_held_for_a_bar_is_checked_again_at_the_bar_s_price() {
+    let config = config_with("10000", finra())
+        .with_market_order_timing(MarketOrderTiming::NextBar(NextBarPrice::Open));
+    let holding = |side, quantity: &str| {
+        let mut venue = venue_of(&config);
+        assert!(bar(&mut venue, "100", "100", 2).is_empty());
+        fills(&mut venue, spy_name(), side, quantity);
+        assert_eq!(venue.orders_open(&[]).unwrap().len(), 1, "held");
+        venue
+    };
+
+    // 400 shares were all the account could buy at 100.
+    let mut venue = holding(Side::Buy, "400");
+    assert!(unaffordable(&bar(&mut venue, "100.01", "100.01", 3)));
+    assert_eq!(venue.account.borrowed(&usd()), d("0"));
+    assert_eq!(venue.account.free(&usd()), d("10000"));
+
+    // The stock is worth what the bar opened at when the order trades, not what it closed at.
+    for close in ["100", "50", "200"] {
+        let mut venue = holding(Side::Buy, "400");
+        let events = bar(&mut venue, "100", close, 3);
+        let trades = trades_in(&events);
+        assert_eq!(trades.len(), 1, "{close}");
+        assert_eq!(trades[0].price, d("100"));
+        assert_eq!(venue.account.borrowed(&usd()), d("30000"));
+    }
+
+    // Below the minimum equity by the time it is released, the account borrows nothing to open.
+    let mut venue = venue_of(&config);
+    assert!(bar(&mut venue, "100", "100", 2).is_empty());
+    let qqq_bar = MarketBar::new(d("100"), d("100"), d("100"), d("100"));
+    let qqq_at = |price: &str| MarketObservation::new(book(price, price)).with_bar(Some(qqq_bar));
+    let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(2));
+    fills(&mut venue, qqq_name(), Side::Buy, "100");
+    let _ = venue.apply_market(&qqq_name(), qqq_at("100"), time(2));
+    assert_eq!(balance(&venue, qqq()).total, d("100"));
+    // Sold short at an equity of 3,000, and released at one of 1,990.
+    quote_at(&mut venue, qqq_name(), "30", "30", 2);
+    fills(&mut venue, spy_name(), Side::Sell, "1");
+    quote_at(&mut venue, qqq_name(), "19.9", "19.9", 2);
+    assert!(unaffordable(&bar(&mut venue, "100", "100", 3)));
+}
+
+#[test]
+fn a_limit_order_held_on_a_stale_market_is_checked_again_when_it_is_released() {
+    let max_age = std::time::Duration::from_millis(5);
+    let config =
+        config_with("10000", finra()).with_stale_market(StaleMarketPolicy::Wait { max_age });
+    for (qqq_falls_to, accepted) in [("100", true), ("99.9", false)] {
+        let mut venue = venue_of(&config);
+        fills(&mut venue, qqq_name(), Side::Buy, "200");
+        advance(&mut venue, time(50));
+        rests(&mut venue, spy_name(), Side::Buy, "100", "200", "held");
+        quote_at(&mut venue, qqq_name(), qqq_falls_to, qqq_falls_to, 51);
+        let events = venue.apply_market(
+            &spy_name(),
+            MarketObservation::new(book("100", "100")),
+            time(52),
+        );
+        assert_eq!(trades_in(&events).len(), usize::from(accepted));
+        assert_eq!(unaffordable(&events), !accepted);
+    }
+}
+
+#[test]
 fn a_flip_needs_margin_for_the_part_it_opens() {
     let mut venue = account("10000");
     fills(&mut venue, spy_name(), Side::Buy, "400");
@@ -418,6 +560,22 @@ fn buying_back_a_short_option_is_not_refused_for_margin() {
         REQUIREMENT,
     );
     fills(&mut venue, option_name(), Side::Buy, "1");
+}
+
+#[test]
+fn option_buys_resting_close_a_short_option_only_once() {
+    let mut config = config_with("10000", finra());
+    config.initial_state.balances = vec![funded(usd(), d("10000")), funded(spy(), d("100"))];
+    let mut venue = venue_of(&config);
+    fills(&mut venue, option_name(), Side::Sell, "1");
+    fills(&mut venue, qqq_name(), Side::Sell, "600");
+    quote_at(&mut venue, qqq_name(), "110", "110", 2);
+
+    rests(&mut venue, option_name(), Side::Buy, "4", "1", "close");
+    refused(
+        &venue.open_order(limit(option_name(), Side::Buy, "4", "1", "again")),
+        REQUIREMENT,
+    );
 }
 
 /// Amends the SPY order resting under `cid`.
@@ -632,6 +790,14 @@ fn an_account_with_no_equity_to_spare_has_no_capacity() {
         Some(d("66.66"))
     );
 
+    // Below it, what closes a position is still lent: 300 shares at 140, on 40,000 of cash.
+    let mut venue = account("10000");
+    fills(&mut venue, spy_name(), Side::Sell, "300");
+    quote_at(&mut venue, spy_name(), "140", "140", 2);
+    assert_eq!(capacity(&venue, spy_name(), Side::Buy), Some(d("2000")));
+    assert_eq!(capacity(&venue, spy_name(), Side::Sell), Some(d("0")));
+    fills(&mut venue, spy_name(), Side::Buy, "300");
+
     // Every dollar backs QQQ.
     let mut venue = account("10000");
     fills(&mut venue, qqq_name(), Side::Buy, "400");
@@ -676,6 +842,53 @@ fn a_call_is_kept_for_exercise_on_what_the_account_may_borrow() {
             .any(|event| matches!(event.kind, AccountEventKind::Trade(_)));
         assert_eq!(sold, !kept, "{cash}");
     }
+}
+
+#[test]
+fn a_put_held_leaves_what_a_call_may_borrow_to_exercise() {
+    use crate::expiry::{ExpiryAnchor, ExpirySellOut};
+    let put_name = InstrumentNameExchange::new("QQQ_P100");
+    let mut listed = instruments();
+    let mut put = option_instrument(OptionKind::Put, OptionSettlement::Physical);
+    put.name_internal = InstrumentNameInternal::new("qqq_p100");
+    put.name_exchange = put_name.clone();
+    put.underlying.base = qqq();
+    listed.insert(put_name.clone(), put);
+
+    // Buying QQQ on this account needs all of its price, so it could borrow nothing to.
+    let all = |_| MarginSchedule::new(vec![MarginBand::new(d("0"), d("1"))]).unwrap();
+    let mut config = config_with(
+        "4000",
+        finra()
+            .with_stock_maintenance(qqq(), StockMarginRequirement::new(all(()), all(())))
+            .unwrap(),
+    );
+    config.expiry_sell_out = Some(ExpirySellOut::new(ExpiryAnchor::BeforeExpiry(
+        std::time::Duration::from_secs(10),
+    )));
+    let mut venue = SimulatedVenue::new_market_driven(&config, listed);
+    advance(&mut venue, time(1));
+    for (name, price) in [
+        (spy_name(), "100"),
+        (qqq_name(), "100"),
+        (option_name(), "5"),
+        (put_name.clone(), "1"),
+    ] {
+        quote_at(&mut venue, name, price, price, 1);
+    }
+    fills(&mut venue, option_name(), Side::Buy, "1");
+    fills(&mut venue, put_name, Side::Buy, "1");
+    quote_at(&mut venue, spy_name(), "120", "120", 50);
+    quote_at(&mut venue, option_name(), "20", "20", 50);
+
+    let _ = venue.advance_time(time(90));
+    assert!(
+        venue
+            .positions
+            .get(&option_name())
+            .is_some_and(NetPosition::is_long),
+        "the call is kept for exercise"
+    );
 }
 
 #[test]

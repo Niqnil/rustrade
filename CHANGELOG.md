@@ -214,9 +214,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new `UsEquityMarginConfig` to `MockExecutionConfig::with_spot_margin`. An order that opens or
   increases a position is refused, with `BalanceInsufficient`, if it would leave the account's
   equity below its maintenance requirement, with every resting order counted as if filled: up to
-  four times the equity in long stock at FINRA's 25%. An order that only reduces a position is never
-  refused for margin. Below an equity of $2,000, which can be set, the account borrows nothing to
-  open a position. The requirements are FINRA Rule 4210's minimums
+  four times the equity in long stock at FINRA's 25%. A held order is checked again when it is
+  released, and cancelled if the account can no longer support it. An order that only reduces a
+  position is never refused for margin. Below an equity of $2,000, which can be set, the account
+  borrows nothing to open a position. The requirements are FINRA Rule 4210's minimums
   (`StockMarginRequirement::finra_minimum`) unless given a broker's own, by price band, side and
   stock. Every instrument must be quoted in the account's cash. A `SimStart` below its requirement
   is refused with the new `SimStartError::BelowMaintenance`. Not modelled: margin calls and

@@ -12,9 +12,7 @@ use crate::{
     stock_margin::{StockMarginRequirement, UsEquityMarginConfig},
 };
 use rust_decimal::Decimal;
-use rustrade_instrument::{
-    Side, Underlying, asset::name::AssetNameExchange, instrument::kind::InstrumentKind,
-};
+use rustrade_instrument::{Side, asset::name::AssetNameExchange, instrument::kind::InstrumentKind};
 use std::collections::BTreeMap;
 
 /// Part of an order: how many shares, at what price.
@@ -86,10 +84,23 @@ impl Stock {
         orders
     }
 
+    /// What the orders resting on `side` require if each opens a position in full.
+    fn requires_opened(&self, side: Side, maintenance: &StockMarginRequirement) -> Decimal {
+        self.resting(side)
+            .iter()
+            .map(|order| maintenance.required(side, order.quantity, order.price))
+            .sum()
+    }
+
     /// What the stock requires once every order resting on `side` has filled, best price first,
     /// each closing what it can of the position before it opens any.
     fn requires_filled(&self, side: Side, maintenance: &StockMarginRequirement) -> Decimal {
         let closable = self.closable(side);
+        if closable.is_zero() {
+            // Every order opens in full, so the order they fill in changes nothing.
+            return self.position_requires(self.net, maintenance)
+                + self.requires_opened(side, maintenance);
+        }
         let mut left = closable;
         let opened: Decimal = self
             .best_first(side)
@@ -121,10 +132,10 @@ impl Stock {
     }
 
     /// The most shares an order on `side` may trade at the mark while this stock requires no more
-    /// than `limit`, or `None` without a mark. Never less than what is
-    /// [left to close](Self::left_to_close), which no requirement stops.
+    /// than `limit`, or `None` without a mark, or for more shares than can be counted. Never less
+    /// than what is [left to close](Self::left_to_close), which no requirement stops.
     fn most(
-        &self,
+        mut self,
         side: Side,
         limit: Decimal,
         maintenance: &StockMarginRequirement,
@@ -136,21 +147,16 @@ impl Stock {
             true => self.position_requires(self.net, maintenance),
             false => Decimal::ZERO,
         };
-        let orders = self.best_first(side);
-        let opened: Decimal = orders
-            .iter()
-            .map(|order| maintenance.required(side, order.quantity, order.price))
-            .sum();
         // With the whole position closed, every order resting on its side opens in full.
-        let room = limit - held - opened;
+        let room = limit - held - self.requires_opened(side, maintenance);
         let quantity = if room >= Decimal::ZERO {
             let per_share = maintenance.required(side, Decimal::ONE, mark);
-            closable + shares_worth(room, per_share)?
+            closable.checked_add(shares_worth(room, per_share)?)?
         } else {
             // It must leave some of the position for those orders to close, the best first.
             let mut over = -room;
             let mut leaves = Decimal::ZERO;
-            for order in orders {
+            for order in self.best_first(side) {
                 let per_share = maintenance.required(side, Decimal::ONE, order.price);
                 let closes = order.quantity.min(over.checked_div(per_share)?);
                 over -= closes * per_share;
@@ -161,13 +167,8 @@ impl Stock {
 
         // The orders on the other side, or the position left, may require too much at that size,
         // and then they do at every smaller one.
-        let after = Stock {
-            net: self.moved(side, quantity),
-            mark: self.mark,
-            buys: self.buys.clone(),
-            sells: self.sells.clone(),
-        };
-        Some(match after.requires(maintenance) > limit {
+        self.net = self.moved(side, quantity);
+        Some(match self.requires(maintenance) > limit {
             true => least,
             false => quantity.max(least),
         })
@@ -217,12 +218,66 @@ impl StockAccount<'_> {
 }
 
 impl SimulatedVenue {
+    /// What a share of `stock` is worth in `cash`: at the snapshot `priced` gives for that stock,
+    /// else at the market this venue holds. `None` if neither has a positive price.
+    ///
+    /// The snapshot comes first because a held order is released at a price the venue's market may
+    /// already have moved past: a bar's open, once the bar has closed.
+    fn stock_mark(
+        &self,
+        stock: &AssetNameExchange,
+        cash: &AssetNameExchange,
+        priced: Option<(&AssetNameExchange, &MarketSnapshot)>,
+    ) -> Option<Decimal> {
+        priced
+            .filter(|(name, _)| *name == stock)
+            .and_then(|(_, snapshot)| super::mid_or_last(snapshot))
+            .filter(|price| *price > Decimal::ZERO)
+            .or_else(|| self.price_in(stock, cash, None))
+    }
+
+    /// The shares of `stock` an order on `side` could close that no order resting on that side,
+    /// `except` aside, already closes. Values nothing.
+    fn stock_left_to_close(
+        &self,
+        stock: &AssetNameExchange,
+        side: Side,
+        except: Option<&ClientOrderId>,
+    ) -> Decimal {
+        let position = Stock {
+            net: self
+                .account
+                .balances()
+                .find(|balance| balance.asset == *stock)
+                .map_or(Decimal::ZERO, |balance| balance.balance.net_asset()),
+            ..Stock::default()
+        };
+        let closable = position.closable(side);
+        if closable.is_zero() {
+            return closable;
+        }
+        let resting: Decimal = self
+            .account
+            .orders_open()
+            .filter(|order| order.side == side && except != Some(&order.key.cid))
+            .filter(|order| {
+                self.find_instrument_data(&order.key.instrument)
+                    .is_ok_and(|instrument| {
+                        matches!(instrument.kind, InstrumentKind::Spot)
+                            && instrument.underlying.base == *stock
+                    })
+            })
+            .map(remaining)
+            .sum();
+        (closable - resting).max(Decimal::ZERO)
+    }
+
     /// The account under `config`, without the order `except`, or `None` if it owes a stock this
-    /// venue cannot value. `priced` is as for [`price_in`](Self::price_in).
+    /// venue cannot value. `priced` is as for [`stock_mark`](Self::stock_mark).
     fn stock_account<'a>(
         &'a self,
         config: &'a UsEquityMarginConfig,
-        priced: Option<(&Underlying<AssetNameExchange>, &MarketSnapshot)>,
+        priced: Option<(&AssetNameExchange, &MarketSnapshot)>,
         except: Option<&ClientOrderId>,
     ) -> Option<StockAccount<'a>> {
         let cash = config.valuation_asset();
@@ -241,7 +296,7 @@ impl SimulatedVenue {
             if net.is_zero() {
                 continue;
             }
-            let mark = self.price_in(&balance.asset, cash, priced);
+            let mark = self.stock_mark(&balance.asset, cash, priced);
             if mark.is_none() && net < Decimal::ZERO {
                 return None;
             }
@@ -270,10 +325,10 @@ impl SimulatedVenue {
                     // A held market order has no price of its own.
                     let price = match order.price {
                         Some(price) => price,
-                        None => self.price_in(stock, cash, priced)?,
+                        None => self.stock_mark(stock, cash, priced)?,
                     };
                     let entry = account.stocks.entry(stock).or_insert_with(|| Stock {
-                        mark: self.price_in(stock, cash, priced),
+                        mark: self.stock_mark(stock, cash, priced),
                         ..Stock::default()
                     });
                     entry.rest(order.side, Shares { quantity, price });
@@ -297,12 +352,39 @@ impl SimulatedVenue {
     ///
     /// An order this cannot price, or that lacks the balance to pay and may not borrow it, passes
     /// too: it is refused for that instead. `market` is the snapshot the order will be priced
-    /// from.
+    /// from, and the stock it trades valued at.
     pub(super) fn check_stock_margin(
         &self,
         order: &ProposedOrder<'_>,
         terms: &InstrumentTerms,
         market: Option<&MarketSnapshot>,
+    ) -> Result<(), UnindexedApiError> {
+        if self
+            .spot_margin
+            .as_ref()
+            .and_then(SpotMarginRegime::us_equity)
+            .is_none()
+        {
+            return Ok(());
+        }
+        let band = self.band_limit(order.instrument, order.side);
+        match self.estimate(order, band, market) {
+            Some((price, liquidity)) => {
+                self.check_stock_margin_at(order, terms, market, price, liquidity)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// [`check_stock_margin`](Self::check_stock_margin) of an order known to trade, or rest, at
+    /// `price`.
+    pub(super) fn check_stock_margin_at(
+        &self,
+        order: &ProposedOrder<'_>,
+        terms: &InstrumentTerms,
+        market: Option<&MarketSnapshot>,
+        price: Decimal,
+        liquidity: Liquidity,
     ) -> Result<(), UnindexedApiError> {
         let Some(config) = self
             .spot_margin
@@ -316,25 +398,41 @@ impl SimulatedVenue {
             Settles::Option { .. } if order.side == Side::Buy => false,
             Settles::Option { .. } | Settles::Cfd => return Ok(()),
         };
-        let band = self.band_limit(order.instrument, order.side);
-        let Some((price, liquidity)) = self.estimate(order, band, market) else {
-            return Ok(());
+        // Before anything is valued: an order that only reduces needs no price to be let through.
+        let base = &terms.underlying.base;
+        let position = self.net_position(terms, order.instrument);
+        let replaced = order.replacing.map(|replacing| replacing.cid);
+        let left_to_close = match spot {
+            true => self.stock_left_to_close(base, order.side, replaced),
+            false => {
+                -self
+                    .behind_resting(terms, order.instrument, order.side, position, replaced)
+                    .quantity
+            }
         };
+        if order.quantity <= left_to_close {
+            return Ok(());
+        }
         // Its fee is in quote and undiscounted, as a hold's is, whatever asset the fill pays it in.
         let settlement = self.settlement(
             terms,
-            self.net_position(terms, order.instrument),
+            position,
             order.side,
             order.quantity,
             price,
             FeePricing::first(liquidity, order.quantity, self.time_exchange()),
         );
 
-        // An amend frees what the order holds before the order as amended takes what it needs.
-        let released = order
-            .replacing
-            .and_then(|replacing| replacing.reservation)
-            .map_or(Decimal::ZERO, |reservation| reservation.amount);
+        // What the order holds is there for it to spend: for an amend all of it, for a release only
+        // what the account did not lend it, since the loan is what is being decided again.
+        let released = order.replacing.map_or(Decimal::ZERO, |replacing| {
+            replacing
+                .reservation
+                .map_or(Decimal::ZERO, |held| match replacing.released {
+                    true => held.amount - held.borrowed,
+                    false => held.amount,
+                })
+        });
         let borrows = settlement.requirement() > self.account.free(&settlement.asset) + released;
         if borrows && (!spot || order.effect != MarginEffect::Borrow) {
             return Ok(());
@@ -347,23 +445,19 @@ impl SimulatedVenue {
                 format!("cannot open {}: {message}", order.instrument),
             ))
         };
-        let priced = market.map(|market| (&terms.underlying, market));
-        let replaced = order.replacing.map(|replacing| replacing.cid);
+        // An option's market says nothing of what the stock beneath it is worth.
+        let priced = market.filter(|_| spot).map(|market| (base, market));
         let Some(mut account) = self.stock_account(config, priced, replaced) else {
             return refuse("the account owes a stock this venue cannot value".to_owned());
         };
 
         if spot {
-            let base = &terms.underlying.base;
-            let Some(mark) = self.price_in(base, cash, priced) else {
+            let Some(mark) = self.stock_mark(base, cash, priced) else {
                 return refuse(format!("this venue cannot value {base}"));
             };
             let equity = account.equity;
             let stock = account.stocks.entry(base).or_default();
             stock.mark = Some(mark);
-            if order.quantity <= stock.left_to_close(order.side) {
-                return Ok(());
-            }
             if borrows && equity < config.minimum_equity() {
                 return refuse(format!(
                     "it needs a loan, and an equity of {equity} {cash} is below the minimum of {}",
@@ -389,10 +483,6 @@ impl SimulatedVenue {
                 }
             }
         } else {
-            let short = self.net_position(terms, order.instrument).quantity;
-            if order.quantity <= -short {
-                return Ok(());
-            }
             account.premiums += settlement.amount;
         }
 
@@ -401,7 +491,7 @@ impl SimulatedVenue {
             return Ok(());
         }
         // An amend of an order the account could not place today may still ask for less.
-        if order.replacing.is_some()
+        if order.replacing.is_some_and(|replacing| !replacing.released)
             && self
                 .stock_account(config, priced, None)
                 .is_some_and(|before| excess >= before.excess())
@@ -430,17 +520,18 @@ impl SimulatedVenue {
         let cash = config.valuation_asset();
         let mark = self.price_in(stock, cash, None)?;
         let mut account = self.stock_account(config, None, None)?;
-        if account.equity < config.minimum_equity() {
-            return Some(Decimal::ZERO);
-        }
         let position = account.stocks.remove(stock).unwrap_or_else(|| Stock {
             mark: Some(mark),
             ..Stock::default()
         });
-        // Without `stock`, so what every other stock leaves for it.
-        let quantity = position.most(side, account.excess(), config.maintenance_of(stock))?;
+        let quantity = match account.equity < config.minimum_equity() {
+            // It borrows nothing to open a position, but what closes one is lent.
+            true => position.left_to_close(side),
+            // Without `stock`, so what every other stock leaves for it.
+            false => position.most(side, account.excess(), config.maintenance_of(stock))?,
+        };
         let loan = match side {
-            Side::Buy => quantity * mark - self.account.free(cash),
+            Side::Buy => quantity.checked_mul(mark)? - self.account.free(cash),
             Side::Sell => quantity - self.account.free(stock),
         };
         Some(loan.max(Decimal::ZERO))

@@ -3320,8 +3320,9 @@ impl SimulatedVenue {
                 self.leverage_room(config, &debit.asset, priced)
                     .unwrap_or(Decimal::ZERO)
             }
-            // `check_stock_margin` has decided whether the account may hold what the order opens,
-            // and whether it may borrow at all, so an order it accepted is lent what it lacks.
+            // `check_stock_margin` has decided, on arrival and again when a held order is
+            // released, whether the account may hold what the order opens and whether it may
+            // borrow at all, so an order it accepted is lent what it lacks.
             SpotMarginRegime::UsEquity(_) => {
                 debit.settled + debit.reserved - self.account.free(&debit.asset)
             }
@@ -4879,6 +4880,26 @@ impl SimulatedVenue {
         }
     }
 
+    /// The market a limit order on `side` of `instrument` meets at `release`, and the bar's
+    /// reference price where it is released by a bar.
+    fn release_market(
+        &self,
+        instrument: &InstrumentNameExchange,
+        side: Side,
+        release: Release<'_>,
+    ) -> (MarketSnapshot, Option<Decimal>) {
+        match release {
+            Release::Bar(bar, price) => {
+                let reference = price.reference(side, bar);
+                (
+                    self.market_of_bar(instrument, bar, reference),
+                    Some(reference),
+                )
+            }
+            Release::Market(market) => (*market, None),
+        }
+    }
+
     /// Fills one held market order, as a taker arriving at the price `release` gives it, and
     /// returns `[balance.., trade, cash flow.., order]`, or `[balance, cash flow.., order]` for one
     /// it ends unfilled, the cash flows reporting the interest its loans were charged, if any.
@@ -4960,6 +4981,32 @@ impl SimulatedVenue {
             let released =
                 reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
             return self.end_immediate(order, released, time_exchange);
+        }
+
+        // Checked again, at the price and for the size it trades: see `UsEquityMarginConfig`.
+        let proposed =
+            ProposedOrder::released(&order, reservation.as_ref(), filled_quantity, || {
+                self.margin_effect(None)
+            });
+        let price = clamp_to_band(side, reference, band);
+        if self
+            .check_stock_margin_at(
+                &proposed,
+                terms,
+                Some(&priced_from),
+                price,
+                Liquidity::Taker,
+            )
+            .is_err()
+        {
+            let released =
+                reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
+            return self.cancel_unfilled(
+                order,
+                released,
+                time_exchange,
+                EndReason::InsufficientFunds,
+            );
         }
 
         // Drawn only now that the order is known to trade, and handed back if the ledger refuses
@@ -5084,6 +5131,23 @@ impl SimulatedVenue {
         terms: &InstrumentTerms,
         time_exchange: Timestamp,
     ) -> Vec<UnindexedAccountEvent> {
+        // Checked again, as on arrival, against the market it is released to: see
+        // `UsEquityMarginConfig`.
+        let (market, _) = self.release_market(&order.key.instrument, order.side, release);
+        let quantity = remaining(&order);
+        let proposed = ProposedOrder::released(&order, reservation.as_ref(), quantity, || {
+            self.margin_effect(None)
+        });
+        if self
+            .check_stock_margin(&proposed, terms, Some(&market))
+            .is_err()
+        {
+            let released =
+                reservation.map(|reservation| self.release_reservation(reservation, time_exchange));
+            let reason = EndReason::InsufficientFunds;
+            return self.cancel_unfilled(order, released, time_exchange, reason);
+        }
+
         let (committed, trade, remainder) =
             match self.reenter(&order, reservation, limit, release, terms, time_exchange) {
                 Reentry::Refused { reservation, cause } => {
@@ -5204,16 +5268,7 @@ impl SimulatedVenue {
         let side = order.side;
         let quantity = order.state.quantity_remaining(order.quantity);
 
-        let (market, reference) = match release {
-            Release::Bar(bar, price) => {
-                let reference = price.reference(side, bar);
-                (
-                    self.market_of_bar(&order.key.instrument, bar, reference),
-                    Some(reference),
-                )
-            }
-            Release::Market(market) => (*market, None),
-        };
+        let (market, reference) = self.release_market(&order.key.instrument, side, release);
 
         // The limit tightened by the price band's, as on arrival: an order priced through the band
         // trades no further than it, and rests at its own limit.
@@ -6297,19 +6352,18 @@ impl SimulatedVenue {
     ///
     /// A sell borrows `instrument`'s base asset, a buy its quote asset, which the result names.
     /// [`borrowable_now`](BorrowCapacity::borrowable_now) is the lesser of what the leverage limit
-    /// and the asset's borrow cap leave, as [`SpotMarginConfig`]'s `# How much it lends` says.
-    /// For a [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig) account it is the
-    /// loan behind the largest order its requirements allow in `instrument`, one that trades at the
-    /// mid, else the last price, with no fee. An order that pays a spread or a fee may borrow
-    /// slightly less.
-    /// For a sell it is also no more than a [`ShortabilityProvider`] leaves to borrow now, and zero
-    /// for an instrument the provider says is not shortable. A short-sale restriction leaves it as
-    /// it is, since a sell priced above the bid may still borrow. So does the fee a
-    /// [`StockBorrowModel`] charges to locate the shares, which an order is refused for if the
-    /// account's free cash cannot pay it.
-    /// It is zero when that is below the asset's minimum borrow, which no loan may be under, and
-    /// while a liquidation is under way, when this venue lends nothing.
-    /// [`account_limit`](BorrowCapacity::account_limit) is the asset's cap, unset when it has none.
+    /// and the asset's borrow cap leave, as [`SpotMarginConfig`]'s `# How much it lends` says. For
+    /// a [`UsEquityMarginConfig`](crate::stock_margin::UsEquityMarginConfig) account it is the loan
+    /// behind the largest order its rules allow in `instrument`, one that trades at the mid, else
+    /// the last price, with no fee: below its minimum equity, one that closes a position. An order
+    /// that pays a spread or a fee may borrow slightly less. For a sell it is also no more than a
+    /// [`ShortabilityProvider`] leaves to borrow now, and zero for an instrument the provider says
+    /// is not shortable. A short-sale restriction leaves it as it is, since a sell priced above the
+    /// bid may still borrow. So does the fee a [`StockBorrowModel`] charges to locate the shares,
+    /// which an order is refused for if the account's free cash cannot pay it. It is zero when that
+    /// is below the asset's minimum borrow, which no loan may be under, and while a liquidation is
+    /// under way, when this venue lends nothing. [`account_limit`](BorrowCapacity::account_limit)
+    /// is the asset's cap, unset when it has none.
     ///
     /// It is the room to borrow alone. The account's free balance of the asset is not added, though
     /// an order spends that before it borrows. Resting orders need no adjustment: what they
@@ -7232,6 +7286,7 @@ impl SimulatedVenue {
             replacing: Some(Replacing {
                 cid,
                 reservation: reservation.as_ref(),
+                released: false,
             }),
         };
         if raised || (repriced && marketable) || unheld {
@@ -11922,8 +11977,9 @@ struct Unaffordable {
     insufficient: BalanceInsufficient,
 }
 
-/// An order the venue decides whether to accept: an arriving one, or a resting one as an amend
-/// would leave it. What [`check_shortability`](SimulatedVenue::check_shortability) and
+/// An order the venue decides whether to accept: an arriving one, a resting one as an amend would
+/// leave it, or a held one at its release. What
+/// [`check_shortability`](SimulatedVenue::check_shortability) and
 /// [`check_stock_margin`](SimulatedVenue::check_stock_margin) judge.
 struct ProposedOrder<'a> {
     instrument: &'a InstrumentNameExchange,
@@ -11937,16 +11993,20 @@ struct ProposedOrder<'a> {
     /// What the order does to a margin account's loans, resolved from its request and the venue's
     /// default.
     effect: MarginEffect,
-    /// The resting order this one amends.
+    /// The order this one takes the place of.
     replacing: Option<Replacing<'a>>,
 }
 
-/// The resting order a [`ProposedOrder`] amends, which the order as amended takes the place of.
+/// The resting or held order a [`ProposedOrder`] takes the place of: the one an amend changes, or
+/// the same order as it was while held.
 #[derive(Clone, Copy)]
 struct Replacing<'a> {
     cid: &'a ClientOrderId,
     /// What is held against it, or `None` for one seeded through `initial_state`.
     reservation: Option<&'a Reservation>,
+    /// Whether it was held for a market and is now released to one, which decides it as an
+    /// arrival is decided, rather than amended.
+    released: bool,
 }
 
 /// The short a [`ProposedOrder`] opens or increases.
@@ -12041,6 +12101,34 @@ impl<'a> ProposedOrder<'a> {
             ),
             effect,
             replacing: None,
+        }
+    }
+
+    /// The held `order`, `quantity` of it, as it is released to a market. `default_effect` gives
+    /// the effect of an order nothing is held against.
+    fn released(
+        order: &'a OpenOrder,
+        reservation: Option<&'a Reservation>,
+        quantity: Decimal,
+        default_effect: impl FnOnce() -> MarginEffect,
+    ) -> Self {
+        Self {
+            instrument: &order.key.instrument,
+            exchange: order.key.exchange,
+            side: order.side,
+            kind: order.kind,
+            price: order.price,
+            quantity,
+            post_only: matches!(
+                order.time_in_force,
+                TimeInForce::GoodUntilCancelled { post_only: true }
+            ),
+            effect: reservation.map_or_else(default_effect, |held| held.effect),
+            replacing: Some(Replacing {
+                cid: &order.key.cid,
+                reservation,
+                released: true,
+            }),
         }
     }
 

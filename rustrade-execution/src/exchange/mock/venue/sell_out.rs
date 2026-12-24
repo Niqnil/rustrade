@@ -19,7 +19,10 @@ use rustrade_instrument::{
     Side,
     asset::name::AssetNameExchange,
     instrument::{
-        kind::option::{OptionKind, OptionSettlement},
+        kind::{
+            InstrumentKind,
+            option::{OptionKind, OptionSettlement},
+        },
         name::InstrumentNameExchange,
     },
 };
@@ -111,8 +114,8 @@ impl SimulatedVenue {
     /// What the account has to exercise with in `asset`: its free balance, and, on a venue with
     /// spot margin, what the venue would lend for a buy (its leverage limit, and the asset's
     /// borrow cap; nothing while a liquidation is under way). A US stock margin account lends what
-    /// buying the stock beneath any of `options` held long could borrow, the least of them, since
-    /// they share the budget.
+    /// buying the stock beneath any call of `options` held long could borrow, the least of them,
+    /// since they share the budget. A put pays with shares the account has, and draws on no loan.
     fn exercise_budget(
         &self,
         asset: &AssetNameExchange,
@@ -132,6 +135,10 @@ impl SimulatedVenue {
                                 .is_some_and(NetPosition::is_long)
                         })
                         .filter_map(|option| self.find_instrument_data(option).ok())
+                        .filter(|option| {
+                            matches!(&option.kind, InstrumentKind::Option(contract)
+                                if contract.kind == OptionKind::Call)
+                        })
                         .map(|option| self.stock_room(config, &option.underlying.base, Side::Buy))
                         .min()
                         .flatten(),
