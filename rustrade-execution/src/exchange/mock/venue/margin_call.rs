@@ -505,7 +505,8 @@ impl SimulatedVenue {
     /// as can trade now. `None` if none can: no instrument of it has a market that matches orders
     /// and prices the trade, or nothing is on offer.
     ///
-    /// Drawing the price takes a draw from the slippage stream.
+    /// Pricing the trade takes a draw from the slippage stream, so nothing is priced where the
+    /// account has no free share to sell or the market has no size left.
     fn closing(
         &mut self,
         config: &UsEquityMarginConfig,
@@ -539,7 +540,10 @@ impl SimulatedVenue {
             Side::Buy => net.abs(),
             Side::Sell => net.min(self.account.free(stock)),
         };
-        if position <= Decimal::ZERO {
+        let available = self
+            .depth_available(&instrument, side)
+            .map_or(position, |depth| depth.min(position));
+        if available <= Decimal::ZERO {
             return None;
         }
         let frees = per_share(config, requirement, stock, net, mark);
@@ -574,9 +578,6 @@ impl SimulatedVenue {
             false => position,
         };
         let wanted = self.round_up_shares(&instrument, needed).min(net.abs());
-        let available = self
-            .depth_available(&instrument, side)
-            .map_or(position, |depth| depth.min(position));
         let quantity = wanted.min(available);
         (quantity > Decimal::ZERO).then(|| Closing {
             cut_short: quantity < wanted,

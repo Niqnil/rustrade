@@ -2155,8 +2155,9 @@ impl SimulatedVenue {
     /// one boundary is not principal, so it does not change what the next one charges. The
     /// exception is an option's expiry, whose delivery can lend, so the clock stops at each one on
     /// the way, and the boundaries after it are charged on what it left. It stops at each daily
-    /// margin cutoff too, which is checked once everything due by then is charged. An expiry sell-out changes
-    /// no loan: an option order never borrows, and what the sale is paid goes to `free`.
+    /// margin cutoff too, which is checked once everything due by then is charged. An expiry
+    /// sell-out changes no loan: an option order never borrows, and what the sale is paid goes to
+    /// `free`.
     ///
     /// # Panics
     /// If a model returns a boundary that is not after the instant it was asked from, or a

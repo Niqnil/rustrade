@@ -126,6 +126,12 @@ fn forced(events: &[UnindexedAccountEvent]) -> Vec<(InstrumentNameExchange, Side
         .collect()
 }
 
+/// A requirement of `rate` of the price, long and short.
+fn own(rate: &str) -> StockMarginRequirement {
+    let schedule = || MarginSchedule::new(vec![MarginBand::new(Decimal::ZERO, d(rate))]).unwrap();
+    StockMarginRequirement::new(schedule(), schedule())
+}
+
 fn net(venue: &SimulatedVenue, asset: AssetNameExchange) -> Decimal {
     balance(venue, asset).net_asset()
 }
@@ -178,24 +184,19 @@ fn the_spread_and_fee_a_forced_trade_pays_are_sold_for_too() {
     let mut venue = venue_of(&config);
     fills(&mut venue, spy_name(), Side::Buy, "300");
     // 300 bought for 30,000 and a fee of 300: a debt of 20,300.
-    // At a mid of 90: an equity of 6,700 against 6,750. A share sold at 89 frees 22.5, and costs
-    // the spread of 1 and a fee of 0.89: 50 / 20.61, so 3.
+    // At a mid of 85: an equity of 5,200 against 6,375. A share sold at 84 frees 21.25, and costs
+    // the spread of 1 and a fee of 0.84: 1,175 / 19.41, so 61.
     let events = venue.apply_market(
         &spy_name(),
-        MarketObservation::new(book("89", "91")),
+        MarketObservation::new(book("84", "86")),
         time(2),
     );
-    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("3"))]);
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("61"))]);
     assert!(!venue.liquidation.under_way());
 }
 
 #[test]
 fn the_position_that_frees_the_most_is_closed_first() {
-    let own = |rate: &str| {
-        let schedule =
-            || MarginSchedule::new(vec![MarginBand::new(Decimal::ZERO, d(rate))]).unwrap();
-        StockMarginRequirement::new(schedule(), schedule())
-    };
     let margin = finra()
         .with_enforcement(LIQUIDATE)
         .with_stock_maintenance(qqq(), own("0.9"))
@@ -276,6 +277,74 @@ fn a_liquidation_goes_on_as_depth_allows_and_opens_nothing_until_it_ends() {
     // 300 less 10 at 24.75: 2.1 more.
     let events = venue.apply_market(&spy_name(), thin("99"), time(4));
     assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("3"))]);
+    assert!(!venue.liquidation.under_way());
+}
+
+#[test]
+fn a_book_with_nothing_left_is_not_traded_or_priced() {
+    let mut config = config_with("10000", finra().with_enforcement(LIQUIDATE));
+    config.slippage = SlippageConfig::uniform(d("0.001"), d("0.002"), 7).unwrap();
+    let mut venue = venue_of(&config);
+    fills(&mut venue, spy_name(), Side::Buy, "390");
+    let mut one_draw_on = venue.slippage.clone();
+    let _ = one_draw_on.apply(Side::Sell, d("98"));
+
+    let thin = MarketObservation::new(book("98", "98"))
+        .with_depth(MarketDepth::new(Some(d("5")), Some(d("5"))));
+    let events = venue.apply_market(&spy_name(), thin, time(2));
+    assert_eq!(forced(&events), [(spy_name(), Side::Sell, d("5"))]);
+    assert_eq!(venue.slippage, one_draw_on, "one fill, one draw");
+
+    assert!(venue.liquidation.under_way());
+    assert_eq!(venue.advance_time(time(3)), []);
+    assert_eq!(venue.slippage, one_draw_on, "no fill, no draw");
+}
+
+/// Charges 10 for each loan of cash as it is taken, and nothing after.
+#[derive(Debug)]
+struct TenAtBorrow;
+
+impl MarginInterestModel for TenAtBorrow {
+    fn next_boundary(&self, _: &AssetNameExchange, _: Timestamp) -> Option<Timestamp> {
+        None
+    }
+
+    fn charge(
+        &self,
+        asset: &AssetNameExchange,
+        _: Decimal,
+        due: InterestDue,
+    ) -> Option<InterestCharge> {
+        (*asset == usd() && matches!(due, InterestDue::Borrow(_)))
+            .then(|| InterestCharge::new(d("10"), None))
+    }
+}
+
+#[test]
+fn what_a_forced_trade_leaves_short_is_closed_in_the_same_stock() {
+    let margin = finra()
+        .with_enforcement(LIQUIDATE)
+        .with_stock_maintenance(qqq(), own("0.01"))
+        .unwrap();
+    let mut venue = SimulatedVenue::new_market_driven(&config_with("10000", margin), instruments())
+        .with_margin_interest(Arc::new(TenAtBorrow));
+    advance(&mut venue, time(1));
+    quote_at(&mut venue, spy_name(), "100", "100", 1);
+    quote_at(&mut venue, qqq_name(), "100", "100", 1);
+    fills(&mut venue, spy_name(), Side::Sell, "100");
+    fills(&mut venue, qqq_name(), Side::Buy, "200");
+    assert_eq!(net(&venue, usd()), Decimal::ZERO);
+
+    // An equity of 4,000 against 4,800 and 200, at 48 a share: 21, which frees 8 more than needed.
+    // The cash borrowed to pay for them costs 10, so the account is still 2 short.
+    let events = set_at(&mut venue, spy_name(), "160", time(2));
+    assert_eq!(
+        forced(&events),
+        [
+            (spy_name(), Side::Buy, d("21")),
+            (spy_name(), Side::Buy, d("1")),
+        ]
+    );
     assert!(!venue.liquidation.under_way());
 }
 
@@ -480,11 +549,10 @@ fn a_short_opened_is_held_to_the_initial_requirement_at_the_cutoff() {
 
 #[test]
 fn a_stock_s_maintenance_above_the_initial_requirement_is_checked_at_the_cutoff() {
-    let whole = || MarginSchedule::new(vec![MarginBand::new(Decimal::ZERO, d("0.8"))]).unwrap();
     let margin = finra()
         .with_enforcement(LIQUIDATE_DAILY)
         .with_initial(StockMarginRequirement::finra_minimum())
-        .with_stock_maintenance(qqq(), StockMarginRequirement::new(whole(), whole()))
+        .with_stock_maintenance(qqq(), own("0.8"))
         .unwrap();
     let mut venue = venue_of(&config_with("10000", margin).with_sessions(sessions()));
     let _ = venue.advance_time(at("2023-11-15T15:00:00Z"));
@@ -582,13 +650,13 @@ fn a_venue_restored_without_the_positions_at_its_last_cutoff_records_them_at_the
 fn a_short_that_cannot_be_valued_leaves_the_account_unchecked() {
     let config = config_with("10000", finra().with_enforcement(LIQUIDATE));
     let mut venue = account("10000", LIQUIDATE);
-    fills(&mut venue, spy_name(), Side::Sell, "300");
-    fills(&mut venue, qqq_name(), Side::Buy, "40");
+    fills(&mut venue, spy_name(), Side::Sell, "10");
+    fills(&mut venue, qqq_name(), Side::Buy, "380");
     let mut restored =
         SimulatedVenue::from_snapshot(&config, instruments(), venue.snapshot()).unwrap();
-    // QQQ alone has a price.
-    assert_eq!(set_at(&mut restored, qqq_name(), "10", time(2)), []);
-    let events = set_at(&mut restored, spy_name(), "110", time(3));
+    // QQQ alone has a price, and without the short an equity of 7,200 would be against 8,550.
+    assert_eq!(set_at(&mut restored, qqq_name(), "90", time(2)), []);
+    let events = set_at(&mut restored, spy_name(), "100", time(3));
     assert_eq!(told(&events), says(NoticeKind::Liquidation, "maintenance"));
 }
 
