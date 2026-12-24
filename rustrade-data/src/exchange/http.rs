@@ -194,16 +194,21 @@ mod truncate_str_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // Test support: a panic is the failure report
 pub(crate) mod refused_test {
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, TcpStream};
+    use tokio::net::TcpSocket;
 
-    /// A base URL whose port refuses connections, and the system's own words for the refusal: the
-    /// innermost cause of a request there, which a `reqwest::Error`'s own message leaves out.
-    pub(crate) fn refusing_server() -> (String, String) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+    /// A socket holding a port that refuses connections, a base URL there, and the system's own
+    /// words for the refusal: the innermost cause of a request there, which a `reqwest::Error`'s
+    /// own message leaves out.
+    ///
+    /// The socket is bound and never listens, so the port refuses while the socket lives. Keep it
+    /// until the request has failed: once it is dropped, another test's server may take the port.
+    pub(crate) fn refusing_server() -> (TcpSocket, String, String) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let address = socket.local_addr().unwrap();
         let refusal = TcpStream::connect(address).unwrap_err().to_string();
-        (format!("http://{address}"), refusal)
+        (socket, format!("http://{address}"), refusal)
     }
 }
 
