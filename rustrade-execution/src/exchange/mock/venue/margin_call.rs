@@ -528,8 +528,9 @@ impl SimulatedVenue {
     }
 
     /// The trade closing as much of the position `net` in `stock` as ends the shortfall of
-    /// `standing`, or all of it if that does not, or as much as can trade now. `None` if none can: no instrument of it has a market that matches orders
-    /// and prices the trade, or nothing is on offer.
+    /// `standing`, or all of it if that does not, or as much as can trade now. `None` if none can:
+    /// no instrument of it has a market that matches orders and prices the trade, or nothing is on
+    /// offer.
     ///
     /// Pricing the trade takes a draw from the slippage stream, so nothing is priced where the
     /// account has no free share to sell or the market has no size left.
@@ -666,8 +667,8 @@ impl SimulatedVenue {
     }
 }
 
-/// The least number of `step`s, up to all of `position`, whose closing `ends` a shortfall, or all of
-/// it if none does.
+/// The least number of `step`s, up to all of `position`, whose closing `ends` a shortfall, or all
+/// of it if none does.
 ///
 /// Exact while `ends` holds for every quantity above one it holds for. A fee charged only from some
 /// order size breaks that, and the quantity found may then be more than the least.
