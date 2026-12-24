@@ -922,8 +922,9 @@ impl AccountState {
     ///
     /// # Panics
     /// If a cash account has no balance in the paying asset, as [`commit`](Self::commit) does.
+    #[allow(clippy::expect_used)] // Documented panic: an absent balance is a mis-specified fixture.
     pub(super) fn loan_for(
-        &mut self,
+        &self,
         debit: &Debit,
         credit: Option<&Credit>,
         effect: MarginEffect,
@@ -945,7 +946,13 @@ impl AccountState {
         let lends = self.margin && effect == MarginEffect::Borrow;
         let free = match self.margin {
             true => self.free(&debit.asset),
-            false => self.balance_expect(&debit.asset).balance.free,
+            false => {
+                self.balances
+                    .get(&debit.asset)
+                    .expect("SimulatedVenue has Balance for all configured Instrument assets")
+                    .balance
+                    .free
+            }
         };
         // What the cap leaves, when it leaves less than the leverage limit does: the cap is then
         // the limit that decides, and a refusal names it. A tie leaves the leverage limit deciding.
@@ -1915,7 +1922,7 @@ mod tests {
             excess_borrowed,
             effect: MarginEffect::Borrow,
             unreported_interest: vec![],
-            located_until: None,
+            located: None,
         };
         // The second's loan is more than the first's repay leaves free, so the order counts.
         let reservations = [

@@ -2,14 +2,17 @@
 
 use super::price_window::PriceWindow;
 use super::{
-    NetPosition, SimulatedVenue, UnusedLocate, VenueRegime,
+    NetPosition, SimulatedVenue, VenueRegime,
     config::{self, AssetSpelledTwice, ExpiryRuleUnplaceable, InvalidOrderRules},
     liquidation::LiquidationState,
 };
 use crate::{
     balance::MarginDetails,
     client::mock::MockExecutionConfig,
-    exchange::mock::account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
+    exchange::mock::{
+        account::{AccountState, AccountStateSnapshot, DuplicateSeededOrder},
+        orders::LocatedShares,
+    },
     short_option::Collateral,
     slippage::Slippage,
     stored::FormatVersion,
@@ -55,6 +58,7 @@ use thiserror::Error;
 ///   interest and holding costs.
 /// - The debt it last reported, whether a liquidation is under way or a margin call outstanding,
 ///   the prices over the borrow price window, and how far the slippage stream has drawn.
+/// - The shares located for a short and not yet borrowed, whose locate has not lapsed.
 /// - The id of every corporate action the venue applied, so a restored venue applies none of them
 ///   again, and the strike each option a split restated took, which the restore gives the option
 ///   in place of the strike it is constructed with.
@@ -135,7 +139,7 @@ pub struct SimulatedVenueSnapshot {
     /// empty, and read as empty when absent, as `corporate_actions_applied` is. A release from
     /// before the field ignores it, so it charges the next short for a locate the account has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    located: Vec<(AssetNameExchange, UnusedLocate)>,
+    located: Vec<(AssetNameExchange, LocatedShares)>,
 }
 
 impl SimulatedVenueSnapshot {
@@ -393,10 +397,10 @@ impl SimulatedVenue {
             located: self
                 .located
                 .iter()
-                .filter(|(_, unused)| {
-                    !unused.shares.is_zero() && self.time_exchange_latest < unused.until
+                .filter_map(|(asset, unused)| {
+                    let unused = LocatedShares::live(Some(*unused), self.time_exchange_latest)?;
+                    Some((asset.clone(), unused))
                 })
-                .map(|(asset, unused)| (asset.clone(), *unused))
                 .collect(),
         }
     }

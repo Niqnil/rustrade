@@ -208,7 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers `StockBorrowModel::locate`, which charges nothing unless implemented. A venue with a
   shortability provider now refuses a short in a stock charged a borrow fee where the provider does
   not say how much there is to borrow. Not modelled: the separate request for a locate that some
-  brokers require before the order. `Reservation` has a new field, `located_until`.
+  brokers require before the order. **Breaking:** `Reservation` has a new public field, `located`:
+  give `None` when building one.
 
 - **One Binance request-weight pool shared by every client on an IP** (`rustrade-integration`,
   feature `rate-limit`; `rustrade-execution`, feature `binance`; #1260). Binance meters request

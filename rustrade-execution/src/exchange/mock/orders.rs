@@ -22,6 +22,42 @@ use thiserror::Error;
 /// An open order held by a simulated venue.
 pub type OpenOrder = Order<ExchangeId, InstrumentNameExchange, Open>;
 
+/// Shares of a stock a venue located for an account to borrow, which count until their locate
+/// lapses. See [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel)'s `# Locates`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+pub struct LocatedShares {
+    /// How many.
+    pub shares: Decimal,
+    /// The first instant they no longer count.
+    pub until: Timestamp,
+}
+
+impl LocatedShares {
+    /// `located`, or `None` if it has lapsed at `now` or is of no shares.
+    pub(super) fn live(located: Option<Self>, now: Timestamp) -> Option<Self> {
+        located.filter(|located| now < located.until && located.shares > Decimal::ZERO)
+    }
+
+    /// Both, less what has lapsed at `now`, taken to lapse when the first of them does.
+    pub(super) fn join(a: Option<Self>, b: Option<Self>, now: Timestamp) -> Option<Self> {
+        match (Self::live(a, now), Self::live(b, now)) {
+            (Some(a), Some(b)) => Some(Self {
+                shares: a.shares + b.shares,
+                until: a.until.min(b.until),
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// No more than `shares` of them.
+    pub(super) fn at_most(self, shares: Decimal) -> Self {
+        Self {
+            shares: self.shares.min(shares),
+            ..self
+        }
+    }
+}
+
 /// The balance a venue is holding against one resting order.
 ///
 /// Recorded so the venue settles on a fill, and releases on a cancel, **exactly** what it took when
@@ -67,11 +103,11 @@ pub struct Reservation {
     /// An order still open when a run stops has reported neither. Its balance includes the charge,
     /// but no cash flow reports it until the order is cancelled or expires.
     pub unreported_interest: Vec<CashFlow<AssetNameExchange, InstrumentNameExchange>>,
-    /// When the locates for the shares it [`borrowed`](Self::borrowed) lapse, or `None` if they
-    /// needed none. Shares repaid before then are still located, for the account's next short.
-    /// Where they were located at different times, the earliest.
+    /// The shares it [`borrowed`](Self::borrowed) that a stock borrow model located, until their
+    /// locate lapses, or `None` if they needed none. Those repaid before then are still located,
+    /// for the account's next short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub located_until: Option<Timestamp>,
+    pub located: Option<LocatedShares>,
 }
 
 impl Reservation {
@@ -1266,7 +1302,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
-            located_until: None,
+            located: None,
         };
 
         let Err(AlreadyResting(refused)) = open.insert(RestingOrder::new(
@@ -1530,7 +1566,7 @@ mod tests {
             excess_borrowed: Decimal::ZERO,
             effect: MarginEffect::NoSideEffect,
             unreported_interest: Vec::new(),
-            located_until: None,
+            located: None,
         }
     }
 

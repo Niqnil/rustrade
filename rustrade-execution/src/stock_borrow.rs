@@ -39,7 +39,8 @@ use thiserror::Error;
 /// from the asset the stock is quoted in, as a
 /// [`CashFlowKind::LocateFee`](crate::cash_flow::CashFlowKind::LocateFee).
 /// - Shares located beyond those borrowed, such as the rest of a lot, wait for the account's next
-///   short in the stock, until the stock's next boundary, when they lapse.
+///   short in the stock, until the stock's next boundary, when they lapse. A stock with no
+///   boundary has none that lapse.
 /// - A located share is used once. Buying back a short does not return it, but an order that ends
 ///   unfilled and repays its loan before the locate lapses does. No fee is ever refunded.
 /// - An order whose locate fee is more than the account's free balance is refused before anything
@@ -92,7 +93,8 @@ pub trait StockBorrowModel: Debug + Send + Sync {
     fn charge(&self, short: &HeldShort<'_>, boundary: Timestamp) -> Option<StockBorrowCharge>;
 
     /// What locating `shares` of `stock`, one of [`stocks`](Self::stocks), costs at `time`, for an
-    /// order that borrows them. `shares` is always positive.
+    /// order that borrows them. `shares` is always positive, and leaves out any the account had
+    /// located already.
     ///
     /// [`Locate::NotNeeded`] unless implemented.
     fn locate(
@@ -112,7 +114,7 @@ pub enum Locate {
     /// The broker charges nothing to find the shares.
     NotNeeded,
     /// A locate is needed, but the model has nothing to price it with. The venue lends the shares
-    /// without a charge, and warns.
+    /// without a charge, and warns once per stock.
     Unpriced,
     /// The shares are located, at this charge.
     Located(LocateCharge),
@@ -355,7 +357,7 @@ pub enum StockBorrowTermsError {
 /// same whole lots as the daily fee. What a lot leaves over waits for the next short and lapses at
 /// the next cutoff: with the cutoff at 20:00 New York time, as a locate at a US broker does. See
 /// [`StockBorrowModel`]'s `# Locates`. Shares borrowed before the first locate price are charged
-/// nothing, which the venue warns of.
+/// nothing, which the venue warns of once.
 ///
 /// # What it does not model
 /// - **Posting.** Each fee is debited at its cutoff, where a broker may post a month's at once.

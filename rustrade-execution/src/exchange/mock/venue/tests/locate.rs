@@ -81,6 +81,15 @@ fn flows(
         .collect()
 }
 
+/// The shares of the stock located and not yet borrowed.
+fn unused(venue: &SimulatedVenue) -> Decimal {
+    LocatedShares::live(
+        venue.located.get(&base()).copied(),
+        venue.time_exchange_latest,
+    )
+    .map_or(Decimal::ZERO, |unused| unused.shares)
+}
+
 fn quote_balances(events: &[UnindexedAccountEvent]) -> Vec<Decimal> {
     events
         .iter()
@@ -242,8 +251,7 @@ fn an_order_cancelled_after_the_cutoff_returns_no_locate() {
     }
 }
 
-/// A raised order pays only for what it adds. Its shares were then located on two days, and it
-/// returns none of them once the first locate has lapsed.
+/// A raised order pays only for what it adds, and once cancelled returns only what has not lapsed.
 #[test]
 fn an_order_raised_after_the_cutoff_pays_for_what_it_adds() {
     let mut venue = locating_venue("2");
@@ -264,7 +272,119 @@ fn an_order_raised_after_the_cutoff_pays_for_what_it_adds() {
     assert_eq!(quote_balances(&raised.events), [d("99994")]);
 
     assert_eq!(located(&cancel(&mut venue, "resting")), [d("1"), d("2")]);
+    assert!(located(&short(&mut venue, "2").events).is_empty());
     assert_eq!(located(&short(&mut venue, "1").events), [d("1")]);
+}
+
+/// Lowering an order returns the shares it no longer needs, and cancelling it the rest. The first
+/// is less what the repayment spent on interest, which is owed in the stock and paid first.
+#[test]
+fn a_lowered_order_returns_the_locates_it_no_longer_needs() {
+    for (interest, left) in [("0", "2"), ("0.5", "1.5")] {
+        let mut venue = locating_venue("2");
+        let _ = venue.open_order(gtc_limit("resting", Side::Sell, "3", "50000"));
+        if interest != "0" {
+            let _ = venue.account.charge_interest(&base(), d(interest), time(1));
+        }
+        let lowered = amend(
+            &mut venue,
+            "resting",
+            AmendPatch::default().with_quantity(d("1")),
+        );
+        assert_eq!(amended(&lowered).quantity, d("1"));
+        assert_eq!(free(&venue), d("99994"), "nothing is refunded");
+        assert_eq!(unused(&venue), d(left), "{interest}");
+
+        let _ = cancel(&mut venue, "resting");
+        assert_eq!(unused(&venue), d(left) + d("1"), "{interest}");
+    }
+}
+
+/// An amend the account cannot pay to locate for leaves the order, its hold and its locate alone.
+#[test]
+fn an_amend_whose_locate_cannot_be_paid_is_refused() {
+    let mut venue = locating_venue("60000");
+    let _ = venue.open_order(gtc_limit("resting", Side::Sell, "1", "50000"));
+    let before = venue.snapshot();
+    let outcome = amend(
+        &mut venue,
+        "resting",
+        AmendPatch::default().with_quantity(d("1.5")),
+    );
+    assert!(
+        matches!(
+            &outcome.response.state,
+            Err(OrderError::Rejected(ApiError::BalanceInsufficient(Some(asset), _)))
+                if *asset == quote()
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(venue.snapshot(), before);
+    let _ = cancel(&mut venue, "resting");
+    assert_eq!(unused(&venue), d("1"));
+}
+
+/// An order held for a fresh market pays when it is accepted, not again when it is released.
+#[test]
+fn an_order_held_for_a_fresh_market_pays_once() {
+    let config = margin_config("0", "100000", "3").with_stale_market(StaleMarketPolicy::Wait {
+        max_age: Duration::from_secs(10),
+    });
+    let held = || {
+        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments())
+            .with_stock_borrow(Arc::new(located_at(RateSeries::constant(d("2")))))
+            .unwrap();
+        advance(&mut venue, time(1));
+        let quoted = MarketObservation::new(book("49000", "49100"));
+        let _ = venue.apply_market(&instrument_name(), quoted, time(1));
+        advance(&mut venue, time(20));
+        let outcome = venue.open_order(market_order(
+            "held",
+            Side::Sell,
+            "0.4",
+            TimeInForce::GoodUntilEndOfDay,
+        ));
+        assert!(outcome.response.state.is_accepted(), "{outcome:?}");
+        assert_eq!(quote_balances(&outcome.events), [d("99998")]);
+        assert!(flows(&outcome.events).is_empty());
+        venue
+    };
+
+    let mut venue = held();
+    let released = venue.apply_market(
+        &instrument_name(),
+        MarketObservation::new(book("49000", "49100")),
+        time(21),
+    );
+    assert!(venue.account.is_filled(&ClientOrderId::new("held")));
+    assert_eq!(located(&released), [d("1")]);
+    assert_eq!(unused(&venue), d("0.6"));
+
+    let mut venue = held();
+    assert_eq!(located(&cancel(&mut venue, "held")), [d("1")]);
+    assert_eq!(unused(&venue), d("1"));
+}
+
+/// Where a cancelled order's loan stays owed, its shares are still borrowed, so none are returned.
+#[test]
+fn a_cancel_that_repays_nothing_returns_no_locate() {
+    let mut config = margin_config("0", "100000", "3");
+    let margin = config.spot_margin.take().unwrap();
+    let config = config.with_spot_margin(margin.with_auto_repay_at_cancel(false));
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments())
+        .with_stock_borrow(Arc::new(located_at(RateSeries::constant(d("2")))))
+        .unwrap();
+    advance(&mut venue, time(1));
+    let quoted = MarketObservation::new(book("49000", "49100"));
+    let _ = venue.apply_market(&instrument_name(), quoted, time(1));
+    let _ = venue.open_order(gtc_limit("resting", Side::Sell, "1", "50000"));
+    let _ = cancel(&mut venue, "resting");
+    assert_eq!(venue.account.borrowed(&base()), d("1"));
+    assert_eq!(unused(&venue), d("0"));
+    assert!(
+        located(&short(&mut venue, "1").events).is_empty(),
+        "it sells the shares it still has"
+    );
 }
 
 /// Repricing an order that borrowed keeps the locate it has.
@@ -554,6 +674,47 @@ fn a_model_with_no_boundary_locates_for_good() {
     assert_eq!(flows(&first.events)[0].amount, d("-7"));
     let _ = venue.advance_time(at("2030-01-01T00:00:00Z"));
     assert!(located(&short(&mut venue, "1").events).is_empty());
+}
+
+/// A caller's own model may say the rest of what an order borrows needs no locate. What was located
+/// already is used up all the same, and returned if the order is cancelled.
+#[test]
+fn a_locate_is_used_up_beside_shares_that_need_none() {
+    for answer in [Locate::NotNeeded, Locate::Unpriced] {
+        let model = Answering(instrument_name(), Some(answer));
+        let mut venue = margin_market_venue("0", "100000")
+            .with_stock_borrow(Arc::new(model))
+            .unwrap();
+        venue.located.insert(
+            base(),
+            LocatedShares {
+                shares: d("0.6"),
+                until: cutoffs()[0],
+            },
+        );
+        let _ = venue.open_order(gtc_limit("resting", Side::Sell, "1", "50000"));
+        assert_eq!(unused(&venue), d("0"), "{answer:?}");
+        let _ = cancel(&mut venue, "resting");
+        assert_eq!(unused(&venue), d("0.6"), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_snapshot_locating_one_asset_twice_is_refused() {
+    let mut venue = locating_venue("2");
+    let _ = short(&mut venue, "0.4");
+    let mut json = serde_json::to_value(venue.snapshot()).unwrap();
+    let entries = json["located"].as_array_mut().unwrap();
+    entries.push(entries[0].clone());
+    let restored = SimulatedVenue::from_snapshot(
+        &margin_config("0", "100000", "3"),
+        spot_instruments(),
+        serde_json::from_value(json).unwrap(),
+    );
+    assert_eq!(
+        restored.err(),
+        Some(VenueRestoreError::DuplicateAsset(base()))
+    );
 }
 
 #[test]

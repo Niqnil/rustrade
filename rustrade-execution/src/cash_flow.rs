@@ -37,7 +37,9 @@ use std::fmt::{Display, Formatter};
 ///   The caller drops what it has already read.
 /// - The simulated venue: whatever its configured
 ///   [`HoldingCostModel`](crate::holding_cost::HoldingCostModel)s and
-///   [`MarginInterestModel`](crate::margin::MarginInterestModel) charge, and the
+///   [`MarginInterestModel`](crate::margin::MarginInterestModel) charge, the
+///   [`BorrowFee`](CashFlowKind::BorrowFee)s and [`LocateFee`](CashFlowKind::LocateFee)s of its
+///   [`StockBorrowModel`](crate::stock_borrow::StockBorrowModel), and the
 ///   [`LiquidationFee`](CashFlowKind::LiquidationFee) of a configured
 ///   [`SpotMarginLiquidation`](crate::margin::SpotMarginLiquidation), each flow once, with an id
 ///   from its own sequence.
