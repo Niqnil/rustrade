@@ -463,15 +463,25 @@ fn of_orders_held_for_one_bar_the_first_to_arrive_is_decided_first() {
     assert_eq!(traded(&events), [(Side::Buy, d("201"))]);
     assert!(unaffordable(&events));
 
-    // The first sell closes the long, so it is not refused, whatever the second would open.
-    let mut venue = venue_of(&config);
+    // The first sell only closes the long, so it is let through by an account below its
+    // requirement: 4,000 against the 4,800 its short in QQQ needs at 160.
+    let mut short = config;
+    short.initial_state.balances = vec![
+        funded(usd(), d("10000")),
+        funded(spy(), d("100")),
+        AssetBalance::new(
+            qqq(),
+            Balance::new_margin(d("0"), d("0"), d("100"), d("0")),
+            time(0),
+        ),
+    ];
+    let mut venue = venue_of(&short);
+    quote_at(&mut venue, qqq_name(), "50", "50", 2);
     assert!(bar(&mut venue, "100", "100", 2).is_empty());
-    fills(&mut venue, spy_name(), Side::Buy, "100");
-    assert_eq!(trades_in(&bar(&mut venue, "100", "100", 3)).len(), 1);
     fills(&mut venue, spy_name(), Side::Sell, "100");
     fills(&mut venue, spy_name(), Side::Sell, "101");
-    // At 4 the second would need 404 of the 400 the shares are worth.
-    let events = bar(&mut venue, "4", "4", 4);
+    quote_at(&mut venue, qqq_name(), "160", "160", 3);
+    let events = bar(&mut venue, "100", "100", 4);
     assert_eq!(traded(&events), [(Side::Sell, d("100"))]);
     assert!(unaffordable(&events));
 }
