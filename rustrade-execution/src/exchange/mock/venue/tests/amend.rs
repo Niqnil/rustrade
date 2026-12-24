@@ -17,7 +17,7 @@ fn cid(cid: &str) -> ClientOrderId {
 
 /// An amend of the order resting under `name` on `instrument`, addressed and described as its
 /// sender tracks it: by the id the venue gave it, from the order as the venue holds it.
-fn amend_of(
+pub(super) fn amend_of(
     venue: &SimulatedVenue,
     instrument: InstrumentNameExchange,
     name: &str,

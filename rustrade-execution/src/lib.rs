@@ -143,7 +143,7 @@ pub mod margin;
 pub use margin::{
     DailyMarginInterest, InterestCharge, InterestDue, InterestSchedule, MarginEffect,
     MarginInterestModel, PeriodicMarginInterest, SpotMarginConfig, SpotMarginConfigError,
-    SpotMarginLiquidation,
+    SpotMarginLiquidation, SpotMarginRegime,
 };
 pub mod margin_debt;
 pub use margin_debt::{MarginDebtKind, MarginDebtUpdate};
@@ -169,6 +169,11 @@ pub mod stock_borrow;
 pub use stock_borrow::{
     CloseSeries, CloseSeriesError, HeldShort, Locate, LocateCharge, StockBorrowCharge,
     StockBorrowError, StockBorrowFee, StockBorrowModel, StockBorrowTerms, StockBorrowTermsError,
+};
+pub mod stock_margin;
+pub use stock_margin::{
+    MarginBand, MarginSchedule, MarginScheduleError, StockMarginRequirement, UsEquityMarginConfig,
+    UsEquityMarginConfigError,
 };
 pub mod stored;
 // Only the venue clients' tests assert on logged lines.

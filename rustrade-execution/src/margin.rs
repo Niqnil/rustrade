@@ -14,8 +14,10 @@ use crate::order::{
     Order,
     state::{ActiveOrderState, InactiveOrderState, OrderState, UnindexedOrderState},
 };
+use crate::stock_margin::UsEquityMarginConfig;
 use derive_more::Constructor;
 use fnv::FnvHashMap;
+use itertools::Either;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use rustrade_instrument::{
@@ -772,6 +774,107 @@ impl From<SpotMarginConfig> for SpotMarginRepr {
     }
 }
 
+/// The rules a simulated spot margin account follows: what it may borrow, and what it must keep.
+///
+/// Serialised under the regime's name: `{"cross": {..}}` or `{"us_equity": {..}}`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SpotMarginRegime {
+    /// A cross margin account as a crypto venue runs one: one leverage limit over the account's
+    /// equity.
+    Cross(SpotMarginConfig),
+    /// A US stock margin account as a broker runs one: a maintenance requirement on each position.
+    UsEquity(UsEquityMarginConfig),
+}
+
+impl From<SpotMarginConfig> for SpotMarginRegime {
+    fn from(config: SpotMarginConfig) -> Self {
+        Self::Cross(config)
+    }
+}
+
+impl From<UsEquityMarginConfig> for SpotMarginRegime {
+    fn from(config: UsEquityMarginConfig) -> Self {
+        Self::UsEquity(config)
+    }
+}
+
+impl SpotMarginRegime {
+    /// The configuration of a [`Cross`](Self::Cross) account, or `None` for any other.
+    pub fn cross(&self) -> Option<&SpotMarginConfig> {
+        match self {
+            Self::Cross(config) => Some(config),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// As [`cross`](Self::cross), by value.
+    pub fn into_cross(self) -> Option<SpotMarginConfig> {
+        match self {
+            Self::Cross(config) => Some(config),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// The configuration of a [`UsEquity`](Self::UsEquity) account, or `None` for any other.
+    pub fn us_equity(&self) -> Option<&UsEquityMarginConfig> {
+        match self {
+            Self::Cross(_) => None,
+            Self::UsEquity(config) => Some(config),
+        }
+    }
+
+    /// The asset equity and debt are valued in.
+    pub fn valuation_asset(&self) -> &AssetNameExchange {
+        match self {
+            Self::Cross(config) => config.valuation_asset(),
+            Self::UsEquity(config) => config.valuation_asset(),
+        }
+    }
+
+    /// The effect of an order whose request carries none.
+    pub fn margin_effect(&self) -> MarginEffect {
+        match self {
+            Self::Cross(config) => config.margin_effect(),
+            Self::UsEquity(config) => config.margin_effect(),
+        }
+    }
+
+    /// Whether a loan its order no longer needs is repaid. See
+    /// [`SpotMarginConfig::with_auto_repay_at_cancel`].
+    pub fn auto_repay_at_cancel(&self) -> bool {
+        match self {
+            Self::Cross(config) => config.auto_repay_at_cancel(),
+            Self::UsEquity(config) => config.auto_repay_at_cancel(),
+        }
+    }
+
+    /// The least of `asset` one loan may be, or zero for no minimum.
+    pub fn min_borrow(&self, asset: &AssetNameExchange) -> Decimal {
+        match self {
+            Self::Cross(config) => config.min_borrow(asset),
+            Self::UsEquity(_) => Decimal::ZERO,
+        }
+    }
+
+    /// The most of `asset` the account may owe, or `None` for no cap.
+    pub fn max_borrow(&self, asset: &AssetNameExchange) -> Option<Decimal> {
+        match self {
+            Self::Cross(config) => config.max_borrow(asset),
+            Self::UsEquity(_) => None,
+        }
+    }
+
+    /// Every asset this regime names, possibly more than once.
+    pub(crate) fn assets(&self) -> impl Iterator<Item = &AssetNameExchange> {
+        match self {
+            Self::Cross(config) => Either::Left(config.assets()),
+            Self::UsEquity(config) => Either::Right(config.assets()),
+        }
+    }
+}
+
 /// Why a [`SpotMarginConfig`] was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -1407,6 +1510,28 @@ mod tests {
     use rust_decimal_macros::dec;
     use rustrade_instrument::zone::new_york;
     use std::sync::Arc;
+
+    #[test]
+    fn a_regime_is_serialised_under_its_name() {
+        let config = SpotMarginConfig::new(
+            AssetNameExchange::new("usdt"),
+            Decimal::from(3),
+            MarginEffect::Borrow,
+        )
+        .unwrap();
+        let regime = SpotMarginRegime::from(config.clone());
+        let json = serde_json::to_value(&regime).unwrap();
+        assert_eq!(json["cross"], serde_json::to_value(&config).unwrap());
+        assert_eq!(
+            serde_json::from_value::<SpotMarginRegime>(json).unwrap(),
+            regime
+        );
+        assert!(
+            serde_json::from_value::<SpotMarginRegime>(serde_json::to_value(&config).unwrap())
+                .is_err(),
+            "a configuration without its regime's name is refused"
+        );
+    }
 
     /// A placement's loan is its order's, at its state's time, when the answer reports a loan and
     /// the state names a venue order id, and none otherwise.

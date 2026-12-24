@@ -324,8 +324,11 @@ fn a_jump_past_an_expiry_charges_the_short_it_opened() {
             StockBorrowTerms::new(RateSeries::constant(d("0.36")), close("80")).unwrap(),
         );
         let mut venue = driven_venue(OptionKind::Put, OptionSettlement::Physical, |config| {
-            config.spot_margin =
-                Some(SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow).unwrap());
+            config.spot_margin = Some(
+                SpotMarginConfig::new(usd(), d("3"), MarginEffect::Borrow)
+                    .unwrap()
+                    .into(),
+            );
         })
         .with_margin_interest(Arc::new(interest))
         .with_stock_borrow(Arc::new(fee))

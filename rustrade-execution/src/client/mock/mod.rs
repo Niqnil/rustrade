@@ -15,7 +15,7 @@ use crate::{
         BandPolicy, HaltPolicy, ImmediateRemainder, MarketOrderTiming, PostOnlyCrossing,
         QueueModel, RestingFill, RestingLiquidity, SimFillConfig, StaleMarketPolicy,
     },
-    margin::SpotMarginConfig,
+    margin::SpotMarginRegime,
     order::{
         Order, OrderKey, TimeInForce, TimeInForceKind, UnindexedInactiveOrder, UnindexedOrderKey,
         amend::{AmendAllowed, AmendPriority, AmendSupport},
@@ -224,11 +224,11 @@ pub struct MockExecutionConfig {
     /// does.
     ///
     /// Defaults to `None`: a cash account, whose spot orders are paid for with what it holds, and
-    /// whose balances report no loans. A [`SpotMarginConfig`] makes it a cross margin account that
-    /// borrows under each order's [`MarginEffect`](crate::margin::MarginEffect), up to a
-    /// leverage limit.
+    /// whose balances report no loans. A [`SpotMarginRegime`] makes it a margin account that
+    /// borrows under each order's [`MarginEffect`](crate::margin::MarginEffect), as far as that
+    /// regime allows: under [`SpotMarginRegime::Cross`], up to a leverage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spot_margin: Option<SpotMarginConfig>,
+    pub spot_margin: Option<SpotMarginRegime>,
     /// A third asset the mock exchange charges spot fees in, at a discount, while the account
     /// holds enough of it, as Binance's "pay fees with BNB" does.
     ///
@@ -684,12 +684,13 @@ impl MockExecutionConfig {
         }
     }
 
-    /// This config as a cross margin account that lends spot orders what the account lacks, under
-    /// `spot_margin`: see [`spot_margin`](Self::spot_margin).
+    /// This config as a margin account that lends spot orders what the account lacks, under
+    /// `spot_margin`, a [`SpotMarginConfig`](crate::margin::SpotMarginConfig) or a regime: see
+    /// [`spot_margin`](Self::spot_margin).
     #[must_use]
-    pub fn with_spot_margin(self, spot_margin: SpotMarginConfig) -> Self {
+    pub fn with_spot_margin(self, spot_margin: impl Into<SpotMarginRegime>) -> Self {
         Self {
-            spot_margin: Some(spot_margin),
+            spot_margin: Some(spot_margin.into()),
             ..self
         }
     }
@@ -1853,7 +1854,7 @@ where
 /// Answered by the simulated venue from its own ledger and the markets it holds: see
 /// [`SimulatedVenue::borrow_capacity`](crate::exchange::mock::venue::SimulatedVenue::borrow_capacity)
 /// for how it values the account, and when it answers `None` or an error. A venue without a
-/// [`SpotMarginConfig`] lends against no instrument, so answers
+/// [`SpotMarginRegime`] lends against no instrument, so answers
 /// [`ApiError::InstrumentInvalid`](crate::error::ApiError::InstrumentInvalid) for every one.
 impl<FnTime> BorrowCapacityClient for MockExecution<FnTime>
 where
@@ -2401,7 +2402,7 @@ mod tests {
         let stale_market = StaleMarketPolicy::Wait {
             max_age: Duration::from_secs(5),
         };
-        let spot_margin = SpotMarginConfig::new(
+        let spot_margin = crate::margin::SpotMarginConfig::new(
             AssetNameExchange::new("usdt"),
             dec!(3),
             MarginEffect::Borrow,
@@ -2485,7 +2486,7 @@ mod tests {
         assert_eq!(config.halt_policy, HaltPolicy::Reject);
         assert_eq!(config.immediate_remainder, ImmediateRemainder::Expired);
         assert_eq!(config.post_only_crossing, PostOnlyCrossing::Cancelled);
-        assert_eq!(config.spot_margin, Some(spot_margin));
+        assert_eq!(config.spot_margin, Some(spot_margin.into()));
         assert_eq!(config.fee_asset, Some(fee_asset));
         assert_eq!(config.long_option_expiry, LongOptionExpiry::Lapse);
         assert_eq!(
