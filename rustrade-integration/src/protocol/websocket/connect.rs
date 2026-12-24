@@ -720,10 +720,9 @@ mod tests {
         }
     }
 
-    /// A WebSocket server on `address` that completes one upgrade.
+    /// A WebSocket server on `listener` that completes one upgrade.
     #[cfg(target_os = "linux")]
-    async fn upgrade_server(address: SocketAddr) {
-        let listener = TcpListener::bind(address).await.unwrap();
+    fn upgrade_server(listener: TcpListener) {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -737,10 +736,9 @@ mod tests {
     async fn an_unresponsive_address_leaves_time_for_the_next_one_of_its_family() {
         let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = live.local_addr().unwrap().port();
-        drop(live);
         let silent = SocketAddr::from(([127, 0, 0, 2], port));
         let _black_hole = black_hole(silent).await;
-        upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
+        upgrade_server(live);
         let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(4));
         let started = std::time::Instant::now();
 
@@ -769,10 +767,9 @@ mod tests {
         }
         let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = live.local_addr().unwrap().port();
-        drop(live);
         let silent = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
         let _black_hole = black_hole(silent).await;
-        upgrade_server(SocketAddr::from(([127, 0, 0, 1], port))).await;
+        upgrade_server(live);
         let options = NetworkOptions::default().with_connect_timeout(Duration::from_secs(10));
         let started = std::time::Instant::now();
 
