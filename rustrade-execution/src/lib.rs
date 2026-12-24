@@ -170,6 +170,8 @@ pub use stock_borrow::{
     CloseSeries, CloseSeriesError, HeldShort, Locate, LocateCharge, StockBorrowCharge,
     StockBorrowError, StockBorrowFee, StockBorrowModel, StockBorrowTerms, StockBorrowTermsError,
 };
+pub mod stock_margin;
+pub use stock_margin::{MarginBand, MarginSchedule, MarginScheduleError, StockMarginRequirement};
 pub mod stored;
 // Only the venue clients' tests assert on logged lines.
 #[cfg(all(
