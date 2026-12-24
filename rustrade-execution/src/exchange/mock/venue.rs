@@ -3256,13 +3256,13 @@ impl SimulatedVenue {
                 time_exchange,
                 Some(id),
             );
-            Box::new(LocateFee {
+            LocateFee {
                 balance,
                 flow: Some(match borrower {
                     Some(borrower) => borrower.lent(flow),
                     None => flow,
                 }),
-            })
+            }
         });
         Ok(Some(Located {
             shares: LocatedShares::join(unused, Some(bought), time_exchange),
@@ -11664,7 +11664,7 @@ struct Located {
     /// The shares located, or `None` if none needed to be.
     shares: Option<LocatedShares>,
     /// The fee they cost, or `None` if shares already located covered them or it was free.
-    fee: Option<Box<LocateFee>>,
+    fee: Option<LocateFee>,
 }
 
 /// A locate fee, charged.

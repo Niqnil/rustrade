@@ -300,6 +300,28 @@ fn a_lowered_order_returns_the_locates_it_no_longer_needs() {
     }
 }
 
+/// An order raised after the cutoff and lowered again returns the shares located since, and not the
+/// one that has lapsed.
+#[test]
+fn an_order_raised_after_the_cutoff_and_lowered_returns_only_live_locates() {
+    let mut venue = locating_venue("2");
+    let _ = venue.open_order(gtc_limit("resting", Side::Sell, "2", "50000"));
+    let _ = venue.advance_time(cutoffs()[0]);
+    for (quantity, left) in [("3", "0"), ("1", "1")] {
+        let outcome = amend(
+            &mut venue,
+            "resting",
+            AmendPatch::default().with_quantity(d(quantity)),
+        );
+        assert_eq!(amended(&outcome).quantity, d(quantity));
+        assert_eq!(unused(&venue), d(left), "{quantity}");
+    }
+
+    let _ = cancel(&mut venue, "resting");
+    assert_eq!(venue.account.borrowed(&base()), d("0"));
+    assert_eq!(unused(&venue), d("1"), "the last share's locate has lapsed");
+}
+
 /// An amend the account cannot pay to locate for leaves the order, its hold and its locate alone.
 #[test]
 fn an_amend_whose_locate_cannot_be_paid_is_refused() {
@@ -424,6 +446,22 @@ fn a_short_whose_locate_the_free_balance_cannot_pay_is_refused() {
     assert_eq!(located(&short(&mut venue, "1").events), [d("1")]);
 }
 
+/// What a minimum borrow lends beyond the order is located with it, and returned with the rest of
+/// what the order leaves unsold.
+#[test]
+fn a_part_filled_order_returns_the_locate_of_its_minimum_borrow() {
+    for limit in ["48000", "50000"] {
+        let config = with_min_borrow(margin_config("0", "100000", "3"), base(), "2");
+        let (mut venue, events) = part_filled(config, limit);
+        assert_eq!(located(&events), [d("2")], "{limit}");
+        assert_eq!(unused(&venue), d("0"), "{limit}");
+
+        let _ = cancel(&mut venue, "resting");
+        assert_eq!(venue.account.borrowed(&base()), d("0.4"), "{limit}");
+        assert_eq!(unused(&venue), d("1.6"), "{limit}: 0.6 unsold, 1 extra");
+    }
+}
+
 /// A stock easy to borrow for now has a price of zero: its short needs no cash and reports nothing.
 #[test]
 fn a_free_locate_charges_nothing_and_reports_nothing() {
@@ -437,41 +475,53 @@ fn a_free_locate_charges_nothing_and_reports_nothing() {
     assert!(flows(&outcome.events).is_empty());
 }
 
+/// A book at 49,000 / 49,100, bidding for `bid_size`.
+fn bidding(bid_size: &str) -> MarketObservation {
+    MarketObservation::new(book("49000", "49100"))
+        .with_depth(MarketDepth::new(Some(d(bid_size)), Some(d("10"))))
+}
+
+/// A venue configured by `config`, whose locates cost 2 a share, that has filled 0.4 of a sell of
+/// 1 named "resting": as it arrived for a `limit` of 48,000, and from the book for one of 50,000.
+/// With it, the events that reported the fill.
+fn part_filled(
+    config: MockExecutionConfig,
+    limit: &str,
+) -> (SimulatedVenue, Vec<UnindexedAccountEvent>) {
+    let config = config.with_resting_liquidity(RestingLiquidity::Capped {
+        bar_share: BarShare::new(d("0.1")).unwrap(),
+    });
+    let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments())
+        .with_stock_borrow(Arc::new(located_at(RateSeries::constant(d("2")))))
+        .unwrap();
+    advance(&mut venue, time(1));
+    let _ = venue.apply_market(&instrument_name(), bidding("0.4"), time(1));
+    let mut events = venue
+        .open_order(gtc_limit("resting", Side::Sell, "1", limit))
+        .events;
+    if limit == "50000" {
+        assert!(located(&events).is_empty(), "nothing has traded");
+        events = venue.apply_market(
+            &instrument_name(),
+            MarketObservation::new(traded("50100"))
+                .with_trade(Some(MarketTrade::new(d("50100")).with_size(Some(d("0.4"))))),
+            time(2),
+        );
+    }
+    (venue, events)
+}
+
 /// An order the market fills in part keeps the locate of the part that rests, whether it fills as
 /// it arrives or later.
 #[test]
 fn a_part_filled_order_returns_the_locate_of_its_remainder() {
-    let config =
-        margin_config("0", "100000", "3").with_resting_liquidity(RestingLiquidity::Capped {
-            bar_share: BarShare::new(d("0.1")).unwrap(),
-        });
-    let quoted = |bid_size: &str| {
-        MarketObservation::new(book("49000", "49100"))
-            .with_depth(MarketDepth::new(Some(d(bid_size)), Some(d("10"))))
-    };
-    for (limit, on_arrival) in [("48000", true), ("50000", false)] {
-        let mut venue = SimulatedVenue::new_market_driven(&config, spot_instruments())
-            .with_stock_borrow(Arc::new(located_at(RateSeries::constant(d("2")))))
-            .unwrap();
-        advance(&mut venue, time(1));
-        let _ = venue.apply_market(&instrument_name(), quoted("0.4"), time(1));
-        let mut events = venue
-            .open_order(gtc_limit("resting", Side::Sell, "1", limit))
-            .events;
-        if !on_arrival {
-            assert!(located(&events).is_empty(), "nothing has traded");
-            events = venue.apply_market(
-                &instrument_name(),
-                MarketObservation::new(traded("50100"))
-                    .with_trade(Some(MarketTrade::new(d("50100")).with_size(Some(d("0.4"))))),
-                time(2),
-            );
-        }
+    for limit in ["48000", "50000"] {
+        let (mut venue, events) = part_filled(margin_config("0", "100000", "3"), limit);
         assert_eq!(located(&events), [d("1")], "{limit}");
 
         assert!(located(&cancel(&mut venue, "resting")).is_empty());
         assert_eq!(venue.account.borrowed(&base()), d("0.4"), "{limit}");
-        let _ = venue.apply_market(&instrument_name(), quoted("10"), time(3));
+        let _ = venue.apply_market(&instrument_name(), bidding("10"), time(3));
         assert!(
             located(&short(&mut venue, "0.6").events).is_empty(),
             "{limit}"
